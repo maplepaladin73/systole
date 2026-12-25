@@ -131,9 +131,10 @@ pub fn forward(
     g: pack.Section,
     tokens: [u32],
     mut trace: Vec<f32>,
+    kv: KvCache,
 ) -> Vec<f32>
     needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu }
-    fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError } {
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
     if tokens.len() == 0u64 {
         fail LoadError.NoTokens
     }
@@ -182,35 +183,42 @@ pub fn forward(
                 rotate_heads(mut q.view_of_mut(), N_HEAD, t, freqs)
                 rotate_heads(mut key_new.view_of_mut(), N_HEAD_KV, t, freqs)
             }
-            for i in 0..kd {
-                cache.k[l].push(key_new[i])
-                cache.v[l].push(val_new[i])
-            }
-
-            // attention: the last WINDOW positions of a window layer, every position of a global one
+            // attention: the last WINDOW positions of a window layer, every position of a global one.
+            // With a cache the card keeps them and does the attendance; without one the host keeps a
+            // vector and does it here, which is the same arithmetic at a thousandth of the speed.
             let seen = t + 1u64
-            let lo = if is_window(l) && seen > WINDOW { seen - WINDOW } else { 0u64 }
-            let attn: Vec<f32> = Vec.with_capacity(qd)
-            let per_kv = N_HEAD / N_HEAD_KV
-            for h in 0..N_HEAD {
-                let kvh = h / per_kv
-                let scores: Vec<f32> = Vec.with_capacity(seen - lo)
-                for j in lo..seen {
-                    let at = j * kd + kvh * HEAD_DIM
-                    let dot: f32 = 0.0f32
-                    for d in 0..HEAD_DIM {
-                        dot = dot + q[h * HEAD_DIM + d] * cache.k[l][at + d]
-                    }
-                    scores.push(dot)
+            let attn = if kv.lanes.len() > 0u64 {
+                kv_write(kv, 0u64, l, t, key_new.view_of(), val_new.view_of())?
+                kv_attend(kv, 0u64, l, q.view_of(), seen)?
+            } else {
+                for i in 0..kd {
+                    cache.k[l].push(key_new[i])
+                    cache.v[l].push(val_new[i])
                 }
-                softmax(mut scores.view_of_mut())
-                for d in 0..HEAD_DIM {
-                    let acc: f32 = 0.0f32
+                let lo = if is_window(l) && seen > WINDOW { seen - WINDOW } else { 0u64 }
+                let hosted: Vec<f32> = Vec.with_capacity(qd)
+                let per_kv = N_HEAD / N_HEAD_KV
+                for h in 0..N_HEAD {
+                    let kvh = h / per_kv
+                    let scores: Vec<f32> = Vec.with_capacity(seen - lo)
                     for j in lo..seen {
-                        acc = acc + scores[j - lo] * cache.v[l][j * kd + kvh * HEAD_DIM + d]
+                        let at = j * kd + kvh * HEAD_DIM
+                        let dot: f32 = 0.0f32
+                        for d in 0..HEAD_DIM {
+                            dot = dot + q[h * HEAD_DIM + d] * cache.k[l][at + d]
+                        }
+                        scores.push(dot)
                     }
-                    attn.push(acc)
+                    softmax(mut scores.view_of_mut())
+                    for d in 0..HEAD_DIM {
+                        let acc: f32 = 0.0f32
+                        for j in lo..seen {
+                            acc = acc + scores[j - lo] * cache.v[l][j * kd + kvh * HEAD_DIM + d]
+                        }
+                        hosted.push(acc)
+                    }
                 }
+                hosted
             }
             // the per-channel sigmoid gate, then the output projection
             for i in 0..qd {

@@ -633,8 +633,12 @@ static const char * BI_KERNEL_SRC =
     "#define KVC_QPERKV 16\n"
     "#define KVC_CHUNK 512\n"
     "\n"
-    "extern \"C\" __global__ void kv_put(signed char * __restrict__ cells, float * __restrict__ scales,\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void kv_put(signed char * __restrict__ cells,\n"
+    "                                  float * __restrict__ scales,\n"
     "                                  const float * __restrict__ kv, long long pos, long long cap) {\n"
+    "  // 128 threads exactly: tile[t] and red[t >> 5] are in range only for t < 128, and a wider block\n"
+    "  // would read past tile and write past red without a word of complaint.\n"
+    "  if (blockDim.x != 128) return;\n"
     "  __shared__ float tile[512];\n"
     "  __shared__ float red[4];\n"
     "  const int t = threadIdx.x;\n"
@@ -650,8 +654,12 @@ static const char * BI_KERNEL_SRC =
     "    m = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));\n"
     "    const float s = m / 127.0f;\n"
     "    if (t == 0) scales[slot * 4 + g] = s;\n"
-    "    const float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;\n"
-    "    float q = rintf(v * inv);\n"
+    "    // Multiply by 127 and divide by the absmax rather than multiply by a reciprocal: the\n"
+    "    // reciprocal of a third is not a third in binary, and the error lands exactly on the\n"
+    "    // half-integer ties this quantiser must round anyway. Ties go away from zero, which is a\n"
+    "    // rule an independent implementation can reproduce.\n"
+    "    float q = (m > 0.0f) ? (v * 127.0f / m) : 0.0f;\n"
+    "    q = (q >= 0.0f) ? floorf(q + 0.5f) : ceilf(q - 0.5f);\n"
     "    q = fminf(fmaxf(q, -127.0f), 127.0f);\n"
     "    cells[slot * 512 + g * KVC_DIM + t] = (signed char)(int) q;\n"
     "    __syncthreads();\n"
@@ -661,12 +669,16 @@ static const char * BI_KERNEL_SRC =
     "// One block a (position group, KV head). Warp `w` owns query head `kvh * 16 + w`, keeps its own\n"
     "// running state, and writes one partial: the running max, the denominator, and the 128 sums of\n"
     "// value cells weighted by their exponentials.\n"
-    "extern \"C\" __global__ void kv_attn_partial(const signed char * __restrict__ cells,\n"
+    "extern \"C\" __global__ __launch_bounds__(512) void kv_attn_partial(\n"
+    "    const signed char * __restrict__ cells,\n"
     "                                           const float * __restrict__ scales,\n"
     "                                           const float * __restrict__ q,\n"
     "                                           float * __restrict__ part,\n"
     "                                           long long npos, long long cap, long long groups,\n"
     "                                           long long windowed) {\n"
+    "  // 512 threads: sc has exactly sixteen rows, one a warp, and a narrower block would leave eight\n"
+    "  // of the sixteen query heads with no partial at all, which the combine would then fold as zeros.\n"
+    "  if (blockDim.x != 512) return;\n"
     "  const int warp = threadIdx.x >> 5;\n"
     "  const int lane = threadIdx.x & 31;\n"
     "  const int grp = blockIdx.x;\n"
@@ -1036,6 +1048,10 @@ int32_t bi_dequant_q8_0(int64_t dst, int64_t dst_block, int64_t src, int64_t src
 
 // The activation tile the NVFP4 GEMV walks `x` in, in floats. Must match NV4_TILE in the kernel source.
 #define NV4_TILE 4096
+
+// KV heads, matching KVC_KVHEADS in the kernel source. The launch grid's second dimension is this
+// many blocks, one a KV head, so the number is not a literal at the launch site.
+#define BI_KV_HEADS 2
 
 // The most blocks a launch asks for. Beyond it the launcher loops, one launch a chunk, so a tensor taller
 // than the cap is fully covered; the value is a driver-limit guard, not a tuning knob.
@@ -1514,9 +1530,13 @@ int32_t bi_kv_attn(int64_t cells, int64_t scales, int64_t q, int64_t part, int64
     if (s_cells == 0 || s_scales == 0 || s_q == 0 || s_part == 0 || s_out == 0) {
         return BI_ERR_UNKNOWN_HANDLE;
     }
-    // A windowed layer reads only the newest `cap` positions, so `npos` is allowed to run far past
-    // `cap * groups`; the ring is the kernel's business, not this check's.
+    // A windowed layer reads only the newest `cap` positions, so `npos` may run past `cap`; a global
+    // one is addressed linearly, so `npos > cap` would read past its cells into uninitialised memory
+    // and return plausible numbers. Refuse it here rather than trust the caller.
     if (npos < 0 || cap <= 0 || groups <= 0 || groups > 4096) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (windowed == 0 && npos > cap) {
         return BI_ERR_SIZE_MISMATCH;
     }
     if (s_q->bytes < 32 * 128 * 4 || s_out->bytes < 32 * 128 * 4) {
@@ -1538,7 +1558,7 @@ int32_t bi_kv_attn(int64_t cells, int64_t scales, int64_t q, int64_t part, int64
     int64_t part_addr = s_part->address;
     int64_t out_addr = s_out->address;
     void * pargs[] = {&cells_addr, &scales_addr, &q_addr, &part_addr, &npos, &cap, &groups, &windowed};
-    int rc = launch(g_kernel_kv_partial, (unsigned) groups, 2, 1, 512, 1, 1, 0,
+    int rc = launch(g_kernel_kv_partial, (unsigned) groups, BI_KV_HEADS, 1, 512, 1, 1, 0,
                     (void *) stream(), pargs, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;

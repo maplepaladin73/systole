@@ -52,7 +52,13 @@ test "the Blood forward pass predicts Paris, as the numpy reference does" {
         }
         let started = std.sys.Clock.now()
         let trace: Vec<f32> = Vec.with_capacity(0u64)
-        let logits = forward(dev, p, gguf, FIXTURE_TOKENS, mut trace) catch {
+        let empty = kv_empty() catch {
+            failure => {
+                p.close()?
+                fail failure
+            }
+        }
+        let logits = forward(dev, p, gguf, FIXTURE_TOKENS, mut trace, empty) catch {
             failure => {
                 p.close()?
                 fail failure
@@ -109,5 +115,68 @@ test "the Blood forward pass predicts Paris, as the numpy reference does" {
         assert (logits[13796u64] - 18.4754f32).abs() < 0.05f32
         assert logits[12857u64] > logits[33241u64]
         assert logits[33241u64] > logits[5325u64]
+    }
+}
+
+test "the int8 cache holds the forward pass to the same Paris" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let opened: Option<pack.Pack> = try {
+            Option.Some(pack.open(path)?)
+        } catch {
+            std.sys.IoError => Option.None,
+            _ => ?,
+        }
+        let .Some(p) = opened else {
+            std.sys.Stdio.write_out("  SKIP: no pack at ${path}\n")?
+            return
+        }
+        let gguf = p.need("gguf") catch {
+            failure => {
+                p.close()?
+                fail failure
+            }
+        }
+        let fresh = dev_new() catch {
+            failure => {
+                p.close()?
+                fail failure
+            }
+        }
+        let _ = dev_load_all(mut fresh, p, gguf) catch {
+            failure => {
+                p.close()?
+                fail failure
+            }
+        }
+        // A cache the size of this run: five positions, so the arithmetic is the only thing under test.
+        let cache = kv_new_sized(1u64, FIXTURE_TOKENS.len(), KV_RING, KV_GROUP) catch {
+            failure => {
+                p.close()?
+                fail failure
+            }
+        }
+        let trace: Vec<f32> = Vec.with_capacity(0u64)
+        let logits = forward(fresh, p, gguf, FIXTURE_TOKENS, mut trace, cache) catch {
+            failure => {
+                p.close()?
+                fail failure
+            }
+        }
+        p.close()?
+        kv_free(cache)
+
+        let best = argmax(logits)
+        let sumsq: f32 = 0.0f32
+        for i in 0..logits.len() {
+            sumsq = sumsq + logits[i] * logits[i]
+        }
+        let rms = (sumsq / logits.len().to_f32()).sqrt()
+        std.sys.Stdio.write_out("  int8 cache: argmax ${best} logit ${logits[best]}, rms ${rms} against 5.5398\n")?
+
+        // The same corner of the vocabulary, with the rounding the cells cost on top.
+        assert best == 13796u64
+        assert (rms - 5.5398f32).abs() < 0.05f32
+        assert (logits[13796u64] - 18.4754f32).abs() < 0.05f32
     }
 }
