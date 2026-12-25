@@ -1,0 +1,23 @@
+/// Narrow C-ABI bindings to the socket shim in `net.c`.
+///
+/// Trust boundary: linking `net` executes the shim's native code, and `package.blood` pins the exact
+/// `bi_*` symbols, so no other socket entry point is reachable from Blood. Descriptors cross as plain
+/// `i64` values and buffers as Blood slices — the shim allocates nothing.
+namespace net
+
+pub extern service Sys {
+    /// The errno from the last failing shim call. 0 before any failure.
+    priv fn bi_net_errno() -> i32 = "bi_net_errno";
+    /// Binds and listens. `out` receives the descriptor; 0 on success, a negative sentinel otherwise.
+    priv fn bi_srv_open(port: i32, backlog: i32, any_iface: i32, @ptr mut out: [i64]) -> i32 = "bi_srv_open";
+    /// Blocks for one client into `out`.
+    priv fn bi_srv_accept(lfd: i64, @ptr mut out: [i64]) -> i32 = "bi_srv_accept";
+    /// Receive and send timeout in milliseconds, so a silent client cannot pin the model forever.
+    priv fn bi_srv_timeout(fd: i64, ms: i32) -> i32 = "bi_srv_timeout";
+    /// Reads up to `cap` bytes into `buf`: the count, 0 at end of stream, negative on error.
+    priv fn bi_srv_read(fd: i64, @ptr mut buf: [u8], cap: i64) -> i64 = "bi_srv_read";
+    /// Writes all `len` bytes: `len` on success, negative on error including a peer that went away.
+    priv fn bi_srv_write(fd: i64, @ptr buf: [u8], len: i64) -> i64 = "bi_srv_write";
+    /// Closes a descriptor. A descriptor that was never opened is refused.
+    priv fn bi_srv_close(fd: i64) -> i32 = "bi_srv_close";
+}

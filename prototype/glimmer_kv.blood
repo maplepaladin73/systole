@@ -108,7 +108,7 @@ pub fn kv_empty() -> KvCache needs { cuda.Gpu } fails { cuda.Error } {
 
 /// The cache the finish line asks for: four lanes of 262144 positions.
 pub fn kv_new(lanes: u64) -> KvCache needs { cuda.Gpu } fails { cuda.Error } {
-    kv_new_sized(lanes, KV_CONTEXT, KV_RING, KV_GROUP)
+    kv_new_sized(lanes, KV_CONTEXT, KV_RING, KV_GROUP)?
 }
 
 /// Bytes the whole cache holds, so a budget can be printed rather than guessed.

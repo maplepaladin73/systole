@@ -17,6 +17,7 @@ Package {
         Dep { name: "blas.cblas", caps: [], allow_ffi: true },
         Dep { name: "libm", caps: [], allow_ffi: true },
         Dep { name: "cuda", caps: [], allow_ffi: true },
+        Dep { name: "net", caps: [], allow_ffi: true },
     ]
     ffi: Ffi {
         linux: Link {

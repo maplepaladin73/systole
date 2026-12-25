@@ -1,0 +1,94 @@
+/// A listening socket and one connection at a time, which is what a single-GPU server is.
+///
+/// Every function is blocking and single-threaded on purpose: the engine owns one card, one KV cache and
+/// one set of weights, so concurrency belongs in the queue in front of it, not in the shim.
+namespace net
+
+/// A shim refusal. `code` is the shim's sentinel; `errno` is the operating system's reason, and between
+/// them they say whether the port was taken, the peer vanished, or the buffer was refused.
+pub enum Error {
+    Open { code: i32, errno: i32 }
+    Accept { code: i32, errno: i32 }
+    Timeout { code: i32, errno: i32 }
+    Read { code: i32, errno: i32 }
+    Write { code: i32, errno: i32 }
+    Close { code: i32, errno: i32 }
+}
+
+/// A bound listening descriptor. `fd < 0` never escapes `listen`.
+pub struct Listener { pub fd: i64 }
+
+/// One accepted client.
+pub struct Conn { pub fd: i64 }
+
+/// Binds and listens. `any_iface` false keeps it on the loopback, which is the default worth having.
+pub fn listen(port: i32, any_iface: bool, backlog: i32) -> Listener needs { net.Sys } fails { Error } {
+    let flag: i32 = if any_iface { 1i32 } else { 0i32 }
+    let out: [i64; 1] = [-1i64]
+    let rc = Sys.bi_srv_open(port, backlog, flag, mut out)
+    if rc != 0i32 { fail Error.Open { code: rc, errno: Sys.bi_net_errno() } }
+    Listener { fd: out[0] }
+}
+
+/// Blocks until a client connects.
+pub fn accept(l: Listener) -> Conn needs { net.Sys } fails { Error } {
+    let out: [i64; 1] = [-1i64]
+    let rc = Sys.bi_srv_accept(l.fd, mut out)
+    if rc != 0i32 { fail Error.Accept { code: rc, errno: Sys.bi_net_errno() } }
+    Conn { fd: out[0] }
+}
+
+/// Sets both the receive and the send timeout on a connection.
+pub fn set_timeout(c: Conn, ms: i32) needs { net.Sys } fails { Error } {
+    let rc = Sys.bi_srv_timeout(c.fd, ms)
+    if rc != 0i32 { fail Error.Timeout { code: rc, errno: Sys.bi_net_errno() } }
+}
+
+/// Reads up to `buf.len()` bytes: the count, or 0 at a clean end of stream.
+pub fn read_into(c: Conn, mut buf: [u8]) -> i64 needs { net.Sys } fails { Error } {
+    let cap = buf.len().to_i64()
+    let n = Sys.bi_srv_read(c.fd, mut buf, cap)
+    if n < 0i64 { fail Error.Read { code: n.to_i32(), errno: Sys.bi_net_errno() } }
+    n
+}
+
+/// Writes all of `buf`, or fails.
+pub fn write_all(c: Conn, buf: [u8]) needs { net.Sys } fails { Error } {
+    let n = Sys.bi_srv_write(c.fd, buf, buf.len().to_i64())
+    if n < 0i64 { fail Error.Write { code: n.to_i32(), errno: Sys.bi_net_errno() } }
+}
+
+/// Closes a connection.
+pub fn close(c: Conn) needs { net.Sys } fails { Error } {
+    let rc = Sys.bi_srv_close(c.fd)
+    if rc != 0i32 { fail Error.Close { code: rc, errno: Sys.bi_net_errno() } }
+}
+
+/// Closes a listener.
+pub fn close_listener(l: Listener) needs { net.Sys } fails { Error } {
+    let rc = Sys.bi_srv_close(l.fd)
+    if rc != 0i32 { fail Error.Close { code: rc, errno: Sys.bi_net_errno() } }
+}
+
+test "the shim reports a stable errno before anything fails" {
+    provide { net.Sys } {
+        assert Sys.bi_net_errno() == 0i32
+    }
+}
+
+test "a listener accepts a client, reads its bytes and answers them" {
+    provide { net.Sys } {
+        let l = listen(18231i32, false, 4) catch { e => fail e }
+        let c = accept(l) catch { e => fail e }
+        set_timeout(c, 10000i32) catch { e => fail e }
+        let buf: Vec<u8> = Vec.with_capacity(64u64)
+        for _ in 0u64..64u64 { buf.push(0u8) }
+        let n = read_into(c, mut buf.view_of_mut()) catch { e => fail e }
+        let all = buf.view_of()
+        let got = all[0u64..n.to_u64()]
+        write_all(c, got) catch { e => fail e }
+        close(c) catch { e => fail e }
+        close_listener(l) catch { e => fail e }
+        assert n == 5i64
+    }
+}
