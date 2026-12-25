@@ -1,0 +1,249 @@
+/// The arithmetic of Muse Glimmer's forward pass, as `MUSE-GLIMMER.md` specifies it.
+///
+/// Kept apart from the model so each piece can be checked against a value computed independently, which is
+/// what the tests at the bottom hold: those expected values were produced with numpy from the same inputs
+/// and the same formulas, before this code existed.
+///
+/// Everything here is `priv` until the forward pass calls it: a public function nothing reaches is a lint
+/// finding, and rightly so. It becomes the module's surface the moment `glimmer_forward` uses it.
+///
+/// The epsilon sits *inside* the root in every norm here — `1 / sqrt(mean(v^2) + eps)` — because that is
+/// what the model's own definition of the norm is, and it is the difference that decides whether a forward
+/// pass drifts.
+namespace glimmer
+
+/// `1 / sqrt(mean(v^2) + eps)`.
+priv fn inv_rms(v: [f32], eps: f32) -> f32 {
+    let sumsq: f32 = 0.0f32
+    for i in 0..v.len() {
+        sumsq = sumsq + v[i] * v[i]
+    }
+    1.0f32 / (sumsq / v.len().to_f32() + eps).sqrt()
+}
+
+/// A centred RMS norm: the stored weight is `w` and the factor applied is `1 + w`.
+///
+/// Callers pass the weight already centred (`centre_weight` does that once, at load), so this multiplies
+/// straight by it.
+priv fn rms_centered(v: [f32], w: [f32], eps: f32) -> Vec<f32> {
+    let inv = inv_rms(v, eps)
+    let out: Vec<f32> = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        out.push(v[i] * inv * w[i])
+    }
+    out
+}
+
+/// A weightless RMS norm, which is what the embedding row and every query and key head get.
+priv fn rms_weightless(v: [f32], eps: f32) -> Vec<f32> {
+    let inv = inv_rms(v, eps)
+    let out: Vec<f32> = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        out.push(v[i] * inv)
+    }
+    out
+}
+
+/// A stored BF16 norm weight turned into what a centred norm multiplies by: `1 + w`.
+priv fn centre_weight(w: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(w.len())
+    for i in 0..w.len() {
+        out.push(1.0f32 + w[i])
+    }
+    out
+}
+
+/// `base ** (-2i/dim)` for `i` in `0..dim/2`: the inverse frequencies of a rotate-half rotation.
+priv fn rope_inv_freq(dim: u64, base: f32) -> Vec<f32> needs { libm.Math } {
+    let out: Vec<f32> = Vec.with_capacity(dim / 2u64)
+    for i in 0..dim / 2u64 {
+        let exponent = -2.0f32 * i.to_f32() / dim.to_f32()
+        out.push(libm.Math.pow(base, exponent))
+    }
+    out
+}
+
+/// Rotate-half over one head row of `x`, in place: dim `i` pairs with `i + dim/2`, and
+/// `x_i' = x_i cos - x_j sin`, `x_j' = x_j cos + x_i sin` with the angle `pos * freqs[i]`.
+///
+/// `freqs` is `rope_inv_freq(dim, base)`, passed in so the transcendental calls happen once per head rather
+/// than once per value.
+priv fn rope_rotate(mut x: [f32], pos: u64, freqs: [f32]) needs { libm.Math } {
+    let half = x.len() / 2u64
+    let lo: Vec<f32> = Vec.with_capacity(half)
+    for i in 0..half {
+        lo.push(x[i])
+    }
+    for i in 0..half {
+        let angle = pos.to_f32() * freqs[i]
+        let c = libm.Math.cos(angle)
+        let s = libm.Math.sin(angle)
+        let a = lo[i]
+        let b = x[half + i]
+        x[i] = a * c - b * s
+        x[half + i] = b * c + a * s
+    }
+}
+
+/// Softmax in place, subtracting the maximum first so the exponentials cannot overflow.
+priv fn softmax(mut scores: [f32]) needs { libm.Math } {
+    let n = scores.len()
+    if n == 0u64 {
+        return
+    }
+    let hi: f32 = scores[0]
+    for i in 0..n {
+        if scores[i] > hi {
+            hi = scores[i]
+        }
+    }
+    let total: f32 = 0.0f32
+    for i in 0..n {
+        let e = libm.Math.exp(scores[i] - hi)
+        scores[i] = e
+        total = total + e
+    }
+    for i in 0..n {
+        scores[i] = scores[i] / total
+    }
+}
+
+/// `tanh`, from the one exponential the service offers.
+///
+/// `exp(2v)` reaches infinity above about 44 and the ratio would be NaN, so the saturated ends are taken
+/// directly: beyond |v| = 15 the true value differs from ±1 by less than an f32 can hold.
+priv fn tanh(v: f32) -> f32 needs { libm.Math } {
+    if v > 15.0f32 {
+        return 1.0f32
+    }
+    if v < -15.0f32 {
+        return -1.0f32
+    }
+    let t = libm.Math.exp(2.0f32 * v)
+    (t - 1.0f32) / (t + 1.0f32)
+}
+
+/// `1 / (1 + exp(-v))`.
+priv fn sigmoid(v: f32) -> f32 needs { libm.Math } {
+    1.0f32 / (1.0f32 + libm.Math.exp(-v))
+}
+
+/// The SwiGLU gate: `v / (1 + exp(-v))`, applied to the gate half before multiplying by the up half.
+priv fn silu(v: f32) -> f32 needs { libm.Math } {
+    v / (1.0f32 + libm.Math.exp(-v))
+}
+
+/// `cap * tanh(v * mult / cap)`, the head's softcap: the multiplier sits inside the tanh, the cap outside.
+priv fn softcap(v: f32, mult: f32, cap: f32) -> f32 needs { libm.Math } {
+    cap * tanh(v * mult / cap)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Tests. Every expected value was computed with numpy from these same inputs and the formulas in
+// `MUSE-GLIMMER.md`, before this file existed.
+// ------------------------------------------------------------------------------------------------
+
+priv fn close(a: f32, b: f32, tol: f32) -> bool {
+    if (a - b).abs() <= tol {
+        return true
+    }
+    // A relative rule as well, for values near zero where an absolute tolerance says nothing.
+    (a - b).abs() <= tol * b.abs()
+}
+
+priv fn four(a: f32, b: f32, c: f32, d: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(4u64)
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v.push(d)
+    v
+}
+
+priv fn eight(vals: [f32; 8]) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(8u64)
+    for i in 0..8u64 {
+        v.push(vals[i])
+    }
+    v
+}
+
+test "the centred and weightless RMS norms match the formula" {
+    let v = four(0.5f32, -1.5f32, 2.0f32, 0.25f32)
+    let w = four(0.1f32, 0.2f32, -0.3f32, 0.4f32)
+    let eps = 0.00001f32
+
+    // 1 / sqrt(mean + eps) = 0.7807177305221558
+    let inv = inv_rms(v, eps)
+    assert close(inv, 0.7807177305221558f32, 1.0e-7f32)
+
+    let centred = rms_centered(v, centre_weight(w), eps)
+    assert close(centred[0], 0.42939475178718567f32, 1.0e-6f32)
+    assert close(centred[1], -1.4052919149398804f32, 1.0e-6f32)
+    assert close(centred[2], 1.093004822731018f32, 1.0e-6f32)
+    assert close(centred[3], 0.2732512056827545f32, 1.0e-6f32)
+
+    let plain = rms_weightless(v, eps)
+    assert close(plain[0], 0.3903588652610779f32, 1.0e-6f32)
+    assert close(plain[1], -1.1710765361785889f32, 1.0e-6f32)
+    assert close(plain[2], 1.5614354610443115f32, 1.0e-6f32)
+    assert close(plain[3], 0.19517943263053894f32, 1.0e-6f32)
+}
+
+test "rotate-half matches the formula at position three" {
+    provide { libm.Sys, libm.Live, std.sys.Host } {
+        let x = eight([0.1f32, 0.2f32, 0.3f32, 0.4f32, -0.5f32, -0.6f32, -0.7f32, -0.8f32])
+        let freqs = rope_inv_freq(8u64, 500000.0f32)
+        // base ** (-2i/8) for i = 0..3 is 1, 0.037606, 0.0014142136, 5.31846e-05.
+        assert close(freqs[0], 1.0f32, 1.0e-6f32)
+        assert close(freqs[3], 0.0000531846f32, 1.0e-4f32)
+
+        rope_rotate(mut x.view_of_mut(), 3u64, freqs)
+        assert close(x[0], -0.028439253568649292f32, 1.0e-6f32)
+        assert close(x[1], 0.26627591252326965f32, 1.0e-6f32)
+        assert close(x[2], 0.3029671311378479f32, 1.0e-6f32)
+        assert close(x[3], 0.400127649307251f32, 1.0e-6f32)
+        assert close(x[4], 0.5091082453727722f32, 1.0e-6f32)
+        assert close(x[5], -0.5736699104309082f32, 1.0e-6f32)
+        assert close(x[6], -0.6987208724021912f32, 1.0e-6f32)
+        assert close(x[7], -0.7999361753463745f32, 1.0e-6f32)
+
+        // At position zero the angle is zero, so nothing may change.
+        let y = eight([1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32])
+        rope_rotate(mut y.view_of_mut(), 0u64, freqs)
+        for i in 0..8u64 {
+            assert close(y[i], (i + 1u64).to_f32(), 1.0e-6f32)
+        }
+    }
+}
+
+test "softmax, silu, sigmoid, tanh and the softcap match their formulas" {
+    provide { libm.Sys, libm.Live, std.sys.Host } {
+        let t: Vec<f32> = Vec.with_capacity(3u64)
+        t.push(1.0f32)
+        t.push(2.0f32)
+        t.push(3.0f32)
+        softmax(mut t.view_of_mut())
+        assert close(t[0], 0.09003057330846786f32, 1.0e-6f32)
+        assert close(t[1], 0.2447284609079361f32, 1.0e-6f32)
+        assert close(t[2], 0.6652409434318542f32, 1.0e-6f32)
+        assert close(t[0] + t[1] + t[2], 1.0f32, 1.0e-6f32)
+
+        assert close(silu(1.0f32), 0.7310585975646973f32, 1.0e-6f32)
+        assert close(silu(-1.0f32), -0.26894140243530273f32, 1.0e-6f32)
+        assert close(silu(0.5f32), 0.3112296760082245f32, 1.0e-6f32)
+
+        assert close(sigmoid(0.0f32), 0.5f32, 1.0e-7f32)
+        assert close(sigmoid(1.0f32), 0.7310585786300049f32, 1.0e-6f32)
+        assert close(sigmoid(-2.0f32), 0.11920292202211755f32, 1.0e-6f32)
+
+        // tanh from exp: 0.7615941559557649 at 1, and the saturated ends taken directly.
+        assert close(tanh(1.0f32), 0.7615941559557649f32, 1.0e-6f32)
+        assert close(tanh(-3.0f32), -0.9950547536867305f32, 1.0e-6f32)
+        assert close(tanh(30.0f32), 1.0f32, 1.0e-7f32)
+
+        assert close(softcap(5.0f32, 0.196116135f32, 20.0f32), 0.9797957539558411f32, 1.0e-6f32)
+        assert close(softcap(20.0f32, 0.196116135f32, 20.0f32), 3.872798442840576f32, 1.0e-6f32)
+        assert close(softcap(100.0f32, 0.196116135f32, 20.0f32), 15.0663423538208f32, 1.0e-6f32)
+    }
+}
