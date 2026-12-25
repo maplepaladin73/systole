@@ -36,6 +36,7 @@ Package {
             "bi_arch_targets_device",
             "bi_kv_put",
             "bi_kv_attn",
+            "bi_gemv_nvfp4_l4",
         ]
         linux: Link {
             c_sources: ["shim.c"]

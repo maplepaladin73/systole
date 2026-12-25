@@ -793,6 +793,79 @@ static const char * BI_KERNEL_SRC =
     "    m = mn;\n"
     "  }\n"
     "  out[b * KVC_DIM + d] = (l > 0.0f) ? (a / l) : 0.0f;\n"
+    "}\n"
+
+    "// Four lanes at once: the same weights, four activation vectors, so one pass over 17.1 GB of codes\n"
+    "// answers four sequences instead of one. Decode is bound by reading the weights, not by arithmetic,\n"
+    "// which is why batching lanes is nearly free: this kernel reads exactly the bytes the single-lane one\n"
+    "// reads and does four times the multiply-accumulate for them.\n"
+    "//\n"
+    "// `x` is `cols` positions of four floats, interleaved by lane ([position][lane]), and `y` is the same\n"
+    "// shape, so a lane's vector is one float4 the whole way through and the shuffle reductions are four\n"
+    "// wide instead of one.\n"
+    "#define NV4L_TILE 2048\n"
+    "\n"
+    "extern \"C\" __global__ void gemv_nvfp4_l4(const u8 * __restrict__ codes,\n"
+    "                                        const u8 * __restrict__ scales,\n"
+    "                                        const float * __restrict__ x, float * __restrict__ y,\n"
+    "                                        int rows, int cols, float ts) {\n"
+    "  __shared__ float tab_store[16];\n"
+    "  float * tab = tab_store;\n"
+    "  if (threadIdx.x < 16) {\n"
+    "    int nib = (int) threadIdx.x;\n"
+    "    float mag = e2m1_magnitude(nib & 7);\n"
+    "    tab[nib] = (nib & 8) ? -mag : mag;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  const int warps = blockDim.x >> 5;\n"
+    "  const int groups = cols >> 4;\n"
+    "  const int r = blockIdx.x * warps + warp;\n"
+    "  const bool active = r < rows;\n"
+    "  const int rr = active ? r : 0;\n"
+    "  const u8 * row = codes + (long long) rr * (cols >> 1);\n"
+    "  const u8 * srow = scales + (long long) rr * groups;\n"
+    "  const float4 * xv = (const float4 *) x;\n"
+    "  float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n"
+    "  // The activations are read straight through the cache rather than staged in shared memory. Four\n"
+    "  // lanes make the shared tile four times as wide, and it was the shared bandwidth -- not the\n"
+    "  // weights -- that set the pace: measured 4.56 passes of a single-lane pass. The vector is 320 KB\n"
+    "  // for the widest tensor and every block reads the same one, so it lives in L2.\n"
+    "  if (active) {\n"
+    "    for (int g = lane; g < groups; g += 32) {\n"
+    "      const u32 * cg = (const u32 *) (row + ((long long) g << 3));\n"
+    "      const float4 * xb = xv + (g << 4);\n"
+    "      float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n"
+    "      #pragma unroll\n"
+    "      for (int i = 0; i < 8; ++i) {\n"
+    "        u32 w = cg[i >> 2];\n"
+    "        u8 byte = (u8) ((w >> ((i & 3) << 3)) & 0xffu);\n"
+    "        const float a0 = tab[byte & 0x0fu];\n"
+    "        const float a1 = tab[byte >> 4];\n"
+    "        const float4 v0 = __ldg(xb + 2 * i);\n"
+    "        const float4 v1 = __ldg(xb + 2 * i + 1);\n"
+    "        s.x += a0 * v0.x + a1 * v1.x;\n"
+    "        s.y += a0 * v0.y + a1 * v1.y;\n"
+    "        s.z += a0 * v0.z + a1 * v1.z;\n"
+    "        s.w += a0 * v0.w + a1 * v1.w;\n"
+    "      }\n"
+    "      const float sc = ue4m3(srow[g]) * ts;\n"
+    "      acc.x += sc * s.x;\n"
+    "      acc.y += sc * s.y;\n"
+    "      acc.z += sc * s.z;\n"
+    "      acc.w += sc * s.w;\n"
+    "    }\n"
+    "  }\n"
+    "  for (int off = 16; off > 0; off >>= 1) {\n"
+    "    acc.x += __shfl_down_sync(0xffffffffu, acc.x, off);\n"
+    "    acc.y += __shfl_down_sync(0xffffffffu, acc.y, off);\n"
+    "    acc.z += __shfl_down_sync(0xffffffffu, acc.z, off);\n"
+    "    acc.w += __shfl_down_sync(0xffffffffu, acc.w, off);\n"
+    "  }\n"
+    "  if (active && lane == 0) {\n"
+    "    *(float4 *) (y + (long long) r * 4) = acc;\n"
+    "  }\n"
     "}\n";
 
 static int32_t g_kernel_state = 0;   // 0 = not tried, 1 = ready, negative = the failure
@@ -804,6 +877,7 @@ static void * g_kernel_read = 0;
 static void * g_kernel_kv_put = 0;
 static void * g_kernel_kv_partial = 0;
 static void * g_kernel_kv_combine = 0;
+static void * g_kernel_gemv_nv4_l4 = 0;
 // Which `--gpu-architecture` the kernel was actually compiled for, so a caller can print it and see
 // at a glance whether the seed ran native or through JIT.
 static char g_kernel_arch[32] = {0};
@@ -847,6 +921,8 @@ static int32_t bi_kernels_init(void) {
     bi_fn_nvcompile nv_compile = (bi_fn_nvcompile) dlsym(rtc, "nvrtcCompileProgram");
     bi_fn_nvsize nv_ptx_size = (bi_fn_nvsize) dlsym(rtc, "nvrtcGetPTXSize");
     bi_fn_nvget nv_ptx = (bi_fn_nvget) dlsym(rtc, "nvrtcGetPTX");
+    bi_fn_nvsize nv_log_size = (bi_fn_nvsize) dlsym(rtc, "nvrtcGetProgramLogSize");
+    bi_fn_nvget nv_log = (bi_fn_nvget) dlsym(rtc, "nvrtcGetProgramLog");
     bi_fn_cuinit cu_init = (bi_fn_cuinit) dlsym(drv, "cuInit");
     bi_fn_cudev cu_dev = (bi_fn_cudev) dlsym(drv, "cuDeviceGet");
     bi_fn_cupctx cu_primary = (bi_fn_cupctx) dlsym(drv, "cuDevicePrimaryCtxRetain");
@@ -900,6 +976,21 @@ static int32_t bi_kernels_init(void) {
             chosen = attempts[i];
             break;
         }
+        // A kernel that will not compile is a mistake in the source above, and the compiler's own
+        // words are the only useful account of it.
+        if (nv_log_size != 0 && nv_log != 0) {
+            bi_size_t log_bytes = 0;
+            if (nv_log_size(prog, &log_bytes) == 0 && log_bytes > 1) {
+                char * text = (char *) malloc((size_t) log_bytes + 1);
+                if (text != 0) {
+                    if (nv_log(prog, text) == 0) {
+                        text[log_bytes] = 0;
+                        fprintf(stderr, "nvrtc (%s):\n%s\n", attempts[i], text);
+                    }
+                    free(text);
+                }
+            }
+        }
     }
     if (chosen == 0) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
@@ -942,10 +1033,12 @@ static int32_t bi_kernels_init(void) {
     void * fn_kv_put = 0;
     void * fn_kv_partial = 0;
     void * fn_kv_combine = 0;
+    void * fn_gemv_nv4_l4 = 0;
     if (cu_fn(&fn, mod, "dequant_q8_0") != 0 || cu_fn(&fn_gemv, mod, "gemv_q8_0") != 0
         || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0 || cu_fn(&fn_read, mod, "read_bench") != 0
         || cu_fn(&fn_kv_put, mod, "kv_put") != 0 || cu_fn(&fn_kv_partial, mod, "kv_attn_partial") != 0
-        || cu_fn(&fn_kv_combine, mod, "kv_attn_combine") != 0) {
+        || cu_fn(&fn_kv_combine, mod, "kv_attn_combine") != 0
+        || cu_fn(&fn_gemv_nv4_l4, mod, "gemv_nvfp4_l4") != 0) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
         return g_kernel_state;
     }
@@ -957,6 +1050,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_kv_put = fn_kv_put;
     g_kernel_kv_partial = fn_kv_partial;
     g_kernel_kv_combine = fn_kv_combine;
+    g_kernel_gemv_nv4_l4 = fn_gemv_nv4_l4;
     g_kernel_state = 1;
     return 0;
 }
@@ -1048,6 +1142,11 @@ int32_t bi_dequant_q8_0(int64_t dst, int64_t dst_block, int64_t src, int64_t src
 
 // The activation tile the NVFP4 GEMV walks `x` in, in floats. Must match NV4_TILE in the kernel source.
 #define NV4_TILE 4096
+
+// The activation tile the four-lane GEMV walks in, in positions. Must match NV4L_TILE in the kernel
+// source: a mismatch would launch with too little shared memory and fail the launch rather than the
+// arithmetic, which is the better of the two failures but still a failure.
+#define BI_L4_TILE 2048
 
 // KV heads, matching KVC_KVHEADS in the kernel source. The launch grid's second dimension is this
 // many blocks, one a KV head, so the number is not a literal at the launch site.
@@ -1567,6 +1666,64 @@ int32_t bi_kv_attn(int64_t cells, int64_t scales, int64_t q, int64_t part, int64
     rc = launch(g_kernel_kv_combine, 32, 1, 1, 128, 1, 1, 0, (void *) stream(), cargs, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// Four lanes through one pass: `x` is `cols * 4` floats interleaved by lane, `y` is `rows * 4`.
+int32_t bi_gemv_nvfp4_l4(int64_t dst, int64_t codes, int64_t scales, int64_t x, int64_t rows,
+                         int64_t cols, int64_t ts_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_dst = resolve(dst);
+    bi_slot * s_codes = resolve(codes);
+    bi_slot * s_scales = resolve(scales);
+    bi_slot * s_x = resolve(x);
+    if (s_dst == 0 || s_codes == 0 || s_scales == 0 || s_x == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (rows <= 0 || cols <= 0 || cols % 16 != 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t groups = cols / 16;
+    if (s_codes->bytes < (bi_size_t) (rows * (cols / 2)) ||
+        s_scales->bytes < (bi_size_t) (rows * groups)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_x->bytes < (bi_size_t) (cols * 4 * 4) || s_dst->bytes < (bi_size_t) (rows * 4 * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int64_t codes_addr = s_codes->address;
+    int64_t scales_addr = s_scales->address;
+    int64_t x_addr = s_x->address;
+    int64_t y_addr = s_dst->address;
+    int i_cols = (int) cols;
+    float ts;
+    memcpy(&ts, &ts_bits, sizeof(float));
+    unsigned warps = 16;                 // sixteen rows a block, as the single-lane kernel
+    unsigned threads = warps * 32;
+    unsigned smem = 0;
+    const int64_t chunk_rows = (int64_t) (MAX_GRID * warps);
+    int64_t done = 0;
+    while (done < rows) {
+        int64_t left = rows - done;
+        int chunk = (int) (left < chunk_rows ? left : chunk_rows);
+        int64_t c_addr = codes_addr + done * (cols / 2);
+        int64_t s_addr = scales_addr + done * groups;
+        int64_t y_at = y_addr + done * 16;
+        void * args[] = {&c_addr, &s_addr, &x_addr, &y_at, &chunk, &i_cols, &ts};
+        unsigned grid = ((unsigned) chunk + warps - 1) / warps;
+        int rc = launch(g_kernel_gemv_nv4_l4, grid, 1, 1, threads, 1, 1, smem, (void *) stream(), args, 0);
+        if (rc != 0) {
+            return BI_ERR_KERNEL_LAUNCH;
+        }
+        done = done + chunk;
     }
     return 0;
 }

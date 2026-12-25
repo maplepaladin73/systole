@@ -100,6 +100,10 @@ pub service Gpu {
     /// need 78 KB and the ceiling is 48 KB, and a launch that failed for that reason would be worse
     /// than reading through the card's L2.
     fn gemv_nvfp4(dst: Buffer, codes: Buffer, scales: Buffer, x: Buffer, rows: u64, cols: u64, ts: f32) fails { Error }
+    /// `y[rows] = dequant(codes, scales) * x[cols]` for four lanes at once: `x` holds `cols` positions
+    /// of four interleaved floats and `y` is `rows` positions of four. One pass over the weights serves
+    /// four sequences, which is what makes batching lanes nearly free on a bandwidth-bound decode.
+    fn gemv_nvfp4_l4(dst: Buffer, codes: Buffer, scales: Buffer, x: Buffer, rows: u64, cols: u64, ts: f32) fails { Error }
     /// Stores one position's two keys and two values as int8 cells with a scale a head and a part.
     /// `kv` holds 2 x 128 keys then 2 x 128 values; the slot written is `pos % cap`, so a windowed
     /// layer's ring wraps without the caller tracking it. Cells are `cap * 512` bytes, scales
@@ -335,6 +339,32 @@ pub layer Live: Gpu needs { Sys } {
             fail Error.KernelLaunchFailed { code: rc }
         }
         fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn gemv_nvfp4_l4(dst: Buffer, codes: Buffer, scales: Buffer, x: Buffer, rows: u64, cols: u64, ts: f32) fails { Error } {
+        if cols % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 16u64 }
+        }
+        let codes_need = rows * (cols / 2u64)
+        if codes_need > codes.bytes {
+            fail Error.SizeMismatch { expected: codes_need, actual: codes.bytes }
+        }
+        let scales_need = rows * (cols / 16u64)
+        if scales_need > scales.bytes {
+            fail Error.SizeMismatch { expected: scales_need, actual: scales.bytes }
+        }
+        if cols * 16u64 > x.bytes {
+            fail Error.SizeMismatch { expected: cols * 16u64, actual: x.bytes }
+        }
+        if rows * 16u64 > dst.bytes {
+            fail Error.SizeMismatch { expected: rows * 16u64, actual: dst.bytes }
+        }
+        let rc = Sys.bi_gemv_nvfp4_l4(dst.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(),
+            x.handle.to_i64(), rows.to_i64(), cols.to_i64(), ts.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
 
     fn kv_put(cells: Buffer, scales: Buffer, kv: Buffer, pos: u64, cap: u64) fails { Error } {
