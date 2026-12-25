@@ -139,6 +139,12 @@ pub fn forward(
     if tokens.len() == 0u64 {
         fail LoadError.NoTokens
     }
+    let elem = elem_new() catch {
+        failure => {
+            fail failure
+        }
+    }
+    let on_card = dev.ready
     let freqs = rope_inv_freq(HEAD_DIM, ROPE_BASE)
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
     let qd = Q_ROWS
@@ -160,7 +166,11 @@ pub fn forward(
 
         for l in 0..N_LAYER {
             let an = load_norm(p, g, layer_offset(l, F_ATTN_NORM), EMBED)?
-            let a = rms_centered(x, an, RMS_EPS)
+            let a = if on_card {
+                norm_on_card(elem, x.view_of(), an.view_of(), RMS_EPS)?
+            } else {
+                rms_centered(x.view_of(), an.view_of(), RMS_EPS)
+            }
                         let t_card = std.sys.Clock.now()
             let qg = product_layer(dev, p, g, l, F_ATTN_QGKV, a)?
             card_ns = card_ns + (std.sys.Clock.now() - t_card)
@@ -236,28 +246,45 @@ pub fn forward(
             let o = product_layer(dev, p, g, l, F_ATTN_OUTPUT, attn)?
             card_ns = card_ns + (std.sys.Clock.now() - t_card)
             let pan = load_norm(p, g, layer_offset(l, F_POST_ATTENTION_NORM), EMBED)?
-            let add_attn = rms_centered(o, pan, POST_EPS)
+            let add_attn = if on_card {
+                norm_on_card(elem, o.view_of(), pan.view_of(), POST_EPS)?
+            } else {
+                rms_centered(o.view_of(), pan.view_of(), POST_EPS)
+            }
             for i in 0..EMBED {
                 x[i] = x[i] + add_attn[i]
             }
 
             let fnorm = load_norm(p, g, layer_offset(l, F_FFN_NORM), EMBED)?
-            let m = rms_centered(x, fnorm, RMS_EPS)
+            let m = if on_card {
+                norm_on_card(elem, x.view_of(), fnorm.view_of(), RMS_EPS)?
+            } else {
+                rms_centered(x.view_of(), fnorm.view_of(), RMS_EPS)
+            }
                         let t_card = std.sys.Clock.now()
             let gu = product_layer(dev, p, g, l, F_FFN_GATE, m)?
             card_ns = card_ns + (std.sys.Clock.now() - t_card)
                         let t_card = std.sys.Clock.now()
             let uu = product_layer(dev, p, g, l, F_FFN_UP, m)?
             card_ns = card_ns + (std.sys.Clock.now() - t_card)
-            let s: Vec<f32> = Vec.with_capacity(FFN)
-            for i in 0..FFN {
-                s.push(silu(gu[i]) * uu[i])
+            let s = if on_card {
+                silu_on_card(elem, gu.view_of(), uu.view_of())?
+            } else {
+                let hosted: Vec<f32> = Vec.with_capacity(FFN)
+                for i in 0..FFN {
+                    hosted.push(silu(gu[i]) * uu[i])
+                }
+                hosted
             }
                         let t_card = std.sys.Clock.now()
             let mlp = product_layer(dev, p, g, l, F_FFN_DOWN, s)?
             card_ns = card_ns + (std.sys.Clock.now() - t_card)
             let pfn = load_norm(p, g, layer_offset(l, F_POST_FFW_NORM), EMBED)?
-            let add = rms_centered(mlp, pfn, POST_EPS)
+            let add = if on_card {
+                norm_on_card(elem, mlp.view_of(), pfn.view_of(), POST_EPS)?
+            } else {
+                rms_centered(mlp.view_of(), pfn.view_of(), POST_EPS)
+            }
             for i in 0..EMBED {
                 x[i] = x[i] + add[i]
             }
@@ -289,6 +316,49 @@ pub fn forward(
         }
     }
     logits
+}
+
+/// The three buffers the card-side elementwise path needs: a vector to read, a weight to read, a vector
+/// to write. Sized for the widest thing that goes through them, the ffn's 19968 values.
+pub struct Elem {
+    pub src: cuda.Buffer
+    pub w: cuda.Buffer
+    pub dst: cuda.Buffer
+}
+
+pub fn elem_new() -> Elem needs { cuda.Gpu } fails { cuda.Error } {
+    Elem {
+        src: cuda.Gpu.alloc(FFN * 4u64)?,
+        w: cuda.Gpu.alloc(FFN * 4u64)?,
+        dst: cuda.Gpu.alloc(FFN * 4u64)?,
+    }
+}
+
+/// `rms_centered`/`rms_weightless` with the arithmetic on the card.
+///
+/// The vector is 26 KB and the norm weight the same, so the round trip is microseconds of PCIe against
+/// milliseconds of one-core arithmetic: 42.5 ms a token of this on the host is what kept the engine at 16
+/// tokens a second while the products only wanted 18.8.
+priv fn norm_on_card(s: Elem, src: [f32], w: [f32], eps: f32) -> Vec<f32> needs { cuda.Gpu } fails { cuda.Error } {
+    // Ranged copies: the scratch is sized for the widest vector the model has, so an exact-size upload
+    // would refuse a 6656-value norm into a 19968-value buffer.
+    cuda.Gpu.upload_at(s.src, 0u64, src)?
+    cuda.Gpu.upload_at(s.w, 0u64, w)?
+    cuda.Gpu.elem_norm(s.dst, s.src, s.w, src.len(), eps)?
+    let out = blood_inference.zeros(src.len())
+    cuda.Gpu.download_at(mut out.view_of_mut(), 0u64, s.dst, 0u64, src.len())?
+    out
+}
+
+/// `silu(g) * u` on the card, the same trade: 238 KB up and 78 back against a million multiplications on
+/// one core.
+priv fn silu_on_card(s: Elem, g: [f32], u: [f32]) -> Vec<f32> needs { cuda.Gpu } fails { cuda.Error } {
+    cuda.Gpu.upload_at(s.src, 0u64, g)?
+    cuda.Gpu.upload_at(s.w, 0u64, u)?
+    cuda.Gpu.elem_silu(s.dst, s.src, s.w, g.len())?
+    let out = blood_inference.zeros(g.len())
+    cuda.Gpu.download_at(mut out.view_of_mut(), 0u64, s.dst, 0u64, g.len())?
+    out
 }
 
 /// The RMS of a vector: one column of the parity table.
