@@ -100,6 +100,15 @@ pub service Gpu {
     /// need 78 KB and the ceiling is 48 KB, and a launch that failed for that reason would be worse
     /// than reading through the card's L2.
     fn gemv_nvfp4(dst: Buffer, codes: Buffer, scales: Buffer, x: Buffer, rows: u64, cols: u64, ts: f32) fails { Error }
+    /// Stores one position's two keys and two values as int8 cells with a scale a head and a part.
+    /// `kv` holds 2 x 128 keys then 2 x 128 values; the slot written is `pos % cap`, so a windowed
+    /// layer's ring wraps without the caller tracking it. Cells are `cap * 512` bytes, scales
+    /// `cap * 16`.
+    fn kv_put(cells: Buffer, scales: Buffer, kv: Buffer, pos: u64, cap: u64) fails { Error }
+    /// Attention over `npos` positions of one layer's cache: `q` is 32 heads of 128 values in, `out`
+    /// the same shape out, and `part` the scratch the position groups fold through, `32 * groups * 130`
+    /// floats. A windowed layer reads only the newest `cap` positions of its ring.
+    fn kv_attn(cells: Buffer, scales: Buffer, q: Buffer, part: Buffer, out: Buffer, npos: u64, cap: u64, groups: u64, windowed: bool) fails { Error }
     /// Reads `bytes` of `src` once, discarding the result. Exists so a bandwidth number can be
     /// compared against what the card streams with no arithmetic at all.
     fn read_bench(dst: Buffer, src: Buffer, bytes: u64) fails { Error }
@@ -326,6 +335,52 @@ pub layer Live: Gpu needs { Sys } {
             fail Error.KernelLaunchFailed { code: rc }
         }
         fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn kv_put(cells: Buffer, scales: Buffer, kv: Buffer, pos: u64, cap: u64) fails { Error } {
+        if kv.bytes < 512u64 * 4u64 {
+            fail Error.SizeMismatch { expected: 512u64 * 4u64, actual: kv.bytes }
+        }
+        if cells.bytes < cap * 512u64 {
+            fail Error.SizeMismatch { expected: cap * 512u64, actual: cells.bytes }
+        }
+        if scales.bytes < cap * 16u64 {
+            fail Error.SizeMismatch { expected: cap * 16u64, actual: scales.bytes }
+        }
+        let rc = Sys.bi_kv_put(cells.handle.to_i64(), scales.handle.to_i64(), kv.handle.to_i64(),
+            pos.to_i64(), cap.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn kv_attn(cells: Buffer, scales: Buffer, q: Buffer, part: Buffer, out: Buffer, npos: u64, cap: u64, groups: u64, windowed: bool) fails { Error } {
+        let need = 32u64 * 128u64 * 4u64
+        if q.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: q.bytes }
+        }
+        if out.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: out.bytes }
+        }
+        let part_need = 32u64 * groups * 130u64 * 4u64
+        if part.bytes < part_need {
+            fail Error.SizeMismatch { expected: part_need, actual: part.bytes }
+        }
+        if cells.bytes < cap * 512u64 {
+            fail Error.SizeMismatch { expected: cap * 512u64, actual: cells.bytes }
+        }
+        if scales.bytes < cap * 16u64 {
+            fail Error.SizeMismatch { expected: cap * 16u64, actual: scales.bytes }
+        }
+        let flag = if windowed { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_attn(cells.handle.to_i64(), scales.handle.to_i64(), q.handle.to_i64(),
+            part.handle.to_i64(), out.handle.to_i64(), npos.to_i64(), cap.to_i64(), groups.to_i64(),
+            flag)
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
 
     fn read_bench(dst: Buffer, src: Buffer, bytes: u64) fails { Error } {

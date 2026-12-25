@@ -1,0 +1,296 @@
+/// The keys and values on the card: int8 cells with a scale a head and a part.
+///
+/// fp16 keys and values are 1 KiB a position a layer, and four lanes of 262144 positions need 13.6 GB
+/// of them for the thirteen global layers alone — 31.3 GB beside 17.1 GB of weights, on a 32.6 GB
+/// card. int8 is 512 bytes a position, 7.3 GB for four lanes, and fits. That is why this is not an
+/// optimisation to add after the engine works: it is the precondition of the target context.
+///
+/// The window layers keep a ring of `KV_RING` positions rather than the context, which is 82 MB a
+/// lane for all thirty-nine of them, and the global layers keep the whole thing.
+namespace glimmer
+
+/// Positions a position group covers. One layer's attention is split into groups of this many so it
+/// is hundreds of blocks rather than eight: at 262144 positions a layer has sixteen.
+pub const KV_GROUP: u64 = 16_384
+
+/// The most positions a global layer holds: the finish line's context, 4 lanes of 262144.
+pub const KV_CONTEXT: u64 = 262_144
+
+/// The ring a window layer keeps: two windows of headroom, so a wrap never lands where a position
+/// inside the window is still needed.
+pub const KV_RING: u64 = 4096
+
+/// One layer's cache, in one lane.
+@derive(Copy)
+pub struct KvLayer {
+    pub cells: cuda.Buffer
+    pub scales: cuda.Buffer
+    /// Positions the layer holds: the context for a global layer, the ring for a windowed one.
+    pub cap: u64
+    /// Position groups the attention splits into, `ceil(cap / KV_GROUP)`.
+    pub groups: u64
+    pub windowed: bool
+}
+
+/// One lane's fifty-two layers, and how many positions have been written to them.
+pub struct KvLane {
+    pub layers: Vec<KvLayer>
+    pub seen: u64
+}
+
+/// Every lane's cache, and the scratch one attention pass needs.
+pub struct KvCache {
+    pub lanes: Vec<KvLane>
+    /// 32 heads of 128 values: the queries going up.
+    pub q: cuda.Buffer
+    /// The same shape coming back.
+    pub out: cuda.Buffer
+    /// The group partials, `32 * groups * 130` floats.
+    pub part: cuda.Buffer
+    /// One position's keys and values, 512 floats, going up.
+    pub kv: cuda.Buffer
+    /// Positions a group covers, so the caller does not carry the constant.
+    pub group: u64
+}
+
+/// Bytes one layer of one lane takes.
+pub fn kv_layer_bytes(cap: u64) -> u64 {
+    cap * 512u64 + cap * 16u64
+}
+
+/// A cache for `lanes` lanes, every global layer at `cap_global` and every window layer at `cap_window`.
+pub fn kv_new_sized(
+    lanes: u64,
+    cap_global: u64,
+    cap_window: u64,
+    group: u64,
+) -> KvCache needs { cuda.Gpu } fails { cuda.Error } {
+    let cache = KvCache {
+        lanes: Vec.with_capacity(lanes),
+        q: cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+        out: cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+        part: cuda.Gpu.alloc(32u64 * ((cap_global + group - 1u64) / group) * 130u64 * 4u64)?,
+        kv: cuda.Gpu.alloc(512u64 * 4u64)?,
+        group: group,
+    }
+    for _ in 0..lanes {
+        let layers: Vec<KvLayer> = Vec.with_capacity(N_LAYER)
+        for l in 0..N_LAYER {
+            let windowed = is_window(l)
+            let cap = if windowed { cap_window } else { cap_global }
+            layers.push(KvLayer {
+                cells: cuda.Gpu.alloc(kv_layer_bytes(cap))?,
+                scales: cuda.Gpu.alloc(cap * 16u64)?,
+                cap: cap,
+                groups: (cap + group - 1u64) / group,
+                windowed: windowed,
+            })
+        }
+        cache.lanes.push(KvLane { layers: layers, seen: 0u64 })
+    }
+    cache
+}
+
+/// The cache the finish line asks for: four lanes of 262144 positions.
+pub fn kv_new(lanes: u64) -> KvCache needs { cuda.Gpu } fails { cuda.Error } {
+    kv_new_sized(lanes, KV_CONTEXT, KV_RING, KV_GROUP)
+}
+
+/// Bytes the whole cache holds, so a budget can be printed rather than guessed.
+pub fn kv_bytes(c: KvCache) -> u64 {
+    let total: u64 = 0u64
+    for lane in 0..c.lanes.len() {
+        for l in 0..N_LAYER {
+            total = total + kv_layer_bytes(c.lanes[lane].layers[l].cap)
+        }
+    }
+    total
+}
+
+/// Writes one position's keys and values: `k` is `N_HEAD_KV` heads of `HEAD_DIM`, then `v` the same.
+pub fn kv_write(
+    c: KvCache,
+    lane: u64,
+    layer: u64,
+    pos: u64,
+    k: [f32],
+    v: [f32],
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if k.len() != KV_ROWS || v.len() != KV_ROWS {
+        fail KvError.BadShape
+    }
+    let both: Vec<f32> = Vec.with_capacity(512u64)
+    for i in 0..KV_ROWS {
+        both.push(k[i])
+    }
+    for i in 0..KV_ROWS {
+        both.push(v[i])
+    }
+    let l = c.lanes[lane].layers[layer]
+    cuda.Gpu.upload(c.kv, both.view_of())?
+    cuda.Gpu.kv_put(l.cells, l.scales, c.kv, pos, l.cap)?
+}
+
+/// Attention over `npos` positions of one layer: the weighted values, `N_HEAD` heads of `HEAD_DIM`.
+pub fn kv_attend(
+    c: KvCache,
+    lane: u64,
+    layer: u64,
+    q: [f32],
+    npos: u64,
+) -> Vec<f32> needs { cuda.Gpu } fails { cuda.Error } {
+    let l = c.lanes[lane].layers[layer]
+    cuda.Gpu.upload(c.q, q)?
+    cuda.Gpu.kv_attn(l.cells, l.scales, c.q, c.part, c.out, npos, l.cap, l.groups, l.windowed)?
+    let got = blood_inference.zeros(32u64 * 128u64)
+    cuda.Gpu.download(c.out, mut got.view_of_mut())?
+    got
+}
+
+/// Things the cache refuses before touching the card.
+@derive(Copy)
+pub enum KvError {
+    /// A key or value vector was not `N_HEAD_KV * HEAD_DIM` long.
+    BadShape,
+}
+
+// ------------------------------------------------------------------------------------------------
+// Tests. The reference here dequantises the same cells the kernel quantises, so agreement is a test
+// of the layout, the split over position groups and the ring arithmetic rather than of the rounding:
+// a mismatch of one position, one head or one group shows up as an error of order one.
+// ------------------------------------------------------------------------------------------------
+
+/// `v` quantised the way `kv_put` quantises a head: `absmax / 127` a scale, the cell's value back.
+priv fn quantised(v: [f32]) -> Vec<f32> {
+    let hi: f32 = 0.0f32
+    for i in 0..v.len() {
+        if v[i].abs() > hi {
+            hi = v[i].abs()
+        }
+    }
+    let s = hi / 127.0f32
+    let inv = if s > 0.0f32 { 1.0f32 / s } else { 0.0f32 }
+    let out: Vec<f32> = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        let cell = (v[i] * inv).round()
+        out.push(cell * s)
+    }
+    out
+}
+
+/// A deterministic value in a small range, so a position and a channel are told apart.
+priv fn probe(pos: u64, i: u64) -> f32 {
+    let n = (i * 37u64 + pos * 11u64 + 5u64) % 61u64
+    n.to_f32() - 30.0f32
+}
+
+test "the int8 cache matches a float reference, split and ring included" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
+        let group = 64u64
+        // Small on purpose: 256 positions a global layer, a 64-position ring, four groups, so the
+        // split, an empty group's edge and the wrap all happen inside a few megabytes.
+        let cache = kv_new_sized(1u64, 256u64, 64u64, group)?
+        let total = 100u64
+        let q: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+        for i in 0..32u64 * 128u64 {
+            // Small enough that the softmax stays smooth: a saturated one would make this a test of
+            // whether an argmax happened to flip rather than of the layout.
+            q.push(((i * 5u64 % 37u64).to_f32() - 18.0f32) / 500.0f32)
+        }
+
+        // The same positions into a global layer (3) and a windowed one (0).
+        for pos in 0..total {
+            let k: Vec<f32> = Vec.with_capacity(KV_ROWS)
+            let v: Vec<f32> = Vec.with_capacity(KV_ROWS)
+            for i in 0..KV_ROWS {
+                k.push(probe(pos, i))
+                v.push(probe(pos + 1000u64, i))
+            }
+            kv_write(cache, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(cache, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+        }
+
+        // One position on its own first: the output must be that position's values exactly, which
+        // separates a wrong cell layout from a wrong softmax without needing a reference at all.
+        let one = kv_attend(cache, 0u64, 3u64, q.view_of(), 1u64)?
+        let kraw0: Vec<f32> = Vec.with_capacity(128u64)
+        let vraw0: Vec<f32> = Vec.with_capacity(128u64)
+        for d in 0..128u64 {
+            kraw0.push(probe(0u64, d))
+            vraw0.push(probe(1000u64, d))
+        }
+        let kd0 = quantised(kraw0.view_of())
+        let vd0 = quantised(vraw0.view_of())
+        let want_score: f32 = 0.0f32
+        for d in 0..128u64 {
+            want_score = want_score + q[d] * kd0[d]
+        }
+        let parts = blood_inference.zeros(32u64 * cache.lanes[0u64].layers[3u64].groups * 130u64)
+        cuda.Gpu.download(cache.part, mut parts.view_of_mut())?
+        // The partial carries the position's score as its max and one as its denominator, so this
+        // also checks that a score is the full 128-value dot and not a fraction of one.
+        assert (parts[0] - want_score).abs() < 1.0e-4f32
+        assert (parts[1] - 1.0f32).abs() < 1.0e-5f32
+        for d in 0..128u64 {
+            assert (one[d] - vd0[d]).abs() < 1.0e-5f32
+        }
+
+        let global = kv_attend(cache, 0u64, 3u64, q.view_of(), total)?
+        let windowed = kv_attend(cache, 0u64, 0u64, q.view_of(), total)?
+
+        let wrong: u64 = 0u64
+        for which in 0..2u64 {
+            // A windowed layer reads only its newest sixty-four positions.
+            let lo = if which == 0u64 { 0u64 } else { total - 64u64 }
+            let got = if which == 0u64 { global.view_of() } else { windowed.view_of() }
+            for h in 0..32u64 {
+                let kvh = h / 16u64
+                let scores: Vec<f32> = Vec.with_capacity(total - lo)
+                let vals: Vec<Vec<f32>> = Vec.with_capacity(total - lo)
+                for pos in lo..total {
+                    let kraw: Vec<f32> = Vec.with_capacity(128u64)
+                    let vraw: Vec<f32> = Vec.with_capacity(128u64)
+                    for d in 0..128u64 {
+                        kraw.push(probe(pos, kvh * 128u64 + d))
+                        vraw.push(probe(pos + 1000u64, kvh * 128u64 + d))
+                    }
+                    let kd = quantised(kraw.view_of())
+                    let vd = quantised(vraw.view_of())
+                    let dot: f32 = 0.0f32
+                    for d in 0..128u64 {
+                        dot = dot + q[h * 128u64 + d] * kd[d]
+                    }
+                    scores.push(dot)
+                    vals.push(vd)
+                }
+                let hi: f32 = scores[0]
+                for i in 0..scores.len() {
+                    if scores[i] > hi {
+                        hi = scores[i]
+                    }
+                }
+                let sum: f32 = 0.0f32
+                for i in 0..scores.len() {
+                    scores[i] = (scores[i] - hi).exp()
+                    sum = sum + scores[i]
+                }
+                for i in 0..scores.len() {
+                    scores[i] = scores[i] / sum
+                }
+                for d in 0..128u64 {
+                    let acc: f32 = 0.0f32
+                    for i in 0..scores.len() {
+                        acc = acc + scores[i] * vals[i][d]
+                    }
+                    let have = got[h * 128u64 + d]
+                    let slack = if acc.abs() > 0.5f32 { acc.abs() * 1.0e-4f32 } else { 1.0e-4f32 }
+                    if (have - acc).abs() > slack {
+                        wrong = wrong + 1u64
+                    }
+                }
+            }
+        }
+        std.sys.Stdio.write_out("  ${wrong} of 8192 values outside tolerance\n")?
+        assert wrong == 0u64
+    }
+}

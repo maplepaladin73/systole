@@ -94,6 +94,12 @@ pub extern service Sys {
     /// Downloads `elems` floats from `src` at `src_elem` into `dst` at `dst_elem`.
     priv fn bi_copy_d2h_at(@ptr mut dst: [f32], dst_elem: i64, src: i64, src_elem: i64, elems: i64) -> i32 = "bi_copy_d2h_at";
 
+    /// Stores one position's keys and values as int8 cells, `pos % cap` being the slot.
+    priv fn bi_kv_put(cells: i64, scales: i64, kv: i64, pos: i64, cap: i64) -> i32 = "bi_kv_put";
+
+    /// Attention over `npos` positions of a lane's layer: `q` 32 heads of 128 in, `out` the same out.
+    priv fn bi_kv_attn(cells: i64, scales: i64, q: i64, part: i64, out: i64, npos: i64, cap: i64, groups: i64, windowed: i64) -> i32 = "bi_kv_attn";
+
     /// Row-major `c = a * b` over windows of three allocations.
     priv fn bi_sgemm_at(m: i64, n: i64, k: i64, a: i64, a_elem: i64, b: i64, b_elem: i64, c: i64, c_elem: i64) -> i32 = "bi_sgemm_at";
 }
