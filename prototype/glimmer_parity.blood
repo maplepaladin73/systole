@@ -58,7 +58,8 @@ test "the Blood forward pass predicts Paris, as the numpy reference does" {
                 fail failure
             }
         }
-        let logits = forward(dev, p, gguf, FIXTURE_TOKENS, mut trace, empty) catch {
+        let spent: Vec<f32> = Vec.with_capacity(0u64)
+        let logits = forward(dev, p, gguf, FIXTURE_TOKENS, mut trace, empty, mut spent) catch {
             failure => {
                 p.close()?
                 fail failure
@@ -157,7 +158,8 @@ test "the int8 cache holds the forward pass to the same Paris" {
             }
         }
         let trace: Vec<f32> = Vec.with_capacity(0u64)
-        let logits = forward(fresh, p, gguf, FIXTURE_TOKENS, mut trace, cache) catch {
+        let spent: Vec<f32> = Vec.with_capacity(0u64)
+        let logits = forward(fresh, p, gguf, FIXTURE_TOKENS, mut trace, cache, mut spent) catch {
             failure => {
                 p.close()?
                 fail failure
@@ -173,6 +175,9 @@ test "the int8 cache holds the forward pass to the same Paris" {
         }
         let rms = (sumsq / logits.len().to_f32()).sqrt()
         std.sys.Stdio.write_out("  int8 cache: argmax ${best} logit ${logits[best]}, rms ${rms} against 5.5398\n")?
+        for t in 0..FIXTURE_TOKENS.len() {
+            std.sys.Stdio.write_out("    token ${t}: card ${spent[t * 2u64]} ms, host ${spent[t * 2u64 + 1u64]} ms\n")?
+        }
 
         // The same corner of the vocabulary, with the rounding the cells cost on top.
         assert best == 13796u64

@@ -100,6 +100,14 @@ pub service Gpu {
     /// need 78 KB and the ceiling is 48 KB, and a launch that failed for that reason would be worse
     /// than reading through the card's L2.
     fn gemv_nvfp4(dst: Buffer, codes: Buffer, scales: Buffer, x: Buffer, rows: u64, cols: u64, ts: f32) fails { Error }
+    /// `dst = src * (1/sqrt(mean(src^2) + eps)) * w` over `n` values, on the card. `w` may be a buffer of
+    /// weights, already centred, or the zero handle for a weightless norm. Kept on the card because doing
+    /// it on the host measured 42.5 ms a token against the products' 18.8.
+    fn elem_norm(dst: Buffer, src: Buffer, w: Buffer, n: u64, eps: f32) fails { Error }
+    /// `dst = silu(g) * u`, the SwiGLU gate, `n` values.
+    fn elem_silu(dst: Buffer, g: Buffer, u: Buffer, n: u64) fails { Error }
+    /// `x += y`, the residual, `n` values.
+    fn elem_add(x: Buffer, y: Buffer, n: u64) fails { Error }
     /// `y[rows] = dequant(codes, scales) * x[cols]` for four lanes at once: `x` holds `cols` positions
     /// of four interleaved floats and `y` is `rows` positions of four. One pass over the weights serves
     /// four sequences, which is what makes batching lanes nearly free on a bandwidth-bound decode.
@@ -339,6 +347,58 @@ pub layer Live: Gpu needs { Sys } {
             fail Error.KernelLaunchFailed { code: rc }
         }
         fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn elem_norm(dst: Buffer, src: Buffer, w: Buffer, n: u64, eps: f32) fails { Error } {
+        let need = n * 4u64
+        if src.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: src.bytes }
+        }
+        if dst.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: dst.bytes }
+        }
+        if w.bytes != 0u64 && w.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: w.bytes }
+        }
+        let rc = Sys.bi_elem_norm(dst.handle.to_i64(), src.handle.to_i64(), w.handle.to_i64(),
+            n.to_i64(), eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn elem_silu(dst: Buffer, g: Buffer, u: Buffer, n: u64) fails { Error } {
+        let need = n * 4u64
+        if g.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: g.bytes }
+        }
+        if u.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: u.bytes }
+        }
+        if dst.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: dst.bytes }
+        }
+        let rc = Sys.bi_elem_silu(dst.handle.to_i64(), g.handle.to_i64(), u.handle.to_i64(), n.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn elem_add(x: Buffer, y: Buffer, n: u64) fails { Error } {
+        let need = n * 4u64
+        if x.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: x.bytes }
+        }
+        if y.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: y.bytes }
+        }
+        let rc = Sys.bi_elem_add(x.handle.to_i64(), y.handle.to_i64(), n.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
 
     fn gemv_nvfp4_l4(dst: Buffer, codes: Buffer, scales: Buffer, x: Buffer, rows: u64, cols: u64, ts: f32) fails { Error } {

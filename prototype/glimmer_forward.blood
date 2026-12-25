@@ -132,8 +132,9 @@ pub fn forward(
     tokens: [u32],
     mut trace: Vec<f32>,
     kv: KvCache,
+    mut spent: Vec<f32>,
 ) -> Vec<f32>
-    needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu }
+    needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
     if tokens.len() == 0u64 {
         fail LoadError.NoTokens
@@ -146,6 +147,11 @@ pub fn forward(
     let logits = blood_inference.zeros(VOCAB_ROWS)
 
     for t in 0..tokens.len() {
+        // Two numbers a token: the milliseconds spent inside the products on the card, and the rest.
+        // The weights are 12 ms at the measured rate, so anything much past that is our own overhead
+        // and the split says which half to attack.
+        let started = std.sys.Clock.now()
+        let card_ns: u64 = 0u64
         let tok = tokens[t].to_u64()
         // an embedding row, dequantised on its own rather than through a 202112-row projection
         let x = row_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS, tok,
@@ -155,7 +161,9 @@ pub fn forward(
         for l in 0..N_LAYER {
             let an = load_norm(p, g, layer_offset(l, F_ATTN_NORM), EMBED)?
             let a = rms_centered(x, an, RMS_EPS)
+                        let t_card = std.sys.Clock.now()
             let qg = product_layer(dev, p, g, l, F_ATTN_QGKV, a)?
+            card_ns = card_ns + (std.sys.Clock.now() - t_card)
 
             // q | gate | k | v, and the queries normed per head and scaled
             let q: Vec<f32> = Vec.with_capacity(qd)
@@ -224,7 +232,9 @@ pub fn forward(
             for i in 0..qd {
                 attn[i] = attn[i] * sigmoid(qg[qd + i])
             }
+                        let t_card = std.sys.Clock.now()
             let o = product_layer(dev, p, g, l, F_ATTN_OUTPUT, attn)?
+            card_ns = card_ns + (std.sys.Clock.now() - t_card)
             let pan = load_norm(p, g, layer_offset(l, F_POST_ATTENTION_NORM), EMBED)?
             let add_attn = rms_centered(o, pan, POST_EPS)
             for i in 0..EMBED {
@@ -233,13 +243,19 @@ pub fn forward(
 
             let fnorm = load_norm(p, g, layer_offset(l, F_FFN_NORM), EMBED)?
             let m = rms_centered(x, fnorm, RMS_EPS)
+                        let t_card = std.sys.Clock.now()
             let gu = product_layer(dev, p, g, l, F_FFN_GATE, m)?
+            card_ns = card_ns + (std.sys.Clock.now() - t_card)
+                        let t_card = std.sys.Clock.now()
             let uu = product_layer(dev, p, g, l, F_FFN_UP, m)?
+            card_ns = card_ns + (std.sys.Clock.now() - t_card)
             let s: Vec<f32> = Vec.with_capacity(FFN)
             for i in 0..FFN {
                 s.push(silu(gu[i]) * uu[i])
             }
+                        let t_card = std.sys.Clock.now()
             let mlp = product_layer(dev, p, g, l, F_FFN_DOWN, s)?
+            card_ns = card_ns + (std.sys.Clock.now() - t_card)
             let pfn = load_norm(p, g, layer_offset(l, F_POST_FFW_NORM), EMBED)?
             let add = rms_centered(mlp, pfn, POST_EPS)
             for i in 0..EMBED {
@@ -257,6 +273,9 @@ pub fn forward(
             trace.push(rms_of(mlp))
             trace.push(rms_of(x))
         }
+        let whole = std.sys.Clock.now() - started
+        spent.push(card_ns.to_f32() / 1_000_000.0f32)
+        spent.push((whole - card_ns).to_f32() / 1_000_000.0f32)
         cache.positions = t + 1u64
 
         // the head, only for the position whose logits are wanted

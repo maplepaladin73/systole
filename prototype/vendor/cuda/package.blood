@@ -37,6 +37,9 @@ Package {
             "bi_kv_put",
             "bi_kv_attn",
             "bi_gemv_nvfp4_l4",
+            "bi_elem_norm",
+            "bi_elem_silu",
+            "bi_elem_add",
         ]
         linux: Link {
             c_sources: ["shim.c"]
