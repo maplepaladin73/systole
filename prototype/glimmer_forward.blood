@@ -196,24 +196,28 @@ pub fn forward(
             card_ns = card_ns + (std.sys.Clock.now() - t_card)
 
             // q | gate | k | v, and the queries normed per head and scaled
-            let q: Vec<f32> = Vec.with_capacity(qd)
+            // Straight into the vector: the weightless norm needs only the head's inverse RMS, so a
+            // temporary 128-value vector a head was 32 allocations and 32 copies a layer to produce the
+            // same numbers.
+            let q = blood_inference.zeros(qd)
             for h in 0..N_HEAD {
-                let head = rms_weightless(qg[h * HEAD_DIM..(h + 1u64) * HEAD_DIM], RMS_EPS)
+                let base = h * HEAD_DIM
+                let inv = inv_rms(qg[base..base + HEAD_DIM], RMS_EPS)
                 for d in 0..HEAD_DIM {
-                    q.push(head[d] * q_scale)
+                    q[base + d] = qg[base + d] * inv * q_scale
                 }
             }
-            let key_new: Vec<f32> = Vec.with_capacity(kd)
+            let key_new = blood_inference.zeros(kd)
             for h in 0..N_HEAD_KV {
                 let base = 2u64 * qd + h * HEAD_DIM
-                let head = rms_weightless(qg[base..base + HEAD_DIM], RMS_EPS)
+                let inv = inv_rms(qg[base..base + HEAD_DIM], RMS_EPS)
                 for d in 0..HEAD_DIM {
-                    key_new.push(head[d])
+                    key_new[h * HEAD_DIM + d] = qg[base + d] * inv
                 }
             }
-            let val_new: Vec<f32> = Vec.with_capacity(kd)
+            let val_new = blood_inference.zeros(kd)
             for i in 0..kd {
-                val_new.push(qg[2u64 * qd + kd + i])
+                val_new[i] = qg[2u64 * qd + kd + i]
             }
 
             if is_window(l) {
