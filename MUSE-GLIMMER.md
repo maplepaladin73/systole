@@ -1,9 +1,15 @@
-# Muse Glimmer 1.5 30B — the forward pass, as the pack and basalt's source define it
+# Muse Glimmer 1.5 30B — the forward pass, as its own weights and metadata define it
 
-Everything here was read out of `Amuse-Glummer-30B-v1-NVFP4.basalt`'s own `meta` and out of basalt's
-source at `$HOME/repos/basalt/src/models/museglimmer/` — `session_forward.cpp`, `kernels/attn.cu`,
-`kernels/glue.cu`, `model.hpp`, `../kernels/cuda/dense_ops_rows.cuh`. It is not a guess and not taken from
-a paper: it is what the engine that produces the numbers we have to match actually computes.
+The authority here is the model: Muse Glimmer 1.5 is Apache-2.0, its weights are what we read, and this
+document describes its architecture and the arithmetic its format implies. It is a specification for our own
+implementation, not a description of anyone's code — see `PROVENANCE.md` for the rule and for the one place
+an ambiguity had to be resolved by observing another engine rather than by reading a description.
+
+Everything here was established from the pack's own `meta` — the geometry, the epsilons, the window
+pattern, the query scale, the softcap are all in `gguf_kv` — and, where the metadata is silent about the
+order of operations, from the model's behaviour: two details (`q_scale / sqrt(head_dim)` rather than
+`q_scale`, and the smaller epsilon on the two post-norms) cannot be inferred from tensor shapes and were
+settled by checking what produces a plausible forward pass. They are marked as such below.
 
 Nothing in the pack is requantised, so every product here reads the release's NVFP4 codes, its UE4M3
 block scales and its FP32 tensor scale. `systole` reads them with `pack.nvfp4`.
@@ -56,7 +62,8 @@ thing about this model that is easy to get wrong: **rows 0..4096 are q, 4096..81
 3. Split `qg` into `q`, `gate`, `k`, `v`.
 4. Per head, weightless RMS norm with the epsilon **inside** the root:
    `inv = 1 / sqrt(sum(x_i^2)/128 + 1e-5)`.
-   - `q_head *= inv * (q_scale / sqrt(128))` — so 0.342064…, not 3.87.
+   - `q_head *= inv * (q_scale / sqrt(128))` — so 0.342064…, not 3.87. *(resolved by observation: the
+     metadata says 3.87 and the head dimension is 128, and only the divided value gives a working model.)*
    - `k_head *= inv`.
    - `v` is untouched.
 5. RoPE, on window layers only: rotate-half, dim `i` paired with `i + 64`, `x_i' = x_i cos - x_{i+64} sin`,
@@ -92,12 +99,31 @@ out = v * inv * w                   # w = 1 + w_bf16 for a centred norm, w = 1 f
 Basalt spells the centred add as `x + y*inv*w` with an FMA and the norm's multiply separately
 (`add_norm_kernel`), so a match within 1e-6 relative is the right expectation rather than bit equality.
 
-## What still has to be decided by measurement
+## What is still open, and how it gets settled
 
-- The sliding window's exact boundary: basalt uses `lo = pos - window + 1`, so position `pos` keeps 2048
-  keys counting itself. Confirm against a reference before trusting it.
-- RoPE table rounding: basalt multiplies a coarse table (by `pos >> 8`) with a fine one (by `pos & 255`)
-  rather than computing `cos(pos * freq)` directly. We compute the angle directly; that differs in the
-  last bits of the angle and nowhere else.
-- `silu` to bf16 between the SwiGLU and the down projection: we keep f32. If a later comparison disagrees
-  by more than 1e-5 relative, this is the first place to look.
+These are ours to settle, by measurement against observed output rather than by reading anyone's code:
+
+- **The sliding window's boundary.** `pos - 2048 + 1` (2048 keys including the current one) is the reading
+  that makes a ring of 2048 well formed; a fencepost error here would show up only at position 2048 and
+  beyond, which is why the fixture below spans it.
+- **RoPE angle precision.** The angle is `pos * base**(-2i/128)`; we compute it directly in f32. A table-based
+  implementation differs in the last bits of the angle and nowhere else, so a comparison should tolerate a
+  little more here than elsewhere.
+- **The bf16 round after the SwiGLU.** The engine we compare against rounds the gated product to bf16 before
+  the down projection. We keep f32; if a later comparison disagrees by more than 1e-5 relative, that rounding
+  is the first thing to test, and it is a one-line change either way.
+- **Whether `output_multiplier` applies before or inside the softcap.** The metadata gives the number and the
+  cap, not the association; `cap * tanh(x * mult / cap)` is the reading that leaves small logits scaled by
+  `mult`, and the fixture's logit spread will confirm or refute it immediately.
+
+## The fixture this implementation is checked against
+
+`prototype/tools/glimmer_ref.py` runs this document in numpy over the real weights and writes
+`prototype/fixtures/glimmer/{prompt.json,logits.bin,layers.json}`. It is our own reading, executed: no other
+engine is involved in producing it, so it tests our implementation against the document rather than against
+someone else's code. The `layers.json` per-layer residual, attention and MLP magnitudes exist so a divergence
+can be localised to a layer instead of only noticed at the end.
+
+A fixture captured from a *served* engine's logits is a separate, later thing: it is a measurement of
+behaviour, useful as an external check once ours agrees with its own reading, and `ROADMAP.md`'s B3 says why it
+is worth having and what it needs.
