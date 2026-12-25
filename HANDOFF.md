@@ -622,3 +622,39 @@ Atlas baseline on Spark pair: ~30-35 tok/s decode, ~1.0-1.5K prefill.
   (`python3 tools/ref_lfm3.py <gguf> [comma,separated,token,ids]`).
 - Atlas (the incumbent): `$HOME/repos/atlas` (fork
   `maplepaladin73/atlas`, upstream `Atlas-Inf/atlas`), not modified by this project.
+
+## State at the end of the 22-tokens-a-second session
+
+**What works, with evidence.** The forward pass reproduces the numpy reference: argmax 13796 `' Paris'`,
+logit 18.475365, logits rms 5.5397, per-layer intermediates agreeing to six decimals, two tests pinning it
+(`glimmer_parity.blood`). Keys and values live on the card as int8 cells with a per-head scale and a ring of
+exactly the window for the 39 window layers, and the same five tokens through them give argmax 13796, logit
+18.485977, rms 5.5848 -- that is the measured quality cost of int8 KV. Four-lane GEMV exists and is bit for
+bit four single-lane passes, but costs 4.5 passes of wall time, so **single lane is the serving path**.
+
+**Speed, measured.** Per token: card 18.9 ms, host about 26 ms, so 44 ms a token, 22 tokens a second. The
+weights floor at the measured 1.06 TB/s is 12 ms, so the products are 1.5x their floor and the host half is
+still 2.3x the card's.
+
+**Fixed this session, in the order tried.** The norms and the SwiGLU product moved to the card: worth
+nothing. The RoPE table, 113k transcendentals a token down to 64: 1 ms. The norm weights were being re-read
+208 times a token, byte by byte, for 5.5 MB that never changes: **16 ms**. Then the per-head norms written
+in place instead of through 1768 temporary vectors: nothing. Two obvious suspects were worth 1 ms between
+them; the plumbing was worth 16.
+
+**Next, in the order they should be tried.** (1) The remaining 26 ms of host work, which is now the residual
+adds, the attention gate, `kv_write`'s host vectors and the per-token embedding row -- each needs timing
+before it needs fixing, since two of the last three guesses were wrong. (2) The loop adapter, from
+`$HOME/loop-glimmer/train/stageB/ckpt_900.safetensors`, shaped after `src/models/museglimmer/loop/`
+in basalt: entry and a per-layer mixer on the residual, with `attn_norm` re-run after each pass. Nothing
+serves a token over a socket yet; sampling and an OpenAI-compatible server are entirely unbuilt. (3) Speed
+past about 50 tokens a second needs either the tensor-core GEMV (dequantise a code tile to bf16 in shared,
+mma into f32 accumulators -- activation traffic is 256 B per 9 B of codes with four lanes, which is why the
+plain-CUDA version is 4.5 passes) or speculative decoding at 2.6 accepted drafts a pass.
+
+**Environment.** `ssh host`, workspace `$HOME/.openclaw/workspace/research/blood-inference-engine`,
+pack `$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt`, tests
+`BLOOD_TEST_TIMEOUT_MS=900000 BLOOD_GLIMMER_DEVICE=1 BLOOD_TEST_COHORT=0 BLOOD_NO_VERDICT_CACHE=1 blood test
+-k <substring> --show-output`. `basalt` is stopped and its restart script is `$HOME/restart-basalt.sh`
+-- do not restart it without asking the owner. The shim now prints NVRTC's own log on a kernel that will not
+compile, which is how a stray brace was found in one run rather than an hour.
