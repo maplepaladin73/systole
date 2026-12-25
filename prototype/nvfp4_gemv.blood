@@ -165,3 +165,63 @@ test "the NVFP4 GEMV reads a 30B tensor at memory speed" {
         assert got[0].to_bits() & 0x7f80_0000u32 != 0x7f80_0000u32
     }
 }
+
+test "the NVFP4 GEMV at a size that cannot fit in the L2 cache" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        // The 6656 x 19968 tensor above is 74.8 MB, and this card's L2 is 96 MB, so that number is
+        // what the kernel does when its weights are already in cache. A decode step reads 18.4 GB of
+        // tensors one after another, each one evicting the last, so this tensor is the honest proxy:
+        // 16384 x 19968 is 184 MB of codes and scales, twice the cache.
+        let rows = 16384u64
+        let cols = 19968u64
+        let ts: f32 = 0.00016421f32
+        let planes = synthetic_planes(rows, cols)
+        let codes = planes.codes
+        let scales = planes.scales
+        let x = zeros(cols)
+        for i in 0..cols { x[i] = (i % 17u64).to_f32() * 0.03125f32 - 0.25f32 }
+
+        let dev_codes = cuda.Gpu.alloc(codes.len())?
+        let dev_scales = cuda.Gpu.alloc(scales.len())?
+        let dev_x = cuda.Gpu.alloc(cols * 4u64)?
+        let dev_y = cuda.Gpu.alloc(rows * 4u64)?
+        let got = zeros(rows)
+        let failed: Option<cuda.Error> = .None
+        let reps = 10u64
+        let elapsed: u64 = 0u64
+        try {
+            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_scales, scales)?
+            cuda.Gpu.upload_at(dev_x, 0u64, x)?
+            cuda.Gpu.gemv_nvfp4(dev_y, dev_codes, dev_scales, dev_x, rows, cols, ts)?
+            cuda.Gpu.sync()?
+            let start = std.sys.Clock.now()
+            for _ in 0..reps {
+                cuda.Gpu.gemv_nvfp4(dev_y, dev_codes, dev_scales, dev_x, rows, cols, ts)?
+            }
+            cuda.Gpu.sync()?
+            elapsed = std.sys.Clock.now() - start
+            cuda.Gpu.download(dev_y, mut got.view_of_mut())?
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+        let released_codes = try_release(dev_codes)
+        let released_scales = try_release(dev_scales)
+        let released_x = try_release(dev_x)
+        let released_y = try_release(dev_y)
+        if failed is .Some(reason) { fail reason }
+        if released_codes is .Some(reason) { fail reason }
+        if released_scales is .Some(reason) { fail reason }
+        if released_x is .Some(reason) { fail reason }
+        if released_y is .Some(reason) { fail reason }
+
+        let per_ns = elapsed / reps
+        let per_us = per_ns / 1000u64
+        let bytes = codes.len() + scales.len()
+        let mb_per_s = if per_us > 0u64 { bytes / per_us } else { 0u64 }
+        let token_us = 18_400_000u64 * per_ns / bytes
+        std.sys.Stdio.write_out("  PASS: ${rows}x${cols} in ${per_us} us, ${mb_per_s} MB/s over ${bytes} bytes\n")?
+        std.sys.Stdio.write_out("  (a token reading 18.4 GB at this rate: ${token_us / 1000u64} ms, ${1000000u64 / token_us} tok/s)\n")?
+        assert got[0].to_bits() & 0x7f80_0000u32 != 0x7f80_0000u32
+    }
+}

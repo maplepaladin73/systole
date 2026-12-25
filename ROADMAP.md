@@ -111,12 +111,17 @@ Acceptance criteria are the point; each item is done when its test passes.
   window of the real `blk.0.ffn_down.weight` matches within 1.86e-9, one f32 ulp, and 64 probes spread
   over row blocks and scale tiles agree to the same), and `gemv_nvfp4` agrees with it to 7.15e-7 against
   sums of terms of 2.69.
-  The kernel reads **74,760,192 bytes in 67 us — 1.12 TB/s** of the card's ~1.79 TB/s, on a quiet card,
-  20 reps, three runs. That is the number that decides whether this engine can win: 18.4 GB of quantised
-  weights in a token is 16.5 ms at this rate, 60 tokens/s with no speculation, and roughly 2.6 accepted
-  draft tokens per pass at basalt's 10% acceptance would put a single lane near 150. Getting from 1.12 to
-  1.4 TB/s would be worth more than any other single piece of work left, and splitting a row's K range
-  across blocks is the first thing to try.
+  **The honest number is 979 GB/s, not the 1.12 TB/s this document first claimed.** The 6656 x 19968
+  tensor is 74.8 MB and the card's L2 is 96 MB, so that measurement was of weights already in cache.
+  A 16384 x 19968 tensor is 184 MB, twice the cache, and reads in 188 us: **979 GB/s of the card's
+  ~1.79 TB/s**, on a quiet card, 10 reps. `__restrict__` on the pointers changes nothing (984, noise).
+  Both numbers are now tests, so neither can be quoted without the other.
+  At 979 GB/s the 18.4 GB a token reads is **18 ms, 53 tokens/s with no speculation**; ~2.6 accepted
+  draft tokens per pass at basalt's 10% acceptance would put a single lane near 140. What that costs:
+  a read stream at 55% of peak, where 80-85% is what a pure streaming read should reach. Splitting a
+  row's K range across blocks is no longer the obvious first move — at the large size the grid already
+  fills the card (2048 blocks) — so the wall is per-SM throughput, and the next things to try are
+  sixteen-byte code loads and fewer shared-memory reads per value.
 - **B3 A reference fixture from basalt itself.** Capture top-k logprobs for a fixed prompt from
   `basalt`'s API while it is up, exactly as llama.cpp's top-20 served the 2B. *Accept when* the fixture
   is committed and systole's logits match it within a stated tolerance. Without this, every later number
