@@ -26,6 +26,7 @@ Package {
             "bi_dequant_q8_0",
             "bi_gemv_q8",
             "bi_gemv_nvfp4",
+            "bi_read_bench",
             "bi_copy_h2d_at",
             "bi_copy_d2h_at",
             "bi_sgemm_at",

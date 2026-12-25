@@ -111,17 +111,28 @@ Acceptance criteria are the point; each item is done when its test passes.
   window of the real `blk.0.ffn_down.weight` matches within 1.86e-9, one f32 ulp, and 64 probes spread
   over row blocks and scale tiles agree to the same), and `gemv_nvfp4` agrees with it to 7.15e-7 against
   sums of terms of 2.69.
-  **The honest number is 979 GB/s, not the 1.12 TB/s this document first claimed.** The 6656 x 19968
-  tensor is 74.8 MB and the card's L2 is 96 MB, so that measurement was of weights already in cache.
-  A 16384 x 19968 tensor is 184 MB, twice the cache, and reads in 188 us: **979 GB/s of the card's
-  ~1.79 TB/s**, on a quiet card, 10 reps. `__restrict__` on the pointers changes nothing (984, noise).
-  Both numbers are now tests, so neither can be quoted without the other.
-  At 979 GB/s the 18.4 GB a token reads is **18 ms, 53 tokens/s with no speculation**; ~2.6 accepted
-  draft tokens per pass at basalt's 10% acceptance would put a single lane near 140. What that costs:
-  a read stream at 55% of peak, where 80-85% is what a pure streaming read should reach. Splitting a
-  row's K range across blocks is no longer the obvious first move — at the large size the grid already
-  fills the card (2048 blocks) — so the wall is per-SM throughput, and the next things to try are
-  sixteen-byte code loads and fewer shared-memory reads per value.
+  **The honest number is 1.03 TB/s, and the card can do 1.69.** Three measurements, all on a quiet
+  card, all now tests so none can be quoted without the others:
+
+  | what | bytes | time | rate |
+  |---|---|---|---|
+  | the same kernel, 6656 x 19968, which fits in the 96 MB L2 | 74.8 MB | 71 us | 1.05 TB/s |
+  | the same kernel, 16384 x 19968, twice the L2 | 184 MB | 178 us | 1.03 TB/s |
+  | `read_bench`: sixteen bytes a thread, no arithmetic at all | 512 MB | 317 us | **1.69 TB/s** |
+
+  The first row is the trap this document fell into once: 74.8 MB of weights sit in cache, so tuning
+  against it chose the wrong shape. Eight rows a block won there (67 us) and loses cold (188 us);
+  sixteen rows wins cold (179 us) and loses warm (71 us). The cold number is the one a decode step
+  lives in.
+  So the kernel is at 61% of what this card streams with no arithmetic, and the arithmetic is not what
+  costs it: sixteen-byte loads and float4 shared reads were both measured and moved nothing (994 against
+  979, then 1.03 TB/s). What is left is the access pattern — 16 warps reading 16 separate 10 KB rows,
+  so the DRAM sees thousands of interleaved streams — and that is the open question, not a matter of
+  adding instructions.
+  At 1.03 TB/s the 18.4 GB a token reads is **17.9 ms, 56 passes a second**. `basalt`'s 84-110 tok/s
+  cannot be 18.4 GB a token: at ~2.6 accepted draft tokens a pass it is 0.6-0.8 TB/s of weight traffic,
+  which this kernel already beats per pass. What stands between that and a served token is everything
+  else in the forward pass, and that is the next thing to build.
 - **B3 A reference fixture from basalt itself.** Capture top-k logprobs for a fixed prompt from
   `basalt`'s API while it is up, exactly as llama.cpp's top-20 served the 2B. *Accept when* the fixture
   is committed and systole's logits match it within a stated tolerance. Without this, every later number

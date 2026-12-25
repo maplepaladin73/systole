@@ -100,6 +100,9 @@ pub service Gpu {
     /// need 78 KB and the ceiling is 48 KB, and a launch that failed for that reason would be worse
     /// than reading through the card's L2.
     fn gemv_nvfp4(dst: Buffer, codes: Buffer, scales: Buffer, x: Buffer, rows: u64, cols: u64, ts: f32) fails { Error }
+    /// Reads `bytes` of `src` once, discarding the result. Exists so a bandwidth number can be
+    /// compared against what the card streams with no arithmetic at all.
+    fn read_bench(dst: Buffer, src: Buffer, bytes: u64) fails { Error }
     /// Uploads `x` into `buffer` at element offset `dst_elem`; the range must fit the allocation.
     fn upload_at(buffer: Buffer, dst_elem: u64, x: [f32]) fails { Error }
     /// Uploads `x` at `dst_elem` and returns immediately: the copy is ordered on the stream that the
@@ -316,6 +319,26 @@ pub layer Live: Gpu needs { Sys } {
             fail Error.SizeMismatch { expected: rows * 4u64, actual: dst.bytes }
         }
         let rc = Sys.bi_gemv_q8(dst.handle.to_i64(), src.handle.to_i64(), x.handle.to_i64(), rows.to_i64(), cols.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn read_bench(dst: Buffer, src: Buffer, bytes: u64) fails { Error } {
+        if bytes % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: bytes, actual: 16u64 }
+        }
+        if bytes > src.bytes {
+            fail Error.SizeMismatch { expected: bytes, actual: src.bytes }
+        }
+        if 4u64 > dst.bytes {
+            fail Error.SizeMismatch { expected: 4u64, actual: dst.bytes }
+        }
+        let rc = Sys.bi_read_bench(dst.handle.to_i64(), src.handle.to_i64(), bytes.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }

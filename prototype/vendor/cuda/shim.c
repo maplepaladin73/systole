@@ -575,12 +575,22 @@ static const char * BI_KERNEL_SRC =
     "      for (int g = g0 + lane; g < g1; g += 32) {\n"
     "        const u32 * cg = (const u32 *)(row + ((long long)g << 3));\n"
     "        const float * xb = tile + (g << 4) - base;\n"
+    // Four 16-byte shared loads into registers rather than sixteen 4-byte ones, and the sixteen values
+    // a group needs arrive as float4s. `xb` is 64-byte aligned: a group is sixteen floats and the tile
+    // starts at a multiple of the tile size.
+    "        const float4 * xv = (const float4 *)xb;\n"
+    "        float xs[16];\n"
+    "        #pragma unroll\n"
+    "        for (int k = 0; k < 4; ++k) {\n"
+    "          float4 v = xv[k];\n"
+    "          xs[4 * k + 0] = v.x; xs[4 * k + 1] = v.y; xs[4 * k + 2] = v.z; xs[4 * k + 3] = v.w;\n"
+    "        }\n"
     "        float s = 0.0f;\n"
     "        #pragma unroll\n"
     "        for (int i = 0; i < 8; ++i) {\n"
-    "          u32 w = (i < 4) ? cg[0] : cg[1];\n"
+    "          u32 w = cg[i >> 2];\n"
     "          u8 byte = (u8)((w >> (((i & 3) << 3))) & 0xffu);\n"
-    "          s += tab[byte & 0x0fu] * xb[2 * i] + tab[byte >> 4] * xb[2 * i + 1];\n"
+    "          s += tab[byte & 0x0fu] * xs[2 * i] + tab[byte >> 4] * xs[2 * i + 1];\n"
     "        }\n"
     "        acc += (ue4m3(srow[g]) * ts) * s;\n"
     "      }\n"
@@ -591,6 +601,19 @@ static const char * BI_KERNEL_SRC =
     "    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);\n"
     "    if (lane == 0) y[r] = acc;\n"
     "  }\n"
+    "}\n"
+    // What the card can stream at all, so the GEMV has something honest to be measured against: sixteen
+    // bytes a thread per step, XORed so nothing is optimised away, and the result only stored when an
+    // impossible condition holds.
+    "extern \"C\" __global__ void read_bench(const uint4 * src, float * out, long long n) {\n"
+    "  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n"
+    "  const long long stride = (long long)gridDim.x * blockDim.x;\n"
+    "  unsigned acc = 0u;\n"
+    "  for (; i < n; i += stride) {\n"
+    "    uint4 v = src[i];\n"
+    "    acc ^= v.x ^ v.y ^ v.z ^ v.w;\n"
+    "  }\n"
+    "  if (acc == 0xffffffffu) out[0] = 1.0f;\n"
     "}\n";
 
 static int32_t g_kernel_state = 0;   // 0 = not tried, 1 = ready, negative = the failure
@@ -598,6 +621,7 @@ static void * g_kernel_module = 0;
 static void * g_kernel_dequant = 0;
 static void * g_kernel_gemv = 0;
 static void * g_kernel_gemv_nv4 = 0;
+static void * g_kernel_read = 0;
 // Which `--gpu-architecture` the kernel was actually compiled for, so a caller can print it and see
 // at a glance whether the seed ran native or through JIT.
 static char g_kernel_arch[32] = {0};
@@ -732,8 +756,9 @@ static int32_t bi_kernels_init(void) {
     void * fn = 0;
     void * fn_gemv = 0;
     void * fn_gemv_nv4 = 0;
+    void * fn_read = 0;
     if (cu_fn(&fn, mod, "dequant_q8_0") != 0 || cu_fn(&fn_gemv, mod, "gemv_q8_0") != 0
-        || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0) {
+        || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0 || cu_fn(&fn_read, mod, "read_bench") != 0) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
         return g_kernel_state;
     }
@@ -741,6 +766,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_dequant = fn;
     g_kernel_gemv = fn_gemv;
     g_kernel_gemv_nv4 = fn_gemv_nv4;
+    g_kernel_read = fn_read;
     g_kernel_state = 1;
     return 0;
 }
@@ -947,16 +973,54 @@ int32_t bi_gemv_nvfp4(int64_t dst, int64_t codes, int64_t scales, int64_t x, int
     float ts;
     memcpy(&ts, &ts_bits, sizeof(float));
     void * args[] = {&codes_addr, &scales_addr, &x_addr, &y_addr, &i_rows, &i_cols, &ts};
-    // Eight rows a block, so one tile of `x` serves eight of them. Measured on the 6656 x 19968
-    // tensor, 20 reps, on a quiet card: eight warps and a 4096-float tile give 67 us (1.12 TB/s);
-    // sixteen warps 72 us, four warps 102 us, thirty-two 95 us, and a 2048 or 8192-float tile 71 and
-    // 85 us. So this is the shape, not a guess.
-    unsigned warps = 8;
+    // Sixteen rows a block. Swept at the size that matters -- 16384 x 19968, 184 MB, twice the L2 --
+    // where the weights cannot be cached: sixteen rows 179 us, eight rows 188, thirty-two 207. Eight
+    // wins on the 74.8 MB tensor that fits in L2 (67 us against 72), which is exactly why the cached
+    // number was the wrong one to tune against.
+    unsigned warps = 16;
     unsigned threads = warps * 32;
     unsigned need = (unsigned) ((rows + warps - 1) / warps);
     unsigned grid = need < 2048u ? need : 2048u;
     unsigned smem = (unsigned) (NV4_TILE * 4 + 16 * 4);
     int rc = launch(g_kernel_gemv_nv4, grid, 1, 1, threads, 1, 1, smem, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// Reads a buffer at full width and reports nothing, so a caller can measure what the card streams.
+// `src` must hold `bytes` (a multiple of sixteen), and `dst` is a one-float allocation the kernel only
+// writes to when a value no buffer here can contain turns up.
+int32_t bi_read_bench(int64_t dst, int64_t src, int64_t bytes) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_dst = resolve(dst);
+    bi_slot * s_src = resolve(src);
+    if (s_dst == 0 || s_src == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (bytes <= 0 || bytes % 16 != 0 || s_src->bytes < bytes || s_dst->bytes < 4) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    static bi_fn_culaunch launch = 0;
+    if (launch == 0) {
+        void * drv = bi_dlopen_first((const char * const[]) {"libcuda.so.1", "libcuda.so", 0});
+        if (drv == 0) {
+            return BI_ERR_NO_NVRTC;
+        }
+        launch = (bi_fn_culaunch) dlsym(drv, "cuLaunchKernel");
+        if (launch == 0) {
+            return BI_ERR_NO_NVRTC;
+        }
+    }
+    int64_t src_addr = s_src->address;
+    int64_t dst_addr = s_dst->address;
+    long long n = (long long) (bytes / 16);
+    void * args[] = {&src_addr, &dst_addr, &n};
+    int rc = launch(g_kernel_read, 4096, 1, 1, 256, 1, 1, 0, (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }

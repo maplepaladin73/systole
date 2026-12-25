@@ -225,3 +225,49 @@ test "the NVFP4 GEMV at a size that cannot fit in the L2 cache" {
         assert got[0].to_bits() & 0x7f80_0000u32 != 0x7f80_0000u32
     }
 }
+
+test "what the card streams when there is no arithmetic at all" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        // The GEMV's 979 GB/s only means something next to this: sixteen bytes a thread, no
+        // dequantisation, nothing written. If this lands near the same number, the kernel is at the
+        // card's streaming wall and the arithmetic costs nothing; if it is much higher, the kernel has
+        // room and the next place to look is the kernel rather than the memory.
+        let mb = 512u64
+        let bytes = mb * 1024u64 * 1024u64
+        let src_bytes = zeros(1u64)
+        let _ = src_bytes
+        let filler: Vec<u8> = Vec.with_capacity(bytes)
+        for i in 0..bytes { filler.push((i % 251u64).to_u8()) }
+        let dev_src = cuda.Gpu.alloc(bytes)?
+        let dev_dst = cuda.Gpu.alloc(4u64)?
+        let one = zeros(1u64)
+        let failed: Option<cuda.Error> = .None
+        let reps = 10u64
+        let elapsed: u64 = 0u64
+        try {
+            cuda.Gpu.upload_bytes(dev_src, filler)?
+            cuda.Gpu.upload_at(dev_dst, 0u64, one)?
+            cuda.Gpu.read_bench(dev_dst, dev_src, bytes)?
+            cuda.Gpu.sync()?
+            let start = std.sys.Clock.now()
+            for _ in 0..reps {
+                cuda.Gpu.read_bench(dev_dst, dev_src, bytes)?
+            }
+            cuda.Gpu.sync()?
+            elapsed = std.sys.Clock.now() - start
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+        let released_src = try_release(dev_src)
+        let released_dst = try_release(dev_dst)
+        if failed is .Some(reason) { fail reason }
+        if released_src is .Some(reason) { fail reason }
+        if released_dst is .Some(reason) { fail reason }
+
+        let per_ns = elapsed / reps
+        let per_us = per_ns / 1000u64
+        let mb_per_s = if per_us > 0u64 { bytes / per_us } else { 0u64 }
+        std.sys.Stdio.write_out("  PASS: ${mb} MB read in ${per_us} us, ${mb_per_s} MB/s with no arithmetic\n")?
+        assert mb_per_s > 0u64
+    }
+}
