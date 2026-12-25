@@ -166,3 +166,27 @@ wrong. The correctness harness must therefore be run twice:
    changes the answer by 20% instead of 0.2%.
 
 Any implementation that only passes (1) has not been tested.
+
+### The amplified recipe, corrected by running it
+
+`prototype/tools/loop_ref.py` emits the golden vectors to `prototype/tools/loop_golden.npz` and measures
+what amplification actually does:
+
+| | faithful | gates x100 |
+|---|---|---|
+| entry moved the anchor by | rms 0.008389 (0.844%) | rms 0.698758 (70.309%) |
+| mixer output rms | 0.993941 | 1.413813 |
+| LoRA delta rms | 0.002779 | 0.002755 |
+
+The entry and mixer amplify as intended — 0.84% becomes 70%, so a placement error becomes loud. **The LoRA
+path does not**: its delta moved by 0.9%, because the gate is `1 + pass_delta + rem_delta` and those rows are
+of order 1e-4, so scaling them a hundredfold changes `1 + 0.01` into `1 + 1`, which barely touches a delta
+whose real strength lives in `lora_b` (mean |w| 4.4e-4).
+
+So amplifying the gates tests the entry and the mixer only. To test the LoRA path, scale `lora_b` itself (or
+multiply the returned delta) — otherwise an amplified run would pass while the LoRA wiring was wrong, which is
+the same trap in a new coat.
+
+Golden vectors hold, for a fixed seed 20261226: `A`, `M`, `xq` inputs, and `entry_*`, `mixer_*`, `lora_*`
+outputs in both settings. The blood port is correct when it reproduces these to fp32 rounding before it is
+ever asked to match a whole forward pass.
