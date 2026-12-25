@@ -121,7 +121,28 @@ pub fn inspect_and_print(buf: [u8], file_size: u64) needs { std.sys.Stdio } fail
 // Main
 // ---------------------------------------------------------------------------
 
-pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, blas.Error, LoadError, cuda.Error, ParityError } {
+/// Reads a decimal port from an environment value. Anything that is not all digits is 0, which
+/// `glimmer.serve` refuses by failing to bind rather than by guessing a port.
+fn parse_port(s: str) -> i32 {
+    let n: i32 = 0i32
+    for i in 0..std.text.len(s) {
+        let b = std.text.byte(s, i)
+        if b < 48u8 || b > 57u8 { return 0i32 }
+        n = n * 10i32 + (b - 48u8).to_i32()
+    }
+    n
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, blas.Error, LoadError, cuda.Error, ParityError, glimmer.LoadError, glimmer.KvError, pack.Status, pack.ShapeError, net.Error } {
+    // Serving is a different program with the same binary, and it is chosen before anything loads: a server
+    // that first ran the step-2a demo would waste a minute and a model's worth of memory on the way.
+    if std.sys.Env.var("BLOOD_SERVE_PORT") is .Some(port_text) {
+        provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live, net.Sys } {
+            glimmer.serve(parse_port(port_text))?
+        }
+        return
+    }
+
     let path = "/home/robert/models/lfm3-omni/LFM3-Omni-2B-Q8_0.gguf"
     std.sys.Stdio.write_out("Reading GGUF file: ${path}\n")?
 

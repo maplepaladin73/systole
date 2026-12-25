@@ -185,3 +185,58 @@ test "the int8 cache holds the forward pass to the same Paris" {
         assert (logits[13796u64] - 18.4754f32).abs() < 0.05f32
     }
 }
+
+/// The gate for serving: a cache built by a prefill plus one token of continuation must land on exactly
+/// the logits of the same five tokens in one pass. If this drifts, every decode step after the first is
+/// computed against the wrong positions, and the output stays plausible — which is the worst kind of bug.
+test "prefill and one token of continuation match one pass over all five" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let opened: Option<pack.Pack> = try {
+            Option.Some(pack.open(path)?)
+        } catch {
+            std.sys.IoError => Option.None,
+            _ => ?,
+        }
+        let .Some(p) = opened else {
+            std.sys.Stdio.write_out("  SKIP: no pack at ${path}\n")?
+            return
+        }
+        let gguf = p.need("gguf") catch {
+            failure => {
+                p.close()?
+                fail failure
+            }
+        }
+        let fresh = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _ = dev_load_all(mut fresh, p, gguf) catch { failure => { p.close()?; fail failure } }
+
+        let trace: Vec<f32> = Vec.with_capacity(0u64)
+        let spent: Vec<f32> = Vec.with_capacity(0u64)
+
+        // one pass over all five
+        let whole = kv_new_sized(1u64, FIXTURE_TOKENS.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let one_shot = forward(fresh, p, gguf, FIXTURE_TOKENS, mut trace, whole, mut spent) catch { failure => { p.close()?; fail failure } }
+        kv_free(whole)
+
+        // four prefilled, then one continued at position 4
+        let split = kv_new_sized(1u64, FIXTURE_TOKENS.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let head: [u32; 4] = [FIXTURE_TOKENS[0], FIXTURE_TOKENS[1], FIXTURE_TOKENS[2], FIXTURE_TOKENS[3]]
+        let last: [u32; 1] = [FIXTURE_TOKENS[4]]
+        let _pre = forward_at(fresh, p, gguf, head, 0u64, mut trace, split, mut spent) catch { failure => { p.close()?; fail failure } }
+        let stepped = forward_at(fresh, p, gguf, last, 4u64, mut trace, split, mut spent) catch { failure => { p.close()?; fail failure } }
+        kv_free(split)
+        p.close()?
+
+        let worst: f32 = 0.0f32
+        let at: u64 = 0u64
+        for i in 0..one_shot.len() {
+            let d = (one_shot[i] - stepped[i]).abs()
+            if d > worst { worst = d; at = i }
+        }
+        std.sys.Stdio.write_out("  incremental vs one pass: worst |d| ${worst} at ${at}\n")?
+        std.sys.Stdio.write_out("  argmax ${argmax(one_shot)} vs ${argmax(stepped)}\n")?
+        assert argmax(one_shot) == argmax(stepped)
+        assert worst < 1.0e-3f32
+    }
+}
