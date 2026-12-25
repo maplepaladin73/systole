@@ -158,6 +158,56 @@ pub fn loop_run_load(
     RunW { entry: entry, mixers: mixers, projs: projs, gates: gates, amp: amp }
 }
 
+
+/// The same adapter with every gate and every `lora_b` zeroed.
+///
+/// With the gates at zero the entry returns its anchor unchanged and the mixers return their stream unchanged,
+/// and with `lora_b` at zero every delta vanishes — so the looped forward must reproduce the base model's
+/// logits exactly. That is the test that proves the core pass is the same arithmetic on the same weights, which
+/// a comparison against a reference alone would leave ambiguous.
+pub fn run_zeroed(
+    move w: RunW,
+    dev: LoopDev,
+) -> RunW needs { cuda.Gpu } fails { cuda.Error } {
+    let h = w.entry.h
+    let zeros_h: Vec<f32> = Vec.with_capacity(h)
+    for _ in 0..h {
+        zeros_h.push(0.0f32)
+    }
+    let entry = EntryW {
+        g_state_base: zeros_h.clone(),
+        g_state_pass: zeros_h.clone(),
+        g_state_rem: zeros_h.clone(),
+        g_mix_base: zeros_h.clone(),
+        g_mix_pass: zeros_h.clone(),
+        g_mix_rem: zeros_h.clone(),
+        ..w.entry
+    }
+    let mixers: Vec<MixW> = Vec.with_capacity(w.mixers.len())
+    for i in 0..w.mixers.len() {
+        let m = w.mixers[i].clone()
+        mixers.push(move MixW {
+            gamma: zeros_h.clone(),
+            gamma_pass: zeros_h.clone(),
+            gamma_rem: zeros_h.clone(),
+            delta_kappa: zeros_h.clone(),
+            dkappa_pass: zeros_h.clone(),
+            dkappa_rem: zeros_h.clone(),
+            ..m
+        })
+    }
+    let projs: Vec<LoraProj> = Vec.with_capacity(w.projs.len())
+    for i in 0..w.projs.len() {
+        let p = w.projs[i].clone()
+        let zeros: Vec<f32> = Vec.with_capacity(p.b.len())
+        for _ in 0..p.b.len() {
+            zeros.push(0.0f32)
+        }
+        projs.push(move LoraProj { a: p.a.clone(), b_dev: upload_matrix(zeros.view_of(), dev.card)?, b: zeros, ..p })
+    }
+    RunW { entry: entry, mixers: mixers, projs: projs, gates: w.gates.clone(), amp: w.amp }
+}
+
 test "the checkpoint dump loads into the served adapter shape, and table 0 matches the vector" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let opens: Option<Golden> = try {

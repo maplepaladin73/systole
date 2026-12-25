@@ -39,7 +39,8 @@ fn generate(
     let trace: Vec<f32> = Vec.with_capacity(0u64)
     let out: Vec<u32> = Vec.with_capacity(max_new + prompt.len())
 
-    let logits = forward_at(dev, p, g, prompt, 0u64, mut trace, kv, mut spent)?
+    let caps: Vec<f32> = Vec.with_capacity(0u64)
+    let logits = forward_at(dev, p, g, prompt, 0u64, mut trace, kv, mut spent, mut caps)?
     let prefill_done = std.sys.Clock.now()
     let position = prompt.len()
 
@@ -49,7 +50,7 @@ fn generate(
         out.push(tok.to_u32())
         // one token of work, at the position it belongs to
         let one: [u32; 1] = [tok.to_u32()]
-        let next = forward_at(dev, p, g, one, position + t, mut trace, kv, mut spent)?
+        let next = forward_at(dev, p, g, one, position + t, mut trace, kv, mut spent, mut caps)?
         logits = next
         t = t + 1u64
     }

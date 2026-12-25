@@ -162,19 +162,22 @@ def layer(model, x, l, pos, kc, vc, lora=None, step=None, amp=1.0):
     return x + model.rms(mlp, pfn, model.post_eps)
 
 
-def forward_looped(model, lora, tokens, amp=1.0, report=None):
+def forward_looped(model, lora, tokens, amp=1.0, report=None, keep_residual=None):
     E = model.E
     n = model.n_layers
     T = len(tokens)
     kc = [[] for _ in range(n)]
     vc = [[] for _ in range(n)]
+    kc3 = [[] for _ in range(n)]
+    vc3 = [[] for _ in range(n)]
     logits = None
     for t, tok in enumerate(tokens):
         x = np.ascontiguousarray(model.p.weight_rows("token_embd.weight", tok, tok + 1)[0])
         x = x * np.float32(1.0 / np.sqrt(np.mean(x * x, dtype=np.float32) + np.float32(model.rms_eps)))
         anchor = None
         mprev = None
-        for l in range(n):
+        # pass 0 covers [0, CORE_END): the layers after the core are the coda, visited once after pass 1
+        for l in range(CORE_END):
             if l == CORE_START:
                 anchor = x.copy()
             x = layer(model, x, l, t, kc, vc)
@@ -200,6 +203,9 @@ def forward_looped(model, lora, tokens, amp=1.0, report=None):
             if l in MIXERS:
                 r = lora.mixer(i, r, mprev, amp)
             r = layer(model, r, l, t, kc2, vc2, lora=lora, step=i, amp=amp)
+        # the coda: layers after the core, once, in its own cache
+        for l in range(CORE_END, n):
+            r = layer(model, r, l, t, kc3, vc3)
         x = r
 
         if t == T - 1:
@@ -208,9 +214,12 @@ def forward_looped(model, lora, tokens, amp=1.0, report=None):
             _k, n_rows = model.p.shape("output.weight")
             hraw = np.empty(n_rows, dtype=np.float32)
             for r0 in range(0, n_rows, 8192):
-                hraw[r0:r0 + 8192] = model.p.weight_rows("output.weight", r0, r0 + 8192) @ xn
+                r1 = min(r0 + 8192, n_rows)          # the last chunk is short; the reader refuses an overrun
+                hraw[r0:r1] = model.p.weight_rows("output.weight", r0, r1) @ xn
             logits = (np.float32(model.softcap) * np.tanh(
                 hraw * np.float32(model.out_mult) / np.float32(model.softcap))).astype(np.float32)
+            if keep_residual is not None:
+                keep_residual.append(xn.copy())
     return logits
 
 
@@ -221,6 +230,7 @@ def main():
     ap.add_argument("--tokens", type=int, nargs="+", default=[954, 7963, 323, 11698, 373])
     ap.add_argument("--amp", type=float, default=1.0)
     ap.add_argument("--out", metavar="FILE", help="write the logits as raw f32")
+    ap.add_argument("--save-residual", metavar="FILE", help="write the final normed residual as .npy")
     args = ap.parse_args()
 
     pack = glimmer_ref.Pack(args.pack)
@@ -230,7 +240,9 @@ def main():
 
     report = {}
     t0 = time.time()
-    logits = forward_looped(model, lora, args.tokens, amp=args.amp, report=report)
+    keep = []
+    logits = forward_looped(model, lora, args.tokens, amp=args.amp, report=report, keep_residual=keep)
+    xn = keep[0] if keep else None
     print(f"looped forward over {len(args.tokens)} tokens in {time.time() - t0:.1f} s", file=sys.stderr)
 
     top = np.argsort(-logits)[:5]
@@ -239,6 +251,9 @@ def main():
     print(f"logits rms {np.sqrt(np.mean(logits ** 2)):.4f}", file=sys.stderr)
     for k, v in report.items():
         print(f"  {k}: " + ", ".join(f"{x:.6f}" for x in v), file=sys.stderr)
+    if args.save_residual:
+        np.save(args.save_residual, xn.astype(np.float32))
+        print(f"wrote residual {args.save_residual}", file=sys.stderr)
     if args.out:
         logits.astype("<f4").tofile(args.out)
         print(f"wrote {args.out}", file=sys.stderr)

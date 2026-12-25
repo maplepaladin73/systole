@@ -140,7 +140,8 @@ pub fn forward(
 ) -> Vec<f32>
     needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
-    forward_at(dev, p, g, tokens, 0u64, mut trace, kv, mut spent)?
+    let ignored: Vec<f32> = Vec.with_capacity(0u64)
+    forward_at(dev, p, g, tokens, 0u64, mut trace, kv, mut spent, mut ignored)?
 }
 
 pub fn forward_at(
@@ -152,6 +153,8 @@ pub fn forward_at(
     mut trace: Vec<f32>,
     kv: KvCache,
     mut spent: Vec<f32>,
+    mut caps: Vec<f32>,
+    layers: u64 = N_LAYER,
 ) -> Vec<f32>
     needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
@@ -207,7 +210,14 @@ pub fn forward_at(
             global_scale(G_TOKEN_EMBD))?
         x = rms_weightless(x, RMS_EPS)
 
-        for l in 0..N_LAYER {
+        for l in 0..layers {
+            // The loop's pass 0 hands pass 1 two streams: the residual entering core step 0 (the anchor) and
+            // the residual leaving the last core step (`M`). Recording them here is two copies a token.
+            if l == CORE_START {
+                for i in 0..EMBED {
+                    caps.push(x[i])
+                }
+            }
             let nbase = l * 4u64 * EMBED
             let an = norms.view_of()[nbase..nbase + EMBED]
             let a = if on_card {
@@ -336,6 +346,11 @@ pub fn forward_at(
             for i in 0..EMBED {
                 x[i] = x[i] + add[i]
             }
+            if l == CORE_END - 1u64 {
+                for i in 0..EMBED {
+                    caps.push(x[i])
+                }
+            }
             // Seven RMS values a layer, in the reference's own order: the normed input, the fused
             // projection, the gated attention, the output projection, the ffn's input, the ffn's output
             // and the residual. The cheapest way to see which quantity first disagrees, and 364 floats a
@@ -354,7 +369,7 @@ pub fn forward_at(
         cache.positions = at + t + 1u64
 
         // the head, only for the position whose logits are wanted
-        if t + 1u64 == tokens.len() {
+        if t + 1u64 == tokens.len() && layers == N_LAYER {
             let on = out_norm
             let xn = rms_centered(x, on, RMS_EPS)
             let hraw = product_global(dev, p, g, G_OUTPUT, xn)?
