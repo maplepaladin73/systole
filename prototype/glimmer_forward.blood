@@ -125,6 +125,10 @@ pub fn cache_new() -> Cache {
 }
 
 /// The logits of the last position after running `tokens` through the model.
+/// The logits of the last position after running `tokens` from the start of the sequence.
+///
+/// Serving calls `forward_at` instead, with the position the new token belongs at, so a decode step does
+/// one token of work rather than the whole prefix.
 pub fn forward(
     dev: Dev,
     p: pack.Pack,
@@ -136,8 +140,28 @@ pub fn forward(
 ) -> Vec<f32>
     needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
+    forward_at(dev, p, g, tokens, 0u64, mut trace, kv, mut spent)?
+}
+
+pub fn forward_at(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    tokens: [u32],
+    at: u64,
+    mut trace: Vec<f32>,
+    kv: KvCache,
+    mut spent: Vec<f32>,
+) -> Vec<f32>
+    needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
     if tokens.len() == 0u64 {
         fail LoadError.NoTokens
+    }
+    // A host cache accumulates only the tokens it is handed, so a non-zero offset would read the wrong
+    // positions rather than fail. Serving uses the card cache, which is indexed absolutely.
+    if at > 0u64 && kv.lanes.len() == 0u64 {
+        fail LoadError.HostCacheOffset
     }
     let elem = elem_new() catch {
         failure => {
@@ -175,7 +199,7 @@ pub fn forward(
         // and the split says which half to attack.
         let started = std.sys.Clock.now()
         // One table a token: every head of every layer at this position turns by the same angles.
-        let rope = rope_table(HEAD_DIM, ROPE_BASE, t)
+        let rope = rope_table(HEAD_DIM, ROPE_BASE, at + t)
         let card_ns: u64 = 0u64
         let tok = tokens[t].to_u64()
         // an embedding row, dequantised on its own rather than through a 202112-row projection
@@ -228,9 +252,9 @@ pub fn forward(
             // attention: the last WINDOW positions of a window layer, every position of a global one.
             // With a cache the card keeps them and does the attendance; without one the host keeps a
             // vector and does it here, which is the same arithmetic at a thousandth of the speed.
-            let seen = t + 1u64
+            let seen = at + t + 1u64
             let attn = if kv.lanes.len() > 0u64 {
-                kv_write(kv, 0u64, l, t, key_new.view_of(), val_new.view_of())?
+                kv_write(kv, 0u64, l, at + t, key_new.view_of(), val_new.view_of())?
                 kv_attend(kv, 0u64, l, q.view_of(), seen)?
             } else {
                 for i in 0..kd {
@@ -327,7 +351,7 @@ pub fn forward(
         let whole = std.sys.Clock.now() - started
         spent.push(card_ns.to_f32() / 1_000_000.0f32)
         spent.push((whole - card_ns).to_f32() / 1_000_000.0f32)
-        cache.positions = t + 1u64
+        cache.positions = at + t + 1u64
 
         // the head, only for the position whose logits are wanted
         if t + 1u64 == tokens.len() {
@@ -409,4 +433,6 @@ pub fn argmax(v: [f32]) -> u64 {
 @derive(Copy)
 pub enum LoadError {
     NoTokens,
+    /// A host-side cache was asked to continue from a position it does not hold.
+    HostCacheOffset,
 }

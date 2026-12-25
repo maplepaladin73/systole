@@ -1,0 +1,194 @@
+/// The server: one listener, one card, one cache, one request at a time.
+///
+/// The engine owns the whole card, so concurrency here would be a lie. A request is prefilled in one pass
+/// and then decoded a token at a time through `forward_at`, which is why the forward pass takes a position:
+/// without it every decode step would re-run the prefix.
+///
+/// The shape accepted is deliberately narrow while the tokenizer is still to come:
+///
+///     POST /v1/completions
+///     {"tokens":[954,7963,323],"max_tokens":16,"temperature":0.0,"seed":1}
+///
+/// A client that sends a text prompt gets a 400 naming `tokens`, rather than a silently empty answer.
+namespace glimmer
+
+/// The reply body for one completion, and the numbers that make it auditable.
+pub struct Completion {
+    pub tokens: Vec<u32>
+    /// Wall milliseconds for the whole request, prefill included.
+    pub ms: f64
+    /// Decode-only tokens a second, which is the number worth comparing with basalt.
+    pub tok_per_s: f64
+}
+
+/// Prefill `prompt`, then decode `max_new` tokens, appending to the cache as it goes.
+fn generate(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    kv: KvCache,
+    prompt: [u32],
+    max_new: u64,
+    temperature: f32,
+    seed: u64,
+) -> Completion
+    needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
+    let started = std.sys.Clock.now()
+    let spent: Vec<f32> = Vec.with_capacity(0u64)
+    let trace: Vec<f32> = Vec.with_capacity(0u64)
+    let out: Vec<u32> = Vec.with_capacity(max_new + prompt.len())
+
+    let logits = forward_at(dev, p, g, prompt, 0u64, mut trace, kv, mut spent)?
+    let prefill_done = std.sys.Clock.now()
+    let position = prompt.len()
+
+    let t: u64 = 0u64
+    while t < max_new {
+        let tok = pick(logits, temperature, seed + t)
+        out.push(tok.to_u32())
+        // one token of work, at the position it belongs to
+        let one: [u32; 1] = [tok.to_u32()]
+        let next = forward_at(dev, p, g, one, position + t, mut trace, kv, mut spent)?
+        logits = next
+        t = t + 1u64
+    }
+    let finished = std.sys.Clock.now()
+    let total_ns = finished - started
+    let decode_ns = finished - prefill_done
+    let tok_per_s = if max_new > 0u64 && decode_ns > 0u64 {
+        (max_new.to_f64() * 1.0e9f64) / decode_ns.to_f64()
+    } else {
+        0.0f64
+    }
+    Completion {
+        tokens: out,
+        ms: total_ns.to_f64() / 1.0e6f64,
+        tok_per_s: tok_per_s,
+    }
+}
+
+/// `{"tokens":[...],"ms":...,"tok_per_s":...}`
+fn completion_json(c: Completion) -> str {
+    let s = std.text.with_capacity(256u64 + c.tokens.len() * 8u64)
+    std.text.push(mut s, "{\"tokens\":[")
+    for i in 0..c.tokens.len() {
+        if i > 0u64 { std.text.push(mut s, ",") }
+        std.text.push(mut s, "${c.tokens[i]}")
+    }
+    std.text.push(mut s, "],\"ms\":")
+    std.text.push(mut s, "${c.ms}")
+    std.text.push(mut s, ",\"tok_per_s\":")
+    std.text.push(mut s, "${c.tok_per_s}")
+    std.text.push(mut s, "}")
+    s
+}
+
+/// Reads until the head is complete, then until the body the head declared has arrived.
+fn read_request(c: net.Conn) -> Vec<u8> needs { net.Sys } fails { net.Error } {
+    let all: Vec<u8> = Vec.with_capacity(4096u64)
+    let want: u64 = 0u64
+    let head: Option<Head> = Option.None
+    let reading = true
+    while reading {
+        let chunk: Vec<u8> = Vec.with_capacity(4096u64)
+        for _ in 0u64..4096u64 { chunk.push(0u8) }
+        let n = net.read_into(c, mut chunk.view_of_mut())?
+        if n <= 0i64 { break }
+        for i in 0..n.to_u64() { all.push(chunk[i]) }
+        if head is .None {
+            let maybe = parse_head(all.view_of())
+            if maybe is .Some(h) {
+                head = maybe
+                want = h.body_start + h.content_length
+            }
+        }
+        if head is .Some(_) && all.len() >= want { break }
+    }
+    all
+}
+
+/// The reply for one request: status bytes and a JSON body.
+pub struct Answer {
+    pub status: str
+    pub body: str
+}
+
+/// Everything a request can ask for, decided from the parsed head and body alone — no socket, so this is
+/// testable directly.
+pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, kv: KvCache, raw: [u8]) -> Answer
+    needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
+    let .Some(h) = parse_head(raw) else {
+        return Answer { status: "400 Bad Request", body: "{\"error\":\"incomplete request head\"}" }
+    }
+    let is_get = is_method(raw, h, text_bytes("get").view_of())
+    let is_post = is_method(raw, h, text_bytes("post").view_of())
+
+    if is_get && is_path(raw, h, text_bytes("/health").view_of()) {
+        return Answer { status: "200 OK", body: "{\"ok\":true,\"engine\":\"blood\",\"loop\":\"not applied\",\"tokenizer\":\"not applied\"}" }
+    }
+    if is_get && is_path(raw, h, text_bytes("/v1/models").view_of()) {
+        return Answer {
+            status: "200 OK",
+            body: "{\"object\":\"list\",\"data\":[{\"id\":\"glummer-looped\",\"object\":\"model\"}]}",
+        }
+    }
+    if is_post && is_path(raw, h, text_bytes("/v1/completions").view_of()) {
+        let body = raw[h.body_start..h.body_start + h.content_length]
+        let .Some(prompt) = json_u32_list(body, text_bytes("tokens").view_of()) else {
+            return Answer {
+                status: "400 Bad Request",
+                body: "{\"error\":\"send the tokens field as an array of ids; text prompts need the tokenizer\"}",
+            }
+        }
+        if prompt.len() == 0u64 {
+            return Answer { status: "400 Bad Request", body: "{\"error\":\"tokens is empty\"}" }
+        }
+        let max_new = json_u64(body, text_bytes("max_tokens").view_of()) ?? 16u64
+        let temperature = json_f64(body, text_bytes("temperature").view_of()) ?? 0.0f64
+        let seed = json_u64(body, text_bytes("seed").view_of()) ?? 1u64
+        let done = generate(dev, p, g, kv, prompt.view_of(), max_new, temperature.to_f32(), seed)?
+        return Answer { status: "200 OK", body: completion_json(done) }
+    }
+    Answer { status: "404 Not Found", body: "{\"error\":\"no such route\"}" }
+}
+
+/// Loads the model, binds the port and answers requests until the process is killed.
+///
+/// The listener is loopback-only; exposing a 19 GB model to the network is a decision for whoever runs it,
+/// not a default this code should take.
+pub fn serve(port: i32)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock, net.Sys }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError, net.Error } {
+    let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+    std.sys.Stdio.write_out("  opening ${path}\n")?
+    let p = pack.open(path)?
+    // The descriptor is linear: every `?` inside this block is an exit path, so each one has to close it.
+    // One wrapping `catch` does that for all of them at once.
+    let _served = try {
+        let g = p.need("gguf")?
+        let dev = dev_new()?
+        let n = dev_load_all(mut dev, p, g)?
+        std.sys.Stdio.write_out("  uploaded ${n} four-bit tensors\n")?
+        let kv = kv_new(1u64)?
+        let l = net.listen(port, false, 8)?
+        std.sys.Stdio.write_out("  serving on 127.0.0.1:${port}\n")?
+        let running = true
+        while running {
+            let c = net.accept(l)?
+            net.set_timeout(c, 300000i32)?
+            let raw = read_request(c)?
+            let a = answer(dev, p, g, kv, raw.view_of())?
+            let text = reply(a.status, a.body)
+            net.write_all(c, text_bytes(text).view_of())?
+            net.close(c)?
+        }
+    } catch {
+        failure => {
+            p.close()?
+            fail failure
+        }
+    }
+    p.close()?
+}

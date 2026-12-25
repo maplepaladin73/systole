@@ -263,7 +263,7 @@ pub fn reply(status: [u8], body: str) -> str {
 }
 
 /// A text literal as bytes, for tests and for keys. `str` has no view, so this is the bridge.
-fn text_bytes(s: str) -> Vec<u8> {
+pub fn text_bytes(s: str) -> Vec<u8> {
     let v: Vec<u8> = Vec.with_capacity(std.text.len(s))
     for i in 0..std.text.len(s) { v.push(std.text.byte(s, i)) }
     v
