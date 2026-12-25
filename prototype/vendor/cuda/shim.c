@@ -859,6 +859,10 @@ int32_t bi_dequant_q8_0(int64_t dst, int64_t dst_block, int64_t src, int64_t src
 // The activation tile the NVFP4 GEMV walks `x` in, in floats. Must match NV4_TILE in the kernel source.
 #define NV4_TILE 4096
 
+// The most blocks a launch asks for. Beyond it the launcher loops, one launch a chunk, so a tensor taller
+// than the cap is fully covered; the value is a driver-limit guard, not a tuning knob.
+#define MAX_GRID 2048u
+
 // Fused Q8_0 GEMV: `y = dequant(w) * x` without ever materialising `dequant(w)`.
 //
 // `w` is `rows * cols / 32` blocks of 34 bytes, `x` is `cols` floats and `y` is `rows` floats. The
@@ -909,14 +913,22 @@ int32_t bi_gemv_q8(int64_t dst, int64_t w, int64_t x, int64_t rows, int64_t cols
     // rows in flight per launch.
     unsigned warps = 8;
     unsigned threads = warps * 32;
-    // Eight rows per block, and a cap on the grid so a 128000-row LM head does not ask for 16000
-    // blocks: the loop inside the kernel strides instead.
-    unsigned need = (unsigned) ((rows + warps - 1) / warps);
-    unsigned grid = need < 2048u ? need : 2048u;
-    int rc = launch(g_kernel_gemv, grid, 1, 1, threads, 1, 1, (unsigned) (cols * 4),
-                    (void *) stream(), args, 0);
-    if (rc != 0) {
-        return BI_ERR_KERNEL_LAUNCH;
+    // Eight rows per block, and the tensor walked in chunks of the grid cap so nothing past it is skipped.
+    const int64_t chunk_rows = (int64_t) (MAX_GRID * warps);
+    int64_t done = 0;
+    while (done < rows) {
+        int64_t left = rows - done;
+        int chunk = (int) (left < chunk_rows ? left : chunk_rows);
+        int64_t w_at = w_addr + done * cols * 4;
+        int64_t y_at = y_addr + done * 4;
+        void * chunk_args[] = {&w_at, &x_addr, &y_at, &chunk, &i_cols, &i_bpr};
+        unsigned grid = ((unsigned) chunk + warps - 1) / warps;
+        int rc = launch(g_kernel_gemv, grid, 1, 1, threads, 1, 1, (unsigned) (cols * 4),
+                        (void *) stream(), chunk_args, 0);
+        if (rc != 0) {
+            return BI_ERR_KERNEL_LAUNCH;
+        }
+        done = done + chunk;
     }
     return 0;
 }
@@ -979,12 +991,25 @@ int32_t bi_gemv_nvfp4(int64_t dst, int64_t codes, int64_t scales, int64_t x, int
     // number was the wrong one to tune against.
     unsigned warps = 16;
     unsigned threads = warps * 32;
-    unsigned need = (unsigned) ((rows + warps - 1) / warps);
-    unsigned grid = need < 2048u ? need : 2048u;
     unsigned smem = (unsigned) (NV4_TILE * 4 + 16 * 4);
-    int rc = launch(g_kernel_gemv_nv4, grid, 1, 1, threads, 1, 1, smem, (void *) stream(), args, 0);
-    if (rc != 0) {
-        return BI_ERR_KERNEL_LAUNCH;
+    // The grid is capped, and the tensor is walked in chunks of `MAX_GRID * warps` rows rather than the
+    // tail past the cap being quietly never computed: the LM head is 202112 rows, six times the cap, and a
+    // clamped launch left five sixths of it at zero while still returning success.
+    const int64_t chunk_rows = (int64_t) (MAX_GRID * warps);
+    int64_t done = 0;
+    while (done < rows) {
+        int64_t left = rows - done;
+        int chunk = (int) (left < chunk_rows ? left : chunk_rows);
+        int64_t c_addr = codes_addr + done * (cols / 2);
+        int64_t s_addr = scales_addr + done * groups;
+        int64_t y_at = y_addr + done * 4;
+        void * chunk_args[] = {&c_addr, &s_addr, &x_addr, &y_at, &chunk, &i_cols, &ts};
+        unsigned grid = ((unsigned) chunk + warps - 1) / warps;
+        int rc = launch(g_kernel_gemv_nv4, grid, 1, 1, threads, 1, 1, smem, (void *) stream(), chunk_args, 0);
+        if (rc != 0) {
+            return BI_ERR_KERNEL_LAUNCH;
+        }
+        done = done + chunk;
     }
     return 0;
 }

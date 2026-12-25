@@ -28,14 +28,31 @@ test "the Blood forward pass predicts Paris, as the numpy reference does" {
             }
         }
 
-        let dev = dev_new() catch {
+        // With BLOOD_GLIMMER_DEVICE set, every four-bit weight is uploaded once and the products run on the
+        // card; without it the same forward pass reads the pack and multiplies on the host.
+        let fresh = dev_new() catch {
             failure => {
                 p.close()?
                 fail failure
             }
         }
+        let uploading = std.sys.Env.var("BLOOD_GLIMMER_DEVICE") is .Some(_)
+        let dev = if uploading {
+            let n = dev_load_all(mut fresh, p, gguf) catch {
+                failure => {
+                    p.close()?
+                    fail failure
+                }
+            }
+            // no `?` inside this block: the descriptor must not escape while it is open
+            std.sys.Stdio.write_out("  uploaded ${n} four-bit tensors to the card\n") ?? ()
+            fresh
+        } else {
+            fresh
+        }
         let started = std.sys.Clock.now()
-        let logits = forward(dev, p, gguf, FIXTURE_TOKENS) catch {
+        let trace: Vec<f32> = Vec.with_capacity(0u64)
+        let logits = forward(dev, p, gguf, FIXTURE_TOKENS, mut trace) catch {
             failure => {
                 p.close()?
                 fail failure
@@ -50,6 +67,37 @@ test "the Blood forward pass predicts Paris, as the numpy reference does" {
             sumsq = sumsq + logits[i] * logits[i]
         }
         let rms = (sumsq / logits.len().to_f32()).sqrt()
+
+        // Seven RMS values a layer, for the last token, against the numbers the reference prints.
+        let per_layer = trace.len() / FIXTURE_TOKENS.len()
+        let first = (FIXTURE_TOKENS.len() - 1u64) * per_layer
+        let names = ["a     ", "qg    ", "flat  ", "o     ", "m     ", "mlp   ", "x     "]
+        for l in 0..3u64 {
+            for k in 0..7u64 {
+                std.sys.Stdio.write_out("    layer ${l} ${names[k]} ${trace[first + l * 7u64 + k]}\n") ?? ()
+            }
+        }
+        let at25 = trace[first + 25u64 * 7u64 + 6u64]
+        let at51 = trace[first + 51u64 * 7u64 + 6u64]
+        std.sys.Stdio.write_out("  residual rms 25 ${at25}, 51 ${at51}\n") ?? ()
+
+        // Where the spread sits, block by block: a vector whose head is right and whose body is not shows
+        // up here as blocks that disagree with the fixture's own profile.
+        let zeros: u64 = 0u64
+        let total: f32 = 0.0f32
+        for i in 0..logits.len() {
+            if logits[i] == 0.0f32 {
+                zeros = zeros + 1u64
+            }
+            total = total + logits[i]
+        }
+        let mean = total / logits.len().to_f32()
+        std.sys.Stdio.write_out("  logits mean ${mean}, ${zeros} exactly zero\n") ?? ()
+        let span = logits.len() / 8u64
+        for b in 0..8u64 {
+            let block = rms_of(logits[b * span..(b + 1u64) * span])
+            std.sys.Stdio.write_out("    block ${b} rms ${block}\n") ?? ()
+        }
 
         // The five the fixture recorded, in its order.
         std.sys.Stdio.write_out("  ${FIXTURE_TOKENS.len()} tokens in ${elapsed / 1000000u64} ms; argmax ${best}, logits rms ${rms}\n")?

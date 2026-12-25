@@ -65,6 +65,11 @@ pub fn dev_upload(
     let g_blocks = k / pack.GROUP / pack.TILE_GROUPS
     let codes_bytes = rows * (k / 2u64)
     let codes = p.read_part(g, offset, codes_bytes)?
+    // A short read must not become a half-initialised plane on the card: the tail would read as zeros and
+    // the product would look plausible while being wrong past whatever fitted.
+    if codes.len() != codes_bytes {
+        fail pack.ShapeError.SizeMismatch { have: codes.len(), need: codes_bytes }
+    }
     // The scales are untiled once, here, rather than on every load: a row-major plane is what
     // `gemv_nvfp4` wants and the tile order is the pack's business, not the kernel's.
     let tiled = p.read_part(g, offset + codes_bytes, rows / BLOCK_ROWS * g_blocks * pack.TILE_BYTES)?
