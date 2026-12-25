@@ -101,9 +101,22 @@ Acceptance criteria are the point; each item is done when its test passes.
 
 - **B1 Pack reader** in Blood: header, section table, `meta` JSON, `tokenizer/*`. *Accept when* it lists
   the sections of `Amuse-Glummer-30B-v1-NVFP4.basalt` and parses its metadata to the same values basalt
-  reports.
+  reports. **Done for the container and `gguf`/`meta` offsets**: `vendor/pack/pack.blood` reads the
+  header of the real 19,307,681,259-byte pack, checks every section is 2 MiB aligned and inside the file,
+  reads windows of the 19 GB section, and refuses a window past its end. `meta` is still JSON that nothing
+  parses yet — the repacker reads tensor offsets from `tools/pack_ref.py`'s fixture instead.
 - **B2 NVFP4 fused GEMV.** *Accept when* it matches a host dequantise-then-multiply on random blocks
-  within 1e-5, the way the Q8_0 kernel does today.
+  within 1e-5, the way the Q8_0 kernel does today. **Done, and met with room**: `vendor/pack/nvfp4.blood`
+  carries the four-bit arithmetic (both code tables match the Python reference bit for bit; a 16384-value
+  window of the real `blk.0.ffn_down.weight` matches within 1.86e-9, one f32 ulp, and 64 probes spread
+  over row blocks and scale tiles agree to the same), and `gemv_nvfp4` agrees with it to 7.15e-7 against
+  sums of terms of 2.69.
+  The kernel reads **74,760,192 bytes in 67 us — 1.12 TB/s** of the card's ~1.79 TB/s, on a quiet card,
+  20 reps, three runs. That is the number that decides whether this engine can win: 18.4 GB of quantised
+  weights in a token is 16.5 ms at this rate, 60 tokens/s with no speculation, and roughly 2.6 accepted
+  draft tokens per pass at basalt's 10% acceptance would put a single lane near 150. Getting from 1.12 to
+  1.4 TB/s would be worth more than any other single piece of work left, and splitting a row's K range
+  across blocks is the first thing to try.
 - **B3 A reference fixture from basalt itself.** Capture top-k logprobs for a fixed prompt from
   `basalt`'s API while it is up, exactly as llama.cpp's top-20 served the 2B. *Accept when* the fixture
   is committed and systole's logits match it within a stated tolerance. Without this, every later number
