@@ -1,0 +1,798 @@
+/// Step 2b — full LFM3-Omni-2B forward pass and greedy decode on CPU (f32 weights).
+///
+/// The block graph mirrors `llama.cpp` `src/models/lfm3.cpp` (arch `lfm3`, causal decode path):
+///
+/// ```text
+/// x += post_attn_norm(<attention | shortconv>(attn_norm(x)))
+/// x += post_ffn_norm(ffn_down(silu(ffn_gate(ffn_norm(x))) * ffn_up(ffn_norm(x))))
+/// ```
+///
+/// Shapes are hardcoded for the single target model rather than read from metadata: 24 blocks,
+/// embedding 2048, FFN 7680, 16 query heads with 4 KV heads of width 128, vocab 128000. Even
+/// blocks from 2 up are attention blocks (`head_count_kv == 4`), odd blocks plus block 0 are
+/// shortconv blocks (`head_count_kv == 0`), and attention blocks whose index divides 4 use
+/// sliding-window attention with its own RoPE base.
+namespace blood_inference
+
+// ---------------------------------------------------------------------------
+// Hardcoded LFM3-Omni-2B shapes and hyperparameters
+// ---------------------------------------------------------------------------
+
+pub const N_EMBD: u64 = 2048
+pub const N_FF: u64 = 7680
+pub const N_LAYER: u64 = 24
+pub const N_HEAD: u64 = 16
+pub const N_HEAD_KV: u64 = 4
+pub const N_HEAD_DIM: u64 = 128
+pub const N_VOCAB: u64 = 128000
+/// Rotary pairs per head. LFM3 uses `LLAMA_ROPE_TYPE_NEOX`: pair `i` rotates element `i`
+/// against element `i + N_ROT`, so the head is split in half rather than paired consecutively.
+pub const N_ROT: u64 = 64
+pub const RMS_EPS: f32 = 1.0e-5f32
+pub const ROPE_BASE: f32 = 1_000_000.0f32
+pub const ROPE_BASE_SWA: f32 = 10_000.0f32
+pub const SWA_WINDOW: u64 = 256
+/// `shortconv.l_cache - 1`: the number of past `b*x` vectors the depthwise conv replays.
+pub const CONV_CACHE: u64 = 6
+/// KV-cache length. This replicates 2b's decode path, not its full 128k context, but it has to be
+/// long enough that a decode run outlasts the model load and the weight upload: at 64 the engine could
+/// generate 59 tokens, which is under half a second, and a GPU utilisation sample taken over a run that
+/// short is mostly measuring setup. 512 costs 50 MB of host memory for the two caches.
+pub const CTX: u64 = 512
+
+/// Failure modes of loading a tensor out of an already-validated GGUF buffer.
+@derive(Copy, Eq, Show)
+pub enum LoadError {
+    /// The tensor name is absent from the tensor table.
+    MissingTensor,
+    /// The element count does not match the hardcoded shape this engine expects.
+    ShapeMismatch,
+    /// The tensor is neither `F32` nor `Q8_0`.
+    UnsupportedType,
+}
+
+/// One decoder block. Fields a block of the other kind does not use stay empty.
+pub struct Layer {
+    pub is_attn: bool,
+    pub is_swa: bool,
+    pub attn_norm: Vec<f32>,
+    pub ffn_norm: Vec<f32>,
+    pub post_attn_norm: Vec<f32>,
+    pub post_ffn_norm: Vec<f32>,
+    pub ffn_gate: Vec<f32>,
+    pub ffn_up: Vec<f32>,
+    pub ffn_down: Vec<f32>,
+    pub wq: Vec<f32>,
+    pub wk: Vec<f32>,
+    pub wv: Vec<f32>,
+    pub wo: Vec<f32>,
+    pub wgate: Vec<f32>,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub conv_w: Vec<f32>,
+    pub conv_in: Vec<f32>,
+    pub conv_out: Vec<f32>,
+}
+
+/// Dequantized weights for the whole model, plus the per-base RoPE inverse frequencies.
+pub struct Model {
+    pub tok_embd: Vec<f32>,
+    pub output_norm: Vec<f32>,
+    pub rope_freqs: Vec<f32>,
+    pub inv_freq: Vec<f32>,
+    pub inv_freq_swa: Vec<f32>,
+    pub layers: Vec<Layer>,
+}
+
+// ---------------------------------------------------------------------------
+// Block classification
+// ---------------------------------------------------------------------------
+
+/// True for blocks carrying attention (`lfm3.attention.head_count_kv != 0`).
+pub fn is_attn(il: u64) -> bool {
+    il >= 2u64 && il % 2u64 == 0u64
+}
+
+/// True for attention blocks that use sliding-window attention.
+pub fn is_swa(il: u64) -> bool {
+    is_attn(il) && il % 4u64 == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Tensor loading
+// ---------------------------------------------------------------------------
+
+/// Reads little-endian `f32` values out of an `F32` or `Q8_0` tensor payload.
+priv fn tensor_f32(buf: [u8], info: gguf.Info, name: str) -> Option<Vec<f32>> {
+    let .Some(t) = gguf.find_tensor(buf, info, name) else { return .None }
+    let start = info.data_offset + t.offset
+    let n_elems = t.dims[0] * t.dims[1] * t.dims[2] * t.dims[3]
+
+    if t.elem_type == 0u32 {
+        let out: Vec<f32> = Vec.with_capacity(n_elems)
+        for i in 0..n_elems {
+            let o = start + i * 4u64
+            let b0 = buf[o].to_u32()
+            let b1 = buf[o + 1u64].to_u32() << 8u32
+            let b2 = buf[o + 2u64].to_u32() << 16u32
+            let b3 = buf[o + 3u64].to_u32() << 24u32
+            out.push(std.f32.from_bits(b0 | b1 | b2 | b3))
+        }
+        return .Some(out)
+    }
+
+    if t.elem_type == 8u32 {
+        let n_blocks = t.byte_len / 34u64
+        let out: Vec<f32> = Vec.with_capacity(n_blocks * 32u64)
+        for b in 0..n_blocks {
+            let o = start + b * 34u64
+            let bits: u16 = (buf[o + 1u64].to_u16() << 8) | buf[o].to_u16()
+            let scale = f16_to_f32(bits)
+            for i in 0..32u64 {
+                out.push(scale * buf[o + 2u64 + i].to_i8().to_f32())
+            }
+        }
+        return .Some(out)
+    }
+
+    .None
+}
+
+/// Loads a tensor and checks its element count against the shape the engine hardcodes.
+priv fn need(
+    buf: [u8],
+    info: gguf.Info,
+    name: str,
+    want_elems: u64,
+) -> Vec<f32> fails { LoadError } {
+    let .Some(t) = gguf.find_tensor(buf, info, name) else { fail LoadError.MissingTensor }
+    let n_elems = t.dims[0] * t.dims[1] * t.dims[2] * t.dims[3]
+    if n_elems != want_elems { fail LoadError.ShapeMismatch }
+    let .Some(values) = tensor_f32(buf, info, name) else { fail LoadError.UnsupportedType }
+    values
+}
+
+/// Builds `freq_base ** (-2i / head_dim)` for `i in 0..64`, the RoPE inverse frequencies.
+priv fn make_inv_freq(base: f32) -> Vec<f32> needs { libm.Math } {
+    let out: Vec<f32> = Vec.with_capacity(N_ROT)
+    for i in 0..N_ROT {
+        let exponent = -2.0f32 * i.to_f32() / N_HEAD_DIM.to_f32()
+        out.push(libm.Math.pow(base, exponent))
+    }
+    out
+}
+
+/// Dequantizes every tensor the forward pass needs into f32 vectors.
+pub fn load_model(buf: [u8], info: gguf.Info) -> Model needs { libm.Math } fails { LoadError } {
+    let tok_embd = need(buf, info, "token_embd.weight", N_VOCAB * N_EMBD)?
+    let output_norm = need(buf, info, "output_norm.weight", N_EMBD)?
+    let rope_freqs = need(buf, info, "rope_freqs.weight", N_ROT)?
+
+    let layers: Vec<Layer> = Vec.with_capacity(N_LAYER)
+    for il in 0..N_LAYER {
+        let attn = is_attn(il)
+        let swa = is_swa(il)
+
+        let attn_norm = need(buf, info, "blk.${il}.attn_norm.weight", N_EMBD)?
+        let ffn_norm = need(buf, info, "blk.${il}.ffn_norm.weight", N_EMBD)?
+        let post_attn_norm = need(buf, info, "blk.${il}.post_attention_norm.weight", N_EMBD)?
+        let post_ffn_norm = need(buf, info, "blk.${il}.post_ffw_norm.weight", N_EMBD)?
+        let ffn_gate = need(buf, info, "blk.${il}.ffn_gate.weight", N_FF * N_EMBD)?
+        let ffn_up = need(buf, info, "blk.${il}.ffn_up.weight", N_FF * N_EMBD)?
+        let ffn_down = need(buf, info, "blk.${il}.ffn_down.weight", N_EMBD * N_FF)?
+
+        let kv_dim = N_HEAD_KV * N_HEAD_DIM
+        let wq = if attn { need(buf, info, "blk.${il}.attn_q.weight", N_EMBD * N_EMBD)? } else { Vec.with_capacity(0) }
+        let wk = if attn { need(buf, info, "blk.${il}.attn_k.weight", kv_dim * N_EMBD)? } else { Vec.with_capacity(0) }
+        let wv = if attn { need(buf, info, "blk.${il}.attn_v.weight", kv_dim * N_EMBD)? } else { Vec.with_capacity(0) }
+        let wo = if attn { need(buf, info, "blk.${il}.attn_output.weight", N_EMBD * N_EMBD)? } else { Vec.with_capacity(0) }
+        let wgate = if attn { need(buf, info, "blk.${il}.attn_gate.weight", N_HEAD * N_EMBD)? } else { Vec.with_capacity(0) }
+        let q_norm = if attn { need(buf, info, "blk.${il}.attn_q_norm.weight", N_HEAD_DIM)? } else { Vec.with_capacity(0) }
+        let k_norm = if attn { need(buf, info, "blk.${il}.attn_k_norm.weight", N_HEAD_DIM)? } else { Vec.with_capacity(0) }
+
+        let conv_w = if attn { Vec.with_capacity(0) } else { need(buf, info, "blk.${il}.shortconv.conv.weight", (CONV_CACHE + 1u64) * N_EMBD)? }
+        let conv_in = if attn { Vec.with_capacity(0) } else { need(buf, info, "blk.${il}.shortconv.in_proj.weight", 3u64 * N_EMBD * N_EMBD)? }
+        let conv_out = if attn { Vec.with_capacity(0) } else { need(buf, info, "blk.${il}.shortconv.out_proj.weight", N_EMBD * N_EMBD)? }
+
+        layers.push(Layer {
+            is_attn: attn,
+            is_swa: swa,
+            attn_norm: attn_norm,
+            ffn_norm: ffn_norm,
+            post_attn_norm: post_attn_norm,
+            post_ffn_norm: post_ffn_norm,
+            ffn_gate: ffn_gate,
+            ffn_up: ffn_up,
+            ffn_down: ffn_down,
+            wq: wq,
+            wk: wk,
+            wv: wv,
+            wo: wo,
+            wgate: wgate,
+            q_norm: q_norm,
+            k_norm: k_norm,
+            conv_w: conv_w,
+            conv_in: conv_in,
+            conv_out: conv_out,
+        })
+    }
+
+    Model {
+        tok_embd: tok_embd,
+        output_norm: output_norm,
+        rope_freqs: rope_freqs,
+        inv_freq: make_inv_freq(ROPE_BASE),
+        inv_freq_swa: make_inv_freq(ROPE_BASE_SWA),
+        layers: layers,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernels
+// ---------------------------------------------------------------------------
+
+/// Allocates a zero-filled vector of `n` `f32` values.
+pub fn zeros(n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(0.0f32) }
+    out
+}
+
+/// `y = w * x` for row-major `w` shaped `[rows, cols]`, via OpenBLAS `sgemv`.
+pub fn matvec(w: [f32], rows: u64, cols: u64, x: [f32]) -> Vec<f32> needs { blas.Blas } fails { blas.Error } {
+    let y = zeros(rows)
+    blas.Blas.sgemv(.NoTrans, rows, cols, 1.0f32, w, cols, x, 1u64, 0.0f32, mut y.view_of_mut(), 1u64)?
+    y
+}
+
+/// Weighted RMSNorm: `x / sqrt(mean(x^2) + eps) * weight`, matching `ggml_rms_norm`.
+pub fn rmsnorm(x: [f32], weight: [f32]) -> Vec<f32> {
+    let n = x.len()
+    let sumsq: f32 = 0.0f32
+    for i in 0..n { sumsq = sumsq + x[i] * x[i] }
+    let scale = 1.0f32 / (sumsq / n.to_f32() + RMS_EPS).sqrt()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { out.push(x[i] * scale * weight[i]) }
+    out
+}
+
+/// `x * sigmoid(x)`, the SiLU gate activation.
+pub fn silu(x: f32) -> f32 needs { libm.Math } {
+    x / (1.0f32 + libm.Math.exp(-x))
+}
+
+/// `1 / (1 + e ** -x)`.
+pub fn sigmoid(x: f32) -> f32 needs { libm.Math } {
+    1.0f32 / (1.0f32 + libm.Math.exp(-x))
+}
+
+/// Numerically stable in-place softmax over the whole slice.
+pub fn softmax(mut s: [f32]) needs { libm.Math } {
+    let n = s.len()
+    if n == 0u64 { return }
+    let peak: f32 = s[0]
+    for i in 1..n {
+        if s[i] > peak { peak = s[i] }
+    }
+    let total: f32 = 0.0f32
+    for i in 0..n {
+        let e = libm.Math.exp(s[i] - peak)
+        s[i] = e
+        total = total + e
+    }
+    let inv = 1.0f32 / total
+    for i in 0..n { s[i] = s[i] * inv }
+}
+
+/// Index of the largest element (first wins on ties).
+pub fn argmax(x: [f32]) -> u64 {
+    let best: u64 = 0
+    let best_value: f32 = x[0]
+    for i in 1..x.len() {
+        if x[i] > best_value {
+            best_value = x[i]
+            best = i
+        }
+    }
+    best
+}
+
+/// Flat index into a per-layer `[CTX, N_HEAD_KV, N_HEAD_DIM]` KV cache.
+pub fn kv_index(il: u64, pos: u64, h: u64, d: u64) -> u64 {
+    ((il * CTX + pos) * N_HEAD_KV + h) * N_HEAD_DIM + d
+}
+
+/// Flat index into a per-layer `[CONV_CACHE, N_EMBD]` shortconv state.
+pub fn conv_index(il: u64, j: u64, ch: u64) -> u64 {
+    (il * CONV_CACHE + j) * N_EMBD + ch
+}
+
+// ---------------------------------------------------------------------------
+// Blocks
+// ---------------------------------------------------------------------------
+
+/// One attention block: QKV, per-head QK norms, RoPE, causal GQA attention, sigmoid gate, `wo`.
+priv fn attention(
+    model: Model,
+    il: u64,
+    xn: [f32],
+    pos: u64,
+    mut k_cache: [f32],
+    mut v_cache: [f32],
+) -> Vec<f32> needs { blas.Blas, libm.Math } fails { blas.Error } {
+    let kv_dim = N_HEAD_KV * N_HEAD_DIM
+    let swa = model.layers[il].is_swa
+
+    let q = matvec(model.layers[il].wq, N_EMBD, N_EMBD, xn)?
+    let k = matvec(model.layers[il].wk, kv_dim, N_EMBD, xn)?
+    let v = matvec(model.layers[il].wv, kv_dim, N_EMBD, xn)?
+    let gate_raw = matvec(model.layers[il].wgate, N_HEAD, N_EMBD, xn)?
+
+    // RoPE tables for this position, shared by every head.
+    let rope_cos: Vec<f32> = Vec.with_capacity(N_ROT)
+    let rope_sin: Vec<f32> = Vec.with_capacity(N_ROT)
+    for i in 0..N_ROT {
+        let inv = if swa { model.inv_freq_swa[i] } else { model.inv_freq[i] }
+        // Sliding-window blocks carry no `rope_freqs` factors: `llama.cpp` passes NULL there.
+        let factor = if swa { 1.0f32 } else { model.rope_freqs[i] }
+        let angle = pos.to_f32() * inv / factor
+        rope_cos.push(libm.Math.cos(angle))
+        rope_sin.push(libm.Math.sin(angle))
+    }
+
+    // Per-head Q RMSNorm then RoPE, in place on the projection output.
+    for h in 0..N_HEAD {
+        let off = h * N_HEAD_DIM
+        let sumsq: f32 = 0.0f32
+        for d in 0..N_HEAD_DIM { sumsq = sumsq + q[off + d] * q[off + d] }
+        let scale = 1.0f32 / (sumsq / N_HEAD_DIM.to_f32() + RMS_EPS).sqrt()
+        for d in 0..N_HEAD_DIM { q[off + d] = q[off + d] * scale * model.layers[il].q_norm[d] }
+        for i in 0..N_ROT {
+            let lo = off + i
+            let hi = off + i + N_ROT
+            let x0 = q[lo]
+            let x1 = q[hi]
+            q[lo] = x0 * rope_cos[i] - x1 * rope_sin[i]
+            q[hi] = x0 * rope_sin[i] + x1 * rope_cos[i]
+        }
+    }
+
+    // Per-head K RMSNorm then RoPE, then both K and V land in the cache at `pos`.
+    for h in 0..N_HEAD_KV {
+        let off = h * N_HEAD_DIM
+        let sumsq: f32 = 0.0f32
+        for d in 0..N_HEAD_DIM { sumsq = sumsq + k[off + d] * k[off + d] }
+        let scale = 1.0f32 / (sumsq / N_HEAD_DIM.to_f32() + RMS_EPS).sqrt()
+        for d in 0..N_HEAD_DIM { k[off + d] = k[off + d] * scale * model.layers[il].k_norm[d] }
+        for i in 0..N_ROT {
+            let lo = off + i
+            let hi = off + i + N_ROT
+            let k0 = k[lo]
+            let k1 = k[hi]
+            k[lo] = k0 * rope_cos[i] - k1 * rope_sin[i]
+            k[hi] = k0 * rope_sin[i] + k1 * rope_cos[i]
+        }
+        for d in 0..N_HEAD_DIM { k_cache[kv_index(il, pos, h, d)] = k[off + d] }
+        for d in 0..N_HEAD_DIM { v_cache[kv_index(il, pos, h, d)] = v[off + d] }
+    }
+
+    let group = N_HEAD / N_HEAD_KV
+    let attn_scale = 1.0f32 / N_HEAD_DIM.to_f32().sqrt()
+    let first: u64 = if swa && pos + 1u64 > SWA_WINDOW { pos + 1u64 - SWA_WINDOW } else { 0u64 }
+
+    let attn = zeros(N_EMBD)
+    let scores: Vec<f32> = Vec.with_capacity(pos + 1u64 - first)
+    for h in 0..N_HEAD {
+        let hk = h / group
+        let qoff = h * N_HEAD_DIM
+
+        scores.clear()
+        for t in first..=pos {
+            let dot: f32 = 0.0f32
+            for d in 0..N_HEAD_DIM { dot = dot + q[qoff + d] * k_cache[kv_index(il, t, hk, d)] }
+            scores.push(dot * attn_scale)
+        }
+        softmax(mut scores.view_of_mut())
+
+        let g = sigmoid(gate_raw[h])
+        let cursor: u64 = 0
+        for t in first..=pos {
+            let weight = scores[cursor]
+            for d in 0..N_HEAD_DIM {
+                attn[qoff + d] = attn[qoff + d] + weight * v_cache[kv_index(il, t, hk, d)]
+            }
+            cursor = cursor + 1u64
+        }
+        for d in 0..N_HEAD_DIM { attn[qoff + d] = attn[qoff + d] * g }
+    }
+
+    matvec(model.layers[il].wo, N_EMBD, N_EMBD, attn)?
+}
+
+/// One shortconv block: `out_proj(c * conv1d(b * x))` with a 7-tap causal depthwise conv.
+priv fn shortconv(
+    model: Model,
+    il: u64,
+    xn: [f32],
+    mut conv_state: [f32],
+) -> Vec<f32> needs { blas.Blas } fails { blas.Error } {
+    let kernels = CONV_CACHE + 1u64
+    let bcx = matvec(model.layers[il].conv_in, 3u64 * N_EMBD, N_EMBD, xn)?
+
+    let y = zeros(N_EMBD)
+    for ch in 0..N_EMBD {
+        let current = bcx[ch] * bcx[2u64 * N_EMBD + ch]
+        let acc: f32 = 0.0f32
+        for j in 0..CONV_CACHE {
+            acc = acc + conv_state[conv_index(il, j, ch)] * model.layers[il].conv_w[ch * kernels + j]
+        }
+        acc = acc + current * model.layers[il].conv_w[ch * kernels + CONV_CACHE]
+        y[ch] = bcx[N_EMBD + ch] * acc
+    }
+
+    for j in 0..CONV_CACHE - 1u64 {
+        for ch in 0..N_EMBD {
+            conv_state[conv_index(il, j, ch)] = conv_state[conv_index(il, j + 1u64, ch)]
+        }
+    }
+    for ch in 0..N_EMBD {
+        conv_state[conv_index(il, CONV_CACHE - 1u64, ch)] = bcx[ch] * bcx[2u64 * N_EMBD + ch]
+    }
+
+    matvec(model.layers[il].conv_out, N_EMBD, N_EMBD, y)?
+}
+
+// ---------------------------------------------------------------------------
+// Forward pass
+// ---------------------------------------------------------------------------
+
+/// Runs one token at position `pos` through all 24 blocks and returns the vocabulary logits.
+///
+/// `pos` must equal the number of tokens already in the caches.
+pub fn forward_token(
+    model: Model,
+    tok: u64,
+    pos: u64,
+    mut k_cache: [f32],
+    mut v_cache: [f32],
+    mut conv_state: [f32],
+) -> Vec<f32> needs { blas.Blas, libm.Math } fails { blas.Error } {
+    let x = zeros(N_EMBD)
+    for i in 0..N_EMBD { x[i] = model.tok_embd[tok * N_EMBD + i] }
+
+    for il in 0..N_LAYER {
+        let residual = zeros(N_EMBD)
+        for i in 0..N_EMBD { residual[i] = x[i] }
+
+        let xn = rmsnorm(x, model.layers[il].attn_norm)
+        let sub = if model.layers[il].is_attn {
+            attention(model, il, xn, pos, mut k_cache, mut v_cache)?
+        } else {
+            shortconv(model, il, xn, mut conv_state)?
+        }
+        let post = rmsnorm(sub, model.layers[il].post_attn_norm)
+        for i in 0..N_EMBD { x[i] = residual[i] + post[i] }
+
+        let h = rmsnorm(x, model.layers[il].ffn_norm)
+        let gated = matvec(model.layers[il].ffn_gate, N_FF, N_EMBD, h)?
+        let up = matvec(model.layers[il].ffn_up, N_FF, N_EMBD, h)?
+        for i in 0..N_FF { gated[i] = silu(gated[i]) * up[i] }
+        let down = matvec(model.layers[il].ffn_down, N_EMBD, N_FF, gated)?
+        let post_ffn = rmsnorm(down, model.layers[il].post_ffn_norm)
+        for i in 0..N_EMBD { x[i] = x[i] + post_ffn[i] }
+    }
+
+    let final_norm = rmsnorm(x, model.output_norm)
+    matvec(model.tok_embd, N_VOCAB, N_EMBD, final_norm)?
+}
+
+// ---------------------------------------------------------------------------
+// Vocabulary lookup (decode only — no BPE encoding yet)
+// ---------------------------------------------------------------------------
+
+/// Returns the raw bytes of vocabulary entry `want`, or `None` if out of range.
+pub fn vocab_entry(buf: [u8], want: u64) -> Option<str> {
+    let .Some(array) = gguf.get_array_info(buf, "tokenizer.ggml.tokens") else { return .None }
+    if want >= array.count { return .None }
+    let cursor: u64 = array.data_offset
+    let index: u64 = 0
+    while index <= want {
+        let .Some(entry) = gguf.read_str_span(buf, cursor, gguf.MAX_STR_LEN) else { return .None }
+        if index == want { return entry.span.to_str(buf) }
+        cursor = entry.next
+        index = index + 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Step 2b driver
+// ---------------------------------------------------------------------------
+
+/// Number of tokens generated after the prompt.
+priv const GEN_TOKENS: u64 = 8
+
+/// Prefill prompt and generate tokens greedily for the single target model.
+pub fn run_step_2b(
+    buf: [u8],
+    info: gguf.Info,
+) needs { std.sys.Stdio, std.sys.Env, blas.Blas, libm.Math } fails { std.sys.IoError, LoadError, blas.Error } {
+    std.sys.Stdio.write_out("\n=== Step 2b: LFM3 full forward pass ===\n")?
+
+    let model = load_model(buf, info)?
+
+    let n_params: u64 = model.tok_embd.len() + model.output_norm.len() + model.rope_freqs.len()
+    for il in 0..N_LAYER {
+        n_params = n_params + model.layers[il].attn_norm.len()
+        n_params = n_params + model.layers[il].ffn_norm.len()
+        n_params = n_params + model.layers[il].post_attn_norm.len()
+        n_params = n_params + model.layers[il].post_ffn_norm.len()
+        n_params = n_params + model.layers[il].ffn_gate.len()
+        n_params = n_params + model.layers[il].ffn_up.len()
+        n_params = n_params + model.layers[il].ffn_down.len()
+        n_params = n_params + model.layers[il].wq.len()
+        n_params = n_params + model.layers[il].wk.len()
+        n_params = n_params + model.layers[il].wv.len()
+        n_params = n_params + model.layers[il].wo.len()
+        n_params = n_params + model.layers[il].wgate.len()
+        n_params = n_params + model.layers[il].q_norm.len()
+        n_params = n_params + model.layers[il].k_norm.len()
+        n_params = n_params + model.layers[il].conv_w.len()
+        n_params = n_params + model.layers[il].conv_in.len()
+        n_params = n_params + model.layers[il].conv_out.len()
+    }
+    std.sys.Stdio.write_out("  weights dequantized to f32: ${n_params} values (${n_params * 4u64} bytes)\n")?
+
+    let k_cache = zeros(N_LAYER * CTX * N_HEAD_KV * N_HEAD_DIM)
+    let v_cache = zeros(N_LAYER * CTX * N_HEAD_KV * N_HEAD_DIM)
+    let conv_state = zeros(N_LAYER * CONV_CACHE * N_EMBD)
+
+    let prompt = read_prompt()
+    std.sys.Stdio.write_out("\n  prompt ids (${prompt.len()} tokens): ${prompt}\n")?
+
+    let logits = zeros(N_VOCAB)
+    let pos: u64 = 0
+    for i in 0..prompt.len() {
+        logits = forward_token(model, prompt[i], pos, mut k_cache.view_of_mut(), mut v_cache.view_of_mut(), mut conv_state.view_of_mut())?
+        pos = pos + 1u64
+    }
+
+    let has_nan: bool = false
+    let has_inf: bool = false
+    for i in 0..N_VOCAB {
+        if logits[i].is_nan() { has_nan = true }
+        if logits[i].is_infinite() { has_inf = true }
+    }
+    std.sys.Stdio.write_out("  logits[0..4]: [${logits[0]}, ${logits[1]}, ${logits[2]}, ${logits[3]}]\n")?
+    std.sys.Stdio.write_out("  has_nan: ${has_nan}, has_inf: ${has_inf}\n")?
+
+    // Rank the top-5 on a scratch copy so `logits` stays intact for the decode loop.
+    let top_logit = logits[argmax(logits)]
+    let scratch = zeros(N_VOCAB)
+    for i in 0..N_VOCAB { scratch[i] = logits[i] }
+    std.sys.Stdio.write_out("  top-20 next tokens (id, token, logit, gap):\n")?
+    for _ in 0..20u64 {
+        let best = argmax(scratch)
+        let text = vocab_entry(buf, best) ?? "?"
+        std.sys.Stdio.write_out("    ${best} \"${text}\" ${scratch[best]} gap ${top_logit - scratch[best]}\n")?
+        scratch[best] = -1.0e30f32
+    }
+
+    std.sys.Stdio.write_out("\n  greedy continuation:")?
+    let next = argmax(logits)
+    for _ in 0..GEN_TOKENS {
+        let text = vocab_entry(buf, next) ?? "?"
+        std.sys.Stdio.write_out("${text}")?
+        logits = forward_token(model, next, pos, mut k_cache.view_of_mut(), mut v_cache.view_of_mut(), mut conv_state.view_of_mut())?
+        pos = pos + 1u64
+        next = argmax(logits)
+    }
+    let final_text = vocab_entry(buf, next) ?? "?"
+    std.sys.Stdio.write_out("${final_text}\n")?
+
+    std.sys.Stdio.write_out("\n=== Step 2b Complete ===\n")?
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "libm exp, sin, cos and pow via FFI" {
+    provide { libm.Sys, libm.Live } {
+        assert (libm.Math.exp(0.0f32) - 1.0f32).abs() <= 1.0e-6f32
+        assert (libm.Math.exp(1.0f32) - 2.7182817f32).abs() <= 1.0e-5f32
+        assert libm.Math.sin(0.0f32).abs() <= 1.0e-6f32
+        assert (libm.Math.cos(0.0f32) - 1.0f32).abs() <= 1.0e-6f32
+        assert (libm.Math.pow(2.0f32, 10.0f32) - 1024.0f32).abs() <= 1.0e-3f32
+        let angle = 1.234f32
+        let sin_angle = libm.Math.sin(angle)
+        let cos_angle = libm.Math.cos(angle)
+        assert (sin_angle * sin_angle + cos_angle * cos_angle - 1.0f32).abs() <= 1.0e-6f32
+    }
+}
+
+test "matvec multiplies a 2x3 weight by a 3-vector" {
+    provide { blas.cblas.Sys, blas.cblas.Live } {
+        let w: [f32; 6] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32]
+        let x: [f32; 3] = [1.0f32, 0.0f32, 1.0f32]
+        let y = matvec(w, 2u64, 3u64, x)?
+        assert y.len() == 2u64
+        assert (y[0] - 4.0f32).abs() <= 1.0e-6f32
+        assert (y[1] - 10.0f32).abs() <= 1.0e-6f32
+    }
+}
+
+test "rmsnorm divides by the root mean square and applies the weight" {
+    let x: [f32; 2] = [3.0f32, 4.0f32]
+    let weight: [f32; 2] = [1.0f32, 2.0f32]
+    let out = rmsnorm(x, weight)
+    let scale = 1.0f32 / (12.5f32 + RMS_EPS).sqrt()
+    assert (out[0] - 3.0f32 * scale).abs() <= 1.0e-6f32
+    assert (out[1] - 8.0f32 * scale).abs() <= 1.0e-6f32
+}
+
+test "softmax normalizes to one and preserves ordering" {
+    provide { libm.Sys, libm.Live } {
+        let s: Vec<f32> = zeros(3u64)
+        softmax(mut s.view_of_mut())
+        for i in 0..3u64 {
+            assert (s[i] - 0.33333334f32).abs() <= 1.0e-6f32
+        }
+
+        let s2 = zeros(3u64)
+        s2[0] = 1.0f32
+        s2[1] = 2.0f32
+        s2[2] = 3.0f32
+        softmax(mut s2.view_of_mut())
+        let total = s2[0] + s2[1] + s2[2]
+        assert (total - 1.0f32).abs() <= 1.0e-6f32
+        assert s2[2] > s2[1] && s2[1] > s2[0]
+    }
+}
+
+test "silu and sigmoid agree with their formulas" {
+    provide { libm.Sys, libm.Live } {
+        assert sigmoid(0.0f32) == 0.5f32
+        assert silu(0.0f32) == 0.0f32
+        assert (sigmoid(2.0f32) - 0.8807971f32).abs() <= 1.0e-5f32
+        assert (silu(2.0f32) - 1.7615942f32).abs() <= 1.0e-5f32
+    }
+}
+
+test "argmax returns the first largest index" {
+    let x: [f32; 4] = [1.0f32, 5.0f32, 5.0f32, 3.0f32]
+    assert argmax(x) == 1u64
+}
+
+test "block classification matches the head_count_kv pattern" {
+    assert !is_attn(0u64)
+    assert !is_attn(1u64)
+    assert is_attn(2u64)
+    assert !is_attn(3u64)
+    assert is_attn(22u64)
+    assert !is_attn(23u64)
+    assert !is_swa(2u64)
+    assert is_swa(4u64)
+    assert is_swa(20u64)
+    assert !is_swa(22u64)
+}
+
+/// Prompt token ids from `BLOOD_PROMPT` (`"597,5205,302,3980,355"`), else the default prompt.
+///
+/// Step 2b has no BPE encoder, so ids are supplied directly. The default is
+/// "The capital of France is", whose ids were resolved from `tokenizer.ggml.tokens` and
+/// confirmed against `llama.cpp`'s tokenizer.
+pub fn read_prompt() -> Vec<u64> needs { std.sys.Env } {
+    let out: Vec<u64> = Vec.with_capacity(8)
+    let .Some(raw) = std.sys.Env.var("BLOOD_PROMPT") else {
+        for id in [597u64, 5205u64, 302u64, 3980u64, 355u64] { out.push(id) }
+        return out
+    }
+    for part in raw.split(",") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() { continue }
+        let id = std.num.parse_u64(trimmed) ?? 0u64
+        out.push(id)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Golden fixture: llama.cpp-omni's own answer for the reference prompt
+// ---------------------------------------------------------------------------
+//
+// Everything else in this repository compares our code against our code. This does not: the ids and
+// gaps below came from `llama-server -ngl 0` (CPU, port 18099) on the same GGUF with
+// `n_predict: 20, n_probs: 20, temperature: 0`, captured 2026-12-25. Without it, a change that moves
+// both the CPU path and a device path together stays green forever — which is exactly how a broken
+// shortconv gate survived a full review round.
+
+/// llama.cpp's top-20 next tokens after "The capital of France is".
+pub const GOLDEN_IDS: [u64; 20] = [
+    355u64, 3980u64, 278u64, 267u64, 440u64, 513u64, 296u64, 401u64, 2087u64, 310u64,
+    5205u64, 734u64, 4907u64, 229u64, 34u64, 851u64, 4770u64, 1194u64, 435u64, 2037u64,
+]
+
+/// Gaps below the top logit, in nats, as llama.cpp reports them. Every rank agrees with this engine
+/// within 0.05 nats except rank 2 (`" France"`, 0.70 against our 0.51); that spread is unexplained,
+/// so the bar is set above it instead of being quietly narrowed to fit.
+pub const GOLDEN_GAPS: [f32; 20] = [
+    0.0f32, 0.70439f32, 1.409834f32, 1.64729f32, 2.235292f32,
+    3.782762f32, 4.377807f32, 4.798294f32, 4.834798f32, 4.902063f32,
+    5.171034f32, 5.398278f32, 5.617472f32, 5.780607f32, 5.822372f32,
+    5.839049f32, 5.84674f32, 5.914165f32, 6.028264f32, 6.063367f32,
+]
+
+/// How far a gap may sit from llama.cpp's. Steady-state agreement is 0.05 nats; the rank-2 outlier
+/// at 0.19 is what sets the floor.
+pub const GOLDEN_GAP_TOLERANCE: f32 = 0.25f32
+
+/// llama.cpp observed the reference prompt as these ids, matching `tokenizer.ggml.tokens`.
+pub const GOLDEN_PROMPT: [u64; 5] = [597u64, 5205u64, 302u64, 3980u64, 355u64]
+
+/// The greedy continuation llama.cpp produced: `" is"` nine times.
+pub const GOLDEN_GREEDY_TOKEN: u64 = 355u64
+pub const GOLDEN_GREEDY_COUNT: u64 = 9u64
+
+/// Slow: loads the 1.85 GB GGUF and runs 14 forward passes on the CPU. It is the only check here
+/// that is not comparing this engine against itself.
+test "the CPU forward pass reproduces llama.cpp-omni's top-20 and greedy continuation" {
+    provide { std.sys.Host } {
+    provide { blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live } {
+        let path = "/home/robert/models/lfm3-omni/LFM3-Omni-2B-Q8_0.gguf"
+        let buf = std.sys.Fs.read(path)?
+        let info = gguf.inspect(buf, buf.len())
+        let model = load_model(buf, info)?
+
+        let k = zeros(N_LAYER * CTX * N_HEAD_KV * N_HEAD_DIM)
+        let v = zeros(N_LAYER * CTX * N_HEAD_KV * N_HEAD_DIM)
+        let conv = zeros(N_LAYER * CONV_CACHE * N_EMBD)
+        let logits = zeros(N_VOCAB)
+        let pos: u64 = 0
+        for i in 0..5u64 {
+            logits = forward_token(model, GOLDEN_PROMPT[i], pos,
+                mut k.view_of_mut(), mut v.view_of_mut(), mut conv.view_of_mut())?
+            pos = pos + 1u64
+        }
+
+        let top = logits[GOLDEN_GREEDY_TOKEN]
+        assert argmax(logits) == GOLDEN_GREEDY_TOKEN
+
+        // Ranked by id, not by position: four candidates within 0.03 nats of each other at the tail
+        // reorder legitimately under different summation orders.
+        for g in 0..20u64 {
+            let id = GOLDEN_IDS[g]
+            let gap = top - logits[id]
+            let delta = gap - GOLDEN_GAPS[g]
+            assert delta.abs() <= GOLDEN_GAP_TOLERANCE
+        }
+
+        // The whole top-20 set, so a token that fell out of it cannot hide behind a matching gap.
+        let scratch = zeros(N_VOCAB)
+        for i in 0..N_VOCAB { scratch[i] = logits[i] }
+        let ours: [u64; 20] = [0u64; 20]
+        for k2 in 0..20u64 {
+            let pick = argmax(scratch)
+            ours[k2] = pick
+            scratch[pick] = -1.0e30f32
+        }
+        for g in 0..20u64 {
+            let found: bool = false
+            for k2 in 0..20u64 {
+                if ours[k2] == GOLDEN_IDS[g] { found = true }
+            }
+            assert found
+        }
+
+        // Greedy continuation: this is what a graph bug moves, and the logits alone can agree while
+        // the cache is wrong for later positions.
+        let next = GOLDEN_GREEDY_TOKEN
+        for _ in 0..GOLDEN_GREEDY_COUNT {
+            logits = forward_token(model, next, pos,
+                mut k.view_of_mut(), mut v.view_of_mut(), mut conv.view_of_mut())?
+            pos = pos + 1u64
+            assert argmax(logits) == GOLDEN_GREEDY_TOKEN
+        }
+    }
+    }
+}

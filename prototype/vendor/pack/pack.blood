@@ -1,0 +1,279 @@
+/// Reading the `.basalt` container, which is where our own model lives.
+///
+/// The engine will not read this format at run time: a repack into systole's own layout comes first
+/// (`PACK-FORMAT.md`). This module exists because the repacker, the oracle and the tests all have to
+/// open the pack, and because the container is simple enough that owning the reader costs less than
+/// trusting a description of it.
+///
+/// Layout, from `include/basalt/core/model_format.hpp`:
+///
+/// * A 64 KiB header. `FileHeader` is 64 bytes: magic `BASALTMF`, version, section count, this file's
+///   size, this file's part index, the number of parts after it, six reserved bytes, and the pack id.
+///   Then `n_sections` records of 128 bytes: a 64-byte NUL-padded name, the section's offset in this
+///   file, its length, its SHA-256, the part that holds it, and fifteen reserved bytes.
+/// * Sections are opaque blobs, each starting at a multiple of 2 MiB. `meta` is JSON, `gguf` holds the
+///   tensor bytes, `tokenizer/<file>` the tokenizer's files.
+///
+/// Everything is little-endian. [[open]] reads the header only, so inspecting a 19 GB pack costs 64 KiB,
+/// and [[Pack.read_part]] takes a window when a caller does not want a whole section.
+namespace pack
+
+/// The header block: `FileHeader` then the section table, one 64 KiB page.
+pub const HEADER_BYTES: u64 = 65_536
+/// `sizeof(FileHeader)`.
+pub const FILE_HEADER_BYTES: u64 = 64
+/// `sizeof(SectionEntry)`.
+pub const ENTRY_BYTES: u64 = 128
+/// The most sections a header can hold.
+pub const MAX_SECTIONS: u64 = (HEADER_BYTES - FILE_HEADER_BYTES) / ENTRY_BYTES
+/// The name field: 64 bytes, NUL padded.
+pub const NAME_BYTES: u64 = 64
+/// One file, which is what every pack in this project is.
+pub const VERSION_ONE_FILE: u32 = 2
+/// A pack cut into parts. This reader refuses it rather than half-reading it.
+pub const VERSION_PARTS: u32 = 3
+/// Sections start at a multiple of this.
+pub const SECTION_ALIGN: u64 = 2 * 1024 * 1024
+
+/// The outcome of parsing a header, or the reason an accessor refused. `Ok` is the parsed state, as
+/// `gguf.Status` does it, because parsing is pure and cannot close a descriptor on the way out.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Ok,
+    /// Shorter than the header says, or a section that runs past the end of the file.
+    Truncated { have: u64, need: u64 },
+    /// The first eight bytes are not `BASALTMF`.
+    BadMagic,
+    /// A version this reader does not know.
+    BadVersion { version: u32 },
+    /// The section table claims more entries than the header can hold.
+    TooManySections { n: u32 },
+    /// A section offset that is not a multiple of 2 MiB.
+    Unaligned { offset: u64 },
+    /// The section lives in another part of a multi-file pack.
+    NotOneFile { part: u8 },
+    /// The name asked for is not in the table.
+    NoSuchSection,
+}
+
+/// One entry of the section table.
+@derive(Copy)
+pub struct Section {
+    pub offset: u64,
+    pub bytes: u64,
+    pub part: u8,
+}
+
+/// The section table, as parsed from the first 64 KiB.
+pub struct Header {
+    pub status: Status,
+    pub version: u32,
+    pub file_bytes: u64,
+    /// `n * 64` bytes of NUL-padded names, in table order.
+    pub names: Vec<u8>,
+    pub offsets: Vec<u64>,
+    pub sizes: Vec<u64>,
+    pub parts: Vec<u8>,
+}
+
+/// An open pack: the descriptor and its header.
+pub struct Pack {
+    pub fd: std.os.Fd,
+    pub header: Header,
+}
+
+pub fn Header.count(h: Header) -> u64 {
+    h.offsets.len()
+}
+
+/// Entry `i`'s name as the raw 64 bytes, trailing NULs included.
+pub fn Header.name_at(h: Header, i: u64) -> [u8] {
+    let all = h.names.view_of()
+    all[i * NAME_BYTES..(i + 1) * NAME_BYTES]
+}
+
+/// Entry `i` of the table, without its name.
+pub fn Header.section_at(h: Header, i: u64) -> Section {
+    let part = h.parts[i]
+    Section { offset: h.offsets[i], bytes: h.sizes[i], part: part }
+}
+
+fn le_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+fn le_u64(b: [u8], at: u64) -> u64 {
+    le_u32(b, at).to_u64() | (le_u32(b, at + 4).to_u64() << 32)
+}
+
+fn magic_ok(b: [u8]) -> bool {
+    b[0] == 66 && b[1] == 65 && b[2] == 83 && b[3] == 65 && b[4] == 76 && b[5] == 84 && b[6] == 77 && b[7] == 70
+}
+
+/// True when a 64-byte table name equals `want`: a prefix match with nothing but NULs after it, which is
+/// how every name in this container is stored.
+pub fn name_is(raw: [u8], want: [u8]) -> bool {
+    if want.len() > raw.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < want.len() {
+        if raw[i] != want[i] {
+            return false
+        }
+        i = i + 1
+    }
+    while i < raw.len() {
+        if raw[i] != 0 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Parses the header out of the first 64 KiB. `have` is the file's real size, checked against the
+/// header's own claim so a copy cut short is refused here rather than in the middle of a tensor.
+pub fn parse_header(bytes: [u8], have: u64) -> Header {
+    let refused = Header {
+        status: Status.Ok, version: 0, file_bytes: 0,
+        names: Vec.with_capacity(0),
+        offsets: Vec.with_capacity(0),
+        sizes: Vec.with_capacity(0),
+        parts: Vec.with_capacity(0),
+    }
+    if bytes.len() < FILE_HEADER_BYTES {
+        return Header { status: Status.Truncated { have: bytes.len(), need: FILE_HEADER_BYTES }, ..refused }
+    }
+    if !magic_ok(bytes) {
+        return Header { status: Status.BadMagic, ..refused }
+    }
+    let version = le_u32(bytes, 8)
+    if version != VERSION_ONE_FILE && version != VERSION_PARTS {
+        return Header { status: Status.BadVersion { version: version }, ..refused }
+    }
+    let n_sections = le_u32(bytes, 12)
+    let file_bytes = le_u64(bytes, 16)
+    if file_bytes != have {
+        return Header { status: Status.Truncated { have: have, need: file_bytes }, ..refused }
+    }
+    if n_sections.to_u64() > MAX_SECTIONS {
+        return Header { status: Status.TooManySections { n: n_sections }, ..refused }
+    }
+
+    let names: Vec<u8> = Vec.with_capacity(n_sections.to_u64() * NAME_BYTES)
+    let offsets: Vec<u64> = Vec.with_capacity(n_sections.to_u64())
+    let sizes: Vec<u64> = Vec.with_capacity(n_sections.to_u64())
+    let parts: Vec<u8> = Vec.with_capacity(n_sections.to_u64())
+    for i in 0..n_sections.to_u64() {
+        let base = FILE_HEADER_BYTES + i * ENTRY_BYTES
+        for j in 0..NAME_BYTES {
+            names.push(bytes[base + j])
+        }
+        let offset = le_u64(bytes, base + NAME_BYTES)
+        let size = le_u64(bytes, base + NAME_BYTES + 8)
+        // The SHA-256 sits between the size and the part byte: 32 bytes of it.
+        let entry_part = bytes[base + NAME_BYTES + 16 + 32]
+        if offset % SECTION_ALIGN != 0 {
+            return Header { status: Status.Unaligned { offset: offset }, ..refused }
+        }
+        if offset > have || size > have - offset {
+            return Header { status: Status.Truncated { have: have, need: offset + size }, ..refused }
+        }
+        offsets.push(offset)
+        sizes.push(size)
+        parts.push(entry_part)
+    }
+    Header {
+        status: Status.Ok,
+        version: version,
+        file_bytes: file_bytes,
+        names: names,
+        offsets: offsets,
+        sizes: sizes,
+        parts: parts,
+    }
+}
+
+/// Opens a pack and reads its header. The descriptor must be released with [[Pack.close]].
+///
+/// The two calls after `open` cannot use `?`: a descriptor is linear, so every exit has to consume it,
+/// and `?` would return with the file still open. They close it themselves on the way out instead.
+pub fn open(path: str) -> Pack needs { std.sys.Fs } fails { std.sys.IoError, Status } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let have: u64 = std.sys.Fs.size(fd) catch {
+        reason => {
+            // The descriptor is linear: it must be consumed on this path too. A failure to
+            // close is itself an I/O error, and reporting it beats hiding it.
+            std.sys.Fs.close(move fd) catch {
+                close_reason => fail close_reason
+            }
+            fail reason
+        }
+    }
+    let raw = std.bytes.Bytes.new()
+    let got: u64 = std.sys.Fs.read_at(fd, 0, HEADER_BYTES, mut raw) catch {
+        reason => {
+            std.sys.Fs.close(move fd) catch {
+                close_reason => fail close_reason
+            }
+            fail reason
+        }
+    }
+    let header = parse_header(raw.view_of()[0..got], have)
+    if header.status != Status.Ok {
+        std.sys.Fs.close(move fd)?
+        fail header.status
+    }
+    Pack { fd: fd, header: header }
+}
+
+pub fn Pack.count(p: Pack) -> u64 {
+    p.header.count()
+}
+
+/// The section called `want`, or `None` when the table has no such name.
+pub fn Pack.find(p: Pack, want: [u8]) -> Option<Section> {
+    let i: u64 = 0
+    while i < p.header.count() {
+        if name_is(p.header.name_at(i), want) {
+            return .Some(p.header.section_at(i))
+        }
+        i = i + 1
+    }
+    .None
+}
+
+/// The section called `want`. Refused when it is missing or lives in another part.
+pub fn Pack.need(p: Pack, want: [u8]) -> Section fails { Status } {
+    let .Some(s) = p.find(want) else { fail Status.NoSuchSection }
+    if s.part != 0 {
+        fail Status.NotOneFile { part: s.part }
+    }
+    s
+}
+
+/// Reads `len` bytes of a section starting `at` bytes into it. The repacker walks the 19 GB `gguf`
+/// section in windows this way and never needs the whole thing at once.
+pub fn Pack.read_part(p: Pack, s: Section, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Status } {
+    if at > s.bytes || len > s.bytes - at {
+        fail Status.Truncated { have: s.bytes, need: at + len }
+    }
+    let raw = std.bytes.Bytes.new()
+    let got = std.sys.Fs.read_at(p.fd, s.offset + at, len, mut raw)?
+    let all = raw.view_of()
+    let out: Vec<u8> = Vec.with_capacity(got)
+    for i in 0..got {
+        out.push(all[i])
+    }
+    out
+}
+
+/// Reads a whole section. Only sensible for a small one: `gguf` is 19 GB.
+pub fn Pack.read_all(p: Pack, s: Section) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Status } {
+    p.read_part(s, 0, s.bytes)?
+}
+
+pub fn Pack.close(move p: Pack) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.close(move p.fd)?
+}

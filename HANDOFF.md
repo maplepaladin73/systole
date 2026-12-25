@@ -1,0 +1,624 @@
+# HANDOFF — systole (the Blood inference engine)
+
+**The engine is called `systole`** — the contraction that ejects blood, one beat per token. Its two
+phases are diastole (the prompt pass, which fills the cache) and systole (decode). The folder is still
+`research/blood-inference-engine` and only gets renamed at publication. The plan lives in
+`ROADMAP.md` beside this file; read that first if you want the forward view rather than the history.
+
+Written 2026-12-25 by Emily (main agent) for a cloud model taking over.
+Read this top to bottom before touching anything. It is self-contained.
+
+**Update 2026-12-25 (the cloud model that took over):** step 2b is complete — the full
+LFM3-Omni-2B forward pass and greedy decode now run in Blood on CPU, verified against
+`llama.cpp`. Sections 2, 3 and 7 are updated in place; section 6 gained four traps.
+
+**Update: step 4b is complete — 187 tok/s decode on the RTX 5090.** Q8_0 weights are
+resident (1.73 GB) and `gemv_q8_0` fuses dequantisation into the GEMV, so a token reads the
+weights once instead of writing 6.9 GB of f32 and reading it back. A token costs 5.3 ms:
+4.4 ms of matvecs (142 of them, 30.7 µs each at 457 GB/s) plus 0.31 ms for the LM head and
+0.47 ms of host elementwise work. Parity with the CPU oracle is 1.5e-5 over 128000 logits,
+top-1 agreeing. The kernel's architecture is discovered at run time (`sm_120` here,
+`sm_121` on a Spark's GB10) and a test asserts it matches the device.
+
+Two things that were wrong before this and are worth not re-learning: the "34.8 ms of host
+elementwise work" was a residual, not a measurement (it is 0.47 ms), and the timing harness
+itself cost more than the engine — it assigned a 128000-element `Vec` per token and timed the
+device loop after the CPU oracle, where OpenBLAS's spinning threads and the `basalt` co-tenant
+make the same five calls measure five times slower. Detail in `prototype/README.md`,
+"Step 4b notes".
+
+---
+
+## 0. Publishing, and the private repo
+
+The engine is a folder inside a 16 GB private workspace repository
+(`/home/robert/.openclaw/workspace`, branch `master`, no remote). It also exists as its own
+repository, **private**: `https://github.com/maplepaladin73/systole`, branch `main`.
+That one holds only `research/blood-inference-engine` (31 files, with the history the workspace repo
+has for that folder), produced with `git subtree split -P research/blood-inference-engine`. Nothing
+about this project is public: an anonymous request for the repo returns 404.
+
+It stays private until Rob says otherwise. To publish, the only step is flipping visibility:
+`gh repo edit maplepaladin73/systole --visibility public`.
+
+**robert2 has no GitHub credentials**, so pushes go out from the Mac, where `gh` is logged in as
+`maplepaladin73`. The cycle after committing here:
+
+```sh
+# on robert2 — rebuild the split branch and hand it over as a bundle
+cd /home/robert/.openclaw/workspace
+git subtree split -P research/blood-inference-engine -b engine-split   # reuses the existing branch
+git bundle create /tmp/engine.bundle engine-split
+
+# on the Mac — where gh holds the credentials
+scp robert2:/tmp/engine.bundle /tmp/engine.bundle
+git -C /tmp/engine-push fetch /tmp/engine.bundle engine-split
+git -C /tmp/engine-push push origin FETCH_HEAD:main
+```
+
+Verify with `gh api repos/maplepaladin73/systole/commits/main --jq .sha`, which should equal the
+bundle's head.
+
+**`basalt` is currently stopped** (the 2026-12-25 maintenance window). It was a transient systemd user
+unit, `gl-loop-serve.service`, running a 30B NVFP4 model, and it held 26.3 GB of the 32.6 GB card.
+Restart it with `/home/robert/maintenance/restart-basalt.sh` on robert2, or re-create the unit with the
+`systemd-run` line in the comment at the top of that script; the captured unit file sits beside it. Do
+not leave the card in this state without telling Rob.
+
+`/tmp/engine-push` is a clone of the bundle standing in for the Mac copy; it lives in `/tmp`, so
+re-create it from the bundle if it is gone. Do not add a remote to the workspace repo itself: its
+history is the whole workspace, and pushing it would publish diaries, briefs and unrelated projects.
+
+---
+
+## 1. Mission
+
+Build a **specialized, single-model, single-architecture inference engine in Blood**
+(anomalyco/blood — a pre-alpha systems language), tuned for one MoE model with
+hardcoded shapes and state-of-the-art methods.
+
+**Aim (revised 2026-12-25): replace `basalt` with systole, serving our own fine-tuned model on our own
+GPU, then the same engine across the DGX Sparks with expert streaming.** The bar is `basalt` itself on
+`Amuse-Glimmer-30B-v1-NVFP4`: 84-110 tok/s decode, 2387-2412 tok/s prefill, 262144 context, 4 lanes,
+spec-16, vision and grammar. The old framing against Atlas' ~30-35 tok/s ceiling was too easy and the
+wrong engine to beat. `ROADMAP.md` carries the gap list and the phases; this file carries the history and
+the traps.
+
+Owner: Rob (Gateway owner, Ottawa). Budget-conscious: no new paid services
+without his OK. No optional extras; he wants measurable results.
+
+---
+
+## 2. Where the project stands
+
+| Step | Status |
+|---|---|
+| 1. Install Blood, verify FFI (blas.cblas → OpenBLAS) | ✅ done 2026-12-23 |
+| 2a. GGUF load + Q8_0 dequant + single sgemm | ✅ done 2026-12-23 (5/5 tests) |
+| 2b. Full transformer forward pass + token generation (CPU) | ✅ done 2026-12-25 (12/12 tests, verified vs llama.cpp) |
+| 3. CUDA FFI wrapper (libcudart + libcublas) | ✅ done 2026-12-25 (22/22 tests, cublas == cblas across 3 shapes) |
+| 4a. LFM3 forward pass with device matvecs | ✅ done 2026-12-25 (25/25 tests, max |gpu − cpu| 2.4e-5 over 128000 logits) |
+| 4b. Q8_0-resident weights + fused Q8 GEMV | ✅ done 2026-12-25 (30/30, 187 tok/s, parity 1.5e-5) |
+| 4c. GPU inference engine (KV in VRAM, scheduler, HTTP) | ⬜ next — 4b done, decode is 5.3 ms/token |
+| 5. Benchmark vs Atlas | ⬜ |
+
+### Verified facts (evidence)
+
+- Blood **0.0.21** installed on robert2 at `/home/robert/.blood/bin/blood`.
+- `blood new hello && blood test && blood run` works.
+- All 6 `blas.cblas.Live` FFI tests pass when `LIBRARY_PATH=/tmp` (symlink
+  `/tmp/libopenblas.so` → `/usr/lib/x86_64-linux-gnu/libopenblas.so.0`).
+- GGUF read of `/home/robert/models/lfm3-omni/LFM3-Omni-2B-Q8_0.gguf`:
+  - version 3, 287 tensors, 43 KV entries, file_type 7 (Q8_0), 1,846,240,768 bytes
+  - architecture `lfm3`, name "LFM3 Omni 2B", embedding_length 2048,
+    tokenizer.ggml.tokens count 128000
+- Q8_0 dequantization (34-byte block = f16 scale + 32×i8) produces finite,
+  non-zero f32 values (first 8: -0.0224, 0.0256, -0.0112, 0.0208, 0.0084,
+  -0.0224, 0.0040, -0.0032); has_nan false, has_inf false.
+- `blas.Blas.sgemm` via `provide { blas.cblas.Sys, blas.cblas.Live }`:
+  C = A·I → max |C−A| = 0.0; C = A·A → finite, non-zero.
+- 5/5 tests pass: `f16_to_f32 known values`, `dequant_q8_0_block identity scale`,
+  `dequant_q8_0 empty`, `dequant_q8_0 single block`, `dequant_q8_0 roundtrip`.
+
+### Verified facts for step 2b (2026-12-25)
+
+- Whole-model dequant to f32: 1,728,801,600 values = 6,915,206,400 bytes; peak RSS 8.6 GB.
+- Full `blood run` (1.85 GB dequant + 13 forward passes) = **10.8 s wall** on 32 CPU cores.
+- Logits are finite (`has_nan: false, has_inf: false`) and the top-20 next-token set, its
+  order, and the greedy continuation all match `llama.cpp` on the same GGUF.
+- Matching means: same tokenization, same top-20 set, logit gaps within 0.05-0.2 nats.
+  The residual gap is quantization (llama.cpp runs an f16 KV cache and Q8_0 activations;
+  this engine keeps exact f32), not a semantic difference.
+- A second, independently written numpy implementation (`prototype/tools/ref_lfm3.py`)
+  agrees with the Blood logits to ~1e-4, which is what isolated the RoPE bug below.
+- CUDA FFI works end to end (step 3): `libcudart` + `libcublas` bound through `vendor/cuda`,
+  RTX 5090 reported, cuBLAS 120901, and `cublasSgemm_v2` agrees with OpenBLAS `sgemm` to
+  **1.3e-5** on 128x256·256x192, plus 256x32·32x48 (tall) and a symmetric 64x32·32x64
+  `A·Aᵀ` case. `blood run` prints all three.
+- The GPU tests are falsifiable, and that was checked by sabotage: with `bi_sgemm` replaced by
+  a NaN-poisoning stub in a scratch copy, the parity test fails (`inf > 1e-4`). Before the
+  `max_abs_diff` fix it passed — `NaN > worst` is false, so NaN read as zero difference.
+  Never trust a float comparison that has not been shown to fail.
+- `"The capital of France is"` → the model genuinely predicts `" is"`, then repeats it.
+  That is the base model without a chat template, not engine error: `llama.cpp` produces the
+  same `" is is is is is is is is"`. Judge future changes by logit values, never by whether
+  the text looks sensible.
+
+---
+
+## 3. Files (all under `/home/robert/.openclaw/workspace/research/blood-inference-engine/`)
+
+| Path | What |
+|---|---|
+| `HANDOFF.md` | this file |
+| `plan.md` | original roadmap and decisions |
+| `prototype/main.blood` | entry point: step 2a checks, then calls step 2b; 5 step-2a tests |
+| `prototype/engine.blood` | step 2b: tensor loading, kernels, both block types, forward pass, decode, 7 tests |
+| `prototype/package.blood` | manifest: deps `gguf`, `blas`, `blas.cblas` (allow_ffi), `libm` (allow_ffi), `ffi: Ffi { linux: Link { libs: ["openblas"] } }`, caps incl. `.Env` |
+| `prototype/workspace.blood` | workspace members: vendor/gguf, vendor/blas, vendor/blas/cblas, vendor/libm, `.` |
+| `prototype/vendor/gguf/` | vendored GGUF reader (copied from blood repo) |
+| `prototype/vendor/blas/` | vendored BLAS service contract |
+| `prototype/vendor/blas/cblas/` | vendored CBLAS FFI provider (the FFI template for step 3) |
+| `prototype/vendor/libm/` | libm FFI provider (`expf`/`sinf`/`cosf`/`powf` + a `Math` service layer); same shape as cblas |
+| `prototype/vendor/cuda/` | CUDA FFI: `shim.c` (value-ABI shim over cudart/cuBLAS, no CUDA headers), `sys.blood` (extern service), `cuda.blood` (`Gpu` contract + `Live` with `Buffer` validation) |
+| `prototype/gpu.blood` | step 3: device info, GPU-vs-CPU `gemm` parity across three shapes, 8 tests |
+| `prototype/tools/ref_lfm3.py` | independent numpy twin of the graph, for logit comparison |
+| `prototype/README.md` | build/run + results summary |
+| `prototype/src/` | empty (future) |
+
+Knowledge page: "Blood Inference Engine" (type project) — id
+`cc9fa054-c39a-4c84-83e5-346a18e307df`.
+
+---
+
+## 4. Environment — robert2 (the host these files live on)
+
+- User `robert`, 32 cores, ~89 GB RAM. **RTX 5090 (32 GB)**, driver 595.91.07.
+- **CUDA 12.9 toolkit present**: `/usr/local/cuda` (libcudart.so.12, libcublas.so.12, nvcc at `/home/robert/bin/nvcc`).
+- Clang 18.1.8 (`clang-18`; plain `clang` not on PATH — Blood's compiler locates it itself).
+- Blood: `/home/robert/.blood/bin/blood` (v0.0.21). Put it on PATH for every shell.
+- OpenBLAS runtime exists but the dev symlink does not: `libopenblas.so.0` is in
+  `/usr/lib/x86_64-linux-gnu/`. Workaround used:
+  ```sh
+  ln -sf /usr/lib/x86_64-linux-gnu/libopenblas.so.0 /tmp/libopenblas.so
+  export LIBRARY_PATH="/tmp:$LIBRARY_PATH"
+  ```
+  **No passwordless sudo** — do not try `sudo apt`. This `/tmp` symlink is the
+  supported way here (it may need recreating after reboot).
+- CUDA needs the same treatment for the same reason (its libs are only in `ldconfig`, which
+  the linker does not read). All three symlinks, recreate after any reboot:
+  ```sh
+  ln -sfn /usr/lib/x86_64-linux-gnu/libopenblas.so.0 /tmp/libopenblas.so
+  ln -sfn /usr/local/cuda/lib64/libcudart.so /tmp/libcudart.so
+  ln -sfn /usr/local/cuda/lib64/libcublas.so /tmp/libcublas.so
+  export LIBRARY_PATH="/tmp:$LIBRARY_PATH"
+  ```
+- Blood source repo (read-only reference, also has docs + skill):
+  **`/tmp/blood-repo`** (clone of https://github.com/anomalyco/blood HEAD, ~994 MB).
+  If missing: `git clone --depth 1 https://github.com/anomalyco/blood /tmp/blood-repo`.
+  Key docs: `skills/blood/SKILL.md`, `pkg/blas/cblas/README.md`,
+  `pkg/gguf/README.md`, `pkg/gpu/README.md`, `docs/`.
+  Re-vendoring after a repo update = copy the three package folders into `prototype/vendor/`.
+
+### Models on robert2 (`/home/robert/models/`)
+
+| Model | Size | Notes |
+|---|---|---|
+| `lfm3-omni/LFM3-Omni-2B-Q8_0.gguf` | 1.85 GB | what step 2a uses. arch `lfm3`, hybrid (shortconv + attention) |
+| `Orion-26B-A4B-v1h-Q4_K_M.gguf` | 16.8 GB | **the MoE target**: arch `gemma4`, 30 blocks, embed 2816, 128 experts / 8 used, ffn expert len 704, head_count 16, head_count_kv varies (8 → 2 every 6th), 262144 ctx, 262144 vocab, rope base 1e6, final logit softcap 30.0, sliding_window 1024, key/value len 512 (256 for swa) |
+
+Note: the "single MoE" target described in the original decision is the Orion/gemma4
+MoE (128 experts, top-8). LFM3-2B is dense-ish and **hybrid**: blocks 0,1,3 are
+shortconv blocks (no attention), blocks 2,4,7,10,... have attention
+(`attn_kv` 4). Because of that, LFM3 is a fine pipeline test model but **not** the
+simplest "full transformer block" target — see step 2b.
+
+---
+
+## 5. Build / test / run (exact commands)
+
+```sh
+export PATH="/home/robert/.blood/bin:$PATH"
+export LIBRARY_PATH="/tmp:$LIBRARY_PATH"   # see the three symlinks below
+cd /home/robert/.openclaw/workspace/research/blood-inference-engine/prototype
+
+BLOOD_TEST_COHORT=0 blood test   # 25 tests; cohorting MUST be off, see below
+blood run        # all steps, prints every check
+blood check      # type check
+blood lint       # lint (style config in repo)
+```
+
+**`BLOOD_TEST_COHORT=0` is required.** With the default cohorting, `blood test`
+runs several tests at once as threads in one process, and the CUDA layer is
+single-task by design (one cuBLAS handle, one stream, one device). Concurrent
+tests then fail at random — `cuda.Error` tag 1/tag 2 from `info()`, `alloc()` and
+`gemm()` — while every test passes on its own. Measured: 2 failing runs out of 3
+with cohorting on, 3 clean runs out of 3 with `BLOOD_TEST_COHORT=0`. Test
+binaries also each hold a CUDA context, and the card has ~3.2 GB free, so a
+handful of parallel CUDA tests can also push the co-tenant's free memory to zero.
+
+`blood` is store-backed: edits auto-sync on the default branch; `blood test`
+reuses cached results (`BLOOD_NO_VERDICT_CACHE=1` forces a real run). Exit code 2
+on zero matched tests. `BLOOD_SKIP_CPU=1 blood run` runs only step 4, which is how
+the device pass is timed without ~10 s of CPU steps in the same wall clock.
+`BLOOD_PROMPT=597,5205,...` overrides the prompt ids.
+
+Compiler/repo work needs `blood new PKG` or use an existing package.
+`blood guide` (list), `blood guide std`, `blood guide ffi`, `blood guide packages`,
+`blood guide concurrency`, `blood guide effects`, `blood guide perf` are offline docs.
+
+---
+
+## 6. Blood language essentials (0.0.21)
+
+Pre-alpha: **no backward compatibility before 1.0**; crypto/TLS unaudited.
+Read `skills/blood/SKILL.md` in /tmp/blood-repo for the full guide.
+
+Syntax that trips people:
+
+- No `let mut`: `let i: u64 = 0`, then `i += 1`. Mut binding is automatic.
+- `let x = ...`; `for i in 0..n`; `match` with arms `.Some(v) => ...`;
+  `if x is .Some(v)`, `let .Some(v) = x else { return }`.
+- Function effects: `fn f(x: T) -> U needs { Service } fails { Err }`.
+- Error handling: `f()?`, `f() ?? default`, `try { ... } catch { E { .. } => v }`.
+- Closures: `xs.filter { x => x.ok }`, `A -> B`; closures can't live in locals/fields.
+- String interpolation: `"hi ${x}"`, `s.len()`, `s.starts_with(t)`.
+- Vectors: `Vec.new<T>()`, `Vec.with_capacity(n)`, `.push(move x)`, `.len()`,
+  `.get(i)` fails, `[i]` traps, `.view_of()`, `.view_of_mut()`.
+- Option: `.Some(x)`, `.None`; `.is_some()`, `.unwrap_or(x)`, `o??fb`.
+- Slices: `data[off + i]`; `[u8]` auto-borrows; `data.len()`.
+- Numbers: `32u64`, `0.0f32`, `i.to_f32()`, `i.to_i8()`, `std.f32.from_bits(u32)`.
+- Comments `//` / `///` only (no `/* */`), one statement per line.
+- `provide { Service } { ... }` = dependency injection; tests use
+  `provide { std.sys.MemFs }`.
+- No `as` casts (`as` is a keyword, use `.to_u64()` etc.).
+- `test "name" { ... }` blocks; property tests take `(seed: u64, mut random: std.Tape)`.
+
+### Traps found while writing step 2b
+
+- **Only a root can `provide` an `extern service`.** `provide { blas.cblas.Sys, ... }` inside a
+  library function is rejected; `main` (or a `test`) must provide it and the callee declares
+  `needs { blas.Blas, libm.Math }`. Layers may be provided anywhere; raw `extern service`s may not.
+- **A capability needs declaring twice**: `needs { std.sys.Env }` on the function, and `.Env` in
+  `caps`/`test_caps` in `package.blood`, or the compiler refuses the `provide`.
+- **`let mut` is gone** in 0.0.21 (locals are mutable until borrowed): `let i: u64 = 0` then
+  `i += 1`. `mut` only appears at call sites (`f(mut x)`, `mut v.view_of_mut()`).
+- **`std` has `sqrt`/`abs`/`fma` but no `exp`/`sin`/`cos`/`pow`** — softmax, sigmoid, SiLU and
+  RoPE all need them, so `vendor/libm` exists. Copy the `blas/cblas` split: `sys.blood` holds the
+  `extern service` with `ffi.symbols` pinned, `libm.blood` holds a service contract plus a `Live`
+  layer. Remember `Dep { name: "libm", caps: [], allow_ffi: true }`.
+- **A package may not read CUDA's headers.** `include_dirs` must stay inside the package;
+  `c_flags` admits `-I` only for the package itself or one fixed system tree (`/usr/include`,
+  `/usr/local/include`, `/usr/lib`, `/usr/local/lib`, `/opt/homebrew/*`), and `-isystem` is
+  refused outright. `/usr/local/cuda/include` is in neither list, and a package may not hold a
+  symlink ("a load reads only a package's own regular files"). So `vendor/cuda/shim.c` declares
+  the CUDA 12 C ABI itself — verify symbol names with `nm -D` before relying on them.
+- `@ptr` is a parameter *attribute*, not part of the type: `fn f(@ptr x: [f32])`, and an
+  out-param needs `@ptr mut` or the compiler reads it as a view and rejects `mut` at the call.
+- A `catch` over an enum must name variants (no `E { .. }` for enums); add `_ => ?` to pass the
+  rest on, or bind one arm (`e => ...`) to report. `blood lint` rejects a catch-all that drops
+  the failure, which is what you want.
+- Inner `if` blocks swallow a trailing expression as a return value: end such a function with
+  `return value`, and remember a `Layer`/`Live` implementation must repeat the service's
+  return type (`fn alloc(...) -> Buffer fails { Error }`).
+- Each GGUF tensor has `dims[0]` contiguous, so it is `[rows = product(dims[1..]), cols = dims[0]]`
+  in row-major terms, and `sgemv(.NoTrans, rows, cols, ...)` maps `x[cols] -> y[rows]` directly.
+  Do not transpose GGUF weights; a wrong transpose still yields plausible-looking logits.
+
+### package.blood / FFI manifest (what our prototype uses)
+
+```blood
+Package {
+    name: "blood_inference"
+    version: "0.1.0"
+    entry: "blood_inference.main"
+    caps: [.Fs, .Stdio, .Clock]
+    test_caps: [.Fs, .Stdio, .Clock]
+    deps: [
+        Dep { name: "gguf", caps: [] },
+        Dep { name: "blas", caps: [] },
+        Dep { name: "blas.cblas", caps: [], allow_ffi: true },
+    ]
+    ffi: Ffi {
+        linux: Link { libs: ["openblas"] }
+    }
+}
+```
+
+### FFI (needed for step 3) — from `blood guide ffi`
+
+- `extern service Name { fn op(p: T) -> R = "c_symbol"; }`
+- `[T]`/`mut [T]` map to `(ptr, size_t)`; `@ptr [T]` → flat `T *`;
+  `@repr(C)` structs map as pointers; `move` → by value;
+  `std.ffi.CStr` = NUL-terminated `const char *`; `fails { std.os.Errno }` on negative results.
+- `ffi: Ffi { linux: Link { libs: ["cudart", "cublas"], lib_dirs: ["/usr/local/cuda/lib64"], include_dirs: ["/usr/local/cuda/include"], c_sources: [...] } }`
+  (fields: common/macos/linux/windows, each Link with c_sources, include_dirs,
+  c_flags, libs, lib_dirs, frameworks, ld_flags).
+- External deps that use FFI need `Dep { allow_ffi: true }`; root main/tests can
+  `provide { <dep service> }` when the edge has allow_ffi.
+- `@export` / `@c_fn` for callbacks; `@repr(C)` layouts; `blood build --emit cdylib|staticlib`.
+- **Template in-tree:** `prototype/vendor/blas/cblas/sys.blood` (the 12 `cblas_*`
+  extern declarations + `package.blood` with `ffi: Ffi { linux: Link { libs: ["openblas"] } }`)
+  and `cblas.blood` (the `Live` provider + shared validation). Copy this pattern
+  for cuBLAS/cudart.
+
+---
+
+## 7. What to do next
+
+### Step 2b — full forward pass + token generation (CPU) — DONE 2026-12-25
+
+Delivered in `prototype/engine.blood`. `blood run` dequantizes the whole model, replays the
+prompt one token at a time, prints the top-20 next-token candidates and generates 8 tokens.
+Prompt ids come from `BLOOD_PROMPT` (`"597,5205,302,3980,355"` by default); generated tokens
+are printed from `tokenizer.ggml.tokens`.
+
+The block graph, pinned against `llama.cpp`'s `src/models/lfm3.cpp` (causal decode path):
+
+```text
+prev = x
+x = <attn | shortconv>( RMSNorm(attn_norm, x) )
+x = RMSNorm(post_attention_norm, x)          # sandwich norm, BEFORE the residual
+x = prev + x
+h = RMSNorm(ffn_norm, x)
+x = x + RMSNorm(post_ffw_norm, ffn_down( silu(ffn_gate(h)) * ffn_up(h) ))
+```
+
+- attention block: QKV `sgemv` → per-head RMSNorm on Q and K over `head_dim` 128 → RoPE
+  on Q and K → causal GQA attention (16 query heads over 4 KV heads, mapping `h / 4`,
+  scale `1/sqrt(128)`) → multiply each head by `sigmoid(attn_gate · xn)` (one scalar per
+  head, broadcast over its 128 dims) → `attn_output`.
+- shortconv block: `in_proj` → 6144 split into `b`, `c`, `x` → `b*x` → 7-tap causal
+  depthwise conv over the last 6 `b*x` vectors plus the current one → `c ⊙ conv` →
+  `out_proj`. Kernel layout is `conv_w[channel * 7 + tap]`.
+- final: `output_norm` then `token_embd.weight` as the tied LM head (there is no
+  `output.weight` in this GGUF).
+
+Not done, and deliberately so: BPE encoding, chat templates, EOS/stop handling, batched
+prefill, quantized (non-f32) weights, and any context beyond `CTX = 64`.
+
+### Step 2c — optional correctness/performance follow-ups
+
+1. Keep weights in Q8_0 and dequantize inside the matvec; that is the honest fix for the
+   ~0.15 s/token CPU decode and it is a prerequisite for step 4 anyway.
+2. Batched prefill (one `sgemm` per projection instead of one `sgemv` per token).
+3. A BPE encoder, so prompts can be text and `blood run` stops needing `BLOOD_PROMPT`.
+4. A regression test that pins the top-1 token for a fixed prompt, so future refactors
+   cannot silently change numerics. The reference values are in section 2.
+
+### Step 3 — CUDA FFI wrapper — DONE 2026-12-25
+
+Delivered in `vendor/cuda/` + `gpu.blood`. What exists:
+
+- `shim.c`: a value-ABI shim. Device pointers cross as `int64_t` handles, host buffers as flat
+  `float*` from Blood slices, so no pointer work happens in Blood (that would need `std.Unsafe`).
+  The shim also owns a registry of live handles and their byte sizes, so releasing a stale handle
+  or copying a length that does not match the allocation fails instead of silently corrupting.
+  It keeps one cuBLAS handle and one stream for the process; downloads synchronise the stream.
+- Bound: `cudaGetDeviceCount/SetDevice/GetDevice`, `cudaMemGetInfo`, `cudaMalloc/Free`,
+  `cudaMemcpyAsync`, `cudaStreamCreate/Synchronize/Destroy`, `cudaGetDeviceProperties_v2`,
+  `cublasCreate/Destroy/GetVersion/SetStream/Sgemm` (all `_v2`), and `cudaGetLastError`.
+  Not bound: `cublasGemmEx`/`cublasLtMatmul` (FP8/NVFP4 later), custom `.cu` kernels.
+- `cuda.blood`: `Gpu` service with `info`, `set_device`, `alloc`/`release`, `upload`/`download`,
+  `gemm`, `sync`, `shutdown`, typed `Error`, and a `Buffer { handle, bytes }` that carries its size.
+- `gpu.blood`: `run_step_3` probes three shapes, plus 10 tests: device info, parity, round-trip,
+  size-mismatch refusal both directions, double-release refusal, stale-handle refusal after the
+  allocator recycles an address, zero-alloc refusal, shutdown refusing while a buffer is live,
+  shutdown-then-still-works, and the NaN/length behaviour of `max_abs_diff`.
+
+Parity: `cublasSgemm_v2` vs `cblas_sgemm` max |diff| **1.3e-5** on 128x256·256x192, checked also
+on 256x32·32x48 (tall: a wrong leading dimension is accepted rather than refused there) and on a
+symmetric 64x32·32x64 `A·Aᵀ` (where a transposed store would otherwise be invisible).
+
+### Step 4 prerequisites (from the step 3 review, before writing the engine)
+
+These are cheap now and expensive later. Step 3 deliberately did **not** solve them:
+
+1. **Thread/task context.** One cuBLAS handle, one stream, one device selection, process-wide.
+   `cuda.Sys` is not `shareable`, so Blood workers currently cannot call it at all. Step 4's
+   scheduler needs a per-task context (device, handle, stream) and a `Mutex`, or a documented
+   single-task rule. Do not mark `Sys` shareable without the lock. **Step 4a made this concrete:**
+   with `blood test` cohorting on, parallel CUDA tests fail at random until it is off — that is
+   this gap, not a flaky assertion.
+2. **Do not call `cudaDeviceReset` in library code** — `shutdown` destroys only this layer's
+   handle and stream, on purpose.
+3. **Error-code spaces.** Shim refusals are negative (`-1` no cuBLAS, `-2` cuBLAS call, `-3`
+   registry full, `-4` unknown handle, `-5` size mismatch, `-6` no stream, `-7` buffers still live);
+   CUDA/cuBLAS codes are non-negative. Keep that split if you add calls, and note `shutdown`
+   refuses with `-7` while anything is still allocated.
+4. **Buffer lifetime.** `Buffer` is `Copy` (there are too many call sites to thread `move`
+   through), so liveness rests on the shim registry: `(generation, slot)` handles that stay refused
+   after an address is recycled, at most 4096 live buffers, linear scan per call. Keep every
+   allocation paired with a release, including on error paths — `gemm_on_both` in `gpu.blood` shows
+   the pattern (allocations inside the guarded block, `try_release` so cleanup cannot mask the
+   original failure).
+5. **No sub-range copies.** `upload`/`download` demand a whole buffer, so per-layer KV writes need
+   an offset+count API before the cache can live in VRAM.
+6. **`beta` is fixed at 0** and there is no `m == 1` decode path yet; both matter for step 4.
+
+### Step 4a — LFM3 forward pass with device matvecs — DONE 2026-12-25
+
+Rob's gate-1 decision: step 4 starts with the LFM3 GPU port (the CPU engine is the
+oracle) and must stay inside the ~3.2 GB of free VRAM without disturbing the 28.5 GB
+another workload holds.
+
+**What was built.** `prototype/gpu_engine.blood`: `gpu_matvec` (alloc three device
+buffers, upload `w` and `x`, one `gemm` with `n = 1`, download, release on every
+path) plus `attention_gpu` / `shortconv_gpu` / `forward_token_gpu`.
+
+**Those three are copies, not independent implementations.** The step 4a review
+diffed them against the CPU blocks: 0, 0 and 2 differing lines, the 2 being the block
+dispatch calls. So the parity check verifies exactly one proposition — cuBLAS
+`sgemm(m, 1, k)` against OpenBLAS `sgemv` — and nothing about the graph, the RoPE, the
+GQA loop or the caches. The review proved it by flipping the shortconv gate from `c`
+to `b` in both files: top-1 moved from `" is"` to `" of"` and every check stayed green,
+because the only reference was the CPU path and it moved with the bug. The earlier
+claim that this was "two independent implementations agreeing" was wrong. Elementwise helpers, cache index arithmetic
+and shape constants are shared (`engine.blood` widened `priv` → `pub` for the
+constants, `read_prompt`, `kv_index`, `conv_index`; `gpu.blood` for `try_release`).
+`run_step_4` runs the CPU path and the device path over the same prompt with separate
+KV/conv caches and compares all 128000 logits.
+
+**Result — the device path reproduces the CPU oracle:**
+
+```text
+CPU  logits[0..4]: [-6.5128536, -6.0425167, -6.159389, -5.1541834]
+GPU  logits[0..4]: [-6.512854, -6.042515, -6.1593895, -5.1541786]
+max |gpu - cpu| over 128000 logits: 2.360344e-5
+top-1 agree: true (355 "Ġis"), top-5 overlap: 5 of 5, no NaN/inf
+```
+
+**Weights stream, nothing is resident.** The f32 weights are 6.9 GB and the card has
+3.2 GB free, so each matvec uploads its tensor and frees it: 6913654784 bytes cross
+the bus per token, peak device footprint one tensor (tok_embd as LM head, 1048576000
+bytes) plus two vectors. That works inside the budget and it is **slower than the CPU
+path** — measured with `BLOOD_SKIP_CPU=1` at prompt lengths 0/1/5/10, which isolate
+the per-token cost because the model load (5.12 s) and the two passes scale
+differently:
+
+| path | per token |
+|---|---|
+| CPU (OpenBLAS, weights in RAM) | ~0.35 s |
+| device matvecs (weights streamed) | ~0.90 s |
+
+so ~7.6 GB/s effective host→device, well under this card's PCIe 5.0 x16. The upload
+path copies from pageable memory, which is the likely reason; pinning it is a
+cheaper experiment than a rewrite. Splitting the two numbers is arithmetic (1.25 s
+per token pair, minus the CPU cost from step 2b's recorded run), not directly
+instrumented: there is no monotonic clock in the engine yet, and that lands in step 5.
+
+**Lesson worth keeping.** The first version of the leak test was wrong twice. It
+called `gpu_matvec` 1500 times and relied on exhausting the shim's 4096 handles, but
+one leaked buffer per call is only 1500 handles, so it passed with a release deleted.
+Raising it to 4300 calls did catch the leak — and simultaneously made unrelated CUDA
+tests fail at random, because a long test keeps several parallel test processes each
+holding a CUDA context, which collides with 3.2 GB of free VRAM. The fix was to stop
+inferring: the test now calls `gpu_matvec` 64 times and asserts
+`cuda.Gpu.shutdown() == 0`, since `shutdown` refuses (`-7`) while any handle is live.
+Proved by sabotage: deleting one `try_release` fails that assertion, and a 0.1 %
+scale error in `gpu_matvec` fails the parity test.
+
+### Step 4b — Q8_0 resident + NVRTC kernels (in progress 2026-12-25)
+
+Rob's instruction: keep going on the GPU, and ComfyUI may be paused to free VRAM.
+
+**What actually holds the card** (measured, not assumed): total 32 GB, free 2.75 GB.
+`basalt --serve` with Amuse-Glumme-30B-NVFP4 holds 26,264 MiB and is **not ours to
+touch**; bge-m3 embeddings 1,382 MiB; bge-reranker 1,056 MiB; ComfyUI only 610 MiB. So
+pausing ComfyUI buys 610 MB — not worth it, and it is not needed:
+
+| design | device bytes | fits 2.75 GB? |
+|---|---|---|
+| f32 resident | 6.9 GB | no |
+| f16 resident | 3.45 GB | no (the earlier note claiming this fit in "3.58 GB free" was wrong) |
+| **Q8_0 resident + 63 MB dequant scratch** | ~1.8 GB | **yes, ~1 GB spare** |
+
+**nvcc is broken on this host.** glibc 2.43 declares `rsqrt`/`rsqrtf` with
+`noexcept(true)`; CUDA 12.9's `crt/math_functions.h` disagrees. A three-line
+`<<<1,1>>>` file fails, under g++-12, g++-14 and g++-15, with and without
+`-allow-unsupported-compiler`, `-Xcompiler -std=gnu++14`, `-D__GLIBC_USE_...=0` or
+symbol renaming. There is no clang on the box.
+
+**The working route, proven end to end:** compile the kernel at run time with NVRTC and
+launch it through the driver API, both `dlopen`ed so `ffi.symbols` stays the only symbol
+list. It runs in cudart's *primary* context (a private `cuCtxCreate` context cannot see
+`cudaMalloc` buffers — that is the trap). Two gotchas: NVRTC does not auto-include CUDA
+headers (`__half` is undefined and `<cuda_fp16.h>` needs `--include-path`), so the
+kernel converts f16 by hand; and `cuLaunchKernel`/`cuModuleGetFunction` arities are easy
+to get wrong. The kernel reproduces the host dequant **bit for bit**, so the device path
+inherits the CPU engine's numerics rather than a tolerance.
+
+Status: kernel path is in the `cuda` package (`bi_kernel_status`, `bi_copy_h2d_bytes`,
+`bi_dequant_q8_0`, plus `Gpu.upload_bytes` / `Gpu.dequant_q8_0` / `Gpu.kernel_status`),
+with tests proving bit-exactness and the size guard. Next is the Q8-resident engine: a
+loader that keeps raw Q8_0 bytes per tensor, one device buffer per tensor, a forward
+pass that dequantizes each tensor into a reused scratch and runs the same cuBLAS gemm.
+
+Still inherited from the step 3 review: a per-task device context (one handle and stream
+is process-wide, `cuda.Sys` is not `shareable`) and an offset+count copy for KV in VRAM.
+The generator layer itself stays 1.73 GB resident and never moves.
+
+### Step 4 — GPU inference engine (for the MoE target)
+
+- Orion-26B-A4B (`gemma4`) facts already dumped: 30 blocks, 2816 embed, 128 experts/8 used,
+  expert FFN 704, head_count 16 with KV 8 (2 on every 6th block), ctx 262144,
+  sliding window 1024, softcap 30. Hardcode these.
+- KV cache: fixed-shape GPU buffers, per-layer; `head_count_kv` pattern.
+- Scheduler: Blood structured concurrency (`fork`/`race`/`scope`, `Channel<T>`) —
+  `blood guide concurrency`; HTTP via `pkg/http` (`@derive(http.Api)`), OpenAI-compatible
+  `/v1/chat/completions`.
+- Weight streaming: current Atlas direction is NVMe expert streaming; only if the
+  engine doesn't fit VRAM (Orion-26B-A4B Q4_K_M = 16.8 GB — fits a 32 GB 5090).
+- Sampling: temperature/top-k/top-p, greedy for tests.
+
+### Step 5 — Benchmark vs Atlas
+
+Same hardware (Spark pair, or 5090 for the first cut), same model. Compare:
+tok/s decode at concurrency 1, time-to-first-token, concurrency 4/8 aggregate.
+Atlas baseline on Spark pair: ~30-35 tok/s decode, ~1.0-1.5K prefill.
+
+---
+
+## 8. Risks / open questions
+
+1. **Blood is pre-alpha 0.0.21.** Breaking changes between versions. Pin the
+   toolchain (`blood toolchain use 0.0.21`) and re-verify after any update.
+2. **No CUDA bindings exist** — step 3 must be written. Scope it as a package,
+   not a compiler change. If an FFI pattern (e.g. `c_sources` with nvcc) fails,
+   document the failure and report to Rob — don't try to bypass.
+3. **Hybrid LFM3** is not the MoE target — don't build the whole engine around
+   its shortconv schedule. Treat it as plumbing test.
+4. **GPU kernels need CUDA C++** — Blood doesn't compile to PTX. Budget for
+   `.cu` files via `c_sources` or a prebuilt `.so`.
+5. **Full-model f32 dequant is ~7 GB** for LFM3 and ~2-3× more for Orion —
+   fine in RAM, but plan quantized-on-the-fly matmul for speed later.
+6. Blood `Vec`/`Map` are not thread-safe by default; share via `Shared<T>` or
+   `Channel<T>` (`blood guide concurrency`).
+7. `blas.cblas` requires LP64 CBLAS ABI (32-bit int) — don't link ILP64.
+8. **A matching argmax proves almost nothing.** The step 2b RoPE bug (consecutive pairs
+   instead of NeoX half-split) left the top-1 token and the whole greedy sequence identical
+   while the logit gaps were 1.5-2.7x too large. Verify logit *values* against
+   `llama.cpp-omni` (section 10), not just what the text says.
+9. Quantization gap is expected and known: llama.cpp's f16 KV cache and Q8_0 activations
+   put its logit gaps 0.05-0.2 nats away from this engine's exact-f32 values. Do not chase
+   that residual below ~0.05 by changing semantics.
+
+---
+
+## 9. Rules of engagement (from Rob's standing rules)
+
+- **Automatic/agent tasks never install new software** — write a proposal, let
+  Rob install. (No sudo here anyway.)
+- **Ask Rob first** for: email/WhatsApp/Discord/public posts, purchases,
+  deleting, account changes, risky actions, edits to SOUL/AGENTS/USER/MEMORY.
+- **One model at a time on the Spark pair; manual start only.** Never start
+  `atlas-bree`, never restart the pair unprompted. If down, tell Rob.
+- Keep the chat family-safe (Emily is family-shared; adult-model work is
+  Marinara's).
+- Prefer small, checked steps; report what is verified vs. what is assumed.
+- British/Canadian spelling in prose is fine; code comments in English.
+- Log outcomes: short bullets in `memory/YYYY-MM-DD.md` (workspace root).
+
+---
+
+## 10. References
+
+- Blood site: https://blood-lang.org — repo: https://github.com/anomalyco/blood
+- Local clone (may expire): `/tmp/blood-repo` — `skills/blood/SKILL.md` is the agent guide.
+- `pkg/gguf/README.md`, `pkg/blas/README.md`, `pkg/blas/cblas/README.md`,
+  `pkg/gpu/README.md` in the repo (gpu = graphics/Vulkan only, NOT CUDA).
+- Original decision/claims: Knowledge page "Blood Inference Engine"
+  (`cc9fa054-c39a-4c84-83e5-346a18e307df`); `plan.md` here.
+- **Reference implementation for arch `lfm3`: `/home/robert/llama.cpp-omni`** (a llama.cpp
+  fork that implements LFM3, built in `build/bin`, CPU or GPU). These are the files that
+  answered every semantic question in step 2b: `src/models/lfm3.cpp` (block graph),
+  `src/models/lfm-base.cpp` (shortconv, dense FFN), `src/llama-graph.cpp` (QKV/attn),
+  `src/llama-model.cpp` (`llama_model_rope_type` — LFM3 is **NeoX**), `ggml/src/ggml-cpu/ops.cpp`
+  (`rotate_pairs`, `ggml_rope_cache_init`, `ggml_compute_forward_ssm_conv_f32`).
+  Verification recipe: `llama-server -m <gguf> -ngl 0 --port 8391`, then
+  `POST /tokenize` for ids and `POST /completions` with `n_probs: 20, temperature: 0`
+  for reference logprobs. Stop it afterwards; the GPU on robert2 is usually busy.
+- Independent numpy twin of the graph, kept in-tree: `prototype/tools/ref_lfm3.py`
+  (`python3 tools/ref_lfm3.py <gguf> [comma,separated,token,ids]`).
+- Atlas (the incumbent): `/home/robert/repos/atlas` (fork
+  `maplepaladin73/atlas`, upstream `Atlas-Inf/atlas`), not modified by this project.

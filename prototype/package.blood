@@ -1,0 +1,26 @@
+/// `blood_inference`: Blood inference engine prototype.
+///
+/// Step 2a: load a GGUF model header, extract one Q8_0-quantized tensor, dequantize to f32,
+/// run a single sgemm via OpenBLAS, and verify the output.
+/// Step 2b: dequantize whole tensors, run the full LFM3-Omni-2B forward pass (attention and
+/// shortconv blocks alike) and generate tokens greedily.
+Package {
+    name: "blood_inference"
+    version: "0.1.0"
+    entry: "blood_inference.main"
+    caps: [.Fs, .Stdio, .Clock, .Env]
+    test_caps: [.Fs, .Stdio, .Clock, .Env]
+    deps: [
+        Dep { name: "gguf", caps: [] },
+        Dep { name: "pack", caps: [] },
+        Dep { name: "blas", caps: [] },
+        Dep { name: "blas.cblas", caps: [], allow_ffi: true },
+        Dep { name: "libm", caps: [], allow_ffi: true },
+        Dep { name: "cuda", caps: [], allow_ffi: true },
+    ]
+    ffi: Ffi {
+        linux: Link {
+            libs: ["openblas"]
+        }
+    }
+}

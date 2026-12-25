@@ -1,0 +1,5 @@
+Package {
+    name: "pack"
+    src: "."
+    caps: []
+}

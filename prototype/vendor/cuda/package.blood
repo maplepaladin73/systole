@@ -1,0 +1,45 @@
+Package {
+    name: "cuda"
+    src: "."
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: [
+            "bi_gpu_count",
+            "bi_device_index",
+            "bi_set_device",
+            "bi_free_bytes",
+            "bi_total_bytes",
+            "bi_device_name",
+            "bi_last_error",
+            "bi_alloc",
+            "bi_buffer_bytes",
+            "bi_free",
+            "bi_sync",
+            "bi_copy_h2d",
+            "bi_copy_d2h",
+            "bi_sgemm",
+            "bi_cublas_version",
+            "bi_shutdown",
+            "bi_kernel_status",
+            "bi_copy_h2d_bytes",
+            "bi_dequant_q8_0",
+            "bi_gemv_q8",
+            "bi_gemv_nvfp4",
+            "bi_copy_h2d_at",
+            "bi_copy_d2h_at",
+            "bi_sgemm_at",
+            "bi_copy_h2d_at_async",
+            "bi_kernel_arch",
+            "bi_compute_cap",
+            "bi_arch_targets_device",
+        ]
+        linux: Link {
+            c_sources: ["shim.c"]
+            // No CUDA headers: a package may not read /usr/local/cuda/include (see shim.c), so
+            // the shim declares the C ABI itself. Both libraries are already on the loader path
+            // via ldconfig (/usr/local/cuda/targets/x86_64-linux/lib).
+            libs: ["cudart", "cublas"]
+        }
+    }
+}

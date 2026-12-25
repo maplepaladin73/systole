@@ -1,0 +1,95 @@
+/// Narrow C-ABI bindings to the value-ABI CUDA shim in `shim.c`.
+///
+/// Trust boundary:
+/// - Linking `cuda` executes trusted native code from the NVIDIA driver, CUDA runtime and
+///   cuBLAS; Blood does not sandbox foreign libraries.
+/// - `package.blood` pins the exact `bi_*` symbols in `ffi.symbols`, and `shim.c` only exposes
+///   those, so no other CUDA entry point is reachable from this package.
+/// - `Sys` is **not** `shareable`: the shim keeps one cuBLAS handle, one stream and one device
+///   selection for the process, so several Blood tasks calling it concurrently would race.
+namespace cuda
+
+/// Raw `extern service` over the shim. Wire `provide { cuda.Sys, cuda.Live }` at an authorized root.
+///
+/// Return codes: 0 on success, a negative shim sentinel (`-1` no cuBLAS, `-2` cuBLAS call failed,
+/// `-3` handle registry full, `-4` unknown or already-released handle, `-5` size mismatch, `-6` no
+/// stream, `-7` buffers still live), or a non-negative `cudaError_t`/`cublasStatus_t` passthrough.
+///
+/// Handles are `(generation, slot)` pairs, not raw addresses: a released handle stays refused even
+/// after the allocator recycles its address. The shim tracks at most 4096 live buffers and copies
+/// must cover a whole buffer — there is no sub-range copy yet, which step 4's KV-cache writes will
+/// need.
+pub extern service Sys {
+    /// Device count through `count`; returns a status, never the count itself.
+    priv fn bi_gpu_count(@ptr mut count: [i32]) -> i32 = "bi_gpu_count";
+    /// Index of the current device, or `-1`.
+    priv fn bi_device_index() -> i32 = "bi_device_index";
+    /// Makes `index` the current device for subsequent calls.
+    priv fn bi_set_device(index: i32) -> i32 = "bi_set_device";
+    /// Free device memory in bytes for the current device, or `-1`.
+    priv fn bi_free_bytes() -> i64 = "bi_free_bytes";
+    /// Total device memory in bytes for the current device, or `-1`.
+    priv fn bi_total_bytes() -> i64 = "bi_total_bytes";
+    /// Writes device `device`'s name (UTF-8, no NUL) into `out`; `written` receives the length.
+    priv fn bi_device_name(device: i32, @ptr mut out: [u8], cap: i64, @ptr mut written: [i64]) -> i32 = "bi_device_name";
+    /// Virtual calls `cudaGetLastError`, returning and clearing the sticky code.
+    priv fn bi_last_error() -> i32 = "bi_last_error";
+    /// Allocates `bytes` of device memory; `err` receives 0 on success. Handle 0 means failure.
+    priv fn bi_alloc(bytes: i64, @ptr mut err: [i32]) -> i64 = "bi_alloc";
+    /// Byte size of a live buffer, for the layer's own checks. `-4` if the handle is not live.
+    priv fn bi_buffer_bytes(handle: i64, @ptr mut bytes: [i64]) -> i32 = "bi_buffer_bytes";
+    /// Releases a device buffer handle; a handle that is not live is refused, not freed.
+    priv fn bi_free(handle: i64) -> i32 = "bi_free";
+    /// Blocks until the shim's stream is drained.
+    priv fn bi_sync() -> i32 = "bi_sync";
+    /// Host-to-device copy of `elems` f32 values; the count must match the allocation exactly.
+    priv fn bi_copy_h2d(dst: i64, @ptr src: [f32], elems: i64) -> i32 = "bi_copy_h2d";
+    /// Device-to-host copy of `elems` f32 values; returns only once the host buffer is valid.
+    priv fn bi_copy_d2h(@ptr mut dst: [f32], src: i64, elems: i64) -> i32 = "bi_copy_d2h";
+    /// Row-major `c = a * b` on the shared stream, with sizes checked against the allocations.
+    priv fn bi_sgemm(m: i64, n: i64, k: i64, a: i64, b: i64, c: i64) -> i32 = "bi_sgemm";
+    /// Linked cuBLAS version.
+    priv fn bi_cublas_version() -> i32 = "bi_cublas_version";
+    /// Destroys the shim's cuBLAS handle and stream and forgets its buffers.
+    priv fn bi_shutdown() -> i32 = "bi_shutdown";
+
+    /// 0 when NVRTC compiled the dequant kernel, else a negative code (`-9` no NVRTC/driver,
+    /// `-10` compile or load failed). Compiles once, then reports the remembered result.
+    priv fn bi_kernel_status() -> i32 = "bi_kernel_status";
+
+    /// Writes the architecture the kernel was compiled for into `out`; returns its length or a
+    /// negative failure code.
+    priv fn bi_kernel_arch(@ptr mut out: [u8], cap: i64) -> i64 = "bi_kernel_arch";
+
+    /// Writes the device's compute capability as `major.minor` into `out`.
+    priv fn bi_compute_cap(@ptr mut out: [u8], cap: i64) -> i64 = "bi_compute_cap";
+
+    /// 1 when the architecture the kernel was compiled for matches device 0's compute capability.
+    priv fn bi_arch_targets_device() -> i32 = "bi_arch_targets_device";
+
+    /// Uploads raw bytes (a whole allocation's worth) into a device buffer.
+    priv fn bi_copy_h2d_bytes(dst: i64, @ptr src: [u8], bytes: i64) -> i32 = "bi_copy_h2d_bytes";
+
+    /// Dequantizes `blocks` Q8_0 blocks (34 bytes each) into f32 (`128` bytes each) on the device,
+    /// starting at block `src_block` in `src` and writing at block `dst_block` in `dst`.
+    priv fn bi_dequant_q8_0(dst: i64, dst_block: i64, src: i64, src_block: i64, blocks: i64) -> i32 = "bi_dequant_q8_0";
+
+    /// Fused Q8_0 GEMV: `dst[rows] = dequant(src) * x[cols]`, weights read once and never materialised.
+    priv fn bi_gemv_q8(dst: i64, src: i64, x: i64, rows: i64, cols: i64) -> i32 = "bi_gemv_q8";
+
+    /// Fused NVFP4 GEMV: `dst[rows] = dequant(codes, scales) * x[cols] * ts`, `ts` as the f32's bits.
+    /// `scales` is `rows * cols / 16` untiled row-major scale bytes, not the pack's 128 x 4 tiles.
+    priv fn bi_gemv_nvfp4(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64, ts_bits: i64) -> i32 = "bi_gemv_nvfp4";
+
+    /// Uploads `elems` floats into `dst` starting at element offset `dst_elem`.
+    priv fn bi_copy_h2d_at(dst: i64, dst_elem: i64, @ptr src: [f32], elems: i64) -> i32 = "bi_copy_h2d_at";
+
+    /// Uploads `elems` floats into `dst` at `dst_elem` without waiting for the stream.
+    priv fn bi_copy_h2d_at_async(dst: i64, dst_elem: i64, @ptr src: [f32], elems: i64) -> i32 = "bi_copy_h2d_at_async";
+
+    /// Downloads `elems` floats from `src` at `src_elem` into `dst` at `dst_elem`.
+    priv fn bi_copy_d2h_at(@ptr mut dst: [f32], dst_elem: i64, src: i64, src_elem: i64, elems: i64) -> i32 = "bi_copy_d2h_at";
+
+    /// Row-major `c = a * b` over windows of three allocations.
+    priv fn bi_sgemm_at(m: i64, n: i64, k: i64, a: i64, a_elem: i64, b: i64, b_elem: i64, c: i64, c_elem: i64) -> i32 = "bi_sgemm_at";
+}

@@ -1,0 +1,101 @@
+/// Reading our own model's container: the `.basalt` pack that holds the 30B.
+///
+/// The test needs the real file, which is 19 GB and not in the repository. `BLOOD_PACK` names it and the
+/// default is where it lives on this machine; when it is absent the test says SKIP rather than passing,
+/// because a test that cannot see its subject has not shown anything.
+///
+/// A `Pack` holds a file descriptor, which is linear: no `?` may run between opening and closing it, so
+/// every fallible step here is either caught or resolved with `??`.
+namespace blood_inference
+
+priv const DEFAULT_PACK: str = "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+
+priv fn pack_path() -> str needs { std.sys.Env } {
+    std.sys.Env.var("BLOOD_PACK") ?? DEFAULT_PACK
+}
+
+priv fn no_section() -> pack.Section {
+    pack.Section { offset: 0, bytes: 0, part: 0 }
+}
+
+test "the pack header parses and lists the sections the repacker needs" {
+    provide { std.sys.Host } {
+        let path = pack_path()
+        // A pack that is not there is a SKIP, not a failure; anything else the reader reports means the
+        // file is there and wrong, which is a fault and must not be mistaken for an absent file.
+        let opened: Option<pack.Pack> = try {
+            Option.Some(pack.open(path)?)
+        } catch {
+            std.sys.IoError => Option.None,
+            _ => ?,
+        }
+        let .Some(p) = opened else {
+            std.sys.Stdio.write_out("  SKIP: no pack at ${path}\n")?
+            return
+        }
+
+        let n = p.count()
+        let version = p.header.version
+        let file_bytes = p.header.file_bytes
+        let found_gguf = p.find("gguf")
+        let found_meta = p.find("meta")
+        let found_tokenizer = p.find("tokenizer/vocab.json")
+        let found_spaced = p.find("meta ")
+        let found_longer = p.find("ggufx")
+        let gguf = found_gguf ?? no_section()
+        let meta = found_meta ?? no_section()
+
+        // Every section has to be inside the file and 2 MiB aligned; that is what lets the repacker read
+        // one in windows rather than loading 19 GB.
+        let all_inside: bool = true
+        let all_aligned: bool = true
+        for i in 0..n {
+            let s = p.header.section_at(i)
+            if s.offset % pack.SECTION_ALIGN != 0u64 { all_aligned = false }
+            if s.offset + s.bytes > file_bytes { all_inside = false }
+        }
+
+        // Windowed reads of a 19 GB section, and one that must be refused for running past its end.
+        let head = p.read_part(gguf, 0u64, 16u64) catch {
+            reason => {
+                p.close()?
+                fail reason
+            }
+        }
+        let tail = p.read_part(gguf, gguf.bytes - 16u64, 16u64) catch {
+            reason => {
+                p.close()?
+                fail reason
+            }
+        }
+        let refused: bool = try {
+            let _ = p.read_part(gguf, gguf.bytes, 16u64)?
+            false
+        } catch {
+            pack.Status.Truncated { .. } => true,
+            reason => {
+                p.close()?
+                fail reason
+            }
+        }
+
+        p.close()?
+
+        // The numbers come from reading the same file three ways: basalt's own model_file.py, our
+        // tools/pack_ref.py, and now this. A 19,307,681,259-byte pack with 7 sections.
+        std.sys.Stdio.write_out("  version ${version}, ${n} sections, gguf ${gguf.bytes} bytes, meta ${meta.bytes} bytes\n")?
+        assert version == 2u32
+        assert file_bytes == 19_307_681_259u64
+        assert n == 7u64
+        assert gguf.bytes == 19_275_161_600u64
+        assert meta.bytes == 9_688_555u64
+        assert found_tokenizer is .Some(_)
+        assert found_spaced is .None
+        assert found_longer is .None
+        assert all_aligned && all_inside
+        assert head.len() == 16u64
+        assert tail.len() == 16u64
+        assert refused
+        std.sys.Stdio.write_out("  PASS: the pack header and a windowed section read\n")?
+    }
+}

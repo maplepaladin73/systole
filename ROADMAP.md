@@ -1,0 +1,163 @@
+# systole — roadmap
+
+## The aim
+
+**Replace `basalt` with systole, serving our own fine-tuned model, on our own GPU.** Then run the same
+engine on the DGX Sparks, adding expert streaming so a model larger than one card's VRAM spans the pair.
+
+Two things follow from "our own model". First, the target is not a GGUF off Hugging Face: it is
+`/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt`, 19.3 GB in basalt's own container.
+Second, the engine has to be validated against *basalt's* numbers on that model, not against llama.cpp
+on a 2B: the 2B seed was the proof that Blood can drive a GPU kernel for kernel; the 30B is the job.
+
+The name is the contraction that ejects blood, one beat per token. Its two phases are **diastole** (the
+prompt pass, which fills the cache) and **systole** (decode).
+
+## The bar to beat, measured
+
+From `basalt`'s own journal on 2026-12-25, serving `Amuse-Glimmer-30B-v1-NVFP4` (alias
+`muse-glimmer-1.5-unbound-loop`) on this card:
+
+| | |
+|---|---|
+| Decode | 84-110 tok/s per stream at ~4096 generated tokens |
+| Prefill | 2387-2412 tok/s |
+| Time to first token | 6.3 s for a 14849-token prompt |
+| Speculative decoding | spec 16, acceptance 10% |
+| Concurrency | 4 lanes (`--max-running 4`), KV pool full |
+| Context | 262144, KV in NVFP4 |
+| Extras | vision (dynamic), grammar-constrained output, loop adapter from safetensors with 2 passes |
+| Memory | 26.3 GB resident with `--vram-reserve-mib 3000` |
+
+## Where systole is
+
+LFM3-Omni-2B, Q8_0 GGUF, 1.84 GB resident, parity 1.5e-5 against a llama.cpp-pinned CPU oracle. Quiet
+card, three runs agreeing within 0.5%:
+
+| | |
+|---|---|
+| Prompt pass (5 tokens) | 5.11 ms/token, **195 tok/s** |
+| Decode, 200 tokens | 6.40 ms/token, **156 tok/s** |
+| Budget at short context | matvecs 4.16 ms (142 launches, 29.3 µs each), LM head 0.29 ms, host elementwise 0.47 ms |
+| GPU duty cycle | **33%** mean utilisation, 146 W mean of a ~575 W limit, 2542-2917 MHz, no throttle |
+
+So: a working single-stream engine for a 2B in Q8, with no tokenizer, no sampler, no server, and two
+structural limits — the card is idle two-thirds of every token (142 launches, 142 blocking downloads),
+and attention walks a host-side KV cache so decode degrades from 5.11 ms at 5 positions to 6.40 ms at 200.
+
+## The gap to the aim
+
+Read from the pack itself on 2026-12-25 (`PACK-FORMAT.md` has the details and the validation): the target
+is `museglimmer`, **dense**, 52 layers (39 sliding-window over 2048, 13 global), hidden 6656, 32 query
+heads against 2 KV heads of 128, gated attention with q/gate/k/v pre-fused as one matrix, SwiGLU MLP of
+width 19968, centred BF16 norms (`1 + w`), a per-token MLP `input_scale`, embedding and head padded to
+202112 rows, plus a DFlash 2 drafter and a vision tower. Weights are NVFP4 at 4.5 bits: E2M1 codes, one
+UE4M3 scale per 16 values, an FP32 tensor scale. There is **no expert routing in this model** — expert
+streaming belongs to the model after it.
+
+Nine things stand between the seed and the aim. The first four are about being an engine at all; the rest
+are about being *this* engine on *this* model.
+
+1. **A pack reader.** `BASALTMF` v2/v3: a 64 KiB header (magic, version, up to 511 section records with
+   part, offset, size and SHA-256), sections 2 MiB aligned. Sections include `meta` (JSON holding the
+   source GGUF metadata and default sampling), `tokenizer/<file>` (tokenizer.json, vocab.json,
+   merges.txt), tensor blobs at `kTensorAlign` with offsets in `meta.tensors[name]`, a drafter, and a
+   vision projector. Documented in `basalt/docs/model-file.md` and `include/basalt/core/model_format.hpp`
+   — readable without basalt's code, and the `meta` section means our existing GGUF metadata parser does
+   the shape and tokenizer work once the container is open.
+2. **NVFP4 weights.** The pack is 4-bit with block scales, not Q8_0. Dequantisation must be fused into
+   the GEMV the way Q8_0 already is, in the same kernel shape.
+3. **The FP32 companions**: `<stem>.scale` per projection and `<stem>.input_scale` for the MLP, plus
+   centred norms (`1 + w`). Cheap, and wrong without them.
+4. **Tokeniser, sampler and an HTTP server** — the engine cannot be driven by a human today (the prompt
+   is five hardcoded ids).
+5. **KV in VRAM, NVFP4 or fp8**, pooled to 262144 context instead of a host `Vec` capped at 512.
+6. **Continuous batching, 4 lanes.** Decode is bandwidth-bound, so lanes should nearly scale.
+7. **Speculative decoding** with the pack's own drafter (MTP/DSpark), which is where basalt's spec-16
+   and 10% acceptance come from.
+8. **Vision**: the projector in the pack, plus the encoder.
+9. **Grammar-constrained sampling.**
+10. **The loop adapter**: a LoRA-style safetensors adapter applied twice per token. Not in the pack;
+    it is a separate file.
+
+## Phase A — finish the seed's plumbing (2B, Q8_0)
+
+Acceptance criteria are the point; each item is done when its test passes.
+
+- **A1 KV cache in VRAM, attention on the device.** *Accept when* decode is flat within 10% from 8 to
+  4096 positions and parity holds. Costs 100 MB at 4096.
+- **A2 Tokenizer** (BPE from the GGUF). *Accept when* it reproduces the golden prompt's five ids and
+  round-trips text.
+- **A3 Sampling** (temperature, top-k, top-p, seeded). *Accept when* a fixed seed repeats and the
+  distribution matches llama.cpp at temperature 0.8.
+- **A4 HTTP server**, OpenAI-compatible and streaming. *Accept when* `curl` streams and first-token
+  latency and tok/s are within 5% of the in-engine loop.
+- **A5 Batching, 4 lanes.** *Accept when* batch 4 gives at least 1.5x one stream's aggregate.
+- **A6 Launch overhead.** Fuse the projections that share an input (`WQ|WK|WV|WGATE` read `xn`;
+  `FFN_GATE|FFN_UP` read `h`) into one GEMV each, then one CUDA graph per token. *Accept when* the duty
+  cycle is above 70% and short-context decode is above 400 tok/s on the 2B.
+
+## Phase B — open the pack and validate against basalt
+
+- **B1 Pack reader** in Blood: header, section table, `meta` JSON, `tokenizer/*`. *Accept when* it lists
+  the sections of `Amuse-Glummer-30B-v1-NVFP4.basalt` and parses its metadata to the same values basalt
+  reports.
+- **B2 NVFP4 fused GEMV.** *Accept when* it matches a host dequantise-then-multiply on random blocks
+  within 1e-5, the way the Q8_0 kernel does today.
+- **B3 A reference fixture from basalt itself.** Capture top-k logprobs for a fixed prompt from
+  `basalt`'s API while it is up, exactly as llama.cpp's top-20 served the 2B. *Accept when* the fixture
+  is committed and systole's logits match it within a stated tolerance. Without this, every later number
+  compares systole to systole.
+- **B4 A Blood repacker** into our own layout (`PACK-FORMAT.md`): codes and scales as separate
+  row-major planes, scales untiled once at repack time, and tensors grouped by kernel call
+  (`attn_qgkv`; `ffn_gate_up` fused by us; `attn_output`; `ffn_down`) so a layer costs four launches
+  rather than five. *Accept when* the repacked file round-trips: every tensor dequantises identically
+  before and after.
+- **B5 Metadata-driven shapes** replace the `N_LAYER`/`N_EMBD`/`N_FF` constants. *Accept when* the 2B
+  model still passes its golden test with no shape constants left.
+
+## Phase C — serve at parity
+
+- **C1 KV in VRAM at NVFP4/fp8 with a pool to 262144.** Seven times the 4096 budget.
+- **C2 Continuous batching to 4 lanes.** *Accept when* aggregate throughput at 4 lanes is at least 3x
+  one lane on the 30B.
+- **C3 Speculative decoding with the pack's drafter.** *Accept when* acceptance rate and net tok/s are
+  within 10% of basalt's on the same prompt.
+- **C4 Grammar-constrained sampling**, **C5 vision**, **C6 the loop adapter**.
+- **C7 The number that matters.** The bar is 84-110 tok/s on the 30B; the 2B does 156 today. Beating
+  basalt on the 30B is the point of the project, and the way there is the launch overhead: 142 launches
+  and 142 blocking downloads per token are what hold the card at 33% duty cycle. Fusing the projections
+  that share an input into one launch, then one CUDA graph per token, turns that into one submission and
+  applies to the seed and the target alike. That work belongs in Phase A as A6.
+
+## Phase D — the Sparks, and expert streaming
+
+- **D1 Verify sm_121.** Architecture discovery is in the code (`cuDeviceGetAttribute`, `sm_121` on a
+  GB10); there is no route to the Spark from this host yet, so this is untested hardware, not untested
+  code.
+- **D2 MoE routing and expert streaming**, for the model after this one: the target here is dense, so
+  nothing in Phase B or C needs a router. Then tier the expert weights across VRAM → system RAM → SSD
+  and stream only the routed experts per token, which is the technique Christopher Owen's experiments
+  describe (referenced in the DGX Spark forum's DeepSeek-V4.1-Flash thread). **Rob has the reference; do
+  not build this from a forum summary.** *Accept when* a model whose experts exceed one card's VRAM
+  generates at a rate worth serving.
+- **D3 Split one model across both machines** (layer split first, expert split second) and measure the
+  pair against basalt on one card.
+
+## Phase E — publish
+
+Flip `maplepaladin73/systole` public, rename this folder from `research/blood-inference-engine`, and
+write the README around the measured numbers. Not before A2-A4 hold: an engine whose only input is five
+hardcoded ids is a seed, not a release.
+
+## Decisions and state
+
+- **2026-12-25 — name: systole.** Phases are diastole (prefill) and systole (decode). Repo renamed from
+  `blood-inference-engine`.
+- **2026-12-25 — maintenance window, `basalt` stopped on Rob's word.** 26.3 GB freed, 29.3 GB free,
+  ComfyUI's models unloaded. Restart with `/home/robert/maintenance/restart-basalt.sh` on robert2; the
+  transient unit's definition is saved beside it. **`basalt` is down until that script runs**, and B3
+  needs it up again to capture the reference fixture.
+- **2026-12-25 — measurement protocol.** Numbers are comparable only when taken the same way: check the
+  card is quiet (`nvidia-smi`, 0% over 20 s), time device work *before* any CPU-oracle loop (OpenBLAS
+  leaves threads spinning and doubles a token's host cost), and report three runs.

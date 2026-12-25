@@ -1,0 +1,203 @@
+/// The four-bit weight format basalt stores its tensors in: `NVFP4_PLANES`.
+///
+/// A tensor is `rows * K / 2` bytes of E2M1 codes, two values to a byte with the low nibble first, then
+/// `rows * K / 16` bytes of UE4M3 block scales, one per 16 values, and one FP32 tensor scale shared by
+/// the whole tensor. A value is `E2M1(nibble) * UE4M3(scale) * tensor_scale`.
+///
+/// The scales are not stored row-major. They are in 128-row x 4-group tiles of 512 bytes, laid out for a
+/// tensor-core load, so the byte for row `r` of a tile and group `g` sits at
+/// `(r % 32) * 16 + ((r % 128) / 32) * 4 + g`, and tiles run 128-row blocks first, group blocks inside.
+/// Reading a tensor with a kernel therefore needs the scales dealt with once, ahead of time: that is what
+/// [[untile]] is for, and what our own pack format does at repack time instead of at every load.
+///
+/// Nothing here allocates a device buffer or touches CUDA. It is the arithmetic the kernels have to
+/// reproduce, in Blood, where it can be checked against `tools/pack_ref.py` value for value.
+namespace pack
+
+/// Values per block scale.
+pub const GROUP: u64 = 16
+/// Rows in one scale tile.
+pub const TILE_ROWS: u64 = 128
+/// Block scales in one scale tile.
+pub const TILE_GROUPS: u64 = 4
+/// Bytes in one scale tile.
+pub const TILE_BYTES: u64 = 512
+
+/// A tensor's planes, or a window of them, that cannot be laid out as described.
+@derive(Copy)
+pub enum ShapeError {
+    /// The rows do not fill whole scale tiles, so the last tile's rows are short.
+    RowsNotTile { rows: u64 },
+    /// The scale groups of a row do not fill whole tiles.
+    GroupsNotFour { groups: u64 },
+    /// A plane is not the length its shape needs.
+    SizeMismatch { have: u64, need: u64 },
+    /// A group asked for outside the window of tiles that was read.
+    OutOfWindow { group: u64, gb_first: u64, gb_count: u64 },
+}
+
+/// One E2M1 code: sign, two exponent bits, one mantissa bit, bias 1, no infinities, no NaN.
+///
+/// Eight magnitudes, then the same eight negated. `nib => 8` is negative zero because the format has no
+/// other encoding for it, and it multiplies to `-0.0` the way the reference does.
+pub fn e2m1(nib: u8) -> f32 {
+    let negative = nib & 8u8 != 0u8
+    let magnitude: f32 = match nib & 7u8 {
+        0u8 => 0.0,
+        1u8 => 0.5,
+        2u8 => 1.0,
+        3u8 => 1.5,
+        4u8 => 2.0,
+        5u8 => 3.0,
+        6u8 => 4.0,
+        _ => 6.0,
+    }
+    if negative { -magnitude } else { magnitude }
+}
+
+/// `2 ** k` as a float, exactly, for the small range a UE4M3 exponent and mantissa need.
+///
+/// Written as repeated doubling rather than a bit pattern or a `pow` call: every value it returns is exact
+/// in f32, and this keeps the oracle and the kernel agreeing bit for bit.
+priv fn two_pow(k: i32) -> f32 {
+    let value: f32 = 1.0
+    if k >= 0 {
+        for _ in 0..k {
+            value = value * 2.0
+        }
+    } else {
+        for _ in 0..-k {
+            value = value / 2.0
+        }
+    }
+    value
+}
+
+/// One UE4M3 block scale: sign, four exponent bits with bias 7, three mantissa bits.
+///
+/// Exponent zero is subnormal and means `mantissa / 8 * 2 ** -6`; every other exponent is
+/// `(1 + mantissa / 8) * 2 ** (exponent - 7)`. There is no NaN and no infinity, and like the codes it
+/// has a negative zero.
+pub fn ue4m3(byte: u8) -> f32 {
+    let negative = byte & 0x80u8 != 0u8
+    let exponent = (byte >> 3u8) & 0x0Fu8
+    let mantissa = byte & 0x07u8
+    let magnitude: f32 = if exponent == 0u8 {
+        mantissa.to_f32() / 8.0 * two_pow(-6)
+    } else {
+        (1.0 + mantissa.to_f32() / 8.0) * two_pow(exponent.to_i32() - 7)
+    }
+    if negative { -magnitude } else { magnitude }
+}
+
+/// Where the scale for `row`, `group` sits inside the tiled plane, given the row's group-block count.
+///
+/// `g_blocks` is `groups / 4` for the whole tensor, not for whatever window was read: tiles run through
+/// the row blocks first, so a tile's index depends on the tensor's full width.
+pub fn scale_index(row: u64, group: u64, g_blocks: u64) -> u64 {
+    let tile = row / TILE_ROWS * g_blocks + group / TILE_GROUPS
+    tile * TILE_BYTES
+        + row % 32u64 * 16u64
+        + row % TILE_ROWS / 32u64 * 4u64
+        + group % TILE_GROUPS
+}
+
+/// Bytes of codes a `rows` by `k` tensor needs: two values to a byte.
+pub fn codes_len(rows: u64, k: u64) -> u64 {
+    rows * k / 2u64
+}
+
+/// Bytes of tiled scales a `rows` by `groups` tensor needs.
+pub fn scales_len(rows: u64, groups: u64) -> u64 {
+    rows * groups
+}
+
+/// The `tiled` scales for `rows` rows, turned back into `[rows][groups]` row-major.
+pub fn untile(tiled: [u8], rows: u64, groups: u64) -> Vec<u8> fails { ShapeError } {
+    if groups % TILE_GROUPS != 0u64 {
+        fail ShapeError.GroupsNotFour { groups: groups }
+    }
+    untile_block(tiled, rows, groups / TILE_GROUPS, 0u64, groups / TILE_GROUPS)?
+}
+
+/// A window of tiles, from row `0` of the plane.
+///
+/// `tiled` is the whole 128-row block for `gb_count` group blocks, in the order they sit in the file;
+/// the result is `rows` by `gb_count * 4` scales, row-major, holding groups
+/// `gb_first * 4 .. (gb_first + gb_count) * 4`. This is the shape a streaming reader needs: one band of
+/// scale tiles at a time, never the whole plane.
+pub fn untile_block(
+    tiled: [u8],
+    rows: u64,
+    g_blocks: u64,
+    gb_first: u64,
+    gb_count: u64,
+) -> Vec<u8> fails { ShapeError } {
+    if rows % TILE_ROWS != 0u64 {
+        fail ShapeError.RowsNotTile { rows: rows }
+    }
+    let need = rows / TILE_ROWS * gb_count * TILE_BYTES
+    if tiled.len() != need {
+        fail ShapeError.SizeMismatch { have: tiled.len(), need: need }
+    }
+    let groups = gb_count * TILE_GROUPS
+    let out: Vec<u8> = Vec.with_capacity(rows * groups)
+    for row in 0..rows {
+        for g in 0..groups {
+            // Numbered as the window holds them: the row's block, then the block's tile inside the window.
+            let tile = row / TILE_ROWS * gb_count + g / TILE_GROUPS
+            out.push(tiled[tile * TILE_BYTES
+                + row % 32u64 * 16u64
+                + row % TILE_ROWS / 32u64 * 4u64
+                + g % TILE_GROUPS])
+        }
+    }
+    out
+}
+
+/// The value at `col` of a row, from that row's code bytes and the row's untiled scales.
+///
+/// `scales` are indexed from `group_base`, which is where this row's scales start in the untiled plane,
+/// so the same function serves a whole tensor and one streamed band of it.
+pub fn dequant_value(codes_row: [u8], scales: [u8], group_base: u64, col: u64, ts: f32) -> f32 {
+    let group = col / GROUP
+    let byte = codes_row[col / 2u64]
+    let nib = if col % 2u64 == 0u64 { byte & 0x0Fu8 } else { byte >> 4u8 }
+    e2m1(nib) * (ue4m3(scales[group_base + group]) * ts)
+}
+
+/// One row of `codes` against untiled scales, `cols` values from column zero.
+pub fn dequant_row(codes_row: [u8], scales: [u8], group_base: u64, cols: u64, ts: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(cols)
+    for col in 0..cols {
+        out.push(dequant_value(codes_row, scales, group_base, col, ts))
+    }
+    out
+}
+
+/// A whole tensor, row-major: `codes` is the code plane, `scales` the untiled `[rows][k / 16]` plane.
+pub fn dequant(codes: [u8], scales: [u8], k: u64, rows: u64, ts: f32) -> Vec<f32> fails { ShapeError } {
+    let groups = k / GROUP
+    if groups % TILE_GROUPS != 0u64 {
+        fail ShapeError.GroupsNotFour { groups: groups }
+    }
+    let need_codes = codes_len(rows, k)
+    if codes.len() != need_codes {
+        fail ShapeError.SizeMismatch { have: codes.len(), need: need_codes }
+    }
+    let need_scales = scales_len(rows, groups)
+    if scales.len() != need_scales {
+        fail ShapeError.SizeMismatch { have: scales.len(), need: need_scales }
+    }
+    let out: Vec<f32> = Vec.with_capacity(rows * k)
+    let per_row = k / 2u64
+    for row in 0..rows {
+        let from = row * per_row
+        for col in 0..k {
+            let byte = codes[from + col / 2u64]
+            let nib = if col % 2u64 == 0u64 { byte & 0x0Fu8 } else { byte >> 4u8 }
+            out.push(e2m1(nib) * (ue4m3(scales[row * groups + col / GROUP]) * ts))
+        }
+    }
+    out
+}

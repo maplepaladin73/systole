@@ -1,0 +1,33 @@
+/// Pure-Blood `Math` service contract and its libm-backed provider (`Live`).
+namespace libm
+
+/// Scalar `f32` transcendentals that Blood's `std` does not provide (only `sqrt`/`abs`/`fma`).
+pub service Math {
+    /// Returns `e ** x`.
+    fn exp(x: f32) -> f32
+    /// Returns the sine of `x` radians.
+    fn sin(x: f32) -> f32
+    /// Returns the cosine of `x` radians.
+    fn cos(x: f32) -> f32
+    /// Returns `x ** y`.
+    fn pow(x: f32, y: f32) -> f32
+}
+
+/// Native libm provider for `libm.Math`.
+pub layer Live: Math needs { Sys } {
+    fn exp(x: f32) -> f32 {
+        Sys.expf(x)
+    }
+
+    fn sin(x: f32) -> f32 {
+        Sys.sinf(x)
+    }
+
+    fn cos(x: f32) -> f32 {
+        Sys.cosf(x)
+    }
+
+    fn pow(x: f32, y: f32) -> f32 {
+        Sys.powf(x, y)
+    }
+}

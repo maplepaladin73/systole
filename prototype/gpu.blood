@@ -1,0 +1,313 @@
+/// Step 3 — CUDA FFI: device discovery, device buffers, and cuBLAS `gemm` parity against the CPU
+/// CBLAS path on the same matrices.
+///
+/// The point of this step is not throughput; it is proving that Blood can drive the GPU through
+/// FFI at all (`libcudart` + `libcublas` via `vendor/cuda`), so step 4 can put the forward pass on
+/// the device. Parity is what makes that claim falsifiable, so the comparisons here are written to
+/// fail on garbage: `max_abs_diff` treats NaN and length mismatches as an infinity, several shapes
+/// are covered (including a tall one where a wrong leading dimension is accepted rather than
+/// rejected, and a symmetric one where a transposed result would otherwise be invisible), and the
+/// tests that exercise the device call it for real rather than mocking the driver.
+namespace blood_inference
+
+/// Absolute tolerance for GPU-vs-CPU `gemm` parity, in logit-free raw units.
+priv const PARITY_TOLERANCE: f32 = 1.0e-4f32
+
+/// Deterministic pseudo-random `f32` values in `[-1, 1)`, so CPU and GPU see the same data.
+@overflow(wrap)
+pub fn pattern(n: u64, seed: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let state: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ (seed * 0x100_0000_01B3u64)
+    for _ in 0..n {
+        state = state ^ (state << 13u64)
+        state = state ^ (state >> 7u64)
+        state = state ^ (state << 17u64)
+        let unit = (state >> 40u64).to_f32() / 16_777_216.0f32
+        out.push(unit * 2.0f32 - 1.0f32)
+    }
+    out
+}
+
+/// Largest absolute element-wise difference between two vectors, or `+Inf` if their lengths differ
+/// or either element is NaN.
+///
+/// Both properties matter: `NaN > worst` is false, so a comparison that ignores NaN reports `0.0`
+/// for all-NaN input, and a shorter right-hand side would silently compare only a prefix.
+pub fn max_abs_diff(a: [f32], b: [f32]) -> f32 {
+    if a.len() != b.len() { return std.f32.INFINITY }
+    let worst: f32 = 0.0f32
+    for i in 0..a.len() {
+        let d = (a[i] - b[i]).abs()
+        if d.is_nan() { return std.f32.INFINITY }
+        if d > worst { worst = d }
+    }
+    worst
+}
+
+/// Releases a buffer, returning the failure instead of raising it, so cleanup never masks the
+/// original error.
+pub fn try_release(buffer: cuda.Buffer) -> Option<cuda.Error> needs { cuda.Gpu } {
+    try {
+        cuda.Gpu.release(buffer)?
+        .None
+    } catch {
+        failure => .Some(failure)
+    }
+}
+
+/// Uploads `a` and `b`, runs one device `gemm`, downloads `c`, and returns `(gpu, cpu)` results.
+pub fn gemm_on_both(
+    m: u64,
+    n: u64,
+    k: u64,
+    a: [f32],
+    b: [f32],
+) -> (Vec<f32>, Vec<f32>) needs { cuda.Gpu, blas.Blas } fails { cuda.Error, blas.Error } {
+    let cpu = zeros(m * n)
+    blas.Blas.sgemm(.NoTrans, .NoTrans, m, n, k, 1.0f32, a, k, b, n, 0.0f32, mut cpu.view_of_mut(), n)?
+
+    // Allocations happen inside the guarded block too: an alloc that fails after two succeeded
+    // would otherwise leak both, and the shim's registry never gets those slots back.
+    let dev_a: Option<cuda.Buffer> = .None
+    let dev_b: Option<cuda.Buffer> = .None
+    let dev_c: Option<cuda.Buffer> = .None
+    let gpu = zeros(m * n)
+    let failed: Option<cuda.Error> = .None
+
+    try {
+        dev_a = .Some(cuda.Gpu.alloc(m * k * 4u64)?)
+        dev_b = .Some(cuda.Gpu.alloc(k * n * 4u64)?)
+        dev_c = .Some(cuda.Gpu.alloc(m * n * 4u64)?)
+        if dev_a is .Some(ba) && dev_b is .Some(bb) && dev_c is .Some(bc) {
+            cuda.Gpu.upload(ba, a)?
+            cuda.Gpu.upload(bb, b)?
+            cuda.Gpu.gemm(m, n, k, ba, bb, bc)?
+            cuda.Gpu.download(bc, mut gpu.view_of_mut())?
+            cuda.Gpu.sync()?
+        }
+    } catch {
+        failure => { failed = .Some(failure) }
+    }
+
+    // Released on every path, and the first failure is the one reported: a failing release must not
+    // mask why the device call failed. Step 4 runs inside a live process, not a one-shot script.
+    let outcome: Option<cuda.Error> = failed
+    if dev_a is .Some(ba) {
+        let released = try_release(ba)
+        if outcome is .None { outcome = released }
+    }
+    if dev_b is .Some(bb) {
+        let released = try_release(bb)
+        if outcome is .None { outcome = released }
+    }
+    if dev_c is .Some(bc) {
+        let released = try_release(bc)
+        if outcome is .None { outcome = released }
+    }
+
+    if outcome is .Some(reason) { fail reason }
+    (gpu, cpu)
+}
+
+/// Prints device information and checks cuBLAS against OpenBLAS on three shapes.
+pub fn run_step_3() needs { std.sys.Stdio, cuda.Gpu, blas.Blas } fails { std.sys.IoError, cuda.Error, blas.Error } {
+    std.sys.Stdio.write_out("\n=== Step 3: CUDA FFI ===\n")?
+
+    let info = cuda.Gpu.info()?
+    std.sys.Stdio.write_out("  device ${info.index} of ${info.count}: ${info.name}\n")?
+    std.sys.Stdio.write_out("  memory: ${info.free_bytes} free / ${info.total_bytes} total bytes\n")?
+    std.sys.Stdio.write_out("  cuBLAS version: ${info.cublas_version}\n")?
+
+    // Square-ish, tall (m > k, where a wrong leading dimension is accepted rather than refused),
+    // and symmetric (C == A * A^T, where a transposed store would be byte-identical).
+    let shapes: [u64; 9] = [128u64, 256u64, 192u64, 256u64, 32u64, 48u64, 64u64, 32u64, 64u64]
+    for s in 0..3u64 {
+        let m = shapes[s * 3u64]
+        let k = shapes[s * 3u64 + 1u64]
+        let n = shapes[s * 3u64 + 2u64]
+        let a = pattern(m * k, 1u64 + s)
+        let b = if m == n { transpose(a, m, k) } else { pattern(k * n, 7u64 + s) }
+
+        let (gpu, cpu) = gemm_on_both(m, n, k, a, b)?
+        let worst = max_abs_diff(gpu, cpu)
+        let nonzero = not_all_zero(gpu)
+        std.sys.Stdio.write_out("  gemm ${m}x${k} . ${k}x${n}: max |gpu - cpu| = ${worst}, nonzero = ${nonzero}\n")?
+        if worst <= PARITY_TOLERANCE && nonzero {
+            std.sys.Stdio.write_out("  PASS\n")?
+        } else {
+            std.sys.Stdio.write_out("  FAIL\n")?
+        }
+    }
+
+    let shutdown_status = cuda.Gpu.shutdown()
+    std.sys.Stdio.write_out("  shutdown status: ${shutdown_status}\n")?
+}
+
+/// Transposes a row-major `[rows, cols]` matrix, so a symmetric `a * a^T` product can be built.
+pub fn transpose(src: [f32], rows: u64, cols: u64) -> Vec<f32> {
+    let out = zeros(rows * cols)
+    for r in 0..rows {
+        for c in 0..cols {
+            out[c * rows + r] = src[r * cols + c]
+        }
+    }
+    out
+}
+
+/// True when at least one element is non-zero, which a device path that copies nothing is not.
+pub fn not_all_zero(x: [f32]) -> bool {
+    for i in 0..x.len() {
+        if x[i] != 0.0f32 { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Tests — the device ones need a usable CUDA device and call it for real.
+// ---------------------------------------------------------------------------
+
+test "max_abs_diff treats NaN and length mismatches as a failure, not as zero" {
+    let zeros_two: [f32; 2] = [0.0f32, 0.0f32]
+    let nan_two: [f32; 2] = [std.f32.NAN, std.f32.NAN]
+    assert max_abs_diff(zeros_two, nan_two) == std.f32.INFINITY
+    assert max_abs_diff(nan_two, zeros_two) == std.f32.INFINITY
+
+    let short: [f32; 1] = [0.0f32]
+    assert max_abs_diff(zeros_two, short) == std.f32.INFINITY
+    assert max_abs_diff(zeros_two, zeros_two) == 0.0f32
+}
+
+test "cuda reports a device with memory and a cuBLAS version" {
+    provide { cuda.Sys, cuda.Live } {
+        let info = cuda.Gpu.info()?
+        assert info.count >= 1
+        assert info.index >= 0i32
+        assert info.total_bytes > 0u64
+        assert info.free_bytes > 0u64
+        assert info.free_bytes <= info.total_bytes
+        assert info.name.len() > 0u64
+        assert info.cublas_version > 0i32
+    }
+}
+
+test "cublas gemm matches cblas gemm across three shapes" {
+    provide { cuda.Sys, cuda.Live, blas.cblas.Sys, blas.cblas.Live } {
+        let shapes: [u64; 9] = [64u64, 96u64, 48u64, 256u64, 32u64, 48u64, 64u64, 32u64, 64u64]
+        for s in 0..3u64 {
+            let m = shapes[s * 3u64]
+            let k = shapes[s * 3u64 + 1u64]
+            let n = shapes[s * 3u64 + 2u64]
+            let a = pattern(m * k, 3u64 + s)
+            let b = if m == n { transpose(a, m, k) } else { pattern(k * n, 11u64 + s) }
+
+            let (gpu, cpu) = gemm_on_both(m, n, k, a, b)?
+            assert max_abs_diff(gpu, cpu) <= PARITY_TOLERANCE
+            assert not_all_zero(gpu)
+        }
+    }
+}
+
+test "device buffers round-trip exactly" {
+    provide { cuda.Sys, cuda.Live } {
+        let payload = pattern(1000u64, 5u64)
+        let buffer = cuda.Gpu.alloc(payload.len() * 4u64)?
+        cuda.Gpu.upload(buffer, payload)?
+        let back = zeros(payload.len())
+        cuda.Gpu.download(buffer, mut back.view_of_mut())?
+        cuda.Gpu.release(buffer)?
+        assert max_abs_diff(back, payload) == 0.0f32
+    }
+}
+
+test "a copy whose length does not match the allocation is refused" {
+    provide { cuda.Sys, cuda.Live } {
+        let buffer = cuda.Gpu.alloc(16u64 * 4u64)?
+        let too_short: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+        let refused = try {
+            cuda.Gpu.upload(buffer, too_short)?
+            false
+        } catch {
+            cuda.Error.SizeMismatch { expected, actual } => {
+                assert expected == 64u64
+                assert actual == 16u64
+                true
+            },
+            _ => ?,
+        }
+        let download_refused = try {
+            let out = zeros(4u64)
+            cuda.Gpu.download(buffer, mut out.view_of_mut())?
+            false
+        } catch {
+            cuda.Error.SizeMismatch { .. } => true,
+            _ => ?,
+        }
+        cuda.Gpu.release(buffer)?
+        assert refused
+        assert download_refused
+    }
+}
+
+test "releasing the same buffer twice is refused instead of freeing it again" {
+    provide { cuda.Sys, cuda.Live } {
+        let buffer = cuda.Gpu.alloc(32u64)?
+        cuda.Gpu.release(buffer)?
+        let refused = try {
+            cuda.Gpu.release(buffer)?
+            false
+        } catch {
+            cuda.Error.UnknownHandle { .. } => true,
+            _ => ?,
+        }
+        assert refused
+    }
+}
+
+test "allocating zero bytes is refused instead of returning a null handle" {
+    provide { cuda.Sys, cuda.Live } {
+        let refused = try {
+            cuda.Gpu.alloc(0u64)?
+            false
+        } catch {
+            cuda.Error.AllocFailed { .. } => true,
+            _ => ?,
+        }
+        assert refused
+    }
+}
+
+test "a released handle stays refused after its address is recycled" {
+    provide { cuda.Sys, cuda.Live } {
+        let first = cuda.Gpu.alloc(64u64)?
+        cuda.Gpu.release(first)?
+        // The allocator hands the same address straight back, which is exactly what used to make a
+        // stale handle valid again.
+        let second = cuda.Gpu.alloc(64u64)?
+        let refused = try {
+            cuda.Gpu.release(first)?
+            false
+        } catch {
+            cuda.Error.UnknownHandle { .. } => true,
+            _ => ?,
+        }
+        cuda.Gpu.release(second)?
+        assert refused
+    }
+}
+
+test "shutdown refuses while a buffer is still live" {
+    provide { cuda.Sys, cuda.Live } {
+        let buffer = cuda.Gpu.alloc(32u64)?
+        assert cuda.Gpu.shutdown() != 0i32
+        cuda.Gpu.release(buffer)?
+        assert cuda.Gpu.shutdown() == 0i32
+    }
+}
+
+test "shutdown reports success and the layer still works afterwards" {
+    provide { cuda.Sys, cuda.Live } {
+        assert cuda.Gpu.shutdown() == 0i32
+        let buffer = cuda.Gpu.alloc(64u64)?
+        cuda.Gpu.release(buffer)?
+    }
+}
