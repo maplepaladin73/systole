@@ -43,8 +43,12 @@ pub fn loop_dev(card: bool) -> LoopDev needs { cuda.Gpu } fails { cuda.Error } {
     if card {
         return LoopDev {
             card: true,
-            x: cuda.Gpu.alloc(2u64 * EMBED * 4u64)?,
-            y: cuda.Gpu.alloc(EMBED * 4u64)?,
+            // The widest input is the entry's `[ns ; na]` at 2*EMBED, but `mlp.down_proj` takes a 19968-wide
+            // `s` and `gate_proj`/`up_proj` produce 19968 rows. Sizing for EMBED fails every MLP delta with a
+            // copy error, which the golden-vector tests could not catch: they only exercise a 4096-row
+            // projection, so the scratch never had to be wider than the stream.
+            x: cuda.Gpu.alloc(FFN * 4u64)?,
+            y: cuda.Gpu.alloc(FFN * 4u64)?,
         }
     }
     LoopDev {
