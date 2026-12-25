@@ -77,6 +77,10 @@ pub extern service Sys {
     /// Fused Q8_0 GEMV: `dst[rows] = dequant(src) * x[cols]`, weights read once and never materialised.
     priv fn bi_gemv_q8(dst: i64, src: i64, x: i64, rows: i64, cols: i64) -> i32 = "bi_gemv_q8";
 
+    /// Streams `bytes` of `src` through the card and reports nothing: the number behind a bandwidth
+    /// claim. `dst` is a one-float allocation.
+    priv fn bi_read_bench(dst: i64, src: i64, bytes: i64) -> i32 = "bi_read_bench";
+
     /// Fused NVFP4 GEMV: `dst[rows] = dequant(codes, scales) * x[cols] * ts`, `ts` as the f32's bits.
     /// `scales` is `rows * cols / 16` untiled row-major scale bytes, not the pack's 128 x 4 tiles.
     priv fn bi_gemv_nvfp4(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64, ts_bits: i64) -> i32 = "bi_gemv_nvfp4";
