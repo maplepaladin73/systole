@@ -231,7 +231,7 @@ class Glimmer:
         x[half:] = hi * cos + lo * sin
         return x
 
-    def forward(self, tokens, want_stats=False):
+    def forward(self, tokens, want_stats=False, layers=None, dump_x=None):
         """Runs `tokens` in order and returns `(logits, stats)`; logits are only the last position's."""
         E, hd, nh, nkv = self.E, self.hd, self.n_head, self.n_kv
         qd, kd = nh * hd, nkv * hd
@@ -239,13 +239,15 @@ class Glimmer:
         kcache = [[] for _ in range(self.n_layers)]
         vcache = [[] for _ in range(self.n_layers)]
         stats = []
+        dumped = []
         logits = None
 
         for t, tok in enumerate(tokens):
             x = np.ascontiguousarray(self.p.weight_rows("token_embd.weight", tok, tok + 1)[0])
             # the embedding row passes a weightless RMS norm
             x = x * np.float32(1.0 / np.sqrt(np.mean(x * x, dtype=np.float32) + np.float32(self.rms_eps)))
-            for l in range(self.n_layers):
+            keep = self.n_layers if layers is None else min(layers, self.n_layers)
+            for l in range(keep):
                 b = f"blk.{l}."
                 an = self.p.bf16_vector(b + "attn_norm.weight", True)
                 a = self.rms(x, an, self.rms_eps)
@@ -313,6 +315,8 @@ class Glimmer:
                 pfn = self.p.bf16_vector(b + "post_ffw_norm.weight", True)
                 x = x + self.rms(mlp, pfn, self.post_eps)
 
+                if dump_x is not None and t == T - 1:
+                    dumped.append(x.copy())
                 if want_stats and t == T - 1:
                     stats.append({
                         "layer": l,
@@ -334,6 +338,10 @@ class Glimmer:
                     hraw[r0:r1] = self.p.weight_rows("output.weight", r0, r1) @ xn
                 logits = (np.float32(self.softcap) * np.tanh(
                     hraw * np.float32(self.out_mult) / np.float32(self.softcap))).astype(np.float32)
+        if dump_x is not None:
+            with open(dump_x, "wb") as f:
+                for v in dumped:
+                    v.astype("<f4").tofile(f)
         return logits, stats
 
 
@@ -379,6 +387,13 @@ def main():
     ap.add_argument("--fixture", metavar="DIR")
     ap.add_argument("--tokens", type=int, nargs="+", default=[1, 2, 3, 4])
     ap.add_argument("--text", help="a prompt to tokenise with the pack's own tokenizer, instead of --tokens")
+    ap.add_argument("--layers", type=int, help="stop after this many layers: a fast probe of where a "
+                                                "difference starts, without a whole forward pass")
+    ap.add_argument("--dump-x", metavar="FILE",
+                    help="write the residual after every layer, for the last token, as f32 rows")
+    ap.add_argument("--watch", nargs="+", metavar="TEXT",
+                    help="print the rank and logit of each text's first token, so two readings can be "
+                         "compared on a specific answer rather than on whatever happens to be top")
     ap.add_argument("--qscale", choices=["divided", "direct"], default="divided",
                     help="use q_scale/sqrt(head_dim) (the reading that predicts) or q_scale as given; the "
                          "second exists to show what a wrong reading of that one constant costs")
@@ -407,12 +422,25 @@ def main():
         print(f"prompt {args.text!r} -> {tokens}", file=sys.stderr)
 
     t0 = time.time()
-    logits, stats = model.forward(tokens, want_stats=True)
+    logits, stats = model.forward(tokens, want_stats=True, layers=args.layers, dump_x=args.dump_x)
     print(f"forward over {len(tokens)} tokens in {time.time() - t0:.1f} s", file=sys.stderr)
 
+    if args.layers is not None and args.layers < model.n_layers:
+        print(f"stopped after {args.layers} layers; dump {args.dump_x}", file=sys.stderr)
+        return
     top = np.argsort(-logits)[:20]
     print("top 20:", [(int(i), round(float(logits[i]), 4)) for i in top], file=sys.stderr)
     print("top 20 decoded:", [tok.decode([int(i)]) for i in top], file=sys.stderr)
+    if args.watch:
+        order = np.argsort(-logits)
+        rank_of = np.empty(logits.size, dtype=np.int32)
+        rank_of[order] = np.arange(logits.size, dtype=np.int32)
+        for text in args.watch:
+            ids = tok.encode(text)
+            if not ids:
+                continue
+            i = int(ids[0])
+            print(f"watch {text!r} -> id {i} rank {int(rank_of[i])} logit {float(logits[i]):.4f}", file=sys.stderr)
     print(f"logits rms {np.sqrt(np.mean(logits ** 2)):.4f}, absmax {np.max(np.abs(logits)):.4f}", file=sys.stderr)
 
     if args.fixture:

@@ -43,12 +43,11 @@ priv fn load_norm(
     n: u64,
 ) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, pack.Status } {
     let raw = p.read_part(g, offset, n * 2u64)?
-    let out: Vec<f32> = Vec.with_capacity(n)
+    let w: Vec<f32> = Vec.with_capacity(n)
     for i in 0..n {
-        let bits = (raw[i * 2u64 + 1u64].to_u32() << 16u32) | (raw[i * 2u64].to_u32() << 8u32)
-        out.push(1.0f32 + std.f32.from_bits(bits))
+        w.push(bf16(raw[i * 2u64], raw[i * 2u64 + 1u64]))
     }
-    out
+    centre_weight(w)
 }
 
 /// `y = dequant(tensor) * x`, walking the tensor a 128-row block at a time.
@@ -131,6 +130,7 @@ pub fn forward(
     p: pack.Pack,
     g: pack.Section,
     tokens: [u32],
+    mut trace: Vec<f32>,
 ) -> Vec<f32>
     needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError } {
@@ -237,6 +237,17 @@ pub fn forward(
             for i in 0..EMBED {
                 x[i] = x[i] + add[i]
             }
+            // Seven RMS values a layer, in the reference's own order: the normed input, the fused
+            // projection, the gated attention, the output projection, the ffn's input, the ffn's output
+            // and the residual. The cheapest way to see which quantity first disagrees, and 364 floats a
+            // token costs nothing next to the weights.
+            trace.push(rms_of(a))
+            trace.push(rms_of(qg))
+            trace.push(rms_of(attn))
+            trace.push(rms_of(o))
+            trace.push(rms_of(m))
+            trace.push(rms_of(mlp))
+            trace.push(rms_of(x))
         }
         cache.positions = t + 1u64
 
@@ -251,6 +262,15 @@ pub fn forward(
         }
     }
     logits
+}
+
+/// The RMS of a vector: one column of the parity table.
+pub fn rms_of(v: [f32]) -> f32 {
+    let sumsq: f32 = 0.0f32
+    for i in 0..v.len() {
+        sumsq = sumsq + v[i] * v[i]
+    }
+    (sumsq / v.len().to_f32()).sqrt()
 }
 
 /// The index of the largest logit: greedy decoding, which is what a parity run compares.

@@ -44,6 +44,16 @@ priv fn rms_weightless(v: [f32], eps: f32) -> Vec<f32> {
     out
 }
 
+/// The f32 a BF16 pair of bytes stands for.
+///
+/// BF16 is an f32's top sixteen bits, little-endian in the pack: the byte carrying the sign and the
+/// exponent belongs at bits 24..32 and the mantissa byte at 16..24. Put either in the wrong place and the
+/// exponent field collapses to zero, every weight decodes to about 1e-39, and a centred norm silently
+/// becomes a weightless one — which is exactly how this took a day to find.
+priv fn bf16(lo: u8, hi: u8) -> f32 {
+    std.f32.from_bits((lo.to_u32() << 16u32) | (hi.to_u32() << 24u32))
+}
+
 /// A stored BF16 norm weight turned into what a centred norm multiplies by: `1 + w`.
 priv fn centre_weight(w: [f32]) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(w.len())
@@ -166,6 +176,16 @@ priv fn eight(vals: [f32; 8]) -> Vec<f32> {
         v.push(vals[i])
     }
     v
+}
+
+test "a bf16 pair decodes to the f32 it stands for" {
+    // 1.0 is 0x3F80, -2.0 is 0xC000 and 1.5 is 0x3FC0, little-endian: (low byte, high byte).
+    assert close(bf16(0x80u8, 0x3Fu8), 1.0f32, 1.0e-7f32)
+    assert close(bf16(0x00u8, 0xC0u8), -2.0f32, 1.0e-7f32)
+    assert close(bf16(0xC0u8, 0x3Fu8), 1.5f32, 1.0e-7f32)
+    assert close(bf16(0x00u8, 0x42u8), 32.0f32, 1.0e-7f32)
+    // The bug that hid for a day: a misread byte lands in the exponent, not the mantissa.
+    assert bf16(0x80u8, 0x3Fu8) > 0.9f32
 }
 
 test "the centred and weightless RMS norms match the formula" {
