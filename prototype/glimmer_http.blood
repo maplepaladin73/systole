@@ -1,0 +1,310 @@
+/// Just enough HTTP and JSON to be a server, and no more.
+///
+/// Both parsers work on bytes and return `Option`, so a malformed request is a refusal rather than a
+/// panic in a process holding a model. Nothing here allocates beyond the token list it returns.
+///
+/// The JSON accepted is deliberately one shape — a flat object — because that is what this endpoint
+/// takes:
+///
+///     {"tokens":[1,2,3],"max_tokens":32,"temperature":0.7,"seed":42}
+///
+/// Text prompts arrive with the tokenizer; until then a client that sends strings gets a clear refusal
+/// rather than a silent misread, which is the point of parsing explicitly.
+namespace glimmer
+
+/// Where each piece of a request head sits in the bytes it came from, so nothing is copied.
+pub struct Head {
+    /// Offset one past the method, i.e. the first space.
+    pub method_end: u64
+    /// First and last byte of the path.
+    pub path_start: u64
+    pub path_end: u64
+    /// `Content-Length`, or 0 when absent.
+    pub content_length: u64
+    /// First byte after the blank line that ends the head.
+    pub body_start: u64
+}
+
+fn is_space(b: u8) -> bool { b == 32u8 || b == 9u8 }
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// True when `hay` contains `want` (already lower case) starting at `at`, ignoring ASCII case.
+fn matches_ci(hay: [u8], at: u64, want: [u8]) -> bool {
+    if at + want.len() > hay.len() { return false }
+    for i in 0..want.len() {
+        if ascii_lower(hay[at + i]) != want[i] { return false }
+    }
+    true
+}
+
+fn digits(bytes: [u8], from: u64, to: u64) -> Option<u64> {
+    let at = from
+    while at < to && is_space(bytes[at]) { at = at + 1u64 }
+    if at >= to { return Option.None }
+    let n: u64 = 0u64
+    let seen = false
+    while at < to {
+        let b = bytes[at]
+        if b < 48u8 || b > 57u8 { break }
+        n = n * 10u64 + (b - 48u8).to_u64()
+        seen = true
+        at = at + 1u64
+    }
+    if seen { Option.Some(n) } else { Option.None }
+}
+
+/// Parses a request head. `None` when there is no complete head yet, so a caller can read more.
+pub fn parse_head(bytes: [u8]) -> Option<Head> {
+    // the head ends at the first blank line
+    let end: u64 = 0u64
+    let found = false
+    let i = 0u64
+    while i + 3u64 < bytes.len() {
+        if bytes[i] == 13u8 && bytes[i + 1u64] == 10u8 && bytes[i + 2u64] == 13u8 && bytes[i + 3u64] == 10u8 {
+            end = i
+            found = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !found { return Option.None }
+
+    let space1 = 0u64
+    let seen1 = false
+    let k = 0u64
+    while k < end {
+        if bytes[k] == 32u8 { space1 = k; seen1 = true; break }
+        k = k + 1u64
+    }
+    if !seen1 { return Option.None }
+
+    let path_start = space1 + 1u64
+    let path_end = path_start
+    let p = path_start
+    while p < end {
+        if is_space(bytes[p]) { break }
+        path_end = p + 1u64
+        p = p + 1u64
+    }
+    if path_end <= path_start { return Option.None }
+
+    // Content-Length, if any. A header name is ASCII, so a case-insensitive scan is enough.
+    let content_length: u64 = 0u64
+    let name: [u8; 15] = [99u8, 111u8, 110u8, 116u8, 101u8, 110u8, 116u8, 45u8, 108u8, 101u8, 110u8, 103u8, 116u8, 104u8, 58u8]
+    let h = path_end
+    while h + 15u64 < end {
+        if matches_ci(bytes, h, name) {
+            // the value runs to the end of this line
+            let line_end = h + 15u64
+            while line_end < end && bytes[line_end] != 13u8 && bytes[line_end] != 10u8 { line_end = line_end + 1u64 }
+            let parsed = digits(bytes, h + 15u64, line_end)
+            if parsed is .Some(n) { content_length = n }
+            break
+        }
+        h = h + 1u64
+    }
+
+    Option.Some(Head {
+        method_end: space1,
+        path_start: path_start,
+        path_end: path_end,
+        content_length: content_length,
+        body_start: end + 4u64,
+    })
+}
+
+/// The method, as the bytes of the head say.
+pub fn head_method(bytes: [u8], h: Head) -> [u8] { bytes[0u64..h.method_end] }
+
+/// True when the request is `method`.
+pub fn is_method(bytes: [u8], h: Head, method: [u8]) -> bool {
+    if h.method_end != method.len() { return false }
+    for i in 0..method.len() {
+        if ascii_lower(bytes[i]) != method[i] { return false }
+    }
+    true
+}
+
+/// True when the path is `path`.
+pub fn is_path(bytes: [u8], h: Head, path: [u8]) -> bool {
+    if h.path_end - h.path_start != path.len() { return false }
+    for i in 0..path.len() {
+        if bytes[h.path_start + i] != path[i] { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// JSON values
+// ---------------------------------------------------------------------------
+
+fn skip_ws(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() {
+        let c = b[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { i = i + 1u64 } else { break }
+    }
+    i
+}
+
+/// Offset just past `"key" :` in `body`, or `None`. A flat object is assumed, which is the shape accepted.
+fn find_key(body: [u8], key: [u8]) -> Option<u64> {
+    let i = 0u64
+    while i + key.len() + 2u64 < body.len() {
+        if body[i] == 34u8 {
+            let inner = i + 1u64
+            let same = true
+            for k in 0..key.len() {
+                if body[inner + k] != key[k] { same = false }
+            }
+            if same && body[inner + key.len()] == 34u8 {
+                let after = skip_ws(body, inner + key.len() + 1u64)
+                if after < body.len() && body[after] == 58u8 {
+                    return Option.Some(skip_ws(body, after + 1u64))
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// A JSON integer. `None` on a non-number, so `"max_tokens":"x"` is refused rather than read as 0.
+pub fn json_u64(body: [u8], key: [u8]) -> Option<u64> {
+    let .Some(at) = find_key(body, key) else { return Option.None }
+    if at >= body.len() || !is_digit(body[at]) { return Option.None }
+    let n: u64 = 0u64
+    let i = at
+    while i < body.len() && is_digit(body[i]) {
+        n = n * 10u64 + (body[i] - 48u8).to_u64()
+        i = i + 1u64
+    }
+    Option.Some(n)
+}
+
+/// A JSON number, integer or decimal. Exponents are refused rather than misread: a client sending
+/// `1e-3` deserves an error, not a temperature of 1.
+pub fn json_f64(body: [u8], key: [u8]) -> Option<f64> {
+    let .Some(at) = find_key(body, key) else { return Option.None }
+    let i = at
+    let negative = false
+    if i < body.len() && body[i] == 45u8 {
+        negative = true
+        i = i + 1u64
+    }
+    if i >= body.len() || !is_digit(body[i]) { return Option.None }
+    let whole: f64 = 0.0f64
+    while i < body.len() && is_digit(body[i]) {
+        whole = whole * 10.0f64 + (body[i] - 48u8).to_f64()
+        i = i + 1u64
+    }
+    let frac: f64 = 0.0f64
+    if i < body.len() && body[i] == 46u8 {
+        i = i + 1u64
+        let scale: f64 = 0.1f64
+        while i < body.len() && is_digit(body[i]) {
+            frac = frac + (body[i] - 48u8).to_f64() * scale
+            scale = scale * 0.1f64
+            i = i + 1u64
+        }
+    }
+    // Anything continuing as an exponent, a second point, or another digit means this was a number we
+    // do not read: `1e-3` must be refused, not silently taken as 1.
+    if i < body.len() {
+        let c = body[i]
+        if c == 101u8 || c == 69u8 || c == 46u8 || is_digit(c) { return Option.None }
+    }
+    let v = whole + frac
+    if negative { Option.Some(-v) } else { Option.Some(v) }
+}
+
+/// A JSON array of unsigned integers, e.g. `"tokens":[954,7963,323]`.
+pub fn json_u32_list(body: [u8], key: [u8]) -> Option<Vec<u32>> {
+    let .Some(at) = find_key(body, key) else { return Option.None }
+    if at >= body.len() || body[at] != 91u8 { return Option.None }
+    let out: Vec<u32> = Vec.with_capacity(64u64)
+    let i = at + 1u64
+    while i < body.len() {
+        let c = body[i]
+        if c == 93u8 { return Option.Some(out) }
+        if is_digit(c) {
+            let n: u64 = 0u64
+            while i < body.len() && is_digit(body[i]) {
+                n = n * 10u64 + (body[i] - 48u8).to_u64()
+                i = i + 1u64
+            }
+            out.push(n.to_u32())
+        } else {
+            i = i + 1u64
+        }
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Replies
+// ---------------------------------------------------------------------------
+
+/// A JSON body and a status line. Kept as `str` so a caller can log exactly what it sent.
+pub fn reply(status: [u8], body: str) -> str {
+    let s = std.text.with_capacity(256u64 + std.text.len(body))
+    std.text.push(mut s, "HTTP/1.1 ")
+    std.text.push(mut s, std.text.from_utf8_slice(status) ?? "500 UNKNOWN")
+    std.text.push(mut s, "\r\nContent-Type: application/json\r\nContent-Length: ")
+    std.text.push(mut s, "${std.text.len(body)}")
+    std.text.push(mut s, "\r\nConnection: close\r\n\r\n")
+    std.text.push(mut s, body)
+    s
+}
+
+/// A text literal as bytes, for tests and for keys. `str` has no view, so this is the bridge.
+fn text_bytes(s: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(std.text.len(s))
+    for i in 0..std.text.len(s) { v.push(std.text.byte(s, i)) }
+    v
+}
+
+test "a request head parses into offsets, including Content-Length" {
+    let raw = text_bytes("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 27\r\n\r\n{\"tokens\":[1,2]}")
+    let all = raw.view_of()
+    let .Some(h) = parse_head(all) else { assert false }
+    assert h.method_end == 4u64
+    assert h.path_end - h.path_start == 15u64
+    assert h.content_length == 27u64
+    assert is_method(all, h, text_bytes("post").view_of())
+    assert is_path(all, h, text_bytes("/v1/completions").view_of())
+    // the body starts exactly at the brace
+    assert all[h.body_start] == 123u8
+}
+
+test "a head without a blank line is incomplete, not malformed" {
+    let raw = text_bytes("GET /health HTTP/1.1\r\n")
+    assert parse_head(raw.view_of()) is .None
+}
+
+test "the JSON fields the endpoint takes are read, and wrong types are refused" {
+    let raw = text_bytes("{\"tokens\":[954,7963,323],\"max_tokens\":32,\"temperature\":0.7}")
+    let body = raw.view_of()
+    let .Some(toks) = json_u32_list(body, text_bytes("tokens").view_of()) else { assert false }
+    assert toks.len() == 3u64
+    assert toks[0] == 954u32
+    assert toks[1] == 7963u32
+    assert toks[2] == 323u32
+    assert json_u64(body, text_bytes("max_tokens").view_of()) is .Some(32u64)
+    let .Some(t) = json_f64(body, text_bytes("temperature").view_of()) else { assert false }
+    assert (t - 0.7f64).abs() < 1.0e-12f64
+    // absent key, and a number where a list belongs
+    assert json_u64(body, text_bytes("seed").view_of()) is .None
+    assert json_u32_list(body, text_bytes("max_tokens").view_of()) is .None
+    // a negative temperature parses, and a refused exponent is refused rather than read as 1
+    let neg = text_bytes("{\"temperature\":-0.5}")
+    let .Some(neg_v) = json_f64(neg.view_of(), text_bytes("temperature").view_of()) else { assert false }
+    assert (neg_v + 0.5f64).abs() < 1.0e-12f64
+    let exp = text_bytes("{\"temperature\":1e-3}")
+    assert json_f64(exp.view_of(), text_bytes("temperature").view_of()) is .None
+}
