@@ -1,0 +1,913 @@
+/// Step 4b — a Q8_0-resident forward pass.
+///
+/// The streaming path in `gpu_engine.blood` moves 6.9 GB of f32 weights across PCIe per token and is
+/// slower than the CPU. This one keeps the weights on the card in their original 34-byte Q8_0 blocks
+/// (1.73 GB for the whole model) and dequantises one tensor at a time into a reused device scratch
+/// immediately before the gemm that consumes it. Nothing crosses the bus per token except the
+/// activation vectors.
+///
+/// Why this fits where f32 and f16 residency do not: this card reports ~2.75 GB free while another
+/// workload holds 26 GB, so 6.9 GB of f32 or 3.45 GB of f16 cannot be resident, but 1.73 GB can, and
+/// a 64 MB scratch is enough because the largest tensor (the 128000 x 2048 LM head) is walked in
+/// row-chunks.
+///
+/// The numerics are not an approximation: the NVRTC kernel reproduces the host Q8_0 dequant bit for
+/// bit (see the test in `gpu_engine.blood`), so the only difference from the CPU engine is that the
+/// dot products happen on the card.
+///
+/// The block graph below is written out a third time, and that is a known weakness rather than a
+/// virtue: `attention_gpu` and `forward_token_gpu` are copies of the CPU blocks, and this is another.
+/// The check that actually pins all three is the golden fixture in `engine.blood`, captured from
+/// llama.cpp-omni, because parity between our own paths moves with our own bugs. Collapsing the
+/// three into one body over a `Backend` value (the matvec needs a tensor identity, not an f32 slice,
+/// which is what blocked the service-based version) is the next structural cleanup.
+namespace blood_inference
+
+/// Bytes per Q8_0 block, and floats it expands to.
+pub const Q8_BLOCK_BYTES: u64 = 34
+pub const Q8_BLOCK_FLOATS: u64 = 32
+
+/// Device scratch for one dequantised tensor. 64 MB holds 8192 rows of a 2048-wide tensor, which is
+/// what keeps the LM head to sixteen chunks instead of a 1 GB allocation.
+pub const SCRATCH_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// How many distinct weight tensors a block carries; the index into the flat device arrays.
+pub const WQ: u64 = 0
+pub const WK: u64 = 1
+pub const WV: u64 = 2
+pub const WO: u64 = 3
+pub const WGATE: u64 = 4
+pub const CONV_IN: u64 = 5
+pub const CONV_OUT: u64 = 6
+pub const FFN_GATE: u64 = 7
+pub const FFN_UP: u64 = 8
+pub const FFN_DOWN: u64 = 9
+pub const TENSORS_PER_LAYER: u64 = 10
+
+/// One weight matrix as its original Q8_0 blocks, row-major `[rows, cols]`.
+pub struct Q8Tensor {
+    pub bytes: Vec<u8>,
+    pub rows: u64,
+    pub cols: u64,
+}
+
+fn Q8Tensor.blocks(t: Q8Tensor) -> u64 {
+    t.bytes.len() / Q8_BLOCK_BYTES
+}
+
+/// Copies one tensor's quantised bytes out of the GGUF mapping. `None` when the tensor is missing or
+/// is not Q8_0 — this engine only knows how to dequantise Q8_0, so anything else is refused loudly by
+/// the caller rather than silently skipped.
+priv fn tensor_q8(buf: [u8], info: gguf.Info, name: str) -> Option<Q8Tensor> {
+    let .Some(t) = gguf.find_tensor(buf, info, name) else { return .None }
+    if t.elem_type != 8u32 {
+        return .None
+    }
+    let start = info.data_offset + t.offset
+    let bytes: Vec<u8> = Vec.with_capacity(t.byte_len)
+    for i in 0..t.byte_len {
+        bytes.push(buf[start + i])
+    }
+    .Some(Q8Tensor { bytes: bytes, rows: t.dims[1], cols: t.dims[0] })
+}
+
+priv fn need_q8(buf: [u8], info: gguf.Info, name: str) -> Q8Tensor fails { LoadError } {
+    let .Some(t) = tensor_q8(buf, info, name) else {
+        fail LoadError.MissingTensor
+    }
+    t
+}
+
+/// The whole model as Q8_0 bytes: 1.73 GB of host memory that is uploaded once and never rewritten.
+pub struct Q8Model {
+    pub tok_embd: Q8Tensor,
+    pub layers: Vec<Q8Weights>,
+}
+
+pub struct Q8Weights {
+    /// Indexed by `WQ`..`FFN_DOWN`. An array rather than ten fields so that `t[which]` is a place
+    /// expression: a struct-returning accessor would move a 63 MB byte buffer on every call.
+    pub t: [Q8Tensor; 10],
+}
+
+/// A single zero block, standing in for the tensors a block does not have.
+///
+/// Attention blocks carry no `shortconv` projections and shortconv blocks carry no attention
+/// projections, so a layer has five or eight matmul tensors, never all ten. Rather than build two
+/// struct shapes, the unused slots hold this and are never read — `is_attn(il)` decides which branch
+/// the forward pass takes, and `dev_matvec_q8` would refuse the 32-value shape loudly if one ever
+/// leaked into a matvec.
+priv fn dummy_q8() -> Q8Tensor {
+    let bytes: Vec<u8> = Vec.with_capacity(Q8_BLOCK_BYTES)
+    for _ in 0..Q8_BLOCK_BYTES { bytes.push(0u8) }
+    Q8Tensor { bytes: bytes, rows: Q8_BLOCK_FLOATS, cols: 1u64 }
+}
+
+/// Reads every matmul weight the model actually has, as Q8_0 blocks.
+pub fn load_q8(buf: [u8], info: gguf.Info) -> Q8Model fails { LoadError } {
+    let layers: Vec<Q8Weights> = Vec.with_capacity(N_LAYER)
+    for il in 0..N_LAYER {
+        let ffn_gate = need_q8(buf, info, "blk.${il}.ffn_gate.weight")?
+        let ffn_up = need_q8(buf, info, "blk.${il}.ffn_up.weight")?
+        let ffn_down = need_q8(buf, info, "blk.${il}.ffn_down.weight")?
+
+        let q = dummy_q8()
+        let k = dummy_q8()
+        let v = dummy_q8()
+        let o = dummy_q8()
+        let gate = dummy_q8()
+        let cin = dummy_q8()
+        let cout = dummy_q8()
+        if is_attn(il) {
+            q = need_q8(buf, info, "blk.${il}.attn_q.weight")?
+            k = need_q8(buf, info, "blk.${il}.attn_k.weight")?
+            v = need_q8(buf, info, "blk.${il}.attn_v.weight")?
+            o = need_q8(buf, info, "blk.${il}.attn_output.weight")?
+            gate = need_q8(buf, info, "blk.${il}.attn_gate.weight")?
+        } else {
+            cin = need_q8(buf, info, "blk.${il}.shortconv.in_proj.weight")?
+            cout = need_q8(buf, info, "blk.${il}.shortconv.out_proj.weight")?
+        }
+
+        let t: [Q8Tensor; 10] = [
+            q, k, v, o, gate, cin, cout, ffn_gate, ffn_up, ffn_down,
+        ]
+        layers.push(Q8Weights { t: t })
+    }
+    Q8Model { tok_embd: need_q8(buf, info, "token_embd.weight")?, layers: layers }
+}
+
+/// Resident device state: one buffer per weight tensor, one scratch, two vectors.
+pub struct DevStore {
+    pub weights: Vec<cuda.Buffer>,
+    pub rows: Vec<u64>,
+    pub cols: Vec<u64>,
+    pub lm_head: cuda.Buffer,
+    pub scratch: cuda.Buffer,
+    pub x_dev: cuda.Buffer,
+    pub y_dev: cuda.Buffer,
+}
+
+pub fn upload_q8(model: Q8Model) -> DevStore needs { cuda.Gpu } fails { cuda.Error } {
+    let weights: Vec<cuda.Buffer> = Vec.with_capacity(N_LAYER * TENSORS_PER_LAYER + 1u64)
+    let rows: Vec<u64> = Vec.with_capacity(N_LAYER * TENSORS_PER_LAYER + 1u64)
+    let cols: Vec<u64> = Vec.with_capacity(N_LAYER * TENSORS_PER_LAYER + 1u64)
+    // Largest first: the LM head is 278 MB and failed to fit when it was requested last, after the
+    // per-layer tensors had fragmented the free block. The scratch is reserved here for the same
+    // reason, and the buffer list is emitted in layer order below regardless of allocation order.
+    let lm_head = cuda.Gpu.alloc(model.tok_embd.bytes.len())?
+    cuda.Gpu.upload_bytes(lm_head, model.tok_embd.bytes)?
+    let scratch = cuda.Gpu.alloc(SCRATCH_BYTES)?
+    for il in 0..N_LAYER {
+        for which in 0..TENSORS_PER_LAYER {
+            let w = model.layers[il].t[which]
+            let buffer = cuda.Gpu.alloc(w.bytes.len())?
+            cuda.Gpu.upload_bytes(buffer, w.bytes)?
+            weights.push(buffer)
+            rows.push(w.rows)
+            cols.push(w.cols)
+        }
+    }
+    weights.push(lm_head)
+    rows.push(model.tok_embd.rows)
+    cols.push(model.tok_embd.cols)
+
+    DevStore {
+        weights: weights,
+        rows: rows,
+        cols: cols,
+        lm_head: lm_head,
+        scratch: scratch,
+        // The widest activation is the FFN input (7680) and the tallest output is the vocabulary.
+        x_dev: cuda.Gpu.alloc(N_FF * 4u64)?,
+        y_dev: cuda.Gpu.alloc(N_VOCAB * 4u64)?,
+    }
+}
+
+/// Releases every buffer a `DevStore` owns. Returns the first failure rather than the last.
+pub fn release_q8(store: DevStore) -> Option<cuda.Error> needs { cuda.Gpu } {
+    let first: Option<cuda.Error> = .None
+    for b in store.weights {
+        let r = try_release(b)
+        if first is .None { first = r }
+    }
+    for b in [store.scratch, store.x_dev, store.y_dev] {
+        let r = try_release(b)
+        if first is .None { first = r }
+    }
+    first
+}
+
+/// `y = W * x` with `W` resident on the device as Q8_0, dequantised through `store.scratch`.
+///
+/// Large tensors are walked in row chunks: the scratch holds `SCRATCH_BYTES / (cols * 4)` rows, and
+/// each chunk is dequantised, multiplied and downloaded before the next one starts. Per-token traffic
+/// is therefore a few kilobytes per matvec instead of the tensor itself.
+pub fn dev_matvec_q8(
+    store: DevStore,
+    buffer: cuda.Buffer,
+    rows: u64,
+    cols: u64,
+    x: [f32],
+) -> Vec<f32> needs { cuda.Gpu } fails { cuda.Error } {
+    if x.len() != cols {
+        fail cuda.Error.SizeMismatch { expected: cols, actual: x.len() }
+    }
+    if cols % Q8_BLOCK_FLOATS != 0u64 {
+        fail cuda.Error.SizeMismatch { expected: cols, actual: Q8_BLOCK_FLOATS }
+    }
+    let out = zeros(rows)
+    // One upload, one kernel, one download, and the 1.73 GB of weights are read as Q8_0 rather than
+    // expanded to 6.9 GB of f32 and read back. `dev_matvec_q8_split` is the old path, kept because it
+    // is the oracle the fused kernel's own test compares against.
+    cuda.Gpu.upload_at_async(store.x_dev, 0u64, x)?
+    cuda.Gpu.gemv_q8(store.y_dev, buffer, store.x_dev, rows, cols)?
+    cuda.Gpu.download_at(mut out.view_of_mut(), 0u64, store.y_dev, 0u64, rows)?
+    out
+}
+
+/// `dev_matvec_q8` writing into a caller-owned slice instead of a fresh vector. A decode step is run
+/// thousands of times and the LM head's output is 512 KB: allocating and releasing that per token is
+/// the harness's cost, not the model's, and a server wants the buffer to be its own anyway.
+pub fn dev_matvec_q8_into(
+    store: DevStore,
+    buffer: cuda.Buffer,
+    rows: u64,
+    cols: u64,
+    x: [f32],
+    mut out: [f32],
+) needs { cuda.Gpu } fails { cuda.Error } {
+    if x.len() != cols {
+        fail cuda.Error.SizeMismatch { expected: cols, actual: x.len() }
+    }
+    if out.len() != rows {
+        fail cuda.Error.SizeMismatch { expected: rows, actual: out.len() }
+    }
+    if cols % Q8_BLOCK_FLOATS != 0u64 {
+        fail cuda.Error.SizeMismatch { expected: cols, actual: Q8_BLOCK_FLOATS }
+    }
+    cuda.Gpu.upload_at_async(store.x_dev, 0u64, x)?
+    cuda.Gpu.gemv_q8(store.y_dev, buffer, store.x_dev, rows, cols)?
+    cuda.Gpu.download_at(mut out, 0u64, store.y_dev, 0u64, rows)?
+}
+
+/// `dev_matvec_q8` as it was before the fused kernel: dequantise a row chunk into `store.scratch`,
+/// multiply it with cuBLAS, download. Thirty times the memory traffic, and the reference the fused
+/// path is checked against.
+pub fn dev_matvec_q8_split(
+    store: DevStore,
+    buffer: cuda.Buffer,
+    rows: u64,
+    cols: u64,
+    x: [f32],
+) -> Vec<f32> needs { cuda.Gpu } fails { cuda.Error } {
+    let out = zeros(rows)
+    if x.len() != cols {
+        fail cuda.Error.SizeMismatch { expected: cols, actual: x.len() }
+    }
+    if cols % Q8_BLOCK_FLOATS != 0u64 {
+        fail cuda.Error.SizeMismatch { expected: cols, actual: Q8_BLOCK_FLOATS }
+    }
+
+    let scratch_rows = SCRATCH_BYTES / (cols * 4u64)
+    if scratch_rows == 0u64 {
+        fail cuda.Error.SizeMismatch { expected: cols, actual: SCRATCH_BYTES }
+    }
+    let chunk = if rows < scratch_rows { rows } else { scratch_rows }
+
+    // Uploaded once per matvec, used at offset 0: the buffers are sized for the widest and tallest
+    // shapes the model has, and every call names how much of them it touches.
+    cuda.Gpu.upload_at_async(store.x_dev, 0u64, x)?
+
+    let r0: u64 = 0
+    while r0 < rows {
+        let take = if rows - r0 < chunk { rows - r0 } else { chunk }
+        let blocks = (take * cols) / Q8_BLOCK_FLOATS
+        let src_block = (r0 * cols) / Q8_BLOCK_FLOATS
+        cuda.Gpu.dequant_q8_0(store.scratch, 0u64, buffer, src_block, blocks)?
+        cuda.Gpu.gemm_at(take, 1u64, cols, store.scratch, 0u64, store.x_dev, 0u64, store.y_dev, 0u64)?
+        cuda.Gpu.download_at(mut out.view_of_mut(), r0, store.y_dev, 0u64, take)?
+        r0 = r0 + take
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Forward pass on resident weights
+// ---------------------------------------------------------------------------
+
+/// One matvec against layer `il`'s tensor `which`, with the weights never leaving the device.
+pub fn mvp(store: DevStore, il: u64, which: u64, x: [f32]) -> Vec<f32> needs { cuda.Gpu } fails { cuda.Error } {
+    let idx = il * TENSORS_PER_LAYER + which
+    dev_matvec_q8(store, store.weights[idx], store.rows[idx], store.cols[idx], x)?
+}
+
+priv fn attention_q8(
+    model: Model,
+    store: DevStore,
+    il: u64,
+    xn: [f32],
+    pos: u64,
+    mut k_cache: [f32],
+    mut v_cache: [f32],
+) -> Vec<f32> needs { cuda.Gpu, libm.Math } fails { cuda.Error } {
+    let swa = model.layers[il].is_swa
+
+    let q = mvp(store, il, WQ, xn)?
+    let k = mvp(store, il, WK, xn)?
+    let v = mvp(store, il, WV, xn)?
+    let gate_raw = mvp(store, il, WGATE, xn)?
+
+    let rope_cos: Vec<f32> = Vec.with_capacity(N_ROT)
+    let rope_sin: Vec<f32> = Vec.with_capacity(N_ROT)
+    for i in 0..N_ROT {
+        let inv = if swa { model.inv_freq_swa[i] } else { model.inv_freq[i] }
+        let factor = if swa { 1.0f32 } else { model.rope_freqs[i] }
+        let angle = pos.to_f32() * inv / factor
+        rope_cos.push(libm.Math.cos(angle))
+        rope_sin.push(libm.Math.sin(angle))
+    }
+
+    for h in 0..N_HEAD {
+        let off = h * N_HEAD_DIM
+        let sumsq: f32 = 0.0f32
+        for d in 0..N_HEAD_DIM { sumsq = sumsq + q[off + d] * q[off + d] }
+        let scale = 1.0f32 / (sumsq / N_HEAD_DIM.to_f32() + RMS_EPS).sqrt()
+        for d in 0..N_HEAD_DIM { q[off + d] = q[off + d] * scale * model.layers[il].q_norm[d] }
+        for i in 0..N_ROT {
+            let lo = off + i
+            let hi = off + i + N_ROT
+            let x0 = q[lo]
+            let x1 = q[hi]
+            q[lo] = x0 * rope_cos[i] - x1 * rope_sin[i]
+            q[hi] = x0 * rope_sin[i] + x1 * rope_cos[i]
+        }
+    }
+
+    for h in 0..N_HEAD_KV {
+        let off = h * N_HEAD_DIM
+        let sumsq: f32 = 0.0f32
+        for d in 0..N_HEAD_DIM { sumsq = sumsq + k[off + d] * k[off + d] }
+        let scale = 1.0f32 / (sumsq / N_HEAD_DIM.to_f32() + RMS_EPS).sqrt()
+        for d in 0..N_HEAD_DIM { k[off + d] = k[off + d] * scale * model.layers[il].k_norm[d] }
+        for i in 0..N_ROT {
+            let lo = off + i
+            let hi = off + i + N_ROT
+            let k0 = k[lo]
+            let k1 = k[hi]
+            k[lo] = k0 * rope_cos[i] - k1 * rope_sin[i]
+            k[hi] = k0 * rope_sin[i] + k1 * rope_cos[i]
+        }
+        for d in 0..N_HEAD_DIM { k_cache[kv_index(il, pos, h, d)] = k[off + d] }
+        for d in 0..N_HEAD_DIM { v_cache[kv_index(il, pos, h, d)] = v[off + d] }
+    }
+
+    let group = N_HEAD / N_HEAD_KV
+    let attn_scale = 1.0f32 / N_HEAD_DIM.to_f32().sqrt()
+    let first: u64 = if swa && pos + 1u64 > SWA_WINDOW { pos + 1u64 - SWA_WINDOW } else { 0u64 }
+
+    let attn = zeros(N_EMBD)
+    let scores: Vec<f32> = Vec.with_capacity(pos + 1u64 - first)
+    for h in 0..N_HEAD {
+        let hk = h / group
+        let qoff = h * N_HEAD_DIM
+
+        scores.clear()
+        for t in first..=pos {
+            let dot: f32 = 0.0f32
+            for d in 0..N_HEAD_DIM { dot = dot + q[qoff + d] * k_cache[kv_index(il, t, hk, d)] }
+            scores.push(dot * attn_scale)
+        }
+        softmax(mut scores.view_of_mut())
+
+        let g = sigmoid(gate_raw[h])
+        let cursor: u64 = 0
+        for t in first..=pos {
+            let weight = scores[cursor]
+            for d in 0..N_HEAD_DIM {
+                attn[qoff + d] = attn[qoff + d] + weight * v_cache[kv_index(il, t, hk, d)]
+            }
+            cursor = cursor + 1u64
+        }
+        for d in 0..N_HEAD_DIM { attn[qoff + d] = attn[qoff + d] * g }
+    }
+
+    mvp(store, il, WO, attn)?
+}
+
+priv fn shortconv_q8(
+    model: Model,
+    store: DevStore,
+    il: u64,
+    xn: [f32],
+    mut conv_state: [f32],
+) -> Vec<f32> needs { cuda.Gpu } fails { cuda.Error } {
+    let kernels = CONV_CACHE + 1u64
+    let bcx = mvp(store, il, CONV_IN, xn)?
+
+    let y = zeros(N_EMBD)
+    for ch in 0..N_EMBD {
+        let current = bcx[ch] * bcx[2u64 * N_EMBD + ch]
+        let acc: f32 = 0.0f32
+        for j in 0..CONV_CACHE {
+            acc = acc + conv_state[conv_index(il, j, ch)] * model.layers[il].conv_w[ch * kernels + j]
+        }
+        acc = acc + current * model.layers[il].conv_w[ch * kernels + CONV_CACHE]
+        y[ch] = bcx[N_EMBD + ch] * acc
+    }
+
+    for j in 0..CONV_CACHE - 1u64 {
+        for ch in 0..N_EMBD {
+            conv_state[conv_index(il, j, ch)] = conv_state[conv_index(il, j + 1u64, ch)]
+        }
+    }
+    for ch in 0..N_EMBD {
+        conv_state[conv_index(il, CONV_CACHE - 1u64, ch)] = bcx[ch] * bcx[2u64 * N_EMBD + ch]
+    }
+
+    mvp(store, il, CONV_OUT, y)?
+}
+
+/// One token at position `pos` with every matvec reading weights that stay on the card.
+pub fn forward_token_q8(
+    model: Model,
+    store: DevStore,
+    tok: u64,
+    pos: u64,
+    mut k_cache: [f32],
+    mut v_cache: [f32],
+    mut conv_state: [f32],
+) -> Vec<f32> needs { cuda.Gpu, libm.Math } fails { cuda.Error } {
+    let logits = zeros(N_VOCAB)
+    forward_token_q8_into(model, store, tok, pos, mut k_cache, mut v_cache, mut conv_state,
+        mut logits.view_of_mut())?
+    logits
+}
+
+/// The forward pass, writing the vocabulary logits into `logits` rather than returning them.
+pub fn forward_token_q8_into(
+    model: Model,
+    store: DevStore,
+    tok: u64,
+    pos: u64,
+    mut k_cache: [f32],
+    mut v_cache: [f32],
+    mut conv_state: [f32],
+    mut logits: [f32],
+) needs { cuda.Gpu, libm.Math } fails { cuda.Error } {
+    let x = zeros(N_EMBD)
+    for i in 0..N_EMBD { x[i] = model.tok_embd[tok * N_EMBD + i] }
+
+    for il in 0..N_LAYER {
+        let residual = zeros(N_EMBD)
+        for i in 0..N_EMBD { residual[i] = x[i] }
+
+        let xn = rmsnorm(x, model.layers[il].attn_norm)
+        let sub = if model.layers[il].is_attn {
+            attention_q8(model, store, il, xn, pos, mut k_cache, mut v_cache)?
+        } else {
+            shortconv_q8(model, store, il, xn, mut conv_state)?
+        }
+        let post = rmsnorm(sub, model.layers[il].post_attn_norm)
+        for i in 0..N_EMBD { x[i] = residual[i] + post[i] }
+
+        let h = rmsnorm(x, model.layers[il].ffn_norm)
+        let gated = mvp(store, il, FFN_GATE, h)?
+        let up = mvp(store, il, FFN_UP, h)?
+        for i in 0..N_FF { gated[i] = silu(gated[i]) * up[i] }
+        let down = mvp(store, il, FFN_DOWN, gated)?
+        let post_ffn = rmsnorm(down, model.layers[il].post_ffn_norm)
+        for i in 0..N_EMBD { x[i] = x[i] + post_ffn[i] }
+    }
+
+    let final_norm = rmsnorm(x, model.output_norm)
+    dev_matvec_q8_into(store, store.lm_head, N_VOCAB, N_EMBD, final_norm, mut logits)?
+}
+
+// ---------------------------------------------------------------------------
+// Step 4b runner
+// ---------------------------------------------------------------------------
+
+/// Step 4b: runs the same prompt through the Q8-resident device path and the CPU oracle.
+///
+/// What is being checked is narrower than step 4a's comparison, because the dequantisation is
+/// bit-identical to the host's: the only thing that can differ is cuBLAS's summation order against
+/// OpenBLAS's, plus any shape or offset mistake in the chunked matvec.
+pub fn run_step_5(
+    buf: [u8],
+    info: gguf.Info,
+) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, cuda.Gpu, blas.Blas, libm.Math } fails { std.sys.IoError, LoadError, blas.Error, cuda.Error, ParityError } {
+    std.sys.Stdio.write_out("\n=== Step 4b: LFM3 forward pass on resident Q8_0 weights ===\n")?
+
+    let card_cap = cuda.Gpu.compute_cap()?
+    let card_arch = cuda.Gpu.kernel_arch()?
+    std.sys.Stdio.write_out("  device compute capability ${card_cap}, kernel built for ${card_arch}\n")?
+
+    let q8 = load_q8(buf, info)?
+    let q8_bytes: u64 = q8.tok_embd.bytes.len()
+    for il in 0..N_LAYER {
+        for which in 0..TENSORS_PER_LAYER {
+            q8_bytes = q8_bytes + q8.layers[il].t[which].bytes.len()
+        }
+    }
+    std.sys.Stdio.write_out("  quantised weights: ${q8_bytes} bytes on the device, never re-uploaded\n")?
+
+    // The card is shared: `basalt` holds 26 GB next to this and its free memory climbed from 352 MB
+    // to 1.9 GB while an earlier step of this same run was executing. So this is a warning, not a
+    // gate, and a refused `cudaMalloc` is reported as a skipped step rather than a failed build.
+    let before = cuda.Gpu.info()?
+    let needed = q8_bytes + SCRATCH_BYTES
+    std.sys.Stdio.write_out("  device free before upload: ${before.free_bytes} bytes, needed ${needed}\n")?
+    if before.free_bytes < needed {
+        std.sys.Stdio.write_out("  WARNING: less free memory than the resident model needs; trying anyway\n")?
+    }
+
+    let up_start = std.sys.Clock.now()
+    let store = upload_q8(q8) catch {
+        cuda.Error.AllocFailed { code, bytes } => {
+            std.sys.Stdio.write_out("  SKIP: device refused ${bytes} bytes (code ${code}); the card is shared\n")?
+            return
+        },
+        _ => ?,
+    }
+    let up_elapsed = std.sys.Clock.now() - up_start
+    std.sys.Stdio.write_out("  clock: upload of ${q8_bytes} bytes took ${up_elapsed}\n")?
+    let after = cuda.Gpu.info()?
+    std.sys.Stdio.write_out("  device free after upload: ${after.free_bytes} bytes (${before.free_bytes - after.free_bytes} used)\n")?
+
+    let load_start = std.sys.Clock.now()
+    let model = load_model(buf, info)?
+    let load_elapsed = std.sys.Clock.now() - load_start
+    std.sys.Stdio.write_out("  clock: model load ${load_elapsed} ns\n")?
+
+    probe_matvecs(store, model)?
+
+    let prompt = read_prompt()
+    std.sys.Stdio.write_out("  prompt ids (${prompt.len()} tokens): ${prompt}\n")?
+    if prompt.len() == 0u64 {
+        std.sys.Stdio.write_out("  SKIP: no prompt tokens, nothing compared\n")?
+        let released = release_q8(store)
+        if released is .Some(reason) { fail reason }
+        return
+    }
+    if prompt.len() > CTX {
+        fail ParityError.PromptTooLong { tokens: prompt.len(), capacity: CTX }
+    }
+
+    // The device pass is timed first, while the machine is quiet. OpenBLAS keeps threads spinning for
+    // seconds after a matvec loop and this host also runs a 30B model server (`basalt`), and either one
+    // makes these same five calls measure up to five times slower: measured after the CPU oracle this
+    // loop has come out at 28.8 ms a token, and before it at 5.4 ms, on the same weights. The parity
+    // comparison is unaffected by the order, because both paths compute the same five tokens.
+    let gpu_k = zeros(N_LAYER * CTX * N_HEAD_KV * N_HEAD_DIM)
+    let gpu_v = zeros(N_LAYER * CTX * N_HEAD_KV * N_HEAD_DIM)
+    let gpu_conv = zeros(N_LAYER * CONV_CACHE * N_EMBD)
+    // One logits buffer for the whole loop: the pass writes into it, so a token costs no allocation.
+    let gpu_logits = zeros(N_VOCAB)
+    let q8_start = std.sys.Clock.now()
+    for i in 0..prompt.len() {
+        forward_token_q8_into(model, store, prompt[i], i,
+            mut gpu_k.view_of_mut(), mut gpu_v.view_of_mut(), mut gpu_conv.view_of_mut(),
+            mut gpu_logits.view_of_mut())?
+    }
+    let q8_elapsed = std.sys.Clock.now() - q8_start
+
+
+    // Oracle second: the f32 CPU path, which the golden test pins to llama.cpp.
+    let cpu_k = zeros(N_LAYER * CTX * N_HEAD_KV * N_HEAD_DIM)
+    let cpu_v = zeros(N_LAYER * CTX * N_HEAD_KV * N_HEAD_DIM)
+    let cpu_conv = zeros(N_LAYER * CONV_CACHE * N_EMBD)
+    let cpu_start = std.sys.Clock.now()
+    // `forward_token` returns its logits; each is bound fresh inside the loop so no reassignment of a
+    // 128000-element vector is charged to the timing.
+    let cpu_logits = zeros(N_VOCAB)
+    for i in 0..prompt.len() {
+        let step = forward_token(model, prompt[i], i,
+            mut cpu_k.view_of_mut(), mut cpu_v.view_of_mut(), mut cpu_conv.view_of_mut())?
+        for j in 0..N_VOCAB { cpu_logits[j] = step[j] }
+    }
+    let cpu_elapsed = std.sys.Clock.now() - cpu_start
+
+    let worst = max_abs_diff(cpu_logits, gpu_logits)
+    let cpu_top = argmax(cpu_logits)
+    let q8_top = argmax(gpu_logits)
+    let cpu_text = vocab_entry(buf, cpu_top) ?? "?"
+    let q8_text = vocab_entry(buf, q8_top) ?? "?"
+    let agree = cpu_top == q8_top
+
+    std.sys.Stdio.write_out("  CPU logits[0..4]: [${cpu_logits[0]}, ${cpu_logits[1]}, ${cpu_logits[2]}, ${cpu_logits[3]}]\n")?
+    std.sys.Stdio.write_out("  Q8  logits[0..4]: [${gpu_logits[0]}, ${gpu_logits[1]}, ${gpu_logits[2]}, ${gpu_logits[3]}]\n")?
+    std.sys.Stdio.write_out("  max |q8 - cpu| over ${N_VOCAB} logits: ${worst}\n")?
+    std.sys.Stdio.write_out("  clock: q8 ${q8_elapsed} for ${prompt.len()} tokens (${q8_elapsed / prompt.len()} ns each = ${1000000000u64 * prompt.len() / q8_elapsed} tokens/s)\n")?
+    std.sys.Stdio.write_out("  clock: cpu ${cpu_elapsed} for ${prompt.len()} tokens (${cpu_elapsed / prompt.len()} ns each = ${1000000000u64 * prompt.len() / cpu_elapsed} tokens/s)\n")?
+    std.sys.Stdio.write_out("  top-1 agree: ${agree} (cpu ${cpu_top} ${cpu_text}, q8 ${q8_top} ${q8_text})\n")?
+
+    // Only from logits that matched: generating from a diverged pass would measure the wrong engine.
+    if worst <= GPU_PARITY_TOLERANCE && agree {
+        decode_greedy(buf, model, store, prompt,
+            mut gpu_k.view_of_mut(), mut gpu_v.view_of_mut(), mut gpu_conv.view_of_mut(),
+            mut gpu_logits.view_of_mut(), read_decode_count())?
+    }
+
+    let released = release_q8(store)
+    let restored = cuda.Gpu.info()?
+    std.sys.Stdio.write_out("  device free after release: ${restored.free_bytes} bytes\n")?
+    if released is .Some(reason) { fail reason }
+
+    if worst > GPU_PARITY_TOLERANCE {
+        fail ParityError.Diverged { worst: worst, cpu_top: cpu_top, gpu_top: q8_top }
+    }
+    if !agree {
+        fail ParityError.Diverged { worst: worst, cpu_top: cpu_top, gpu_top: q8_top }
+    }
+
+    std.sys.Stdio.write_out("\n  PASS: the Q8-resident path reproduces the CPU logits\n")?
+    std.sys.Stdio.write_out("\n=== Step 4b Complete ===\n")?
+}
+
+// ---------------------------------------------------------------------------
+// Microbenchmark: where a matvec's time actually goes
+// ---------------------------------------------------------------------------
+
+/// Times the three stages of a single 2048x2048 matvec separately, so the next optimisation is aimed
+/// at the stage that costs the most rather than at the one that sounds expensive.
+///
+/// Runs at the same shape as a `wq`/`wo` projection, which is the most common matvec in the model
+/// (two per attention block, twenty-two per token) and the smallest of the hot ones.
+/// How many tokens to generate after the prompt. `BLOOD_DECODE_TOKENS`, default 16, zero to skip.
+priv fn read_decode_count() -> u64 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("BLOOD_DECODE_TOKENS") else { return 16u64 }
+    std.num.parse_u64(raw.trim()) ?? 16u64
+}
+
+/// Greedy generation after a prompt, which is the measurement the project's target is stated in: the
+/// prompt pass above is five tokens, and "tokens per second" for a decode engine means each new token
+/// costs a forward pass over a context that keeps growing.
+pub fn decode_greedy(
+    buf: [u8],
+    model: Model,
+    store: DevStore,
+    prompt: [u64],
+    mut k_cache: [f32],
+    mut v_cache: [f32],
+    mut conv_state: [f32],
+    mut logits: [f32],
+    n: u64,
+) needs { std.sys.Stdio, std.sys.Clock, cuda.Gpu, libm.Math } fails { std.sys.IoError, cuda.Error } {
+    let count = if n < 1u64 { 1u64 } else { n }
+    if prompt.len() + count > CTX {
+        std.sys.Stdio.write_out("  SKIP: ${count} more tokens would pass the ${CTX}-token context\n")?
+        return
+    }
+    // The prompt pass left the logits for the next token in `logits`.
+    let next_tok = argmax(logits)
+    let pos: u64 = prompt.len()
+    std.sys.Stdio.write_out("  greedy continuation:")?
+    let start = std.sys.Clock.now()
+    for _ in 0..count {
+        let entry = vocab_entry(buf, next_tok) ?? "?"
+        std.sys.Stdio.write_out("${entry}")?
+        forward_token_q8_into(model, store, next_tok, pos,
+            mut k_cache, mut v_cache, mut conv_state, mut logits)?
+        next_tok = argmax(logits)
+        pos = pos + 1u64
+    }
+    let elapsed = std.sys.Clock.now() - start
+    std.sys.Stdio.write_out("\n")?
+    std.sys.Stdio.write_out("  clock: ${count} tokens in ${elapsed} ns = ${elapsed / count} ns each = ${1000000000u64 * count / elapsed} tokens/s\n")?
+}
+
+/// The host half of a token, measured apart from the matvecs. `forward_token_q8` spends most of its
+/// wall time outside the device calls, but "elementwise" was a residual in the earlier arithmetic
+/// rather than a measurement, so this replicates the loops at their real sizes and times each one:
+/// 144 rmsnorms, the residual adds, the gated activation and the allocations they all share.
+priv fn bench_host_ops() needs { std.sys.Stdio, std.sys.Clock, libm.Math } fails { std.sys.IoError } {
+    let src = zeros(N_EMBD)
+    for i in 0..N_EMBD { src[i] = (i % 13u64).to_f32() * 0.01f32 - 0.06f32 }
+    let weight = zeros(N_EMBD)
+    for i in 0..N_EMBD { weight[i] = 0.5f32 + (i % 3u64).to_f32() * 0.25f32 }
+    let wide = zeros(N_FF)
+    for i in 0..N_FF { wide[i] = (i % 17u64).to_f32() * 0.05f32 - 0.4f32 }
+
+    let sink: f32 = 0.0f32
+
+    // Allocation plus the fill `zeros` does, at the rate the forward pass allocates: six fresh
+    // 2048-wide vectors per layer.
+    let t0 = std.sys.Clock.now()
+    for _ in 0..N_LAYER * 6u64 {
+        let v = zeros(N_EMBD)
+        sink = sink + v[0]
+    }
+    let alloc_ns = std.sys.Clock.now() - t0
+
+    // The residual copies and adds.
+    let t1 = std.sys.Clock.now()
+    for _ in 0..N_LAYER * 2u64 {
+        let v = zeros(N_EMBD)
+        for i in 0..N_EMBD { v[i] = src[i] }
+        sink = sink + v[1]
+    }
+    let copy_ns = std.sys.Clock.now() - t1
+
+    let t2 = std.sys.Clock.now()
+    for _ in 0..N_LAYER * 2u64 {
+        let v = zeros(N_EMBD)
+        for i in 0..N_EMBD { v[i] = src[i] + weight[i] }
+        sink = sink + v[2]
+    }
+    let add_ns = std.sys.Clock.now() - t2
+
+    // Four rmsnorms a layer: attn_norm, post_attn_norm, ffn_norm, post_ffn_norm.
+    let t3 = std.sys.Clock.now()
+    for _ in 0..N_LAYER * 4u64 {
+        let n = rmsnorm(src, weight)
+        sink = sink + n[3]
+    }
+    let norm_ns = std.sys.Clock.now() - t3
+
+    // The gated activation the FFN needs between `FFN_UP` and `FFN_DOWN`.
+    let gated = zeros(N_FF)
+    let t4 = std.sys.Clock.now()
+    for _ in 0..N_LAYER {
+        for i in 0..N_FF { gated[i] = silu(wide[i]) * wide[i] }
+        sink = sink + gated[4]
+    }
+    let gate_ns = std.sys.Clock.now() - t4
+
+    let total = alloc_ns + copy_ns + add_ns + norm_ns + gate_ns
+    std.sys.Stdio.write_out("  host per token: alloc ${alloc_ns}, copy ${copy_ns}, add ${add_ns}, rmsnorm ${norm_ns}, gated ${gate_ns}\n")?
+    std.sys.Stdio.write_out("  host total ${total} ns over ${N_LAYER} layers (sink ${sink})\n")?
+}
+
+/// Times a fused matvec against real tensors from distinct layers, so each rep reads weights that
+/// were not in L2 for the previous one. The forward pass is a sum of these, and an isolated kernel on
+/// a warm 4.5 MB buffer cannot say whether a token costs 3 ms or 30.
+priv fn probe_matvecs(store: DevStore, model: Model) needs { std.sys.Stdio, std.sys.Clock, cuda.Gpu, libm.Math } fails { std.sys.IoError, cuda.Error } {
+    let x_in = zeros(N_EMBD)
+    for i in 0..N_EMBD { x_in[i] = (i % 7u64).to_f32() * 0.01f32 - 0.03f32 }
+
+    // Different layers each rep, and only layers that have the tensor: the slots a block does not have
+    // hold `dummy_q8`, which is 32 x 1 and would be refused rather than timed.
+    let reps = 6u64
+    let t0 = std.sys.Clock.now()
+    let used: u64 = 0
+    for il in 0..N_LAYER {
+        if used < reps && is_attn(il) {
+            let _y = mvp(store, il, WQ, x_in)?
+            used = used + 1u64
+        }
+    }
+    let wq_ns = (std.sys.Clock.now() - t0) / used
+
+    let t1 = std.sys.Clock.now()
+    for il in 0..reps { let _y = mvp(store, il, FFN_GATE, x_in)? }
+    let gate_ns = (std.sys.Clock.now() - t1) / reps
+
+    std.sys.Stdio.write_out("  probe: 2048x2048 fused matvec ${wq_ns} ns, FFN gate ${gate_ns} ns per call\n")?
+    // Bytes per second, which is the number to compare against the card's bandwidth.
+    // The first layer that has attention tensors: layer 0 is a shortconv block and its `WQ` slot is
+    // `dummy_q8`, which is 32 x 1 and made this read 34 bytes.
+    let first_attn: u64 = 0
+    for il in 0..N_LAYER {
+        if first_attn == 0u64 && is_attn(il) {
+            first_attn = il * TENSORS_PER_LAYER + WQ
+        }
+    }
+    let wq_bytes = store.rows[first_attn] * store.cols[first_attn] * 34u64 / 32u64
+    let gate_bytes = store.rows[FFN_GATE] * store.cols[FFN_GATE] * 34u64 / 32u64
+    if wq_ns > 0u64 {
+        std.sys.Stdio.write_out("  probe: ${wq_bytes} bytes in ${wq_ns} ns = ${wq_bytes * 1000000000u64 / wq_ns} bytes/s\n")?
+    }
+    if gate_ns > 0u64 {
+        std.sys.Stdio.write_out("  probe: ${gate_bytes} bytes in ${gate_ns} ns = ${gate_bytes * 1000000000u64 / gate_ns} bytes/s\n")?
+    }
+
+    // The whole set a token issues, in order, measured as a sum of isolated calls. If this comes out
+    // far below the forward pass's own time, the difference is in how the pass calls them, not in the
+    // kernel.
+    let seq_start = std.sys.Clock.now()
+    let calls: u64 = 0
+    for il in 0..N_LAYER {
+        for which in 0..TENSORS_PER_LAYER {
+            let idx = il * TENSORS_PER_LAYER + which
+            let w_rows = store.rows[idx]
+            let w_cols = store.cols[idx]
+            if w_rows > Q8_BLOCK_FLOATS {
+                let xi = zeros(w_cols)
+                xi[0u64] = 1.0f32
+                let _y = mvp(store, il, which, xi)?
+                calls = calls + 1u64
+            }
+        }
+    }
+    let seq_ns = std.sys.Clock.now() - seq_start
+    std.sys.Stdio.write_out("  probe: ${calls} matvecs in ${seq_ns} ns = ${seq_ns / calls} ns each\n")?
+
+    // The LM head is one matvec of 262M weights, a seventh of everything a token reads.
+    let x = zeros(N_EMBD)
+    for i in 0..N_EMBD { x[i] = (i % 11u64).to_f32() * 0.01f32 - 0.05f32 }
+    let t_head = std.sys.Clock.now()
+    let _logits = dev_matvec_q8(store, store.lm_head, N_VOCAB, N_EMBD, x)?
+    let head_ns = std.sys.Clock.now() - t_head
+    std.sys.Stdio.write_out("  probe: LM head ${head_ns} ns for ${N_VOCAB} rows\n")?
+
+    // And the pass itself, so the sections above have something to add up to.
+    let k1 = zeros(N_LAYER * CTX * N_HEAD_KV * N_HEAD_DIM)
+    let v1 = zeros(N_LAYER * CTX * N_HEAD_KV * N_HEAD_DIM)
+    let c1 = zeros(N_LAYER * CONV_CACHE * N_EMBD)
+    let t_pass = std.sys.Clock.now()
+    let _out = forward_token_q8(model, store, 355u64, 3u64,
+        mut k1.view_of_mut(), mut v1.view_of_mut(), mut c1.view_of_mut())?
+    let pass_ns = std.sys.Clock.now() - t_pass
+    std.sys.Stdio.write_out("  probe: forward_token_q8 ${pass_ns} ns (${1000000000u64 / pass_ns} tokens/s)\n")?
+}
+
+pub fn run_microbench() needs { std.sys.Stdio, std.sys.Clock, cuda.Gpu, libm.Math } fails { std.sys.IoError, cuda.Error } {
+    std.sys.Stdio.write_out("\n=== Matvec microbenchmark (2048 x 2048, 100 reps) ===\n")?
+    bench_host_ops()?
+
+    let rows = N_EMBD
+    let cols = N_EMBD
+    let blocks = rows * cols / Q8_BLOCK_FLOATS
+    let weights = zeros(rows * cols)
+    for i in 0..weights.len() { weights[i] = (i % 7u64).to_f32() - 3.0f32 }
+    let x = zeros(cols)
+    for i in 0..cols { x[i] = (i % 5u64).to_f32() - 2.0f32 }
+
+    let dev_w = cuda.Gpu.alloc(blocks * Q8_BLOCK_BYTES)?
+    let scratch = cuda.Gpu.alloc(rows * cols * 4u64)?
+    let x_dev = cuda.Gpu.alloc(cols * 4u64)?
+    let y_dev = cuda.Gpu.alloc(rows * 4u64)?
+    let out = zeros(rows)
+    let y_chunk = zeros(rows)
+
+    cuda.Gpu.upload_at_async(x_dev, 0u64, x)?
+    cuda.Gpu.sync()?
+
+    // Dequantise only.
+    let t0 = std.sys.Clock.now()
+    for _ in 0..100u64 {
+        cuda.Gpu.dequant_q8_0(scratch, 0u64, dev_w, 0u64, blocks)?
+    }
+    cuda.Gpu.sync()?
+    let dequant_ns = std.sys.Clock.now() - t0
+
+    // Dequantise, then the gemm that consumes it.
+    let t1 = std.sys.Clock.now()
+    for _ in 0..100u64 {
+        cuda.Gpu.dequant_q8_0(scratch, 0u64, dev_w, 0u64, blocks)?
+        cuda.Gpu.gemm_at(rows, 1u64, cols, scratch, 0u64, x_dev, 0u64, y_dev, 0u64)?
+    }
+    cuda.Gpu.sync()?
+    let plus_gemm_ns = std.sys.Clock.now() - t1
+
+    // The same, plus the download the forward pass needs after every matvec.
+    let t2 = std.sys.Clock.now()
+    for _ in 0..100u64 {
+        cuda.Gpu.dequant_q8_0(scratch, 0u64, dev_w, 0u64, blocks)?
+        cuda.Gpu.gemm_at(rows, 1u64, cols, scratch, 0u64, x_dev, 0u64, y_dev, 0u64)?
+        cuda.Gpu.download_at(mut y_chunk.view_of_mut(), 0u64, y_dev, 0u64, rows)?
+    }
+    let full_ns = std.sys.Clock.now() - t2
+
+    let deq = dequant_ns / 100u64
+    let gemm_only = if plus_gemm_ns / 100u64 > deq { plus_gemm_ns / 100u64 - deq } else { 0u64 }
+    let dl = if full_ns / 100u64 > plus_gemm_ns / 100u64 { full_ns / 100u64 - plus_gemm_ns / 100u64 } else { 0u64 }
+    std.sys.Stdio.write_out("  per matvec: dequant ${deq} ns, gemm ${gemm_only} ns, download ${dl} ns\n")?
+    std.sys.Stdio.write_out("  dequant reads ${blocks * Q8_BLOCK_BYTES} bytes and writes ${rows * cols * 4u64}\n")?
+    std.sys.Stdio.write_out("  total ${full_ns / 100u64} ns; 154 matvecs would be ${(full_ns / 100u64) * 154u64} ns\n")?
+
+    // The host side is the other half of the question: a token calls `silu` once per FFN element,
+    // so 7680 x 24 of them, and each one is a `libm.Math.exp` through the FFI.
+    let vals = zeros(N_FF)
+    for i in 0..N_FF { vals[i] = (i % 11u64).to_f32() * 0.1f32 - 0.5f32 }
+    let acc: f32 = 0.0f32
+    let t3 = std.sys.Clock.now()
+    for _ in 0..N_LAYER {
+        for i in 0..N_FF { acc = acc + silu(vals[i]) }
+    }
+    let silu_ns = std.sys.Clock.now() - t3
+    std.sys.Stdio.write_out("  host silu for a token (${N_FF} x ${N_LAYER} = ${N_FF * N_LAYER} evals): ${silu_ns} ns\n")?
+    std.sys.Stdio.write_out("  (sink ${acc})\n")?
+
+    // The fused kernel, same shape, so the two paths are comparable per matvec. The weights here are
+    // only 4.5 MB, so they stay in L2 between reps: this is the kernel's cost with the card's fastest
+    // memory behind it, and the cold number comes from the forward pass itself.
+    let t4 = std.sys.Clock.now()
+    for _ in 0..100u64 {
+        cuda.Gpu.gemv_q8(y_dev, dev_w, x_dev, rows, cols)?
+    }
+    cuda.Gpu.download_at(mut y_chunk.view_of_mut(), 0u64, y_dev, 0u64, rows)?
+    let fused_ns = std.sys.Clock.now() - t4
+    std.sys.Stdio.write_out("  fused per matvec: ${fused_ns / 100u64} ns (kernel only, weights in L2)\n")?
+
+    let r1 = try_release(dev_w)
+    let r2 = try_release(scratch)
+    let r3 = try_release(x_dev)
+    let r4 = try_release(y_dev)
+    if r1 is .Some(reason) { fail reason }
+    if r2 is .Some(reason) { fail reason }
+    if r3 is .Some(reason) { fail reason }
+    if r4 is .Some(reason) { fail reason }
+    std.sys.Stdio.write_out("  out[0] = ${out[0]}\n")?
+}

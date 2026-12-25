@@ -1,0 +1,435 @@
+/// `Gpu` service contract (device memory, host transfers, row-major `gemm`) and its shim-backed
+/// provider (`Live`).
+///
+/// Buffers are handles with a recorded byte size rather than bare pointers: Blood cannot build a
+/// typed pointer from an integer without `std.Unsafe`, and the size is what lets this layer reject
+/// a copy or a `gemm` whose shape does not match the allocation — the failure mode that otherwise
+/// succeeds silently on a GPU. Callers own every `Buffer` they `alloc` and must `release` it once.
+///
+/// Single-device, single-task assumptions: one cuBLAS handle and one stream serve the process, and
+/// the current device is whatever `set_device` last chose. `Sys` is therefore not `shareable`; see
+/// `sys.blood`.
+namespace cuda
+
+/// Failure of a device or library call, or a shape this layer refuses to pass on.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No CUDA device is usable.
+    NoDevice { code: i32 },
+    /// A device query (name, memory) failed.
+    DeviceQueryFailed { code: i32 },
+    /// `cudaMalloc` refused the request, or the shim's handle registry is full.
+    AllocFailed { code: i32, bytes: u64 },
+    /// A host/device copy failed.
+    CopyFailed { code: i32 },
+    /// A host slice's byte length does not match the buffer it is used with.
+    SizeMismatch { expected: u64, actual: u64 },
+    /// The handle was never issued by the shim, or has already been released.
+    UnknownHandle { code: i32 },
+    /// Releasing a buffer failed.
+    ReleaseFailed { code: i32 },
+    /// Waiting for the device queue failed.
+    SyncFailed { code: i32 },
+    /// A `gemm` call failed, or cuBLAS could not be initialised.
+    GemmFailed { code: i32 },
+    /// A dimension did not fit cuBLAS's signed 32-bit `int`.
+    DimOverflow,
+    /// NVRTC or the CUDA driver could not be opened, or a needed symbol was missing.
+    KernelUnavailable { code: i32 },
+    /// The kernel source did not compile, or the module or symbol would not load.
+    KernelLoadFailed { code: i32 },
+    /// A kernel launch was rejected.
+    KernelLaunchFailed { code: i32 },
+}
+
+/// A live device allocation: the shim's handle and the byte size it was created with.
+///
+/// Copyable, so it can be passed by value through the many call sites step 4 will have. Liveness is
+/// not left to the type system: the shim keeps a registry of issued handles and sizes, so releasing
+/// a buffer twice, releasing an unknown handle or copying into one with the wrong length fails
+/// loudly instead of silently freeing live memory or leaving stale bytes on the device.
+@derive(Copy)
+pub struct Buffer {
+    pub handle: u64,
+    pub bytes: u64,
+}
+
+/// What the driver reports about one device.
+pub struct DeviceInfo {
+    pub count: i32,
+    pub index: i32,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub name: str,
+    pub cublas_version: i32,
+}
+
+/// Device memory and dense linear algebra, as far as steps 3 and 4 need it.
+pub service Gpu {
+    /// Device count, current index, memory, name and library version.
+    fn info() -> DeviceInfo fails { Error }
+    /// Makes `index` the current device.
+    fn set_device(index: u64) fails { Error }
+    /// Allocates `bytes` of device memory.
+    fn alloc(bytes: u64) -> Buffer fails { Error }
+    /// Releases a buffer. A buffer that is not live is refused, never freed twice.
+    fn release(buffer: Buffer) fails { Error }
+    /// Copies `src` into `buffer`; `src` must hold exactly `buffer`'s values.
+    fn upload(buffer: Buffer, src: [f32]) fails { Error }
+    /// Copies `buffer` into `dst`, which must hold exactly `buffer`'s values. Returns when the
+    /// host slice is valid.
+    fn download(buffer: Buffer, mut dst: [f32]) fails { Error }
+    /// Row-major `c = a * b` for `a` `[m, k]`, `b` `[k, n]`, `c` `[m, n]`, all device buffers whose
+    /// recorded sizes must match those shapes.
+    fn gemm(m: u64, n: u64, k: u64, a: Buffer, b: Buffer, c: Buffer) fails { Error }
+    /// Uploads raw bytes into `buffer`, which must hold exactly `src`'s byte length. Q8_0 weights
+    /// are a byte blob, so they cannot go through the `f32` upload above.
+    fn upload_bytes(buffer: Buffer, src: [u8]) fails { Error }
+    /// Dequantizes `blocks` Q8_0 blocks starting at block `src_block` in `src` into f32 `dst` at
+    /// block `dst_block`, on the same stream the next `gemm` runs on. The range must stay inside
+    /// both allocations; `dst` may be a small scratch reused across chunks of a large tensor.
+    fn dequant_q8_0(dst: Buffer, dst_block: u64, src: Buffer, src_block: u64, blocks: u64) fails { Error }
+    /// `dst[rows] = dequant(src) * x[cols]` with the weights never turned into f32 in memory: reading
+    /// 34 bytes per 32 values and writing only the `rows` results is what a decode step needs.
+    fn gemv_q8(dst: Buffer, src: Buffer, x: Buffer, rows: u64, cols: u64) fails { Error }
+    /// `dst[rows] = dequant(codes, scales) * x[cols]` for `NVFP4_PLANES` weights: 4.5 bits a weight,
+    /// read once and never materialised. `scales` is `rows * cols / 16` untiled row-major bytes and
+    /// `ts` is the tensor scale every value is multiplied by, so `cols` must be a multiple of 16.
+    ///
+    /// Columns wider than 12288 read `x` through L2 rather than filling shared memory: 19968 columns
+    /// need 78 KB and the ceiling is 48 KB, and a launch that failed for that reason would be worse
+    /// than reading through the card's L2.
+    fn gemv_nvfp4(dst: Buffer, codes: Buffer, scales: Buffer, x: Buffer, rows: u64, cols: u64, ts: f32) fails { Error }
+    /// Uploads `x` into `buffer` at element offset `dst_elem`; the range must fit the allocation.
+    fn upload_at(buffer: Buffer, dst_elem: u64, x: [f32]) fails { Error }
+    /// Uploads `x` at `dst_elem` and returns immediately: the copy is ordered on the stream that the
+    /// following kernel and gemm use, and the source buffer must stay alive until something waits.
+    fn upload_at_async(buffer: Buffer, dst_elem: u64, x: [f32]) fails { Error }
+    /// Downloads `elems` floats from `src` at `src_elem` into `dst` at `dst_elem`.
+    fn download_at(mut dst: [f32], dst_elem: u64, src: Buffer, src_elem: u64, elems: u64) fails { Error }
+    /// Row-major `c = a * b` over windows of three allocations, so one scratch serves many shapes.
+    fn gemm_at(m: u64, n: u64, k: u64, a: Buffer, a_elem: u64, b: Buffer, b_elem: u64, c: Buffer, c_elem: u64) fails { Error }
+    /// `0` when NVRTC produced the dequant kernel, else the negative failure code.
+    fn kernel_status() -> i32 fails { Error }
+    /// The `--gpu-architecture` the kernel was compiled for (`sm_120` native, or `compute_12x` when
+    /// the toolkit is older than the device and the driver had to JIT it).
+    fn kernel_arch() -> str fails { Error }
+    /// The device's compute capability as `major.minor`, e.g. `12.0` for an RTX 5090 and `12.1` for
+    /// a DGX Spark's GB10.
+    fn compute_cap() -> str fails { Error }
+    /// Whether the architecture the kernel was compiled for matches the device it is running on.
+    fn arch_targets_device() -> bool fails { Error }
+    /// Blocks until the device queue is drained.
+    fn sync() fails { Error }
+    /// Destroys this layer's cuBLAS handle and stream; returns their status.
+    fn shutdown() -> i32
+}
+
+priv const CUBLAS_MAX_DIM: u64 = 2_147_483_647u64
+priv const SHIM_UNKNOWN_HANDLE: i32 = -4i32
+priv const SHIM_SIZE_MISMATCH: i32 = -5i32
+priv const SHIM_LIVE_BUFFERS: i32 = -7i32
+priv const SHIM_BAD_LENGTH: i32 = -8i32
+priv const SHIM_NO_NVRTC: i32 = -9i32
+priv const SHIM_KERNEL_LOAD: i32 = -10i32
+priv const SHIM_KERNEL_LAUNCH: i32 = -11i32
+
+priv fn to_int(value: u64) -> i32 fails { Error } {
+    if value > CUBLAS_MAX_DIM { fail Error.DimOverflow }
+    value.to_i32()
+}
+
+/// Maps a shim return code to the most specific error the layer can name.
+priv fn fail_for(rc: i32, fallback: Error) -> () fails { Error } {
+    if rc == 0i32 { return }
+    if rc == SHIM_UNKNOWN_HANDLE { fail Error.UnknownHandle { code: rc } }
+    fail fallback
+}
+
+/// Shim-backed provider for `cuda.Gpu`.
+pub layer Live: Gpu needs { Sys } {
+    fn info() -> DeviceInfo fails { Error } {
+        let slot: [i32; 1] = [0i32]
+        let rc = Sys.bi_gpu_count(mut slot)
+        if rc != 0i32 { fail Error.DeviceQueryFailed { code: rc } }
+        let count = slot[0]
+        if count <= 0 { fail Error.NoDevice { code: count } }
+
+        let index = Sys.bi_device_index()
+        if index < 0i32 { fail Error.DeviceQueryFailed { code: index } }
+
+        let free_bytes = Sys.bi_free_bytes()
+        let total_bytes = Sys.bi_total_bytes()
+        if free_bytes < 0i64 || total_bytes < 0i64 {
+            fail Error.DeviceQueryFailed { code: Sys.bi_last_error() }
+        }
+
+        let raw: Vec<u8> = Vec.with_capacity(64u64)
+        for _ in 0..64u64 { raw.push(0u8) }
+        let written: [i64; 1] = [0i64]
+        let rc = Sys.bi_device_name(index, mut raw.view_of_mut(), 64i64, mut written)
+        if rc != 0i32 { fail Error.DeviceQueryFailed { code: rc } }
+
+        let length = written[0]
+        if length < 0i64 || length > 64i64 {
+            // The shim never reports more than `cap`; if it ever does, say so with a code that is
+            // not "success".
+            fail Error.DeviceQueryFailed { code: SHIM_BAD_LENGTH }
+        }
+
+        let all = raw.view_of()
+        let name = if length > 0i64 {
+            std.text.from_utf8_slice(all[0u64..length.to_u64()]) catch {
+                std.Malformed { .. } => "unknown"
+            }
+        } else {
+            "unknown"
+        }
+
+        let version = Sys.bi_cublas_version()
+        if version <= 0i32 { fail Error.DeviceQueryFailed { code: version } }
+
+        DeviceInfo {
+            count: count,
+            index: index,
+            free_bytes: free_bytes.to_u64(),
+            total_bytes: total_bytes.to_u64(),
+            name: name,
+            cublas_version: version,
+        }
+    }
+
+    fn set_device(index: u64) fails { Error } {
+        let rc = Sys.bi_set_device(to_int(index)?)
+        if rc != 0i32 { fail Error.NoDevice { code: rc } }
+    }
+
+    fn alloc(bytes: u64) -> Buffer fails { Error } {
+        let slot: [i32; 1] = [0i32]
+        let handle = Sys.bi_alloc(bytes.to_i64(), mut slot)
+        if slot[0] != 0i32 || handle == 0i64 {
+            fail Error.AllocFailed { code: slot[0], bytes: bytes }
+        }
+        // Cross-check the shim's record against what we asked for: if the two ever disagree, every
+        // later size guard would be checking against the wrong number.
+        let recorded: [i64; 1] = [0i64]
+        let rc = Sys.bi_buffer_bytes(handle, mut recorded)
+        if rc != 0i32 || recorded[0] != bytes.to_i64() {
+            let actual = if recorded[0] > 0i64 { recorded[0].to_u64() } else { 0u64 }
+            fail Error.SizeMismatch { expected: bytes, actual: actual }
+        }
+        return Buffer { handle: handle.to_u64(), bytes: bytes }
+    }
+
+    fn release(buffer: Buffer) fails { Error } {
+        let rc = Sys.bi_free(buffer.handle.to_i64())
+        fail_for(rc, Error.ReleaseFailed { code: rc })?
+    }
+
+    fn upload(buffer: Buffer, src: [f32]) fails { Error } {
+        let actual = src.len() * 4u64
+        if actual != buffer.bytes {
+            fail Error.SizeMismatch { expected: buffer.bytes, actual: actual }
+        }
+        let rc = Sys.bi_copy_h2d(buffer.handle.to_i64(), src, src.len().to_i64())
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn download(buffer: Buffer, mut dst: [f32]) fails { Error } {
+        let actual = dst.len() * 4u64
+        if actual != buffer.bytes {
+            fail Error.SizeMismatch { expected: buffer.bytes, actual: actual }
+        }
+        let rc = Sys.bi_copy_d2h(mut dst, buffer.handle.to_i64(), dst.len().to_i64())
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn gemm(m: u64, n: u64, k: u64, a: Buffer, b: Buffer, c: Buffer) fails { Error } {
+        let cm = to_int(m)?
+        let cn = to_int(n)?
+        let ck = to_int(k)?
+
+        let want_a = m * k * 4u64
+        let want_b = k * n * 4u64
+        let want_c = m * n * 4u64
+        if a.bytes != want_a { fail Error.SizeMismatch { expected: want_a, actual: a.bytes } }
+        if b.bytes != want_b { fail Error.SizeMismatch { expected: want_b, actual: b.bytes } }
+        if c.bytes != want_c { fail Error.SizeMismatch { expected: want_c, actual: c.bytes } }
+
+        let rc = Sys.bi_sgemm(
+            cm.to_i64(), cn.to_i64(), ck.to_i64(),
+            a.handle.to_i64(), b.handle.to_i64(), c.handle.to_i64(),
+        )
+        fail_for(rc, Error.GemmFailed { code: rc })?
+    }
+
+    fn sync() fails { Error } {
+        let rc = Sys.bi_sync()
+        fail_for(rc, Error.SyncFailed { code: rc })?
+    }
+
+    /// Returns 0 on success, or `-7` while any buffer is still live (the shim will not orphan it).
+    fn upload_bytes(buffer: Buffer, src: [u8]) fails { Error } {
+        let actual = src.len()
+        if actual != buffer.bytes {
+            fail Error.SizeMismatch { expected: buffer.bytes, actual: actual }
+        }
+        let rc = Sys.bi_copy_h2d_bytes(buffer.handle.to_i64(), src, actual.to_i64())
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn dequant_q8_0(dst: Buffer, dst_block: u64, src: Buffer, src_block: u64, blocks: u64) fails { Error } {
+        // Checked here as well as in the shim: a range past the end of an allocation is the failure
+        // that corrupts a neighbour instead of reporting itself.
+        let src_end = (src_block + blocks) * 34u64
+        if src_end > src.bytes {
+            fail Error.SizeMismatch { expected: src_end, actual: src.bytes }
+        }
+        let dst_end = (dst_block + blocks) * 128u64
+        if dst_end > dst.bytes {
+            fail Error.SizeMismatch { expected: dst_end, actual: dst.bytes }
+        }
+        let rc = Sys.bi_dequant_q8_0(dst.handle.to_i64(), dst_block.to_i64(), src.handle.to_i64(), src_block.to_i64(), blocks.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn gemv_q8(dst: Buffer, src: Buffer, x: Buffer, rows: u64, cols: u64) fails { Error } {
+        // Checked here as well as in the shim: a range past the end of an allocation is the failure
+        // that corrupts a neighbour instead of reporting itself.
+        if cols % 32u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 32u64 }
+        }
+        let src_need = rows * (cols / 32u64) * 34u64
+        if src_need > src.bytes {
+            fail Error.SizeMismatch { expected: src_need, actual: src.bytes }
+        }
+        if cols * 4u64 > x.bytes {
+            fail Error.SizeMismatch { expected: cols * 4u64, actual: x.bytes }
+        }
+        if rows * 4u64 > dst.bytes {
+            fail Error.SizeMismatch { expected: rows * 4u64, actual: dst.bytes }
+        }
+        let rc = Sys.bi_gemv_q8(dst.handle.to_i64(), src.handle.to_i64(), x.handle.to_i64(), rows.to_i64(), cols.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn gemv_nvfp4(dst: Buffer, codes: Buffer, scales: Buffer, x: Buffer, rows: u64, cols: u64, ts: f32) fails { Error } {
+        if cols % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 16u64 }
+        }
+        let groups = cols / 16u64
+        let codes_need = rows * (cols / 2u64)
+        if codes_need > codes.bytes {
+            fail Error.SizeMismatch { expected: codes_need, actual: codes.bytes }
+        }
+        let scales_need = rows * groups
+        if scales_need > scales.bytes {
+            fail Error.SizeMismatch { expected: scales_need, actual: scales.bytes }
+        }
+        if cols * 4u64 > x.bytes {
+            fail Error.SizeMismatch { expected: cols * 4u64, actual: x.bytes }
+        }
+        if rows * 4u64 > dst.bytes {
+            fail Error.SizeMismatch { expected: rows * 4u64, actual: dst.bytes }
+        }
+        let rc = Sys.bi_gemv_nvfp4(dst.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(),
+            x.handle.to_i64(), rows.to_i64(), cols.to_i64(), ts.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn upload_at(buffer: Buffer, dst_elem: u64, x: [f32]) fails { Error } {
+        if (dst_elem + x.len()) * 4u64 > buffer.bytes {
+            fail Error.SizeMismatch { expected: buffer.bytes, actual: (dst_elem + x.len()) * 4u64 }
+        }
+        let rc = Sys.bi_copy_h2d_at(buffer.handle.to_i64(), dst_elem.to_i64(), x, x.len().to_i64())
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn upload_at_async(buffer: Buffer, dst_elem: u64, x: [f32]) fails { Error } {
+        if (dst_elem + x.len()) * 4u64 > buffer.bytes {
+            fail Error.SizeMismatch { expected: buffer.bytes, actual: (dst_elem + x.len()) * 4u64 }
+        }
+        let rc = Sys.bi_copy_h2d_at_async(buffer.handle.to_i64(), dst_elem.to_i64(), x, x.len().to_i64())
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn download_at(mut dst: [f32], dst_elem: u64, src: Buffer, src_elem: u64, elems: u64) fails { Error } {
+        if (dst_elem + elems) > dst.len() {
+            fail Error.SizeMismatch { expected: dst_elem + elems, actual: dst.len() }
+        }
+        if (src_elem + elems) * 4u64 > src.bytes {
+            fail Error.SizeMismatch { expected: src.bytes, actual: (src_elem + elems) * 4u64 }
+        }
+        let rc = Sys.bi_copy_d2h_at(mut dst, dst_elem.to_i64(), src.handle.to_i64(), src_elem.to_i64(), elems.to_i64())
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn gemm_at(m: u64, n: u64, k: u64, a: Buffer, a_elem: u64, b: Buffer, b_elem: u64, c: Buffer, c_elem: u64) fails { Error } {
+        if (a_elem + m * k) * 4u64 > a.bytes || (b_elem + k * n) * 4u64 > b.bytes ||
+           (c_elem + m * n) * 4u64 > c.bytes {
+            fail Error.SizeMismatch { expected: a.bytes, actual: (a_elem + m * k) * 4u64 }
+        }
+        let rc = Sys.bi_sgemm_at(m.to_i64(), n.to_i64(), k.to_i64(), a.handle.to_i64(), a_elem.to_i64(),
+            b.handle.to_i64(), b_elem.to_i64(), c.handle.to_i64(), c_elem.to_i64())
+        fail_for(rc, Error.GemmFailed { code: rc })?
+    }
+
+    fn kernel_status() -> i32 fails { Error } {
+        let rc = Sys.bi_kernel_status()
+        if rc == SHIM_NO_NVRTC { fail Error.KernelUnavailable { code: rc } }
+        if rc < 0i32 { fail Error.KernelLoadFailed { code: rc } }
+        0i32
+    }
+
+    /// Whether the architecture the kernel was compiled for matches the device it is running on.
+    fn arch_targets_device() -> bool fails { Error } {
+        let flag = Sys.bi_arch_targets_device()
+        if flag < 0i32 { fail Error.KernelLoadFailed { code: flag } }
+        flag == 1i32
+    }
+
+    fn compute_cap() -> str fails { Error } {
+        let raw: Vec<u8> = Vec.with_capacity(32u64)
+        for _ in 0..32u64 { raw.push(0u8) }
+        let written = Sys.bi_compute_cap(mut raw.view_of_mut(), 32i64)
+        if written < 0i64 { fail Error.KernelLoadFailed { code: written.to_i32() } }
+        let all = raw.view_of()
+        std.text.from_utf8_slice(all[0u64..written.to_u64()]) catch {
+            std.Malformed { .. } => "?"
+        }
+    }
+
+    fn kernel_arch() -> str fails { Error } {
+        let raw: Vec<u8> = Vec.with_capacity(64u64)
+        for _ in 0..64u64 { raw.push(0u8) }
+        let written = Sys.bi_kernel_arch(mut raw.view_of_mut(), 64i64)
+        if written < 0i64 { fail Error.KernelLoadFailed { code: written.to_i32() } }
+        let all = raw.view_of()
+        let text = std.text.from_utf8_slice(all[0u64..written.to_u64()]) catch {
+            std.Malformed { .. } => "?"
+        }
+        text
+    }
+
+    fn shutdown() -> i32 {
+        Sys.bi_shutdown()
+    }
+}

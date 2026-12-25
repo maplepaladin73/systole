@@ -1,0 +1,364 @@
+/// Blood Inference Engine — Step 2a: GGUF Load + Single Matmul
+///
+/// Pipeline: load GGUF → inspect metadata → extract a small Q8_0 tensor → dequantize → sgemm → verify.
+namespace blood_inference
+
+// ---------------------------------------------------------------------------
+// f16 → f32 Conversion
+// ---------------------------------------------------------------------------
+
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign: u32 = (bits >> 15).to_u32()
+    let exp: u16 = (bits >> 10) & 0x1f
+    let mant: u16 = bits & 0x03ff
+
+    if exp == 0x1f {
+        if mant == 0 {
+            return std.f32.from_bits(0x7f80_0000u32 | (sign << 31u32))
+        }
+        return std.f32.from_bits(0x7fc0_0000u32 | (sign << 31u32))
+    }
+
+    if exp == 0 {
+        if mant == 0 {
+            return std.f32.from_bits(sign << 31u32)
+        }
+        let m = mant.to_f32()
+        let result = m * 5.960464477539063e-8f32
+        if sign != 0 { return -result } else { return result }
+    }
+
+    let f32_exp: u32 = (exp.to_u32() + 112u32) << 23u32
+    let f32_mant: u32 = mant.to_u32() << 13u32
+    let f32_bits: u32 = (sign << 31u32) | f32_exp | f32_mant
+    std.f32.from_bits(f32_bits)
+}
+
+// ---------------------------------------------------------------------------
+// Q8_0 Dequantization
+// ---------------------------------------------------------------------------
+
+pub fn dequant_q8_0_block(block: [u8], mut out: [f32]) {
+    let scale_bits: u16 = (block[1].to_u16() << 8) | block[0].to_u16()
+    let scale = f16_to_f32(scale_bits)
+    for i in 0u64..32u64 {
+        let q = block[2 + i].to_i8()
+        out[i] = scale * q.to_f32()
+    }
+}
+
+pub fn dequant_q8_0(data: [u8]) -> Vec<f32> {
+    let n_blocks = data.len() / 34u64
+    let n_elems = n_blocks * 32u64
+    let out: Vec<f32> = Vec.with_capacity(n_elems)
+    let block: [u8; 34] = [0u8; 34]
+    for b in 0u64..n_blocks {
+        let off = b * 34u64
+        for i in 0u64..34u64 {
+            block[i] = data[off + i]
+        }
+        let row: [f32; 32] = [0.0f32; 32]
+        dequant_q8_0_block(block, mut row)
+        for i in 0u64..32u64 {
+            out.push(row[i])
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// GGUF Inspection
+// ---------------------------------------------------------------------------
+
+pub fn inspect_and_print(buf: [u8], file_size: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let info = gguf.inspect(buf, file_size)
+
+    std.sys.Stdio.write_out("=== GGUF Inspection ===\n")?
+    std.sys.Stdio.write_out("  status: ${info.status}\n")?
+    std.sys.Stdio.write_out("  version: ${info.version}\n")?
+    std.sys.Stdio.write_out("  tensor_count: ${info.tensor_count}\n")?
+    std.sys.Stdio.write_out("  kv_count: ${info.kv_count}\n")?
+    std.sys.Stdio.write_out("  alignment: ${info.alignment}\n")?
+    std.sys.Stdio.write_out("  header_end: ${info.header_end}\n")?
+    std.sys.Stdio.write_out("  data_offset: ${info.data_offset}\n")?
+
+    if info.file_type is .Some(ft) {
+        std.sys.Stdio.write_out("  file_type: ${ft}\n")?
+    }
+
+    let .Some(arch_span) = info.arch else {
+        std.sys.Stdio.write_out("  architecture: (not found)\n")?
+        return
+    }
+    let .Some(arch_str) = arch_span.to_str(buf) else {
+        std.sys.Stdio.write_out("  architecture: (invalid utf-8)\n")?
+        return
+    }
+    std.sys.Stdio.write_out("  architecture: ${arch_str}\n")?
+
+    if info.name is .Some(name_span) {
+        if name_span.to_str(buf) is .Some(name_str) {
+            std.sys.Stdio.write_out("  name: ${name_str}\n")?
+        }
+    }
+
+    let prefix = "${arch_str}."
+
+    if gguf.get_u32(buf, "${prefix}layer_count") is .Some(layer_count) {
+        std.sys.Stdio.write_out("  ${prefix}layer_count: ${layer_count}\n")?
+    }
+
+    if gguf.get_u32(buf, "${prefix}embedding_length") is .Some(hidden_dim) {
+        std.sys.Stdio.write_out("  ${prefix}embedding_length: ${hidden_dim}\n")?
+    }
+
+    if gguf.get_array_info(buf, "tokenizer.ggml.tokens") is .Some(ai) {
+        std.sys.Stdio.write_out("  tokenizer.ggml.tokens: array, count=${ai.count}\n")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, blas.Error, LoadError, cuda.Error, ParityError } {
+    let path = "$HOME/models/lfm3-omni/LFM3-Omni-2B-Q8_0.gguf"
+    std.sys.Stdio.write_out("Reading GGUF file: ${path}\n")?
+
+    let data = std.sys.Fs.read(path)?
+    std.sys.Stdio.write_out("  File size: ${data.len()} bytes\n")?
+
+    let buf = data
+
+    // --- Step 1: Inspect GGUF ---
+    inspect_and_print(buf, data.len())?
+
+    let info = gguf.inspect(buf, data.len())
+    if !info.is_ok() {
+        std.sys.Stdio.write_out("  ERROR: GGUF inspect failed with status ${info.status}\n")?
+        return
+    }
+
+    // --- Step 2: Find and list first 10 tensors ---
+    std.sys.Stdio.write_out("\n=== First 10 tensors ===\n")?
+    let it = gguf.TensorIter.new(info)
+    let count: u64 = 0
+    while it.next(buf) is .Some(t) {
+        if count >= 10 { break }
+        let .Some(name) = t.name.to_str(buf) else { break }
+        std.sys.Stdio.write_out("  [${count}] ${name}: dims=[${t.dims[0]},${t.dims[1]},${t.dims[2]},${t.dims[3]}] type=${t.elem_type} offset=${t.offset} bytes=${t.byte_len}\n")?
+        count = count + 1
+    }
+
+    // --- Step 3: Extract a small Q8_0 tensor subset and dequantize ---
+    std.sys.Stdio.write_out("\n=== Extracting Q8_0 tensor subset ===\n")?
+
+    let tensor_name = "blk.0.ffn_down.weight"
+    let .Some(tensor) = gguf.find_tensor(buf, info, tensor_name) else {
+        std.sys.Stdio.write_out("  ERROR: tensor not found\n")?
+        return
+    }
+    let .Some(name_str) = tensor.name.to_str(buf) else { return }
+    std.sys.Stdio.write_out("  Found: ${name_str}\n")?
+    std.sys.Stdio.write_out("    dims: [${tensor.dims[0]}, ${tensor.dims[1]}, ${tensor.dims[2]}, ${tensor.dims[3]}]\n")?
+    std.sys.Stdio.write_out("    type: ${tensor.elem_type} (8 = Q8_0)\n")?
+    std.sys.Stdio.write_out("    offset: ${tensor.offset}, bytes: ${tensor.byte_len}\n")?
+
+    // Extract 32 blocks = 1024 f32 values (32x32 matrix)
+    let extract_bytes = 34u64 * 32u64
+    let data_start = info.data_offset + tensor.offset
+    let q8_data: Vec<u8> = Vec.with_capacity(extract_bytes)
+    for i in 0u64..extract_bytes {
+        q8_data.push(buf[data_start + i])
+    }
+
+    let dequantized = dequant_q8_0(q8_data)
+    std.sys.Stdio.write_out("  Dequantized ${dequantized.len()} f32 values\n")?
+
+    std.sys.Stdio.write_out("  First 8 values: [")?
+    for i in 0u64..8u64 {
+        if i > 0 { std.sys.Stdio.write_out(", ")? }
+        std.sys.Stdio.write_out("${dequantized[i]}")?
+    }
+    std.sys.Stdio.write_out("]\n")?
+
+    let has_nan = false
+    let has_inf = false
+    let has_zero = true
+    for i in 0u64..dequantized.len() {
+        let v = dequantized[i]
+        if v.is_nan() { has_nan = true }
+        if v.is_infinite() { has_inf = true }
+        if v != 0.0f32 { has_zero = false }
+    }
+    std.sys.Stdio.write_out("  has_nan: ${has_nan}, has_inf: ${has_inf}, all_zero: ${has_zero}\n")?
+
+    // --- Step 4: Matmul C = A * I (identity check) ---
+    let m: u64 = 32
+    let n: u64 = 32
+    let k: u64 = 32
+
+    // Build 32x32 identity matrix
+    let b_id: Vec<f32> = Vec.with_capacity(1024)
+    for r in 0u64..32u64 {
+        for c in 0u64..32u64 {
+            if r == c {
+                b_id.push(1.0f32)
+            } else {
+                b_id.push(0.0f32)
+            }
+        }
+    }
+
+    // C = A * I (should equal A)
+    let c_id: Vec<f32> = Vec.with_capacity(1024)
+    for _ in 0u64..1024u64 { c_id.push(0.0f32) }
+
+    std.sys.Stdio.write_out("\n=== Running sgemm: C = A * I ===\n")?
+    provide { blas.cblas.Sys, blas.cblas.Live } {
+        blas.Blas.sgemm(
+            .NoTrans, .NoTrans,
+            m, n, k,
+            1.0f32,
+            dequantized, k,
+            b_id, n,
+            0.0f32,
+            mut c_id.view_of_mut(), n,
+        )?
+    }
+
+    let max_diff: f32 = 0.0f32
+    for i in 0u64..1024u64 {
+        let diff = (c_id[i] - dequantized[i]).abs()
+        if diff > max_diff { max_diff = diff }
+    }
+    std.sys.Stdio.write_out("  Max |C - A|: ${max_diff}\n")?
+
+    if max_diff < 1.0e-6f32 {
+        std.sys.Stdio.write_out("  PASS: C == A (identity matmul verified)\n")?
+    } else {
+        std.sys.Stdio.write_out("  FAIL: C != A\n")?
+    }
+
+    // --- Step 5: Real matmul C = A * A ---
+    std.sys.Stdio.write_out("\n=== Running sgemm: C = A * A ===\n")?
+    let c2: Vec<f32> = Vec.with_capacity(1024)
+    for _ in 0u64..1024u64 { c2.push(0.0f32) }
+
+    provide { blas.cblas.Sys, blas.cblas.Live } {
+        blas.Blas.sgemm(
+            .NoTrans, .NoTrans,
+            m, n, k,
+            1.0f32,
+            dequantized, k,
+            dequantized, n,
+            0.0f32,
+            mut c2.view_of_mut(), n,
+        )?
+    }
+
+    std.sys.Stdio.write_out("  C[0..8]: [")?
+    for i in 0u64..8u64 {
+        if i > 0 { std.sys.Stdio.write_out(", ")? }
+        std.sys.Stdio.write_out("${c2[i]}")?
+    }
+    std.sys.Stdio.write_out("]\n")?
+
+    let has_nan2 = false
+    let all_zero2 = true
+    for i in 0u64..1024u64 {
+        if c2[i].is_nan() { has_nan2 = true }
+        if c2[i] != 0.0f32 { all_zero2 = false }
+    }
+    std.sys.Stdio.write_out("  has_nan: ${has_nan2}, all_zero: ${all_zero2}\n")?
+
+    if !has_nan2 && !all_zero2 {
+        std.sys.Stdio.write_out("  PASS: matmul produced finite, non-zero output\n")?
+    } else {
+        std.sys.Stdio.write_out("  FAIL: matmul output has NaN or all zeros\n")?
+    }
+
+    std.sys.Stdio.write_out("\n=== Step 2a Complete ===\n")?
+
+    // --- Step 2b: full LFM3 forward pass + greedy decode ---
+    provide { blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        // `BLOOD_SKIP_CPU=1` runs only step 4, which is how the device pass is timed without the
+        // ~14 CPU forwards of 2b and 3 in the same wall clock.
+        let skip_cpu = std.sys.Env.var("BLOOD_SKIP_CPU") ?? ""
+        if skip_cpu.is_empty() {
+            run_step_2b(buf, info)?
+            run_step_3()?
+        }
+        // 4b first: it needs ~1.9 GB of contiguous device memory while 4a leaves up to 1 GB in
+        // cudaMalloc's pool, and the card is shared with a 26 GB workload.
+        run_step_5(buf, info)?
+        if !skip_cpu.is_empty() { run_microbench()? }
+        run_step_4(buf, info)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "f16_to_f32 known values" {
+    assert f16_to_f32(0x0000) == 0.0f32
+    assert f16_to_f32(0x8000).to_bits() == 0x8000_0000u32
+    assert f16_to_f32(0x3c00) == 1.0f32
+    assert f16_to_f32(0xbc00) == -1.0f32
+    assert f16_to_f32(0x4000) == 2.0f32
+    assert f16_to_f32(0xc000) == -2.0f32
+    assert f16_to_f32(0x3800) == 0.5f32
+    assert f16_to_f32(0x7c00) == std.f32.INFINITY
+    assert f16_to_f32(0xfc00) == std.f32.NEG_INFINITY
+    assert f16_to_f32(0x7e00).is_nan()
+}
+
+test "dequant_q8_0_block identity scale" {
+    let block: [u8; 34] = [0u8; 34]
+    block[0] = 0x00
+    block[1] = 0x3c
+    for i in 0u64..32u64 {
+        block[2 + i] = (i.to_i8() - 16i8).to_u8()
+    }
+    let out: [f32; 32] = [0.0f32; 32]
+    dequant_q8_0_block(block, mut out)
+    for i in 0u64..32u64 {
+        let expected = (i.to_i8() - 16i8).to_f32()
+        assert (out[i] - expected).abs() <= 1.0e-6f32
+    }
+}
+
+test "dequant_q8_0 empty" {
+    let data: [u8; 0] = []
+    let out = dequant_q8_0(data)
+    assert out.len() == 0
+}
+
+test "dequant_q8_0 single block" {
+    let data: [u8; 34] = [0u8; 34]
+    data[0] = 0x00
+    data[1] = 0x40
+    let out = dequant_q8_0(data)
+    assert out.len() == 32
+    for i in 0u64..32u64 {
+        assert out[i] == 0.0f32
+    }
+}
+
+test "dequant_q8_0 roundtrip" {
+    let data: [u8; 68] = [0u8; 68]
+    data[0] = 0x00; data[1] = 0x3c
+    for i in 0u64..32u64 { data[2 + i] = (i.to_i8()).to_u8() }
+    data[34] = 0x00; data[35] = 0x40
+    for i in 0u64..32u64 { data[36 + i] = (i.to_i8()).to_u8() }
+
+    let out = dequant_q8_0(data)
+    assert out.len() == 64
+    for i in 0u64..32u64 {
+        assert out[i] == (i.to_i8()).to_f32()
+    }
+    for i in 0u64..32u64 {
+        assert (out[32 + i] - (i.to_i8()).to_f32() * 2.0f32).abs() <= 1.0e-6f32
+    }
+}

@@ -1,0 +1,3 @@
+Workspace {
+    members: ["vendor/pack", "vendor/gguf", "vendor/blas", "vendor/blas/cblas", "vendor/libm", "vendor/cuda", "."]
+}

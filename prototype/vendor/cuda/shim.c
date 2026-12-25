@@ -1,0 +1,1179 @@
+// Value-ABI shim over the CUDA runtime and cuBLAS for the `cuda` Blood package.
+//
+// Two constraints shape this file:
+//
+// 1. Blood cannot build a typed pointer from a plain integer (that needs `std.Unsafe`), so every
+//    device pointer crosses this boundary as an `int64_t` handle and every host buffer crosses as
+//    a flat `float*` taken from a Blood slice. No pointer arithmetic happens in Blood.
+// 2. A Blood package may not read CUDA's headers: `include_dirs` must stay inside the package,
+//    `c_flags` admits `-I` only for the package or a fixed system tree (/usr/include,
+//    /usr/local/include, ...), `/usr/local/cuda/include` is neither, and a package may not hold a
+//    symlink to it. So the entry points used here are declared below against the stable CUDA 12 C
+//    ABI, and every symbol name was confirmed present in libcudart.so.12 / libcublas.so.12 with
+//    `nm -D` before being declared.
+//
+// The shim is also the only place that knows which handles are live and how big they are, because
+// a bare `cudaFree` of a stale pointer succeeds and silently destroys whatever now lives at that
+// address, and because an under-sized `cudaMemcpy` succeeds and silently leaves the tail stale.
+// Both of those are shape-arithmetic bugs waiting to happen in step 4, so they fail here instead.
+//
+// ABI assumptions, each a documented, long-stable property of these libraries:
+//   - `cudaError_t` and `cublasStatus_t` are `int`-sized enums; success is 0.
+//   - `cudaMemcpyKind`: HostToHost 0, HostToDevice 1, DeviceToHost 2.
+//   - `cublasOperation_t`: CUBLAS_OP_N 0. cuBLAS handles are opaque pointers.
+//   - `size_t`/`unsigned long` is 64-bit here (x86-64 LP64); asserted below.
+//   - `struct cudaDeviceProp` starts with `char name[256]`; only that prefix is read.
+//
+// Return convention: 0 on success, a negative `BI_ERR_*` sentinel for a shim-level refusal, or a
+// non-negative `cudaError_t`/`cublasStatus_t` passthrough. Callers can tell the spaces apart.
+#include <stdint.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <dlfcn.h>
+#include <string.h>
+
+typedef unsigned long bi_size_t;
+typedef int32_t bi_rc;
+
+typedef struct cublasContext * bi_cublas_handle;
+typedef struct CUstream_st * bi_stream;
+
+extern int cudaGetDeviceCount(int * count);
+extern int cudaSetDevice(int device);
+extern int cudaGetDevice(int * device);
+extern int cudaMemGetInfo(bi_size_t * free_bytes, bi_size_t * total_bytes);
+extern int cudaMalloc(void ** dev_ptr, bi_size_t size);
+extern int cudaFree(void * dev_ptr);
+extern int cudaMemcpyAsync(void * dst, const void * src, bi_size_t count, int kind, bi_stream stream);
+extern int cudaStreamCreate(bi_stream * stream);
+extern int cudaStreamSynchronize(bi_stream stream);
+extern int cudaStreamDestroy(bi_stream stream);
+extern int cudaGetLastError(void);
+extern int cudaGetDeviceProperties_v2(void * prop, int device);
+
+extern int cublasCreate_v2(bi_cublas_handle * handle);
+extern int cublasDestroy_v2(bi_cublas_handle handle);
+extern int cublasGetVersion_v2(bi_cublas_handle handle, int * version);
+extern int cublasSetStream_v2(bi_cublas_handle handle, bi_stream stream);
+extern int cublasSgemm_v2(bi_cublas_handle handle, int transa, int transb,
+                          int m, int n, int k,
+                          const float * alpha, const float * a, int lda,
+                          const float * b, int ldb,
+                          const float * beta, float * c, int ldc);
+
+// Compile-time guards on the assumptions above: if the header or platform ever disagrees, this
+// fails the build instead of corrupting memory at run time.
+_Static_assert(sizeof(bi_size_t) == 8, "bi_size_t must be a 64-bit unsigned long");
+_Static_assert(sizeof(int) == 4, "cudaError_t/cublasStatus_t are 4-byte enums");
+
+#define BI_MEMCPY_H2D 1
+#define BI_MEMCPY_D2H 2
+#define BI_OP_N 0
+
+// Shim-level refusals, distinct from CUDA's own non-negative codes.
+#define BI_ERR_NO_CUBLAS (-1)
+#define BI_ERR_CUBLAS_CALL (-2)
+#define BI_ERR_REGISTRY_FULL (-3)
+#define BI_ERR_UNKNOWN_HANDLE (-4)
+#define BI_ERR_SIZE_MISMATCH (-5)
+#define BI_ERR_NO_STREAM (-6)
+#define BI_ERR_LIVE_BUFFERS (-7)
+
+// Handles are (generation, slot), never raw addresses. `cudaMalloc` hands the same address back
+// as soon as it is freed, so an address-keyed registry makes a released handle valid again the
+// moment another allocation lands on it — and releasing it would then free live memory. Bumping
+// the slot's generation on every issue makes a stale handle permanently refused.
+#define BI_MAX_BUFFERS 4096
+#define BI_SLOT_BITS 12
+#define BI_SLOT_MASK ((1 << BI_SLOT_BITS) - 1)
+#define BI_GEN_MASK 0xFFFFF
+
+typedef struct {
+    int64_t address;
+    int64_t bytes;
+    int32_t generation;
+    int32_t live;
+} bi_slot;
+
+static bi_cublas_handle g_handle = 0;
+static bi_stream g_stream = 0;
+static bi_slot g_slots[BI_MAX_BUFFERS];
+
+static int64_t make_handle(int32_t slot, int32_t generation) {
+    return ((int64_t) (generation & BI_GEN_MASK) << BI_SLOT_BITS) | (int64_t) slot;
+}
+
+// Resolves a handle to its slot, refusing one that was never issued, already released, or issued
+// in an earlier generation of that slot.
+static bi_slot * resolve(int64_t handle_) {
+    if (handle_ <= 0) {
+        return 0;
+    }
+    int32_t slot = (int32_t) (handle_ & BI_SLOT_MASK);
+    int32_t generation = (int32_t) ((handle_ >> BI_SLOT_BITS) & BI_GEN_MASK);
+    if (slot >= BI_MAX_BUFFERS || generation == 0) {
+        return 0;
+    }
+    if (!g_slots[slot].live || g_slots[slot].generation != generation) {
+        return 0;
+    }
+    return &g_slots[slot];
+}
+
+// Records a fresh allocation in the first free slot. Returns the handle, or 0 when full.
+static int64_t remember(int64_t address, int64_t bytes) {
+    for (int32_t slot = 0; slot < BI_MAX_BUFFERS; slot++) {
+        if (!g_slots[slot].live) {
+            int32_t generation = (g_slots[slot].generation + 1) & BI_GEN_MASK;
+            if (generation == 0) {
+                generation = 1;
+            }
+            g_slots[slot].address = address;
+            g_slots[slot].bytes = bytes;
+            g_slots[slot].generation = generation;
+            g_slots[slot].live = 1;
+            return make_handle(slot, generation);
+        }
+    }
+    return 0;
+}
+
+static int32_t live_count(void) {
+    int32_t n = 0;
+    for (int32_t slot = 0; slot < BI_MAX_BUFFERS; slot++) {
+        if (g_slots[slot].live) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static bi_cublas_handle handle(void) {
+    if (g_handle == 0) {
+        bi_cublas_handle created = 0;
+        if (cublasCreate_v2(&created) != 0) {
+            return 0;
+        }
+        g_handle = created;
+    }
+    return g_handle;
+}
+
+// One stream for the process: cuBLAS and every copy share it, so a download is ordered after the
+// gemm that produced it. Exposed as `bi_sync` for callers that want the ordering explicit.
+static bi_stream stream(void) {
+    if (g_stream == 0) {
+        bi_stream created = 0;
+        if (cudaStreamCreate(&created) != 0) {
+            return 0;
+        }
+        g_stream = created;
+    }
+    return g_stream;
+}
+
+// Device count through an out-param: CUDA error codes are positive, so a count and a code in one
+// `int32_t` cannot be told apart.
+int32_t bi_gpu_count(int32_t * count) {
+    int devices = 0;
+    *count = 0;
+    int rc = cudaGetDeviceCount(&devices);
+    if (rc != 0) {
+        return (int32_t) rc;
+    }
+    *count = (int32_t) devices;
+    return 0;
+}
+
+int32_t bi_device_index(void) {
+    int device = 0;
+    if (cudaGetDevice(&device) != 0) {
+        return -1;
+    }
+    return device;
+}
+
+int32_t bi_set_device(int32_t index) {
+    int rc = cudaSetDevice((int) index);
+    return (int32_t) rc;
+}
+
+int64_t bi_free_bytes(void) {
+    bi_size_t free_bytes = 0;
+    bi_size_t total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != 0) {
+        return -1;
+    }
+    return (int64_t) free_bytes;
+}
+
+int64_t bi_total_bytes(void) {
+    bi_size_t free_bytes = 0;
+    bi_size_t total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != 0) {
+        return -1;
+    }
+    return (int64_t) total_bytes;
+}
+
+// Writes the name of `device` as UTF-8 without its NUL into `out`, capped at `cap` bytes, and
+// reports the length through `written`. Never overloads the return code with a length: CUDA error
+// codes are positive, so a length and a code in one `int32_t` is a trap waiting to be sliced.
+int32_t bi_device_name(int32_t device, char * out, int64_t cap, int64_t * written) {
+    static unsigned char prop[4096];
+    *written = 0;
+    for (int i = 0; i < 4096; i++) {
+        prop[i] = 0;
+    }
+    int rc = cudaGetDeviceProperties_v2(prop, (int) device);
+    if (rc != 0) {
+        return (int32_t) rc;
+    }
+    int64_t n = 0;
+    while (n < cap && n < 255 && prop[n] != 0) {
+        out[n] = (char) prop[n];
+        n++;
+    }
+    *written = n;
+    return 0;
+}
+
+int32_t bi_last_error(void) {
+    return (int32_t) cudaGetLastError();
+}
+
+// `err` receives 0 on success (or a negative sentinel); the handle is 0 when allocation failed.
+int64_t bi_alloc(int64_t bytes, int32_t * err) {
+    *err = 0;
+    if (bytes <= 0) {
+        *err = BI_ERR_SIZE_MISMATCH;
+        return 0;
+    }
+    void * ptr = 0;
+    int rc = cudaMalloc(&ptr, (bi_size_t) bytes);
+    if (rc != 0) {
+        *err = (int32_t) rc;
+        return 0;
+    }
+    int64_t handle_ = remember((int64_t) (intptr_t) ptr, bytes);
+    if (handle_ == 0) {
+        cudaFree(ptr);
+        *err = BI_ERR_REGISTRY_FULL;
+        return 0;
+    }
+    return handle_;
+}
+
+// Reports the buffer's byte size through `bytes`, refusing a handle this shim never issued, has
+// already released, or issued in an earlier generation of its slot.
+int32_t bi_buffer_bytes(int64_t handle_, int64_t * bytes) {
+    bi_slot * slot = resolve(handle_);
+    if (slot == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    *bytes = slot->bytes;
+    return 0;
+}
+
+int32_t bi_free(int64_t handle_) {
+    bi_slot * slot = resolve(handle_);
+    if (slot == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    int64_t address = slot->address;
+    slot->live = 0;
+    slot->address = 0;
+    slot->bytes = 0;
+    return (int32_t) cudaFree((void *) (intptr_t) address);
+}
+
+int32_t bi_sync(void) {
+    bi_stream s = stream();
+    if (s == 0) {
+        return BI_ERR_NO_STREAM;
+    }
+    return (int32_t) cudaStreamSynchronize(s);
+}
+
+// Rejects a copy whose element count does not match the allocation, in either direction: an
+// under-sized copy otherwise succeeds and silently leaves the tail stale.
+int32_t bi_copy_h2d(int64_t dst, const float * src, int64_t elems) {
+    bi_slot * slot = resolve(dst);
+    if (slot == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (elems < 0 || elems * (int64_t) sizeof(float) != slot->bytes) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_stream s = stream();
+    if (s == 0) {
+        return BI_ERR_NO_STREAM;
+    }
+    int rc = cudaMemcpyAsync((void *) (intptr_t) slot->address, src, (bi_size_t) slot->bytes,
+                             BI_MEMCPY_H2D, s);
+    if (rc != 0) {
+        return (int32_t) rc;
+    }
+    return (int32_t) cudaStreamSynchronize(s);
+}
+
+int32_t bi_copy_d2h(float * dst, int64_t src, int64_t elems) {
+    bi_slot * slot = resolve(src);
+    if (slot == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (elems < 0 || elems * (int64_t) sizeof(float) != slot->bytes) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_stream s = stream();
+    if (s == 0) {
+        return BI_ERR_NO_STREAM;
+    }
+    int rc = cudaMemcpyAsync(dst, (const void *) (intptr_t) slot->address,
+                             (bi_size_t) slot->bytes, BI_MEMCPY_D2H, s);
+    if (rc != 0) {
+        return (int32_t) rc;
+    }
+    // Synchronous from Blood's point of view: the host buffer is safe to read on return.
+    return (int32_t) cudaStreamSynchronize(s);
+}
+
+// Row-major `c[m,n] = a[m,k] * b[k,n]` on the shared stream.
+//
+// cuBLAS is column-major, so this computes c^T[n,m] = b^T[n,k] * a^T[k,m]: the operands swap
+// places and the leading dimensions are `n` for b/c and `k` for a.
+int32_t bi_sgemm(int64_t m, int64_t n, int64_t k, int64_t a, int64_t b, int64_t c) {
+    if (m <= 0 || n <= 0 || k <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_slot * sa = resolve(a);
+    bi_slot * sb = resolve(b);
+    bi_slot * sc = resolve(c);
+    if (sa == 0 || sb == 0 || sc == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    const int64_t f32 = (int64_t) sizeof(float);
+    if (sa->bytes != m * k * f32 || sb->bytes != k * n * f32 || sc->bytes != m * n * f32) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_cublas_handle h = handle();
+    if (h == 0) {
+        return BI_ERR_NO_CUBLAS;
+    }
+    bi_stream s = stream();
+    if (s == 0) {
+        return BI_ERR_NO_STREAM;
+    }
+    if (cublasSetStream_v2(h, s) != 0) {
+        return BI_ERR_CUBLAS_CALL;
+    }
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    int rc = cublasSgemm_v2(
+        h,
+        BI_OP_N, BI_OP_N,
+        (int) n, (int) m, (int) k,
+        &alpha,
+        (const float *) (intptr_t) sb->address, (int) n,
+        (const float *) (intptr_t) sa->address, (int) k,
+        &beta,
+        (float *) (intptr_t) sc->address, (int) n);
+    if (rc != 0) {
+        return BI_ERR_CUBLAS_CALL;
+    }
+    return 0;
+}
+
+int32_t bi_cublas_version(void) {
+    bi_cublas_handle h = handle();
+    if (h == 0) {
+        return BI_ERR_NO_CUBLAS;
+    }
+    int version = 0;
+    if (cublasGetVersion_v2(h, &version) != 0) {
+        return BI_ERR_CUBLAS_CALL;
+    }
+    return version;
+}
+
+// Destroys this shim's stream and cuBLAS handle. Refuses (`BI_ERR_LIVE_BUFFERS`) while any buffer
+// is still live, so a shutdown cannot orphan device memory behind the caller's back. Deliberately
+// not `cudaDeviceReset`: a library must not tear down the process-wide device context.
+int32_t bi_shutdown(void) {
+    if (live_count() > 0) {
+        return BI_ERR_LIVE_BUFFERS;
+    }
+    int32_t rc = 0;
+    if (g_handle != 0) {
+        if (cublasDestroy_v2(g_handle) != 0) {
+            rc = BI_ERR_CUBLAS_CALL;
+        }
+        g_handle = 0;
+    }
+    if (g_stream != 0) {
+        if (cudaStreamDestroy(g_stream) != 0) {
+            rc = BI_ERR_NO_STREAM;
+        }
+        g_stream = 0;
+    }
+    return rc;
+}
+
+// ---------------------------------------------------------------------------
+// Runtime-compiled kernels: NVRTC + the driver API, both loaded with dlopen
+// ---------------------------------------------------------------------------
+//
+// `nvcc` cannot compile anything on this host: glibc 2.43 declares `rsqrt`/`rsqrtf` with a
+// `noexcept(true)` specification and CUDA 12.9's `crt/math_functions.h` disagrees, which kills even
+// a three-line `<<<1,1>>>` file, under both g++-12 and g++-14 and every flag workaround tried. So
+// kernels are compiled at run time by NVRTC, which needs no host compiler and no CUDA headers.
+//
+// Two consequences shape the code below:
+//
+// 1. Both libraries are opened with `dlopen` rather than linked, so the package's `ffi.symbols`
+//    stays the only list of symbols Blood may reach and no build flags are needed. A failure to
+//    open one is reported as a code, not a crash.
+// 2. The driver API needs the same context as `cudart`, or a kernel would be launched into a
+//    context that cannot see any buffer `cudaMalloc` handed out. `cuCtxSetCurrent` on the *primary*
+//    context is what makes them one; a private context from `cuCtxCreate` would silently not work.
+#define BI_ERR_NO_NVRTC (-9)
+#define BI_ERR_KERNEL_LOAD (-10)
+#define BI_ERR_KERNEL_LAUNCH (-11)
+
+typedef int (*bi_fn_cuinit)(unsigned int);
+typedef int (*bi_fn_cudev)(int *, int);
+typedef int (*bi_fn_cupctx)(void **, int);
+typedef int (*bi_fn_cusetctx)(void *);
+typedef int (*bi_fn_cuattr)(int *, int, int);
+typedef int (*bi_fn_cumod)(void **, const void *);
+typedef int (*bi_fn_cufn)(void **, void *, const char *);
+typedef int (*bi_fn_culaunch)(void *, unsigned, unsigned, unsigned, unsigned, unsigned,
+                              unsigned, unsigned, void *, void **, void **);
+typedef int (*bi_fn_nvcreate)(void **, const char *, const char *, int, const char *const *,
+                              const char *const *);
+typedef int (*bi_fn_nvcompile)(void *, int, const char *const *);
+typedef int (*bi_fn_nvsize)(void *, bi_size_t *);
+typedef int (*bi_fn_nvget)(void *, char *);
+
+// The kernel source is a plain string: NVRTC has no include path here, so `h2f` converts f16 to f32
+// by hand rather than depending on `cuda_fp16.h`. It reproduces the host dequant bit for bit, which
+// is what keeps the device path's numerics identical to the CPU engine's rather than merely close.
+static const char * BI_KERNEL_SRC =
+    "typedef unsigned short u16; typedef unsigned char u8; typedef unsigned int u32;\n"
+    "__device__ float h2f(u16 h) {\n"
+    "  u32 s = (h & 0x8000u) ? 0x80000000u : 0u;\n"
+    "  u32 e = (h >> 10) & 0x1fu;\n"
+    "  u32 m = h & 0x3ffu;\n"
+    "  u32 out;\n"
+    "  if (e == 0u) {\n"
+    "    if (m == 0u) { out = s; }\n"
+    "    else { int sh = 0; while (!(m & 0x400u)) { m <<= 1; sh++; } m &= 0x3ffu;\n"
+    "           out = s | ((u32)(113 - sh) << 23) | (m << 13); }\n"
+    "  } else if (e == 31u) { out = s | 0x7f800000u | (m << 13); }\n"
+    "  else { out = s | ((e + 112u) << 23) | (m << 13); }\n"
+    "  return __int_as_float((int)out);\n"
+    "}\n"
+    "extern \"C\" __global__ void dequant_q8_0(const u8 * src, float * dst, long long n_blocks) {\n"
+    "  long long b = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n"
+    "  if (b >= n_blocks) return;\n"
+    "  const u8 * blk = src + b * 34;\n"
+    "  u16 bits = (u16)blk[0] | ((u16)blk[1] << 8);\n"
+    "  float scale = h2f(bits);\n"
+    "  float * out = dst + b * 32;\n"
+    "  for (int i = 0; i < 32; ++i) out[i] = scale * (float)(signed char)blk[2 + i];\n"
+    "}\n"
+    // The dequantise-then-gemm path writes 4 bytes of f32 per weight and reads them back, so a token
+    // moves 20 GB of a 1.73 GB model. This kernel multiplies straight out of Q8_0: one warp per row,
+    // each lane taking every 32nd block of 32 values, then a shuffle reduction. The weights are read
+    // once and never written, which is the difference between ~54 ms and a few ms a token.
+    "extern \"C\" __global__ void gemv_q8_0(const u8 * w, const float * x, float * y,\n"
+    "                                      int rows, int cols, int blocks_per_row) {\n"
+    "  extern __shared__ float sx[];\n"
+    "  for (int i = threadIdx.x; i < cols; i += blockDim.x) sx[i] = x[i];\n"
+    "  __syncthreads();\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  const int warps = blockDim.x >> 5;\n"
+    "  for (int r = blockIdx.x * warps + warp; r < rows; r += gridDim.x * warps) {\n"
+    "    const u8 * row = w + (long long)r * blocks_per_row * 34;\n"
+    "    float acc = 0.0f;\n"
+    "    for (int b = lane; b < blocks_per_row; b += 32) {\n"
+    "      const u8 * blk = row + b * 34;\n"
+    "      float scale = h2f((u16)blk[0] | ((u16)blk[1] << 8));\n"
+    "      const float * xb = sx + b * 32;\n"
+    "      float s = 0.0f;\n"
+    "      for (int i = 0; i < 32; ++i) s += (float)(signed char)blk[2 + i] * xb[i];\n"
+    "      acc += scale * s;\n"
+    "    }\n"
+    "    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);\n"
+    "    if (lane == 0) y[r] = acc;\n"
+    "  }\n"
+    "}\n"
+    // The same shape for NVFP4_PLANES, which is what the 30B we have to beat is stored in: 4.5 bits a
+    // weight, two E2M1 codes to a byte and one UE4M3 scale per sixteen values.
+    //
+    // The scales arrive untiled and row-major, because the repacker deals with the tile layout once
+    // rather than every load. Each lane takes every 32nd group of sixteen values, sums the codes against
+    // the shared copy of `x`, and multiplies by the group's scale at the end, then one shuffle
+    // reduction. `x` may be read straight from global when it is too wide for shared memory: 19968
+    // columns is 78 KB and the 48 KB ceiling is the default, and a column count that silently failed to
+    // launch would be worse than reading through L2.
+    // The same shape for NVFP4_PLANES, which is what the 30B we have to beat is stored in: 4.5 bits a
+    // weight, two E2M1 codes to a byte and one UE4M3 scale per sixteen values.
+    //
+    // The first version put one warp on one row and read `x` from L2 for every row, which is 78 KB
+    // re-read 6656 times: measured 180 us for 74.8 MB, 415 GB/s, a quarter of the card's bandwidth.
+    // This one gives a block sixteen rows and walks `x` in tiles through shared memory, so a tile is
+    // loaded once for sixteen rows instead of once per row, and the code table lives in shared memory
+    // next to it. Codes are read eight bytes at a time because eight bytes is exactly one group.
+    //
+    // The scales arrive untiled and row-major: our pack format deals with the 128 x 4 tile layout once
+    // at repack time rather than on every load.
+    "#define NV4_TILE 4096\n"
+    "__device__ float e2m1_magnitude(int m) {\n"
+    "  return (m == 0) ? 0.0f : (m == 1) ? 0.5f : (m == 2) ? 1.0f : (m == 3) ? 1.5f :\n"
+    "         (m == 4) ? 2.0f : (m == 5) ? 3.0f : (m == 6) ? 4.0f : 6.0f;\n"
+    "}\n"
+    "__device__ float ue4m3(u8 b) {\n"
+    "  u32 e = (b >> 3) & 15u, m = b & 7u;\n"
+    "  int k = (int)e - 7;\n"
+    "  float p = 1.0f;\n"
+    "  if (k >= 0) { for (int i = 0; i < k; ++i) p *= 2.0f; }\n"
+    "  else { for (int i = 0; i < -k; ++i) p *= 0.5f; }\n"
+    "  float mag = (e == 0u) ? ((float)m * 0.125f * 0.015625f) : ((1.0f + (float)m * 0.125f) * p);\n"
+    "  return (b & 0x80u) ? -mag : mag;\n"
+    "}\n"
+    "extern \"C\" __global__ void gemv_nvfp4(const u8 * codes, const u8 * scales, const float * x,\n"
+    "                                     float * y, int rows, int cols, float ts) {\n"
+    "  extern __shared__ float smem[];\n"
+    "  float * tile = smem;                 // NV4_TILE floats of the activation vector\n"
+    "  float * tab = smem + NV4_TILE;       // the sixteen E2M1 magnitudes\n"
+    "  if (threadIdx.x < 16) {\n"
+    "    int nib = (int)threadIdx.x;\n"
+    "    float mag = e2m1_magnitude(nib & 7);\n"
+    "    tab[nib] = (nib & 8) ? -mag : mag;\n"
+    "  }\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  const int warps = blockDim.x >> 5;\n"
+    "  const int groups = cols >> 4;\n"
+    "  const int r = blockIdx.x * warps + warp;\n"
+    "  const bool active = r < rows;\n"
+    // Clamped rather than left past the end: an idle warp still must not form an out-of-range address.
+    "  const int rr = active ? r : 0;\n"
+    "  const u8 * row = codes + (long long)rr * (cols >> 1);\n"
+    "  const u8 * srow = scales + (long long)rr * groups;\n"
+    "  float acc = 0.0f;\n"
+    "  for (int base = 0; base < cols; base += NV4_TILE) {\n"
+    "    const int n = (cols - base < NV4_TILE) ? (cols - base) : NV4_TILE;\n"
+    "    for (int i = threadIdx.x; i < n; i += blockDim.x) tile[i] = x[base + i];\n"
+    "    __syncthreads();\n"
+    "    if (active) {\n"
+    "      const int g0 = base >> 4;\n"
+    "      const int g1 = (base + n) >> 4;\n"
+    "      for (int g = g0 + lane; g < g1; g += 32) {\n"
+    "        const u32 * cg = (const u32 *)(row + ((long long)g << 3));\n"
+    "        const float * xb = tile + (g << 4) - base;\n"
+    "        float s = 0.0f;\n"
+    "        #pragma unroll\n"
+    "        for (int i = 0; i < 8; ++i) {\n"
+    "          u32 w = (i < 4) ? cg[0] : cg[1];\n"
+    "          u8 byte = (u8)((w >> (((i & 3) << 3))) & 0xffu);\n"
+    "          s += tab[byte & 0x0fu] * xb[2 * i] + tab[byte >> 4] * xb[2 * i + 1];\n"
+    "        }\n"
+    "        acc += (ue4m3(srow[g]) * ts) * s;\n"
+    "      }\n"
+    "    }\n"
+    "    __syncthreads();\n"
+    "  }\n"
+    "  if (active) {\n"
+    "    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);\n"
+    "    if (lane == 0) y[r] = acc;\n"
+    "  }\n"
+    "}\n";
+
+static int32_t g_kernel_state = 0;   // 0 = not tried, 1 = ready, negative = the failure
+static void * g_kernel_module = 0;
+static void * g_kernel_dequant = 0;
+static void * g_kernel_gemv = 0;
+static void * g_kernel_gemv_nv4 = 0;
+// Which `--gpu-architecture` the kernel was actually compiled for, so a caller can print it and see
+// at a glance whether the seed ran native or through JIT.
+static char g_kernel_arch[32] = {0};
+
+// `CUdevice_attribute` values, from cuda.h: 75 is compute capability major, 76 minor.
+#define BI_CU_ATTR_CC_MAJOR 75
+#define BI_CU_ATTR_CC_MINOR 76
+
+static void build_arch(char * out, bi_size_t cap, const char * prefix, int major, int minor) {
+    snprintf(out, (size_t) cap, "%s%d%d", prefix, major, minor);
+}
+
+static void * bi_dlopen_first(const char * const * names) {
+    for (int i = 0; names[i] != 0; i++) {
+        void * lib = dlopen(names[i], 2 /* RTLD_NOW */);
+        if (lib != 0) {
+            return lib;
+        }
+    }
+    return 0;
+}
+
+// Compiles and loads the kernel once. Returns 0 or a negative code; a failed attempt is remembered
+// so a broken toolkit does not retry on every matvec.
+static int32_t bi_kernels_init(void) {
+    if (g_kernel_state != 0) {
+        return g_kernel_state < 0 ? g_kernel_state : 0;
+    }
+
+    static const char * const rtc_names[] = {"libnvrtc.so", "libnvrtc.so.12",
+                                             "/usr/local/cuda/lib64/libnvrtc.so", 0};
+    static const char * const drv_names[] = {"libcuda.so.1", "libcuda.so", 0};
+    void * rtc = bi_dlopen_first(rtc_names);
+    void * drv = bi_dlopen_first(drv_names);
+    if (rtc == 0 || drv == 0) {
+        g_kernel_state = BI_ERR_NO_NVRTC;
+        return g_kernel_state;
+    }
+
+    bi_fn_nvcreate nv_create = (bi_fn_nvcreate) dlsym(rtc, "nvrtcCreateProgram");
+    bi_fn_nvcompile nv_compile = (bi_fn_nvcompile) dlsym(rtc, "nvrtcCompileProgram");
+    bi_fn_nvsize nv_ptx_size = (bi_fn_nvsize) dlsym(rtc, "nvrtcGetPTXSize");
+    bi_fn_nvget nv_ptx = (bi_fn_nvget) dlsym(rtc, "nvrtcGetPTX");
+    bi_fn_cuinit cu_init = (bi_fn_cuinit) dlsym(drv, "cuInit");
+    bi_fn_cudev cu_dev = (bi_fn_cudev) dlsym(drv, "cuDeviceGet");
+    bi_fn_cupctx cu_primary = (bi_fn_cupctx) dlsym(drv, "cuDevicePrimaryCtxRetain");
+    bi_fn_cusetctx cu_set = (bi_fn_cusetctx) dlsym(drv, "cuCtxSetCurrent");
+    bi_fn_cuattr cu_attr = (bi_fn_cuattr) dlsym(drv, "cuDeviceGetAttribute");
+    bi_fn_cumod cu_load = (bi_fn_cumod) dlsym(drv, "cuModuleLoadData");
+    bi_fn_cufn cu_fn = (bi_fn_cufn) dlsym(drv, "cuModuleGetFunction");
+    bi_fn_culaunch cu_launch = (bi_fn_culaunch) dlsym(drv, "cuLaunchKernel");
+    if (!nv_create || !nv_compile || !nv_ptx_size || !nv_ptx || !cu_init || !cu_dev ||
+        !cu_primary || !cu_set || !cu_load || !cu_fn || !cu_launch || !cu_attr) {
+        g_kernel_state = BI_ERR_NO_NVRTC;
+        return g_kernel_state;
+    }
+
+    int dev_for_arch = 0;
+    cu_init(0);
+    if (cu_dev(&dev_for_arch, 0) != 0) {
+        g_kernel_state = BI_ERR_KERNEL_LOAD;
+        return g_kernel_state;
+    }
+
+    void * prog = 0;
+    if (nv_create(&prog, BI_KERNEL_SRC, "blood_kernels.cu", 0, 0, 0) != 0) {
+        g_kernel_state = BI_ERR_KERNEL_LOAD;
+        return g_kernel_state;
+    }
+    // The architecture is discovered, not assumed. RTX 5090 is sm_120 and the DGX Spark's GB10 is
+    // sm_121, and a cubin does not cross between them, so a hardcoded target would silently exclude
+    // one of the two machines this engine is for. Trying the exact target first, then the virtual
+    // arch of the same version (the driver JITs PTX, which is what makes a newer minor work with an
+    // older toolkit), keeps one binary valid on both.
+    int cc_major = 0;
+    int cc_minor = 0;
+    if (cu_attr(&cc_major, BI_CU_ATTR_CC_MAJOR, dev_for_arch) != 0 ||
+        cu_attr(&cc_minor, BI_CU_ATTR_CC_MINOR, dev_for_arch) != 0) {
+        g_kernel_state = BI_ERR_KERNEL_LOAD;
+        return g_kernel_state;
+    }
+    char exact[32];
+    char virtual_[32];
+    build_arch(exact, sizeof exact, "sm_", cc_major, cc_minor);
+    build_arch(virtual_, sizeof virtual_, "compute_", cc_major, cc_minor);
+
+    const char * chosen = 0;
+    const char * attempts[2] = {exact, virtual_};
+    for (int i = 0; i < 2; i++) {
+        char opt[64];
+        snprintf(opt, sizeof opt, "--gpu-architecture=%s", attempts[i]);
+        const char * opts[2] = {opt, "--std=c++17"};
+        if (nv_compile(prog, 2, opts) == 0) {
+            chosen = attempts[i];
+            break;
+        }
+    }
+    if (chosen == 0) {
+        g_kernel_state = BI_ERR_KERNEL_LOAD;
+        return g_kernel_state;
+    }
+    snprintf(g_kernel_arch, sizeof g_kernel_arch, "%s", chosen);
+    bi_size_t ptx_size = 0;
+    if (nv_ptx_size(prog, &ptx_size) != 0 || ptx_size == 0) {
+        g_kernel_state = BI_ERR_KERNEL_LOAD;
+        return g_kernel_state;
+    }
+    char * ptx = (char *) malloc((size_t) ptx_size);
+    if (ptx == 0 || nv_ptx(prog, ptx) != 0) {
+        free(ptx);
+        g_kernel_state = BI_ERR_KERNEL_LOAD;
+        return g_kernel_state;
+    }
+
+    // The primary context is the one `cudart` allocates in, so buffers from `bi_alloc` are visible
+    // to these kernels.
+    int dev = 0;
+    void * ctx = 0;
+    cu_init(0);
+    if (cu_dev(&dev, 0) != 0 || cu_primary(&ctx, dev) != 0 || cu_set(ctx) != 0) {
+        free(ptx);
+        g_kernel_state = BI_ERR_KERNEL_LOAD;
+        return g_kernel_state;
+    }
+    void * mod = 0;
+    if (cu_load(&mod, ptx) != 0) {
+        free(ptx);
+        g_kernel_state = BI_ERR_KERNEL_LOAD;
+        return g_kernel_state;
+    }
+    free(ptx);
+    void * fn = 0;
+    void * fn_gemv = 0;
+    void * fn_gemv_nv4 = 0;
+    if (cu_fn(&fn, mod, "dequant_q8_0") != 0 || cu_fn(&fn_gemv, mod, "gemv_q8_0") != 0
+        || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0) {
+        g_kernel_state = BI_ERR_KERNEL_LOAD;
+        return g_kernel_state;
+    }
+    g_kernel_module = mod;
+    g_kernel_dequant = fn;
+    g_kernel_gemv = fn_gemv;
+    g_kernel_gemv_nv4 = fn_gemv_nv4;
+    g_kernel_state = 1;
+    return 0;
+}
+
+// 0 when the runtime compiler produced a kernel, otherwise the negative code from the attempt.
+int32_t bi_kernel_status(void) {
+    return bi_kernels_init();
+}
+
+// Uploads raw bytes: Q8_0 weights are a byte blob, not f32.
+int32_t bi_copy_h2d_bytes(int64_t dst, const void * src, int64_t bytes) {
+    bi_slot * slot = resolve(dst);
+    if (slot == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (bytes != slot->bytes) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_stream s = stream();
+    if (s == 0) {
+        return BI_ERR_NO_STREAM;
+    }
+    int rc = cudaMemcpyAsync((void *) (intptr_t) slot->address, src, (bi_size_t) bytes,
+                             BI_MEMCPY_H2D, s);
+    if (rc != 0) {
+        return (int32_t) rc;
+    }
+    return (int32_t) cudaStreamSynchronize(s);
+}
+
+// Dequantizes `n_blocks` Q8_0 blocks starting at block `src_block` in `src` into f32 `dst` starting
+// at block `dst_block`, on the same stream cuBLAS uses so a following gemm sees the result without an
+// extra synchronisation.
+//
+// The offsets exist because the LM head is 128000 x 2048: dequantising it whole would need a 1 GB f32
+// scratch next to the 1.73 GB of resident weights, which does not fit this card. Callers walk it in
+// row-chunks through a 64 MB scratch instead, and that needs a block offset at both ends.
+int32_t bi_dequant_q8_0(int64_t dst, int64_t dst_block, int64_t src, int64_t src_block,
+                        int64_t n_blocks) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_dst = resolve(dst);
+    bi_slot * s_src = resolve(src);
+    if (s_dst == 0 || s_src == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    // Every bound is checked against the allocation the handle records, because a kernel launched
+    // past the end of a buffer corrupts whatever the allocator put next to it.
+    if (n_blocks <= 0 || src_block < 0 || dst_block < 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t src_end = (src_block + n_blocks) * 34;
+    int64_t dst_end = (dst_block + n_blocks) * 128;
+    if (src_end > s_src->bytes || dst_end > s_dst->bytes) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_src->bytes % 34 != 0 || s_dst->bytes % 128 != 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    static bi_fn_culaunch launch = 0;
+    if (launch == 0) {
+        void * drv = bi_dlopen_first((const char * const[]) {"libcuda.so.1", "libcuda.so", 0});
+        if (drv == 0) {
+            return BI_ERR_NO_NVRTC;
+        }
+        launch = (bi_fn_culaunch) dlsym(drv, "cuLaunchKernel");
+        if (launch == 0) {
+            return BI_ERR_NO_NVRTC;
+        }
+    }
+    // The kernel takes pointers, so the offsets are applied here, after the range checks above.
+    int64_t src_addr = s_src->address + src_block * 34;
+    int64_t dst_addr = s_dst->address + dst_block * 128;
+    void * args[] = {&src_addr, &dst_addr, &n_blocks};
+    unsigned threads = 256;
+    unsigned grid = (unsigned) ((n_blocks + threads - 1) / threads);
+    int rc = launch(g_kernel_dequant, grid, 1, 1, threads, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// The shared-memory ceiling the fused GEMV can use without opting into the larger dynamic limit: a
+// column count of 7680 needs 30 KB, and asking past 48 KB would silently fail at launch time.
+#define BI_GEMV_SMEM_MAX 49152
+
+// The activation tile the NVFP4 GEMV walks `x` in, in floats. Must match NV4_TILE in the kernel source.
+#define NV4_TILE 4096
+
+// Fused Q8_0 GEMV: `y = dequant(w) * x` without ever materialising `dequant(w)`.
+//
+// `w` is `rows * cols / 32` blocks of 34 bytes, `x` is `cols` floats and `y` is `rows` floats. The
+// bounds are checked against each allocation the handle records, the same as every other entry point
+// here: a kernel launched past the end of a buffer corrupts the allocator's neighbours.
+int32_t bi_gemv_q8(int64_t dst, int64_t w, int64_t x, int64_t rows, int64_t cols) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_dst = resolve(dst);
+    bi_slot * s_w = resolve(w);
+    bi_slot * s_x = resolve(x);
+    if (s_dst == 0 || s_w == 0 || s_x == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (rows <= 0 || cols <= 0 || cols % 32 != 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (cols * 4 > BI_GEMV_SMEM_MAX || s_w->bytes % 34 != 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t bpr = cols / 32;
+    if (s_w->bytes < rows * bpr * 34 || s_x->bytes < cols * 4 || s_dst->bytes < rows * 4) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    static bi_fn_culaunch launch = 0;
+    if (launch == 0) {
+        void * drv = bi_dlopen_first((const char * const[]) {"libcuda.so.1", "libcuda.so", 0});
+        if (drv == 0) {
+            return BI_ERR_NO_NVRTC;
+        }
+        launch = (bi_fn_culaunch) dlsym(drv, "cuLaunchKernel");
+        if (launch == 0) {
+            return BI_ERR_NO_NVRTC;
+        }
+    }
+    int64_t w_addr = s_w->address;
+    int64_t x_addr = s_x->address;
+    int64_t y_addr = s_dst->address;
+    int i_rows = (int) rows;
+    int i_cols = (int) cols;
+    int i_bpr = (int) bpr;
+    void * args[] = {&w_addr, &x_addr, &y_addr, &i_rows, &i_cols, &i_bpr};
+    // Sixteen warps a block is measured, not assumed: four, eight, sixteen and thirty-two give 33.3,
+    // 30.8, 29.3 and 33.5 µs for a 2048 x 2048 matvec on this card, and sixteen also wins on the LM
+    // head (290 µs against 313). A small matvec is latency-bound, so more warps a block means more
+    // rows in flight per launch.
+    unsigned warps = 8;
+    unsigned threads = warps * 32;
+    // Eight rows per block, and a cap on the grid so a 128000-row LM head does not ask for 16000
+    // blocks: the loop inside the kernel strides instead.
+    unsigned need = (unsigned) ((rows + warps - 1) / warps);
+    unsigned grid = need < 2048u ? need : 2048u;
+    int rc = launch(g_kernel_gemv, grid, 1, 1, threads, 1, 1, (unsigned) (cols * 4),
+                    (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// Fused NVFP4 GEMV: `y = dequant(codes, scales) * x * ts`, weights read once and never materialised.
+//
+// `codes` is `rows * cols / 2` bytes, `scales` is `rows * cols / 16` untiled scale bytes, `x` is `cols`
+// floats and `y` is `rows` floats. `ts_bits` is the tensor scale's f32 bit pattern: passing the raw bits
+// rather than a float keeps the ABI to integer arguments, which is the one thing the Blood side cannot
+// get subtly wrong.
+//
+// Columns above 12288 need 48 KB of shared memory for `x`, so the kernel reads `x` through L2 for those
+// and the entry point says which it wants instead of failing the launch.
+int32_t bi_gemv_nvfp4(int64_t dst, int64_t codes, int64_t scales, int64_t x, int64_t rows, int64_t cols,
+                      int64_t ts_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_dst = resolve(dst);
+    bi_slot * s_codes = resolve(codes);
+    bi_slot * s_scales = resolve(scales);
+    bi_slot * s_x = resolve(x);
+    if (s_dst == 0 || s_codes == 0 || s_scales == 0 || s_x == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (rows <= 0 || cols <= 0 || cols % 16 != 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t groups = cols / 16;
+    if (s_codes->bytes < rows * (cols / 2) || s_scales->bytes < rows * groups) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_x->bytes < cols * 4 || s_dst->bytes < rows * 4) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    static bi_fn_culaunch launch = 0;
+    if (launch == 0) {
+        void * drv = bi_dlopen_first((const char * const[]) {"libcuda.so.1", "libcuda.so", 0});
+        if (drv == 0) {
+            return BI_ERR_NO_NVRTC;
+        }
+        launch = (bi_fn_culaunch) dlsym(drv, "cuLaunchKernel");
+        if (launch == 0) {
+            return BI_ERR_NO_NVRTC;
+        }
+    }
+    int64_t codes_addr = s_codes->address;
+    int64_t scales_addr = s_scales->address;
+    int64_t x_addr = s_x->address;
+    int64_t y_addr = s_dst->address;
+    int i_rows = (int) rows;
+    int i_cols = (int) cols;
+    float ts;
+    memcpy(&ts, &ts_bits, sizeof(float));
+    void * args[] = {&codes_addr, &scales_addr, &x_addr, &y_addr, &i_rows, &i_cols, &ts};
+    // Eight rows a block, so one tile of `x` serves eight of them. Measured on the 6656 x 19968
+    // tensor, 20 reps, on a quiet card: eight warps and a 4096-float tile give 67 us (1.12 TB/s);
+    // sixteen warps 72 us, four warps 102 us, thirty-two 95 us, and a 2048 or 8192-float tile 71 and
+    // 85 us. So this is the shape, not a guess.
+    unsigned warps = 8;
+    unsigned threads = warps * 32;
+    unsigned need = (unsigned) ((rows + warps - 1) / warps);
+    unsigned grid = need < 2048u ? need : 2048u;
+    unsigned smem = (unsigned) (NV4_TILE * 4 + 16 * 4);
+    int rc = launch(g_kernel_gemv_nv4, grid, 1, 1, threads, 1, 1, smem, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Sub-range operations
+// ---------------------------------------------------------------------------
+//
+// The step 3 review asked for an offset+count API before a KV cache could live in VRAM, and the
+// Q8-resident engine needs the same thing for a different reason: the dequantised scratch, the input
+// vector and the output vector are all allocated once at their maximum size, while each matvec
+// touches only part of them. The whole-buffer entry points above keep their exact-size checks; these
+// check that the range asked for fits inside the allocation, which is the only safe rule when the
+// buffer is deliberately larger than the operation.
+
+// Copies `elems` floats from `src` into `dst` at element offset `dst_elem`. Used for a 2048-wide
+// activation going into a buffer sized for 7680.
+int32_t bi_copy_h2d_at(int64_t dst, int64_t dst_elem, const float * src, int64_t elems) {
+    bi_slot * slot = resolve(dst);
+    if (slot == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    const int64_t f32 = (int64_t) sizeof(float);
+    if (dst_elem < 0 || elems <= 0 || (dst_elem + elems) * f32 > slot->bytes) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_stream s = stream();
+    if (s == 0) {
+        return BI_ERR_NO_STREAM;
+    }
+    int rc = cudaMemcpyAsync((void *) (intptr_t) (slot->address + dst_elem * f32), src,
+                             (bi_size_t) (elems * f32), BI_MEMCPY_H2D, s);
+    if (rc != 0) {
+        return (int32_t) rc;
+    }
+    return (int32_t) cudaStreamSynchronize(s);
+}
+
+// Copies `elems` floats out of `src` at element offset `src_elem` into `dst` at `dst_elem`. Scatter
+// into the caller's result vector is what lets a chunked matvec fill its rows without a second copy.
+int32_t bi_copy_d2h_at(float * dst, int64_t dst_elem, int64_t src, int64_t src_elem, int64_t elems) {
+    bi_slot * slot = resolve(src);
+    if (slot == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    const int64_t f32 = (int64_t) sizeof(float);
+    if (dst_elem < 0 || src_elem < 0 || elems <= 0 || (src_elem + elems) * f32 > slot->bytes) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_stream s = stream();
+    if (s == 0) {
+        return BI_ERR_NO_STREAM;
+    }
+    int rc = cudaMemcpyAsync(dst + dst_elem, (const void *) (intptr_t) (slot->address + src_elem * f32),
+                             (bi_size_t) (elems * f32), BI_MEMCPY_D2H, s);
+    if (rc != 0) {
+        return (int32_t) rc;
+    }
+    return (int32_t) cudaStreamSynchronize(s);
+}
+
+// Enqueues the copy and returns without waiting.
+//
+// The synchronous version above is right for a one-off, but in the token loop it drains the whole
+// stream before every matvec: with 154 matvecs per token that is 154 pipeline stalls, and the GPU
+// spends its time waiting rather than computing. The caller only has to keep the source buffer alive
+// until the copy is ordered against something that does wait, which a later `download` always is.
+int32_t bi_copy_h2d_at_async(int64_t dst, int64_t dst_elem, const float * src, int64_t elems) {
+    bi_slot * slot = resolve(dst);
+    if (slot == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    const int64_t f32 = (int64_t) sizeof(float);
+    if (dst_elem < 0 || elems <= 0 || (dst_elem + elems) * f32 > slot->bytes) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_stream s = stream();
+    if (s == 0) {
+        return BI_ERR_NO_STREAM;
+    }
+    return (int32_t) cudaMemcpyAsync((void *) (intptr_t) (slot->address + dst_elem * f32), src,
+                                     (bi_size_t) (elems * f32), BI_MEMCPY_H2D, s);
+}
+
+// Row-major `c = a * b` where each operand contributes a window of its allocation, so a shared
+// scratch and a maximum-size vector buffer can serve shapes that are smaller than the allocation.
+int32_t bi_sgemm_at(int64_t m, int64_t n, int64_t k,
+                    int64_t a, int64_t a_elem, int64_t b, int64_t b_elem,
+                    int64_t c, int64_t c_elem) {
+    if (m <= 0 || n <= 0 || k <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_slot * sa = resolve(a);
+    bi_slot * sb = resolve(b);
+    bi_slot * sc = resolve(c);
+    if (sa == 0 || sb == 0 || sc == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    const int64_t f32 = (int64_t) sizeof(float);
+    if (a_elem < 0 || b_elem < 0 || c_elem < 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if ((a_elem + m * k) * f32 > sa->bytes || (b_elem + k * n) * f32 > sb->bytes ||
+        (c_elem + m * n) * f32 > sc->bytes) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_cublas_handle h = handle();
+    if (h == 0) {
+        return BI_ERR_NO_CUBLAS;
+    }
+    bi_stream s = stream();
+    if (s == 0) {
+        return BI_ERR_NO_STREAM;
+    }
+    if (cublasSetStream_v2(h, s) != 0) {
+        return BI_ERR_CUBLAS_CALL;
+    }
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    // Column-major c^T = b^T * a^T, so the operands swap places (see bi_sgemm above).
+    int rc = cublasSgemm_v2(
+        h,
+        BI_OP_N, BI_OP_N,
+        (int) n, (int) m, (int) k,
+        &alpha,
+        (const float *) (intptr_t) (sb->address + b_elem * f32), (int) n,
+        (const float *) (intptr_t) (sa->address + a_elem * f32), (int) k,
+        &beta,
+        (float *) (intptr_t) (sc->address + c_elem * f32), (int) n);
+    if (rc != 0) {
+        return BI_ERR_CUBLAS_CALL;
+    }
+    return 0;
+}
+
+// Reports the `--gpu-architecture` the kernel was compiled for, so a caller can print it: a seed that
+// ran through the JIT fallback should be visible, not guessed at.
+int64_t bi_kernel_arch(char * out, int64_t cap) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return (int64_t) ready;
+    }
+    int64_t n = 0;
+    while (g_kernel_arch[n] != 0 && n < cap - 1) {
+        out[n] = g_kernel_arch[n];
+        n++;
+    }
+    out[n] = 0;
+    return n;
+}
+
+// The compute capability of device 0. Querying it is enough boilerplate that the three callers
+// below share this instead of each repeating the dlopen of the driver.
+static int device_cc(int * major, int * minor) {
+    static const char * const drv_names[] = {"libcuda.so.1", "libcuda.so", 0};
+    void * drv = bi_dlopen_first(drv_names);
+    if (drv == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    bi_fn_cuinit cu_init = (bi_fn_cuinit) dlsym(drv, "cuInit");
+    bi_fn_cudev cu_dev = (bi_fn_cudev) dlsym(drv, "cuDeviceGet");
+    bi_fn_cuattr cu_attr = (bi_fn_cuattr) dlsym(drv, "cuDeviceGetAttribute");
+    if (cu_init == 0 || cu_dev == 0 || cu_attr == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int dev = 0;
+    cu_init(0);
+    if (cu_dev(&dev, 0) != 0 || cu_attr(major, BI_CU_ATTR_CC_MAJOR, dev) != 0 ||
+        cu_attr(minor, BI_CU_ATTR_CC_MINOR, dev) != 0) {
+        return BI_ERR_KERNEL_LOAD;
+    }
+    return 0;
+}
+
+// The device's compute capability as "major.minor", so a caller can report what the card is.
+int64_t bi_compute_cap(char * out, int64_t cap) {
+    int major = 0;
+    int minor = 0;
+    int rc = device_cc(&major, &minor);
+    if (rc != 0) {
+        return (int64_t) rc;
+    }
+    char buf[32];
+    int n = snprintf(buf, sizeof buf, "%d.%d", major, minor);
+    if (n < 0 || n >= (int) sizeof buf || n >= (int) cap) {
+        return (int64_t) BI_ERR_SIZE_MISMATCH;
+    }
+    for (int i = 0; i < n; i++) {
+        out[i] = buf[i];
+    }
+    out[n] = 0;
+    return n;
+}
+
+// 1 when the architecture the kernel was compiled for names the device it runs on, 0 when it does
+// not, negative on error. This is what makes arch discovery testable: the two strings are built the
+// same way `bi_kernels_init` builds its candidates, so a regression that pins the target to one
+// machine (`sm_90`, or `sm_120` hardcoded while running on the Spark) turns this into a failure
+// instead of a wrong cubin nobody notices until the results diverge.
+int32_t bi_arch_targets_device(void) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    int major = 0;
+    int minor = 0;
+    int rc = device_cc(&major, &minor);
+    if (rc != 0) {
+        return (int32_t) rc;
+    }
+    char exact[32];
+    char virtual_[32];
+    build_arch(exact, sizeof exact, "sm_", major, minor);
+    build_arch(virtual_, sizeof virtual_, "compute_", major, minor);
+    if (strcmp(g_kernel_arch, exact) == 0 || strcmp(g_kernel_arch, virtual_) == 0) {
+        return 1;
+    }
+    return 0;
+}

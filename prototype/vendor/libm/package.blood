@@ -1,0 +1,15 @@
+Package {
+    name: "libm"
+    src: "."
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: ["expf", "sinf", "cosf", "powf"]
+        linux: Link {
+            libs: ["m"]
+        }
+        macos: Link {
+            libs: ["m"]
+        }
+    }
+}

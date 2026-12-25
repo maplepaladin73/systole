@@ -1,0 +1,318 @@
+/// The four-bit weight format, checked against a Python oracle value for value.
+///
+/// `tools/pack_ref.py --fixture` reads the real 30B pack with its own parser and writes the tables, a
+/// 128-row by 128-column window of `blk.0.ffn_down.weight` with its scales still tiled, the dequantised
+/// values for that window, and probes spread over row blocks and scale tiles. Nothing here reuses that
+/// parser: if the two agree, the format is what both of them think it is.
+///
+/// Comparisons are exact where exactness means something (the two code tables, which are powers of two)
+/// and within a tolerance where the oracle accumulated in double and this side works in f32.
+namespace blood_inference
+
+priv const FIXTURE_DIR: str = "fixtures/nvfp4"
+
+priv fn absf(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+/// A whole file, for the fixtures, which are small. The 19 GB pack is read one window at a time instead.
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let have: u64 = std.sys.Fs.size(fd) catch {
+        reason => {
+            std.sys.Fs.close(move fd) catch { close_reason => fail close_reason }
+            fail reason
+        }
+    }
+    let raw = std.bytes.Bytes.new()
+    let got: u64 = std.sys.Fs.read_at(fd, 0, have, mut raw) catch {
+        reason => {
+            std.sys.Fs.close(move fd) catch { close_reason => fail close_reason }
+            fail reason
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    let view = raw.view_of()
+    let out: Vec<u8> = Vec.with_capacity(got)
+    for i in 0..got {
+        out.push(view[i])
+    }
+    out
+}
+
+/// One byte, by absolute offset, opening and closing the file each time. Used to check the offsets the
+/// oracle recorded without going through our own pack reader.
+priv fn read_byte_at(path: str, at: u64) -> u8 needs { std.sys.Fs } fails { std.sys.IoError, pack.Status } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let raw = std.bytes.Bytes.new()
+    let got: u64 = std.sys.Fs.read_at(fd, at, 1u64, mut raw) catch {
+        reason => {
+            std.sys.Fs.close(move fd) catch { close_reason => fail close_reason }
+            fail reason
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    if got != 1u64 {
+        fail pack.Status.Truncated { have: got, need: 1u64 }
+    }
+    raw.view_of()[0]
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8
+}
+
+/// The `want`th space-separated field of a line, as a slice of it.
+priv fn field_at(line: [u8], want: u64) -> [u8] {
+    let index: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if is_space(line[i]) {
+            if index == want {
+                return line[start..i]
+            }
+            index = index + 1u64
+            let j: u64 = i
+            while j < line.len() && is_space(line[j]) {
+                j = j + 1u64
+            }
+            start = j
+            i = j
+        } else {
+            i = i + 1u64
+        }
+    }
+    if index == want {
+        return line[start..line.len()]
+    }
+    line[line.len()..line.len()]
+}
+
+priv fn tag_is(s: [u8], want: [u8]) -> bool {
+    if s.len() != want.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < want.len() {
+        if s[i] != want[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn parse_u64(s: [u8]) -> u64 {
+    let value: u64 = 0
+    for i in 0..s.len() {
+        value = value * 10u64 + (s[i] - 48u8).to_u64()
+    }
+    value
+}
+
+priv fn parse_hex32(s: [u8]) -> u32 {
+    let value: u32 = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        let digit: u32 = if c >= 97u8 { (c - 87u8).to_u32() } else { (c - 48u8).to_u32() }
+        value = value * 16u32 + digit
+    }
+    value
+}
+
+/// How many lines the buffer holds. The generator finishes every line with a newline.
+priv fn line_count(buf: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..buf.len() {
+        if buf[i] == 10u8 {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+priv fn nth_line(buf: [u8], want: u64) -> [u8] {
+    let seen: u64 = 0
+    let start: u64 = 0
+    for i in 0..buf.len() {
+        if buf[i] == 10u8 {
+            if seen == want {
+                return buf[start..i]
+            }
+            seen = seen + 1u64
+            start = i + 1u64
+        }
+    }
+    buf[start..buf.len()]
+}
+
+/// A little-endian float32 out of a byte buffer.
+priv fn f32_at(buf: [u8], index: u64) -> f32 {
+    let bits: u32 = buf[index * 4u64].to_u32()
+        | (buf[index * 4u64 + 1u64].to_u32() << 8u32)
+        | (buf[index * 4u64 + 2u64].to_u32() << 16u32)
+        | (buf[index * 4u64 + 3u64].to_u32() << 24u32)
+    std.f32.from_bits(bits)
+}
+
+/// The fixture's header line.
+@derive(Copy)
+priv struct Shape {
+    k: u64
+    rows: u64
+    base: u64
+    codes: u64
+    win_rows: u64
+    win_cols: u64
+    ts: f32
+}
+
+priv fn fixture_header(buf: [u8]) -> Shape {
+    let line = nth_line(buf, 1u64)
+    Shape {
+        k: parse_u64(field_at(line, 3u64)),
+        rows: parse_u64(field_at(line, 5u64)),
+        base: parse_u64(field_at(line, 7u64)),
+        codes: parse_u64(field_at(line, 9u64)),
+        win_rows: parse_u64(field_at(line, 11u64)),
+        win_cols: parse_u64(field_at(line, 13u64)),
+        ts: std.f32.from_bits(parse_hex32(field_at(line, 15u64))),
+    }
+}
+
+test "every E2M1 code and UE4M3 scale matches the reference bits" {
+    provide { std.sys.Host } {
+        let text = read_file("${FIXTURE_DIR}/nvfp4_ref.txt")?
+        let n = line_count(text)
+        let codes_checked: u64 = 0
+        let scales_checked: u64 = 0
+        for i in 0..n {
+            let line = nth_line(text, i)
+            let tag = field_at(line, 0u64)
+            let want = parse_hex32(field_at(line, 2u64))
+            if tag_is(tag, "e2m1") {
+                let nib = parse_u64(field_at(line, 1u64)).to_u8()
+                let got = pack.e2m1(nib).to_bits()
+                assert got == want
+                codes_checked = codes_checked + 1u64
+            }
+            if tag_is(tag, "ue4m3") {
+                let byte = parse_u64(field_at(line, 1u64)).to_u8()
+                let got = pack.ue4m3(byte).to_bits()
+                assert got == want
+                scales_checked = scales_checked + 1u64
+            }
+        }
+        // Sixteen codes and all 256 scale bytes, or the loop is not testing what it says it is.
+        assert codes_checked == 16u64
+        assert scales_checked == 256u64
+
+        // The two ends of each table, spelled out, so a broken fixture cannot pass quietly.
+        assert pack.e2m1(0u8) == 0.0
+        assert pack.e2m1(7u8) == 6.0
+        assert pack.e2m1(8u8).to_bits() == 0x8000_0000u32
+        assert pack.e2m1(15u8) == -6.0
+        assert pack.e2m1(9u8) == -0.5
+        assert pack.ue4m3(0u8) == 0.0
+        // Exponent zero is subnormal: 1/8 * 2 ** -6.
+        assert pack.ue4m3(1u8) == 0.001953125
+        // Exponent 7 with no mantissa is exactly one, and 0x7F is 1.875.
+        assert pack.ue4m3(56u8) == 1.0
+        assert pack.ue4m3(63u8) == 1.875
+        assert pack.ue4m3(0x80u8).to_bits() == 0x8000_0000u32
+
+        std.sys.Stdio.write_out("  PASS: ${codes_checked} codes and ${scales_checked} scale bytes match\n")?
+    }
+}
+
+test "a window of the real tensor dequantises to the reference values" {
+    provide { std.sys.Host } {
+        let text = read_file("${FIXTURE_DIR}/nvfp4_ref.txt")?
+        let shape = fixture_header(text)
+        let k = shape.k
+        let win_rows = shape.win_rows
+        let win_cols = shape.win_cols
+        let ts = shape.ts
+        let codes = read_file("${FIXTURE_DIR}/codes.bin")?
+        let tiled = read_file("${FIXTURE_DIR}/scales.bin")?
+        let expect_bytes = read_file("${FIXTURE_DIR}/expect.bin")?
+
+        // The window is the first two group blocks of the first row block, so the plane it is numbered
+        // against is 128 rows of the real tensor's width.
+        let g_blocks = k / pack.GROUP / pack.TILE_GROUPS
+        let untiled = pack.untile_block(tiled, win_rows, g_blocks, 0u64, 2u64)?
+        assert untiled.len() == win_rows * 8u64
+        assert expect_bytes.len() == win_rows * win_cols * 4u64
+
+        let per_row = win_cols / 2u64
+        let checked: u64 = 0
+        let worst: f32 = 0.0
+        for row in 0..win_rows {
+            let from = row * per_row
+            let row_codes = codes[from..from + per_row]
+            for col in 0..win_cols {
+                let got = pack.dequant_value(row_codes, untiled, row * 8u64, col, ts)
+                let want = f32_at(expect_bytes, row * win_cols + col)
+                let diff = absf(got - want)
+                if diff > worst { worst = diff }
+                checked = checked + 1u64
+            }
+        }
+        // in f32, against an oracle that computed in double: one ulp of a value around 0.03 is 2e-9.
+        assert worst < 0.00000001
+        assert checked == win_rows * win_cols
+
+        // Rows 0 and 1 must not be copies of each other, and a row must walk past its four-group tiles:
+        // this is what a wrong tile stride would break.
+        let row0 = pack.dequant_row(codes[0..per_row], untiled, 0u64, win_cols, ts)
+        let row1 = pack.dequant_row(codes[per_row..per_row * 2u64], untiled, 8u64, win_cols, ts)
+        assert row0[0] != row1[0]
+        assert row0[0] == f32_at(expect_bytes, 0u64)
+        assert row0[win_cols - 1u64] == f32_at(expect_bytes, win_cols - 1u64) || absf(row0[win_cols - 1u64] - f32_at(expect_bytes, win_cols - 1u64)) < 0.00000001
+
+        // And a 127th row of the tile, which sits in the last 32-row band of it.
+        assert pack.dequant_value(codes[(win_rows - 1u64) * per_row..win_rows * per_row],
+            untiled, (win_rows - 1u64) * 8u64, win_cols - 1u64, ts) == f32_at(expect_bytes, win_rows * win_cols - 1u64)
+            || absf(pack.dequant_value(codes[(win_rows - 1u64) * per_row..win_rows * per_row],
+                untiled, (win_rows - 1u64) * 8u64, win_cols - 1u64, ts)
+                - f32_at(expect_bytes, win_rows * win_cols - 1u64)) < 0.00000001
+
+        std.sys.Stdio.write_out("  PASS: ${checked} values, worst difference ${worst} in f32\n")?
+    }
+}
+
+test "probes across the whole 19 GB tensor agree with the reference" {
+    provide { std.sys.Host } {
+        let text = read_file("${FIXTURE_DIR}/nvfp4_ref.txt")?
+        let shape = fixture_header(text)
+        let k = shape.k
+        let base = shape.base
+        let n_codes = shape.codes
+        let ts = shape.ts
+        let g_blocks = k / pack.GROUP / pack.TILE_GROUPS
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+
+        let checked: u64 = 0
+        let worst: f32 = 0.0
+        let n = line_count(text)
+        for i in 0..n {
+            let line = nth_line(text, i)
+            if !tag_is(field_at(line, 0u64), "probe") { continue }
+            let row = parse_u64(field_at(line, 1u64))
+            let col = parse_u64(field_at(line, 2u64))
+            let want = std.f32.from_bits(parse_hex32(field_at(line, 3u64)))
+
+            let code_byte = read_byte_at(path, base + row * (k / 2u64) + col / 2u64)?
+            let nib = if col % 2u64 == 0u64 { code_byte & 0x0Fu8 } else { code_byte >> 4u8 }
+            let scale_byte = read_byte_at(path, base + n_codes + pack.scale_index(row, col / pack.GROUP, g_blocks))?
+            let got = pack.e2m1(nib) * (pack.ue4m3(scale_byte) * ts)
+            let diff = absf(got - want)
+            if diff > worst { worst = diff }
+            checked = checked + 1u64
+        }
+        assert checked == 64u64
+        assert worst < 0.00000001
+        std.sys.Stdio.write_out("  PASS: ${checked} probes, worst difference ${worst}\n")?
+    }
+}

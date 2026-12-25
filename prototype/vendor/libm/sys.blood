@@ -1,0 +1,17 @@
+/// Narrow C-ABI bindings to the four scalar `f32` libm symbols this engine needs.
+///
+/// Trust boundary:
+/// - Linking `libm` executes trusted native code from the platform C library; Blood does not
+///   sandbox foreign libraries.
+/// - `package.blood` pins the exact four symbols in `ffi.symbols`, so no other libm entry point
+///   is reachable from this package.
+/// - `Sys` is `shareable`: `expf`/`sinf`/`cosf`/`powf` are pure and thread-safe.
+namespace libm
+
+/// Raw `extern service` over libm. Wire `provide { libm.Sys, libm.Live }` at an authorized root.
+pub shareable extern service Sys {
+    priv fn expf(x: f32) -> f32 = "expf";
+    priv fn sinf(x: f32) -> f32 = "sinf";
+    priv fn cosf(x: f32) -> f32 = "cosf";
+    priv fn powf(x: f32, y: f32) -> f32 = "powf";
+}

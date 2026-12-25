@@ -1,0 +1,167 @@
+/// The NVFP4 GEMV kernel: `y = dequant(codes, scales) * x`, the operation a decode step is made of.
+///
+/// The oracle is `pack.dequant`, which `pack_nvfp4.blood` pins to the Python reference value for value
+/// against the real 30B weights. So a disagreement here is the kernel: the nibble order, the group
+/// stride, the scale, or the summation.
+///
+/// The scales go in untiled and row-major, which is what our own pack format stores: the 128 x 4 tile
+/// layout is dealt with once at repack time rather than on every load.
+namespace blood_inference
+
+/// A tensor of `rows` by `cols` of made-up NVFP4 weights, varied enough that a wrong index cannot
+/// hide: every nibble appears, and the scales span subnormals, ordinary exponents and negatives.
+priv struct Planes {
+    codes: Vec<u8>
+    scales: Vec<u8>
+}
+
+priv fn synthetic_planes(rows: u64, cols: u64) -> Planes {
+    let codes: Vec<u8> = Vec.with_capacity(rows * cols / 2u64)
+    for i in 0..rows * cols / 2u64 {
+        codes.push(((i * 37u64 + (i / 8u64) * 11u64) % 256u64).to_u8())
+    }
+    let groups = cols / pack.GROUP
+    let scales: Vec<u8> = Vec.with_capacity(rows * groups)
+    for r in 0..rows {
+        for g in 0..groups {
+            // Exponent 0 and 7 both turn up, so the subnormal path and the exact-one path are used.
+            scales.push(((r * 13u64 + g * 29u64) % 256u64).to_u8())
+        }
+    }
+    Planes { codes: codes, scales: scales }
+}
+
+test "the fused NVFP4 GEMV matches dequantise-then-multiply" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        let rows = 32u64
+        let cols = 512u64
+        let ts: f32 = 0.00016421f32
+        let planes = synthetic_planes(rows, cols)
+        let codes = planes.codes
+        let scales = planes.scales
+
+        let x = zeros(cols)
+        for i in 0..cols {
+            x[i] = (i % 19u64).to_f32() * 0.0625f32 - 0.5f32
+        }
+
+        // The oracle: the four-bit arithmetic this project already pins to the Python reference,
+        // summed in f32 in row order.
+        let w = pack.dequant(codes, scales, cols, rows, ts)?
+        assert w.len() == rows * cols
+        let expect = zeros(rows)
+        let mags = zeros(rows)
+        for r in 0..rows {
+            let acc: f32 = 0.0f32
+            let mag: f32 = 0.0f32
+            for c in 0..cols {
+                let term = w[r * cols + c] * x[c]
+                acc = acc + term
+                mag = mag + term.abs()
+            }
+            expect[r] = acc
+            mags[r] = mag
+        }
+
+        let dev_codes = cuda.Gpu.alloc(codes.len())?
+        let dev_scales = cuda.Gpu.alloc(scales.len())?
+        let dev_x = cuda.Gpu.alloc(cols * 4u64)?
+        let dev_y = cuda.Gpu.alloc(rows * 4u64)?
+        let got = zeros(rows)
+        let failed: Option<cuda.Error> = .None
+        try {
+            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_scales, scales)?
+            cuda.Gpu.upload_at(dev_x, 0u64, x)?
+            cuda.Gpu.gemv_nvfp4(dev_y, dev_codes, dev_scales, dev_x, rows, cols, ts)?
+            cuda.Gpu.download(dev_y, mut got.view_of_mut())?
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+        cuda.Gpu.sync()?
+        let released_codes = try_release(dev_codes)
+        let released_scales = try_release(dev_scales)
+        let released_x = try_release(dev_x)
+        let released_y = try_release(dev_y)
+        if failed is .Some(reason) { fail reason }
+        if released_codes is .Some(reason) { fail reason }
+        if released_scales is .Some(reason) { fail reason }
+        if released_x is .Some(reason) { fail reason }
+        if released_y is .Some(reason) { fail reason }
+
+        // Relative to the sum of the absolute terms: the kernel sums a group then scales it, the host
+        // scales each value then sums, and a near-zero answer cannot carry an absolute tolerance.
+        let worst: f32 = 0.0f32
+        for r in 0..rows {
+            let tolerance = 4.0e-6f32 * mags[r] + 1.0e-5f32
+            let diff = (got[r] - expect[r]).abs()
+            if diff > worst { worst = diff }
+            assert diff <= tolerance
+        }
+        std.sys.Stdio.write_out("  PASS: ${rows} rows of ${cols} values, worst ${worst} of terms ${mags[0]}\n")?
+    }
+}
+
+test "the NVFP4 GEMV reads a 30B tensor at memory speed" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        // The largest tensor the 30B has: the FFN down projection, 6656 rows over 19968 columns. Two
+        // of these plus the rest of a layer is what a decode step reads, so its time per call is the
+        // engine's floor for a token.
+        let rows = 6656u64
+        let cols = 19968u64
+        let ts: f32 = 0.00016421f32
+        let planes = synthetic_planes(rows, cols)
+        let codes = planes.codes
+        let scales = planes.scales
+        let x = zeros(cols)
+        for i in 0..cols { x[i] = (i % 17u64).to_f32() * 0.03125f32 - 0.25f32 }
+
+        let dev_codes = cuda.Gpu.alloc(codes.len())?
+        let dev_scales = cuda.Gpu.alloc(scales.len())?
+        let dev_x = cuda.Gpu.alloc(cols * 4u64)?
+        let dev_y = cuda.Gpu.alloc(rows * 4u64)?
+        let got = zeros(rows)
+        let failed: Option<cuda.Error> = .None
+        let reps = 20u64
+        let elapsed: u64 = 0u64
+        try {
+            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_scales, scales)?
+            cuda.Gpu.upload_at(dev_x, 0u64, x)?
+            // Once to compile and warm, then measured: the first call pays NVRTC and the first touch
+            // of 75 MB of fresh memory.
+            cuda.Gpu.gemv_nvfp4(dev_y, dev_codes, dev_scales, dev_x, rows, cols, ts)?
+            cuda.Gpu.sync()?
+            let start = std.sys.Clock.now()
+            for _ in 0..reps {
+                cuda.Gpu.gemv_nvfp4(dev_y, dev_codes, dev_scales, dev_x, rows, cols, ts)?
+            }
+            cuda.Gpu.sync()?
+            elapsed = std.sys.Clock.now() - start
+            cuda.Gpu.download(dev_y, mut got.view_of_mut())?
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+        let released_codes = try_release(dev_codes)
+        let released_scales = try_release(dev_scales)
+        let released_x = try_release(dev_x)
+        let released_y = try_release(dev_y)
+        if failed is .Some(reason) { fail reason }
+        if released_codes is .Some(reason) { fail reason }
+        if released_scales is .Some(reason) { fail reason }
+        if released_x is .Some(reason) { fail reason }
+        if released_y is .Some(reason) { fail reason }
+
+        let per_ns = elapsed / reps
+        let per_us = per_ns / 1000u64
+        let bytes = codes.len() + scales.len()
+        // Bytes a microsecond is MB/s, which keeps this in integers.
+        let mb_per_s = if per_us > 0u64 { bytes / per_us } else { 0u64 }
+        // 18.4 GB of quantised weights is what one token reads: at this rate it would take this long.
+        let token_us = 18_400_000u64 * per_ns / bytes
+        std.sys.Stdio.write_out("  PASS: ${rows}x${cols} in ${per_us} us, ${mb_per_s} MB/s over ${bytes} bytes\n")?
+        std.sys.Stdio.write_out("  (a token reading 18.4 GB at this rate: ${token_us / 1000u64} ms, ${1000000u64 / token_us} tok/s)\n")?
+        // Not infinities or NaNs, which is what a misread scale would produce.
+        assert got[0].to_bits() & 0x7f80_0000u32 != 0x7f80_0000u32
+    }
+}

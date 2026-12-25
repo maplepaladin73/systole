@@ -1,0 +1,29 @@
+Package {
+    name: "blas.cblas"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "blas" }]
+    ffi: Ffi {
+        symbols: [
+            "cblas_sdot",
+            "cblas_ddot",
+            "cblas_saxpy",
+            "cblas_daxpy",
+            "cblas_sscal",
+            "cblas_dscal",
+            "cblas_snrm2",
+            "cblas_dnrm2",
+            "cblas_sgemv",
+            "cblas_dgemv",
+            "cblas_sgemm",
+            "cblas_dgemm",
+        ]
+        macos: Link {
+            frameworks: ["Accelerate"]
+        }
+        linux: Link {
+            libs: ["openblas"]
+        }
+    }
+}

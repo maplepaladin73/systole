@@ -1,0 +1,655 @@
+/// Step 4a — the LFM3 forward pass with every matvec on the GPU.
+///
+/// The block graph is written a second time here instead of being shared with `engine.blood`: two
+/// independent implementations that agree on the logits are stronger evidence than one
+/// implementation with a swappable backend, which is the same argument that made the numpy twin in
+/// `tools/ref_lfm3.py` worth writing. The elementwise helpers, the cache index arithmetic and the
+/// shape constants are shared, so all that is duplicated is the block wiring and the matvec calls.
+///
+/// Weights stream through the device one tensor at a time. The f32 weights are 6.9 GB, the card has
+/// ~3.2 GB free while another workload holds the rest, and no kernel exists yet to dequantize on the
+/// device, so nothing can be resident. Peak device footprint is one weight tensor plus the two
+/// vectors of a matvec. That trades PCIe bandwidth for residency: this path is correct, and it is
+/// slower than the CPU engine, which keeps every weight in RAM and re-reads it from there.
+namespace blood_inference
+
+/// How far a device logit may sit from the CPU one and still count as the same result.
+///
+/// Both paths run the identical formula, so what separates them is summation order: cuBLAS reduces a
+/// 2048-wide dot in a different order than OpenBLAS, and 24 layers of that compounds. Measured
+/// honestly over four prompts of 1, 2, 5 and 10 tokens, the worst logit disagrees by
+/// 1.34e-5 to 2.81e-5, so the bar sits about 5x above the worst of them.
+///
+/// The first version of this constant was `0.05`, justified by the 0.51-nat gap between the top two
+/// candidates. That reasoning was wrong: it stops a *flipped argmax* from scoring as agreement and
+/// nothing else, and it tolerated a systematic relative error of ~7.3e-4 in every matvec while the
+/// unit test's 1e-5 bar refused 1e-4. It was replaced by 1e-3, and then by this: scaling one output
+/// element of every matvec by 1.0001 measured 6.85e-4 end to end, which still slipped under 1e-3.
+pub const GPU_PARITY_TOLERANCE: f32 = 1.5e-4f32
+
+/// Uploads `w` and `x`, runs the matvec as a `gemm` with `n = 1`, and returns the downloaded result.
+///
+/// The three buffers are released on every path and the first failure is the one reported, so a
+/// failing release cannot mask why the device call failed. This runs inside a live process, not a
+/// one-shot script: a token streams 154 tensors (11 attention blocks x 8, 13 shortconv blocks x 5,
+/// plus the LM head), so a leak of one buffer per matvec would exhaust the shim's 4096 handles
+/// inside 27 tokens.
+pub fn gpu_matvec(w: [f32], rows: u64, cols: u64, x: [f32]) -> Vec<f32> needs { cuda.Gpu } fails { cuda.Error } {
+    // Allocations are inside the guarded block: an alloc that fails after two succeeded would
+    // otherwise leak both, and the shim never gets those registry slots back.
+    let dev_w: Option<cuda.Buffer> = .None
+    let dev_x: Option<cuda.Buffer> = .None
+    let dev_y: Option<cuda.Buffer> = .None
+    let y = zeros(rows)
+    let failed: Option<cuda.Error> = .None
+
+    try {
+        dev_w = .Some(cuda.Gpu.alloc(rows * cols * 4u64)?)
+        dev_x = .Some(cuda.Gpu.alloc(cols * 4u64)?)
+        dev_y = .Some(cuda.Gpu.alloc(rows * 4u64)?)
+        if dev_w is .Some(bw) && dev_x is .Some(bx) && dev_y is .Some(by) {
+            cuda.Gpu.upload(bw, w)?
+            cuda.Gpu.upload(bx, x)?
+            // `y = w * x` row-major: w is [rows, cols] and x is the single column [cols, 1].
+            cuda.Gpu.gemm(rows, 1u64, cols, bw, bx, by)?
+            // `download` waits for the stream before it touches the host slice, so the `sync` that
+            // used to sit here was a redundant round trip on every one of the 154 matvecs a token.
+            cuda.Gpu.download(by, mut y.view_of_mut())?
+        }
+    } catch {
+        failure => { failed = .Some(failure) }
+    }
+
+    let outcome: Option<cuda.Error> = failed
+    if dev_w is .Some(bw) {
+        let released = try_release(bw)
+        if outcome is .None { outcome = released }
+    }
+    if dev_x is .Some(bx) {
+        let released = try_release(bx)
+        if outcome is .None { outcome = released }
+    }
+    if dev_y is .Some(by) {
+        let released = try_release(by)
+        if outcome is .None { outcome = released }
+    }
+
+    if outcome is .Some(reason) { fail reason }
+    y
+}
+
+/// One attention block on device matvecs: QKV, per-head QK norms, RoPE, causal GQA attention,
+/// sigmoid gate, `wo`. The attention arithmetic itself stays on the host — it is a handful of
+/// 128-wide dots per head, so a kernel would save microseconds while the weight transfers cost
+/// milliseconds.
+priv fn attention_gpu(
+    model: Model,
+    il: u64,
+    xn: [f32],
+    pos: u64,
+    mut k_cache: [f32],
+    mut v_cache: [f32],
+) -> Vec<f32> needs { cuda.Gpu, libm.Math } fails { cuda.Error } {
+    let kv_dim = N_HEAD_KV * N_HEAD_DIM
+    let swa = model.layers[il].is_swa
+
+    let q = gpu_matvec(model.layers[il].wq, N_EMBD, N_EMBD, xn)?
+    let k = gpu_matvec(model.layers[il].wk, kv_dim, N_EMBD, xn)?
+    let v = gpu_matvec(model.layers[il].wv, kv_dim, N_EMBD, xn)?
+    let gate_raw = gpu_matvec(model.layers[il].wgate, N_HEAD, N_EMBD, xn)?
+
+    // RoPE tables for this position, shared by every head.
+    let rope_cos: Vec<f32> = Vec.with_capacity(N_ROT)
+    let rope_sin: Vec<f32> = Vec.with_capacity(N_ROT)
+    for i in 0..N_ROT {
+        let inv = if swa { model.inv_freq_swa[i] } else { model.inv_freq[i] }
+        let factor = if swa { 1.0f32 } else { model.rope_freqs[i] }
+        let angle = pos.to_f32() * inv / factor
+        rope_cos.push(libm.Math.cos(angle))
+        rope_sin.push(libm.Math.sin(angle))
+    }
+
+    // Per-head Q RMSNorm then RoPE, in place on the projection output.
+    for h in 0..N_HEAD {
+        let off = h * N_HEAD_DIM
+        let sumsq: f32 = 0.0f32
+        for d in 0..N_HEAD_DIM { sumsq = sumsq + q[off + d] * q[off + d] }
+        let scale = 1.0f32 / (sumsq / N_HEAD_DIM.to_f32() + RMS_EPS).sqrt()
+        for d in 0..N_HEAD_DIM { q[off + d] = q[off + d] * scale * model.layers[il].q_norm[d] }
+        for i in 0..N_ROT {
+            let lo = off + i
+            let hi = off + i + N_ROT
+            let x0 = q[lo]
+            let x1 = q[hi]
+            q[lo] = x0 * rope_cos[i] - x1 * rope_sin[i]
+            q[hi] = x0 * rope_sin[i] + x1 * rope_cos[i]
+        }
+    }
+
+    // Per-head K RMSNorm then RoPE, then both K and V land in the cache at `pos`.
+    for h in 0..N_HEAD_KV {
+        let off = h * N_HEAD_DIM
+        let sumsq: f32 = 0.0f32
+        for d in 0..N_HEAD_DIM { sumsq = sumsq + k[off + d] * k[off + d] }
+        let scale = 1.0f32 / (sumsq / N_HEAD_DIM.to_f32() + RMS_EPS).sqrt()
+        for d in 0..N_HEAD_DIM { k[off + d] = k[off + d] * scale * model.layers[il].k_norm[d] }
+        for i in 0..N_ROT {
+            let lo = off + i
+            let hi = off + i + N_ROT
+            let k0 = k[lo]
+            let k1 = k[hi]
+            k[lo] = k0 * rope_cos[i] - k1 * rope_sin[i]
+            k[hi] = k0 * rope_sin[i] + k1 * rope_cos[i]
+        }
+        for d in 0..N_HEAD_DIM { k_cache[kv_index(il, pos, h, d)] = k[off + d] }
+        for d in 0..N_HEAD_DIM { v_cache[kv_index(il, pos, h, d)] = v[off + d] }
+    }
+
+    let group = N_HEAD / N_HEAD_KV
+    let attn_scale = 1.0f32 / N_HEAD_DIM.to_f32().sqrt()
+    let first: u64 = if swa && pos + 1u64 > SWA_WINDOW { pos + 1u64 - SWA_WINDOW } else { 0u64 }
+
+    let attn = zeros(N_EMBD)
+    let scores: Vec<f32> = Vec.with_capacity(pos + 1u64 - first)
+    for h in 0..N_HEAD {
+        let hk = h / group
+        let qoff = h * N_HEAD_DIM
+
+        scores.clear()
+        for t in first..=pos {
+            let dot: f32 = 0.0f32
+            for d in 0..N_HEAD_DIM { dot = dot + q[qoff + d] * k_cache[kv_index(il, t, hk, d)] }
+            scores.push(dot * attn_scale)
+        }
+        softmax(mut scores.view_of_mut())
+
+        let g = sigmoid(gate_raw[h])
+        let cursor: u64 = 0
+        for t in first..=pos {
+            let weight = scores[cursor]
+            for d in 0..N_HEAD_DIM {
+                attn[qoff + d] = attn[qoff + d] + weight * v_cache[kv_index(il, t, hk, d)]
+            }
+            cursor = cursor + 1u64
+        }
+        for d in 0..N_HEAD_DIM { attn[qoff + d] = attn[qoff + d] * g }
+    }
+
+    gpu_matvec(model.layers[il].wo, N_EMBD, N_EMBD, attn)?
+}
+
+/// One shortconv block on device matvecs: `out_proj(c * conv1d(b * x))` with a 7-tap causal
+/// depthwise conv. The conv itself is host-side for the same reason as the attention math.
+priv fn shortconv_gpu(
+    model: Model,
+    il: u64,
+    xn: [f32],
+    mut conv_state: [f32],
+) -> Vec<f32> needs { cuda.Gpu } fails { cuda.Error } {
+    let kernels = CONV_CACHE + 1u64
+    let bcx = gpu_matvec(model.layers[il].conv_in, 3u64 * N_EMBD, N_EMBD, xn)?
+
+    let y = zeros(N_EMBD)
+    for ch in 0..N_EMBD {
+        let current = bcx[ch] * bcx[2u64 * N_EMBD + ch]
+        let acc: f32 = 0.0f32
+        for j in 0..CONV_CACHE {
+            acc = acc + conv_state[conv_index(il, j, ch)] * model.layers[il].conv_w[ch * kernels + j]
+        }
+        acc = acc + current * model.layers[il].conv_w[ch * kernels + CONV_CACHE]
+        y[ch] = bcx[N_EMBD + ch] * acc
+    }
+
+    for j in 0..CONV_CACHE - 1u64 {
+        for ch in 0..N_EMBD {
+            conv_state[conv_index(il, j, ch)] = conv_state[conv_index(il, j + 1u64, ch)]
+        }
+    }
+    for ch in 0..N_EMBD {
+        conv_state[conv_index(il, CONV_CACHE - 1u64, ch)] = bcx[ch] * bcx[2u64 * N_EMBD + ch]
+    }
+
+    gpu_matvec(model.layers[il].conv_out, N_EMBD, N_EMBD, y)?
+}
+
+/// Runs one token at position `pos` through all 24 blocks with the matvecs on the device and returns
+/// the vocabulary logits. `pos` must equal the number of tokens already in the caches.
+pub fn forward_token_gpu(
+    model: Model,
+    tok: u64,
+    pos: u64,
+    mut k_cache: [f32],
+    mut v_cache: [f32],
+    mut conv_state: [f32],
+) -> Vec<f32> needs { cuda.Gpu, libm.Math } fails { cuda.Error } {
+    let x = zeros(N_EMBD)
+    for i in 0..N_EMBD { x[i] = model.tok_embd[tok * N_EMBD + i] }
+
+    for il in 0..N_LAYER {
+        let residual = zeros(N_EMBD)
+        for i in 0..N_EMBD { residual[i] = x[i] }
+
+        let xn = rmsnorm(x, model.layers[il].attn_norm)
+        let sub = if model.layers[il].is_attn {
+            attention_gpu(model, il, xn, pos, mut k_cache, mut v_cache)?
+        } else {
+            shortconv_gpu(model, il, xn, mut conv_state)?
+        }
+        let post = rmsnorm(sub, model.layers[il].post_attn_norm)
+        for i in 0..N_EMBD { x[i] = residual[i] + post[i] }
+
+        let h = rmsnorm(x, model.layers[il].ffn_norm)
+        let gated = gpu_matvec(model.layers[il].ffn_gate, N_FF, N_EMBD, h)?
+        let up = gpu_matvec(model.layers[il].ffn_up, N_FF, N_EMBD, h)?
+        for i in 0..N_FF { gated[i] = silu(gated[i]) * up[i] }
+        let down = gpu_matvec(model.layers[il].ffn_down, N_EMBD, N_FF, gated)?
+        let post_ffn = rmsnorm(down, model.layers[il].post_ffn_norm)
+        for i in 0..N_EMBD { x[i] = x[i] + post_ffn[i] }
+    }
+
+    let final_norm = rmsnorm(x, model.output_norm)
+    gpu_matvec(model.tok_embd, N_VOCAB, N_EMBD, final_norm)?
+}
+
+/// Step 4a: runs the same prompt through the CPU engine and the GPU engine and compares the logits.
+///
+/// Why the CPU-vs-device comparison refused to call itself a pass.
+///
+/// `run_step_4` prints its numbers either way, but a printed `FAIL` used to leave the exit status at
+/// zero, so a broken forward pass could not fail a build. These are the ways it now fails instead.
+@derive(Copy, Eq, Show)
+pub enum ParityError {
+    /// The prompt held no tokens, so there was nothing to compare. Reporting a pass over two vectors
+    /// of zeros is how an empty comparison stayed green.
+    EmptyPrompt,
+    /// The prompt is longer than the KV cache; nothing guards `pos` inside the block code, and past
+    /// it the layers quietly scribble over each other's entries instead of failing.
+    PromptTooLong { tokens: u64, capacity: u64 },
+    /// A token id outside the vocabulary, which would index past the embedding table.
+    TokenOutOfRange { id: u64, vocab: u64 },
+    /// A logit came back NaN or infinite on the CPU side; the device side is covered by `Diverged`.
+    NotFinite,
+    /// The device logits disagree with the CPU oracle by more than `GPU_PARITY_TOLERANCE`.
+    Diverged { worst: f32, cpu_top: u64, gpu_top: u64 },
+}
+
+/// The CPU forward pass is the oracle: step 2b checked it against `llama.cpp-omni` down to the top-20
+/// token set and the greedy continuation, so any disagreement here is the device path's fault.
+///
+/// That is also this function's weak point, and the step 4a review said so: `attention_gpu`,
+/// `shortconv_gpu` and `forward_token_gpu` turned out to be copies of the CPU blocks, differing only
+/// in the matvec calls, so a bug in the shared shape of the graph moves both sides and the comparison
+/// stays green. It verifies cuBLAS `sgemm(m, 1, k)` against OpenBLAS `sgemv` and nothing more; the
+/// graph itself is pinned by the golden-logit test, not by this.
+pub fn run_step_4(
+    buf: [u8],
+    info: gguf.Info,
+) needs { std.sys.Stdio, std.sys.Env, cuda.Gpu, blas.Blas, libm.Math } fails { std.sys.IoError, LoadError, blas.Error, cuda.Error, ParityError } {
+    std.sys.Stdio.write_out("\n=== Step 4a: LFM3 forward pass on the GPU ===\n")?
+
+    let model = load_model(buf, info)?
+
+    // What one token streams across the bus: every weight the forward pass multiplies by.
+    let streamed: u64 = model.tok_embd.len()
+    let largest: u64 = model.tok_embd.len() * 4u64
+    for il in 0..N_LAYER {
+        for n in [
+            model.layers[il].wq.len(), model.layers[il].wk.len(), model.layers[il].wv.len(),
+            model.layers[il].wo.len(), model.layers[il].wgate.len(),
+            model.layers[il].conv_in.len(), model.layers[il].conv_out.len(),
+            model.layers[il].ffn_gate.len(), model.layers[il].ffn_up.len(),
+            model.layers[il].ffn_down.len(),
+        ] {
+            streamed = streamed + n
+            if n * 4u64 > largest { largest = n * 4u64 }
+        }
+    }
+    std.sys.Stdio.write_out("  weights streamed per token: ${streamed * 4u64} bytes\n")?
+    std.sys.Stdio.write_out("  largest single tensor: ${largest} bytes (peak footprint is this plus two vectors)\n")?
+
+    let device = cuda.Gpu.info()?
+    std.sys.Stdio.write_out("  device ${device.index}: ${device.name}, ${device.free_bytes} free / ${device.total_bytes} total bytes\n")?
+    if device.free_bytes < largest * 2u64 {
+        std.sys.Stdio.write_out("  WARNING: free device memory is under twice the largest tensor\n")?
+    }
+
+    let prompt = read_prompt()
+    std.sys.Stdio.write_out("  prompt ids (${prompt.len()} tokens): ${prompt}\n")?
+
+    // Nothing below this line guards `pos`; the block code would keep writing past the cache and
+    // every attention layer's overflow lands in the next layer's unused slots, so a 65-token prompt
+    // survives by accident and 128 corrupts entries. Refuse rather than report a pass.
+    if prompt.len() == 0u64 {
+        std.sys.Stdio.write_out("  SKIP: no prompt tokens, nothing compared\n")?
+        return
+    }
+    if prompt.len() > CTX {
+        fail ParityError.PromptTooLong { tokens: prompt.len(), capacity: CTX }
+    }
+    for i in 0..prompt.len() {
+        if prompt[i] >= N_VOCAB {
+            fail ParityError.TokenOutOfRange { id: prompt[i], vocab: N_VOCAB }
+        }
+    }
+
+    // --- Oracle: the step 2b CPU path ---
+    let cpu_k = zeros(N_LAYER * CTX * N_HEAD_KV * N_HEAD_DIM)
+    let cpu_v = zeros(N_LAYER * CTX * N_HEAD_KV * N_HEAD_DIM)
+    let cpu_conv = zeros(N_LAYER * CONV_CACHE * N_EMBD)
+    let cpu_logits = zeros(N_VOCAB)
+    let pos: u64 = 0
+    for i in 0..prompt.len() {
+        cpu_logits = forward_token(
+            model, prompt[i], pos,
+            mut cpu_k.view_of_mut(), mut cpu_v.view_of_mut(), mut cpu_conv.view_of_mut(),
+        )?
+        pos = pos + 1u64
+    }
+    std.sys.Stdio.write_out("\n  CPU  logits[0..4]: [${cpu_logits[0]}, ${cpu_logits[1]}, ${cpu_logits[2]}, ${cpu_logits[3]}]\n")?
+
+    // --- Device path, with its own caches: a shared cache would make a mismatch unattributable ---
+    let gpu_k = zeros(N_LAYER * CTX * N_HEAD_KV * N_HEAD_DIM)
+    let gpu_v = zeros(N_LAYER * CTX * N_HEAD_KV * N_HEAD_DIM)
+    let gpu_conv = zeros(N_LAYER * CONV_CACHE * N_EMBD)
+    let gpu_logits = zeros(N_VOCAB)
+    let gpu_pos: u64 = 0
+    for i in 0..prompt.len() {
+        gpu_logits = forward_token_gpu(
+            model, prompt[i], gpu_pos,
+            mut gpu_k.view_of_mut(), mut gpu_v.view_of_mut(), mut gpu_conv.view_of_mut(),
+        )?
+        gpu_pos = gpu_pos + 1u64
+    }
+    std.sys.Stdio.write_out("  GPU  logits[0..4]: [${gpu_logits[0]}, ${gpu_logits[1]}, ${gpu_logits[2]}, ${gpu_logits[3]}]\n")?
+
+    let has_nan: bool = false
+    let has_inf: bool = false
+    for i in 0..N_VOCAB {
+        if gpu_logits[i].is_nan() { has_nan = true }
+        if gpu_logits[i].is_infinite() { has_inf = true }
+    }
+
+    let worst = max_abs_diff(cpu_logits, gpu_logits)
+    let cpu_top = argmax(cpu_logits)
+    let gpu_top = argmax(gpu_logits)
+
+    // Top-5 compared as sets, on separate copies: one logit crossing the boundary reorders the
+    // ranking with no disagreement in the values, which is worth seeing apart from the error.
+    let cpu_scratch = zeros(N_VOCAB)
+    for i in 0..N_VOCAB { cpu_scratch[i] = cpu_logits[i] }
+    let gpu_scratch = zeros(N_VOCAB)
+    for i in 0..N_VOCAB { gpu_scratch[i] = gpu_logits[i] }
+    let cpu_top5: [u64; 5] = [0u64; 5]
+    let gpu_top5: [u64; 5] = [0u64; 5]
+    for k in 0..5u64 {
+        let cpu_pick = argmax(cpu_scratch)
+        cpu_top5[k] = cpu_pick
+        cpu_scratch[cpu_pick] = -1.0e30f32
+        let gpu_pick = argmax(gpu_scratch)
+        gpu_top5[k] = gpu_pick
+        gpu_scratch[gpu_pick] = -1.0e30f32
+    }
+    let overlap: u64 = 0
+    for k in 0..5u64 {
+        for j in 0..5u64 {
+            if cpu_top5[k] == gpu_top5[j] { overlap = overlap + 1u64 }
+        }
+    }
+
+    let cpu_text = vocab_entry(buf, cpu_top) ?? "?"
+    let gpu_text = vocab_entry(buf, gpu_top) ?? "?"
+    let agree = cpu_top == gpu_top
+
+    std.sys.Stdio.write_out("\n  has_nan: ${has_nan}, has_inf: ${has_inf}\n")?
+    std.sys.Stdio.write_out("  max |gpu - cpu| over ${N_VOCAB} logits: ${worst}\n")?
+    std.sys.Stdio.write_out("  top-1 agree: ${agree} (cpu ${cpu_top} ${cpu_text}, gpu ${gpu_top} ${gpu_text})\n")?
+    std.sys.Stdio.write_out("  top-5 overlap: ${overlap} of 5\n")?
+
+    let after = cuda.Gpu.info()?
+    std.sys.Stdio.write_out("  device free after the pass: ${after.free_bytes} bytes\n")?
+    if after.free_bytes < device.free_bytes {
+        let retained = device.free_bytes - after.free_bytes
+        // Not called "not a leak" any more: this used to print that reassurance for any shortfall at
+        // all, including with a `try_release` deleted, when the shortfall was 154 live buffers. The
+        // pool does keep freed blocks, so a shortfall proves nothing either way; the leak test in
+        // this file is what actually fails when a buffer is missed.
+        std.sys.Stdio.write_out("  ${retained} bytes retained by cudaMalloc's pool (see the gpu_matvec leak test)\n")?
+    }
+
+    // A printed FAIL used to exit zero, so a broken forward pass could not fail a build.
+    if has_nan || has_inf {
+        fail ParityError.NotFinite
+    }
+    if worst > GPU_PARITY_TOLERANCE {
+        fail ParityError.Diverged { worst: worst, cpu_top: cpu_top, gpu_top: gpu_top }
+    }
+
+    std.sys.Stdio.write_out("\n  PASS: the device path reproduces the CPU logits\n")?
+    std.sys.Stdio.write_out("\n=== Step 4a Complete ===\n")?
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "gpu_matvec matches the CPU matvec across three shapes" {
+    provide { blas.cblas.Sys, blas.cblas.Live, cuda.Sys, cuda.Live } {
+        let shapes: [u64; 6] = [4u64, 6u64, 33u64, 17u64, 128u64, 256u64]
+        for s in 0..3u64 {
+            let rows = shapes[s * 2u64]
+            let cols = shapes[s * 2u64 + 1u64]
+            let w = pattern(rows * cols, 3u64 + s)
+            let x = pattern(cols, 11u64 + s)
+
+            let device = gpu_matvec(w, rows, cols, x)?
+            let host = matvec(w, rows, cols, x)?
+
+            assert device.len() == rows
+            // No `not_all_zero` guard here any more: the step 4a review showed it was decoration.
+            // `max_abs_diff` returns INFINITY for a NaN (gpu.blood:44), so an all-NaN device result
+            // already fails the comparison below — deleting this guard, and deleting it while
+            // forcing NaN, both left the test failing.
+            assert max_abs_diff(device, host) <= 1.0e-5f32
+        }
+    }
+}
+
+test "gpu_matvec refuses a weight vector that does not match rows times cols" {
+    provide { cuda.Sys, cuda.Live } {
+        // 2 x 3 weights need six values; five would leave the last row reading whatever was in the
+        // device buffer the allocator handed back.
+        let short = pattern(5u64, 1u64)
+        let x = pattern(3u64, 2u64)
+        let refused = try {
+            let y = gpu_matvec(short, 2u64, 3u64, x)?
+            assert y.len() == 2u64
+            false
+        } catch {
+            cuda.Error.SizeMismatch { .. } => true,
+            _ => ?,
+        }
+        assert refused
+    }
+}
+
+test "gpu_matvec returns every buffer it allocates" {
+    provide { cuda.Sys, cuda.Live } {
+        // A token streams 154 tensors, so 64 calls cover under half a token: this catches a leak at
+        // all, not registry exhaustion. That is why it asserts `shutdown` instead of counting. `shutdown` refuses while any handle is live
+        // and reports `BI_ERR_LIVE_BUFFERS` (-7), so its zero status is a direct count of what the
+        // calls above left behind. Exhaustion was the first version of this test and it was wrong
+        // twice: 1500 calls sit under 4096 handles even when one leaks per call, and the 4300 calls
+        // needed to fill the registry kept enough parallel test processes holding CUDA contexts to
+        // exhaust the card's 3.2 GB of free memory, failing unrelated tests at random.
+        let w = pattern(12u64, 1u64)
+        let x = pattern(4u64, 2u64)
+        let acc = 0.0f32
+        for _ in 0..64u64 {
+            let y = gpu_matvec(w, 3u64, 4u64, x)?
+            acc = acc + y[0]
+        }
+        let one = gpu_matvec(w, 3u64, 4u64, x)?
+        assert (acc - 64.0f32 * one[0]).abs() <= 1.0e-3f32
+        assert cuda.Gpu.shutdown() == 0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device kernels (NVRTC-compiled at run time)
+// ---------------------------------------------------------------------------
+
+/// Builds `n_blocks` Q8_0 blocks: an f16 scale from `scales`, then `i - 16` as int8.
+priv fn q8_blocks(n_blocks: u64, scales: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n_blocks * 34u64)
+    for b in 0..n_blocks {
+        let bits = scales[b % scales.len()]
+        out.push((bits & 0x00ffu16).to_u8())
+        out.push((bits >> 8u16).to_u8())
+        for i in 0..32u64 {
+            out.push(((i.to_i32() - 16i32).to_i8()).to_u8())
+        }
+    }
+    out
+}
+
+test "the NVRTC dequant kernel compiles and matches the host conversion bit for bit" {
+    provide { cuda.Sys, cuda.Live } {
+        // 1.0, -1.0, 0.5 and a subnormal-ish 0.125: the four paths through h2f.
+        let scales: [u16; 4] = [0x3c00u16, 0xbc00u16, 0x3800u16, 0x3000u16]
+        let n_blocks = 4u64
+        let raw = q8_blocks(n_blocks, scales)
+        assert raw.len() == n_blocks * 34u64
+
+        let expect = dequant_q8_0(raw)
+        assert expect.len() == n_blocks * 32u64
+
+        let dev_src = cuda.Gpu.alloc(n_blocks * 34u64)?
+        let dev_dst = cuda.Gpu.alloc(n_blocks * 128u64)?
+        let got = zeros(n_blocks * 32u64)
+        let failed: Option<cuda.Error> = .None
+        try {
+            cuda.Gpu.upload_bytes(dev_src, raw)?
+            cuda.Gpu.dequant_q8_0(dev_dst, 0u64, dev_src, 0u64, n_blocks)?
+            cuda.Gpu.download(dev_dst, mut got.view_of_mut())?
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+        let released_src = try_release(dev_src)
+        let released_dst = try_release(dev_dst)
+        if failed is .Some(reason) { fail reason }
+        if released_src is .Some(reason) { fail reason }
+        if released_dst is .Some(reason) { fail reason }
+
+        // Bit for bit, not `<= tolerance`: the point of the kernel is that the device path does the
+        // same arithmetic as the host, so a parity argument never has to cover dequantisation.
+        for i in 0..got.len() {
+            assert got[i].to_bits() == expect[i].to_bits()
+        }
+    }
+}
+
+test "the fused Q8 GEMV matches dequantise-then-multiply" {
+    provide { cuda.Sys, cuda.Live } {
+        // The fused kernel sums in a different order from cuBLAS and reads the blocks a lane at a
+        // time, so both the indexing and the arithmetic need an oracle. The oracle dequantises on the
+        // host with the code the bit-exactness test pins to the kernel, then multiplies in f32.
+        let rows = 24u64
+        let cols = 1024u64
+        let bpr = cols / 32u64
+        // 1.0, -0.5 and 0.25, so a wrong scale index cannot hide behind equal scalings.
+        let scales: [u16; 3] = [0x3c00u16, 0xb800u16, 0x3400u16]
+        let raw: Vec<u8> = Vec.with_capacity(rows * bpr * 34u64)
+        for b in 0..rows * bpr {
+            let bits = scales[b % 3u64]
+            raw.push((bits & 0x00ffu16).to_u8())
+            raw.push((bits >> 8u16).to_u8())
+            for i in 0..32u64 {
+                // Varied per block and per element: a uniform block would pass a kernel that
+                // multiplied the wrong row by the right vector.
+                let v = ((b * 7u64 + i * 5u64) % 51u64).to_i32() - 25i32
+                raw.push(v.to_i8().to_u8())
+            }
+        }
+
+        let x = zeros(cols)
+        for i in 0..cols { x[i] = (i % 19u64).to_f32() * 0.0625f32 - 0.5f32 }
+
+        let w = dequant_q8_0(raw)
+        assert w.len() == rows * cols
+        let expect = zeros(rows)
+        let mags = zeros(rows)
+        for r in 0..rows {
+            let acc: f32 = 0.0f32
+            let mag: f32 = 0.0f32
+            for c in 0..cols {
+                let term = w[r * cols + c] * x[c]
+                acc = acc + term
+                mag = mag + term.abs()
+            }
+            expect[r] = acc
+            mags[r] = mag
+        }
+
+        let dev_w = cuda.Gpu.alloc(raw.len())?
+        let dev_x = cuda.Gpu.alloc(cols * 4u64)?
+        let dev_y = cuda.Gpu.alloc(rows * 4u64)?
+        let got = zeros(rows)
+        let failed: Option<cuda.Error> = .None
+        try {
+            cuda.Gpu.upload_bytes(dev_w, raw)?
+            cuda.Gpu.upload_at(dev_x, 0u64, x)?
+            cuda.Gpu.gemv_q8(dev_y, dev_w, dev_x, rows, cols)?
+            cuda.Gpu.download(dev_y, mut got.view_of_mut())?
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+        cuda.Gpu.sync()?
+        let released_w = try_release(dev_w)
+        let released_x = try_release(dev_x)
+        let released_y = try_release(dev_y)
+        if failed is .Some(reason) { fail reason }
+        if released_w is .Some(reason) { fail reason }
+        if released_x is .Some(reason) { fail reason }
+        if released_y is .Some(reason) { fail reason }
+
+        // Relative to the sum of absolute terms, not to the result: with values that cancel, the
+        // answer can be near zero while every term is in the thousands, and dividing by it would
+        // demand impossible accuracy.
+        for r in 0..rows {
+            let tolerance = 2.0e-6f32 * mags[r] + 1.0e-3f32
+            assert (got[r] - expect[r]).abs() <= tolerance
+        }
+    }
+}
+
+test "the NVRTC kernel is compiled for the device it is running on" {
+    provide { cuda.Sys, cuda.Live } {
+        // 12.0 on the RTX 5090 and 12.1 on the DGX Spark's GB10, and a cubin does not cross between
+        // them, so the target is discovered at runtime rather than hardcoded. A hardcoded arch would
+        // still yield a working kernel on whichever machine it named, which is why this compares the
+        // two strings instead of trusting that compilation succeeded.
+        assert cuda.Gpu.arch_targets_device()?
+    }
+}
+
+test "the dequant kernel refuses sizes that do not match its block count" {
+    provide { cuda.Sys, cuda.Live } {
+        let n_blocks = 2u64
+        let raw = q8_blocks(n_blocks, [0x3c00u16])
+        let dev_src = cuda.Gpu.alloc(n_blocks * 34u64)?
+        let dev_dst = cuda.Gpu.alloc(n_blocks * 128u64)?
+        cuda.Gpu.upload_bytes(dev_src, raw)?
+        let refused = try {
+            // One block more than either allocation holds: a kernel launched on this would read and
+            // write past both buffers.
+            cuda.Gpu.dequant_q8_0(dev_dst, 0u64, dev_src, 0u64, n_blocks + 1u64)?
+            false
+        } catch {
+            cuda.Error.SizeMismatch { .. } => true,
+            _ => ?,
+        }
+        cuda.Gpu.release(dev_src)?
+        cuda.Gpu.release(dev_dst)?
+        assert refused
+    }
+}
