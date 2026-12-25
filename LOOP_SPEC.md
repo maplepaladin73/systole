@@ -93,17 +93,43 @@ With `passes = 2`:
 `save_mprev`, and at `i+1 < CL && has_mixer(layer+1)`. That is a hint about where the workspace lives between
 steps, not about the arithmetic.
 
-## Two questions this does not settle
+## The two hook points, answered (`src/models/museglimmer/session_forward.cpp`)
 
-Recorded rather than guessed, because a wrong answer here produces plausible logits instead of an error:
+The forward settles both questions I had left open, and one of the answers matters for our engine's
+prefetching.
 
-1. **What exactly `M` is.** `save_mprev` is set on the visit at `l == core_le - 1` in pass 0. Whether the
-   workspace is the input to that last core layer or the stream after it is decided in `adapter.cpp`, which
-   I have not read. `s_hat` and the mixer both consume `M`, so this is load-bearing.
-2. **How `R` re-enters the model.** The entry visit produces a workspace, but how far into core step i = 0
-   it replaces the residual stream — before the attention norm, after it, before the MLP — is likewise in
-   `adapter.cpp`.
+**What `M` is.** `R` *after* the core's last visit of every pass but the last — the code comments it in those
+words. `save_mprev` fires after `ffn_end`, so `M` is the post-layer residual leaving core step 15 of pass 0,
+not the residual entering it. The anchor is the opposite case: `save_anchor` copies `x.x` at the top of the
+visit, so `A` is the residual **entering** core step 0.
 
-Both are answered by reading `src/model/loop/adapter.cpp`. Until then the adapter can be written for the
-per-projection LoRA (question-free) and the arithmetic of entry/mixer (question-free), leaving only their two
-hook points open.
+**How the workspace re-enters.** The entry and the mixer both write **straight into the residual stream**
+(`loop_entry_rows(entry, R_anchor, R_mprev, x.x, ...)`), and then, if either fired, the layer's attention norm
+is recomputed on the new stream:
+
+```
+if (entry || mixer) { entry_into(x.x); mixer_into(x.x); norm_pack(x.x, attn_norm, ...); }
+```
+
+So the workspace replaces the residual *before* the layer's attention norm, and the norm must be redone
+because its input changed. The mixer fires at the **start** of its own visit, before that layer computes, with
+`M` still the pass-0 stream.
+
+The ordering inside one visit is therefore: save anchor (if pass 0, first core layer), then entry and/or
+mixer into `x.x`, then re-norm, then the layer with its LoRA deltas, then save `M` (if last core layer, and
+not the last pass).
+
+**Why this is a trap for us.** `glimmer_forward.blood` prefetches every layer's norm weights once and norms
+the activation on the card. The loop breaks that assumption: at four of the sixteen core steps of pass 1 the
+activation changes after the schedule would normally have normed it. Any implementation that norms the stream
+once per visit must run the entry and mixer **first** and re-norm afterwards, or it will compute the whole
+layer on a stale normalised activation and still produce perfectly plausible logits.
+
+## What is now writable without further reading
+
+- per-projection LoRA, all sixteen tables, all seven projections: the formula is exact and needs no hook
+- the entry and mixer arithmetic, on full-width fp32 rows
+- their placement: into `x.x` before the attention norm, with a re-norm after
+
+Left: nothing on the arithmetic; only the wiring into our forward, and reading `kernels.cu` for the exact
+`loop_entry_rows`/`loop_mixer_rows` epilogue if our results disagree with basalt's.
