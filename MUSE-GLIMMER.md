@@ -99,13 +99,33 @@ out = v * inv * w                   # w = 1 + w_bf16 for a centred norm, w = 1 f
 Basalt spells the centred add as `x + y*inv*w` with an FMA and the norm's multiply separately
 (`add_norm_kernel`), so a match within 1e-6 relative is the right expectation rather than bit equality.
 
+## The reading predicts
+
+Run over the real weights, this document predicts for `The capital of France is`:
+
+```
+top 1  ' Paris'   18.48
+top 2  ' London'  15.15
+top 3  ' ________' 15.06      (the padded tail of the vocabulary, which is what a 202048-of-202112
+top 4  ' $\'      15.00       vocabulary with four-bit weights leaves behind)
+logits rms 5.54, absmax 18.48 of a softcap at 20
+```
+
+That single fact settles every detail that could not be read off the metadata: the qgkv row order, the
+weightless QK norm and the query scale being divided by `sqrt(128)`, the sandwich post-norms with their
+smaller epsilon, the sigmoid gate, the `1 + w` centred norms, the embedding row's norm, and the softcap's
+association. A wrong row order or a wrong scale gives incoherent predictions with a flat or saturated
+distribution; this gives Paris.
+
+216.6 ms a token is not a speed claim: it is numpy on one CPU, and it exists to be an oracle.
+
 ## What is still open, and how it gets settled
 
 These are ours to settle, by measurement against observed output rather than by reading anyone's code:
 
 - **The sliding window's boundary.** `pos - 2048 + 1` (2048 keys including the current one) is the reading
-  that makes a ring of 2048 well formed; a fencepost error here would show up only at position 2048 and
-  beyond, which is why the fixture below spans it.
+  that makes a ring of 2048 well formed, and it is **untested until the fixture spans position 2048**: a
+  fencepost error there is invisible in a five-token prompt. This is the next fixture to capture.
 - **RoPE angle precision.** The angle is `pos * base**(-2i/128)`; we compute it directly in f32. A table-based
   implementation differs in the last bits of the angle and nowhere else, so a comparison should tolerate a
   little more here than elsewhere.
