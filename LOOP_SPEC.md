@@ -133,3 +133,36 @@ layer on a stale normalised activation and still produce perfectly plausible log
 
 Left: nothing on the arithmetic; only the wiring into our forward, and reading `kernels.cu` for the exact
 `loop_entry_rows`/`loop_mixer_rows` epilogue if our results disagree with basalt's.
+
+## Measured: the fold works, and the loop is nearly an identity
+
+`prototype/tools/fold_loop_ckpt.py` does the reader's fold in numpy and checks it against the formula
+modules.py trains with. Folding the gate and `alpha/rank` into `B` reproduces the unfolded
+`B((1+pd+rd)(A x)) * alpha/rank` to **3.7e-9** across nine sampled tables, so the 448 LoRA tensors reduce to
+112 pairs of ordinary matrices and a plain rank-16 GEMV pair — no new kernel needed for the per-projection part.
+
+The same script measures how strong the trained adapter actually is:
+
+| quantity | value |
+|---|---|
+| `lora_b` mean abs, across all 112 tables | 4.4e-4 (min 3.4e-4, max 6.2e-4) — init was 0 |
+| entry `gs` | in [-0.0171, 0.0164] |
+| entry `gm` | in [-0.0184, 0.0177] |
+| mixer `g` at steps 1, 5, 9, 13 | within +/-0.017 |
+| mixer `dk` at the same steps | within +/-0.014 |
+
+Order 0.2% of the base output: a rank-16 delta of ~3.5e-3 against base rows of order 1. So at 900 steps the
+loop has barely moved off its zero-init identity.
+
+**This is a testing problem, not just a note.** With deltas at 0.2%, a wiring error — entry applied after the
+norm instead of before, a mixer firing on the wrong step, the gate folded in output space — produces a
+difference far below fp32 noise in the logits, so a "matches basalt" test passes while the implementation is
+wrong. The correctness harness must therefore be run twice:
+
+1. **Faithful**: the real gates, checked against basalt or a numpy oracle on one prompt. Expect agreement to
+   ~1e-5 in the logits; this catches arithmetic errors.
+2. **Amplified**: the same weights with every gate scaled (e.g. `gs, gm, g, dk, pass_delta, rem_delta` x 100)
+   on both sides, checked the same way. This is what catches placement errors, because a misplaced entry now
+   changes the answer by 20% instead of 0.2%.
+
+Any implementation that only passes (1) has not been tested.
