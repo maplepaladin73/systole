@@ -866,6 +866,53 @@ static const char * BI_KERNEL_SRC =
     "  if (active && lane == 0) {\n"
     "    *(float4 *) (y + (long long) r * 4) = acc;\n"
     "  }\n"
+    "}\n"
+
+    "// The elementwise work of a layer, moved off the host: a norm, the SwiGLU product, and the residual\n"
+    "// add. Each was 6656 or 19968 values a layer on the wrong side of the bus, and measured at 42.5 ms a\n"
+    "// token against the products' 18.8 ms, which is why they are here.\n"
+    "extern \"C\" __global__ void elem_norm(const float * __restrict__ src, const float * __restrict__ w,\n"
+    "                                     float * __restrict__ dst, int n, float eps) {\n"
+    "  // `1 / sqrt(mean(v^2) + eps)`, the epsilon inside the root, then the centred weight.\n"
+    "  __shared__ float red[32];\n"
+    "  const int stride = blockDim.x * gridDim.x;\n"
+    "  float sumsq = 0.0f;\n"
+    "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) sumsq += src[i] * src[i];\n"
+    "  for (int off = 16; off > 0; off >>= 1) sumsq += __shfl_down_sync(0xffffffffu, sumsq, off);\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  if (lane == 0) red[warp] = sumsq;\n"
+    "  __syncthreads();\n"
+    "  __shared__ unsigned count;\n"
+    "  __shared__ float total;\n"
+    "  if (threadIdx.x == 0) {\n"
+    "    float t = 0.0f;\n"
+    "    for (int w2 = 0; w2 < (int) (blockDim.x >> 5); ++w2) t += red[w2];\n"
+    "    total = t;\n"
+    "    count = gridDim.x;\n"
+    "    atomicAdd(&count, 0u);\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const float inv = rsqrtf(total / (float) n + eps);\n"
+    "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
+    "    dst[i] = src[i] * inv * (w == 0 ? 1.0f : w[i]);\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// `silu(g) * u`, the SwiGLU gate, 19968 values a layer.\n"
+    "extern \"C\" __global__ void elem_silu(const float * __restrict__ g, const float * __restrict__ u,\n"
+    "                                     float * __restrict__ dst, int n) {\n"
+    "  const int stride = blockDim.x * gridDim.x;\n"
+    "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
+    "    const float v = g[i];\n"
+    "    dst[i] = (v / (1.0f + __expf(-v))) * u[i];\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// `x += y`, the residual.\n"
+    "extern \"C\" __global__ void elem_add(float * __restrict__ x, const float * __restrict__ y, int n) {\n"
+    "  const int stride = blockDim.x * gridDim.x;\n"
+    "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) x[i] += y[i];\n"
     "}\n";
 
 static int32_t g_kernel_state = 0;   // 0 = not tried, 1 = ready, negative = the failure
@@ -878,6 +925,9 @@ static void * g_kernel_kv_put = 0;
 static void * g_kernel_kv_partial = 0;
 static void * g_kernel_kv_combine = 0;
 static void * g_kernel_gemv_nv4_l4 = 0;
+static void * g_kernel_elem_norm = 0;
+static void * g_kernel_elem_silu = 0;
+static void * g_kernel_elem_add = 0;
 // Which `--gpu-architecture` the kernel was actually compiled for, so a caller can print it and see
 // at a glance whether the seed ran native or through JIT.
 static char g_kernel_arch[32] = {0};
@@ -1034,11 +1084,16 @@ static int32_t bi_kernels_init(void) {
     void * fn_kv_partial = 0;
     void * fn_kv_combine = 0;
     void * fn_gemv_nv4_l4 = 0;
+    void * fn_elem_norm = 0;
+    void * fn_elem_silu = 0;
+    void * fn_elem_add = 0;
     if (cu_fn(&fn, mod, "dequant_q8_0") != 0 || cu_fn(&fn_gemv, mod, "gemv_q8_0") != 0
         || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0 || cu_fn(&fn_read, mod, "read_bench") != 0
         || cu_fn(&fn_kv_put, mod, "kv_put") != 0 || cu_fn(&fn_kv_partial, mod, "kv_attn_partial") != 0
         || cu_fn(&fn_kv_combine, mod, "kv_attn_combine") != 0
-        || cu_fn(&fn_gemv_nv4_l4, mod, "gemv_nvfp4_l4") != 0) {
+        || cu_fn(&fn_gemv_nv4_l4, mod, "gemv_nvfp4_l4") != 0
+        || cu_fn(&fn_elem_norm, mod, "elem_norm") != 0 || cu_fn(&fn_elem_silu, mod, "elem_silu") != 0
+        || cu_fn(&fn_elem_add, mod, "elem_add") != 0) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
         return g_kernel_state;
     }
@@ -1051,6 +1106,9 @@ static int32_t bi_kernels_init(void) {
     g_kernel_kv_partial = fn_kv_partial;
     g_kernel_kv_combine = fn_kv_combine;
     g_kernel_gemv_nv4_l4 = fn_gemv_nv4_l4;
+    g_kernel_elem_norm = fn_elem_norm;
+    g_kernel_elem_silu = fn_elem_silu;
+    g_kernel_elem_add = fn_elem_add;
     g_kernel_state = 1;
     return 0;
 }
@@ -1726,4 +1784,96 @@ int32_t bi_gemv_nvfp4_l4(int64_t dst, int64_t codes, int64_t scales, int64_t x, 
         done = done + chunk;
     }
     return 0;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Elementwise entry points. One block a wave over `n` values; a layer's norm is 6656 values, so a
+// handful of blocks covers it and the launch costs more than the arithmetic.
+// ------------------------------------------------------------------------------------------------
+
+static int32_t bi_launch_elem(void * fn, unsigned blocks, unsigned threads, void ** args) {
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int rc = launch(fn, blocks, 1, 1, threads, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// `dst = src * (1 / sqrt(mean(src^2) + eps)) * w` for the centred norms; `w == 0` for a weightless one.
+int32_t bi_elem_norm(int64_t dst, int64_t src, int64_t w, int64_t n, int64_t eps_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_dst = resolve(dst);
+    bi_slot * s_src = resolve(src);
+    if (s_dst == 0 || s_src == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (n <= 0 || s_src->bytes < (bi_size_t) (n * 4) || s_dst->bytes < (bi_size_t) (n * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t w_addr = 0;
+    if (w != 0) {
+        bi_slot * s_w = resolve(w);
+        if (s_w == 0 || s_w->bytes < (bi_size_t) (n * 4)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        w_addr = s_w->address;
+    }
+    int64_t src_addr = s_src->address;
+    int64_t dst_addr = s_dst->address;
+    int i_n = (int) n;
+    float eps;
+    memcpy(&eps, &eps_bits, sizeof(float));
+    void * args[] = {&src_addr, &w_addr, &dst_addr, &i_n, &eps};
+    // One block: the norm needs the whole vector's sum of squares before it writes anything.
+    return bi_launch_elem(g_kernel_elem_norm, 1u, 1024u, args);
+}
+
+int32_t bi_elem_silu(int64_t dst, int64_t g, int64_t u, int64_t n) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_dst = resolve(dst);
+    bi_slot * s_g = resolve(g);
+    bi_slot * s_u = resolve(u);
+    if (s_dst == 0 || s_g == 0 || s_u == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (n <= 0 || s_g->bytes < (bi_size_t) (n * 4) || s_u->bytes < (bi_size_t) (n * 4)
+        || s_dst->bytes < (bi_size_t) (n * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t dst_addr = s_dst->address;
+    int64_t g_addr = s_g->address;
+    int64_t u_addr = s_u->address;
+    int i_n = (int) n;
+    void * args[] = {&g_addr, &u_addr, &dst_addr, &i_n};
+    return bi_launch_elem(g_kernel_elem_silu, 64u, 256u, args);
+}
+
+int32_t bi_elem_add(int64_t x, int64_t y, int64_t n) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_x = resolve(x);
+    bi_slot * s_y = resolve(y);
+    if (s_x == 0 || s_y == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (n <= 0 || s_x->bytes < (bi_size_t) (n * 4) || s_y->bytes < (bi_size_t) (n * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t x_addr = s_x->address;
+    int64_t y_addr = s_y->address;
+    int i_n = (int) n;
+    void * args[] = {&x_addr, &y_addr, &i_n};
+    return bi_launch_elem(g_kernel_elem_add, 32u, 256u, args);
 }

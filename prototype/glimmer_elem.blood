@@ -1,0 +1,104 @@
+/// The layer's elementwise arithmetic on the card, where it costs microseconds instead of milliseconds.
+///
+/// Measured on the five-token parity run, before this: 18.8 ms a token inside the products and 42.5 ms
+/// outside them, and the outside half was four norms of 6656 values, the SwiGLU product of 19968 and two
+/// residual adds, per layer, on one core in Blood. Moving them here is the difference between 16 tokens
+/// a second and something near the weights floor.
+namespace glimmer
+
+test "the card's norms, gate and residual match the host's" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host, libm.Sys, libm.Live } {
+        let n = 6656u64
+        let ff = 19968u64
+
+        let x: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n {
+            let v = ((i * 37u64 + 11u64) % 97u64).to_f32() - 48.0f32
+            x.push(v * 0.03125f32)
+        }
+        let w: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n {
+            w.push(1.0f32 + (((i * 13u64) % 29u64).to_f32() - 14.0f32) * 0.0625f32)
+        }
+
+        let dev_x = cuda.Gpu.alloc(n * 4u64)?
+        let dev_w = cuda.Gpu.alloc(n * 4u64)?
+        let dev_out = cuda.Gpu.alloc(n * 4u64)?
+        cuda.Gpu.upload(dev_x, x.view_of())?
+        cuda.Gpu.upload(dev_w, w.view_of())?
+
+        // The centred norm, against the host implementation the parity run already pins to numpy.
+        cuda.Gpu.elem_norm(dev_out, dev_x, dev_w, n, RMS_EPS)?
+        let got = blood_inference.zeros(n)
+        cuda.Gpu.download(dev_out, mut got.view_of_mut())?
+        let want = rms_centered(x.view_of(), w.view_of(), RMS_EPS)
+        let worst: f32 = 0.0f32
+        for i in 0..n {
+            let diff = (got[i] - want[i]).abs()
+            if diff > worst {
+                worst = diff
+            }
+        }
+        std.sys.Stdio.write_out("  centred norm: worst ${worst} of ${n}\\n")?
+        assert worst < 1.0e-5f32
+
+        // The weightless norm, which is what the embedding row and every query and key head get.
+        cuda.Gpu.elem_norm(dev_out, dev_x, cuda.Buffer { handle: 0u64, bytes: 0u64 }, n, RMS_EPS)?
+        cuda.Gpu.download(dev_out, mut got.view_of_mut())?
+        let plain = rms_weightless(x.view_of(), RMS_EPS)
+        let worst_plain: f32 = 0.0f32
+        for i in 0..n {
+            let diff = (got[i] - plain[i]).abs()
+            if diff > worst_plain {
+                worst_plain = diff
+            }
+        }
+        std.sys.Stdio.write_out("  weightless norm: worst ${worst_plain}\\n")?
+        assert worst_plain < 1.0e-5f32
+
+        // The SwiGLU gate over the ffn's width.
+        let g: Vec<f32> = Vec.with_capacity(ff)
+        let u: Vec<f32> = Vec.with_capacity(ff)
+        for i in 0..ff {
+            g.push((((i * 7u64) % 53u64).to_f32() - 26.0f32) * 0.25f32)
+            u.push((((i * 11u64) % 41u64).to_f32() - 20.0f32) * 0.125f32)
+        }
+        let dev_g = cuda.Gpu.alloc(ff * 4u64)?
+        let dev_u = cuda.Gpu.alloc(ff * 4u64)?
+        let dev_s = cuda.Gpu.alloc(ff * 4u64)?
+        cuda.Gpu.upload(dev_g, g.view_of())?
+        cuda.Gpu.upload(dev_u, u.view_of())?
+        cuda.Gpu.elem_silu(dev_s, dev_g, dev_u, ff)?
+        let s = blood_inference.zeros(ff)
+        cuda.Gpu.download(dev_s, mut s.view_of_mut())?
+        let worst_silu: f32 = 0.0f32
+        for i in 0..ff {
+            let host = silu(g[i]) * u[i]
+            let diff = (s[i] - host).abs()
+            if diff > worst_silu {
+                worst_silu = diff
+            }
+        }
+        std.sys.Stdio.write_out("  silu gate: worst ${worst_silu} of ${ff}\\n")?
+        assert worst_silu < 1.0e-4f32
+
+        // The residual.
+        let y: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n {
+            y.push((i % 7u64).to_f32())
+        }
+        let dev_y = cuda.Gpu.alloc(n * 4u64)?
+        cuda.Gpu.upload(dev_y, y.view_of())?
+        cuda.Gpu.elem_add(dev_x, dev_y, n)?
+        cuda.Gpu.download(dev_x, mut got.view_of_mut())?
+        let worst_add: f32 = 0.0f32
+        for i in 0..n {
+            let diff = (got[i] - (x[i] + y[i])).abs()
+            if diff > worst_add {
+                worst_add = diff
+            }
+        }
+        std.sys.Stdio.write_out("  residual: worst ${worst_add}\\n")?
+        assert worst_add < 1.0e-6f32
+    }
+}

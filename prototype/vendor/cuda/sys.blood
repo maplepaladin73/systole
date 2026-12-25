@@ -94,6 +94,15 @@ pub extern service Sys {
     /// Downloads `elems` floats from `src` at `src_elem` into `dst` at `dst_elem`.
     priv fn bi_copy_d2h_at(@ptr mut dst: [f32], dst_elem: i64, src: i64, src_elem: i64, elems: i64) -> i32 = "bi_copy_d2h_at";
 
+    /// `dst = src * (1/sqrt(mean(src^2) + eps)) * w`, `w` zero for a weightless norm.
+    priv fn bi_elem_norm(dst: i64, src: i64, w: i64, n: i64, eps_bits: i64) -> i32 = "bi_elem_norm";
+
+    /// `dst = silu(g) * u`, the SwiGLU gate.
+    priv fn bi_elem_silu(dst: i64, g: i64, u: i64, n: i64) -> i32 = "bi_elem_silu";
+
+    /// `x += y`, the residual.
+    priv fn bi_elem_add(x: i64, y: i64, n: i64) -> i32 = "bi_elem_add";
+
     /// Four lanes through one pass of the same weights: `x` and the destination are interleaved by lane.
     priv fn bi_gemv_nvfp4_l4(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64, ts_bits: i64) -> i32 = "bi_gemv_nvfp4_l4";
 
