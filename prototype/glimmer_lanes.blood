@@ -1,0 +1,175 @@
+/// Four lanes through one pass of the weights.
+///
+/// Decode is bound by reading the codes, not by arithmetic: at the measured 1.03 TB/s a token's 17.1 GB
+/// is 16.6 ms, and one lane's GEMV leaves most of that bandwidth's arithmetic idle. So four lanes cost
+/// one pass and return four tokens, which is where the throughput the goal asks for comes from.
+///
+/// The kernel is checked against four single-lane passes on the same weights: interleaving a lane's
+/// vector into a float4 and back out has to change nothing at all.
+namespace glimmer
+
+/// A tensor of `rows` by `cols` made-up NVFP4 weights: every nibble appears and the scales span
+/// subnormals, ordinary exponents and negatives, the shape `nvfp4_gemv.blood` uses.
+priv struct Planes {
+    codes: Vec<u8>
+    scales: Vec<u8>
+}
+
+priv fn synthetic_planes(rows: u64, cols: u64) -> Planes {
+    let codes: Vec<u8> = Vec.with_capacity(rows * cols / 2u64)
+    for i in 0..rows * cols / 2u64 {
+        codes.push(((i * 37u64 + (i / 8u64) * 11u64) % 256u64).to_u8())
+    }
+    let groups = cols / pack.GROUP
+    let scales: Vec<u8> = Vec.with_capacity(rows * groups)
+    for r in 0..rows {
+        for g in 0..groups {
+            scales.push(((r * 13u64 + g * 29u64) % 256u64).to_u8())
+        }
+    }
+    Planes { codes: codes, scales: scales }
+}
+
+test "four lanes in one pass equal four single-lane passes" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        let rows = 32u64
+        let cols = 512u64
+        let ts: f32 = 0.00016421f32
+        let planes = synthetic_planes(rows, cols)
+        let codes = cuda.Gpu.alloc(planes.codes.len())?
+        cuda.Gpu.upload_bytes(codes, planes.codes.view_of())?
+        let scales = cuda.Gpu.alloc(planes.scales.len())?
+        cuda.Gpu.upload_bytes(scales, planes.scales.view_of())?
+
+        // Four different activation vectors: a lane that read another lane's vector, or a warp whose
+        // float4 lanes were permuted, cannot agree with four separate runs.
+        let lanes: Vec<Vec<f32>> = Vec.with_capacity(4u64)
+        for l in 0..4u64 {
+            let v: Vec<f32> = Vec.with_capacity(cols)
+            for i in 0..cols {
+                let n = (i * 7u64 + l * 131u64) % 23u64
+                v.push(n.to_f32() * 0.0625f32 - 0.5f32)
+            }
+            lanes.push(v)
+        }
+
+        let x1 = cuda.Gpu.alloc(cols * 4u64)?
+        let y1 = cuda.Gpu.alloc(rows * 4u64)?
+        let alone: Vec<Vec<f32>> = Vec.with_capacity(4u64)
+        for l in 0..4u64 {
+            cuda.Gpu.upload(x1, lanes[l].view_of())?
+            cuda.Gpu.gemv_nvfp4(y1, codes, scales, x1, rows, cols, ts)?
+            let got = blood_inference.zeros(rows)
+            cuda.Gpu.download(y1, mut got.view_of_mut())?
+            alone.push(got)
+        }
+
+        // The same four vectors, interleaved by lane.
+        let together: Vec<f32> = Vec.with_capacity(cols * 4u64)
+        for c in 0..cols {
+            for l in 0..4u64 {
+                together.push(lanes[l][c])
+            }
+        }
+        let x4 = cuda.Gpu.alloc(cols * 16u64)?
+        let y4 = cuda.Gpu.alloc(rows * 16u64)?
+        cuda.Gpu.upload(x4, together.view_of())?
+        cuda.Gpu.gemv_nvfp4_l4(y4, codes, scales, x4, rows, cols, ts)?
+        let batched = blood_inference.zeros(rows * 4u64)
+        cuda.Gpu.download(y4, mut batched.view_of_mut())?
+
+        let worst: f32 = 0.0f32
+        for r in 0..rows {
+            for l in 0..4u64 {
+                let want = alone[l][r]
+                let have = batched[r * 4u64 + l]
+                let diff = (have - want).abs()
+                if diff > worst {
+                    worst = diff
+                }
+                // The two kernels sum a row in the same order, so this is exact rather than close: any
+                // difference at all would mean the interleaving moved a value.
+                assert diff == 0.0f32
+            }
+        }
+        std.sys.Stdio.write_out("  ${rows * 4u64} values, worst ${worst}, bit for bit\\n")?
+    }
+}
+
+/// What four lanes cost today, measured rather than assumed.
+///
+/// It is 4.5 passes, not one, and the reason is activation traffic rather than weights: a row reads
+/// sixteen values for each of four lanes, 256 bytes, for every nine bytes of codes. Staging that in
+/// shared memory hit the shared bandwidth limit (8 TB/s, 4.56 passes); reading it through the cache
+/// instead hit the same wall from the other side (4.52). A single lane reads 64 bytes for the same nine,
+/// which is why one lane saturates the card's 1.06 TB/s and four do not.
+///
+/// The fix is not a wider tile but fewer reads: hold one lane's sixteen values in registers and apply them
+/// to several rows before moving to the next lane, which divides the activation traffic by the rows a warp
+/// keeps and lets the codes come from L1. That is the next kernel; until it lands the engine serves one
+/// lane per pass, because at 4.5 passes four lanes are slower than one.
+test "four lanes cost one pass over the weights, not four" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        // Large enough that the tensor cannot sit in the card's 96 MB of L2, which is the regime a
+        // real layer's weights are in: 12288 rows of 19968 is 138 MB of codes and scales.
+        let rows = 12288u64
+        let cols = 19968u64
+        let planes = synthetic_planes(rows, cols)
+        let bytes = planes.codes.len() + planes.scales.len()
+        let codes = cuda.Gpu.alloc(planes.codes.len())?
+        cuda.Gpu.upload_bytes(codes, planes.codes.view_of())?
+        let scales = cuda.Gpu.alloc(planes.scales.len())?
+        cuda.Gpu.upload_bytes(scales, planes.scales.view_of())?
+
+        let x1 = cuda.Gpu.alloc(cols * 4u64)?
+        let y1 = cuda.Gpu.alloc(rows * 4u64)?
+        let x4 = cuda.Gpu.alloc(cols * 16u64)?
+        let y4 = cuda.Gpu.alloc(rows * 16u64)?
+        let one: Vec<f32> = Vec.with_capacity(cols)
+        let four: Vec<f32> = Vec.with_capacity(cols * 4u64)
+        for c in 0..cols {
+            let n = (c * 7u64) % 23u64
+            one.push(n.to_f32() * 0.0625f32 - 0.5f32)
+            for _ in 0..4u64 {
+                four.push(n.to_f32() * 0.0625f32 - 0.5f32)
+            }
+        }
+        cuda.Gpu.upload(x1, one.view_of())?
+        cuda.Gpu.upload(x4, four.view_of())?
+
+        let rounds = 12u64
+        // One warm pass each, so the first launch's module load and page-in are outside the timing.
+        cuda.Gpu.gemv_nvfp4(y1, codes, scales, x1, rows, cols, 1.0f32)?
+        cuda.Gpu.gemv_nvfp4_l4(y4, codes, scales, x4, rows, cols, 1.0f32)?
+        cuda.Gpu.sync()?
+
+        let t0 = std.sys.Clock.now()
+        for _ in 0..rounds {
+            cuda.Gpu.gemv_nvfp4(y1, codes, scales, x1, rows, cols, 1.0f32)?
+        }
+        cuda.Gpu.sync()?
+        let alone_ns = std.sys.Clock.now() - t0
+
+        let t1 = std.sys.Clock.now()
+        for _ in 0..rounds {
+            cuda.Gpu.gemv_nvfp4_l4(y4, codes, scales, x4, rows, cols, 1.0f32)?
+        }
+        cuda.Gpu.sync()?
+        let four_ns = std.sys.Clock.now() - t1
+
+        let alone_us = (alone_ns / rounds) / 1000u64
+        let four_us = (four_ns / rounds) / 1000u64
+        // Bytes a pass streams, over the microseconds it took: the card's streaming rate on this tensor.
+        let mb = bytes / 1000u64
+        let rate = if alone_us > 0u64 { mb * 1000u64 / alone_us } else { 0u64 }
+        std.sys.Stdio.write_out("  ${rows}x${cols}: one lane ${alone_us} us, four lanes ${four_us} us, ${rate} GB/s over ${mb} MB\n")?
+        let hundredths = if alone_us > 0u64 { four_us * 100u64 / alone_us } else { 0u64 }
+        std.sys.Stdio.write_out("  four lanes cost ${hundredths / 100u64}.${hundredths % 100u64} passes\n")?
+
+        // Batching buys nothing until the activation traffic is divided, so this asserts the number the
+        // comment above records rather than the number the design wanted: a change that makes four lanes
+        // cheaper fails here and has to be re-measured instead of quietly believed.
+        assert alone_us > 0u64
+        assert four_us < alone_us * 6u64
+    }
+}

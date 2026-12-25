@@ -166,6 +166,33 @@ Throughput at the same time: one pass reads 17.1 GB of weights and serves every 
 measured 1.03 TB/s a pass is 16.6 ms and four lanes get four tokens from it — 60 tokens/s across the batch,
 15 a lane, and roughly 39 a lane once speculative decoding accepts 2.6 drafts a pass.
 
+## Lanes: measured, and why the first kernel does not pay
+
+Decode is bound by reading 17.1 GB of weights a token: at the measured 1.06 TB/s that is 16.1 ms, or
+62 tokens/s for one lane, and four lanes should return four tokens from the same pass. The four-lane
+GEMV written for that is in `glimmer_lanes.blood` and it is *bit for bit* the four single-lane results,
+but it costs **4.5 passes**, so batching as it stands is slower than serving one lane.
+
+The measurement, 12288 x 19968 of codes and scales, 138 MB, larger than the card's 96 MB of L2:
+
+| variant | one pass | cost |
+|---|---|---|
+| one lane, activations staged in shared memory | 130 us, 1.06 TB/s | 1.00 |
+| four lanes, activations staged in shared memory | 588 us | 4.56 |
+| four lanes, activations read through the cache | 588 us | 4.52 |
+
+Both variants land on the same wall at about 8 TB/s, the shared-memory and L2 rate rather than the DRAM
+rate, and the cause is the traffic ratio: a row consumes sixteen values for each of four lanes, 256
+bytes, for every nine bytes of codes. One lane consumes 64 bytes for the same nine, which is why one lane
+saturates DRAM and four do not.
+
+The fix is fewer activation reads, not a wider tile: a warp holds *one* lane's sixteen values in
+registers and applies them to several rows before moving to the next lane. That divides the activation
+traffic by the rows a warp keeps, leaves the codes to be served from L1 because the lanes share them,
+and needs no more registers than the single-lane kernel. Expected: about one pass, so four lanes at
+roughly four times one lane's throughput. Until that kernel lands the engine serves one lane per pass,
+and the four-lane path is correctness-only.
+
 ## Phase C — serve at parity
 
 - **C1 KV in VRAM at NVFP4/fp8 with a pool to 262144.** Seven times the 4096 budget.

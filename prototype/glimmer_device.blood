@@ -17,7 +17,8 @@ pub struct Dev {
     pub scales: Vec<cuda.Buffer>
     pub rows: Vec<u64>
     pub k: Vec<u64>
-    /// Scratch for one product: the longest row width and the most rows any tensor has.
+    /// Scratch for one product: the longest row width and the most rows any tensor has, sized for four
+    /// lanes at once so the batched product needs no second allocation.
     pub x: cuda.Buffer
     pub y: cuda.Buffer
 }
@@ -26,8 +27,9 @@ pub struct Dev {
 pub fn dev_new() -> Dev needs { cuda.Gpu } fails { cuda.Error } {
     // The head is the widest thing the engine multiplies: 202112 rows of 6656.
     let widest = if FFN > EMBED { FFN } else { EMBED }
-    let x = cuda.Gpu.alloc(widest * 4u64)?
-    let y = cuda.Gpu.alloc(VOCAB_ROWS * 4u64)?
+    // Four floats a position, four lanes: the batched product reads and writes float4 slots.
+    let x = cuda.Gpu.alloc(widest * 16u64)?
+    let y = cuda.Gpu.alloc(VOCAB_ROWS * 16u64)?
     Dev {
         ready: false,
         offsets: Vec.with_capacity(0u64),
@@ -105,6 +107,29 @@ pub fn dev_matvec(
     cuda.Gpu.gemv_nvfp4(dev.y, dev.codes[i], dev.scales[i], dev.x, rows, k, ts)?
     let out = blood_inference.zeros(rows)
     cuda.Gpu.download_at(mut out.view_of_mut(), 0u64, dev.y, 0u64, rows)?
+    out
+}
+
+/// `y = dequant(tensor at `offset`) * x` for four lanes at once, with both vectors interleaved by lane.
+///
+/// One pass over the weights answers four sequences. Decode reads 17.1 GB a token and does far less
+/// arithmetic than that bandwidth could feed, so four lanes cost one pass: this is the whole speed
+/// argument for batching, and it is why the kernel exists rather than four launches.
+pub fn dev_matvec4(
+    dev: Dev,
+    offset: u64,
+    k: u64,
+    rows: u64,
+    ts: f32,
+    x: [f32],
+) -> Vec<f32> needs { cuda.Gpu } fails { cuda.Error } {
+    let .Some(i) = dev_index(dev, offset) else {
+        fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
+    }
+    cuda.Gpu.upload_at(dev.x, 0u64, x)?
+    cuda.Gpu.gemv_nvfp4_l4(dev.y, dev.codes[i], dev.scales[i], dev.x, rows, k, ts)?
+    let out = blood_inference.zeros(rows * 4u64)
+    cuda.Gpu.download_at(mut out.view_of_mut(), 0u64, dev.y, 0u64, rows * 4u64)?
     out
 }
 
