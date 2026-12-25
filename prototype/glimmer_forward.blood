@@ -1,0 +1,271 @@
+/// Muse Glimmer's forward pass, straight from `MUSE-GLIMMER.md`, on the host first.
+///
+/// The weights are never held: a tensor is walked in 128-row blocks — the pack's own scale-tile height —
+/// and each block is dequantised, multiplied and dropped. That is the same structure the device path
+/// needs, where the block is the unit a kernel reads, so the shape of this code survives the move to the
+/// card and only the multiplication changes.
+///
+/// Everything here is f32 on the host. The parity target is `fixtures/glimmer`, written by
+/// `tools/glimmer_ref.py` from the same document: for `The capital of France is` the last position's
+/// logits peak at token 13796, `' Paris'`.
+namespace glimmer
+
+/// Rows a streamed block holds. The pack tiles scales in 128-row blocks, so this is the natural unit and
+/// no smaller read would need a partial tile.
+pub const BLOCK_ROWS: u64 = 128
+
+/// `tok_embd`'s row `r`, dequantised: `k` values.
+priv fn row_nvfp4(
+    p: pack.Pack,
+    g: pack.Section,
+    offset: u64,
+    k: u64,
+    rows: u64,
+    r: u64,
+    ts: f32,
+) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, pack.Status, pack.ShapeError } {
+    let g_blocks = k / pack.GROUP / pack.TILE_GROUPS
+    let codes_bytes = rows * (k / 2u64)
+    let codes = p.read_part(g, offset + r * (k / 2u64), k / 2u64)?
+    let block_at = offset + codes_bytes + r / BLOCK_ROWS * (g_blocks * pack.TILE_BYTES)
+    let tiled = p.read_part(g, block_at, g_blocks * pack.TILE_BYTES)?
+    let untiled = pack.untile(tiled, BLOCK_ROWS, k / pack.GROUP)?
+    let groups = k / pack.GROUP
+    let base = (r % BLOCK_ROWS) * groups
+    pack.dequant(codes, untiled[base..base + groups], k, 1u64, ts)?
+}
+
+/// One norm weight, BF16 as stored and centred: the factor is `1 + w`.
+priv fn load_norm(
+    p: pack.Pack,
+    g: pack.Section,
+    offset: u64,
+    n: u64,
+) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, pack.Status } {
+    let raw = p.read_part(g, offset, n * 2u64)?
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let bits = (raw[i * 2u64 + 1u64].to_u32() << 16u32) | (raw[i * 2u64].to_u32() << 8u32)
+        out.push(1.0f32 + std.f32.from_bits(bits))
+    }
+    out
+}
+
+/// `y = dequant(tensor) * x`, walking the tensor a 128-row block at a time.
+///
+/// `offset` is the tensor's start inside the `gguf` section, `k` its row width and `rows` its height; the
+/// block scales are read from the tile that block of rows owns, so the read of the plane follows the read
+/// of the codes rather than duplicating it.
+pub fn matvec_nvfp4(
+    p: pack.Pack,
+    g: pack.Section,
+    offset: u64,
+    k: u64,
+    rows: u64,
+    ts: f32,
+    x: [f32],
+) -> Vec<f32>
+    needs { std.sys.Fs, blas.Blas }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error } {
+    let out = blood_inference.zeros(rows)
+    let g_blocks = k / pack.GROUP / pack.TILE_GROUPS
+    let codes_bytes = rows * (k / 2u64)
+    let r0: u64 = 0u64
+    while r0 < rows {
+        let n = if rows - r0 < BLOCK_ROWS { rows - r0 } else { BLOCK_ROWS }
+        let codes = p.read_part(g, offset + r0 * (k / 2u64), n * (k / 2u64))?
+        let block_at = offset + codes_bytes + r0 / BLOCK_ROWS * (g_blocks * pack.TILE_BYTES)
+        let tiled = p.read_part(g, block_at, g_blocks * pack.TILE_BYTES)?
+        let scales = pack.untile(tiled, BLOCK_ROWS, k / pack.GROUP)?
+        let w = pack.dequant(codes, scales, k, n, ts)?
+        let y = blood_inference.matvec(w, n, k, x)?
+        for i in 0..n {
+            out[r0 + i] = y[i]
+        }
+        r0 = r0 + n
+    }
+    out
+}
+
+/// Rotate-half every head in `buf`, in place, `heads` heads of `HEAD_DIM` each.
+///
+/// The head is copied in and out rather than rotated through a slice of the buffer: a mutable window into a
+/// `Vec` is not something this language grants, and a head is 128 floats.
+priv fn rotate_heads(mut buf: [f32], heads: u64, pos: u64, freqs: [f32]) needs { libm.Math } {
+    for h in 0..heads {
+        let head: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+        for d in 0..HEAD_DIM {
+            head.push(buf[h * HEAD_DIM + d])
+        }
+        rope_rotate(mut head.view_of_mut(), pos, freqs)
+        for d in 0..HEAD_DIM {
+            buf[h * HEAD_DIM + d] = head[d]
+        }
+    }
+}
+
+/// One layer's keys and values, in the order they were appended: `[positions][nkv * hd]`.
+///
+/// The window layers only ever read the last `WINDOW` of them, so a ring is all they need; this keeps the
+/// whole history because a five-token parity run does not care, and `ROADMAP.md`'s A1 is where the rings
+/// land.
+pub struct Cache {
+    pub k: Vec<Vec<f32>>
+    pub v: Vec<Vec<f32>>
+    pub positions: u64
+}
+
+pub fn cache_new() -> Cache {
+    let k: Vec<Vec<f32>> = Vec.with_capacity(N_LAYER)
+    let v: Vec<Vec<f32>> = Vec.with_capacity(N_LAYER)
+    for _ in 0..N_LAYER {
+        k.push(Vec.with_capacity(0u64))
+        v.push(Vec.with_capacity(0u64))
+    }
+    Cache { k: k, v: v, positions: 0u64 }
+}
+
+/// The logits of the last position after running `tokens` through the model.
+pub fn forward(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    tokens: [u32],
+) -> Vec<f32>
+    needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError } {
+    if tokens.len() == 0u64 {
+        fail LoadError.NoTokens
+    }
+    let freqs = rope_inv_freq(HEAD_DIM, ROPE_BASE)
+    let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
+    let qd = Q_ROWS
+    let kd = KV_ROWS
+    let cache = cache_new()
+    let logits = blood_inference.zeros(VOCAB_ROWS)
+
+    for t in 0..tokens.len() {
+        let tok = tokens[t].to_u64()
+        // an embedding row, dequantised on its own rather than through a 202112-row projection
+        let x = row_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS, tok,
+            global_scale(G_TOKEN_EMBD))?
+        x = rms_weightless(x, RMS_EPS)
+
+        for l in 0..N_LAYER {
+            let an = load_norm(p, g, layer_offset(l, F_ATTN_NORM), EMBED)?
+            let a = rms_centered(x, an, RMS_EPS)
+            let qg = product_layer(dev, p, g, l, F_ATTN_QGKV, a)?
+
+            // q | gate | k | v, and the queries normed per head and scaled
+            let q: Vec<f32> = Vec.with_capacity(qd)
+            for h in 0..N_HEAD {
+                let head = rms_weightless(qg[h * HEAD_DIM..(h + 1u64) * HEAD_DIM], RMS_EPS)
+                for d in 0..HEAD_DIM {
+                    q.push(head[d] * q_scale)
+                }
+            }
+            let key_new: Vec<f32> = Vec.with_capacity(kd)
+            for h in 0..N_HEAD_KV {
+                let base = 2u64 * qd + h * HEAD_DIM
+                let head = rms_weightless(qg[base..base + HEAD_DIM], RMS_EPS)
+                for d in 0..HEAD_DIM {
+                    key_new.push(head[d])
+                }
+            }
+            let val_new: Vec<f32> = Vec.with_capacity(kd)
+            for i in 0..kd {
+                val_new.push(qg[2u64 * qd + kd + i])
+            }
+
+            if is_window(l) {
+                // Only the window layers rotate: the global ones attend every position with no positions.
+                rotate_heads(mut q.view_of_mut(), N_HEAD, t, freqs)
+                rotate_heads(mut key_new.view_of_mut(), N_HEAD_KV, t, freqs)
+            }
+            for i in 0..kd {
+                cache.k[l].push(key_new[i])
+                cache.v[l].push(val_new[i])
+            }
+
+            // attention: the last WINDOW positions of a window layer, every position of a global one
+            let seen = t + 1u64
+            let lo = if is_window(l) && seen > WINDOW { seen - WINDOW } else { 0u64 }
+            let attn: Vec<f32> = Vec.with_capacity(qd)
+            let per_kv = N_HEAD / N_HEAD_KV
+            for h in 0..N_HEAD {
+                let kvh = h / per_kv
+                let scores: Vec<f32> = Vec.with_capacity(seen - lo)
+                for j in lo..seen {
+                    let at = j * kd + kvh * HEAD_DIM
+                    let dot: f32 = 0.0f32
+                    for d in 0..HEAD_DIM {
+                        dot = dot + q[h * HEAD_DIM + d] * cache.k[l][at + d]
+                    }
+                    scores.push(dot)
+                }
+                softmax(mut scores.view_of_mut())
+                for d in 0..HEAD_DIM {
+                    let acc: f32 = 0.0f32
+                    for j in lo..seen {
+                        acc = acc + scores[j - lo] * cache.v[l][j * kd + kvh * HEAD_DIM + d]
+                    }
+                    attn.push(acc)
+                }
+            }
+            // the per-channel sigmoid gate, then the output projection
+            for i in 0..qd {
+                attn[i] = attn[i] * sigmoid(qg[qd + i])
+            }
+            let o = product_layer(dev, p, g, l, F_ATTN_OUTPUT, attn)?
+            let pan = load_norm(p, g, layer_offset(l, F_POST_ATTENTION_NORM), EMBED)?
+            let add_attn = rms_centered(o, pan, POST_EPS)
+            for i in 0..EMBED {
+                x[i] = x[i] + add_attn[i]
+            }
+
+            let fnorm = load_norm(p, g, layer_offset(l, F_FFN_NORM), EMBED)?
+            let m = rms_centered(x, fnorm, RMS_EPS)
+            let gu = product_layer(dev, p, g, l, F_FFN_GATE, m)?
+            let uu = product_layer(dev, p, g, l, F_FFN_UP, m)?
+            let s: Vec<f32> = Vec.with_capacity(FFN)
+            for i in 0..FFN {
+                s.push(silu(gu[i]) * uu[i])
+            }
+            let mlp = product_layer(dev, p, g, l, F_FFN_DOWN, s)?
+            let pfn = load_norm(p, g, layer_offset(l, F_POST_FFW_NORM), EMBED)?
+            let add = rms_centered(mlp, pfn, POST_EPS)
+            for i in 0..EMBED {
+                x[i] = x[i] + add[i]
+            }
+        }
+        cache.positions = t + 1u64
+
+        // the head, only for the position whose logits are wanted
+        if t + 1u64 == tokens.len() {
+            let on = load_norm(p, g, global_offset(G_OUTPUT_NORM), EMBED)?
+            let xn = rms_centered(x, on, RMS_EPS)
+            let hraw = product_global(dev, p, g, G_OUTPUT, xn)?
+            for i in 0..VOCAB_ROWS {
+                logits[i] = softcap(hraw[i], OUT_MULT, LOGIT_CAP)
+            }
+        }
+    }
+    logits
+}
+
+/// The index of the largest logit: greedy decoding, which is what a parity run compares.
+pub fn argmax(v: [f32]) -> u64 {
+    let best: u64 = 0u64
+    for i in 0..v.len() {
+        if v[i] > v[best] {
+            best = i
+        }
+    }
+    best
+}
+
+/// Things that can stop a forward pass before it starts.
+@derive(Copy)
+pub enum LoadError {
+    NoTokens,
+}
