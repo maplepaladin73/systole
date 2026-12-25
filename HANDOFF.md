@@ -658,3 +658,20 @@ pack `$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt`, tests
 -k <substring> --show-output`. `basalt` is stopped and its restart script is `$HOME/restart-basalt.sh`
 -- do not restart it without asking the owner. The shim now prints NVRTC's own log on a kernel that will not
 compile, which is how a stray brace was found in one run rather than an hour.
+
+## The loop adapter, read from the checkpoint rather than guessed
+
+`$HOME/loop-glimmer/train/stageB/ckpt_900.safetensors` holds 494 tensors, all F32, no metadata:
+a rank-16 LoRA adaptor on every projection, for 16 core steps, plus an entry workspace.
+
+- core steps: 16 (indices 0..15)
+- projections a step adapts: mlp.lora_a, mlp.lora_b, mlp.pass_delta, mlp.rem_delta, self_attn.lora_a, self_attn.lora_b, self_attn.pass_delta, self_attn.rem_delta
+- per projection: `lora_a` [16, in], `lora_b` [out, 16], `pass_delta` [1, 16], `rem_delta` [1, 16]
+- entry workspace (workspace_entry): `g_mix_base`/`g_mix_pass`/`g_mix_rem`, `g_state_base`/`g_state_pass`/`g_state_rem`,
+  each 6656 wide, and `norm_a`/`norm_s` weights of 6656. So the entry is a norm, then a gate mixing a base
+  and a state vector, and every projection's delta is gated by a per-step, per-pass vector.
+
+That is the shape the adapter has to read: `delta = lora_b @ (lora_a @ x)`, scaled by `pass_delta` on the
+pass it belongs to and by `rem_delta` on the residual, with the entry's `g_mix` deciding how much of the
+carried state enters the next pass. `src/models/museglimmer/loop/` in basalt reads the same names, which
+is the cross-check before any of it is written.
