@@ -145,6 +145,27 @@ Acceptance criteria are the point; each item is done when its test passes.
 - **B5 Metadata-driven shapes** replace the `N_LAYER`/`N_EMBD`/`N_FF` constants. *Accept when* the 2B
   model still passes its golden test with no shape constants left.
 
+## The arithmetic of the finish line: 4 lanes of 262144 positions
+
+Rob's target is Glummer looped, serving four lanes of 262144 positions on this one card. That number decides
+the design, so it is worth writing down before the code exists, in bytes:
+
+| what | per position, per layer | 4 lanes x 262144 |
+|---|---|---|
+| keys and values, fp16 | 1 KiB (2 kv heads x 128 x 2 values x 2 bytes) | 13 global layers: 13.6 GB; 39 window layers: rings of 4096 positions, 0.6 GB |
+| the same, int8 (a scale per 64 channels) | 0.66 KiB | 9.0 GB + 0.4 GB |
+| the same, nvfp4 (a scale per 16 channels) | 0.35 KiB | 4.8 GB + 0.2 GB |
+| text weights, embedding and head | — | 17.1 GB of codes, scales and norms |
+
+So **fp16 keys and values do not fit**: 17.1 + 13.6 + 0.6 = 31.3 GB against a 32.6 GB card, with nothing else
+resident and no room for the forward pass's own buffers. int8 brings it to 26.5 GB and nvfp4 to 22.1 GB, which
+is why the KV quantization is not an optimisation to add later but a precondition of the target. The window
+layers can stay fp16: their rings are bounded by the window, not by the context.
+
+Throughput at the same time: one pass reads 17.1 GB of weights and serves every running lane at once, so at the
+measured 1.03 TB/s a pass is 16.6 ms and four lanes get four tokens from it — 60 tokens/s across the batch,
+15 a lane, and roughly 39 a lane once speculative decoding accepts 2.6 drafts a pass.
+
 ## Phase C — serve at parity
 
 - **C1 KV in VRAM at NVFP4/fp8 with a pool to 262144.** Seven times the 4096 budget.
