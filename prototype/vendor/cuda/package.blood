@@ -34,6 +34,8 @@ Package {
             "bi_kernel_arch",
             "bi_compute_cap",
             "bi_arch_targets_device",
+            "bi_kv_put",
+            "bi_kv_attn",
         ]
         linux: Link {
             c_sources: ["shim.c"]
