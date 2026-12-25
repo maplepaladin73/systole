@@ -90,13 +90,13 @@ pub fn matvec_nvfp4(
 ///
 /// The head is copied in and out rather than rotated through a slice of the buffer: a mutable window into a
 /// `Vec` is not something this language grants, and a head is 128 floats.
-priv fn rotate_heads(mut buf: [f32], heads: u64, pos: u64, freqs: [f32]) needs { libm.Math } {
+priv fn rotate_heads(mut buf: [f32], heads: u64, cos: [f32], sin: [f32]) {
     for h in 0..heads {
         let head: Vec<f32> = Vec.with_capacity(HEAD_DIM)
         for d in 0..HEAD_DIM {
             head.push(buf[h * HEAD_DIM + d])
         }
-        rope_rotate(mut head.view_of_mut(), pos, freqs)
+        rope_rotate_tab(mut head.view_of_mut(), cos, sin)
         for d in 0..HEAD_DIM {
             buf[h * HEAD_DIM + d] = head[d]
         }
@@ -145,18 +145,37 @@ pub fn forward(
         }
     }
     let on_card = dev.ready
-    let freqs = rope_inv_freq(HEAD_DIM, ROPE_BASE)
+
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
     let qd = Q_ROWS
     let kd = KV_ROWS
     let cache = cache_new()
     let logits = blood_inference.zeros(VOCAB_ROWS)
 
+    // Every norm weight, read once. Reading them a layer at a time inside the token loop meant 208
+    // `read_part` calls a token, each a byte-by-byte copy of 13 KB plus a 6656-value decode, which is
+    // 2.7 MB and 1.4 M pushes a token of pure overhead: the weights never change and there are 5.5 MB of
+    // them in total.
+    let norms: Vec<f32> = Vec.with_capacity(N_LAYER * 4u64 * EMBED)
+    for l in 0..N_LAYER {
+        let fams: [u64; 4] = [F_ATTN_NORM, F_POST_ATTENTION_NORM, F_FFN_NORM, F_POST_FFW_NORM]
+        for fi in 0..4u64 {
+            let w = load_norm(p, g, layer_offset(l, fams[fi]), EMBED)?
+            for i in 0..EMBED {
+                norms.push(w[i])
+            }
+        }
+    }
+    let out_norm_v = load_norm(p, g, global_offset(G_OUTPUT_NORM), EMBED)?
+    let out_norm = out_norm_v.view_of()
+
     for t in 0..tokens.len() {
         // Two numbers a token: the milliseconds spent inside the products on the card, and the rest.
         // The weights are 12 ms at the measured rate, so anything much past that is our own overhead
         // and the split says which half to attack.
         let started = std.sys.Clock.now()
+        // One table a token: every head of every layer at this position turns by the same angles.
+        let rope = rope_table(HEAD_DIM, ROPE_BASE, t)
         let card_ns: u64 = 0u64
         let tok = tokens[t].to_u64()
         // an embedding row, dequantised on its own rather than through a 202112-row projection
@@ -165,11 +184,12 @@ pub fn forward(
         x = rms_weightless(x, RMS_EPS)
 
         for l in 0..N_LAYER {
-            let an = load_norm(p, g, layer_offset(l, F_ATTN_NORM), EMBED)?
+            let nbase = l * 4u64 * EMBED
+            let an = norms.view_of()[nbase..nbase + EMBED]
             let a = if on_card {
-                norm_on_card(elem, x.view_of(), an.view_of(), RMS_EPS)?
+                norm_on_card(elem, x.view_of(), an, RMS_EPS)?
             } else {
-                rms_centered(x.view_of(), an.view_of(), RMS_EPS)
+                rms_centered(x.view_of(), an, RMS_EPS)
             }
                         let t_card = std.sys.Clock.now()
             let qg = product_layer(dev, p, g, l, F_ATTN_QGKV, a)?
@@ -198,8 +218,8 @@ pub fn forward(
 
             if is_window(l) {
                 // Only the window layers rotate: the global ones attend every position with no positions.
-                rotate_heads(mut q.view_of_mut(), N_HEAD, t, freqs)
-                rotate_heads(mut key_new.view_of_mut(), N_HEAD_KV, t, freqs)
+                rotate_heads(mut q.view_of_mut(), N_HEAD, rope.cos.view_of(), rope.sin.view_of())
+                rotate_heads(mut key_new.view_of_mut(), N_HEAD_KV, rope.cos.view_of(), rope.sin.view_of())
             }
             // attention: the last WINDOW positions of a window layer, every position of a global one.
             // With a cache the card keeps them and does the attendance; without one the host keeps a
@@ -245,21 +265,21 @@ pub fn forward(
                         let t_card = std.sys.Clock.now()
             let o = product_layer(dev, p, g, l, F_ATTN_OUTPUT, attn)?
             card_ns = card_ns + (std.sys.Clock.now() - t_card)
-            let pan = load_norm(p, g, layer_offset(l, F_POST_ATTENTION_NORM), EMBED)?
+            let pan = norms.view_of()[nbase + EMBED..nbase + 2u64 * EMBED]
             let add_attn = if on_card {
-                norm_on_card(elem, o.view_of(), pan.view_of(), POST_EPS)?
+                norm_on_card(elem, o.view_of(), pan, POST_EPS)?
             } else {
-                rms_centered(o.view_of(), pan.view_of(), POST_EPS)
+                rms_centered(o.view_of(), pan, POST_EPS)
             }
             for i in 0..EMBED {
                 x[i] = x[i] + add_attn[i]
             }
 
-            let fnorm = load_norm(p, g, layer_offset(l, F_FFN_NORM), EMBED)?
+            let fnorm = norms.view_of()[nbase + 2u64 * EMBED..nbase + 3u64 * EMBED]
             let m = if on_card {
-                norm_on_card(elem, x.view_of(), fnorm.view_of(), RMS_EPS)?
+                norm_on_card(elem, x.view_of(), fnorm, RMS_EPS)?
             } else {
-                rms_centered(x.view_of(), fnorm.view_of(), RMS_EPS)
+                rms_centered(x.view_of(), fnorm, RMS_EPS)
             }
                         let t_card = std.sys.Clock.now()
             let gu = product_layer(dev, p, g, l, F_FFN_GATE, m)?
@@ -279,11 +299,11 @@ pub fn forward(
                         let t_card = std.sys.Clock.now()
             let mlp = product_layer(dev, p, g, l, F_FFN_DOWN, s)?
             card_ns = card_ns + (std.sys.Clock.now() - t_card)
-            let pfn = load_norm(p, g, layer_offset(l, F_POST_FFW_NORM), EMBED)?
+            let pfn = norms.view_of()[nbase + 3u64 * EMBED..nbase + 4u64 * EMBED]
             let add = if on_card {
-                norm_on_card(elem, mlp.view_of(), pfn.view_of(), POST_EPS)?
+                norm_on_card(elem, mlp.view_of(), pfn, POST_EPS)?
             } else {
-                rms_centered(mlp.view_of(), pfn.view_of(), POST_EPS)
+                rms_centered(mlp.view_of(), pfn, POST_EPS)
             }
             for i in 0..EMBED {
                 x[i] = x[i] + add[i]
@@ -307,7 +327,7 @@ pub fn forward(
 
         // the head, only for the position whose logits are wanted
         if t + 1u64 == tokens.len() {
-            let on = load_norm(p, g, global_offset(G_OUTPUT_NORM), EMBED)?
+            let on = out_norm
             let xn = rms_centered(x, on, RMS_EPS)
             let hraw = product_global(dev, p, g, G_OUTPUT, xn)?
             for i in 0..VOCAB_ROWS {
