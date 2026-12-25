@@ -1,0 +1,119 @@
+/// Choosing the next token.
+///
+/// `argmax` is what the parity tests compare against, so greedy is already pinned; this adds the
+/// temperature path a server needs, and it is written so that a sample is reproducible from its seed:
+/// a sampler whose output cannot be replayed cannot be tested, and the goal is no compromise in quality.
+namespace glimmer
+
+/// A pseudo-random value from a seed: a 31-bit LCG, which keeps every product inside 64 bits so a
+/// guarded build cannot fault on the overflow a wider hash would cause. Pure, so a test can name the
+/// seed it sampled with.
+priv fn mix(seed: u64) -> u64 {
+    let x = seed % 2147483648u64
+    (x * 1103515245u64 + 12345u64) % 2147483648u64
+}
+
+/// `seed` advanced by one step, so a caller can keep a chain of samples without holding state here.
+pub fn next_seed(seed: u64) -> u64 {
+    mix(seed) | 1u64
+}
+
+/// The next token: the largest logit at a temperature of zero, otherwise a draw from the softmax.
+///
+/// The logits arrive softcapped, so nothing here touches the model's own scale. `temperature` divides
+/// them before the exponential, which is the same thing as dividing the distribution's sharpness; a
+/// temperature at or below zero is greedy, because that is what a caller passing zero means.
+pub fn pick(logits: [f32], temperature: f32, seed: u64) -> u64 needs { libm.Math } {
+    let n = logits.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    if temperature <= 0.0f32 {
+        return argmax(logits)
+    }
+
+    let hi: f32 = logits[0]
+    for i in 0..n {
+        if logits[i] > hi {
+            hi = logits[i]
+        }
+    }
+    let weights: Vec<f32> = Vec.with_capacity(n)
+    let total: f32 = 0.0f32
+    for i in 0..n {
+        let w = libm.Math.exp((logits[i] - hi) / temperature)
+        weights.push(w)
+        total = total + w
+    }
+    if total <= 0.0f32 || total != total {
+        return argmax(logits)
+    }
+
+    // A draw in [0, 1) from the seed, walked through the cumulative sum.
+    // A draw in [0, 1): the low bits of an LCG are its worst, so the residue over a prime is taken
+    // instead of a shifted prefix, which for small seeds would sit almost at zero.
+    let r = (mix(seed) % 1000003u64).to_f32() / 1000003.0f32
+    let target = r * total
+    let running: f32 = 0.0f32
+    for i in 0..n {
+        running = running + weights[i]
+        if running >= target {
+            return i
+        }
+    }
+    argmax(logits)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Tests. A sampler is only trustworthy if the same seed gives the same token and a temperature of zero
+// gives the argmax, so both are asserted rather than described.
+// ------------------------------------------------------------------------------------------------
+
+test "greedy, a seeded draw and the temperature limit behave as named" {
+    provide { std.sys.Host, libm.Sys, libm.Live } {
+        // Three logits, the same shape a head produces after its softcap.
+        let logits: Vec<f32> = Vec.with_capacity(3u64)
+        logits.push(0.5f32)
+        logits.push(2.0f32)
+        logits.push(-1.0f32)
+
+        // Zero temperature is greedy, and it is the same answer the parity tests compare against.
+        assert pick(logits.view_of(), 0.0f32, 1u64) == 1u64
+        assert pick(logits.view_of(), -2.0f32, 99u64) == 1u64
+
+        // The same seed draws the same token, and successive seeds move the chain on.
+        let a = pick(logits.view_of(), 1.0f32, 7u64)
+        let b = pick(logits.view_of(), 1.0f32, 7u64)
+        assert a == b
+        let s1 = next_seed(7u64)
+        let s2 = next_seed(s1)
+        assert s1 != s2
+
+        // At every seed the draw is a token that exists, and never the one at probability zero:
+        // -1.0 against 2.0 is e^-3 of the winner, not nothing, so all three are legal here.
+        for seed in 0..200u64 {
+            let t = pick(logits.view_of(), 1.0f32, seed)
+            assert t < 3u64
+        }
+
+        // A distribution that is effectively a point mass must always come back as that point, however
+        // the seeds fall: this is the check that the cumulative walk and the normalisation agree.
+        let sharp: Vec<f32> = Vec.with_capacity(2u64)
+        sharp.push(60.0f32)
+        sharp.push(-60.0f32)
+        for seed in 0..200u64 {
+            assert pick(sharp.view_of(), 1.0f32, seed) == 0u64
+        }
+
+        // And the winner is drawn most of the time at a sane temperature, which is the property that
+        // makes the temperature mean anything at all.
+        let wins: u64 = 0u64
+        for seed in 0..1000u64 {
+            if pick(logits.view_of(), 1.0f32, seed) == 1u64 {
+                wins = wins + 1u64
+            }
+        }
+        std.sys.Stdio.write_out("  the winner took ${wins} of 1000 draws\n")?
+        assert wins > 500u64
+    }
+}
