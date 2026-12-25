@@ -1,0 +1,193 @@
+/// The real loop adapter: sixteen LoRA tables, four mixers and one entry, loaded from the checkpoint.
+///
+/// `glimmer_loop.blood` holds the three kernels and pins them against hand-written vectors; this file holds
+/// the shapes the served model actually has, which the kernels' test structs deliberately do not:
+///
+/// * `core [18, 34)`: sixteen consecutive layers of the fifty-two, from `training/loop_glimmer/config.py`.
+///   The checkpoint's mixer tensors sit at core steps 1, 5, 9 and 13, which is layers 19, 23, 27 and 31 —
+///   the same four the training config names, which is how the range was confirmed rather than assumed.
+/// * seven projections a step, rank 16 on each: 16 x 7 = 112 LoRA tables.
+/// * the pass and rem rows are stored `[1, rank]`, so they are read flat.
+namespace glimmer
+
+/// The first core layer: the residual entering it on pass 0 is the anchor.
+pub const CORE_START: u64 = 18u64
+/// One past the last core layer.
+pub const CORE_END: u64 = 34u64
+/// How many layers the core holds, and so how many LoRA tables a pass wears.
+pub const CORE_LEN: u64 = CORE_END - CORE_START
+/// The projections each core step adapts.
+pub const N_TARGET: u64 = 7u64
+/// Core steps that carry a mixer, in order. The mixer fires before its own layer computes.
+pub const MIXER_STEPS: [u64; 4] = [1u64, 5u64, 9u64, 13u64]
+/// How many passes the schedule runs with this checkpoint.
+pub const LOOP_PASSES: u64 = 2u64
+
+/// The seven adapted projections, in the order `projs` is indexed by.
+pub fn target_name(slot: u64) -> str {
+    if slot == 0u64 { return "self_attn.q_proj" }
+    if slot == 1u64 { return "self_attn.k_proj" }
+    if slot == 2u64 { return "self_attn.v_proj" }
+    if slot == 3u64 { return "self_attn.o_proj" }
+    if slot == 4u64 { return "mlp.gate_proj" }
+    if slot == 5u64 { return "mlp.up_proj" }
+    "mlp.down_proj"
+}
+
+/// The input width of projection `slot`. `mlp.down_proj` is the one that is not the stream width.
+pub fn target_in(slot: u64) -> u64 {
+    if slot == 3u64 { return 4096u64 }
+    if slot == 6u64 { return 19968u64 }
+    EMBED
+}
+
+/// The output width of projection `slot`.
+pub fn target_out(slot: u64) -> u64 {
+    if slot == 0u64 { return 4096u64 }
+    if slot == 1u64 { return 256u64 }
+    if slot == 2u64 { return 256u64 }
+    if slot == 4u64 { return 19968u64 }
+    if slot == 5u64 { return 19968u64 }
+    EMBED
+}
+
+/// Every weight the served loop reads.
+pub struct RunW {
+    pub entry: EntryW
+    /// One per `MIXER_STEPS`, in that order.
+    pub mixers: Vec<MixW>
+    /// `CORE_LEN * N_TARGET`, indexed `step * N_TARGET + slot`.
+    pub projs: Vec<LoraProj>
+    /// The rank-wide gate for each projection, `step * N_TARGET * rank + slot * rank + k`.
+    pub gates: Vec<f32>
+    /// The amplification the client asks for: 1 for the real model, larger to make placement errors loud.
+    pub amp: f32
+}
+
+/// The gate for core step `step`, projection `slot`.
+pub fn run_gate(w: RunW, step: u64, slot: u64) -> [f32] {
+    let rank = LOOP_RANK
+    let base = (step * N_TARGET + slot) * rank
+    w.gates.view_of()[base..base + rank]
+}
+
+/// The projection for core step `step`, slot.
+pub fn run_proj(w: RunW, step: u64, slot: u64) -> LoraProj {
+    w.projs[step * N_TARGET + slot].clone()
+}
+
+/// Loads the adapter from the checkpoint dump `tools/dump_ckpt.py` wrote.
+pub fn loop_run_load(
+    g: Golden,
+    dev: LoopDev,
+    amp: f32,
+) -> RunW needs { std.sys.Fs, cuda.Gpu, libm.Math } fails { std.sys.IoError, std.Malformed, cuda.Error } {
+    let h = EMBED
+    let e = "workspace_entry."
+    let entry_a = golden_f32(g, "${e}entry_a", LOOP_ENTRY_RANK, 2u64 * h)?
+    let entry_b = golden_f32(g, "${e}entry_b", h, LOOP_ENTRY_RANK)?
+    let entry = EntryW {
+        h: h,
+        rank: LOOP_ENTRY_RANK,
+        norm_s: golden_flat(g, "${e}norm_s.weight", h)?,
+        norm_a: golden_flat(g, "${e}norm_a.weight", h)?,
+        entry_a_dev: upload_matrix(entry_a.view_of(), dev.card)?,
+        entry_b_dev: upload_matrix(entry_b.view_of(), dev.card)?,
+        entry_a: entry_a,
+        entry_b: entry_b,
+        g_state_base: golden_flat(g, "${e}g_state_base", h)?,
+        g_state_pass: golden_flat(g, "${e}g_state_pass", h)?,
+        g_state_rem: golden_flat(g, "${e}g_state_rem", h)?,
+        g_mix_base: golden_flat(g, "${e}g_mix_base", h)?,
+        g_mix_pass: golden_flat(g, "${e}g_mix_pass", h)?,
+        g_mix_rem: golden_flat(g, "${e}g_mix_rem", h)?,
+    }
+
+    let mixers: Vec<MixW> = Vec.with_capacity(4u64)
+    for mi in 0..4u64 {
+        let step = MIXER_STEPS[mi]
+        let m = "core_steps.${step}.mixer."
+        let mix_a = golden_f32(g, "${m}mix_a", LOOP_ENTRY_RANK, h)?
+        let mix_b = golden_f32(g, "${m}mix_b", h, LOOP_ENTRY_RANK)?
+        let w = MixW {
+            h: h,
+            rank: LOOP_ENTRY_RANK,
+            norm: golden_flat(g, "${m}norm.weight", h)?,
+            mix_a_dev: upload_matrix(mix_a.view_of(), dev.card)?,
+            mix_b_dev: upload_matrix(mix_b.view_of(), dev.card)?,
+            mix_a: mix_a,
+            mix_b: mix_b,
+            gamma: golden_flat(g, "${m}gamma", h)?,
+            gamma_pass: golden_flat(g, "${m}gamma_pass", h)?,
+            gamma_rem: golden_flat(g, "${m}gamma_rem", h)?,
+            delta_kappa: golden_flat(g, "${m}delta_kappa", h)?,
+            dkappa_pass: golden_flat(g, "${m}dkappa_pass", h)?,
+            dkappa_rem: golden_flat(g, "${m}dkappa_rem", h)?,
+        }
+        mixers.push(move w)
+    }
+
+    let projs: Vec<LoraProj> = Vec.with_capacity(CORE_LEN * N_TARGET)
+    let gates: Vec<f32> = Vec.with_capacity(CORE_LEN * N_TARGET * LOOP_RANK)
+    for step in 0..CORE_LEN {
+        for slot in 0..N_TARGET {
+            let p = "core_steps.${step}.layer.${target_name(slot)}."
+            let k = target_in(slot)
+            let out = target_out(slot)
+            let a = golden_f32(g, "${p}lora_a", LOOP_RANK, k)?
+            let b = golden_f32(g, "${p}lora_b", out, LOOP_RANK)?
+            let gated = loop_lora_gate(
+                golden_flat(g, "${p}pass_delta", LOOP_RANK)?.view_of(),
+                golden_flat(g, "${p}rem_delta", LOOP_RANK)?.view_of(),
+                amp,
+            )
+            for i in 0..LOOP_RANK {
+                gates.push(gated[i])
+            }
+            projs.push(move LoraProj {
+                k: k,
+                rank: LOOP_RANK,
+                out: out,
+                a_dev: upload_matrix(a.view_of(), dev.card)?,
+                b_dev: upload_matrix(b.view_of(), dev.card)?,
+                a: a,
+                b: b,
+            })
+        }
+    }
+    RunW { entry: entry, mixers: mixers, projs: projs, gates: gates, amp: amp }
+}
+
+test "the checkpoint dump loads into the served adapter shape, and table 0 matches the vector" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let opens: Option<Golden> = try {
+            Option.Some(golden_open("tools/loop_ckpt")?)
+        } catch {
+            std.sys.IoError => Option.None,
+            _ => ?,
+        }
+        let .Some(g) = opens else {
+            std.sys.Stdio.write_out("  SKIP: no tools/loop_ckpt dump\n")?
+            return
+        }
+        let dev = loop_dev(false)?
+        let w = loop_run_load(g, dev, 1.0f32)?
+        assert w.projs.len() == CORE_LEN * N_TARGET
+        assert w.mixers.len() == 4u64
+        assert w.gates.len() == CORE_LEN * N_TARGET * LOOP_RANK
+        std.sys.Stdio.write_out("  loaded ${w.projs.len()} tables, ${w.mixers.len()} mixers\n")?
+
+        // the same input and the same table the golden vector used, read now from the checkpoint dump
+        let vg = golden_open("tools/golden")?
+        let xq = golden_flat(vg, "xq", EMBED)?
+        let want = golden_flat(vg, "lora_faith", 4096u64)?
+        let mine = loop_lora(xq.view_of(), run_proj(w, 0u64, 0u64), run_gate(w, 0u64, 0u64), LOOP_LORA_SCALE, dev)?
+        let worst: f32 = 0.0f32
+        for i in 0..want.len() {
+            let d = (mine[i] - want[i]).abs()
+            if d > worst { worst = d }
+        }
+        std.sys.Stdio.write_out("  checkpoint table 0 vs the vector from the same weights: worst ${worst}\n")?
+        assert worst < 1.0e-5f32
+    }
+}
