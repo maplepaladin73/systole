@@ -661,17 +661,36 @@ compile, which is how a stray brace was found in one run rather than an hour.
 
 ## The loop adapter, read from the checkpoint rather than guessed
 
-`/home/robert/loop-glimmer/train/stageB/ckpt_900.safetensors` holds 494 tensors, all F32, no metadata:
-a rank-16 LoRA adaptor on every projection, for 16 core steps, plus an entry workspace.
+`/home/robert/loop-glimmer/train/stageB/ckpt_900.safetensors` holds 494 tensors, all F32, no metadata.
+Read out, they are the loop's topology, so the adapter has a target instead of a guess:
 
-- core steps: 16 (indices 0..15)
-- projections a step adapts: mlp.lora_a, mlp.lora_b, mlp.pass_delta, mlp.rem_delta, self_attn.lora_a, self_attn.lora_b, self_attn.pass_delta, self_attn.rem_delta
-- per projection: `lora_a` [16, in], `lora_b` [out, 16], `pass_delta` [1, 16], `rem_delta` [1, 16]
-- entry workspace (workspace_entry): `g_mix_base`/`g_mix_pass`/`g_mix_rem`, `g_state_base`/`g_state_pass`/`g_state_rem`,
-  each 6656 wide, and `norm_a`/`norm_s` weights of 6656. So the entry is a norm, then a gate mixing a base
-  and a state vector, and every projection's delta is gated by a per-step, per-pass vector.
+```
+workspace_entry          10 tensors
+core_steps.0             28  <- 4 projs of self_attn + 3 of mlp, each lora_a/lora_b/pass_delta/rem_delta
+core_steps.1             37  <- those 28 and a 9-tensor mixer
+core_steps.2,3           28
+core_steps.4             28
+core_steps.5             37  <- mixer
+core_steps.6..8          28
+core_steps.9             37  <- mixer
+core_steps.10..12        28
+core_steps.13            37  <- mixer
+core_steps.14,15         28
+```
 
-That is the shape the adapter has to read: `delta = lora_b @ (lora_a @ x)`, scaled by `pass_delta` on the
-pass it belongs to and by `rem_delta` on the residual, with the entry's `g_mix` deciding how much of the
-carried state enters the next pass. `src/models/museglimmer/loop/` in basalt reads the same names, which
-is the cross-check before any of it is written.
+- Every one of the 16 steps adapts all seven projections: `self_attn.{q,k,v,o}_proj` and
+  `mlp.{gate,up,down}_proj`. Each carries `lora_a [16, in]`, `lora_b [out, 16]`, `pass_delta [1,16]`,
+  `rem_delta [1,16]`. Dims: q out 4096 in 6656, k/v out 256 in 6656, o out 6656 in 4096, gate/up out 19968
+  in 6656, down out 6656 in 19968.
+- Steps 1, 5, 9, 13 additionally carry a **mixer**, and this is the part that makes the loop a loop:
+  `mix_a [32, 6656]`, `mix_b [6656, 32]`, `norm.weight [6656]`, and two 6656-wide gated vectors —
+  `gamma`/`gamma_pass`/`gamma_rem` and `delta_kappa`/`dkappa_pass`/`dkappa_rem`. So after every four core
+  steps the carried state is normed, mixed through a rank-32 bottleneck, gated, and written back, with a
+  separate gated increment (`kappa`) accumulating across the whole loop. Step 15 has no mixer: the loop ends.
+- `workspace_entry` is the corresponding entry side: `entry_a`/`entry_b`, `g_mix_base`/`g_mix_pass`/`g_mix_rem`,
+  `g_state_base`/`g_state_pass`/`g_state_rem` (each 6656) and `norm_a.weight`/`norm_s.weight` (6656).
+
+So the shape to implement is: entry norm and gate, then four rounds of (four LoRA-adapted steps, one mixer),
+with `pass_delta` scaling a step's delta where it is applied and `rem_delta` scaling what it leaves on the
+residual. Cross-check names and ordering against basalt's `src/models/museglimmer/loop/` before writing it —
+the gating semantics are the part most likely to be misread from tensor names alone.
