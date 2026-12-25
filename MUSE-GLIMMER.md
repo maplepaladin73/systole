@@ -62,8 +62,9 @@ thing about this model that is easy to get wrong: **rows 0..4096 are q, 4096..81
 3. Split `qg` into `q`, `gate`, `k`, `v`.
 4. Per head, weightless RMS norm with the epsilon **inside** the root:
    `inv = 1 / sqrt(sum(x_i^2)/128 + 1e-5)`.
-   - `q_head *= inv * (q_scale / sqrt(128))` — so 0.342064…, not 3.87. *(resolved by observation: the
-     metadata says 3.87 and the head dimension is 128, and only the divided value gives a working model.)*
+   - `q_head *= inv * (q_scale / sqrt(128))` — so 0.342064…, not 3.87. **Open**: see above. The metadata
+     gives 3.87 and says nothing about the head dimension; both readings predict Paris on a five-token
+     prompt, so the division is a hypothesis awaiting a test with distractors in it.
    - `k_head *= inv`.
    - `v` is untouched.
 5. RoPE, on window layers only: rotate-half, dim `i` paired with `i + 64`, `x_i' = x_i cos - x_{i+64} sin`,
@@ -111,11 +112,30 @@ top 4  ' $\'      15.00       vocabulary with four-bit weights leaves behind)
 logits rms 5.54, absmax 18.48 of a softcap at 20
 ```
 
-That single fact settles every detail that could not be read off the metadata: the qgkv row order, the
-weightless QK norm and the query scale being divided by `sqrt(128)`, the sandwich post-norms with their
+That settles the *structure*: the qgkv row order, the weightless QK norm, the sandwich post-norms with their
 smaller epsilon, the sigmoid gate, the `1 + w` centred norms, the embedding row's norm, and the softcap's
-association. A wrong row order or a wrong scale gives incoherent predictions with a flat or saturated
-distribution; this gives Paris.
+association. A wrong row order or a missing norm gives an incoherent distribution; this gives Paris.
+
+**It does not settle the query scale, and the first version of this document claimed it did.** Five tokens
+give attention almost nothing to be selective about: `q_scale` used directly as 3.87 instead of
+3.87/sqrt(128) = 0.342 also predicts ` Paris`.
+
+What does discriminate is a prompt with distractors in it — `France Paris, Japan Tokyo, Germany`, where the
+model has to use the in-context pattern rather than its priors:
+
+| reading | rank of ' Berlin' | the rest of the top 20 |
+| --- | --- | --- |
+| `q_scale / sqrt(128)` = 0.342064 | 0, 18.4595 | Munich, Frankfurt, Bonn, Hamburg, Cologne, Düsseldorf, München, Stuttgart, Heidelberg, Mannheim, Dresden, Leipzig, Essen, Aachen — **all German cities** |
+| `q_scale` = 3.87 | 0, 18.5818 | Frankfurt, Munich, Bonn, Hamburg, `,`, Cologne, `\n`, **Paris**, Potsdam, Stuttgart, **New**, **London**, Heidelberg, **Warsaw**, **Beijing**, Düsseldorf, **Rome** |
+
+Both put Berlin first, so the top token still does not decide it. The difference is what comes after: at 11x
+the temperature the model stops using the two examples it was given and falls back on famous capitals, which
+is the signature of attention too sharp to track the pattern. That is evidence for the divided reading, not
+proof of it — the definitive test is a teacher-forced loss over a longer passage, which becomes cheap the
+moment the GPU path runs and is the first thing to do with it.
+
+The divided reading is what this document specifies, and it is also the conventional one: normalise, then
+scale by `1/sqrt(head_dim)`, with the learned constant on top.
 
 216.6 ms a token is not a speed claim: it is numpy on one CPU, and it exists to be an oracle.
 
