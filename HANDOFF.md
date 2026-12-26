@@ -1144,3 +1144,34 @@ reading the same 19 GB of packed weights and the same checkpoint, from `src/mode
 independently. Reassociation over 68 layers and a 4-bit dequant a term is the whole of the
 difference; there is no path by which a mis-wired loop produces argmax agreement at six positions
 in a row.
+
+### Grouped adapter launches, and what did not work (2026-12-25, last)
+
+Fourteen launches a layer became eight. The q|k|v adapters share the normalised input and the
+rank, and so do gate|up, so each group is one launch for the first half of the pair and one for
+the second:
+
+    a token   24.27 ms -> 23.70 ms      41 tok/s -> 42
+    the core   7.90 ms -> 7.34 ms       (-0.56)
+
+Transparent: `worst |d| 0.0549798`, the same to every digit, and the six positions against the
+oracle unchanged. Grouping launches must not change an answer.
+
+Two things were tried and thrown away, recorded so they are not tried again:
+
+- **A delta buffer per group, with the consumer adding it.** The idea was that B's write into
+  the product's buffer makes B wait for the product; give B a buffer of its own and the pair
+  overlaps the product instead of following it. Six kernel signatures, five buffers, 24.32 ms
+  -- no better than the 24.27 it started from, and bit-identical output. So the 6.6 us is the
+  launch and not the hazard. Reverted.
+- **Four rows to a lane at the engine's own shapes**, which the 184 MB benchmark likes (169 us
+  against 179) and which serves *worse*: 25.9 ms a token against 24.2. The benchmark's sixteen
+  thousand rows are a shape the engine never asks for.
+
+Also measured, because it decided the above: dropping slots 4 and 5 removed four launches a
+layer and 0.42 ms, which is what says the count is linear at ~6 us a launch.
+
+Where the 23.7 ms now sits: products 18.0 (76%, at 1.03 TB/s and dequant-bound with no tensor
+core to move the dequant to), pass 0 10.04, core 7.34, coda 5.30, entry 0.30, head 0.70. The
+ceiling on this card is ~50 tok/s and it needs the activation tile free, which the probe shows
+is worth 37 of 179 us and which no mapping has collected yet.
