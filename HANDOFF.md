@@ -808,3 +808,41 @@ is almost entirely the kernel. Closing it needs the traffic cut as well as the b
 layers are visited twice and could be read once for both passes, taking 18.5 GB to 14.2 GB. At 1.6 TB/s
 with that fusion a token is about 9 ms of products -- so the kernel is the thing to fix, and the fusion is
 what makes fixing it enough.
+
+## A token, phase by phase: 24.3 ms, and why basalt's number needs a drafter
+
+`measure where a resident token's time goes` drains the card between phases, so what it reports is the
+card's work rather than the host's submission time. After the LoRA pair and the head's softcap stopped
+running on one SM:
+
+| phase | ms | per layer | note |
+|---|---|---|---|
+| pass 0, 34 layers | 10.04 | 0.295 | kernel floor for 272 MB at 1.03 TB/s is 0.264 |
+| the workspace entry | 0.30 | | host orchestration around two card products |
+| the core, 16 layers | 7.95 | 0.497 | 0.233 of it is the adapter's 14 launches |
+| the coda, 18 layers | 5.30 | 0.294 | at the floor |
+| the head | 0.71 | | 757 MB of output projection, at the floor |
+| **a token** | **24.29** | | 18.0 of it is products |
+
+Served, that is 40.6 tokens a second against 34.9 before the two fixes and 9.69 before the stream moved
+onto the card.
+
+**Two things this table settled.** Pass 0 and the coda are within 12% of the kernel's own rate, so there is
+nothing left to win in the layer path itself -- it is launches around a product that is at its floor. And
+the core cost 2.2x a plain layer purely because `res_lora` read a 425 KB rank-by-k matrix on a single SM,
+52 us a projection and 112 of them a token; splitting it into a rank-channel launch and an output-row
+launch took the core from 10.55 ms to 7.95 and is bit-exact against the old shape.
+
+**The ceiling, and what it says about the target.** At 1.03 TB/s the 18.5 GB a token reads is 18 ms, so 41
+passes a second is where the weight pass is; at the card's measured 1.69 TB/s streaming wall the same
+traffic is 11 ms, or 91 passes a second, with no overhead at all. Basalt's 84-110 therefore cannot be a
+weight pass over this traffic -- and `ROADMAP.md` already says so: at ~2.6 accepted draft tokens a pass it
+is 0.6-0.8 TB/s of weight traffic. The pack carries a DFlash 2 drafter. So the remaining work is not only
+the kernel: at acceptance 2.0 the pass this engine already has would serve about 80 tokens a second, and at
+2.6 about 105.
+
+**What is left, in the order it should be attacked.** (1) Speculative decoding with the pack's drafter,
+which needs a batched product -- k activations against one weight read -- and that is the shape where
+tensor cores finally pay, so (2) and (3) fall out of it: (2) the GEMV's 1.03 TB/s becomes a k-column matmul
+at whatever the tensor cores reach, and (3) the core's 14 adapter launches a layer become one per phase.
+Doing (1) as a faster single-token kernel instead would buy 1.6x at most and still miss the target.
