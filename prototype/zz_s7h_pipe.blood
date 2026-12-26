@@ -28,7 +28,7 @@ priv const P_SHAPES: u64 = 6u64
 priv const P_FLUSH: u64 = 6u64
 priv const P_SLOTS: u64 = 7u64
 /// The three depths, and what each is called in the table.
-priv const P_KERNELS: u64 = 4u64
+priv const P_KERNELS: u64 = 5u64
 priv const P_ROWS_PER: u64 = 16u64
 priv const P_WARPS: u64 = 8u64
 /// The row tilings the depth arm walks once a depth has won.
@@ -70,7 +70,8 @@ priv fn p_kernel_name(k: u64) -> str {
         0u64 => "k4m (row loop as it was)",
         1u64 => "k4p (four rows in flight)",
         2u64 => "k4q (eight rows in flight)",
-        _ => "k4r (LDG.64, ue4m3b, prefetch)",
+        3u64 => "k4r (LDG.64, ue4m3b, prefetch)",
+        _ => "k4t (two passes, bounds 256,4)",
     }
 }
 
@@ -100,8 +101,13 @@ priv fn p_launch(k: u64, i: u64, rows: u64, cols: u64, rowper: u64, ts: f32,
                 cuda.Gpu.gemv_nvfp4_k4q(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes[i], scales[i],
                     xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, P_WARPS)?
             } else {
-                cuda.Gpu.gemv_nvfp4_k4r(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes[i], scales[i],
-                    xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, P_WARPS)?
+                if k == 3u64 {
+                    cuda.Gpu.gemv_nvfp4_k4r(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes[i], scales[i],
+                        xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, P_WARPS)?
+                } else {
+                    cuda.Gpu.gemv_nvfp4_k4t(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes[i], scales[i],
+                        xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, P_WARPS)?
+                }
             }
         }
     }
@@ -123,8 +129,13 @@ priv fn p_launch_into(k: u64, codes: cuda.Buffer, scales: cuda.Buffer, xs: [cuda
                 cuda.Gpu.gemv_nvfp4_k4q(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes, scales,
                     xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, P_WARPS)?
             } else {
-                cuda.Gpu.gemv_nvfp4_k4r(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes, scales,
-                    xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, P_WARPS)?
+                if k == 3u64 {
+                    cuda.Gpu.gemv_nvfp4_k4r(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes, scales,
+                        xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, P_WARPS)?
+                } else {
+                    cuda.Gpu.gemv_nvfp4_k4t(ys_c[0u64], ys_c[1u64], ys_c[2u64], ys_c[3u64], codes, scales,
+                        xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, P_WARPS)?
+                }
             }
         }
     }
@@ -313,6 +324,7 @@ test "a pipelined row loop: the same product to the bit, and the rate depth buys
         let us_k1: f32 = 0.0f32
         let us_k2: f32 = 0.0f32
         let us_k3: f32 = 0.0f32
+        let us_k4: f32 = 0.0f32
         for i in 0..P_SLOTS {
             let rows = s_rows[i]
             let cols = s_cols[i]
@@ -321,18 +333,22 @@ test "a pipelined row loop: the same product to the bit, and the rate depth buys
             let u1 = us_all[i * P_KERNELS + 1u64]
             let u2 = us_all[i * P_KERNELS + 2u64]
             let u3 = us_all[i * P_KERNELS + 3u64]
+            let u4 = us_all[i * P_KERNELS + 4u64]
             let r0 = if u0 > 0.0f32 { bytes.to_f32() / u0 } else { 0.0f32 }
             let r1 = if u1 > 0.0f32 { bytes.to_f32() / u1 } else { 0.0f32 }
             let r2 = if u2 > 0.0f32 { bytes.to_f32() / u2 } else { 0.0f32 }
             let r3 = if u3 > 0.0f32 { bytes.to_f32() / u3 } else { 0.0f32 }
+            let r4 = if u4 > 0.0f32 { bytes.to_f32() / u4 } else { 0.0f32 }
             std.sys.Stdio.write_out("  ${p_shape_name(i)} ${rows} x ${cols}: ${bytes} B\n")?
             std.sys.Stdio.write_out("    k4m ${u0} us ${r0} MB/s   |   k4p ${u1} us ${r1} MB/s\n")?
             std.sys.Stdio.write_out("    k4q ${u2} us ${r2} MB/s   |   k4r ${u3} us ${r3} MB/s\n")?
+            std.sys.Stdio.write_out("    k4s ${u4} us ${r4} MB/s\n")?
             if i < 5u64 {
                 us_k0 = us_k0 + u0
                 us_k1 = us_k1 + u1
                 us_k2 = us_k2 + u2
                 us_k3 = us_k3 + u3
+                us_k4 = us_k4 + u4
             }
         }
 
@@ -345,10 +361,13 @@ test "a pipelined row loop: the same product to the bit, and the rate depth buys
         let rate2 = (bytes_layer * P_LAYER_CALLS.to_f32() / 1000.0f32) / step2
         let step3 = us_k3 * P_LAYER_CALLS.to_f32()
         let rate3 = (bytes_layer * P_LAYER_CALLS.to_f32() / 1000.0f32) / step3
+        let step4 = us_k4 * P_LAYER_CALLS.to_f32()
+        let rate4 = (bytes_layer * P_LAYER_CALLS.to_f32() / 1000.0f32) / step4
         std.sys.Stdio.write_out("  ${p_kernel_name(0u64)}: ${us_k0} us a layer, ${step0} ms for the 68 layer calls, ${rate0} MB/s, ${(100.0f32 * rate0) / P_PEAK_MB_S}% of the card\n")?
         std.sys.Stdio.write_out("  ${p_kernel_name(1u64)}: ${us_k1} us a layer, ${step1} ms for the 68 layer calls, ${rate1} MB/s, ${(100.0f32 * rate1) / P_PEAK_MB_S}% of the card\n")?
         std.sys.Stdio.write_out("  ${p_kernel_name(2u64)}: ${us_k2} us a layer, ${step2} ms for the 68 layer calls, ${rate2} MB/s, ${(100.0f32 * rate2) / P_PEAK_MB_S}% of the card\n")?
         std.sys.Stdio.write_out("  ${p_kernel_name(3u64)}: ${us_k3} us a layer, ${step3} ms for the 68 layer calls, ${rate3} MB/s, ${(100.0f32 * rate3) / P_PEAK_MB_S}% of the card\n")?
-        std.sys.Stdio.write_out("  with the head read once (756707328 B): ${(us_k0 * P_LAYER_CALLS.to_f32() + us_all[5u64 * P_KERNELS])} ms at k4m, ${(us_k1 * P_LAYER_CALLS.to_f32() + us_all[5u64 * P_KERNELS + 1u64])} ms at k4p, ${(us_k2 * P_LAYER_CALLS.to_f32() + us_all[5u64 * P_KERNELS + 2u64])} ms at k4q, ${(us_k3 * P_LAYER_CALLS.to_f32() + us_all[5u64 * P_KERNELS + 3u64])} ms at k4r\n")?
+        std.sys.Stdio.write_out("  ${p_kernel_name(4u64)}: ${us_k4} us a layer, ${step4} ms for the 68 layer calls, ${rate4} MB/s, ${(100.0f32 * rate4) / P_PEAK_MB_S}% of the card\n")?
+        std.sys.Stdio.write_out("  with the head read once (756707328 B): ${(us_k0 * P_LAYER_CALLS.to_f32() + us_all[5u64 * P_KERNELS])} ms at k4m, ${(us_k1 * P_LAYER_CALLS.to_f32() + us_all[5u64 * P_KERNELS + 1u64])} ms at k4p, ${(us_k2 * P_LAYER_CALLS.to_f32() + us_all[5u64 * P_KERNELS + 2u64])} ms at k4q, ${(us_k3 * P_LAYER_CALLS.to_f32() + us_all[5u64 * P_KERNELS + 3u64])} ms at k4r, ${(us_k4 * P_LAYER_CALLS.to_f32() + us_all[5u64 * P_KERNELS + 4u64])} ms at k4s\n")?
     }
 }

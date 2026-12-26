@@ -1,0 +1,46 @@
+query-v2 test scope=local release=true
+blood_inference.a pipelined row loop: the same product to the bit, and the rate depth buys (depth 0, Direct) release
+  pass cases=1
+the pipelined row loop, on the shapes a four-lane layer issues
+  gemv_nvfp4_k4m keeps one row in flight, k4p four, k4q eight; rows_per 16, warps 8
+  cold: each arm is (product, 150994944 B flush), the flush's own cost subtracted
+  flush alone: 269.418 us (587692.6 MB/s)
+  handles held: 36 of 50
+  parity, 48 x 6656 at rows_per 16: 48 rows a lane, 0 of 384 words differ from k4m, worst difference 0.0
+  attn q|gate|k|v 8704 x 6656: 32587776 B
+    k4m 80.7705 us 403461.38 MB/s   |   k4p 78.94725 us 412779.12 MB/s
+    k4q 78.79925 us 413554.4 MB/s   |   k4r 69.419 us 469436.0 MB/s
+    k4s 64.174 us 507803.38 MB/s
+  attn output    6656 x 4096: 15335424 B
+    k4m 29.6085 us 517939.94 MB/s   |   k4p 40.73225 us 376493.4 MB/s
+    k4q 41.138 us 372780.0 MB/s   |   k4r 26.678 us 574834.1 MB/s
+    k4s 28.975 us 529264.0 MB/s
+  ffn gate       19968 x 6656: 74760192 B
+    k4m 137.646 us 543133.8 MB/s   |   k4p 156.156 us 478753.22 MB/s
+    k4q 155.9455 us 479399.5 MB/s   |   k4r 121.37975 us 615919.8 MB/s
+    k4s 128.69376 us 580915.44 MB/s
+  ffn up         19968 x 6656: 74760192 B
+    k4m 138.07675 us 541439.4 MB/s   |   k4p 155.858 us 479668.62 MB/s
+    k4q 155.62975 us 480372.12 MB/s   |   k4r 122.27175 us 611426.5 MB/s
+    k4s 127.91 us 584474.94 MB/s
+  ffn down       6656 x 19968: 74760192 B
+    k4m 128.754 us 580643.6 MB/s   |   k4p 174.10725 us 429391.6 MB/s
+    k4q 176.40425 us 423800.4 MB/s   |   k4r 117.713 us 635105.7 MB/s
+    k4s 128.87926 us 580079.3 MB/s
+  head (G_OUTPUT 202112 x 6656: 756707328 B
+    k4m 1415.6825 us 534517.7 MB/s   |   k4p 1708.059 us 443021.78 MB/s
+    k4q 1699.2 us 445331.53 MB/s   |   k4r 1246.5348 us 607048.7 MB/s
+    k4s 1325.6895 us 570802.9 MB/s
+  flush (16384x16384 16384 x 16384: 150994944 B
+    k4m 270.648 us 557901.56 MB/s   |   k4p 308.4945 us 489457.47 MB/s
+    k4q 306.08 us 493318.6 MB/s   |   k4r 238.041 us 634323.25 MB/s
+    k4s 231.7315 us 651594.4 MB/s
+  k4m (row loop as it was): 514.8557 us a layer, 35010.188 ms for the 68 layer calls, 528.69916 MB/s, 0.029536264% of the card
+  k4p (four rows in flight): 605.8008 us a layer, 41194.453 ms for the 68 layer calls, 449.32886 MB/s, 0.025102172% of the card
+  k4q (eight rows in flight): 607.91675 us a layer, 41338.34 ms for the 68 layer calls, 447.76486 MB/s, 0.025014795% of the card
+  k4r (LDG.64, ue4m3b, prefetch): 457.4615 us a layer, 31107.38 ms for the 68 layer calls, 595.031 MB/s, 0.033241957% of the card
+  k4s (two positions a pass): 478.63202 us a layer, 32546.977 ms for the 68 layer calls, 568.712 MB/s, 0.03177162% of the card
+  with the head read once (756707328 B): 36425.87 ms at k4m, 42902.51 ms at k4p, 43037.54 ms at k4q, 32353.916 ms at k4r, 33872.664 ms at k4s
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

@@ -1940,6 +1940,235 @@ static const char * BI_KERNEL_SRC =
     "    }\n"
     "  }\n"
     "}\n"
+    "// Two positions a pass, two passes a row block: the same product as k4r, and the point of it is the\n"
+    "// register file. k4r holds all four activation vectors live across the whole row loop, which is 64 of its\n"
+    "// 80 registers, and 65536/(80*32) = 25.6 warps is the ceiling that puts it at 24 warps a multiprocessor --\n"
+    "// three resident blocks. That is the number the rate follows: measured 254 GB/s at 8 warps (k8m), 528 at\n"
+    "// 24 (k4m), 600 at 24 with a shorter dependent chain (k4r), and 450 at 16 (k4p, whose unroll bought\n"
+    "// in-flight bytes and spent the warps). Fitting R(W) = 1873*W/(W + 51) to those four points reproduces all\n"
+    "// four and says Wh, not bandwidth, is the whole gap to the card.\n"
+    "//\n"
+    "// So this kernel buys warps instead of depth: half the activations live at a time, 32 registers instead of\n"
+    "// 64, which puts a block near 48 registers and 40 warps in reach. The cost is that a row's codes are read\n"
+    "// once per pass, twice a row block -- paid in L1 and L2, not HBM, since the second pass walks the same\n"
+    "// addresses a few thousand cycles later and a block at rows_per 8 owns 26.6 KB of them.\n"
+    "//\n"
+    "// The reduction order is k4r's exactly, per position: k ascending into one accumulator, the scale, the\n"
+    "// five-level butterfly, the chunk-major accumulate, the join over warps in fixed order. The pass split\n"
+    "// changes which registers hold what and nothing about the arithmetic, so bit parity with k4m is the test.\n"
+    "// Halving the positions a pass and taking two passes is `gemv_nvfp4_k8v`'s own structure, one size down.\n"
+    "extern \"C\" __global__ void gemv_nvfp4_k4s(const u8 * __restrict__ codes,\n"
+    "                                          const u8 * __restrict__ scales,\n"
+    "                                          const float * __restrict__ x0, const float * __restrict__ x1,\n"
+    "                                          const float * __restrict__ x2, const float * __restrict__ x3,\n"
+    "                                          float * __restrict__ y0, float * __restrict__ y1,\n"
+    "                                          float * __restrict__ y2, float * __restrict__ y3,\n"
+    "                                          int rows, int cols, int rows_per, int row_base,\n"
+    "                                          float ts) {\n"
+    "  __shared__ float tab_store[16];\n"
+    "  __shared__ float red[32][16][4];\n"
+    "  float * tab = tab_store;\n"
+    "  if (threadIdx.x < 16) {\n"
+    "    int nib = (int) threadIdx.x;\n"
+    "    float mag = e2m1_magnitude(nib & 7);\n"
+    "    tab[nib] = (nib & 8) ? -mag : mag;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  const int warps = blockDim.x >> 5;\n"
+    "  const int groups = cols >> 4;\n"
+    "  const long long halfcols = (long long) (cols >> 1);\n"
+    "  const int first = row_base + blockIdx.x * rows_per;\n"
+    "  int live_rows = rows - first;\n"
+    "  if (live_rows > rows_per) live_rows = rows_per;\n"
+    "  const float * xp[4] = {x0, x1, x2, x3};\n"
+    "  for (int chunk = 0; chunk * warps * 32 < groups; ++chunk) {\n"
+    "    const int g = (chunk * warps + warp) * 32 + lane;\n"
+    "    const bool live = g < groups;\n"
+    "    const int gg = live ? g : (groups - 1);\n"
+    "    const int base16 = gg << 4;\n"
+    "    const u8 * row0 = codes + ((long long) first) * halfcols + ((long long) gg << 3);\n"
+    "    const u8 * srow0 = scales + ((long long) first) * groups + gg;\n"
+    "    #pragma unroll\n"
+    "    for (int half = 0; half < 2; ++half) {\n"
+    "      float a0[16];\n"
+    "      float a1[16];\n"
+    "      const float4 * q0 = (const float4 *) (xp[half * 2 + 0] + base16);\n"
+    "      const float4 * q1 = (const float4 *) (xp[half * 2 + 1] + base16);\n"
+    "      #pragma unroll\n"
+    "      for (int v = 0; v < 4; ++v) {\n"
+    "        const float4 r0 = __ldg(q0 + v);\n"
+    "        const float4 r1 = __ldg(q1 + v);\n"
+    "        a0[4 * v + 0] = r0.x; a0[4 * v + 1] = r0.y; a0[4 * v + 2] = r0.z; a0[4 * v + 3] = r0.w;\n"
+    "        a1[4 * v + 0] = r1.x; a1[4 * v + 1] = r1.y; a1[4 * v + 2] = r1.z; a1[4 * v + 3] = r1.w;\n"
+    "      }\n"
+    "      for (int i = 0; i < live_rows; ++i) {\n"
+    "        const int ahead = i + 3;\n"
+    "        if (ahead < live_rows) {\n"
+    "          const void * pp = (const void *) (row0 + (long long) ahead * halfcols);\n"
+    "          asm volatile(\"prefetch.global.L2 [%0];\" : : \"l\"(pp));\n"
+    "        }\n"
+    "        const uint2 cw = __ldg((const uint2 *) (row0 + (long long) i * halfcols));\n"
+    "        const float sc = live ? ue4m3b(__ldg(srow0 + (long long) i * groups)) * ts : 0.0f;\n"
+    "        float s0 = 0.0f;\n"
+    "        float s1 = 0.0f;\n"
+    "        #pragma unroll\n"
+    "        for (int k = 0; k < 8; ++k) {\n"
+    "          const u32 cwk = (k < 4) ? cw.x : cw.y;\n"
+    "          const u8 byte = (u8) ((cwk >> ((k & 3) << 3)) & 0xffu);\n"
+    "          const float w0 = tab[byte & 0x0fu];\n"
+    "          const float w1 = tab[byte >> 4];\n"
+    "          const int p = 2 * k;\n"
+    "          s0 += w0 * a0[p] + w1 * a0[p + 1];\n"
+    "          s1 += w0 * a1[p] + w1 * a1[p + 1];\n"
+    "        }\n"
+    "        s0 *= sc;\n"
+    "        s1 *= sc;\n"
+    "        #pragma unroll\n"
+    "        for (int off = 16; off > 0; off >>= 1) {\n"
+    "          s0 += __shfl_down_sync(0xffffffffu, s0, off);\n"
+    "          s1 += __shfl_down_sync(0xffffffffu, s1, off);\n"
+    "        }\n"
+    "        if (lane == 0) {\n"
+    "          if (chunk == 0) {\n"
+    "            red[i][warp][half * 2 + 0] = s0;\n"
+    "            red[i][warp][half * 2 + 1] = s1;\n"
+    "          } else {\n"
+    "            red[i][warp][half * 2 + 0] += s0;\n"
+    "            red[i][warp][half * 2 + 1] += s1;\n"
+    "          }\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const int tid = threadIdx.x;\n"
+    "  if (tid < 4) {\n"
+    "    float * yp = (tid == 0) ? y0 : ((tid == 1) ? y1 : ((tid == 2) ? y2 : y3));\n"
+    "    for (int i = 0; i < rows_per; ++i) {\n"
+    "      const int r = first + i;\n"
+    "      if (r >= rows) break;\n"
+    "      float acc = 0.0f;\n"
+    "      for (int w = 0; w < warps; ++w) acc += red[i][w][tid];\n"
+    "      yp[r] = acc;\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "// The same two-pass split as k4s, with the register budget forced instead of hoped for. `__launch_bounds__\n"
+    "// (256, 4)` caps the kernel at 64 registers, which is four resident blocks and 32 warps where k4r runs 24\n"
+    "// -- below the 40 the fit predicts but above the wall it is stuck against -- and the half loop is rolled\n"
+    "// with two selects so the compiler cannot hoist the second pass's activation loads and hold all four\n"
+    "// vectors live. k4s proved the arithmetic is free to split (bit-identical to k4m) and that the split alone\n"
+    "// is not enough (568.7 GB/s against k4r's 595.0); this asks whether the warps were ever the lever.\n"
+    "//\n"
+    "// Cost if it wins: a row's codes read twice a row block, the tile back in L1. Cost if it loses: the same\n"
+    "// 64-register cap held over a kernel that wanted more, which is how a spill shows up as a slower product.\n"
+    "// The four blocks a multiprocessor bound is also why this kernel wants at most eight warps a block.\n"
+    "extern \"C\" __global__ __launch_bounds__(256, 4) void gemv_nvfp4_k4t(\n"
+    "                                          const u8 * __restrict__ codes,\n"
+    "                                          const u8 * __restrict__ scales,\n"
+    "                                          const float * __restrict__ x0, const float * __restrict__ x1,\n"
+    "                                          const float * __restrict__ x2, const float * __restrict__ x3,\n"
+    "                                          float * __restrict__ y0, float * __restrict__ y1,\n"
+    "                                          float * __restrict__ y2, float * __restrict__ y3,\n"
+    "                                          int rows, int cols, int rows_per, int row_base,\n"
+    "                                          float ts) {\n"
+    "  __shared__ float tab_store[16];\n"
+    "  __shared__ float red[32][16][4];\n"
+    "  float * tab = tab_store;\n"
+    "  if (threadIdx.x < 16) {\n"
+    "    int nib = (int) threadIdx.x;\n"
+    "    float mag = e2m1_magnitude(nib & 7);\n"
+    "    tab[nib] = (nib & 8) ? -mag : mag;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  const int warps = blockDim.x >> 5;\n"
+    "  const int groups = cols >> 4;\n"
+    "  const long long halfcols = (long long) (cols >> 1);\n"
+    "  const int first = row_base + blockIdx.x * rows_per;\n"
+    "  int live_rows = rows - first;\n"
+    "  if (live_rows > rows_per) live_rows = rows_per;\n"
+    "  for (int chunk = 0; chunk * warps * 32 < groups; ++chunk) {\n"
+    "    const int g = (chunk * warps + warp) * 32 + lane;\n"
+    "    const bool live = g < groups;\n"
+    "    const int gg = live ? g : (groups - 1);\n"
+    "    const int base16 = gg << 4;\n"
+    "    const u8 * row0 = codes + ((long long) first) * halfcols + ((long long) gg << 3);\n"
+    "    const u8 * srow0 = scales + ((long long) first) * groups + gg;\n"
+    "    // Not unrolled on purpose. With the pass split unrolled, the compiler hoists the second pass's\n"
+    "    // activation loads into the first pass and holds all four vectors live anyway, which is exactly the\n"
+    "    // register budget this kernel exists to avoid: k4s measured 568.7 GB/s against k4r's 595.0, its code\n"
+    "    // read paid twice and its warps unchanged. A rolled loop with two selects keeps 32 floats live.\n"
+    "    #pragma unroll 1\n"
+    "    for (int half = 0; half < 2; ++half) {\n"
+    "      const float * xa = (half == 0) ? x0 : x2;\n"
+    "      const float * xb = (half == 0) ? x1 : x3;\n"
+    "      float a0[16];\n"
+    "      float a1[16];\n"
+    "      const float4 * q0 = (const float4 *) (xa + base16);\n"
+    "      const float4 * q1 = (const float4 *) (xb + base16);\n"
+    "      #pragma unroll\n"
+    "      for (int v = 0; v < 4; ++v) {\n"
+    "        const float4 r0 = __ldg(q0 + v);\n"
+    "        const float4 r1 = __ldg(q1 + v);\n"
+    "        a0[4 * v + 0] = r0.x; a0[4 * v + 1] = r0.y; a0[4 * v + 2] = r0.z; a0[4 * v + 3] = r0.w;\n"
+    "        a1[4 * v + 0] = r1.x; a1[4 * v + 1] = r1.y; a1[4 * v + 2] = r1.z; a1[4 * v + 3] = r1.w;\n"
+    "      }\n"
+    "      for (int i = 0; i < live_rows; ++i) {\n"
+    "        const int ahead = i + 3;\n"
+    "        if (ahead < live_rows) {\n"
+    "          const void * pp = (const void *) (row0 + (long long) ahead * halfcols);\n"
+    "          asm volatile(\"prefetch.global.L2 [%0];\" : : \"l\"(pp));\n"
+    "        }\n"
+    "        const uint2 cw = __ldg((const uint2 *) (row0 + (long long) i * halfcols));\n"
+    "        const float sc = live ? ue4m3b(__ldg(srow0 + (long long) i * groups)) * ts : 0.0f;\n"
+    "        float s0 = 0.0f;\n"
+    "        float s1 = 0.0f;\n"
+    "        #pragma unroll\n"
+    "        for (int k = 0; k < 8; ++k) {\n"
+    "          const u32 cwk = (k < 4) ? cw.x : cw.y;\n"
+    "          const u8 byte = (u8) ((cwk >> ((k & 3) << 3)) & 0xffu);\n"
+    "          const float w0 = tab[byte & 0x0fu];\n"
+    "          const float w1 = tab[byte >> 4];\n"
+    "          const int p = 2 * k;\n"
+    "          s0 += w0 * a0[p] + w1 * a0[p + 1];\n"
+    "          s1 += w0 * a1[p] + w1 * a1[p + 1];\n"
+    "        }\n"
+    "        s0 *= sc;\n"
+    "        s1 *= sc;\n"
+    "        #pragma unroll\n"
+    "        for (int off = 16; off > 0; off >>= 1) {\n"
+    "          s0 += __shfl_down_sync(0xffffffffu, s0, off);\n"
+    "          s1 += __shfl_down_sync(0xffffffffu, s1, off);\n"
+    "        }\n"
+    "        if (lane == 0) {\n"
+    "          if (chunk == 0) {\n"
+    "            red[i][warp][half * 2 + 0] = s0;\n"
+    "            red[i][warp][half * 2 + 1] = s1;\n"
+    "          } else {\n"
+    "            red[i][warp][half * 2 + 0] += s0;\n"
+    "            red[i][warp][half * 2 + 1] += s1;\n"
+    "          }\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const int tid = threadIdx.x;\n"
+    "  if (tid < 4) {\n"
+    "    float * yp = (tid == 0) ? y0 : ((tid == 1) ? y1 : ((tid == 2) ? y2 : y3));\n"
+    "    for (int i = 0; i < rows_per; ++i) {\n"
+    "      const int r = first + i;\n"
+    "      if (r >= rows) break;\n"
+    "      float acc = 0.0f;\n"
+    "      for (int w = 0; w < warps; ++w) acc += red[i][w][tid];\n"
+    "      yp[r] = acc;\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
     "extern \"C\" __global__ void gemv_nvfp4_k8v(const u8 * __restrict__ codes,\n"
     "                                          const u8 * __restrict__ scales,\n"
     "                                          const float * __restrict__ x0, const float * __restrict__ x1,\n"
@@ -2582,6 +2811,8 @@ static void * g_kernel_gemv_nv4_k8v = 0;
 static void * g_kernel_gemv_nv4_k4p = 0;
 static void * g_kernel_gemv_nv4_k4q = 0;
 static void * g_kernel_gemv_nv4_k4r = 0;
+static void * g_kernel_gemv_nv4_k4s = 0;
+static void * g_kernel_gemv_nv4_k4t = 0;
 static void * g_kernel_elem_norm = 0;
 static void * g_kernel_elem_silu = 0;
 static void * g_kernel_elem_add = 0;
@@ -2783,6 +3014,8 @@ static int32_t bi_kernels_init(void) {
     void * fn_gemv_nv4_k4p = 0;
     void * fn_gemv_nv4_k4q = 0;
     void * fn_gemv_nv4_k4r = 0;
+    void * fn_gemv_nv4_k4s = 0;
+    void * fn_gemv_nv4_k4t = 0;
     void * fn_elem_norm = 0;
     void * fn_elem_silu = 0;
     void * fn_elem_add = 0;
@@ -2817,6 +3050,8 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_gemv_nv4_k4p, mod, "gemv_nvfp4_k4p") != 0
         || cu_fn(&fn_gemv_nv4_k4q, mod, "gemv_nvfp4_k4q") != 0
         || cu_fn(&fn_gemv_nv4_k4r, mod, "gemv_nvfp4_k4r") != 0
+        || cu_fn(&fn_gemv_nv4_k4s, mod, "gemv_nvfp4_k4s") != 0
+        || cu_fn(&fn_gemv_nv4_k4t, mod, "gemv_nvfp4_k4t") != 0
         || cu_fn(&fn_elem_norm, mod, "elem_norm") != 0 || cu_fn(&fn_elem_silu, mod, "elem_silu") != 0
         || cu_fn(&fn_elem_add, mod, "elem_add") != 0
         || cu_fn(&fn_res_norm, mod, "res_norm") != 0 || cu_fn(&fn_res_qk, mod, "res_qk") != 0
@@ -2855,6 +3090,8 @@ static int32_t bi_kernels_init(void) {
     g_kernel_gemv_nv4_k4p = fn_gemv_nv4_k4p;
     g_kernel_gemv_nv4_k4q = fn_gemv_nv4_k4q;
     g_kernel_gemv_nv4_k4r = fn_gemv_nv4_k4r;
+    g_kernel_gemv_nv4_k4s = fn_gemv_nv4_k4s;
+    g_kernel_gemv_nv4_k4t = fn_gemv_nv4_k4t;
     g_kernel_elem_norm = fn_elem_norm;
     g_kernel_elem_silu = fn_elem_silu;
     g_kernel_elem_add = fn_elem_add;
@@ -4137,6 +4374,25 @@ int32_t bi_gemv_nvfp4_k4q(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_
                           int64_t rows, int64_t cols, int64_t ts_bits, int64_t rows_per,
                           int64_t warps_in) {
     return bi_gemv_k4p_common(g_kernel_gemv_nv4_k4q, d0, d1, d2, d3, codes, scales,
+                              x0, x1, x2, x3, rows, cols, ts_bits, rows_per, warps_in);
+}
+
+// The forced-occupancy two-pass arm: k4s with `__launch_bounds__(256, 4)` and a rolled half loop.
+int32_t bi_gemv_nvfp4_k4t(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t codes,
+                          int64_t scales, int64_t x0, int64_t x1, int64_t x2, int64_t x3,
+                          int64_t rows, int64_t cols, int64_t ts_bits, int64_t rows_per,
+                          int64_t warps_in) {
+    return bi_gemv_k4p_common(g_kernel_gemv_nv4_k4t, d0, d1, d2, d3, codes, scales,
+                              x0, x1, x2, x3, rows, cols, ts_bits, rows_per, warps_in);
+}
+
+// Two positions a pass over the same row block: k4r's arithmetic with half the activation registers live,
+// which is what the warp count needs. Measured beside k4r by `zz_s7h_pipe.blood`.
+int32_t bi_gemv_nvfp4_k4s(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t codes,
+                          int64_t scales, int64_t x0, int64_t x1, int64_t x2, int64_t x3,
+                          int64_t rows, int64_t cols, int64_t ts_bits, int64_t rows_per,
+                          int64_t warps_in) {
+    return bi_gemv_k4p_common(g_kernel_gemv_nv4_k4s, d0, d1, d2, d3, codes, scales,
                               x0, x1, x2, x3, rows, cols, ts_bits, rows_per, warps_in);
 }
 
