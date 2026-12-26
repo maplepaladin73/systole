@@ -137,6 +137,9 @@ pub extern service Sys {
     /// activations or the codes are what limits it.
     priv fn bi_gemv_nvfp4_probe(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64,
                                 ts_bits: i64) -> i32 = "bi_gemv_nvfp4_probe";
+    /// R rows to a lane: `variant` is R and `warps` is the block shape.
+    priv fn bi_gemv_nvfp4_r(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64,
+                            ts_bits: i64, variant: i64, warps: i64) -> i32 = "bi_gemv_nvfp4_r";
 
     /// Four lanes through one pass of the same weights: `x` and the destination are interleaved by lane.
     priv fn bi_gemv_nvfp4_l4(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64, ts_bits: i64) -> i32 = "bi_gemv_nvfp4_l4";
