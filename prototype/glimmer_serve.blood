@@ -28,6 +28,7 @@ fn generate(
     g: pack.Section,
     kv: KvCache,
     kv1: KvCache,
+    mut r: Res,
     w: RunW,
     lctx: LoopDev,
     prompt: [u32],
@@ -38,13 +39,12 @@ fn generate(
     needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
     let started = std.sys.Clock.now()
-    let spent: Vec<f32> = Vec.with_capacity(0u64)
-    let trace: Vec<f32> = Vec.with_capacity(0u64)
     let out: Vec<u32> = Vec.with_capacity(max_new + prompt.len())
 
-    let caps: Vec<f32> = Vec.with_capacity(0u64)
+    // `sink` is the core-stream recorder, which serving never asks for: it is one download a token that
+    // only a comparison wants.
     let sink: Vec<f32> = Vec.with_capacity(0u64)
-    let logits = forward_looped_at(dev, p, g, prompt, 0u64, mut trace, kv, kv1, mut spent, w, lctx, mut sink)?
+    let logits = forward_looped_res(mut r, dev, p, g, prompt, 0u64, kv, kv1, w, lctx, false, mut sink)?
     let prefill_done = std.sys.Clock.now()
     let position = prompt.len()
 
@@ -54,7 +54,8 @@ fn generate(
         out.push(tok.to_u32())
         // one token of work, at the position it belongs to
         let one: [u32; 1] = [tok.to_u32()]
-        let next = forward_looped_at(dev, p, g, one, position + t, mut trace, kv, kv1, mut spent, w, lctx, mut sink)?
+        let next = forward_looped_res(mut r, dev, p, g, one, position + t, kv, kv1, w, lctx, false,
+            mut sink)?
         logits = next
         t = t + 1u64
     }
@@ -121,7 +122,7 @@ pub struct Answer {
 
 /// Everything a request can ask for, decided from the parsed head and body alone — no socket, so this is
 /// testable directly.
-pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, kv: KvCache, kv1: KvCache, w: RunW, lctx: LoopDev, raw: [u8]) -> Answer
+pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, kv: KvCache, kv1: KvCache, mut r: Res, w: RunW, lctx: LoopDev, raw: [u8]) -> Answer
     needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
     let .Some(h) = parse_head(raw) else {
@@ -153,7 +154,7 @@ pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, kv: KvCache, kv1: KvCache
         let max_new = json_u64(body, text_bytes("max_tokens").view_of()) ?? 16u64
         let temperature = json_f64(body, text_bytes("temperature").view_of()) ?? 0.0f64
         let seed = json_u64(body, text_bytes("seed").view_of()) ?? 1u64
-        let done = generate(dev, p, g, kv, kv1, w, lctx, prompt.view_of(), max_new, temperature.to_f32(), seed)?
+        let done = generate(dev, p, g, kv, kv1, mut r, w, lctx, prompt.view_of(), max_new, temperature.to_f32(), seed)?
         return Answer { status: "200 OK", body: completion_json(done) }
     }
     Answer { status: "404 Not Found", body: "{\"error\":\"no such route\"}" }
@@ -181,6 +182,11 @@ pub fn serve(port: i32)
         let lctx = loop_dev(true)?
         let gk = golden_open("tools/loop_ckpt")?
         let w = loop_run_load(gk, lctx, 1.0f32)?
+        // The resident path's buffers, its 5.5 MB of norm weights and the adapter's 112 gates: once, at
+        // startup, because none of them change.
+        let r = res_new()?
+        let r = res_load_norms(mut r, p, g)?
+        let r = res_load_gates(mut r, w)?
         let l = net.listen(port, false, 8)?
         std.sys.Stdio.write_out("  serving on 127.0.0.1:${port}\n")?
         let running = true
@@ -188,7 +194,7 @@ pub fn serve(port: i32)
             let c = net.accept(l)?
             net.set_timeout(c, 300000i32)?
             let raw = read_request(c)?
-            let a = answer(dev, p, g, kv, kv1, w, lctx, raw.view_of())?
+            let a = answer(dev, p, g, kv, kv1, mut r, w, lctx, raw.view_of())?
             let text = reply(a.status, a.body)
             net.write_all(c, text_bytes(text).view_of())?
             net.close(c)?
