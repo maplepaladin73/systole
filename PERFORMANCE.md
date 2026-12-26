@@ -813,6 +813,20 @@ Measured on the 5090 by `prototype/zz_s7_lane_engine.blood`:
 | worst final logit difference | 0.111 (lanes 0.111 / 0.094 / 0.046 / 0.083), inside the 0.156 bound of §8.5 |
 | lane parks | 7 of 8 steps: the shortest request finished first and replayed while the others ran, and still answered what it answered alone |
 | one slot admitted mid flight, after another was retired | agreed **3 of 3**, worst 0.073, with lanes 1-3 holding positions 14 / 4 / 7 at the moment of admission |
+| **the replay across a ring wrap**, at production window geometry: a 2058-position request through a 2048-cell window, with lanes 2 and 3 empty and parked for the whole run | agreed **3 of 3 and 2 of 2**, worst final difference 0.105 and 0.182, long lane ended at 2061 |
+
+The ring wrap was the question worth asking: a windowed layer writes `pos % cap`, so a replay of position
+`p` writes the cell that position `p - cap` will later be read from. The test above crosses that boundary
+with two lanes parked throughout, and both parked lanes still answer what they answer alone, which is the
+measurement the design needed.
+
+**A ceiling found on the way, worth recording.** The first version of this test failed with CUDA error tag
+`-3`, and neither memory nor the cache geometry was the cause: `BI_MAX_BUFFERS` in `vendor/cuda/shim.c` is
+4096, `BI_ERR_REGISTRY_FULL` is `-3`, and **buffers are never freed**. A test that allocates a reference
+cache per request (52 layers x 2 buffers x 4 lanes = 416 a cache) exhausts the table long before the card
+runs out of memory — the run that failed was at 16.2 GB of 32.6 GB. The fix is not a bigger table: it is
+that lanes are **reused**, which is what a server does anyway and what the test now does. `zz_s7b_probe.blood`
+records which geometries allocate, so the next person does not pay for this diagnosis twice.
 
 What this does not claim yet. The transport is unchanged: `serve` still answers one request at a time on a
 single cache, so the schedule above is the engine a four-slot server needs, not yet a server with four
