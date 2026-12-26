@@ -948,3 +948,105 @@ test "measure where a resident token's time goes" {
         assert total > 0.0f32
     }
 }
+
+/// What the core's adapter work costs a token, measured on its own. The core runs 16 steps of one
+/// layer wearing an adapter, each step seven projections, and `lora_add` splits every one into an A and
+/// a B launch: 224 launches a token between them. The core measures 0.497 ms a layer against 0.295 in
+/// pass 0 and the coda, and this says how much of that 0.202 is this.
+///
+/// Two timings, because the two answers mean different things: launches queued with one wait at the
+/// end are what the pipeline can hide, and a wait after every layer is what it cannot.
+test "what the core's adapter launches cost a token" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        // The seven projections' (k, out) in the core's order: q, k, v, o, gate, up, down.
+        let ks: Vec<u64> = Vec.with_capacity(N_TARGET)
+        ks.push(EMBED)
+        ks.push(EMBED)
+        ks.push(EMBED)
+        ks.push(Q_ROWS)
+        ks.push(EMBED)
+        ks.push(EMBED)
+        ks.push(FFN)
+        let outs: Vec<u64> = Vec.with_capacity(N_TARGET)
+        outs.push(Q_ROWS)
+        outs.push(KV_ROWS)
+        outs.push(KV_ROWS)
+        outs.push(EMBED)
+        outs.push(FFN)
+        outs.push(FFN)
+        outs.push(EMBED)
+
+        let dev_x = cuda.Gpu.alloc(FFN * 4u64)?
+        let dev_a = cuda.Gpu.alloc(LOOP_RANK * FFN * 4u64)?
+        let dev_b = cuda.Gpu.alloc(FFN * LOOP_RANK * 4u64)?
+        let dev_y = cuda.Gpu.alloc(FFN * 4u64)?
+        let dev_h = cuda.Gpu.alloc(32u64 * 4u64)?
+        let dev_gates = cuda.Gpu.alloc(CORE_LEN * N_TARGET * LOOP_RANK * 4u64)?
+        let held = blood_inference.zeros(EMBED)
+        let failed: Option<cuda.Error> = .None
+        let queued_ns: u64 = 0u64
+        let waited_ns: u64 = 0u64
+        let trip_ns: u64 = 0u64
+        let reps = 5u64
+        try {
+            // (a) all 224 a token, one wait at the end
+            let t0 = std.sys.Clock.now()
+            for _ in 0..reps {
+                for step in 0..CORE_LEN {
+                    for s in 0..N_TARGET {
+                        let gbase = (step * N_TARGET + s) * LOOP_RANK
+                        cuda.Gpu.res_lora_a(dev_h, dev_x, dev_a, dev_gates, gbase, ks[s], LOOP_RANK)?
+                        cuda.Gpu.res_lora_b(dev_y, dev_h, dev_b, LOOP_RANK, outs[s], 0u64,
+                            LOOP_LORA_SCALE)?
+                    }
+                }
+            }
+            cuda.Gpu.sync()?
+            queued_ns = (std.sys.Clock.now() - t0) / reps
+
+            // (b) the same, but waiting after each layer, which is the shape a dependency forces
+            let t1 = std.sys.Clock.now()
+            for _ in 0..reps {
+                for step in 0..CORE_LEN {
+                    for s in 0..N_TARGET {
+                        let gbase = (step * N_TARGET + s) * LOOP_RANK
+                        cuda.Gpu.res_lora_a(dev_h, dev_x, dev_a, dev_gates, gbase, ks[s], LOOP_RANK)?
+                        cuda.Gpu.res_lora_b(dev_y, dev_h, dev_b, LOOP_RANK, outs[s], 0u64,
+                            LOOP_LORA_SCALE)?
+                    }
+                    cuda.Gpu.sync()?
+                }
+            }
+            cuda.Gpu.sync()?
+            waited_ns = (std.sys.Clock.now() - t1) / reps
+
+            // (c) and the four mixer round trips a token: the residual back, blended, and up again
+            let t2 = std.sys.Clock.now()
+            for _ in 0..reps {
+                for _ in 0..4u64 {
+                    cuda.Gpu.download_at(mut held.view_of_mut(), 0u64, dev_x, 0u64, EMBED)?
+                    cuda.Gpu.upload_at(dev_x, 0u64, held.view_of())?
+                }
+            }
+            trip_ns = (std.sys.Clock.now() - t2) / reps
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+        let _ = cuda.Gpu.release(dev_x) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_a) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_b) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_y) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_h) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_gates) catch { _ => () }
+        if failed is .Some(reason) { fail reason }
+
+        let queued_us = queued_ns / 1000u64
+        let waited_us = waited_ns / 1000u64
+        let trip_us = trip_ns / 1000u64
+        std.sys.Stdio.write_out("  224 adapter launches, one wait: ${queued_us} us a token\n")?
+        std.sys.Stdio.write_out("  the same with a wait a layer:       ${waited_us} us a token\n")?
+        std.sys.Stdio.write_out("  four mixer round trips:            ${trip_us} us a token\n")?
+        std.sys.Stdio.write_out("  a token is 24270 us, so that is ${(queued_us * 10000u64) / 24270u64} and ${(waited_us * 10000u64) / 24270u64} basis points\n")?
+        assert queued_ns > 0u64
+    }
+}
