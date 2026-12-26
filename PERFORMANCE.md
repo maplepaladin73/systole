@@ -1036,6 +1036,58 @@ shape here: a layer issues five products of different (rows, cols) rather than o
 product leaves SMs idle however fast its bytes move. That is the next measurement, shape by shape, and it is
 the largest single item left in a step.
 
+### 8.12 Where a step really goes: the five products measured, then a profiler
+
+§8.11 left an unexplained ~49 ms in an 85.66 ms step. Two candidate explanations were measured and both
+failed, and the third was found with `nsys`.
+
+**The products are not the loss.** `zz_s7f_shape.blood` measures `gemv_nvfp4_k4m` at the five shapes a layer
+actually issues, cold (each arm preceded by a 150 994 944-byte flush whose own cost is subtracted), and at
+rows 8, 16 and 32:
+
+| product | rows x cols | bytes | tiles | rows 8 | rows 16 | rows 32 |
+|---|---|---|---|---|---|---|
+| attn q\|gate\|k\|v | 8704 x 6656 | 32 587 776 | 544 | 416 GB/s | 406 | 439 |
+| attn output | 6656 x 4096 | 15 335 424 | 416 | 474 | **527** | 376 |
+| ffn gate | 19968 x 6656 | 74 760 192 | 1 248 | 444 | **545** | 507 |
+| ffn up | 19968 x 6656 | 74 760 192 | 1 248 | 443 | **545** | 506 |
+| ffn down | 6656 x 19968 | 74 760 192 | 416 | 526 | **584** | 412 |
+| head (G_OUTPUT) | 202112 x 6656 | 756 707 328 | 12 632 | 444 | 535 | **576** |
+
+A layer's five products are **511.6 us cold at rows 16, 532 GB/s**, and 68 layer calls plus the head is
+19 266 564 096 B -- the 19.27 GB a step reads -- which at that rate is **36.2 ms**. The suspicion that thin
+products idle the SMs is only partly right: 416 tiles against 340 resident slots is 1.22 waves and does pay a
+second wave, yet attn output still reaches 527 GB/s and ffn down 584. Rows 16 is right for every product but
+the head, which prefers 32. **The step is not the GEMV, and this table is the end of that line of enquiry.**
+
+**The profiler, on one step and one chunk at context 8192** (`nsys stats --report cuda_gpu_kern_sum`, capture of
+`zz_s7c_span.blood` at a single span):
+
+| kernel | share of GPU time | instances | avg | median | max |
+|---|---|---|---|---|---|
+| `kv_attn_partial` | **40.0%** | 4 182 | 119.8 us | 25.7 us | 4 213 us |
+| `gemv_nvfp4_k8v` | 25.8% | 2 040 | 158.5 us | 203.0 us | 232.7 us |
+| `gemv_nvfp4_k4m` | 17.0% | 2 082 | 102.5 us | 126.0 us | 227.1 us |
+| `res_norm` | 6.9% | 19 686 | 4.4 us | 4.4 us | 5.5 us |
+| `kv_attn_combine` | 1.9% | 4 182 | 5.7 us | 4.4 us | 70.1 us |
+| `res_lora_a` | 1.8% | 2 304 | 9.9 us | 10.1 us | 30.4 us |
+| `kv_put`, `elem_add`, `elem_silu`, `res_qk`, `res_gate`, `res_copy` | 0.3 to 0.8% each | | | | |
+
+**Attention is the largest single cost of a decode step, ahead of reading the weights.** That is the opposite
+of what §8.11's flat decode row suggested, and the resolution of the paradox is the point: the step is flat
+from 8192 to 32768 because 51 of its 68 layer calls are capped at a 2 048-position window and cost the same at
+any context. Attention being "free at short context" was wrong; it is *constant* at short context, and the
+constant is roughly half a step.
+
+The shape of the cost says the decomposition is the suspect, not the arithmetic: about 272 attention calls
+produced 4 182 launches, roughly fifteen a call, at a median of 25.7 us each, for a fixed 2 048-cell problem
+that four query rows should walk in a few microseconds. §8.6's group count is chosen from the live span, which
+is right for a full-span layer and leaves a windowed layer with the parallelism of a span it does not read.
+
+**What the whole step now adds up to** at 8192: 36.2 ms of products + ~45 ms of attention, launches and
+elementwise, of which the elementwise chain is measured at 3.05 ms over 1 904 launches (§8.11). Attention is
+the target, and it is a launch-decomposition and occupancy problem, not a bytes problem.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
