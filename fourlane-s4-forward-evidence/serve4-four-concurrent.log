@@ -1,0 +1,12 @@
+  opening /home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt
+  uploaded 262 four-bit tensors
+  kv bytes: full 7366115328, core only 2266497024
+  serving four lanes on 127.0.0.1:8099
+  lane 0: 20 tokens in, 6 wanted
+  lane 1: 200 tokens in, 10 wanted
+  lane 2: 60 tokens in, 4 wanted
+  lane 3: 12 tokens in, 8 wanted
+  lane 0: 6 tokens, 3122.026219 ms, 5.830823977496868 tok/s
+  lane 3: 8 tokens, 3406.692524 ms, 5.835191796941055 tok/s
+  lane 2: 4 tokens, 4555.271766 ms, 17.066438822881807 tok/s
+  lane 1: 10 tokens, 5251.12911 ms, 17.006994165466633 tok/s

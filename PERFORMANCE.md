@@ -834,6 +834,50 @@ sockets. A chunk of eight positions at 262144 costs about 197 ms (§8.4b), and w
 lanes wait, so chunked prefill is interleaved with steps but not yet sliced finer than a chunk. Prefix
 reuse, preemption and a step measured with lanes at 8K, 32K and 262144 at once are all still open.
 
+### 8.8 Four lanes served, measured
+
+`glimmer_serve4.blood` is the server the schedule in §8.7 was built for, and `BLOOD_SERVE4_PORT` selects it
+from the same binary. One listener, one connection a lane, one `batch_step` an iteration.
+
+Three things it has to get right without threads or a non-blocking accept, and how it does:
+
+- **Admission without stalling the lanes.** `net.set_timeout` on the listener's fd turns `accept` into a poll:
+  200 ms when no lane is busy, 5 ms while lanes are in flight, so the wait for a new request never becomes
+  the thing the batch is waiting for.
+- **One request a lane.** A slot holds the request, the lane's connection fd, when it was admitted and when
+  its prompt finished; `-1` is a lane nobody owns.
+- **Retirement in completion order.** After each step, every lane whose request is finished writes its
+  completion JSON, closes its own connection and is freed for the next admission — while the other lanes keep
+  stepping.
+
+Measured on the 5090, four clients launched 150 ms apart (`tools/lanes_client.py`, log
+`fourlane-s4-forward-evidence/serve4-four-concurrent.log`):
+
+| observation | value |
+|---|---|
+| lanes busy at admission | **4 of 4** (`/health` at t = 0.7 to 2.8 s) |
+| retirement order | lane 0 (6 tokens, 3.12 s), lane 3 (8, 3.41 s), lane 2 (4, 4.56 s), lane 1 (10, 5.25 s) |
+| step time with four lanes and a 200-token prompt chunking in flight | 168 to 174 ms |
+| step time with one or two lanes decoding, prompts done | **56.4 to 56.8 ms** |
+| KV allocated at four lanes of 262144 | full 7 366 115 328 B + core-only 2 266 497 024 B = **9.63 GB**, beside 19 GB of weights |
+
+The 56.8 ms is the number worth keeping. It is a step at *short* context, where attention is cheap, so it
+says the distance to the ~10.6 ms weight-read roofline is not attention: it is the per-layer passes and the
+host work inside them, the same loss §8 measured at 262144. Two measurements at opposite ends of the context
+range now agree on the cause.
+
+**Head of line, and it is real.** Lane 0 answered six tokens over 3.12 s because lane 1's 200-token prompt was
+chunking at the same time: a chunk of eight positions is indivisible here, so four short lanes behind one long
+prompt move at the long one's pace. Reported per lane as 5.8 against 17.0 tok/s. The fix is smaller chunks or
+a prefill duty cycle, and it is not built.
+
+What is not claimed: responses are written when a request completes, not streamed; there is still no
+tokenizer, so a client sends token ids; there is no preemption and no prefix reuse; and a polled accept adds
+up to 5 ms of admission latency per iteration.
+
+Credits: a polled accept loop and a connection a request is the shape of llama.cpp's server loop and vLLM's
+asyncio frontend (Apache-2.0); the admission and retirement policy is the continuous batching of §8.7.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and

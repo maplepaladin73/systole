@@ -1,0 +1,405 @@
+/// Four requests at once on one card.
+///
+/// What is concurrent, exactly, because a server that overstates this is worse than a slow one:
+///
+///   - Concurrent: admission. Up to four requests are in flight; each owns one lane of the four-lane
+///     forward and its own row of KV cells. Admission is per iteration -- at most one new connection is
+///     taken per pass -- so a fifth client waits one step, not a turnstile.
+///   - Concurrent: retirement. Every lane that finished in a step is written out, closed and retired in
+///     that same pass, so a lane is reusable the moment its request has been answered. This is continuous
+///     batching as vLLM describes it (Apache-2.0, `vllm/v1/core/scheduler.py`), borrowed as an idea and
+///     not copied: a finished slot leaves between steps, it does not wait for the batch to drain.
+///   - Concurrent: per-lane positions. A prefill chunk on the lane with the most prompt left overlaps the
+///     decode position of the other three, and each lane writes the position it is given, so four
+///     requests share one read of the 19 GB of weights.
+///   - NOT concurrent, and NOT streamed: a response is written when its request is complete, as one JSON
+///     body. There is no token stream, no SSE, no partial write, and no `stream: true` -- asking for one
+///     gets the whole answer at the end. A client that wants its first token sooner must ask for fewer
+///     tokens. That is a limit of what is here, not a schedule to fix.
+///   - NOT concurrent: parsing, socket reads and socket writes run on the same thread as the forward pass,
+///     so a client that stalls in the middle of its request head holds the loop. That is why the read
+///     timeout is two seconds here and not the five minutes the single-request server allowed. The bound is
+///     per receive, not per request: a peer that dribbles one byte at a time still holds the loop for as
+///     long as it likes, because the reader has no deadline for the request as a whole.
+///   - NOT concurrent: the card. One card, one set of weights, one pair of caches. Four requests share it;
+///     they never run on it at the same time.
+///
+/// On accept: `vendor/net` has no non-blocking accept and no threads, so admission is a poll built from
+/// what exists -- `bi_srv_timeout` sets SO_RCVTIMEO/SO_SNDTIMEO by descriptor, and a receive timeout on a
+/// listening socket bounds `accept`, which returns EAGAIN instead of waiting. Measured on this host: a
+/// 200 ms receive timeout on the listener made `accept` return EAGAIN (errno 11) after 201 ms, so the
+/// bound is real and not an assumption about the kernel. Two waits cover the two states of the server:
+///
+///   - nothing in flight: wait up to IDLE_MS. Blocking is free here because nothing is stalled.
+///   - something in flight: wait up to POLL_MS (2 ms), so the next step begins within 2 ms of the last one
+///     and the lanes in flight keep moving even when no new client ever arrives. A purely blocking accept
+///     is only correct for a server that is idle, and this one is not.
+///
+/// A step measured 115.0 ms for four lanes at 262144 context, so 2 ms of accept is under 2% of an
+/// iteration. One consequence worth stating: an iteration with every lane empty runs no step at all. There
+/// is nothing to advance, and replaying four parked lanes for as long as the server sits idle would spend
+/// the card to produce nothing.
+///
+/// Routes, unchanged in shape from `glimmer_serve.blood`:
+///
+///     GET  /health          -> ok, engine, loop, tokenizer, plus lanes_busy / lanes_free / last_step_ms
+///     GET  /v1/models       -> one model
+///     POST /v1/completions  -> {"tokens":[...],"ms":...,"tok_per_s":...}
+///
+/// A fifth concurrent request gets a 503 naming the busy lane count instead of a queue: a queue would be
+/// this process holding prompts nobody has measured, and a client that can retry is better served by being
+/// told than by being made to wait behind a request it cannot see.
+namespace glimmer
+
+// ---------------------------------------------------------------------------
+// The shape of one request
+// ---------------------------------------------------------------------------
+
+/// What a parsed request asks for, decided from the bytes alone -- no socket, no card -- so this is
+/// testable directly.
+pub enum Decision {
+    /// A reply the caller can write as it stands: a route, a refusal, or the 503 for a full server.
+    Reply { status: str, body: str }
+    /// A lane to open, and the knobs the request set.
+    Admit { prompt: Vec<u32>, want: u64, temperature: f32, seed: u64 }
+}
+
+/// The width of the batch: four lanes is the width the four-lane forward has.
+priv const LANES4: u64 = 4u64
+/// Longest the loop waits for a client while every lane is empty.
+priv const IDLE_MS: i32 = 250i32
+/// Longest the loop waits for a client while lanes are busy: the ceiling on how far a step is delayed.
+priv const POLL_MS: i32 = 2i32
+/// Reading one request head is the only place a peer can hold the whole engine, so it is bounded tightly.
+priv const HEAD_MS: i32 = 2000i32
+
+/// True when a lane holds no request. `Empty` is the lane nobody owns; every other state is work in flight.
+priv fn slot_free(s: Slot) -> bool {
+    if s.state is .Empty {
+        return true
+    }
+    false
+}
+
+/// How many lanes nobody owns, which is exactly the number of requests the next admission can take.
+priv fn lanes_free(slots: [Slot]) -> u64 {
+    let n = 0u64
+    for i in 0..slots.len() {
+        if slot_free(slots[i]) {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+/// The lowest lane nobody owns. `decide4` refuses a request when there is no free lane, so a caller that
+/// got an `Admit` back always finds one here.
+priv fn free_lane(slots: [Slot]) -> u64 {
+    for i in 0..slots.len() {
+        if slot_free(slots[i]) {
+            return i
+        }
+    }
+    // Unreachable by the contract above. Lane 0 is the harmless answer: opening it is what any caller
+    // would do next, and the lane it replaces holds nothing.
+    0u64
+}
+
+/// `{"tokens":[...],"ms":...,"tok_per_s":...}`, the same shape the single-request server returns, so a
+/// client needs no second parser when the engine grows to four lanes.
+priv fn completion_json4(tokens: [u32], ms: f64, tok_per_s: f64) -> str {
+    let s = std.text.with_capacity(256u64 + tokens.len() * 8u64)
+    std.text.push(mut s, "{\"tokens\":[")
+    for i in 0..tokens.len() {
+        if i > 0u64 { std.text.push(mut s, ",") }
+        std.text.push(mut s, "${tokens[i]}")
+    }
+    std.text.push(mut s, "],\"ms\":")
+    std.text.push(mut s, "${ms}")
+    std.text.push(mut s, ",\"tok_per_s\":")
+    std.text.push(mut s, "${tok_per_s}")
+    std.text.push(mut s, "}")
+    s
+}
+
+/// Reads until the head is complete, then until the body the head declared has arrived.
+///
+/// Copied from `glimmer_serve.blood`, where it is private to that file, and kept identical: a client must
+/// not be able to tell the two servers apart by how their request is read.
+priv fn read_request4(c: net.Conn) -> Vec<u8> needs { net.Sys } fails { net.Error } {
+    let all: Vec<u8> = Vec.with_capacity(4096u64)
+    let want: u64 = 0u64
+    let head: Option<Head> = Option.None
+    let reading = true
+    while reading {
+        let chunk: Vec<u8> = Vec.with_capacity(4096u64)
+        for _ in 0u64..4096u64 { chunk.push(0u8) }
+        let n = net.read_into(c, mut chunk.view_of_mut())?
+        if n <= 0i64 { break }
+        for i in 0..n.to_u64() { all.push(chunk[i]) }
+        if head is .None {
+            let maybe = parse_head(all.view_of())
+            if maybe is .Some(h) {
+                head = maybe
+                want = h.body_start + h.content_length
+            }
+        }
+        if head is .Some(_) && all.len() >= want { break }
+    }
+    all
+}
+
+/// The routes, and the one decision that needs the queue's state: a full server refuses before it parses.
+///
+/// `busy` is how many lanes hold a request and `last_step_ns` is the measured duration of the last
+/// `batch_step`, which is the number worth looking at when the card is shared with something else.
+pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64) -> Decision {
+    let .Some(h) = parse_head(raw) else {
+        return Decision.Reply { status: "400 Bad Request", body: "{\"error\":\"incomplete request head\"}" }
+    }
+    let is_get = is_method(raw, h, text_bytes("get").view_of())
+    let is_post = is_method(raw, h, text_bytes("post").view_of())
+
+    if is_get && is_path(raw, h, text_bytes("/health").view_of()) {
+        let freed = if busy >= LANES4 { 0u64 } else { LANES4 - busy }
+        let last_ms = last_step_ns.to_f64() / 1.0e6f64
+        let s = std.text.with_capacity(256u64)
+        std.text.push(mut s, "{\"ok\":true,\"engine\":\"blood\",\"loop\":\"on\",\"tokenizer\":\"not applied\",\"lanes_busy\":")
+        std.text.push(mut s, "${busy}")
+        std.text.push(mut s, ",\"lanes_free\":")
+        std.text.push(mut s, "${freed}")
+        std.text.push(mut s, ",\"last_step_ms\":")
+        std.text.push(mut s, "${last_ms}")
+        std.text.push(mut s, "}")
+        return Decision.Reply { status: "200 OK", body: s }
+    }
+    if is_get && is_path(raw, h, text_bytes("/v1/models").view_of()) {
+        return Decision.Reply {
+            status: "200 OK",
+            body: "{\"object\":\"list\",\"data\":[{\"id\":\"glummer-looped\",\"object\":\"model\"}]}",
+        }
+    }
+    if is_post && is_path(raw, h, text_bytes("/v1/completions").view_of()) {
+        if busy >= LANES4 {
+            return Decision.Reply {
+                status: "503 Service Unavailable",
+                body: "{\"error\":\"all ${LANES4} lanes are busy\",\"lanes_busy\":${busy},\"lanes_free\":0}",
+            }
+        }
+        let body = raw[h.body_start..h.body_start + h.content_length]
+        let .Some(prompt) = json_u32_list(body, text_bytes("tokens").view_of()) else {
+            return Decision.Reply {
+                status: "400 Bad Request",
+                body: "{\"error\":\"send the tokens field as an array of ids; text prompts need the tokenizer\"}",
+            }
+        }
+        if prompt.len() == 0u64 {
+            return Decision.Reply { status: "400 Bad Request", body: "{\"error\":\"tokens is empty\"}" }
+        }
+        let want = json_u64(body, text_bytes("max_tokens").view_of()) ?? 16u64
+        // A prompt plus its completion has to fit one lane's positions: past KV_CONTEXT the lane would write
+        // where the cache does not reach, and a refusal is cheaper than a wrong answer at position 262145.
+        if prompt.len() + want > KV_CONTEXT {
+            return Decision.Reply {
+                status: "400 Bad Request",
+                body: "{\"error\":\"tokens plus max_tokens exceeds the KV context of ${KV_CONTEXT} positions\"}",
+            }
+        }
+        let temperature = json_f64(body, text_bytes("temperature").view_of()) ?? 0.0f64
+        let seed = json_u64(body, text_bytes("seed").view_of()) ?? 1u64
+        return Decision.Admit {
+            prompt: prompt,
+            want: want,
+            temperature: temperature.to_f32(),
+            seed: seed,
+        }
+    }
+    Decision.Reply { status: "404 Not Found", body: "{\"error\":\"no such route\"}" }
+}
+
+/// Writes one lane's completion and closes the connection that asked for it.
+///
+/// A write that fails means the client went away between the request and the answer. That is not
+/// recoverable information -- there is nobody left to tell -- so the lane retires either way and its cells
+/// are reused by the next request. The close is best-effort for the same reason.
+priv fn finish_lane(fd: i64, tokens: [u32], ms: f64, tok_per_s: f64) needs { net.Sys } {
+    let c = net.Conn { fd: fd }
+    let body = completion_json4(tokens, ms, tok_per_s)
+    let status = text_bytes("200 OK")
+    let text = reply(status.view_of(), body)
+    let bytes = text_bytes(text)
+    net.write_all(c, bytes.view_of()) catch { _ => () }
+    net.close(c) catch { _ => () }
+}
+
+// ---------------------------------------------------------------------------
+// The server
+// ---------------------------------------------------------------------------
+
+/// Loads the model once, builds the four-lane caches, binds the port and steps the batch until the process
+/// is killed.
+///
+/// The load sequence is the one `glimmer_serve.blood` uses, in the same order, because the order is what
+/// makes it work: the pack is opened, `gguf` is taken, the weights go up, then the loop adapter and the
+/// resident buffers. Eight `Res` sets of buffers, not one, because the four-lane step and the
+/// eight-position chunk use the same eight buffer sets and no lane owns one.
+///
+/// The listener is loopback-only; exposing a 19 GB model to the network is a decision for whoever runs it,
+/// not a default this code should take.
+pub fn serve4(port: i32)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock, net.Sys }
+    fails { std.sys.IoError, std.Malformed, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError, net.Error } {
+    let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+    std.sys.Stdio.write_out("  opening ${path}\n")?
+    let p = pack.open(path)?
+    // The descriptor is linear: every `?` inside this block is an exit path, so each one has to close it.
+    // One wrapping `catch` does that for all of them at once.
+    let _served = try {
+        let g = p.need("gguf")?
+        let dev = dev_new()?
+        let n = dev_load_all(mut dev, p, g)?
+        std.sys.Stdio.write_out("  uploaded ${n} four-bit tensors\n")?
+        // The four-lane pair: a full-width stream and one that holds only the core's layers, split by the
+        // group sizes measured for each layer kind. Four lanes of 262144 positions.
+        let (kv0, kv1) = kv_new_four_lane(KV_CONTEXT)?
+        let full_bytes = kv_bytes(kv0)
+        let core_bytes = kv_bytes(kv1)
+        std.sys.Stdio.write_out("  kv bytes: full ${full_bytes}, core only ${core_bytes}\n")?
+        let lctx = loop_dev(true)?
+        let gk = golden_open("tools/loop_ckpt")?
+        let w = loop_run_load(gk, lctx, 1.0f32)?
+        // Eight buffer sets once, at startup, because none of them change: r0..r3 are the four lanes of a
+        // step and r0..r7 are the eight positions of a chunk.
+        let r0 = res_new()?
+        let r0 = res_load_norms(mut r0, p, g)?
+        let r0 = res_load_gates(mut r0, w)?
+        let r1 = res_new()?
+        let r1 = res_load_norms(mut r1, p, g)?
+        let r1 = res_load_gates(mut r1, w)?
+        let r2 = res_new()?
+        let r2 = res_load_norms(mut r2, p, g)?
+        let r2 = res_load_gates(mut r2, w)?
+        let r3 = res_new()?
+        let r3 = res_load_norms(mut r3, p, g)?
+        let r3 = res_load_gates(mut r3, w)?
+        let r4 = res_new()?
+        let r4 = res_load_norms(mut r4, p, g)?
+        let r4 = res_load_gates(mut r4, w)?
+        let r5 = res_new()?
+        let r5 = res_load_norms(mut r5, p, g)?
+        let r5 = res_load_gates(mut r5, w)?
+        let r6 = res_new()?
+        let r6 = res_load_norms(mut r6, p, g)?
+        let r6 = res_load_gates(mut r6, w)?
+        let r7 = res_new()?
+        let r7 = res_load_norms(mut r7, p, g)?
+        let r7 = res_load_gates(mut r7, w)?
+
+        let l = net.listen(port, false, 8)?
+        std.sys.Stdio.write_out("  serving four lanes on 127.0.0.1:${port}\n")?
+
+        // The lanes, and the bookkeeping a lane needs beyond its own state: which connection owes it an
+        // answer, when it was admitted, and when its prompt finished. `-1` is a lane nobody owns.
+        let slots: Vec<Slot> = Vec.with_capacity(LANES4)
+        let fds: Vec<i64> = Vec.with_capacity(LANES4)
+        let started: Vec<u64> = Vec.with_capacity(LANES4)
+        let decode_at: Vec<u64> = Vec.with_capacity(LANES4)
+        for _ in 0..LANES4 {
+            slots.push(slot_empty())
+            fds.push(-1i64)
+            started.push(0u64)
+            decode_at.push(0u64)
+        }
+        let last_step_ns = 0u64
+        let running = true
+        while running {
+            let busy = LANES4 - lanes_free(slots.view_of())
+
+            // Admission: one connection per iteration, and the wait is bounded while lanes are in flight so
+            // that the wait never becomes the thing the batch is waiting for.
+            let wait_ms: i32 = if busy == 0u64 { IDLE_MS } else { POLL_MS }
+            net.set_timeout(net.Conn { fd: l.fd }, wait_ms) catch { _ => () }
+            let got = net.accept(l) catch { _ => net.Conn { fd: -1i64 } }
+            if got.fd >= 0i64 {
+                net.set_timeout(got, HEAD_MS) catch { _ => () }
+                let raw = read_request4(got) catch { _ => Vec.with_capacity(0u64) }
+                if raw.len() == 0u64 {
+                    // A peer that connected and left, or one that stalled past HEAD_MS. Nothing to answer.
+                    net.close(got) catch { _ => () }
+                } else {
+                    match decide4(raw.view_of(), busy, last_step_ns) {
+                        .Reply { status, body } => {
+                            let sbytes = text_bytes(status)
+                            let text = reply(sbytes.view_of(), body)
+                            let out = text_bytes(text)
+                            net.write_all(got, out.view_of()) catch { _ => () }
+                            net.close(got) catch { _ => () }
+                        },
+                        .Admit { prompt, want, temperature, seed } => {
+                            let at = free_lane(slots.view_of())
+                            slots[at] = slot_open(prompt.view_of(), want, temperature, seed)
+                            fds[at] = got.fd
+                            started[at] = std.sys.Clock.now()
+                            decode_at[at] = 0u64
+                            std.sys.Stdio.write_out("  lane ${at}: ${prompt.len()} tokens in, ${want} wanted\n") catch { _ => () }
+                        },
+                    }
+                }
+            }
+
+            // One step per iteration that has work. A step advances every lane it is given: the one prefill
+            // chunk (the lane with the most prompt left) and then one position per lane, which is why four
+            // requests share one read of the weights instead of taking four turns on the card.
+            if LANES4 - lanes_free(slots.view_of()) > 0u64 {
+                let began = std.sys.Clock.now()
+                slots = batch_step(dev, p, g, kv0, kv1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+                    mut r5, mut r6, mut r7, move slots)?
+                let ended = std.sys.Clock.now()
+                last_step_ns = ended - began
+
+                // Retirement: every lane whose request finished in this step is answered, closed and freed
+                // here, so the next admission can use it.
+                for i in 0..LANES4 {
+                    if fds[i] >= 0i64 {
+                        // Decode time is the part of a request that is not its prompt, the same split the
+                        // single-request server reports.
+                        if decode_at[i] == 0u64 {
+                            if slots[i].state is .Decode {
+                                decode_at[i] = ended
+                            }
+                        }
+                        if slot_done(slots[i]) {
+                            let out_len = slots[i].out.len()
+                            let admitted_at = started[i]
+                            let decoding_at = decode_at[i]
+                            let total_ns = if ended > admitted_at { ended - admitted_at } else { 0u64 }
+                            let decode_ns = if decoding_at > 0u64 && ended > decoding_at {
+                                ended - decoding_at
+                            } else {
+                                0u64
+                            }
+                            let tok_per_s = if out_len > 0u64 && decode_ns > 0u64 {
+                                (out_len.to_f64() * 1.0e9f64) / decode_ns.to_f64()
+                            } else {
+                                0.0f64
+                            }
+                            let ms = total_ns.to_f64() / 1.0e6f64
+                            finish_lane(fds[i], slots[i].out.view_of(), ms, tok_per_s)
+                            std.sys.Stdio.write_out("  lane ${i}: ${out_len} tokens, ${ms} ms, ${tok_per_s} tok/s\n") catch { _ => () }
+                            fds[i] = -1i64
+                            started[i] = 0u64
+                            decode_at[i] = 0u64
+                            slots[i] = slot_retire()
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        failure => {
+            p.close()?
+            fail failure
+        }
+    }
+    p.close()?
+}
