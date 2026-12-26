@@ -1,0 +1,25 @@
+query-v2 test scope=workspace
+glimmer.one token step at 262144, four lanes, timed whole (depth 0, Direct) native
+  pass cases=1
+  one token step, four lanes at 262144: 114407.82 us
+  so 8.740662 steps a second, 34.962646 tokens across the four lanes
+  phase 0: 49.524776 ms
+  phase 1: 1.197658 ms
+  phase 2: 31.25388 ms
+  phase 3: 28.269388 ms
+  phase 4: 1.596443 ms
+  prefill eight positions at 262144, four lanes: 884137.9 us, 110517.234 us a position
+  so a prefill of 8 positions runs at 36.19345 tokens a second
+  and filling 262144 this way is 7.9723454 hours worst case, 3.9861727 with the average position at half the span
+  prefill eight positions at 262144, batched, one lane: 224620.16 us, 28077.52 us a position
+  against 110517.234 us a position unbatched: 3.9361467 times
+  so a prefill of 8 positions runs at 35.61568 tokens a second
+  and filling 262144 this way is 2.0254188 hours worst case, 1.0127094 with the average position at half the span
+  batched phase 0: 98.92311 ms
+  batched phase 1: 2.377061 ms
+  batched phase 2: 60.97335 ms
+  batched phase 3: 56.557724 ms
+  batched phase 4: 0.718521 ms
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

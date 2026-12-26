@@ -1,0 +1,386 @@
+/// Batched prefill: eight consecutive positions of one lane through one pass of the weights.
+///
+/// A prefill walks all 68 layer calls once per position, so the 18.0 GB of weight bytes is read again
+/// for every position it adds. That is the same waste the four lanes had on the other axis, and the
+/// four-lane kernel is the template: a lane owns a group of sixteen columns, keeps that group's
+/// activations in registers, and the codes are the only per-row traffic. Here the eight activation
+/// rows are eight consecutive positions of one sequence instead of eight sequences.
+///
+/// Two questions, in order. Does it agree with eight single-lane passes -- the parity that says the
+/// nibble order, the group stride, the scale and the eight-way join are right. And on the tensor that
+/// does not fit in cache, what does it cost against the eight passes a prefill of eight positions pays
+/// today (8 x 179 us on 16384 x 19968).
+namespace blood_inference
+
+priv struct K8Planes {
+    codes: Vec<u8>
+    scales: Vec<u8>
+}
+
+priv fn k8_planes(rows: u64, cols: u64) -> K8Planes {
+    let codes: Vec<u8> = Vec.with_capacity(rows * cols / 2u64)
+    for i in 0..rows * cols / 2u64 {
+        codes.push(((i * 37u64 + (i / 8u64) * 11u64) % 256u64).to_u8())
+    }
+    let groups = cols / 16u64
+    let scales: Vec<u8> = Vec.with_capacity(rows * groups)
+    for r in 0..rows {
+        for g in 0..groups {
+            scales.push(((r * 13u64 + g * 29u64) % 256u64).to_u8())
+        }
+    }
+    K8Planes { codes: codes, scales: scales }
+}
+
+/// Eight activations of different shapes, so a position swapped with another cannot pass.
+priv fn k8_activation(c: u64, which: u64) -> f32 {
+    let m = 13u64 + which * 2u64
+    let v = (c * (3u64 + which * 2u64) + which * 5u64) % m
+    v.to_f32() * (0.0625f32 / (1.0f32 + which.to_f32())) - (0.5f32 - which.to_f32() * 0.03125f32)
+}
+
+test "eight positions through one pass of the codes match eight single-lane passes" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        let rows = 48u64
+        let cols = 512u64
+        let ts: f32 = 0.00016421f32
+        let planes = k8_planes(rows, cols)
+        let codes = planes.codes
+        let scales = planes.scales
+
+        let xs = zeros(cols * 8u64)
+        for which in 0..8u64 {
+            for c in 0..cols {
+                xs[which * cols + c] = k8_activation(c, which)
+            }
+        }
+
+        // The host reference: the dequantised weights, one pass a position.
+        let w = pack.dequant(codes, scales, cols, rows, ts)?
+        assert w.len() == rows * cols
+        // The sum of the absolute terms, so a near-zero answer cannot carry an absolute tolerance.
+        let mags = zeros(rows * 8u64)
+        let want = zeros(rows * 8u64)
+        for r in 0..rows {
+            for which in 0..8u64 {
+                let acc: f32 = 0.0f32
+                let mag: f32 = 0.0f32
+                for c in 0..cols {
+                    let term = w[r * cols + c] * xs[which * cols + c]
+                    acc = acc + term
+                    mag = mag + term.abs()
+                }
+                want[r * 8u64 + which] = acc
+                mags[r * 8u64 + which] = mag
+            }
+        }
+
+        let dev_codes = cuda.Gpu.alloc(codes.len())?
+        let dev_scales = cuda.Gpu.alloc(scales.len())?
+        let dev_x: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(cols * 4u64)?, cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?, cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?, cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?, cuda.Gpu.alloc(cols * 4u64)?,
+        ]
+        let dev_y: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+        ]
+        let failed: Option<cuda.Error> = .None
+        try {
+            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_scales, scales)?
+            for which in 0..8u64 {
+                let xv = zeros(cols)
+                for c in 0..cols {
+                    xv[c] = xs[which * cols + c]
+                }
+                cuda.Gpu.upload_at(dev_x[which], 0u64, xv)?
+            }
+            // Warm: the first call compiles the shim.
+            cuda.Gpu.gemv_nvfp4_k8m(dev_y[0u64], dev_y[1u64], dev_y[2u64], dev_y[3u64],
+                dev_y[4u64], dev_y[5u64], dev_y[6u64], dev_y[7u64], dev_codes, dev_scales,
+                dev_x[0u64], dev_x[1u64], dev_x[2u64], dev_x[3u64], dev_x[4u64], dev_x[5u64],
+                dev_x[6u64], dev_x[7u64], rows, cols, ts, 8u64, 4u64)?
+            cuda.Gpu.sync()?
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+        if failed is .Some(reason) { fail reason }
+
+        let worst: f32 = 0.0f32
+        let worst_at: u64 = 0u64
+        for which in 0..8u64 {
+            let got = zeros(rows)
+            let read_back: Option<cuda.Error> = .None
+            try {
+                cuda.Gpu.download(dev_y[which], mut got.view_of_mut())?
+            } catch {
+                failure => { read_back = .Some(failure) }
+            }
+            if read_back is .Some(reason) { fail reason }
+            for r in 0..rows {
+                let d = (got[r] - want[r * 8u64 + which]).abs()
+                if d > worst {
+                    worst = d
+                    worst_at = r * 8u64 + which
+                }
+                assert d <= 4.0e-6f32 * mags[r * 8u64 + which] + 1.0e-5f32
+            }
+        }
+
+        let released_codes = try_release(dev_codes)
+        let released_scales = try_release(dev_scales)
+        if released_codes is .Some(reason) { fail reason }
+        if released_scales is .Some(reason) { fail reason }
+        for which in 0..8u64 {
+            let rx = try_release(dev_x[which])
+            let ry = try_release(dev_y[which])
+            if rx is .Some(reason) { fail reason }
+            if ry is .Some(reason) { fail reason }
+        }
+        std.sys.Stdio.write_out("  PASS: ${rows} rows x 8 positions agree with the host reference, worst ${worst} at ${worst_at} of terms ${mags[worst_at]}\n")?
+    }
+}
+
+test "eight positions through one pass agree when a row is wider than one warp group window" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        // 19968 columns is 1248 groups: eight warps cover 256 of them a pass, so a row's sum needs five
+        // passes and the shared-memory join between them. That path is invisible at 512 columns.
+        let rows = 8u64
+        let cols = 19968u64
+        let ts: f32 = 0.00016421f32
+        let planes = k8_planes(rows, cols)
+        let codes = planes.codes
+        let scales = planes.scales
+
+        let x1 = zeros(cols)
+        for i in 0..cols {
+            x1[i] = (i % 17u64).to_f32() * 0.03125f32 - 0.25f32
+        }
+        // Eight positions of one sequence differ by a scale and a shift, which is what consecutive
+        // positions of a residual stream look like to this kernel: close, not identical.
+        let xs = zeros(cols * 8u64)
+        for which in 0..8u64 {
+            for c in 0..cols {
+                xs[which * cols + c] = x1[c] * (1.0f32 - which.to_f32() * 0.03125f32)
+                    + which.to_f32() * 0.0078125f32
+            }
+        }
+
+        let dev_codes = cuda.Gpu.alloc(codes.len())?
+        let dev_scales = cuda.Gpu.alloc(scales.len())?
+        let dev_x = cuda.Gpu.alloc(cols * 4u64)?
+        let dev_y = cuda.Gpu.alloc(rows * 4u64)?
+        let dev_x8: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(cols * 4u64)?, cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?, cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?, cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?, cuda.Gpu.alloc(cols * 4u64)?,
+        ]
+        let dev_y8: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+        ]
+        let single: [Vec<f32>; 8] = [
+            zeros(rows), zeros(rows), zeros(rows), zeros(rows),
+            zeros(rows), zeros(rows), zeros(rows), zeros(rows),
+        ]
+        let batched: [Vec<f32>; 8] = [
+            zeros(rows), zeros(rows), zeros(rows), zeros(rows),
+            zeros(rows), zeros(rows), zeros(rows), zeros(rows),
+        ]
+        let failed: Option<cuda.Error> = .None
+        try {
+            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_scales, scales)?
+            for which in 0..8u64 {
+                let xv = zeros(cols)
+                for c in 0..cols {
+                    xv[c] = xs[which * cols + c]
+                }
+                cuda.Gpu.upload_at(dev_x8[which], 0u64, xv)?
+            }
+            // A single-lane pass a position, read back before the next overwrites the buffer.
+            for which in 0..8u64 {
+                cuda.Gpu.gemv_nvfp4(dev_y, dev_codes, dev_scales, dev_x8[which], rows, cols, ts)?
+                cuda.Gpu.download(dev_y, mut single[which].view_of_mut())?
+            }
+            cuda.Gpu.gemv_nvfp4_k8m(dev_y8[0u64], dev_y8[1u64], dev_y8[2u64], dev_y8[3u64],
+                dev_y8[4u64], dev_y8[5u64], dev_y8[6u64], dev_y8[7u64], dev_codes, dev_scales,
+                dev_x8[0u64], dev_x8[1u64], dev_x8[2u64], dev_x8[3u64], dev_x8[4u64],
+                dev_x8[5u64], dev_x8[6u64], dev_x8[7u64], rows, cols, ts, 8u64, 8u64)?
+            for which in 0..8u64 {
+                cuda.Gpu.download(dev_y8[which], mut batched[which].view_of_mut())?
+            }
+            cuda.Gpu.sync()?
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+        if failed is .Some(reason) { fail reason }
+
+        let w = pack.dequant(codes, scales, cols, rows, ts)?
+        let worst: f32 = 0.0f32
+        for which in 0..8u64 {
+            for r in 0..rows {
+                let mag: f32 = 0.0f32
+                for c in 0..cols {
+                    mag = mag + (w[r * cols + c] * xs[which * cols + c]).abs()
+                }
+                let d = (batched[which][r] - single[which][r]).abs()
+                if d > worst { worst = d }
+                assert d <= 4.0e-6f32 * mag + 1.0e-5f32
+            }
+        }
+
+        let released_codes = try_release(dev_codes)
+        let released_scales = try_release(dev_scales)
+        let released_x = try_release(dev_x)
+        let released_y = try_release(dev_y)
+        if released_codes is .Some(reason) { fail reason }
+        if released_scales is .Some(reason) { fail reason }
+        if released_x is .Some(reason) { fail reason }
+        if released_y is .Some(reason) { fail reason }
+        for which in 0..8u64 {
+            let rx = try_release(dev_x8[which])
+            let ry = try_release(dev_y8[which])
+            if rx is .Some(reason) { fail reason }
+            if ry is .Some(reason) { fail reason }
+        }
+        std.sys.Stdio.write_out("  PASS: ${rows} rows x 8 positions over five group windows agree with eight single passes, worst ${worst}\n")?
+    }
+}
+
+test "eight positions through one pass of a tensor larger than the cache" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        // 184 MB of codes and scales, the same tensor the single-lane kernel measures 179 us on and the
+        // four-lane one 346 us: a prefill of eight positions pays that read eight times today.
+        let rows = 16384u64
+        let cols = 19968u64
+        let ts: f32 = 0.00016421f32
+        let planes = k8_planes(rows, cols)
+        let codes = planes.codes
+        let scales = planes.scales
+        let x1 = zeros(cols)
+        for i in 0..cols {
+            x1[i] = (i % 17u64).to_f32() * 0.03125f32 - 0.25f32
+        }
+
+        let dev_codes = cuda.Gpu.alloc(codes.len())?
+        let dev_scales = cuda.Gpu.alloc(scales.len())?
+        let dev_x: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(cols * 4u64)?, cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?, cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?, cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?, cuda.Gpu.alloc(cols * 4u64)?,
+        ]
+        let dev_y: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+        ]
+        let got = zeros(rows)
+        let failed: Option<cuda.Error> = .None
+        let base_ns: u64 = 0u64
+        let ns_a: u64 = 0u64
+        let ns_b: u64 = 0u64
+        let ns_c: u64 = 0u64
+        let ns_d: u64 = 0u64
+        let reps = 4u64
+        try {
+            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_scales, scales)?
+            for which in 0..8u64 {
+                cuda.Gpu.upload_at(dev_x[which], 0u64, x1)?
+            }
+            // Warm: the first call pays the first touch of fresh memory.
+            cuda.Gpu.gemv_nvfp4(dev_y[0u64], dev_codes, dev_scales, dev_x[0u64], rows, cols, ts)?
+            cuda.Gpu.sync()?
+            cuda.Gpu.gemv_nvfp4_k8m(dev_y[0u64], dev_y[1u64], dev_y[2u64], dev_y[3u64],
+                dev_y[4u64], dev_y[5u64], dev_y[6u64], dev_y[7u64], dev_codes, dev_scales,
+                dev_x[0u64], dev_x[1u64], dev_x[2u64], dev_x[3u64], dev_x[4u64], dev_x[5u64],
+                dev_x[6u64], dev_x[7u64], rows, cols, ts, 16u64, 8u64)?
+            cuda.Gpu.sync()?
+            // What a prefill of eight positions pays today: eight single-lane passes.
+            let start1 = std.sys.Clock.now()
+            for _ in 0..reps {
+                for which in 0..8u64 {
+                    cuda.Gpu.gemv_nvfp4(dev_y[which], dev_codes, dev_scales, dev_x[which], rows,
+                        cols, ts)?
+                }
+            }
+            cuda.Gpu.sync()?
+            base_ns = std.sys.Clock.now() - start1
+            let start2 = std.sys.Clock.now()
+            for _ in 0..reps {
+                cuda.Gpu.gemv_nvfp4_k8m(dev_y[0u64], dev_y[1u64], dev_y[2u64], dev_y[3u64],
+                    dev_y[4u64], dev_y[5u64], dev_y[6u64], dev_y[7u64], dev_codes, dev_scales,
+                    dev_x[0u64], dev_x[1u64], dev_x[2u64], dev_x[3u64], dev_x[4u64],
+                    dev_x[5u64], dev_x[6u64], dev_x[7u64], rows, cols, ts, 16u64, 8u64)?
+            }
+            cuda.Gpu.sync()?
+            ns_a = std.sys.Clock.now() - start2
+            let start3 = std.sys.Clock.now()
+            for _ in 0..reps {
+                cuda.Gpu.gemv_nvfp4_k8m(dev_y[0u64], dev_y[1u64], dev_y[2u64], dev_y[3u64],
+                    dev_y[4u64], dev_y[5u64], dev_y[6u64], dev_y[7u64], dev_codes, dev_scales,
+                    dev_x[0u64], dev_x[1u64], dev_x[2u64], dev_x[3u64], dev_x[4u64],
+                    dev_x[5u64], dev_x[6u64], dev_x[7u64], rows, cols, ts, 8u64, 8u64)?
+            }
+            cuda.Gpu.sync()?
+            ns_b = std.sys.Clock.now() - start3
+            let start5 = std.sys.Clock.now()
+            for _ in 0..reps {
+                cuda.Gpu.gemv_nvfp4_k8m(dev_y[0u64], dev_y[1u64], dev_y[2u64], dev_y[3u64],
+                    dev_y[4u64], dev_y[5u64], dev_y[6u64], dev_y[7u64], dev_codes, dev_scales,
+                    dev_x[0u64], dev_x[1u64], dev_x[2u64], dev_x[3u64], dev_x[4u64],
+                    dev_x[5u64], dev_x[6u64], dev_x[7u64], rows, cols, ts, 32u64, 8u64)?
+            }
+            cuda.Gpu.sync()?
+            ns_d = std.sys.Clock.now() - start5
+            cuda.Gpu.download(dev_y[0u64], mut got.view_of_mut())?
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+        if failed is .Some(reason) { fail reason }
+
+        let bytes = codes.len() + scales.len()
+        let per_us = base_ns / reps / 1000u64
+        let a = ns_a / reps / 1000u64
+        let b = ns_b / reps / 1000u64
+        let d = ns_d / reps / 1000u64
+        std.sys.Stdio.write_out("  eight single-lane passes: ${per_us} us, ${bytes / per_us} MB/s over ${bytes} bytes\n")?
+        std.sys.Stdio.write_out("  k8 rows 16 / warps 8: ${a} us, ${bytes / a} MB/s\n")?
+        // A thirteen-warp block of this kernel does not launch at all: 128 activation floats a lane
+        // puts it past the register file at 416 threads, so eight warps is the ceiling and the shape
+        // sweep is over `rows_per` rather than over warps.
+        std.sys.Stdio.write_out("  k8 rows 8 / warps 8: ${b} us, ${bytes / b} MB/s\n")?
+        std.sys.Stdio.write_out("  k8 rows 32 / warps 8: ${d} us, ${bytes / d} MB/s\n")?
+        let small0 = if a < b { a } else { b }
+        let small1 = d
+        let best = if small0 < small1 { small0 } else { small1 }
+        let speedup_x100 = if best > 0u64 { per_us * 100u64 / best } else { 0u64 }
+        std.sys.Stdio.write_out("  best ${best} us against ${per_us} us, ${speedup_x100 / 100u64}.${speedup_x100 % 100u64}x; a position ${best / 8u64} us against ${per_us} us\n")?
+        // What a full token's 18.4 GB of these would cost at that rate, the way the four-lane test asks it.
+        let token_us = 18_400_000u64 * best * reps / bytes
+        std.sys.Stdio.write_out("  (a token reading 18.4 GB of these at this rate: ${token_us} us for all eight positions)\n")?
+
+        let released_codes = try_release(dev_codes)
+        let released_scales = try_release(dev_scales)
+        if released_codes is .Some(reason) { fail reason }
+        if released_scales is .Some(reason) { fail reason }
+        for which in 0..8u64 {
+            let rx = try_release(dev_x[which])
+            let ry = try_release(dev_y[which])
+            if rx is .Some(reason) { fail reason }
+            if ry is .Some(reason) { fail reason }
+        }
+        assert got[0u64].to_bits() & 0x7f80_0000u32 != 0x7f80_0000u32
+    }
+}
