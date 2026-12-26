@@ -1048,3 +1048,18 @@ So on this card the engine's throughput is what it is: 41 tok/s now, ~52 at the 
 the activation tile free, and no batching or drafting route past it without hardware dequant,
 which sm_120 does not expose. Getting there needs either a different numeric format
 (MXFP4 via cublasLt, which means requantising the pack) or the Sparks.
+
+### The target, as decided (2026-12-25)
+
+the owner's call, on the evidence above: **accept 41-52 tok/s on the 5090.** Basalt-parity
+throughput is dropped as a target for this GPU and moves to the Sparks. What is left to win
+here, in order:
+
+1. The core's 3.2 ms a token -- 14 `res_lora_a`/`res_lora_b` launches a layer against 16
+   layers, plus four mixer round trips that each drain the queue. Fusing q|k|v and gate|up
+   takes 14 launches to 8; the mixers want a kernel so the residual never leaves the card.
+2. The activation tile, worth 37 of the 179 us a projection at best.
+3. **Perplexity**, which nothing yet measures. The goal's "no compromise in output quality"
+   rests on logit agreement alone: argmax 13796 against the numpy oracle, worst 0.055 against
+   the host path, int8 KV at 0.01 of a logit. A held-out corpus run twice, looped and with
+   the adapter zeroed, is what would make that clause evidence rather than assertion.
