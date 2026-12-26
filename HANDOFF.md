@@ -1098,3 +1098,16 @@ kernels. The fix is to stop launching them one at a time:
 
 Ceiling for this line of work: 44 tok/s (the token with the adapter off), against 41 served
 and the 52 that only a free activation tile would give.
+
+### Served path re-checked after the kernel work (2026-12-25)
+
+The shim gained the tiled k-column kernel and lost nothing else, so this was worth
+re-checking rather than assuming:
+
+    /health        {"ok":true,"engine":"blood","loop":"on","tokenizer":"not applied"}
+    completions    {"tokens":[13796,26,13796,373,5711,...],"tok_per_s":40.56146518639357}
+
+16 tokens from `{"tokens":[954,7963,323,11698,373]}` at 40.56 tok/s, the same number as
+before the kernel work (40.59), and 13796 is the same first token. `gemv_nvfp4` is the
+committed kernel byte for byte: the four-row mapping is a probe, not the default. Card
+released to 3303 MiB, 0%.
