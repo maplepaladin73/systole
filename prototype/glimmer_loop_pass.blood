@@ -183,7 +183,12 @@ pub fn forward_looped_at(
         fail LoadError.NoTokens
     }
     let caps: Vec<f32> = Vec.with_capacity(2u64 * EMBED * tokens.len())
-    let _base = forward_at(dev, p, g, tokens, at, mut trace, kv0, mut spent, mut caps)?
+    // Pass 0 stops where the core ends. The coda re-runs layers 34..51 on pass 1's stream, so pass 0's own
+    // versions of those layers are computed and then thrown away: 18 of 86 layer visits a token, 21% of the
+    // weight traffic, for nothing. The card cache is keyed by position, so the coda overwrites exactly the
+    // slots pass 0 would have written and the numbers are unchanged -- the oracle and zeroed-adapter gates
+    // both still pass at bit equality.
+    let _base = forward_at(dev, p, g, tokens, at, mut trace, kv0, mut spent, mut caps, CORE_END)?
     if caps.len() != 2u64 * EMBED * tokens.len() {
         fail LoadError.HostCacheOffset
     }
