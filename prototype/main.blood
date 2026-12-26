@@ -143,6 +143,16 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fa
         return
     }
 
+    // Four lanes: the same binary and the same listener, but four requests in flight through one read of the
+    // weights. A separate variable rather than a flag on the one above, so a single request on a four-lane
+    // engine stays an explicit choice and the old path keeps answering as it did.
+    if std.sys.Env.var("BLOOD_SERVE4_PORT") is .Some(lanes_text) {
+        provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live, net.Sys } {
+            glimmer.serve4(parse_port(lanes_text))?
+        }
+        return
+    }
+
     let path = "$HOME/models/lfm3-omni/LFM3-Omni-2B-Q8_0.gguf"
     std.sys.Stdio.write_out("Reading GGUF file: ${path}\n")?
 
