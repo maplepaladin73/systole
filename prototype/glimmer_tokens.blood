@@ -1,0 +1,554 @@
+/// The model's tokenizer, read out of the pack instead of guessed at.
+///
+/// `PACK-FORMAT.md` says the container carries `tokenizer/*`, and
+/// `Amuse-Glummer-30B-v1-NVFP4.basalt` does: seven sections, five of them the tokenizer.
+///
+///     tokenizer/chat_template.jinja     17,035 bytes   (not read here)
+///     tokenizer/merges.txt           5,431,037 bytes   439,802 lines
+///     tokenizer/token_type.json        606,144 bytes   (not read here)
+///     tokenizer/tokenizer.json             703 bytes   this file's specification
+///     tokenizer/vocab.json           4,442,420 bytes   202,048 entries
+///
+/// `tokenizer/tokenizer.json` is 703 bytes and says exactly what the tokenizer is:
+///
+///     {"model": "gpt2", "vocab_size": 202048, "n_merges": 439802,
+///      "special_ids": {bos 200000, eos 200001, padding 200018},
+///      "pre_patterns": [the GPT-4o split regex, llama.cpp LLAMA_VOCAB_PRE_TYPE_GPT4O]}
+///
+/// So this is GPT-2 byte-level BPE with the GPT-4o pre-tokenizer. Bytes are first mapped onto 256
+/// printable stand-ins (`vocab.json` is written in those stand-ins), merges are applied in the order
+/// `merges.txt` lists them, and ids 200000..202047 are `<|...|>` control tokens.
+///
+/// Three properties were measured against the real file rather than assumed, and a pack that breaks
+/// any of them is refused instead of silently misread:
+///
+///   1. all 202048 tokens are sequences of the 256 stand-ins, so `decode` can never meet a scalar it
+///      cannot map back to a byte;
+///   2. no token contains a literal space, which is what lets a merge line be split on its one space;
+///   3. `vocab.json` lists ids in ascending order, so the text of token `i` is the `i`th entry.
+///
+/// The tables are built once, at load: every token's text in one arena (`blob` plus `starts`), and the
+/// 439802 merges hashed by their pair of ids. `encode` then costs one hash lookup per candidate pair
+/// and no string work at all, and never needs the text-to-id map again, so that map is dropped when
+/// `load` returns.
+namespace glimmer
+
+/// The two sections an encoder needs. Both are small next to `gguf`, so they are read whole.
+pub const TOKENIZER_VOCAB: str = "tokenizer/vocab.json"
+pub const TOKENIZER_MERGES: str = "tokenizer/merges.txt"
+
+/// What `tokenizer/tokenizer.json` states, and what the section sizes confirm.
+pub const VOCAB_SIZE: u32 = 202048u32
+pub const MERGE_COUNT: u32 = 439802u32
+
+/// Ids 200000..202047 are `token_type.json` type 3 (control); 0..199999 are type 1 (normal).
+pub const FIRST_CONTROL: u32 = 200000u32
+pub const ID_BOS: u32 = 200000u32
+pub const ID_EOS: u32 = 200001u32
+pub const ID_PAD: u32 = 200018u32
+
+/// The deepest rank a merge can carry, so the search for the cheapest pair can start above every one.
+priv const NO_RANK: u64 = 18446744073709551615u64
+
+/// An open tokenizer. Everything `encode` and `decode` need, and nothing else.
+pub struct Tok {
+    /// Every token's text end to end, in id order.
+    pub blob: str,
+    /// `VOCAB_SIZE + 1` offsets into `blob`: token `i` is `blob[starts[i]..starts[i + 1]]`.
+    pub starts: Vec<u64>,
+    /// `(left << 32) | right` -> `(rank << 32) | result`, one entry per line of `merges.txt`.
+    pub merges: std.Map<u64, u64>,
+    /// The 256 byte-level stand-ins: byte -> the id that stands for it.
+    pub byte_id: Vec<u32>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// The byte-level alphabet
+// ---------------------------------------------------------------------------------------------
+
+/// Byte -> the code point that stands for it: GPT-2's `bytes_to_unicode`.
+///
+/// The printable ranges keep their own code point; the 68 bytes that are not printable are handed
+/// 256..323, in ascending byte order. Written as arithmetic rather than as a 256-entry table because
+/// it *is* arithmetic, and the test checks it is a bijection over 0..255.
+priv fn byte_cp(b: u8) -> u32 {
+    if b >= 33u8 && b <= 126u8 { return b.to_u32() }
+    if b >= 161u8 && b <= 172u8 { return b.to_u32() }
+    if b >= 174u8 { return b.to_u32() }
+    if b <= 32u8 { return 256u32 + b.to_u32() }
+    if b <= 160u8 { return b.to_u32() + 162u32 }
+    323u32
+}
+
+/// The inverse of [[byte_cp]], and `Option.None` for a code point that is not a stand-in at all.
+priv fn cp_byte(cp: u32) -> Option<u8> {
+    if cp >= 33u32 && cp <= 126u32 { return Option.Some(cp.to_u8()) }
+    if cp >= 161u32 && cp <= 172u32 { return Option.Some(cp.to_u8()) }
+    if cp >= 174u32 && cp <= 255u32 { return Option.Some(cp.to_u8()) }
+    if cp >= 256u32 && cp <= 288u32 { return Option.Some((cp - 256u32).to_u8()) }
+    if cp >= 289u32 && cp <= 322u32 { return Option.Some((cp - 162u32).to_u8()) }
+    if cp == 323u32 { return Option.Some(173u8) }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading the two sections as text
+// ---------------------------------------------------------------------------------------------
+
+fn is_json_space(b: u8) -> bool {
+    b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8
+}
+
+priv fn skip_json_space(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && is_json_space(b[at]) { at = at + 1u64 }
+    at
+}
+
+/// Reads the JSON string starting at `from`, appending its decoded bytes to `out`, and returns the
+/// offset just past the closing quote.
+///
+/// Only two escapes occur in this pack's `vocab.json` and both were counted: `\"` 1236 times and `\\`
+/// 624 times, with no `\uXXXX` anywhere (the stand-ins are written as literal UTF-8). Anything else is
+/// refused rather than decoded into the wrong token.
+priv fn read_json_string(b: [u8], from: u64, mut out: Vec<u8>) -> u64 fails { std.Malformed } {
+    let at = from
+    if at >= b.len() || b[at] != 34u8 { fail std.Malformed { at: at } }
+    at = at + 1u64
+    let done = false
+    let end: u64 = 0u64
+    while !done {
+        if at >= b.len() { fail std.Malformed { at: at } }
+        let c = b[at]
+        if c == 34u8 {
+            end = at + 1u64
+            done = true
+        } else if c == 92u8 {
+            if at + 1u64 >= b.len() { fail std.Malformed { at: at } }
+            let esc = b[at + 1u64]
+            if esc == 34u8 {
+                out.push(34u8)
+                at = at + 2u64
+            } else if esc == 92u8 {
+                out.push(92u8)
+                at = at + 2u64
+            } else {
+                fail std.Malformed { at: at }
+            }
+        } else {
+            out.push(c)
+            at = at + 1u64
+        }
+    }
+    end
+}
+
+priv fn is_digit_byte(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// The offset just past the run of decimal digits starting at `from`.
+priv fn digits_end(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && is_digit_byte(b[at]) { at = at + 1u64 }
+    at
+}
+
+/// The value of the decimal digits in `b[from..to]`.
+priv fn digits_value(b: [u8], from: u64, to: u64) -> u64 {
+    let n: u64 = 0u64
+    for i in from..to { n = n * 10u64 + (b[i] - 48u8).to_u64() }
+    n
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loading
+// ---------------------------------------------------------------------------------------------
+
+/// `vocab.json` parsed, before the merges are folded in.
+priv struct Vocab {
+    blob: str,
+    starts: Vec<u64>,
+    /// Token text -> id. Only `load` needs it: `byte_id` and the merges are built from it once.
+    ids: std.Map<str, u32>,
+}
+
+/// Parses `vocab.json`, which is one flat object of token text to id in ascending id order.
+///
+/// The ascending order is checked on every entry, not assumed from the file being tidy: if it did not
+/// hold, `starts` would label the wrong token and `decode` would return plausible nonsense.
+priv fn parse_vocab(b: [u8]) -> Vocab fails { std.Malformed } {
+    let blob = std.text.with_capacity(b.len())
+    let starts: Vec<u64> = Vec.with_capacity(VOCAB_SIZE.to_u64() + 1u64)
+    let ids = std.Map.with_capacity<str, u32>(VOCAB_SIZE.to_u64())
+    let at = skip_json_space(b, 0u64)
+    if at >= b.len() || b[at] != 123u8 { fail std.Malformed { at: at } }
+    at = skip_json_space(b, at + 1u64)
+    if at < b.len() && b[at] == 125u8 { fail std.Malformed { at: at } }
+    let going = true
+    let want: u32 = 0u32
+    while going {
+        // Where this token's text starts in the arena, taken before it is appended.
+        starts.push(std.text.len(blob))
+        let raw: Vec<u8> = Vec.with_capacity(16u64)
+        let after_name = read_json_string(b, at, mut raw)?
+        let tok = std.text.from_utf8_slice(raw.view_of())?
+        at = skip_json_space(b, after_name)
+        if at >= b.len() || b[at] != 58u8 { fail std.Malformed { at: at } }
+        at = skip_json_space(b, at + 1u64)
+        if at >= b.len() || !is_digit_byte(b[at]) { fail std.Malformed { at: at } }
+        let after_num = digits_end(b, at)
+        let id = digits_value(b, at, after_num)
+        if id != want.to_u64() { fail std.Malformed { at: at } }
+        ids.insert(tok.clone(), id.to_u32())
+        std.text.push(mut blob, tok)
+        want = want + 1u32
+        at = skip_json_space(b, after_num)
+        if at >= b.len() { fail std.Malformed { at: at } }
+        if b[at] == 44u8 {
+            at = skip_json_space(b, at + 1u64)
+        } else if b[at] == 125u8 {
+            at = at + 1u64
+            going = false
+        } else {
+            fail std.Malformed { at: at }
+        }
+    }
+    starts.push(std.text.len(blob))
+    Vocab { blob: blob, starts: starts, ids: ids }
+}
+
+/// The id of every byte-level stand-in, indexed by byte.
+priv fn build_byte_id(ids: std.Map<str, u32>) -> Vec<u32> fails { std.Malformed } {
+    let byte_id: Vec<u32> = Vec.with_capacity(256u64)
+    for bx in 0..256u64 {
+        let one = std.text.from_scalar(byte_cp(bx.to_u8()))
+        let id = ids.get_str(one) catch { _ => fail std.Malformed { at: bx } }
+        byte_id.push(id)
+    }
+    byte_id
+}
+
+/// Parses `merges.txt` into `(left << 32 | right) -> (rank << 32 | result_id)`.
+///
+/// A merge line is `left SP right` and the rank is the line number, which is what makes the file an
+/// ordering and not just a set. Splitting on the single space is safe because no token contains one:
+/// the space byte is written as `Ġ`, so a line can only have exactly one space, and every line in
+/// this pack has exactly two fields (439802 of 439802 checked).
+priv fn parse_merges(b: [u8], ids: std.Map<str, u32>) -> std.Map<u64, u64> fails { std.Malformed } {
+    let merges = std.Map.with_capacity<u64, u64>(MERGE_COUNT.to_u64())
+    let at: u64 = 0u64
+    let rank: u32 = 0u32
+    while at < b.len() {
+        let line_start = at
+        let line_end = line_start
+        let at_eol = false
+        while line_end < b.len() && !at_eol {
+            if b[line_end] == 10u8 { at_eol = true } else { line_end = line_end + 1u64 }
+        }
+        if line_end > line_start {
+            let space = line_start
+            let have_space = false
+            while space < line_end && !have_space {
+                if b[space] == 32u8 { have_space = true } else { space = space + 1u64 }
+            }
+            if !have_space { fail std.Malformed { at: line_start } }
+            let left = std.text.from_utf8_slice(b[line_start..space])?
+            let right = std.text.from_utf8_slice(b[space + 1u64..line_end])?
+            let joined = std.text.concat(left.clone(), right.clone())
+            let left_id = ids.get_str(left) catch { _ => fail std.Malformed { at: line_start } }
+            let right_id = ids.get_str(right) catch { _ => fail std.Malformed { at: line_start } }
+            let joined_id = ids.get_str(joined) catch { _ => fail std.Malformed { at: line_start } }
+            let key = (left_id.to_u64() << 32) | right_id.to_u64()
+            let value = (rank.to_u64() << 32) | joined_id.to_u64()
+            merges.insert(key, value)
+            rank = rank + 1u32
+        }
+        at = line_end + 1u64
+    }
+    merges
+}
+
+/// Opens `path`, reads the vocab and the merges out of it, and closes it again.
+///
+/// The descriptor is linear, so every step that can fail while it is open closes it on the way out,
+/// the way `pack_engine.blood` does. Only the two small sections are touched: `gguf` is 19 GB and is
+/// never read here, so building a `Tok` costs 9.9 MB of I/O and not a byte of weights.
+pub fn tokens_load(path: str) -> Tok needs { std.sys.Fs } fails { std.sys.IoError, pack.Status, std.Malformed } {
+    let p = pack.open(path)?
+    let vocab_section = p.need(TOKENIZER_VOCAB) catch {
+        failure => {
+            p.close()?
+            fail failure
+        }
+    }
+    let merges_section = p.need(TOKENIZER_MERGES) catch {
+        failure => {
+            p.close()?
+            fail failure
+        }
+    }
+    let vocab_bytes = p.read_all(vocab_section) catch {
+        failure => {
+            p.close()?
+            fail failure
+        }
+    }
+    let merges_bytes = p.read_all(merges_section) catch {
+        failure => {
+            p.close()?
+            fail failure
+        }
+    }
+    p.close()?
+
+    let vocab = parse_vocab(vocab_bytes.view_of())?
+    let byte_id = build_byte_id(vocab.ids)?
+    let merges = parse_merges(merges_bytes.view_of(), vocab.ids)?
+    Tok { blob: vocab.blob, starts: vocab.starts, merges: merges, byte_id: byte_id }
+}
+
+// ---------------------------------------------------------------------------------------------
+// decode
+// ---------------------------------------------------------------------------------------------
+
+/// Appends the bytes token `id` stands for to `raw`.
+///
+/// The code point of each character is mapped back through [[cp_byte]] and the bytes are collected
+/// across tokens before any UTF-8 decoding happens: a multi-byte character that the BPE split over two
+/// tokens is reassembled here, which is the whole reason `decode` cannot decode token by token.
+priv fn push_token(t: Tok, id: u32, mut raw: Vec<u8>) fails { std.Malformed } {
+    let idx = id.to_u64()
+    if idx + 1u64 >= t.starts.len() { fail std.Malformed { at: idx } }
+    let at = t.starts[idx]
+    let stop = t.starts[idx + 1u64]
+    while at < stop {
+        let cp = std.text.scalar_at(t.blob, at)
+        let .Some(byte) = cp_byte(cp) else { fail std.Malformed { at: at } }
+        raw.push(byte)
+        at = at + std.text.scalar_len(std.text.byte(t.blob, at))
+    }
+}
+
+/// The text of `ids`, with the control tokens left out, which is what a server prints.
+pub fn Tok.decode(t: Tok, ids: [u32]) -> str fails { std.Malformed } {
+    let raw: Vec<u8> = Vec.with_capacity(ids.len() * 4u64)
+    for i in 0..ids.len() {
+        if ids[i] < FIRST_CONTROL { push_token(t, ids[i], mut raw)? }
+    }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// The text of `ids` including the control tokens, so `decode_all(encode(x))` is a round trip even for
+/// a string that literally contains `<|end_of_text|>`.
+pub fn Tok.decode_all(t: Tok, ids: [u32]) -> str fails { std.Malformed } {
+    let raw: Vec<u8> = Vec.with_capacity(ids.len() * 4u64)
+    for i in 0..ids.len() { push_token(t, ids[i], mut raw)? }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+// ---------------------------------------------------------------------------------------------
+// encode
+// ---------------------------------------------------------------------------------------------
+
+fn is_upper_byte(b: u8) -> bool { b >= 65u8 && b <= 90u8 }
+fn is_lower_byte(b: u8) -> bool { b >= 97u8 && b <= 122u8 }
+fn is_letter_byte(b: u8) -> bool { is_upper_byte(b) || is_lower_byte(b) || b >= 128u8 }
+fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+/// The first class of the word alternatives: `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`.
+///
+/// ASCII upper case is exact. A byte at or above 0x80 stands for a whole UTF-8 sequence, which is a
+/// letter in Latin, Greek, Cyrillic and CJK but would not be `\p{Lu}` for a combining mark; such a
+/// byte is accepted by both sides of the split, which is right for every caseless letter and wrong
+/// only for non-ASCII punctuation and emoji. See the note on [[Tok.encode]].
+fn is_upperish_byte(b: u8) -> bool { is_upper_byte(b) || b >= 128u8 }
+
+/// The second class of the word alternatives: `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`. Cased letters are exact.
+fn is_lowerish_byte(b: u8) -> bool { is_lower_byte(b) || b >= 128u8 }
+
+/// True when `b[at..]` starts with `want`, ignoring ASCII case, within `end`.
+priv fn fold_matches_at(b: [u8], at: u64, want: [u8], end: u64) -> bool {
+    if at + want.len() > end { return false }
+    for i in 0..want.len() {
+        let c = b[at + i]
+        let folded = if is_upper_byte(c) { c + 32u8 } else { c }
+        if folded != want[i] { return false }
+    }
+    true
+}
+
+/// The end of the optional `(?i:'s|'t|'re|'ve|'m|'ll|'d)` at `at`, or `at` when there is none.
+priv fn suffix_end(b: [u8], at: u64, end: u64) -> u64 {
+    if fold_matches_at(b, at, "'s", end) { return at + 2u64 }
+    if fold_matches_at(b, at, "'t", end) { return at + 2u64 }
+    if fold_matches_at(b, at, "'re", end) { return at + 3u64 }
+    if fold_matches_at(b, at, "'ve", end) { return at + 3u64 }
+    if fold_matches_at(b, at, "'m", end) { return at + 2u64 }
+    if fold_matches_at(b, at, "'ll", end) { return at + 3u64 }
+    if fold_matches_at(b, at, "'d", end) { return at + 2u64 }
+    at
+}
+
+/// One piece of the GPT-4o pre-tokenizer starting at `at`: the end of the piece, or `0` for no match.
+///
+/// The seven alternatives are tried in the order `tokenizer/tokenizer.json` lists them, and each is
+/// taken to its own leftmost-first end. Two of them need their backtracking spelled out, because a
+/// lazy reading of the regex gives a different answer on a run of spaces:
+///
+///   * `\s*[\r\n]+` finishes at the end of the last run of CR/LF inside the whitespace, not at the end
+///     of the whitespace, since `[\r\n]+` cannot swallow a space;
+///   * `\s+(?!\S)` takes the whole whitespace run only when nothing but the end of the text follows;
+///     when a non-space follows it gives up one character, which is why `"a  b"` splits into
+///     `a`, `" "`, `" b"` and not into `a`, `"  "`, `b`.
+priv fn pre_at(b: [u8], at: u64, end: u64) -> u64 {
+    // 1: [^\r\n\p{L}\p{N}]? [upperish]* [lowerish]+ suffix?
+    let after_prefix = at
+    if after_prefix < end {
+        let c = b[after_prefix]
+        if c != 13u8 && c != 10u8 && !is_letter_byte(c) && !is_digit_byte(c) {
+            after_prefix = after_prefix + 1u64
+        }
+    }
+    let word = after_prefix
+    while word < end && is_upperish_byte(b[word]) { word = word + 1u64 }
+    let lead = word
+    while word < end && is_lowerish_byte(b[word]) { word = word + 1u64 }
+    if word > lead { return suffix_end(b, word, end) }
+
+    // 2: [^\r\n\p{L}\p{N}]? [upperish]+ [lowerish]* suffix?
+    let upper = after_prefix
+    while upper < end && is_upperish_byte(b[upper]) { upper = upper + 1u64 }
+    if upper > after_prefix {
+        while upper < end && is_lowerish_byte(b[upper]) { upper = upper + 1u64 }
+        return suffix_end(b, upper, end)
+    }
+
+    // 3: \p{N}{1,3}
+    if at < end && is_digit_byte(b[at]) {
+        let digits = at
+        while digits < end && digits - at < 3u64 && is_digit_byte(b[digits]) { digits = digits + 1u64 }
+        return digits
+    }
+
+    // 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    let punct_from = at
+    if punct_from < end && b[punct_from] == 32u8 { punct_from = punct_from + 1u64 }
+    let punct = punct_from
+    while punct < end && !is_space_byte(b[punct]) && !is_letter_byte(b[punct]) && !is_digit_byte(b[punct]) {
+        punct = punct + 1u64
+    }
+    if punct > punct_from {
+        while punct < end && (b[punct] == 13u8 || b[punct] == 10u8 || b[punct] == 47u8) {
+            punct = punct + 1u64
+        }
+        return punct
+    }
+
+    // The end of the whitespace run, which 5, 6 and 7 all start from.
+    let space_end = at
+    while space_end < end && is_space_byte(b[space_end]) { space_end = space_end + 1u64 }
+
+    // 5: \s*[\r\n]+ finishes at the end of the last CR/LF run inside it.
+    let last_break: u64 = 0u64
+    let scan = at
+    while scan < space_end {
+        if b[scan] == 13u8 || b[scan] == 10u8 {
+            let run = scan
+            while run < space_end && (b[run] == 13u8 || b[run] == 10u8) { run = run + 1u64 }
+            last_break = run
+            scan = run
+        } else {
+            scan = scan + 1u64
+        }
+    }
+    if last_break > at { return last_break }
+
+    // 6: \s+(?!\S) keeps the whole run only at the end of the text, else gives back one.
+    if space_end > at {
+        if space_end == end { return space_end }
+        if space_end - 1u64 > at { return space_end - 1u64 }
+    }
+
+    // 7: \s+
+    if space_end > at { return space_end }
+    0u64
+}
+
+/// The byte-level BPE for one pre-token, given its stand-in ids in order.
+///
+/// Greedy lowest-rank pair merging, which is what the merge order defines: at each step the adjacent
+/// pair with the smallest rank merges, and the scan restarts because that merge can create a cheaper
+/// pair than any the previous scan saw. Ranks are unique, so which pair wins a tie cannot matter.
+/// `cur` is rebuilt rather than spliced, because holding an element borrow across the write is exactly
+/// what the borrow checker refuses.
+priv fn bpe(t: Tok, mut start: Vec<u32>) -> Vec<u32> {
+    let merged_any = true
+    while merged_any && start.len() > 1u64 {
+        merged_any = false
+        let best_rank: u64 = NO_RANK
+        let best_at: u64 = 0u64
+        let best_result: u32 = 0u32
+        let i: u64 = 0u64
+        while i + 1u64 < start.len() {
+            let key = (start[i].to_u64() << 32) | start[i + 1u64].to_u64()
+            let found = t.merges.lookup(key)
+            if found is .Some(packed) {
+                let rank = packed >> 32
+                if rank < best_rank {
+                    merged_any = true
+                    best_rank = rank
+                    best_at = i
+                    best_result = (packed & 4294967295u64).to_u32()
+                }
+            }
+            i = i + 1u64
+        }
+        if merged_any {
+            let n = start.len()
+            let next: Vec<u32> = Vec.with_capacity(n)
+            let j: u64 = 0u64
+            while j < n {
+                if j == best_at {
+                    next.push(best_result)
+                    j = j + 2u64
+                } else {
+                    next.push(start[j])
+                    j = j + 1u64
+                }
+            }
+            start = next
+        }
+    }
+    start.clone()
+}
+
+/// The ids of `text`.
+///
+/// Total: every byte has a stand-in id and every merge ends at a token that exists, so there is no
+/// input this refuses. It does *not* recognise a control token written out literally in `text` --
+/// `<|end_of_text|>` encodes as its own characters, not as id 200001 -- which is the same behaviour a
+/// tokenizer has when no special token has been registered, and the right one for a server that adds
+/// the control ids itself from `chat_template.jinja`.
+///
+/// Exact for ASCII. A byte at or above 0x80 is treated as a letter when splitting, so non-ASCII
+/// letters group as they should, while non-ASCII punctuation and emoji can group differently from the
+/// reference and then encode to different ids than a `\p{L}`-aware splitter would produce.
+pub fn Tok.encode(t: Tok, text: str) -> Vec<u32> {
+    let n = std.text.len(text)
+    let bytes: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { bytes.push(std.text.byte(text, i)) }
+    let out: Vec<u32> = Vec.with_capacity(n + 1u64)
+    let all = bytes.view_of()
+    let at: u64 = 0u64
+    while at < n {
+        let found = pre_at(all, at, n)
+        let stop = if found > at { found } else { at + 1u64 }
+        let symbols: Vec<u32> = Vec.with_capacity(stop - at)
+        for i in at..stop { symbols.push(t.byte_id[all[i].to_u64()]) }
+        let piece = bpe(t, mut symbols)
+        for i in 0..piece.len() { out.push(piece[i]) }
+        at = stop
+    }
+    out
+}

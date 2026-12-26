@@ -947,6 +947,41 @@ that needs the activation staged once in shared memory for the whole block rathe
 which is what llama.cpp's `mul_mat_q` does and what §8.4a's shape sweep could not reach at 128 floats a
 lane. At 64 floats a lane the block has the registers for it now. Not built, and not claimed.
 
+### 8.10 Text, not token ids: the tokenizer the pack was already carrying
+
+Every measurement in this document was made with `{"tokens": [954, 7963, 323]}` because the engine had no
+tokenizer. The pack had one the whole time, and the index says so without opening a weight:
+
+| section | bytes | what it is |
+|---|---|---|
+| `tokenizer/vocab.json` | 4 442 420 | 202 048 token texts |
+| `tokenizer/merges.txt` | 5 431 037 | 439 802 merges |
+| `tokenizer/token_type.json` | 606 144 | 200 000 normal, 2 048 control |
+| `tokenizer/chat_template.jinja` | 17 035 | not read here |
+| `tokenizer/tokenizer.json` | 703 | the spec: `"model": "gpt2"`, bos 200 000, eos 200 001, pad 200 018, and the GPT-4o pretokenizer pattern |
+
+`glimmer_tokens.blood` loads those two tables and nothing else: 202 048 token texts in one arena, and the
+439 802 merges hashed by packed id pair so `encode` costs one lookup a candidate pair. Ids 0 to 255 are the
+256 GPT-2 byte symbols in order, which makes the byte-to-codepoint map closed form rather than a table.
+
+Measured, four tests, all passing (`--release`, log `fourlane-s4-forward-evidence/tokenizer-tables.log`):
+
+| test | result |
+|---|---|
+| tables match what the pack states | 202 049 token offsets, 439 802 merges, 256 byte symbols |
+| decode of a known id list | `[954, 7963, 323]` -> `"The capital of"`, the fixture `glimmer_parity.blood` has used all along |
+| encode then decode, plain ASCII | all 23 cases round-trip |
+| encode against hand-computed ids | all cases match |
+
+That first decode line is the one that matters: the ids every earlier table in this document was measured
+on are the ids of readable text, so a client can now send text.
+
+**What is not claimed.** `encode` is exact for ASCII and for the byte-level cases the tests cover; non-ASCII
+grouping is exact for letters and may differ from a reference implementation for punctuation and emoji,
+because the pretokenizer is reimplemented rather than linked. The chat template is not rendered: a prompt is
+text, and turning a conversation into one is a later step. The server still answers when a request completes
+rather than streaming.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
@@ -974,6 +1009,8 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 
 | the projection kernel going from one block a multiprocessor to two by halving what a lane holds | llama.cpp's `mul_mat_vec_q` register budget and vLLM's Marlin both trade a thread's working set for occupancy in exactly this way (MIT and Apache-2.0); the diagnostic that the rate tracks in-flight bytes rather than sectors is Little's law applied to the kernel's own `ptxas` output, which is ours |
 | the activation staged once a block instead of gathered a warp | llama.cpp's `mul_mat_q` shared-memory activation tile (MIT); the shape here is the same, the reason it now fits is the register budget above |
+
+| byte-level BPE with a GPT-4o pretokenizer, loaded from the pack's own tables | the GPT-2 byte-level BPE that llama.cpp (`gpt2` vocab, MIT) and OpenAI's `tiktoken` (MIT) both implement; the pretokenizer pattern is the pack's, quoted in `tokenizer.json`, not reconstructed from memory |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.
