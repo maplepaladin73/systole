@@ -70,7 +70,7 @@ pub fn res_new() -> Res needs { cuda.Gpu } fails { cuda.Error } {
         norms: cuda.Gpu.alloc(N_LAYER * 4u64 * EMBED * 4u64)?,
         onorm: cuda.Gpu.alloc(EMBED * 4u64)?,
         gates: cuda.Gpu.alloc(CORE_LEN * N_TARGET * LOOP_RANK * 4u64)?,
-        rank_h: cuda.Gpu.alloc(32u64 * 4u64)?,
+        rank_h: cuda.Gpu.alloc(4u64 * LOOP_RANK * 4u64)?,
         rope_pos: 0u64,
         rope_set: false,
         ready: true,
@@ -193,10 +193,15 @@ pub fn layer_res(
     let (kq, rq) = layer_shape(l, F_ATTN_QGKV)
     dev_matvec_into(dev, layer_offset(l, F_ATTN_QGKV), kq, rq, layer_scale(l, F_ATTN_QGKV), r.normed, r.qg)?
     if lora {
-        // the q, k and v deltas land on their slices of the fused projection, from the normed input
-        lora_add(r, w, step, 0u64, 0u64, r.normed, r.qg)?
-        lora_add(r, w, step, 1u64, 2u64 * Q_ROWS, r.normed, r.qg)?
-        lora_add(r, w, step, 2u64, 2u64 * Q_ROWS + KV_ROWS, r.normed, r.qg)?
+        // The q, k and v adapters share the normed input and the rank, so the group is one launch for the
+        // first half of the pair and one for the second, where three pairs were six launches.
+        let pq = run_proj(w, step, 0u64)
+        let pk = run_proj(w, step, 1u64)
+        let pv = run_proj(w, step, 2u64)
+        cuda.Gpu.res_lora_a3(r.rank_h, r.normed, pq.a_dev, pk.a_dev, pv.a_dev, r.gates,
+            step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
+        cuda.Gpu.res_lora_b3(r.qg, r.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank, pq.out, pk.out,
+            pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
     }
 
     // the queries and keys normed a head at a time, the queries scaled, both rotated on a window layer, and
@@ -222,13 +227,15 @@ pub fn layer_res(
     cuda.Gpu.res_norm(r.m, r.resid, r.norms, nb + 2u64 * EMBED, EMBED, RMS_EPS)?
     let (kg, rg) = layer_shape(l, F_FFN_GATE)
     dev_matvec_into(dev, layer_offset(l, F_FFN_GATE), kg, rg, layer_scale(l, F_FFN_GATE), r.m, r.gu)?
-    if lora {
-        lora_add(r, w, step, 4u64, 0u64, r.m, r.gu)?
-    }
     let (ku, ru) = layer_shape(l, F_FFN_UP)
     dev_matvec_into(dev, layer_offset(l, F_FFN_UP), ku, ru, layer_scale(l, F_FFN_UP), r.m, r.uu)?
     if lora {
-        lora_add(r, w, step, 5u64, 0u64, r.m, r.uu)?
+        let pg = run_proj(w, step, 4u64)
+        let pu = run_proj(w, step, 5u64)
+        cuda.Gpu.res_lora_a2(r.rank_h, r.m, pg.a_dev, pu.a_dev, r.gates,
+            (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
+        cuda.Gpu.res_lora_b2(r.gu, r.uu, r.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
+            LOOP_LORA_SCALE)?
     }
     cuda.Gpu.elem_silu(r.s, r.gu, r.uu, FFN)?
     let (kd, rd) = layer_shape(l, F_FFN_DOWN)
