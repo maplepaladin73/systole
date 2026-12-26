@@ -1021,3 +1021,30 @@ attributes, but the only matrix scale mode in `cublasLt.h` is
 `CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE` -- MX, 32-element e8m0, not this pack's NVFP4 with
 16-element ue4m3. A library route would mean requantising the weights to MXFP4 first, and
 that is a different engine's decision, not a kernel's.
+
+### The dequant shared across columns, and 64 rows a block (2026-12-25, later)
+
+Two corrections to the kernel above, both measured on the same 16384 x 19968 test:
+
+**(1) The sixteen table lookups were per column.** Each column multiplied every weight, so
+each column re-ran the dequant. Dequantising the row once into sixteen registers and letting
+every column read those registers took k=8 from 896 to 723 us (4.95 passes to 4.04).
+
+**(2) 64 rows a block, not 32.** The activation tile is re-read from global by every block,
+and reuse grows with rows a block. Sixteen warps (eight rows a lane, 64 rows a block) took
+k=8 to 637 us -- 3.56 passes. Registers are what stops it going further: holding the
+dequantised row costs 16 floats a row, so 128 registers a thread at R=4 in 116 threads' worth
+of code, and 64 rows a block is already the whole register file of an SM.
+
+    k=1  289 us        k=4  419 us  104 us a column   k=8  637 us   79 us a column
+    k=2  327 us  163   k=6  572 us   95                (one column alone: 179 us)
+
+**What this means for speculative decoding, arithmetically.** A verify pass is worth building
+only if a pass costs less than the accepted drafts times the single-token pass, i.e.
+637 < alpha * 179, so alpha > 3.6 out of 8 drafts. Basalt accepts ~2.6 out of 16. At alpha
+2.6 a k=8 pass costs 245 us a token against 179 -- 1.37x slower, not faster.
+
+So on this card the engine's throughput is what it is: 41 tok/s now, ~52 at the ceiling with
+the activation tile free, and no batching or drafting route past it without hardware dequant,
+which sm_120 does not expose. Getting there needs either a different numeric format
+(MXFP4 via cublasLt, which means requantising the pack) or the Sparks.
