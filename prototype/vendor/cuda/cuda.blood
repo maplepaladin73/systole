@@ -147,6 +147,10 @@ pub service Gpu {
     fn gemv_nvfp4_probe(dst: Buffer, codes: Buffer, scales: Buffer, x: Buffer, rows: u64, cols: u64,
                         ts: f32) fails { Error }
 
+    /// `k` columns against one read of the codes, tiled so the activations are not re-read a row at a
+    /// time: `dst[r*k + j] = dequant(row r) * x[:, j] * ts`, `x` column-major.
+    fn gemv_nvfp4_kt(dst: Buffer, codes: Buffer, scales: Buffer, x: Buffer, rows: u64, cols: u64,
+                     k: u64, ts: f32, warps: u64) fails { Error }
     /// R rows to a lane, so one activation group is reused R times: the mapping that says whether the
     /// kernel is limited by its own tile read or by the codes.
     fn gemv_nvfp4_r(dst: Buffer, codes: Buffer, scales: Buffer, x: Buffer, rows: u64, cols: u64,
@@ -788,6 +792,30 @@ pub layer Live: Gpu needs { Sys } {
         let rc = Sys.bi_gemv_nvfp4_probe(dst.handle.to_i64(), codes.handle.to_i64(),
             scales.handle.to_i64(), x.handle.to_i64(), rows.to_i64(), cols.to_i64(),
             ts.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn gemv_nvfp4_kt(dst: Buffer, codes: Buffer, scales: Buffer, x: Buffer, rows: u64, cols: u64,
+                     k: u64, ts: f32, warps: u64) fails { Error } {
+        let groups = cols / 16u64
+        if codes.bytes < rows * (cols / 2u64) {
+            fail Error.SizeMismatch { expected: rows * (cols / 2u64), actual: codes.bytes }
+        }
+        if scales.bytes < rows * groups {
+            fail Error.SizeMismatch { expected: rows * groups, actual: scales.bytes }
+        }
+        if x.bytes < cols * k * 4u64 {
+            fail Error.SizeMismatch { expected: cols * k * 4u64, actual: x.bytes }
+        }
+        if dst.bytes < rows * k * 4u64 {
+            fail Error.SizeMismatch { expected: rows * k * 4u64, actual: dst.bytes }
+        }
+        let rc = Sys.bi_gemv_nvfp4_kt(dst.handle.to_i64(), codes.handle.to_i64(),
+            scales.handle.to_i64(), x.handle.to_i64(), rows.to_i64(), cols.to_i64(), k.to_i64(),
+            ts.to_bits().to_i64(), warps.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }

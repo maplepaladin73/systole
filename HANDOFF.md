@@ -990,3 +990,34 @@ Only logit agreement exists: argmax 13796 against the numpy oracle, worst 0.055 
 the host path, 0.19 host against numpy, and the int8 KV cache at 0.01 of a logit. No
 perplexity, so "no compromise in output quality" is not yet evidenced by anything that
 measures quality.
+
+### The tiled k-column product, measured: batching does not pay (2026-12-25)
+
+`gemv_nvfp4_kt`: four rows a lane, k columns, the activations for all k columns in shared
+memory once a block (32 KB whatever k is), the codes read once for all of them. Bit-exact
+against k separate passes (worst 2.1e-6, reassociation only). `blood test -k "k columns at
+once, tiled"`:
+
+    k=1   319 us   (the tile is all overhead at one column)   k=5  726 us   145 us a column
+    k=2   390 us    195 us a column                           k=6  791 us   131
+    k=3   507 us    169                                       k=7  978 us   139
+    k=4   544 us    136                                       k=8  896 us   112
+
+Against 181 us for one column, eight columns cost 4.95 passes. That is the finding, and it
+is the opposite of the one the 8k/R ratio suggested: **the dequant is per column.** Each
+column multiplies every weight, so the bytes are the only thing shared, and they are 109 of
+the 181. Writing t(k) = 109 + k*(dequant + activations) gives 109 + 8*(33 + 74) = 965
+against 896 measured -- the model holds, and it says what has to be true for batching to
+pay: the per-column arithmetic has to be near zero, which needs hardware dequant, which this
+card does not have (above).
+
+So speculative decoding cannot reach basalt's 84-110 tok/s here. For a verify pass to beat
+41 tok/s it would have to accept more than five drafts per pass, out of eight. The
+single-token ceiling stands at ~52 tok/s even with the activation tile free, and 41 is what
+it runs today.
+
+`CUDA_R_4F_E2M1` is in `library_types.h` and cublasLt 12.9 carries block-scale matmul
+attributes, but the only matrix scale mode in `cublasLt.h` is
+`CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE` -- MX, 32-element e8m0, not this pack's NVFP4 with
+16-element ue4m3. A library route would mean requantising the weights to MXFP4 first, and
+that is a different engine's decision, not a kernel's.

@@ -138,6 +138,10 @@ pub extern service Sys {
     priv fn bi_gemv_nvfp4_probe(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64,
                                 ts_bits: i64) -> i32 = "bi_gemv_nvfp4_probe";
     /// R rows to a lane: `variant` is R and `warps` is the block shape.
+    /// The tiled k-column product: `k` activations against one read of the codes, four rows a lane.
+    priv fn bi_gemv_nvfp4_kt(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64,
+                             k: i64, ts_bits: i64, warps: i64) -> i32 = "bi_gemv_nvfp4_kt";
+
     priv fn bi_gemv_nvfp4_r(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64,
                             ts_bits: i64, variant: i64, warps: i64) -> i32 = "bi_gemv_nvfp4_r";
 
