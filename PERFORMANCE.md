@@ -1566,6 +1566,13 @@ an undefined escape are each refused rather than guessed. The route test pins th
 400 for no messages, the 503 of a full server, the chat envelope to the byte, and the two completion bodies
 re-pinned with their usage block.
 
+**A body that exists to be read.** `MAX_BODY4` caps a request body at 16 MB and refuses past it with a
+`413` before a route is read or a body byte parsed. The honest extreme is far below it — a full 262K-token
+prompt is about 2 MB as ids and 1.3 MB as text — so the cap is an order of magnitude past the largest request
+the engine can run and an order of magnitude short of a body sent to be buffered. An honest large request is
+refused by the context check that names the real number (§8.15's `KV_CONTEXT`); only the dishonest one meets
+the cap. Refusing before parsing is the same first-line-of-defence shape vLLM and llama.cpp's servers use.
+
 **What this does not claim.** Roles are not honoured — a system message is content like any other — and no
 template is applied, both said above. There is no `n > 1`, no `logprobs`, no tool calls, and a message whose
 `content` is an array (tool-call content) is refused rather than half-read. Nothing here is verified live
@@ -1647,6 +1654,7 @@ blood test --release --exact -k 'a stop is found' --show-output
 blood test --release --exact -k 'stop arrives decoded' --show-output
 blood test --release --exact -k 'chat messages join' --show-output
 blood test --release --exact -k 'the chat route answers' --show-output
+blood test --release --exact -k 'a body past the cap' --show-output
 blood test --release --exact -k 'four lanes through one layer compute' --show-output
 blood test --release --exact -k 'four lanes predict sixteen tokens' --show-output
 blood test --release --exact -k 'four lanes at 262144 positions' --show-output
