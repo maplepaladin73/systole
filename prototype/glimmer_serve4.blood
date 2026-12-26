@@ -86,6 +86,11 @@ pub enum Decision {
         stream: bool,
         top_k: u64,
         top_p: f32,
+        /// Stop strings, decoded: the reply's text is cut where the earliest occurs. Empty when the
+        /// request named none.
+        stops: Vec<Vec<u8>>
+        /// Stop token ids: the reply ends the step one of them is drawn, and that token is not in it.
+        stop_ids: Vec<u32>
     }
 }
 
@@ -319,6 +324,63 @@ priv fn unescape4(body: [u8], start: u64, stop: u64, mut out: Vec<u8>) -> bool {
     true
 }
 
+priv enum StopField4 {
+    Absent
+    Got { strings: Vec<Vec<u8>> }
+    NotString
+    BadValue
+}
+
+/// The `stop` field: one string, or an array of strings, decoded to the bytes a reply is matched against.
+///
+/// Both spellings are accepted because clients send both: OpenAI's own examples pass a single string and
+/// its SDKs pass a one-element array. A value that is neither is refused rather than ignored, because a
+/// stop that silently does not fire is a reply that never ends.
+priv fn stop_field4(body: [u8]) -> StopField4 {
+    let key = text_bytes("stop")
+    let .Some(at) = value_at4(body, key.view_of()) else { return StopField4.Absent }
+    if at >= body.len() {
+        return StopField4.BadValue
+    }
+    if body[at] == 34u8 {
+        let .Some(span) = string_span4(body, at) else { return StopField4.BadValue }
+        let (start, stop) = span
+        let raw: Vec<u8> = Vec.with_capacity(stop - start)
+        if !unescape4(body, start, stop, mut raw) { return StopField4.BadValue }
+        let out: Vec<Vec<u8>> = Vec.with_capacity(1u64)
+        out.push(raw)
+        return StopField4.Got { strings: out }
+    }
+    if body[at] == 91u8 {
+        let out: Vec<Vec<u8>> = Vec.with_capacity(4u64)
+        let i = skip_ws4(body, at + 1u64)
+        while i < body.len() {
+            if body[i] == 93u8 {
+                return StopField4.Got { strings: out }
+            }
+            if body[i] != 34u8 {
+                return StopField4.NotString
+            }
+            let .Some(span) = string_span4(body, i) else { return StopField4.BadValue }
+            let (start, stop) = span
+            let raw: Vec<u8> = Vec.with_capacity(stop - start)
+            if !unescape4(body, start, stop, mut raw) { return StopField4.BadValue }
+            out.push(raw)
+            let after = skip_ws4(body, stop + 1u64)
+            if after >= body.len() {
+                return StopField4.BadValue
+            }
+            if body[after] == 44u8 {
+                i = skip_ws4(body, after + 1u64)
+            } else {
+                i = after
+            }
+        }
+        return StopField4.BadValue
+    }
+    StopField4.NotString
+}
+
 /// The `text` field of a request body, decoded.
 priv fn text_field4(body: [u8]) -> TextField4 {
     let key = text_bytes("text")
@@ -400,10 +462,96 @@ priv fn decoded4(tokens: [u32], tok: Option<Tok>) -> str {
     t.decode(tokens) catch { _ => "" }
 }
 
+/// The reply a lane holds, as bytes, for stops to be matched against. A lane the pack cannot detokenise has
+/// no text to stop on and its stops do not fire, which is the same rule the stream path already follows for
+/// its frames.
+priv fn stop_text4(out: [u32], tok: Option<Tok>) -> Vec<u8> {
+    let .Some(tk) = tok else { return Vec.with_capacity(0u64) }
+    let text = tk.decode(out) catch { _ => return Vec.with_capacity(0u64) }
+    text_bytes(text)
+}
+
+/// The earliest place any stop string occurs in `text`, or `None` when none does.
+///
+/// The earliest of the stops wins, not the first listed: a client naming both "User:" and a blank line is
+/// stopped by whichever the model produced first. An empty stop would match everywhere and end every reply
+/// at once, so it is ignored rather than honoured.
+priv fn stop_hit4(text: [u8], stops: [Vec<u8>]) -> Option<u64> {
+    let found = false
+    let at = 0u64
+    for s in 0..stops.len() {
+        let pat: [u8] = stops[s].view_of()
+        if pat.len() > 0u64 && pat.len() <= text.len() {
+            let last_start = text.len() - pat.len()
+            let i = 0u64
+            while i <= last_start {
+                let same = true
+                for j in 0..pat.len() {
+                    if text[i + j] != pat[j] {
+                        same = false
+                        break
+                    }
+                }
+                if same {
+                    if !found || i < at {
+                        found = true
+                        at = i
+                    }
+                    break
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    if found { Option.Some(at) } else { Option.None }
+}
+
+/// Whether the last token drawn is one the request named as a stop.
+priv fn last_is_stop_id4(out: [u32], stop_ids: [u32]) -> bool {
+    if out.len() == 0u64 {
+        return false
+    }
+    let last = out[out.len() - 1u64]
+    for j in 0..stop_ids.len() {
+        if stop_ids[j] == last {
+            return true
+        }
+    }
+    false
+}
+
+/// A stop string ends the text where it occurs, and the occurrence is not part of the reply. The cut is a
+/// character boundary by construction -- the stop was matched there -- but a slice that is not valid UTF-8
+/// for any other reason keeps the whole text rather than answering with bytes a client cannot render.
+priv fn cut_text4(move text: str, cut: u64) -> str {
+    if cut == 0u64 {
+        return text
+    }
+    let bytes = text_bytes(text)
+    if cut >= bytes.len() {
+        return text
+    }
+    let sliced: [u8] = bytes.view_of()[0u64..cut]
+    let cut_str: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(sliced)?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some(value) = cut_str else { return text }
+    value
+}
+
 /// `{"tokens":[...],"text":"...","ms":...,"tok_per_s":...}`, the same shape the single-request server
 /// returns plus the decoded text, so a client needs no second parser when the engine grows to four lanes
 /// and a benchmark still gets the ids it counts.
-priv fn completion_json4(tokens: [u32], ms: f64, tok_per_s: f64, tok: Option<Tok>) -> str {
+priv fn completion_json4(
+    tokens: [u32],
+    ms: f64,
+    tok_per_s: f64,
+    cut: u64,
+    stopped: bool,
+    tok: Option<Tok>,
+) -> str {
     let s = std.text.with_capacity(256u64 + tokens.len() * 8u64)
     std.text.push(mut s, "{\"tokens\":[")
     for i in 0..tokens.len() {
@@ -411,11 +559,15 @@ priv fn completion_json4(tokens: [u32], ms: f64, tok_per_s: f64, tok: Option<Tok
         std.text.push(mut s, "${tokens[i]}")
     }
     std.text.push(mut s, "],\"text\":\"")
-    std.text.push(mut s, json_escape4(decoded4(tokens, tok)))
+    std.text.push(mut s, json_escape4(cut_text4(decoded4(tokens, tok), cut)))
     std.text.push(mut s, "\",\"ms\":")
     std.text.push(mut s, "${ms}")
     std.text.push(mut s, ",\"tok_per_s\":")
     std.text.push(mut s, "${tok_per_s}")
+    // `length` is what a reply that ran to its count ends with; `stop` is what a request-ended one ends
+    // with, and a client reading only this field can tell the two apart.
+    let reason = if stopped { "stop" } else { "length" }
+    std.text.push(mut s, ",\"finish_reason\":\"${reason}\"")
     std.text.push(mut s, "}")
     s
 }
@@ -671,14 +823,39 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>) -> Decision {
     let top_k = json_u64(body, text_bytes("top_k").view_of()) ?? 0u64
     let told_p = json_f64(body, text_bytes("top_p").view_of()) ?? 1.0f64
     let top_p = if told_p > 0.0f64 && told_p <= 1.0f64 { told_p.to_f32() } else { 1.0f32 }
-    Decision.Admit {
-        prompt: prompt,
-        want: want,
-        temperature: temperature.to_f32(),
-        seed: seed,
-        stream: stream,
-        top_k: top_k,
-        top_p: top_p,
+    let no_ids: Vec<u32> = Vec.with_capacity(0u64)
+    let stop_ids = json_u32_list(body, text_bytes("stop_token_ids").view_of()) ?? no_ids
+    match stop_field4(body) {
+        .NotString => Decision.Reply {
+            status: "400 Bad Request",
+            body: "{\"error\":\"stop must be a string or an array of strings\"}",
+        },
+        .BadValue => Decision.Reply {
+            status: "400 Bad Request",
+            body: "{\"error\":\"stop must be a string or an array of strings\"}",
+        },
+        .Absent => Decision.Admit {
+            prompt: prompt,
+            want: want,
+            temperature: temperature.to_f32(),
+            seed: seed,
+            stream: stream,
+            top_k: top_k,
+            top_p: top_p,
+            stops: Vec.with_capacity(0u64),
+            stop_ids: stop_ids,
+        },
+        .Got { strings } => Decision.Admit {
+            prompt: prompt,
+            want: want,
+            temperature: temperature.to_f32(),
+            seed: seed,
+            stream: stream,
+            top_k: top_k,
+            top_p: top_p,
+            stops: strings,
+            stop_ids: stop_ids,
+        },
     }
 }
 
@@ -796,8 +973,9 @@ priv fn stream_frame4(fd: i64, delta: [u8]) -> bool needs { net.Sys } {
 /// The end of a streamed reply: the frame that says why it stopped, then the sentinel every client reads.
 /// `length` is the only reason this engine can give: it stops when `max_tokens` runs out because the pack
 /// carries no end-of-text id to stop on.
-priv fn sse_end4() -> str {
-    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"
+priv fn sse_end4(stopped: bool) -> str {
+    let reason = if stopped { "stop" } else { "length" }
+    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"${reason}\"}]}\n\ndata: [DONE]\n\n"
 }
 
 /// Writes whatever text a lane has gained since `sent`, and returns the number of bytes now sent.
@@ -805,13 +983,16 @@ priv fn sse_end4() -> str {
 /// The detokenisation is whole, over the lane's tokens, and the delta is the part beyond `sent`. That is
 /// quadratic in the reply length and deliberately so: `decode` is a hash lookup a token, a reply is a few
 /// thousand tokens, and the alternative is a second incremental tokenizer to keep in step with the first.
-priv fn stream_lane4(fd: i64, out: [u32], sent: u64, tok: Option<Tok>) -> Option<u64> needs { net.Sys } {
+priv fn stream_lane4(fd: i64, out: [u32], sent: u64, cap: u64, tok: Option<Tok>) -> Option<u64> needs { net.Sys } {
     let .Some(tk) = tok else { return Option.Some(sent) }
     // A token the detokeniser cannot read is not a reason to drop a working connection: the frames stop
     // gaining bytes and the completion ends normally.
     let text = tk.decode(out) catch { _ => return Option.Some(sent) }
     let full = text_bytes(text)
     let whole = utf8_whole4(full.view_of())
+    // A stop string ends the text where it occurs and the occurrence is not sent. The cap is that place;
+    // 0 means no stop fired, and a cap at or past the whole text changes nothing.
+    let whole = if cap > 0u64 && cap < whole { cap } else { whole }
     if whole <= sent { return Option.Some(sent) }
     if stream_frame4(fd, full.view_of()[sent..whole]) {
         Option.Some(whole)
@@ -825,9 +1006,17 @@ priv fn stream_lane4(fd: i64, out: [u32], sent: u64, tok: Option<Tok>) -> Option
 /// A write that fails means the client went away between the request and the answer. That is not
 /// recoverable information -- there is nobody left to tell -- so the lane retires either way and its cells
 /// are reused by the next request. The close is best-effort for the same reason.
-priv fn finish_lane(fd: i64, tokens: [u32], ms: f64, tok_per_s: f64, tok: Option<Tok>) needs { net.Sys } {
+priv fn finish_lane(
+    fd: i64,
+    tokens: [u32],
+    ms: f64,
+    tok_per_s: f64,
+    cut: u64,
+    stopped: bool,
+    tok: Option<Tok>,
+) needs { net.Sys } {
     let c = net.Conn { fd: fd }
-    let body = completion_json4(tokens, ms, tok_per_s, tok)
+    let body = completion_json4(tokens, ms, tok_per_s, cut, stopped, tok)
     let status = text_bytes("200 OK")
     let text = reply(status.view_of(), body)
     let bytes = text_bytes(text)
@@ -927,6 +1116,16 @@ pub fn serve4(port: i32)
         // is not streaming touches neither, so the whole-body path is the one it was.
         let streaming: Vec<bool> = Vec.with_capacity(LANES4)
         let sent: Vec<u64> = Vec.with_capacity(LANES4)
+        // Stop state, one entry a lane: the strings and ids the request armed it with, whether one has
+        // fired, where the text is cut when it was a string, and whether the last token is not part of the
+        // reply because it was a named id.
+        // A lane holds a list of stop strings, so this is a list of lists: `stops4[i]` is lane i's
+        // stops, each already decoded to the bytes a reply is matched against.
+        let stops4: Vec<Vec<Vec<u8>>> = Vec.with_capacity(LANES4)
+        let stop_ids4: Vec<Vec<u32>> = Vec.with_capacity(LANES4)
+        let stopped4: Vec<bool> = Vec.with_capacity(LANES4)
+        let cut4: Vec<u64> = Vec.with_capacity(LANES4)
+        let drop4: Vec<bool> = Vec.with_capacity(LANES4)
         let slots: Vec<Slot> = Vec.with_capacity(LANES4)
         let fds: Vec<i64> = Vec.with_capacity(LANES4)
         let started: Vec<u64> = Vec.with_capacity(LANES4)
@@ -938,6 +1137,11 @@ pub fn serve4(port: i32)
             decode_at.push(0u64)
             streaming.push(false)
             sent.push(0u64)
+            stops4.push(Vec.with_capacity(0u64))
+            stop_ids4.push(Vec.with_capacity(0u64))
+            stopped4.push(false)
+            cut4.push(0u64)
+            drop4.push(false)
         }
         let last_step_ns = 0u64
         // The schedule lives across iterations: which step we are on, when the last chunk ran, and where each
@@ -989,9 +1193,18 @@ pub fn serve4(port: i32)
                             net.write_all(got, out.view_of()) catch { _ => () }
                             net.close(got) catch { _ => () }
                         },
-                        .Admit { prompt, want, temperature, seed, stream, top_k, top_p } => {
+                        .Admit { prompt, want, temperature, seed, stream, top_k, top_p, stops, stop_ids } => {
                             let at = free_lane(slots.view_of())
                             slots[at] = slot_open_p(prompt.view_of(), want, temperature, seed, top_k, top_p)
+                            // The counts are read before the lists are moved into the lane's own state,
+                            // because the log line below says what was armed.
+                            let n_stops = stops.len()
+                            let n_ids = stop_ids.len()
+                            stops4[at] = stops
+                            stop_ids4[at] = stop_ids
+                            stopped4[at] = false
+                            cut4[at] = 0u64
+                            drop4[at] = false
                             // Stamped with the last completed step, so a new request joins the back of the
                             // queue and cannot open the rate gate for itself.
                             pace = pace_open(pace_admit(pace, at), duty)
@@ -1007,7 +1220,11 @@ pub fn serve4(port: i32)
                                 let head = text_bytes(sse_head4())
                                 net.write_all(got, head.view_of()) catch { _ => () }
                             }
-                            std.sys.Stdio.write_out("  lane ${at}: ${prompt.len()} tokens in, ${want} wanted\n") catch { _ => () }
+                            if n_stops > 0u64 || n_ids > 0u64 {
+                                std.sys.Stdio.write_out("  lane ${at}: ${prompt.len()} tokens in, ${want} wanted, ${n_stops} stop strings, ${n_ids} stop ids\n") catch { _ => () }
+                            } else {
+                                std.sys.Stdio.write_out("  lane ${at}: ${prompt.len()} tokens in, ${want} wanted\n") catch { _ => () }
+                            }
                         },
                     }
                 }
@@ -1049,12 +1266,47 @@ pub fn serve4(port: i32)
                     duty_shown = duty
                 }
 
+                // A stop ends a reply in the step that produced it, before the frame that would show it,
+                // so a stop string is never half sent and a stop token is never among the tokens a client
+                // reads. Checked against the whole text, so a stop spanning two tokens is caught the
+                // step it completes.
+                for i in 0..LANES4 {
+                    if fds[i] >= 0i64 && !stopped4[i] && slots[i].state is .Decode && slots[i].out.len() > 0u64 {
+                        if stops4[i].len() > 0u64 || stop_ids4[i].len() > 0u64 {
+                            if last_is_stop_id4(slots[i].out.view_of(), stop_ids4[i].view_of()) {
+                                stopped4[i] = true
+                                drop4[i] = true
+                            } else if stops4[i].len() > 0u64 {
+                                let lane_text = stop_text4(slots[i].out.view_of(), maybe_tok)
+                                match stop_hit4(lane_text.view_of(), stops4[i].view_of()) {
+                                    .Some(at) => {
+                                        stopped4[i] = true
+                                        cut4[i] = at
+                                    },
+                                    .None => (),
+                                }
+                            }
+                            if stopped4[i] {
+                                // Finished at what it holds, one token short of the count it asked for:
+                                // retirement fires in this same iteration.
+                                slots[i].want = slots[i].out.len()
+                                std.sys.Stdio.write_out("  lane ${i}: stopped by request\n") catch { _ => () }
+                            }
+                        }
+                    }
+                }
+
                 // Streamed lanes get their new text here: a step late rather than a request late, because
                 // the token is in `out` as soon as the step that produced it returns, and the write lands
                 // while the next step runs rather than in front of it.
                 for i in 0..LANES4 {
                     if fds[i] >= 0i64 && streaming[i] {
-                        match stream_lane4(fds[i], slots[i].out.view_of(), sent[i], maybe_tok) {
+                        // A reply ended by a stop token id does not include that token, so the slice the
+                        // frames detokenise drops its last entry.
+                        let held = slots[i].out.len()
+                        let minus = if stopped4[i] && drop4[i] { 1u64 } else { 0u64 }
+                        let shown: [u32] = slots[i].out.view_of()[0u64..held - minus]
+                        match stream_lane4(fds[i], shown, sent[i], cut4[i], maybe_tok) {
                             .Some(n) => sent[i] = n,
                             .None => {
                                 // A client that hung up mid-reply. The lane is freed here rather than at the
@@ -1068,6 +1320,11 @@ pub fn serve4(port: i32)
                                 decode_at[i] = 0u64
                                 streaming[i] = false
                                 sent[i] = 0u64
+                                stopped4[i] = false
+                                cut4[i] = 0u64
+                                drop4[i] = false
+                                stops4[i] = Vec.with_capacity(0u64)
+                                stop_ids4[i] = Vec.with_capacity(0u64)
                                 slots[i] = slot_retire()
                             }
                         }
@@ -1103,11 +1360,14 @@ pub fn serve4(port: i32)
                             let ms = total_ns.to_f64() / 1.0e6f64
                             if streaming[i] {
                                 let c = net.Conn { fd: fds[i] }
-                                let end = text_bytes(sse_end4())
+                                let end = text_bytes(sse_end4(stopped4[i]))
                                 net.write_all(c, end.view_of()) catch { _ => () }
                                 net.close(c) catch { _ => () }
                             } else {
-                                finish_lane(fds[i], slots[i].out.view_of(), ms, tok_per_s, maybe_tok)
+                                let held = out_len
+                                let minus = if stopped4[i] && drop4[i] { 1u64 } else { 0u64 }
+                                let shown: [u32] = slots[i].out.view_of()[0u64..held - minus]
+                                finish_lane(fds[i], shown, ms, tok_per_s, cut4[i], stopped4[i], maybe_tok)
                             }
                             std.sys.Stdio.write_out("  lane ${i}: ${out_len} tokens, ${ms} ms, ${tok_per_s} tok/s\n") catch { _ => () }
                             fds[i] = -1i64
@@ -1115,6 +1375,11 @@ pub fn serve4(port: i32)
                             decode_at[i] = 0u64
                             streaming[i] = false
                             sent[i] = 0u64
+                            stopped4[i] = false
+                            cut4[i] = 0u64
+                            drop4[i] = false
+                            stops4[i] = Vec.with_capacity(0u64)
+                            stop_ids4[i] = Vec.with_capacity(0u64)
                             slots[i] = slot_retire()
                         }
                     }
@@ -1201,6 +1466,112 @@ test "a tokens request is admitted, not answered 404" {
             assert seed == 1u64
         }
     }
+}
+
+test "a stop is found at its earliest place, or not at all" {
+    let text = text_bytes("Edmonton is a city of Alberta, User: more")
+    let t = text.view_of()
+    // Two stops, listed in the order that would give the wrong answer if the first listed won: the
+    // earliest occurrence is the one that ends the reply.
+    let both: Vec<Vec<u8>> = Vec.with_capacity(2u64)
+    both.push(text_bytes("User:"))
+    both.push(text_bytes("Alberta"))
+    match stop_hit4(t, both.view_of()) {
+        .Some(at) => assert at == 22u64,
+        .None => assert false,
+    }
+    let late: Vec<Vec<u8>> = Vec.with_capacity(1u64)
+    late.push(text_bytes("User:"))
+    match stop_hit4(t, late.view_of()) {
+        .Some(at) => assert at == 31u64,
+        .None => assert false,
+    }
+    let head: Vec<Vec<u8>> = Vec.with_capacity(1u64)
+    head.push(text_bytes("Edmonton"))
+    match stop_hit4(t, head.view_of()) {
+        .Some(at) => assert at == 0u64,
+        .None => assert false,
+    }
+    // An empty stop would match everywhere and end every reply at once, so it is ignored.
+    let empty: Vec<Vec<u8>> = Vec.with_capacity(1u64)
+    empty.push(text_bytes(""))
+    match stop_hit4(t, empty.view_of()) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    let absent: Vec<Vec<u8>> = Vec.with_capacity(1u64)
+    absent.push(text_bytes("Calgary"))
+    match stop_hit4(t, absent.view_of()) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    // A stop token id ends the reply when the token just drawn is one of them.
+    let out: Vec<u32> = Vec.with_capacity(3u64)
+    out.push(11u32)
+    out.push(12u32)
+    out.push(13u32)
+    let ids: Vec<u32> = Vec.with_capacity(1u64)
+    ids.push(13u32)
+    assert last_is_stop_id4(out.view_of(), ids.view_of())
+    let other: Vec<u32> = Vec.with_capacity(1u64)
+    other.push(12u32)
+    assert last_is_stop_id4(out.view_of(), other.view_of()) == false
+    let shorter: [u32] = out.view_of()[0u64..2u64]
+    assert last_is_stop_id4(shorter, ids.view_of()) == false
+}
+
+test "stop arrives decoded, as a string or an array, and a bad one is refused" {
+    let one = completions_request("{\"tokens\":[1,2],\"max_tokens\":4,\"stop\":\"User:\"}")
+    match decide4(one.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { status, .. } => {
+            assert status == "200 OK"
+            assert status == "a request naming a stop must be admitted"
+        },
+        .Admit { stops, stop_ids, .. } => {
+            assert stops.len() == 1u64
+            let s0: [u8] = stops[0u64].view_of()
+            assert std.bytes.eq(s0, text_bytes("User:").view_of())
+            assert stop_ids.len() == 0u64
+        },
+    }
+    let arr = completions_request("{\"tokens\":[1,2],\"max_tokens\":4,\"stop\":[\"User:\",\"\\n\\n\"]}")
+    match decide4(arr.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { .. } => assert false,
+        .Admit { stops, .. } => {
+            assert stops.len() == 2u64
+            let s1: [u8] = stops[1u64].view_of()
+            assert std.bytes.eq(s1, text_bytes("\n\n").view_of())
+        },
+    }
+    let ids = completions_request("{\"tokens\":[1,2],\"max_tokens\":4,\"stop_token_ids\":[151643,13]}")
+    match decide4(ids.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { .. } => assert false,
+        .Admit { stops, stop_ids, .. } => {
+            assert stops.len() == 0u64
+            assert stop_ids.len() == 2u64
+            assert stop_ids[1u64] == 13u32
+        },
+    }
+    let bad = completions_request("{\"tokens\":[1,2],\"max_tokens\":4,\"stop\":42}")
+    match decide4(bad.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { status, .. } => assert status == "400 Bad Request",
+        .Admit { .. } => assert false,
+    }
+    let broken = completions_request("{\"tokens\":[1,2],\"max_tokens\":4,\"stop\":[\"a\",\"\\x\"]}")
+    match decide4(broken.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { status, .. } => assert status == "400 Bad Request",
+        .Admit { .. } => assert false,
+    }
+    // A stop that fired cuts the text at its occurrence and names the reason; one that did not leaves the
+    // text whole and names the count.
+    let plain = completion_json4([11u32, 12u32], 1.0f64, 2.0f64, 0u64, false, Option.None)
+    assert plain == "{\"tokens\":[11,12],\"text\":\"\",\"ms\":1.0,\"tok_per_s\":2.0,\"finish_reason\":\"length\"}"
+    let stopped = completion_json4([11u32, 12u32], 1.0f64, 2.0f64, 5u64, true, Option.None)
+    assert stopped == "{\"tokens\":[11,12],\"text\":\"\",\"ms\":1.0,\"tok_per_s\":2.0,\"finish_reason\":\"stop\"}"
+    // A cut past the end of the text, or at zero, changes nothing.
+    assert cut_text4("Edmonton", 0u64) == "Edmonton"
+    assert cut_text4("Edmonton", 99u64) == "Edmonton"
+    assert cut_text4("Edmonton", 3u64) == "Edm"
 }
 
 test "top_p and top_k reach the lane, and an absurd top_p is read as no truncation" {

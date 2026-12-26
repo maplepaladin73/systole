@@ -1489,6 +1489,51 @@ and a cumulative sum (Apache-2.0, `vllm/v1/sample/`), and llama.cpp's sampler ch
 `llama-sampler` (MIT). Selecting the top 64 in one pass instead of sorting the vocabulary, and reading a
 `top_p` outside `(0, 1]` as no truncation, are this repository's own. No code was copied from either project.
 
+### 8.19 A reply that knows when to stop: `stop`, `stop_token_ids`, and a finish reason
+
+Until now a completion had one way to end: its count. §8.15 wrote that into the record as a limit — the
+finish reason was always `length`, and a request that asked for 512 tokens always got 512, even when the
+answer was finished at 40. A chat client loops on the finish reason, so this was not a cosmetic gap.
+
+**Two ways to stop.** `"stop": "..."` (or an array of strings) ends the reply's *text* at the earliest place
+any of them occurs, and the occurrence is not sent: that is OpenAI's rule, and it is what a client that stops
+on `"User:"` means. `"stop_token_ids": [...]` ends the reply the step one of them is drawn, and that token is
+not in the tokens or the text — a named id is not a substring, it is a token.
+
+**Where the check sits.** After the step that produced a token and before the frame that would show it,
+against the whole decoded text, so a stop string that spans two tokens is caught in the step it completes and
+is never half sent. A reply stopped by an id has its last token dropped from the slice the frames and the body
+detokenise. Retirement fires in the same iteration — the lane does not decode one token past its stop.
+
+**The reason is named, both ways.** The SSE end frame and the whole-body completion both carry
+`"finish_reason":"stop"` or `"length"`, so a client can tell a reply that was stopped from one that ran out.
+
+**Refused, not ignored.** A `stop` that is neither a string nor an array of strings is a `400`, because a stop
+that silently fails to fire is a reply that never ends. An *empty* stop string is ignored rather than
+honoured: it would match everywhere and end every reply at once. A `stop_p` outside `(0, 1]` is read as no
+truncation (§8.18); a stop the pack cannot detokenise for simply does not fire, the same rule the stream path
+already follows for its frames — while `stop_token_ids` works without a tokenizer at all.
+
+**Tests.** Two new ones in `glimmer_serve4.blood`, 15 of 15 in the file: the earliest of two stops wins
+(22 over 31 in a fixed string), a stop at index 0, an empty stop ignored, a stop that does not occur, an id
+that matches the last token and one that does not; and a request carrying one string, an array of two, two
+ids, a `stop: 42` refused, an array holding an undefined escape refused, and the two completion bodies pinned
+to the byte — the same tokens differing only in `finish_reason`, and a `cut_text4` that leaves the text whole
+at 0 and past its end and cuts it at 3.
+
+**What this does not claim.** Nothing here is verified live yet: the card is mid-way through the 262K fill of
+§8.17's last operating point, so the unit tests pin the matching, the cut, the reason and the refusal, and the
+first live run after it should ask for a reply that stops mid-stream and read back one frame fewer than the
+count. Stop strings are matched on UTF-8 bytes, which is exact for the strings a client sends and would not be
+for a locale-aware collation; nobody has asked for one.
+
+**Credits.** The `stop` parameter, the array spelling and the truncate-at-the-occurrence rule are OpenAI's
+completions API semantics, implemented the same way in vLLM (`SamplingParams.stop`, applied against the
+detokenised output, Apache-2.0) and in llama.cpp's server (`stop` sequences, MIT). `stop_token_ids` is the
+id-spelled stop of vLLM's and TensorRT-LLM's samplers. Checking in the step the stop completes and before the
+frame that would show it — so a stop is never half sent and the lane stops one token past it — is this
+repository's own seam, the same step-boundary seam §8.15 chose for frames.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
@@ -1520,6 +1565,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | a prefill rate held against a latency target, rather than every step that can carry a chunk taking one | vLLM's chunked prefill with a prefill-chunk budget against an inter-token latency target (Apache-2.0, `vllm/v1/core/sched/scheduler.py`) and SGLang's scheduler (Apache-2.0) for the same trade on a RadixAttention batch. Ours is the duty derived from the batch's own measured step and chunk cost, and a gate that opens only while a lane is decoding (§8.16) |
 | serving the least recently served prompt the next chunk | the round-robin fairness vLLM's and SGLang's waiting queues give their pending requests; ranking a prompt's `due_at` from the same step counter that closes the gate is ours (§8.8, §8.16) |
 | `top_k` and nucleus (`top_p`) truncation of the next-token draw | nucleus sampling is Holtzman et al. (2019); the pair as request parameters is OpenAI's completions API, applied in vLLM's sampler (Apache-2.0, sorted softmax and cumulative sum) and llama.cpp's `llama-sampler` (MIT). Holding the top 64 in one pass instead of sorting the vocabulary is ours (§8.18) |
+| `stop` strings that truncate a reply at their earliest occurrence, `stop_token_ids`, and a finish reason that says which ended it | OpenAI's completions API semantics, implemented the same way in vLLM's `SamplingParams.stop` (Apache-2.0) and llama.cpp's server (MIT). The check in the step the stop completes, before the frame that would show it, is ours (§8.19) |
 
 | the projection kernel going from one block a multiprocessor to two by halving what a lane holds | llama.cpp's `mul_mat_vec_q` register budget and vLLM's Marlin both trade a thread's working set for occupancy in exactly this way (MIT and Apache-2.0); the diagnostic that the rate tracks in-flight bytes rather than sectors is Little's law applied to the kernel's own `ptxas` output, which is ours |
 | the activation staged once a block instead of gathered a warp | llama.cpp's `mul_mat_q` shared-memory activation tile (MIT); the shape here is the same, the reason it now fits is the register budget above |
@@ -1552,6 +1598,8 @@ blood test --release --exact -k 'the prefill duty cycle stops' --show-output
 blood test --release --exact -k 'the adaptive rate turns measured costs' --show-output
 blood test --release --exact -k 'top_k and top_p restrict' --show-output
 blood test --release --exact -k 'top_p and top_k reach the lane' --show-output
+blood test --release --exact -k 'a stop is found' --show-output
+blood test --release --exact -k 'stop arrives decoded' --show-output
 blood test --release --exact -k 'four lanes through one layer compute' --show-output
 blood test --release --exact -k 'four lanes predict sixteen tokens' --show-output
 blood test --release --exact -k 'four lanes at 262144 positions' --show-output
