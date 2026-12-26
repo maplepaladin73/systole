@@ -541,6 +541,8 @@ static const char * BI_KERNEL_SRC =
     // The scales arrive untiled and row-major: our pack format deals with the 128 x 4 tile layout once
     // at repack time rather than on every load.
     "#define NV4_TILE 4096\n"
+    "#define NV4_KTILE 1024\n"
+    "#define NV4_KMAX 8\n"
     "__device__ float e2m1_magnitude(int m) {\n"
     "  return (m == 0) ? 0.0f : (m == 1) ? 0.5f : (m == 2) ? 1.0f : (m == 3) ? 1.5f :\n"
     "         (m == 4) ? 2.0f : (m == 5) ? 3.0f : (m == 6) ? 4.0f : 6.0f;\n"
@@ -611,6 +613,94 @@ static const char * BI_KERNEL_SRC =
     "  if (active) {\n"
     "    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);\n"
     "    if (lane == 0) y[r] = acc;\n"
+    "  }\n"
+    "}\n"
+    "// --- several activations against one weight read ------------------------------------------------\n"
+    "// `y[r*k + j] = dequant(codes row r) * x[:, j] * ts`, with `x` column-major at `x[j*cols + c]`. The codes\n"
+    "// are read once for all k columns, which is the whole claim: a decode pass that has k tokens to place --\n"
+    "// a prompt, or a speculative draft being verified -- should cost one pass over the weights, not k.\n"
+    "//\n"
+    "// The lane mapping is the one-column kernel's, because coalescing decides it: a warp's lanes take\n"
+    "// consecutive groups of one row, so the codes arrive as one contiguous read. That forces the activation\n"
+    "// slice to differ per lane, so the activation traffic scales with k, and measured on 16384 x 19968 it\n"
+    "// is what caps this: one column 246 us, two 370, four 637, eight 1155 -- 144 us a column at k=8 against\n"
+    "// 179 for the one-column kernel, so eight columns buy 1.24x and not 8x.\n"
+    "//\n"
+    "// The arithmetic of why: a block holds sixteen rows, which is 160 KB of codes, against k * cols * 4\n"
+    "// bytes of activations -- 640 KB at k=8. The activations are four times the weights the block is trying\n"
+    "// to amortise. What fixes it is a tile with far more rows to a block, so one copy of the shared\n"
+    "// activation tile is used against all of them: at 64 rows the k=8 tile is level with the codes, at 256 it\n"
+    "// is a quarter. Sixteen rows was the right answer only for k=1, where the activations were a seventh of\n"
+    "// the codes -- which is why all four single-column variants of gemv_nvfp4 lost. That tile is also where\n"
+    "// the tensor cores belong, so it is one piece of work, not two.\n"
+    "extern \"C\" __global__ void gemv_nvfp4_k(const u8 * __restrict__ codes, const u8 * __restrict__ scales,\n"
+    "                                        const float * __restrict__ x, float * __restrict__ y,\n"
+    "                                        int rows, int cols, int k, float ts) {\n"
+    "  extern __shared__ float smem[];\n"
+    "  float * tile = smem;                          // NV4_KMAX * NV4_KTILE floats\n"
+    "  float * tab = smem + NV4_KMAX * NV4_KTILE;    // the sixteen E2M1 magnitudes\n"
+    "  if (threadIdx.x < 16) {\n"
+    "    int nib = (int)threadIdx.x;\n"
+    "    float mag = e2m1_magnitude(nib & 7);\n"
+    "    tab[nib] = (nib & 8) ? -mag : mag;\n"
+    "  }\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  const int warps = blockDim.x >> 5;\n"
+    "  const int groups = cols >> 4;\n"
+    "  const int r = blockIdx.x * warps + warp;\n"
+    "  const bool active = r < rows;\n"
+    "  const int rr = active ? r : 0;\n"
+    "  const u8 * row = codes + (long long)rr * (cols >> 1);\n"
+    "  const u8 * srow = scales + (long long)rr * groups;\n"
+    "  float acc[NV4_KMAX];\n"
+    "  #pragma unroll\n"
+    "  for (int j = 0; j < NV4_KMAX; ++j) acc[j] = 0.0f;\n"
+    "  for (int base = 0; base < cols; base += NV4_KTILE) {\n"
+    "    const int n = (cols - base < NV4_KTILE) ? (cols - base) : NV4_KTILE;\n"
+    "    for (int j = 0; j < k; ++j) {\n"
+    "      const float * src = x + (long long)j * cols + base;\n"
+    "      float * dst = tile + j * NV4_KTILE;\n"
+    "      for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];\n"
+    "    }\n"
+    "    __syncthreads();\n"
+    "    if (active) {\n"
+    "      const int g0 = base >> 4;\n"
+    "      const int g1 = (base + n) >> 4;\n"
+    "      for (int g = g0 + lane; g < g1; g += 32) {\n"
+    "        const uint2 c = *(const uint2 *)(row + ((long long)g << 3));\n"
+    "        const u32 wr[2] = {c.x, c.y};\n"
+    "        const float sc = ue4m3(srow[g]) * ts;\n"
+    "        #pragma unroll\n"
+    "        for (int j = 0; j < NV4_KMAX; ++j) {\n"
+    "          if (j >= k) continue;\n"
+    "          const float4 * xv = (const float4 *)(tile + j * NV4_KTILE + ((g << 4) - base));\n"
+    "          float xs[16];\n"
+    "          #pragma unroll\n"
+    "          for (int q = 0; q < 4; ++q) {\n"
+    "            const float4 v = xv[q];\n"
+    "            xs[4 * q + 0] = v.x; xs[4 * q + 1] = v.y; xs[4 * q + 2] = v.z; xs[4 * q + 3] = v.w;\n"
+    "          }\n"
+    "          float s = 0.0f;\n"
+    "          #pragma unroll\n"
+    "          for (int i = 0; i < 8; ++i) {\n"
+    "            const u8 byte = (u8)((wr[i >> 2] >> (((i & 3) << 3))) & 0xffu);\n"
+    "            s += tab[byte & 0x0fu] * xs[2 * i] + tab[byte >> 4] * xs[2 * i + 1];\n"
+    "          }\n"
+    "          acc[j] += sc * s;\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
+    "    __syncthreads();\n"
+    "  }\n"
+    "  if (active) {\n"
+    "    #pragma unroll\n"
+    "    for (int j = 0; j < NV4_KMAX; ++j) {\n"
+    "      if (j >= k) continue;\n"
+    "      float a = acc[j];\n"
+    "      for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xffffffffu, a, off);\n"
+    "      if (lane == 0) y[(long long)r * k + j] = a;\n"
+    "    }\n"
     "  }\n"
     "}\n"
     // What the card can stream at all, so the GEMV has something honest to be measured against: sixteen
@@ -1116,6 +1206,7 @@ static void * g_kernel_res_lora = 0;
 static void * g_kernel_res_lora_a = 0;
 static void * g_kernel_res_lora_b = 0;
 static void * g_kernel_res_softcap = 0;
+static void * g_kernel_gemv_nv4_k = 0;
 // Which `--gpu-architecture` the kernel was actually compiled for, so a caller can print it and see
 // at a glance whether the seed ran native or through JIT.
 static char g_kernel_arch[32] = {0};
@@ -1283,6 +1374,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_res_lora_a = 0;
     void * fn_res_lora_b = 0;
     void * fn_res_softcap = 0;
+    void * fn_gemv_nv4_k = 0;
     if (cu_fn(&fn, mod, "dequant_q8_0") != 0 || cu_fn(&fn_gemv, mod, "gemv_q8_0") != 0
         || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0 || cu_fn(&fn_read, mod, "read_bench") != 0
         || cu_fn(&fn_kv_put, mod, "kv_put") != 0 || cu_fn(&fn_kv_partial, mod, "kv_attn_partial") != 0
@@ -1295,7 +1387,8 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_res_lora, mod, "res_lora") != 0
         || cu_fn(&fn_res_lora_a, mod, "res_lora_a") != 0
         || cu_fn(&fn_res_lora_b, mod, "res_lora_b") != 0
-        || cu_fn(&fn_res_softcap, mod, "res_softcap") != 0) {
+        || cu_fn(&fn_res_softcap, mod, "res_softcap") != 0
+        || cu_fn(&fn_gemv_nv4_k, mod, "gemv_nvfp4_k") != 0) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
         return g_kernel_state;
     }
@@ -1319,6 +1412,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_res_lora_a = fn_res_lora_a;
     g_kernel_res_lora_b = fn_res_lora_b;
     g_kernel_res_softcap = fn_res_softcap;
+    g_kernel_gemv_nv4_k = fn_gemv_nv4_k;
     g_kernel_state = 1;
     return 0;
 }
@@ -2001,6 +2095,19 @@ int32_t bi_gemv_nvfp4_l4(int64_t dst, int64_t codes, int64_t scales, int64_t x, 
 // handful of blocks covers it and the launch costs more than the arithmetic.
 // ------------------------------------------------------------------------------------------------
 
+static int32_t bi_launch_smem(void * fn, unsigned blocks, unsigned threads, unsigned smem,
+                              void ** args) {
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int rc = launch(fn, blocks, 1, 1, threads, 1, 1, smem, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
 static int32_t bi_launch_elem(void * fn, unsigned blocks, unsigned threads, void ** args) {
     bi_fn_culaunch launch = bi_launch();
     if (launch == 0) {
@@ -2403,4 +2510,70 @@ int32_t bi_res_softcap(int64_t dst, int64_t src, int64_t n, int64_t mult_bits, i
     unsigned blocks = (unsigned) ((n + 255) / 256);
     if (blocks > MAX_GRID) blocks = MAX_GRID;
     return bi_launch_elem(g_kernel_res_softcap, blocks, 256u, args);
+}
+
+// `y[r*k + j] = dequant(codes row r) * x[:, j] * ts`, `x` column-major. Several activations, one read of
+// the codes.
+int32_t bi_gemv_nvfp4_k(int64_t dst, int64_t codes, int64_t scales, int64_t x, int64_t rows, int64_t cols,
+                        int64_t k, int64_t ts_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_dst;
+    bi_slot * s_codes;
+    bi_slot * s_scales;
+    bi_slot * s_x;
+    if (rows <= 0 || cols <= 0 || cols % 16 != 0 || k <= 0 || k > 8) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t groups = cols / 16;
+    int32_t rc = res_size(dst, &s_dst, rows * k * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(codes, &s_codes, rows * (cols / 2));
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(scales, &s_scales, rows * groups);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(x, &s_x, cols * k * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    int64_t codes_addr = s_codes->address;
+    int64_t scales_addr = s_scales->address;
+    int64_t x_addr = s_x->address;
+    int64_t y_addr = s_dst->address;
+    int i_rows = (int) rows;
+    int i_cols = (int) cols;
+    int i_k = (int) k;
+    float ts;
+    memcpy(&ts, &ts_bits, sizeof(float));
+    void * args[] = {&codes_addr, &scales_addr, &x_addr, &y_addr, &i_rows, &i_cols, &i_k, &ts};
+    // Sixteen rows a block, sixteen warps, as the one-column kernel: the same coalescing argument.
+    unsigned warps = 16;
+    unsigned threads = warps * 32;
+    // NV4_KMAX * NV4_KTILE floats of tile plus the sixteen-entry table.
+    unsigned smem = (unsigned) (8 * 1024 * 4 + 16 * 4);
+    const int64_t chunk_rows = (int64_t) (MAX_GRID * warps);
+    int64_t done = 0;
+    while (done < rows) {
+        int64_t left = rows - done;
+        int chunk = (int) (left < chunk_rows ? left : chunk_rows);
+        int64_t c_addr = codes_addr + done * (cols / 2);
+        int64_t s_addr = scales_addr + done * groups;
+        int64_t y_at = y_addr + done * k * 4;
+        void * chunk_args[] = {&c_addr, &s_addr, &x_addr, &y_at, &chunk, &i_cols, &i_k, &ts};
+        unsigned grid = ((unsigned) chunk + warps - 1) / warps;
+        int rc2 = bi_launch_smem(g_kernel_gemv_nv4_k, grid, threads, smem, chunk_args);
+        if (rc2 != 0) {
+            return rc2;
+        }
+        done = done + chunk;
+    }
+    return 0;
 }

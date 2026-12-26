@@ -846,3 +846,33 @@ which needs a batched product -- k activations against one weight read -- and th
 tensor cores finally pay, so (2) and (3) fall out of it: (2) the GEMV's 1.03 TB/s becomes a k-column matmul
 at whatever the tensor cores reach, and (3) the core's 14 adapter launches a layer become one per phase.
 Doing (1) as a faster single-token kernel instead would buy 1.6x at most and still miss the target.
+
+## The batched product, measured: exact, and 1.24x rather than 8x
+
+Speculation is the only route left to basalt's numbers, and it rests on one premise: k activations against
+one read of the codes should cost one pass over the weights, not k. `gemv_nvfp4_k` exists now, and
+`k activations against one read of the codes` measures it.
+
+**Correctness first, and it is exact.** Four columns in one pass against four separate products: worst 0.0.
+So the contract -- `y[r*k + j] = dequant(row r) * x[:, j] * ts`, `x` column-major -- is right, and a batched
+verification would change no number.
+
+**The premise, measured on 16384 x 19968:**
+
+| columns | time | a column | |
+|---|---|---|---|
+| 1 | 246 us | 246 us | the one-column kernel is 179 us |
+| 2 | 370 us | 185 us | |
+| 4 | 637 us | 159 us | |
+| 8 | 1155 us | 144 us | 1.24x better than eight separate |
+
+Not 8x. The reason is arithmetic rather than tuning: a block holds sixteen rows, which is 160 KB of codes,
+and the activations it needs are `k * cols * 4` bytes -- 640 KB at k=8. The activations are four times the
+weights the block is trying to amortise, so the code read has stopped being the thing being shared.
+
+**What that rules in.** The batched product has to be a tile with far more rows to a block, so one copy of
+the shared activation tile is used against all of them: at 64 rows the k=8 tile is level with the codes, at
+256 rows a quarter. Sixteen rows a block was right only for k=1, where the activations were a seventh of the
+codes -- which is why all four single-column variants of `gemv_nvfp4` lost. That tile is also where the
+tensor cores belong, so a proper GEMM tile is one piece of work that fixes both the 1.03 TB/s and the
+batching, rather than two.

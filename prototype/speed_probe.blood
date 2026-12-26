@@ -87,3 +87,136 @@ test "what a matvec round trip costs against the kernel alone" {
         assert got[0].to_bits() & 0x7f80_0000u32 != 0x7f80_0000u32
     }
 }
+
+// ------------------------------------------------------------------------------------------------
+// The premise the whole throughput argument rests on: k activations against one read of the codes.
+//
+// A decode pass that has k tokens to place -- a prompt, or a speculative draft being verified -- should
+// cost one pass over the weights, not k. If it does, speculation is a multiplier on the pass this engine
+// already has, and basalt's 84-110 is reachable. If it does not, the target is not reachable at all and
+// the kernel is a dead end worth knowing about now.
+// ------------------------------------------------------------------------------------------------
+
+test "k activations against one read of the codes" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        // (1) it has to be the same arithmetic as k separate products
+        let rows = 24u64
+        let cols = 512u64
+        let k = 4u64
+        let ts: f32 = 0.00016421f32
+        let planes = synthetic_planes(rows, cols)
+        let codes = planes.codes
+        let scales = planes.scales
+        let xcol: Vec<f32> = Vec.with_capacity(cols * k)
+        for j in 0..k {
+            for c in 0..cols {
+                xcol.push((((c * 13u64 + j * 29u64) % 61u64).to_f32() - 30.0f32) * 0.015625f32)
+            }
+        }
+        let dev_codes = cuda.Gpu.alloc(codes.len())?
+        let dev_scales = cuda.Gpu.alloc(scales.len())?
+        let dev_x = cuda.Gpu.alloc(cols * k * 4u64)?
+        let dev_y = cuda.Gpu.alloc(rows * k * 4u64)?
+        let dev_y1 = cuda.Gpu.alloc(rows * 4u64)?
+        let failed: Option<cuda.Error> = .None
+        let batched = blood_inference.zeros(rows * k)
+        let single = blood_inference.zeros(rows * k)
+        let worst: f32 = 0.0f32
+        try {
+            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_scales, scales)?
+            cuda.Gpu.upload_at(dev_x, 0u64, xcol.view_of())?
+            cuda.Gpu.gemv_nvfp4_k(dev_y, dev_codes, dev_scales, dev_x, rows, cols, k, ts)?
+            cuda.Gpu.download_at(mut batched.view_of_mut(), 0u64, dev_y, 0u64, rows * k)?
+            for j in 0..k {
+                let one: Vec<f32> = xcol.view_of()[j * cols..j * cols + cols].to_vec()
+                cuda.Gpu.upload_at(dev_x, 0u64, one.view_of())?
+                cuda.Gpu.gemv_nvfp4(dev_y1, dev_codes, dev_scales, dev_x, rows, cols, ts)?
+                let got = blood_inference.zeros(rows)
+                cuda.Gpu.download(dev_y1, mut got.view_of_mut())?
+                for r in 0..rows {
+                    single[r * k + j] = got[r]
+                }
+            }
+            for i in 0..rows * k {
+                let d = (batched[i] - single[i]).abs()
+                if d > worst {
+                    worst = d
+                }
+            }
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+        let _ = cuda.Gpu.release(dev_codes) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_scales) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_x) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_y) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_y1) catch { _ => () }
+        if failed is .Some(reason) { fail reason }
+        std.sys.Stdio.write_out("  ${k} columns in one pass against ${k} separate products: worst ${worst}\n")?
+        assert worst < 1.0e-5f32
+
+        // (2) and the point of it: what a column costs once the codes are being read anyway
+        let big_rows = 16384u64
+        let big_cols = 19968u64
+        let planes2 = synthetic_planes(big_rows, big_cols)
+        let b_codes = planes2.codes
+        let b_scales = planes2.scales
+        let b_x: Vec<f32> = Vec.with_capacity(big_cols * 8u64)
+        for j in 0..8u64 {
+            for c in 0..big_cols {
+                b_x.push((((c * 7u64 + j * 17u64) % 43u64).to_f32() - 21.0f32) * 0.03125f32)
+            }
+        }
+        let d_codes = cuda.Gpu.alloc(b_codes.len())?
+        let d_scales = cuda.Gpu.alloc(b_scales.len())?
+        let d_x = cuda.Gpu.alloc(big_cols * 8u64 * 4u64)?
+        let d_y = cuda.Gpu.alloc(big_rows * 8u64 * 4u64)?
+        let d_y1 = cuda.Gpu.alloc(big_rows * 4u64)?
+        let bench: Option<cuda.Error> = .None
+        let base_ns: u64 = 0u64
+        try {
+            cuda.Gpu.upload_bytes(d_codes, b_codes)?
+            cuda.Gpu.upload_bytes(d_scales, b_scales)?
+            cuda.Gpu.upload_at(d_x, 0u64, b_x.view_of())?
+            // the one-column kernel, five calls and one wait
+            cuda.Gpu.gemv_nvfp4(d_y1, d_codes, d_scales, d_x, big_rows, big_cols, ts)?
+            cuda.Gpu.sync()?
+            let t0 = std.sys.Clock.now()
+            for _ in 0..5u64 {
+                cuda.Gpu.gemv_nvfp4(d_y1, d_codes, d_scales, d_x, big_rows, big_cols, ts)?
+            }
+            cuda.Gpu.sync()?
+            base_ns = (std.sys.Clock.now() - t0) / 5u64
+
+            for kk in 1..5u64 {
+                let n = if kk == 1u64 { 1u64 } else if kk == 2u64 { 2u64 } else if kk == 3u64 { 4u64 } else { 8u64 }
+                cuda.Gpu.gemv_nvfp4_k(d_y, d_codes, d_scales, d_x, big_rows, big_cols, n, ts)?
+                cuda.Gpu.sync()?
+                let t1 = std.sys.Clock.now()
+                for _ in 0..5u64 {
+                    cuda.Gpu.gemv_nvfp4_k(d_y, d_codes, d_scales, d_x, big_rows, big_cols, n, ts)?
+                }
+                cuda.Gpu.sync()?
+                let per_ns = (std.sys.Clock.now() - t1) / 5u64
+                let per_us = per_ns / 1000u64
+                let bytes = b_codes.len() + b_scales.len()
+                let mb_per_s = if per_us > 0u64 { bytes / per_us } else { 0u64 }
+                // what one column costs, relative to the read it shares
+                let per_col_us = if n > 0u64 { per_us / n } else { 0u64 }
+                std.sys.Stdio.write_out("  ${n} columns: ${per_us} us, ${mb_per_s} MB/s, ${per_col_us} us a column\n")catch { _ => () }
+            }
+            let base_us = base_ns / 1000u64
+            std.sys.Stdio.write_out("  the one-column kernel for comparison: ${base_us} us\n")catch { _ => () }
+        } catch {
+            failure => { bench = .Some(failure) }
+        }
+        let _ = cuda.Gpu.release(d_codes) catch { _ => () }
+        let _ = cuda.Gpu.release(d_scales) catch { _ => () }
+        let _ = cuda.Gpu.release(d_x) catch { _ => () }
+        let _ = cuda.Gpu.release(d_y) catch { _ => () }
+        let _ = cuda.Gpu.release(d_y1) catch { _ => () }
+        if bench is .Some(reason) { fail reason }
+        assert base_ns > 0u64
+    }
+}
