@@ -523,6 +523,17 @@ static const char * BI_KERNEL_SRC =
     //
     // The first version put one warp on one row and read `x` from L2 for every row, which is 78 KB
     // re-read 6656 times: measured 180 us for 74.8 MB, 415 GB/s, a quarter of the card's bandwidth.
+    // Four attempts to get past 1.03 TB/s, all measured on 16384 x 19968 (184 MB, twice the L2) against
+    // a 1.69 TB/s streaming wall, and every one slower than this shape at 178-180 us:
+    //   two groups a lane, 32 groups apart    201 us -- the activation reads split across the tile
+    //   two adjacent groups, one 16-byte load 256 us -- 32 live floats a lane spills
+    //   four rows a warp, tile read once      208 us, and 130 us on the 74 MB tensor -- the row pointers
+    //                                          and accumulators cost more than the tile traffic saved
+    //   __launch_bounds__(512, 4)             185 us -- forcing 32 registers spills
+    // Prefetching the next group's codes changed nothing (178), so the loop is not latency bound. What is
+    // left is a different shape: dequantise a tile into bf16 in shared and let the tensor cores multiply,
+    // which is a rewrite rather than a tweak.
+    //
     // This one gives a block sixteen rows and walks `x` in tiles through shared memory, so a tile is
     // loaded once for sixteen rows instead of once per row, and the code table lives in shared memory
     // next to it. Codes are read eight bytes at a time because eight bytes is exactly one group.
