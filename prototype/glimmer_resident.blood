@@ -2378,9 +2378,12 @@ test "four lanes predict sixteen tokens on a context each lane wrote" {
 /// are registers: eight positions is 128 floats a lane, which is what that kernel was shaped for.
 pub const PREFILL_K: u64 = 8u64
 
-/// Eight products against one weight read: `gemv_nvfp4_k8m` with the shape `dev_matvec_into4` bakes
+/// Eight products against one weight read: `gemv_nvfp4_k8v` with the shape `dev_matvec_into4` bakes
 /// in, 16 rows a block and 8 warps, which measured best across the four-lane sweep and is the same
-/// trade here -- 128 activation floats a lane, and occupancy worth more than a tight window count.
+/// in, 16 rows a block and 8 warps. The eight-column kernel it replaced read 128 activation floats
+/// a lane, 167 registers and one block a multiprocessor: 726 us on a 184 MB tensor, 253 GB/s. This one
+/// takes four positions a pass, 96 registers, two blocks: 457 us, 403 GB/s, 1.59 times. Section 8.9 of
+/// PERFORMANCE.md has the sweep. Eight columns are still one weight read, so the batch is unchanged.
 fn dev_matvec_into8(
     dev: Dev,
     offset: u64,
@@ -2407,7 +2410,7 @@ fn dev_matvec_into8(
     let .Some(i) = dev_index(dev, offset) else {
         fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
     }
-    cuda.Gpu.gemv_nvfp4_k8m(y0, y1, y2, y3, y4, y5, y6, y7, dev.codes[i], dev.scales[i],
+    cuda.Gpu.gemv_nvfp4_k8v(y0, y1, y2, y3, y4, y5, y6, y7, dev.codes[i], dev.scales[i],
         x0, x1, x2, x3, x4, x5, x6, x7, rows, k, ts, 16u64, 8u64)?
 }
 
