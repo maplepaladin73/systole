@@ -481,9 +481,97 @@ costs hours to build (§8.4) for a reason that has nothing to do with the span -
 8x the attention.
 
 So the ordering of what is left is: batch prefill positions through one weight read first, because it is
-worth up to 8x on the one path that now dominates wall-clock; then, if the attention kernel is to get a
-third block a multiprocessor, it needs a design that keeps no query in registers at all -- four shuffles
-over two positions and three caps over the shipped shape have all been measured and all lost.
+worth up to 8x on the one path that now dominates wall-clock -- that is done, and measured in §8.4b; then,
+if the attention kernel is to get a third block a multiprocessor, it needs a design that keeps no query in
+registers at all -- four shuffles over two positions and three caps over the shipped shape have all been
+measured and all lost.
+
+### 8.4b Eight positions through one read of the weights, measured
+
+§8.4a asked for the mirror of §7 on the other axis: four *lanes* already share one read of the
+weights, so eight consecutive *positions* of one lane should share one too. This is that.
+
+`gemv_nvfp4_k8m` in `vendor/cuda/shim.c` is `gemv_nvfp4_k4m` with eight activation vectors instead of four:
+`rows_per` 16, eight warps, the same chunked-grid walk over `row_base` that walks a tensor taller than
+`MAX_GRID * rows_per` rows -- the output head is 202112 rows and one launch does not reach them -- and the
+same join of a row's group windows through shared memory in fixed warp order. `layer_res8` hands it the
+eight positions' residuals and keeps everything that cannot be shared in position order: the rotation, the
+norm, the gate, the adapter step, and the cell write, so position j attends cells 0 to j and nothing else.
+`forward_prefill` walks the loop's 68 layer calls once for all eight, 34 in pass 0, 16 core layers each
+wearing its own adapter step, 18 in the coda.
+
+The kernel first, on the 184 MB `16384 x 19968` tensor the four-lane test uses (`-k "eight positions
+through one pass"`):
+
+| eight columns of 184 MB of codes and scales | | |
+| --- | --- | --- |
+| eight single-lane passes | 1452 us | 126.7 GB/s |
+| `k8m rows 16 / warps 8` | **727 us** | **253.1 GB/s** |
+| `k8m rows 8 / warps 8` | 837 us | 219.9 GB/s |
+| `k8m rows 32 / warps 8` | 731 us | 251.7 GB/s |
+
+**1.99x**, 90 us a position against 181. The four-lane kernel reads the same tensor in 347 us, so eight
+columns cost 2.1x what four cost: per column the wider reduction is free, which is the thing that could
+have gone wrong and did not. Parity with the host reference is **4.8e-7** at 512 columns and **4.5e-7**
+across five group windows at 19968, so the seven extra sums a row do not move a term either.
+
+Thirteen warps is refused, and it is not a slow number: a 416-thread block of this kernel does not launch
+at all. A hundred and twenty-eight activation floats a lane put it past the register file, so eight warps
+is the ceiling and the shape sweep is over `rows_per` instead -- the same ceiling §8.1a found on the
+attention kernel, arrived at from the kernel that has only a weight read to spend it on.
+
+Then the whole batch, at 262144, one warm-up pass and one timed pass, both prefills in the same run on the
+same cache (`-k "timed whole"`):
+
+| prefill, eight positions at 262144 | | |
+| --- | --- | --- |
+| four lanes, a position at a time | 884 ms | 110.5 ms a position |
+| one lane, eight positions batched | **224.6 ms** | **28.1 ms a position** |
+| | | **3.94x** |
+| so | 35.6 tokens a second | |
+| filling 262144 this way | 2.0 hours worst case | 1.0 with the average position at half the span |
+
+Its phases: pass 0 **98.9 ms** for 34 layer calls, the entry 2.4 ms, the core's 16 adapter-stepped layers
+**61.0 ms**, the coda's 18 **56.6 ms**, the head 0.7 ms -- 219.5 ms against 224.6 ms measured, so 5.1 ms,
+2.3 per cent, is launch and host gaps, the same share the single step carries.
+
+Read against §8.2's fit of ~0.87 ms of fixed cost a layer -- its five weight reads -- the 18.0 GB this batch
+reads once is about **59 ms of the 224.6 ms, a quarter**. The other three quarters are the eight positions'
+own attention and their own norms, gates and adapter steps, which the batch does not share and only
+accidentally amortises: eight adjacent positions read nearly the same cells, so the cache absorbs most of
+what eight separate passes would have paid, and 160 ms is what that leaves instead of 400. Making that
+sharing explicit is the next lever and not this one -- one attention launch over eight query rows, with the
+cell writes still serialised per position, which would read each cell once a block rather than eight times
+and take the batch's 544 attention launches down to 68 of the 1088 it makes.
+
+What the arithmetic costs is recorded rather than asserted away. Eight positions in one call against eight
+single-position calls, compared per position, each arm on caches of its own, `-k "eight positions
+prefilled in one call"`:
+
+| position | worst logit difference | of logits to | argmax |
+| --- | --- | --- | --- |
+| 0 | 1.22e-5 | 13.6 | same |
+| 1 | 9.95e-6 | 19.1 | same |
+| 2 | 8.34e-6 | 20.0 | same |
+| 3 | 8.23e-6 | 19.6 | same |
+| 4 | 2.43e-5 | 18.5 | same |
+| 5 | 0.049 | 17.4 | same |
+| 6 | 0.055 | 18.5 | same |
+| 7 | 0.103 | 18.0 | same |
+
+Eight of eight predictions equal, and the flat-then-step shape is the int8 cell, not the kernel: a residual
+that differs by 1e-5 at a leaf crosses a quantization boundary in one code of one cell, the attention that
+reads that cell then differs by a whole quantization step rather than by 1e-5, and every later position
+inherits it. That is the amplification §8 measures as 8.1e-6 a step becoming 0.063 after six.
+Positions 0 to 4 are the arithmetic parity of answering eight columns in one pass; positions 5 to 7 are
+that first crossing. The test asserts 8/8 and bounds the worst at 0.15 -- wide enough for a crossing to
+land a position earlier, narrow enough that a wrong rotation, a shifted window or a cell written out of
+order, any of which moves a logit by order one, fails.
+
+Two of the untracked scratch files in `prototype/` that the `-k "four lanes"` filter also picks
+(`zz_s4_fourlane_parity.blood`, `zz_s4_fourlane_prefill.blood`) fail. They fail at `HEAD` with this
+increment's changes reverted, at the same numbers, so they are an earlier session's investigation that was
+never committed and never passed, not part of the seven shipped four-lane tests, which do pass.
 
 ## 9. Credits: where the ideas came from
 
@@ -507,6 +595,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 
 | walking a tensor taller than one grid in row chunks, with the kernel taking its row base | the chunked-grid launches in llama.cpp's `ggml_cuda` and vLLM's row-parallel GEMM kernels; the same cap-and-walk shape this repository's attention kernels already use |
 | four lanes through one pass of the weights with every sequence's state left private | vLLM's continuous batching makes the same division: sequences stay independent, only the weight traffic is shared, and that is what a batched step is worth |
+| eight positions through one pass of the weights, with the cell writes left serialised per position | the token-batched GEMV of a multi-token prefill, where the prompt is one matrix so a single pass of the weights serves every row: llama.cpp's `mul_mat_q` token batches and vLLM's prefill GEMM (`cutlass_scaled_mm`) are the same shape, and writing cells in position order so a later position reads only earlier ones is what any chunked-prefill pass must preserve. Which axis gets batched -- lanes or positions -- is this repository's own framing. Distinct from chunked *prefill* below: this batches the projections of one prompt's positions, it does not schedule a prompt in chunks across steps |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.
@@ -533,7 +622,13 @@ blood test --release --exact -k 'four lanes through the loop' --show-output
 blood test --release --exact -k 'four lanes at 262144 positions' --show-output
 blood test --release --exact -k 'one token step at 262144' --show-output
 blood test --release --exact -k 'the split that decides the cost' --show-output
+blood test --release --exact -k 'eight positions through one pass' --show-output
+blood test --release --exact -k 'eight positions prefilled' --show-output
 ```
+
+The last two are section 8.4b: the batched GEMV's parity and shape sweep, and the parity of eight
+positions prefilled in one call against eight single-position calls. The prefill benchmark is the
+`one token step at 262144` test above, which times both prefills in the same run.
 
 The served A/B needs the model pack and a free port 8477; the script used for the table in §5 runs a
 fresh server per arm, sends one warm-up and two identical requests, and records health, models,

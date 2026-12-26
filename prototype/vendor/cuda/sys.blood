@@ -167,6 +167,15 @@ pub extern service Sys {
                               x0: i64, x1: i64, x2: i64, x3: i64, rows: i64, cols: i64,
                               ts_bits: i64, rows_per: i64, warps: i64) -> i32 = "bi_gemv_nvfp4_k4m";
 
+    /// Eight positions of one lane through one pass of the codes, `rows_per` rows a block: the prefill
+    /// mirror of the four-lane kernel, where the eight activations are eight consecutive positions of
+    /// the same sequence rather than eight sequences.
+    priv fn bi_gemv_nvfp4_k8m(d0: i64, d1: i64, d2: i64, d3: i64, d4: i64, d5: i64, d6: i64, d7: i64,
+                              codes: i64, scales: i64,
+                              x0: i64, x1: i64, x2: i64, x3: i64, x4: i64, x5: i64, x6: i64, x7: i64,
+                              rows: i64, cols: i64, ts_bits: i64, rows_per: i64,
+                              warps: i64) -> i32 = "bi_gemv_nvfp4_k8m";
+
     /// Stores one position's keys and values as int8 cells, `pos % cap` being the slot.
     priv fn bi_kv_put(cells: i64, scales: i64, kv: i64, pos: i64, cap: i64) -> i32 = "bi_kv_put";
 

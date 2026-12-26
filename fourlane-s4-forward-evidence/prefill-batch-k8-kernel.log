@@ -1,0 +1,22 @@
+query-v2 test scope=workspace
+blood_inference.eight positions through one pass agree when a row is wider than one warp group window (depth 0, Direct) native
+  pass cases=1
+  PASS: 8 rows x 8 positions over five group windows agree with eight single passes, worst 4.4703484e-7
+()
+
+blood_inference.eight positions through one pass of a tensor larger than the cache (depth 0, Direct) native
+  pass cases=1
+  eight single-lane passes: 1452 us, 126739 MB/s over 184025088 bytes
+  k8 rows 16 / warps 8: 727 us, 253129 MB/s
+  k8 rows 8 / warps 8: 837 us, 219862 MB/s
+  k8 rows 32 / warps 8: 731 us, 251744 MB/s
+  best 727 us against 1452 us, 1.99x; a position 90 us against 1452 us
+  (a token reading 18.4 GB of these at this rate: 290 us for all eight positions)
+()
+
+blood_inference.eight positions through one pass of the codes match eight single-lane passes (depth 0, Direct) native
+  pass cases=1
+  PASS: 48 rows x 8 positions agree with the host reference, worst 4.7683716e-7 at 140 of terms 2.4354093
+()
+
+ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0

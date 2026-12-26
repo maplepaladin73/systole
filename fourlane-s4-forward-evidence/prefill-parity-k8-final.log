@@ -1,0 +1,15 @@
+query-v2 test scope=workspace
+glimmer.eight positions prefilled in one call match eight single-position calls (depth 0, Direct) native
+  pass cases=1
+  position 0: worst 1.21593475e-5 of logits to 13.64482, argmax 198/198
+  position 1: worst 9.953976e-6 of logits to 19.064024, argmax 323/323
+  position 2: worst 8.34465e-6 of logits to 19.989712, argmax 290/290
+  position 3: worst 8.225441e-6 of logits to 19.600641, argmax 373/373
+  position 4: worst 2.4318695e-5 of logits to 18.456266, argmax 13796/13796
+  position 5: worst 0.049371183 of logits to 17.354097, argmax 26/26
+  position 6: worst 0.055277824 of logits to 18.495443, argmax 26/26
+  position 7: worst 0.1025815 of logits to 17.95687, argmax 26/26
+  eight positions in one call: worst 0.1025815 over all eight, 8/8 predictions equal
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

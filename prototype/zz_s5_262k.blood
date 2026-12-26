@@ -192,6 +192,18 @@ test "one token step at 262144, four lanes, timed whole" {
         let r2 = res_new() catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
         let r3 = res_new() catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
@@ -249,10 +261,42 @@ test "one token step at 262144, four lanes, timed whole" {
         std.sys.Stdio.write_out("  so a prefill of 8 positions runs at ${32000000.0f32 / us8} tokens a second\n") catch { _ => () }
         std.sys.Stdio.write_out("  and filling 262144 this way is ${(us8 / 8.0f32) * 259692.0f32 / 3600000000.0f32} hours worst case, ${(us8 / 8.0f32) * 259692.0f32 / 7200000000.0f32} with the average position at half the span\n") catch { _ => () }
 
+        // The same eight positions again, batched: one lane, eight positions through one read of the
+        // weights. Pass 0 and the coda read 18.0 GB between them and the core reads 4.2 GB, and the
+        // tile arm above pays that for every position while this one pays it once for all eight. The
+        // head is asked for the last position only, which is the same one pass the arm above pays, so
+        // the two figures differ in the weight reads and nothing else.
+        let bph: Vec<f32> = Vec.with_capacity(8u64)
+        let b0: [u32; 8] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32, 4242u32]
+        let _bwarm = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
+            mut r7, dev, p, g, b0, at8, s0, s1, w, lctx, false, false, mut bph) catch {
+            failure => { p.close()?; fail failure }
+        }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let t_bat = std.sys.Clock.now()
+        let _bgot = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
+            mut r7, dev, p, g, b0, at8, s0, s1, w, lctx, true, false, mut bph) catch {
+            failure => { p.close()?; fail failure }
+        }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let usb = (std.sys.Clock.now() - t_bat).to_f32() / 1.0e3f32
+        std.sys.Stdio.write_out("  prefill eight positions at 262144, batched, one lane: ${usb} us, ${usb / 8.0f32} us a position\n") catch { _ => () }
+        std.sys.Stdio.write_out("  against ${us8 / 8.0f32} us a position unbatched: ${(us8 / 8.0f32) / (usb / 8.0f32)} times\n") catch { _ => () }
+        std.sys.Stdio.write_out("  so a prefill of 8 positions runs at ${8000000.0f32 / usb} tokens a second\n") catch { _ => () }
+        std.sys.Stdio.write_out("  and filling 262144 this way is ${(usb / 8.0f32) * 259692.0f32 / 3600000000.0f32} hours worst case, ${(usb / 8.0f32) * 259692.0f32 / 7200000000.0f32} with the average position at half the span\n") catch { _ => () }
+        let bbase = if bph.len() >= 5u64 { bph.len() - 5u64 } else { 0u64 }
+        for i in 0..5u64 {
+            std.sys.Stdio.write_out("  batched phase ${i}: ${bph[bbase + i]} ms\n") catch { _ => () }
+        }
+
         res_free(r0)
         res_free(r1)
         res_free(r2)
         res_free(r3)
+        res_free(r4)
+        res_free(r5)
+        res_free(r6)
+        res_free(r7)
         kv_free(s0)
         kv_free(s1)
         p.close()?

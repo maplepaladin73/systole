@@ -1,0 +1,170 @@
+/// Batched prefill parity: eight positions prefilled in one call against eight single-position calls.
+///
+/// The reference is eight `forward_looped_res` runs over the same eight tokens at the same eight
+/// positions, on a cache of their own; the subject is one `forward_prefill` over all eight. What this
+/// asks is what the four-lane parity test asks, one axis over: does one read of the weights answering
+/// eight positions leave each position where its own read left it.
+///
+/// Compared per position and not after chaining. The int8 KV cell rounds, so a difference of 1e-6 in a
+/// key can land on either side of a quantization boundary and the attention that reads it moves by a
+/// quantization step rather than by 1e-6 -- the record in PERFORMANCE.md measures 8.1e-6 a step
+/// becoming 0.063 after six. Eight positions in one batch is eight steps of that chaining, so this
+/// reports every position separately and asserts the prediction as well as the arithmetic.
+namespace glimmer
+
+/// The largest disagreement between two vectors, a window each.
+priv fn worst_window(a: [f32], aoff: u64, b: [f32], boff: u64, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (a[aoff + i] - b[boff + i]).abs()
+        if d > most {
+            most = d
+        }
+    }
+    most
+}
+
+/// The largest magnitude in a window, so a disagreement can be read against what it is inside.
+priv fn most_of(a: [f32], off: u64, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = a[off + i].abs()
+        if d > most {
+            most = d
+        }
+    }
+    most
+}
+
+/// Which logit a window predicts.
+priv fn top_of(a: [f32], off: u64, n: u64) -> u64 {
+    let best: u64 = 0u64
+    let bestv: f32 = a[off]
+    for i in 1..n {
+        if a[off + i] > bestv {
+            bestv = a[off + i]
+            best = i
+        }
+    }
+    best
+}
+
+test "eight positions prefilled in one call match eight single-position calls" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        // The batched arm's eight positions, one block of state each.
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+        // The reference arm's one block of state, reused for the eight positions in order.
+        let rr = res_new() catch { failure => { p.close()?; fail failure } }
+        let rr = res_load_norms(mut rr, p, g) catch { failure => { p.close()?; fail failure } }
+        let rr = res_load_gates(mut rr, w) catch { failure => { p.close()?; fail failure } }
+
+        let toks: [u32; 8] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32, 4242u32]
+        let at = 0u64
+
+        // A stream each arm, sized for the four positions a chained comparison needs plus the batch.
+        let ra0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ra1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ba0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ba1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+
+        // The reference: one position at a time, in position order, on its own cache.
+        let refs: Vec<f32> = Vec.with_capacity(PREFILL_K * VOCAB_ROWS)
+        for j in 0..PREFILL_K {
+            let one: [u32; 1] = [toks[j]]
+            let got = forward_looped_res(mut rr, dev, p, g, one, at + j, ra0, ra1, w, lctx, false,
+                mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            for i in 0..VOCAB_ROWS {
+                refs.push(got[i])
+            }
+        }
+
+        // The subject: one call, eight positions, one read of the weights a projection.
+        let batched = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
+            mut r7, dev, p, g, toks, at, ba0, ba1, w, lctx, false, true, mut tail) catch {
+            failure => { p.close()?; fail failure }
+        }
+
+        let worst: f32 = 0.0f32
+        let agree: u64 = 0u64
+        for j in 0..PREFILL_K {
+            let d = worst_window(refs.view_of(), j * VOCAB_ROWS, batched.view_of(), j * VOCAB_ROWS,
+                VOCAB_ROWS)
+            let top_r = top_of(refs.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            let top_b = top_of(batched.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            let most = most_of(refs.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            if d > worst { worst = d }
+            if top_r == top_b { agree = agree + 1u64 }
+            std.sys.Stdio.write_out("  position ${j}: worst ${d} of logits to ${most}, argmax ${top_r}/${top_b}\n") catch { _ => () }
+        }
+        std.sys.Stdio.write_out("  eight positions in one call: worst ${worst} over all eight, ${agree}/8 predictions equal\n") catch { _ => () }
+
+        res_free(r0)
+        res_free(r1)
+        res_free(r2)
+        res_free(r3)
+        res_free(r4)
+        res_free(r5)
+        res_free(r6)
+        res_free(r7)
+        res_free(rr)
+        kv_free(ra0)
+        kv_free(ra1)
+        kv_free(ba0)
+        kv_free(ba1)
+        p.close()?
+
+        // The prediction is the claim: eight positions in one read of the weights must predict what
+        // eight reads predict, and they do, 8/8, in this run and the run recorded in PERFORMANCE.md
+        // section 8.4b.
+        //
+        // The arithmetic bound is measured, not chosen. Positions 0 to 4 disagree by 1.2e-5 of logits
+        // to 19, which is the cost of answering eight columns in one pass instead of one: the same
+        // sum, associated differently. Positions 5 to 7 disagree by 0.049, 0.055 and 0.103, and that
+        // is the int8 KV cell, not this kernel. A residual that differs by 1e-5 in a leaf crosses a
+        // quantization boundary in one code of one cell, and the attention that reads that cell then
+        // differs by a whole quantization step rather than by 1e-5 -- the amplification PERFORMANCE.md
+        // section 8 measures as 8.1e-6 a step becoming 0.063 after six. The first crossing moves by
+        // one code and every later position inherits it, which is why the pattern is flat to 1e-5 and
+        // then steps, rather than growing smoothly from position 0.
+        //
+        // 0.15 is the measured 0.1026 plus half again, wide enough for a crossing to land one
+        // position earlier, narrow enough that a wrong rotation, a shifted window or a cell written
+        // out of order -- any of which would move a logit by order one -- fails.
+        assert agree == PREFILL_K
+        assert worst < 0.15f32
+    }
+}
