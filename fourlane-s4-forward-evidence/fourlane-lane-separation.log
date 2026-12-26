@@ -1,0 +1,41 @@
+start 2026-12-26T16:27:42Z
+query-v2 test scope=local
+glimmer.four lanes against four single lanes, one cause at a time (depth 0, Direct) native
+  fail cases=1:   one token a lane, worst logit difference: 1.21593475e-5 2.4557114e-5 0.12479687 2.2873163
+  one token, argmax: 198/198 13796/13796 323/323 373/373
+  five tokens, worst logit difference: 2.4318695e-5 0.35907483 0.39145967 0.0
+  five tokens, argmax: 13796/13796 954/954 6996/6996 954/0
+  logits reach +/-18.456266
+  cells that differ, lane 0/1/2/3: 0/12521/13632/24320 of 33280/33280/33280/33280 words
+  first disagreeing layer, lane 0/1/2/3: 99/7/9/14
+  one lane through a one-lane cache against a four-lane cache: 0.0
+  same sequence in four lanes, lane 0 against 1/2/3: 0.0 0.0 0.0
+  lane 0 of that run against the single-lane reference: 2.4318695e-5
+  lane 0 with three neighbours against lane 0 alone: 2.4318695e-5 (four lanes' run: 2.4318695e-5)
+  lane 0 of the two four-lane runs against each other: 0.0
+  t1 in lane 0 among three parked lanes: 12.07266 (t1 in lane 1 among four: 0.35907483)
+  argmax: alone-lane0 13796 swapped-t1 954
+blood failure: assert failed in blood_inference:glimmer.four lanes against four single lanes, one cause at a time#54f277cd7fff (zz_s4_fourlane_parity.blood:415)
+954 != 0
+
+  one token a lane, worst logit difference: 1.21593475e-5 2.4557114e-5 0.12479687 2.2873163
+  one token, argmax: 198/198 13796/13796 323/323 373/373
+  five tokens, worst logit difference: 2.4318695e-5 0.35907483 0.39145967 0.0
+  five tokens, argmax: 13796/13796 954/954 6996/6996 954/0
+  logits reach +/-18.456266
+  cells that differ, lane 0/1/2/3: 0/12521/13632/24320 of 33280/33280/33280/33280 words
+  first disagreeing layer, lane 0/1/2/3: 99/7/9/14
+  one lane through a one-lane cache against a four-lane cache: 0.0
+  same sequence in four lanes, lane 0 against 1/2/3: 0.0 0.0 0.0
+  lane 0 of that run against the single-lane reference: 2.4318695e-5
+  lane 0 with three neighbours against lane 0 alone: 2.4318695e-5 (four lanes' run: 2.4318695e-5)
+  lane 0 of the two four-lane runs against each other: 0.0
+  t1 in lane 0 among three parked lanes: 12.07266 (t1 in lane 1 among four: 0.35907483)
+  argmax: alone-lane0 13796 swapped-t1 954
+
+blood failure: assert failed in blood_inference:glimmer.four lanes against four single lanes, one cause at a time#54f277cd7fff (zz_s4_fourlane_parity.blood:415)
+954 != 0
+
+  rerun: blood test 'glimmer.four lanes against four single lanes, one cause at a time' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+end 2026-12-26T16:28:19Z

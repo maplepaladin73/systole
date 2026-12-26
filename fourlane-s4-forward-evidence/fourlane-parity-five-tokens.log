@@ -1,0 +1,10 @@
+start 2026-12-26T16:47:21Z
+query-v2 test scope=local
+glimmer.four lanes through the loop predict what four single lanes predict (depth 0, Direct) native
+  pass cases=1
+  logits: 2.4318695e-5 0.048988342 0.15645075 0.096086025
+  argmax: 13796/13796 24/24 323/323 323/323
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+end 2026-12-26T16:47:58Z

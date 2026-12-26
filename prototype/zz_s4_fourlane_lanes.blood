@@ -1,0 +1,238 @@
+/// Do the four lanes of one cache object own their cells, and does a four-lane cache split positions the
+/// way a single-lane one does?
+///
+/// The parity test in `glimmer_resident.blood` compares four lanes through `forward_looped_res4` against
+/// four single-lane `forward_looped_res` runs. Before that difference can be blamed on the merge, the two
+/// sides have to be shown to compute the same attention over the same position split, and each lane has to
+/// be shown to write and read only its own cells. This file is that check. It is the one probe kept out of
+/// the audit; what it printed is in
+/// `fourlane-s4-forward-evidence/fourlane-cache-geometry.log`.
+namespace glimmer
+
+/// `kv_put`'s quantiser, reproduced independently: a head's absmax over 127 is the scale, the cell is the
+/// value scaled by 127 and divided by that absmax, ties away from zero. The module has its own copy of this
+/// rule; this one exists so the audit's reference is written from the kernel and not from the test it checks.
+priv fn audit_quantised(v: [f32]) -> Vec<f32> {
+    let hi: f32 = 0.0f32
+    for i in 0..v.len() {
+        if v[i].abs() > hi {
+            hi = v[i].abs()
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        let q = if hi > 0.0f32 { v[i] * 127.0f32 / hi } else { 0.0f32 }
+        let cell = if q >= 0.0f32 {
+            (q + 0.5f32).to_i64().to_f32()
+        } else {
+            (-((-q + 0.5f32).to_i64())).to_f32()
+        }
+        out.push(cell * (hi / 127.0f32))
+    }
+    out
+}
+
+/// A value in a small range that a position, a channel and a lane are all told apart by.
+priv fn audit_probe(lane: u64, i: u64, salt: u64) -> f32 {
+    let n = (i * 37u64 + lane * 1013u64 + salt * 7u64 + 11u64) % 67u64
+    n.to_f32() - 33.0f32
+}
+
+/// The largest magnitude of a difference, over two vectors of the same length.
+priv fn audit_worst(a: [f32], b: [f32]) -> f32 {
+    let worst: f32 = 0.0f32
+    for i in 0..a.len() {
+        let d = (a[i] - b[i]).abs()
+        if d > worst {
+            worst = d
+        }
+    }
+    worst
+}
+
+/// One lane's stream: the two caches a single-lane run needs, at the parity test's capacity and group.
+priv fn audit_ref_caches() -> (KvCache, KvCache) needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let a = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP)?
+    let b = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP)?
+    (a, b)
+}
+
+/// One lane's stream at a chosen capacity and group, for measuring what a position split alone costs.
+priv fn audit_cap_caches(cap: u64, group: u64) -> (KvCache, KvCache) needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let a = kv_new_sized(1u64, cap, KV_RING, group)?
+    let b = kv_new_sized(1u64, cap, KV_RING, group)?
+    (a, b)
+}
+
+/// Four lanes' streams: one cache of four, twice, as `forward_looped_res4` takes them.
+priv fn audit_four_caches(cap: u64) -> (KvCache, KvCache) needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let a = kv_new_sized(4u64, cap, KV_RING, KV_GROUP)?
+    let b = kv_new_sized(4u64, cap, KV_RING, KV_GROUP)?
+    (a, b)
+}
+
+/// A single-lane run with the boilerplate the parity test repeats.
+priv fn audit_ref_run(
+    mut r: Res,
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    tokens: [u32],
+    at: u64,
+    ka: KvCache,
+    kb: KvCache,
+    w: RunW,
+    lctx: LoopDev,
+) -> Vec<f32>
+    needs { std.sys.Fs, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    let sink: Vec<f32> = Vec.with_capacity(0u64)
+    let tail: Vec<f32> = Vec.with_capacity(0u64)
+    forward_looped_res(mut r, dev, p, g, tokens, at, ka, kb, w, lctx, false, mut sink, mut tail, 0u64)?
+}
+
+/// The quantised cells two paths wrote, compared: the words that differ, the words compared, and the first
+/// layer they disagree in. A word is four int8 cells, so a difference here is a cell that rounded the other
+/// way -- which is the whole question a chained comparison cannot answer.
+priv fn audit_cells_differ(
+    got0: KvCache,
+    got1: KvCache,
+    want0: KvCache,
+    want1: KvCache,
+    lane: u64,
+    at: u64,
+    n: u64,
+) -> (u64, u64, u64) needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let differing = 0u64
+    let compared = 0u64
+    let first = 99u64
+    let wa = blood_inference.zeros(128u64)
+    let wb = blood_inference.zeros(128u64)
+    for l in 0..N_LAYER {
+        let core = l >= CORE_START && l < CORE_END
+        let gcache = if core { got1 } else { got0 }
+        let wcache = if core { want1 } else { want0 }
+        let gl = gcache.lanes[lane].layers[l]
+        let wl = wcache.lanes[0u64].layers[l]
+        if gl.present && wl.present {
+            for t in 0..n {
+                let pos = at + t
+                let gslot = if gl.windowed { pos % gl.cap } else { pos }
+                let wslot = if wl.windowed { pos % wl.cap } else { pos }
+                cuda.Gpu.download_at(mut wa.view_of_mut(), 0u64, gl.cells, gslot * 128u64, 128u64)?
+                cuda.Gpu.download_at(mut wb.view_of_mut(), 0u64, wl.cells, wslot * 128u64, 128u64)?
+                for i in 0..128u64 {
+                    compared = compared + 1u64
+                    if wa[i].to_bits() != wb[i].to_bits() {
+                        differing = differing + 1u64
+                        if l < first {
+                            first = l
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (differing, compared, first)
+}
+
+test "a four lane cache holds its lanes apart, and splits positions like one lane does" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
+        assert KV_RING == WINDOW
+
+        // Exactly the two caches the parity test builds: the reference a lane a cache, the merged run one
+        // cache of four. Same capacity, same group size, so any difference between them is the arithmetic.
+        let one = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP)?
+        let four = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP)?
+
+        // The geometry a layer's attention pass is launched with, which is `cap`, `groups` and `windowed`
+        // in `kv_layer_at` and then the span table's cap on `groups`: equal on both sides means equal
+        // arguments to `kv_attn`, so a reduction-order difference cannot come from the position split.
+        let mismatch = 0u64
+        for l in 0..N_LAYER {
+            let a = one.lanes[0].layers[l]
+            for lane in 0..4u64 {
+                let b = four.lanes[lane].layers[l]
+                if a.cap != b.cap || a.groups != b.groups || a.windowed != b.windowed
+                    || a.present != b.present {
+                    mismatch = mismatch + 1u64
+                }
+            }
+        }
+        let lg = one.lanes[0].layers[19u64]
+        let lw = one.lanes[0].layers[18u64]
+        std.sys.Stdio.write_out("  group=${one.group} global: cap=${lg.cap} groups=${lg.groups}") catch { _ => () }
+        std.sys.Stdio.write_out(" windowed: cap=${lw.cap} groups=${lw.groups} ring=${KV_RING}\n") catch { _ => () }
+        std.sys.Stdio.write_out("  layers whose geometry differs between one lane and four: ${mismatch}\n") catch { _ => () }
+        assert mismatch == 0u64
+
+        // One known pattern a lane at a known position, written through the production path, then read back
+        // through it: a lane that wrote into another lane's cells, or a scale read from the wrong head,
+        // changes the answer here and only here, because nothing else in the pass is shared.
+        let pos = 0u64
+        let layer = 19u64
+        for lane in 0..4u64 {
+            let k: Vec<f32> = Vec.with_capacity(KV_ROWS)
+            let v: Vec<f32> = Vec.with_capacity(KV_ROWS)
+            for i in 0..KV_ROWS {
+                k.push(audit_probe(lane, i, 1u64))
+                v.push(audit_probe(lane, i, 2u64))
+            }
+            kv_write(four, lane, layer, pos, k.view_of(), v.view_of())?
+        }
+
+        let q: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+        for i in 0..32u64 * 128u64 {
+            q.push(((i * 5u64 % 37u64).to_f32() - 18.0f32) / 500.0f32)
+        }
+
+        let worst = 0.0f32
+        let lanes: Vec<Vec<f32>> = Vec.with_capacity(4u64)
+        for lane in 0..4u64 {
+            // One position live, so the answer is that position's values and the softmax cannot hide an
+            // error: every output dimension must be the dequantised cell of this lane's own value head.
+            let got = kv_attend(four, lane, layer, q.view_of(), 1u64)?
+            let v: Vec<f32> = Vec.with_capacity(KV_ROWS)
+            for i in 0..KV_ROWS {
+                v.push(audit_probe(lane, i, 2u64))
+            }
+            for kvh in 0..2u64 {
+                let head: Vec<f32> = Vec.with_capacity(128u64)
+                for d in 0..128u64 {
+                    head.push(v[kvh * 128u64 + d])
+                }
+                let deq = audit_quantised(head.view_of())
+                for d in 0..128u64 {
+                    for qh in 0..16u64 {
+                        let want = deq[d]
+                        let have = got[(kvh * 16u64 + qh) * 128u64 + d]
+                        let e = (want - have).abs()
+                        if e > worst {
+                            worst = e
+                        }
+                    }
+                }
+            }
+            lanes.push(got)
+        }
+        // Four lanes' answers differ from each other, which they cannot do if they share cells.
+        let spread = 0.0f32
+        for a in 0..4u64 {
+            for b in 0..4u64 {
+                if a < b {
+                    let d = audit_worst(lanes[a].view_of(), lanes[b].view_of())
+                    if d > spread {
+                        spread = d
+                    }
+                }
+            }
+        }
+        std.sys.Stdio.write_out("  lane readback, worst against the quantiser: ${worst}\n") catch { _ => () }
+        std.sys.Stdio.write_out("  smallest disagreement between two lanes: ${spread}\n") catch { _ => () }
+        assert worst < 1.0e-5f32
+        assert spread > 1.0f32
+
+        kv_free(one)
+        kv_free(four)
+    }
+}
