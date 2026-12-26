@@ -748,3 +748,63 @@ eleven calls the test makes, so the loop's own deltas are somewhere in the rest.
 Both are the same lesson the project already learned once: time first, and the plumbing is not where the time
 is. The 9.7 → 84 gap is not in the adapter; it needs the tensor-core GEMV path, where a layer's 44 million
 multiply-adds stop being a dequantise-then-SGEMM.
+
+## The resident decode path: 9.7 to 34.9 tokens a second, and what is still missing
+
+**Where the time was.** A looped token cost 88.4 ms after pass 0 stopped at the coda. Of that, the products
+were 28 ms and the round trips were not the problem: `speed_probe.blood` measures one product's
+upload-launch-download at 4 us beyond the copies themselves. The other 60 ms was the host doing four
+normed projections, a per-head norm, a rotation, an attention gate, two residual adds and 112 LoRA pairs a
+token as bounds-checked loops on one core, with an upload and a download around each.
+
+**What fixed it.** `glimmer_resident.blood` keeps the residual stream in device buffers and drives a layer
+as a sequence of launches. Five kernels in `vendor/cuda/shim.c` carry what had no card version:
+
+| kernel | what it replaces |
+|---|---|
+| `res_norm` | the centred norm with its weight at an element offset; a zero handle is the weightless one |
+| `res_qk` | the per-head norm and the rotate-half table for the query and key rows of the fused projection |
+| `res_gate` | `attn * sigmoid(gate)`, read straight out of the projection's gate rows |
+| `res_copy` | `dst[doff..] = src[soff..]`, because `kv_put` wants k and v adjacent |
+| `res_lora` | rank-16 A, the gate on the rank channels, then B: one launch for two matvecs and four round trips |
+
+`Res` also holds every layer's four norm weights (5.5 MB, uploaded once) and the adapter's 112 gates, so
+neither is rebuilt per token. The workspace entry and the four cross-pass mixers still run on the host,
+which is five round trips a token rather than sixty; moving them is the next thing if they show up.
+
+**The gates, and what each can prove.**
+
+| gate | result |
+|---|---|
+| `the resident kernels agree with the host arithmetic` | `res_norm` and `res_lora` bit-exact, `res_qk` 1.2e-7, `res_gate` 2.4e-7 (one f32 step, `__expf`) |
+| `each resident layer leaves the residual where the host layer left it` | five tokens, every pass-0 layer, worst 4.7e-5 against `forward_at`'s own trace |
+| `each resident core step lands where the host core stream does` | worst 1.2e-4 against `forward_looped_at`'s core stream |
+| `the resident loop lands where the host loop lands, and costs less` | argmax 13796 both ways, worst logit difference 0.054 |
+
+The logit difference is reassociation: every norm sums 6656 values in a different order on the card, and 68
+layers carry it. The host path this compares against disagrees with numpy by 0.19 of 202112 logits. The
+per-step gates are the tight ones, and they are what says no step is wired wrong.
+
+**The defect worth remembering.** The per-layer gate caught what the end-to-end comparison could not:
+`r.cos` and `r.sin` were allocated and never filled, so every window layer rotated its queries and keys to
+zero. At position 0 a layer attends one position, so the softmax is uniform whatever the scores, and the
+scores of zero vectors are all zero -- the rotation was wrong and the answer was identical. `layer_res` now
+owns the table and refreshes it when the position changes, so a caller cannot forget it. A comparison that
+only ever runs one token will not find bugs of this kind.
+
+**The kernel is the wall, and four attempts to move it failed.** `gemv_nvfp4` reads 184 MB at 1.03 TB/s
+where `read_bench` streams 512 MB at 1.69 TB/s with no arithmetic at all. Measured on 16384 x 19968, this
+shape at 178-180 us, every variant slower: two groups a lane 32 groups apart 201 us; two adjacent groups
+with one 16-byte load 256 us; four rows a warp so the activation tile is read once 208 us, and 130 us on the
+74 MB tensor; `__launch_bounds__(512, 4)` 185 us. Prefetching the next group's codes changed nothing, so the
+loop is not latency bound either. What is left is a different shape -- dequantise a tile into bf16 in shared
+memory and let the tensor cores multiply -- which is a rewrite, not a tweak.
+
+**Where a token's 28 ms goes now.** 18 ms of four-bit products (18.5 GB at 1.03 TB/s), 0.9 ms for the head's
+757 MB, and the rest is launches: 68 layer visits at 13 launches each, four of them single-block norms.
+
+**The arithmetic for basalt parity.** Basalt's 84-110 tokens a second is 1.4-1.7 TB/s effective, so the gap
+is almost entirely the kernel. Closing it needs the traffic cut as well as the bandwidth: the core's sixteen
+layers are visited twice and could be read once for both passes, taking 18.5 GB to 14.2 GB. At 1.6 TB/s
+with that fusion a token is about 9 ms of products -- so the kernel is the thing to fix, and the fusion is
+what makes fixing it enough.
