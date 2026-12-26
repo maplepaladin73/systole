@@ -1,0 +1,24 @@
+=== live duty A/B, arm tight56 (port 8477), long prompt 200 positions ===
+  s1: 64 frames, first 554 ms, mean gap 58.4 ms, worst 135.9 ms, done 4237 ms
+  s2: 64 frames, first 816 ms, mean gap 58.5 ms, worst 135.9 ms, done 4501 ms
+  s3: 64 frames, first 1213 ms, mean gap 58.5 ms, worst 134.4 ms, done 4900 ms
+  long: 2 frames, first 6480 ms, mean gap 51.9 ms, worst 51.9 ms, done 6532 ms
+
+Server startup line: "schedule: a chunk only when a decoding lane's wait would pass 56 ms, least-recently-served
+first" (BLOOD_SCHED_TARGET_MS=56). Its duty log, which is the whole point of the adaptive rule -- the same
+chunk cost, a tighter promise, and the rate follows without an operator choosing a number:
+
+  schedule: duty 1 -- a chunk costs 0 ns over a plain 0 ns step
+  schedule: duty 13 -- a chunk costs 80645097 ns over a plain 49689031 ns step
+  schedule: duty 14 -- a chunk costs 81432079 ns over a plain 49925408 ns step
+  schedule: duty 15 -- a chunk costs 81219468 ns over a plain 50189017 ns step
+  schedule: duty 14 -- a chunk costs 81219468 ns over a plain 50171995 ns step
+  schedule: duty 15 -- a chunk costs 81219468 ns over a plain 50305307 ns step
+  schedule: duty 16 -- a chunk costs 81141789 ns over a plain 50596118 ns step
+  schedule: duty 15 -- a chunk costs 81096477 ns over a plain 50406208 ns step
+  schedule: duty 14 -- a chunk costs 81096477 ns over a plain 50015279 ns step
+
+What it bought and what it cost, against the same run at 72 ms: a decoding lane's mean wait 71.4 -> 58.5 ms,
+its own request done 5314 -> 4501 ms, and the long prompt filled 6085 -> 6480 ms. Only 6%, not the 3x the
+duty alone suggests, because the gate holds prefill back only while a lane is decoding: once the three short
+lanes have finished there is nothing left to protect and the remaining chunks run back to back.

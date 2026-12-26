@@ -106,6 +106,10 @@ priv struct FairArm {
     /// Iterations run, of which `chunks` carried a prefill chunk.
     steps: u64
     chunks: u64
+    /// How many of those chunks ran while a lane was actually waiting for a token, which is the only kind
+    /// the schedule can starve. The rest are the tail after every lane has finished, where a chunk a step
+    /// costs nobody and so proves nothing.
+    decoding_chunks: u64
     /// The smallest number of steps between two chunks that both ran while a lane was decoding, and how many
     /// such chunks there were. 0 when the arm never chunked with a lane waiting.
     min_chunk_gap: u64
@@ -146,8 +150,9 @@ priv fn fair_warm(
     let k = 0u64
     while k < 3u64 && !all_done(slots.view_of()) {
         let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, 1u64, ChunkPick.MostRemaining,
-            mut pace, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
-        slots = move stepped.slots
+            pace, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
+        slots = stepped.slots
+        pace = stepped.pace
         k = k + 1u64
     }
 }
@@ -222,13 +227,14 @@ priv fn run_arm(
         // what the launch queue took to accept it.
         cuda.Gpu.sync() catch { failure => { fail failure } }
         let t0 = std.sys.Clock.now()
-        let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, duty, pick_by, mut pace, mut r0,
+        let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, duty, pick_by, pace, mut r0,
             mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
         cuda.Gpu.sync() catch { failure => { fail failure } }
         let t1 = std.sys.Clock.now()
         let took = t1 - t0
         let chunked = stepped.chunked
-        slots = move stepped.slots
+        slots = stepped.slots
+        pace = stepped.pace
         steps = steps + 1u64
         spent_ns = spent_ns + took
         if chunked {
@@ -329,6 +335,7 @@ priv fn run_arm(
         cheap_ms: cheap_ms,
         steps: steps,
         chunks: chunks,
+        decoding_chunks: decoding_chunks,
         min_chunk_gap: min_chunk_gap,
         prompt_done: prompt_done,
         prompt_steps: prompt_steps,
@@ -415,8 +422,11 @@ test "the prefill duty cycle stops one long prompt starving the other lanes" {
 
         // The fault first: before the policy nearly every step carried a chunk, which is the starvation.
         std.sys.Stdio.write_out("  chunked steps: ${before.chunks} of ${before.steps} before, ${rate.chunks} of ${rate.steps} rate, ${after.chunks} of ${after.steps} after\n") catch { _ => () }
-        assert before.chunks * 2u64 > before.steps
-        assert after.chunks * 2u64 < after.steps
+        // The fault, counted only over the chunks a lane was waiting through. Total `chunks` cannot carry
+        // it: once the short lanes have finished there is nothing to protect, so the gate opens every step
+        // by design and the tail inflates that count without starving anybody.
+        std.sys.Stdio.write_out("  chunks under a waiting lane: ${before.decoding_chunks} before, ${rate.decoding_chunks} rate, ${after.decoding_chunks} after\n") catch { _ => () }
+        assert before.decoding_chunks > after.decoding_chunks * 2u64
 
         // The rate is a bound, not an average: no two chunks closer than `duty` while a lane is decoding.
         // The old schedule had one every step, and a modulo gate read from the live lanes could not do

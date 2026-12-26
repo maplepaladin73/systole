@@ -439,6 +439,84 @@ priv fn read_request4(c: net.Conn) -> Vec<u8> needs { net.Sys } fails { net.Erro
     all
 }
 
+/// A whole-number setting from the environment, with a default when the variable is absent, empty or not a
+/// number. Serving settings are read once at startup so a run can be described by the command that started it.
+priv fn env_u64_4(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var(name) else { return fallback }
+    let bytes = text_bytes(text)
+    let n = 0u64
+    let seen = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return fallback }
+        n = n * 10u64 + (b - 48u8).to_u64()
+        seen = true
+    }
+    if seen { n } else { fallback }
+}
+
+/// A whole-number setting from the environment, and `None` when the variable is absent, empty or not a
+/// number. Separate from `env_u64_4` because a fixed duty of one and no duty at all are different schedules,
+/// and only this spelling can tell them apart.
+priv fn env_u64_maybe4(name: str) -> Option<u64> needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var(name) else { return Option.None }
+    let bytes = text_bytes(text)
+    if bytes.len() == 0u64 { return Option.None }
+    let n = 0u64
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return Option.None }
+        n = n * 10u64 + (b - 48u8).to_u64()
+    }
+    Option.Some(n)
+}
+
+/// The serving schedule: the rate prefill is allowed at, and which lane gets the next chunk.
+///
+/// The rate can be said two ways. `BLOOD_SCHED_DUTY` fixes the number of steps between chunks, which is what
+/// an A/B pins. `BLOOD_SCHED_TARGET_MS` says the delay a decoding lane may see between two of its own
+/// tokens, and the duty then follows from what the engine has measured a chunk and a plain step to cost. A
+/// fixed duty cannot hold that delay: the same four costs 20 ms a chunk at an 8K context and 80 ms at 262K,
+/// because a chunk pays attention over the whole span while a decode step does not.
+priv struct Sched {
+    /// The duty before the first measurement, and the duty itself when `target_ms` is 0.
+    duty: u64
+    /// The per-token delay a decoding lane is held to; 0 for a fixed duty.
+    target_ms: u64
+    pick: ChunkPick
+}
+
+/// The duty a measured pair of costs implies, so a decoding lane's mean wait is `target_ms`.
+///
+/// One step in `d` carries a chunk. That step costs a plain step plus the chunk; the other `d - 1` cost a
+/// plain step. The mean is `step + extra / d`, so holding it at `target` needs `d >= extra / (target - step)`.
+/// Clamped to [1, 32]: beyond 32 a prompt of any length advances so slowly that the delay it protects is the
+/// least of its lane's worries, and 32 steps is already several chunks a second.
+priv fn duty_for(target_ms: u64, step_ns: u64, extra_ns: u64) -> u64 {
+    let target_ns = target_ms * 1000000u64
+    if extra_ns == 0u64 { return 1u64 }
+    if step_ns >= target_ns { return 32u64 }
+    let room = target_ns - step_ns
+    let need = (extra_ns + room - 1u64) / room
+    if need > 32u64 { 32u64 } else if need < 1u64 { 1u64 } else { need }
+}
+
+priv fn schedule4() -> Sched needs { std.sys.Env } {
+    let pick = if std.sys.Env.var("BLOOD_SCHED_PICK") is .Some(p) {
+        if std.bytes.eq(text_bytes(p).view_of(), text_bytes("most").view_of()) {
+            ChunkPick.MostRemaining
+        } else {
+            ChunkPick.LeastRecent
+        }
+    } else {
+        ChunkPick.LeastRecent
+    }
+    match env_u64_maybe4("BLOOD_SCHED_DUTY") {
+        .Some(d) => Sched { duty: (if d == 0u64 { 1u64 } else { d }), target_ms: 0u64, pick: pick },
+        .None => Sched { duty: 4u64, target_ms: env_u64_4("BLOOD_SCHED_TARGET_MS", 72u64), pick: pick },
+    }
+}
+
 /// The routes, and the one decision that needs the queue's state: a full server refuses before it parses.
 ///
 /// `busy` is how many lanes hold a request and `last_step_ns` is the measured duration of the last
@@ -845,6 +923,31 @@ pub fn serve4(port: i32)
             sent.push(0u64)
         }
         let last_step_ns = 0u64
+        // The schedule lives across iterations: which step we are on, when the last chunk ran, and where each
+        // lane sits in the queue. Rebuilt per iteration it would admit a chunk every step and always give it
+        // to the longest prompt, which is the head-of-line behaviour §8.8 measured.
+        let sched = schedule4()
+        let pick = sched.pick
+        let base_duty = sched.duty
+        let target_ms = sched.target_ms
+        let duty = sched.duty
+        // The two costs the rate is derived from, both measured: what a chunk-free step of the batch took,
+        // and what the chunk added on top of it. Zero until a step of each kind has run.
+        let step_ns = 0u64
+        let extra_ns = 0u64
+        let duty_shown = sched.duty
+        let pace = pace_new()
+        // Named from the policy actually in force, because an A/B run is read back from this line and a
+        // hard-coded label would make both arms look the same.
+        let pick_text = match pick {
+            ChunkPick.LeastRecent => "least-recently-served",
+            ChunkPick.MostRemaining => "most-remaining",
+        }
+        if target_ms > 0u64 {
+            std.sys.Stdio.write_out("  schedule: a chunk only when a decoding lane's wait would pass ${target_ms} ms, ${pick_text} first\n") catch { _ => () }
+        } else {
+            std.sys.Stdio.write_out("  schedule: a chunk every ${duty} step(s) while a lane decodes, ${pick_text} first\n") catch { _ => () }
+        }
         let running = true
         while running {
             let busy = LANES4 - lanes_free(slots.view_of())
@@ -872,6 +975,9 @@ pub fn serve4(port: i32)
                         .Admit { prompt, want, temperature, seed, stream } => {
                             let at = free_lane(slots.view_of())
                             slots[at] = slot_open(prompt.view_of(), want, temperature, seed)
+                            // Stamped with the last completed step, so a new request joins the back of the
+                            // queue and cannot open the rate gate for itself.
+                            pace = pace_open(pace_admit(pace, at), duty)
                             fds[at] = got.fd
                             started[at] = std.sys.Clock.now()
                             decode_at[at] = 0u64
@@ -894,11 +1000,37 @@ pub fn serve4(port: i32)
             // chunk (the lane with the most prompt left) and then one position per lane, which is why four
             // requests share one read of the weights instead of taking four turns on the card.
             if LANES4 - lanes_free(slots.view_of()) > 0u64 {
+                // The rate, from what the last steps cost rather than from a number chosen per context: the
+                // chunk's extra time over a plain step, divided by the delay a decoding lane may see. It
+                // settles within a few steps and then follows the span as the context grows.
+                duty = if target_ms > 0u64 { duty_for(target_ms, step_ns, extra_ns) } else { base_duty }
                 let began = std.sys.Clock.now()
-                slots = batch_step(dev, p, g, kv0, kv1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
-                    mut r5, mut r6, mut r7, move slots)?
+                let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, duty, pick, pace,
+                    mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
+                slots = stepped.slots
+                pace = stepped.pace
                 let ended = std.sys.Clock.now()
                 last_step_ns = ended - began
+                // Two measurements, each from the step kind that produces it: a chunk-free step is the plain
+                // cost, and a chunked step minus that is what the chunk adds. Printed when the implied duty
+                // changes, so a run's log says which rate it actually served at.
+                if stepped.chunked {
+                    // A chunk only has an extra against a plain step already measured. The first chunk of a
+                    // process is the cold one -- the first-call cost of section 8.4b, four times the steady
+                    // one -- so charging its whole time would set the rate from a measurement of nothing.
+                    // After that the estimate is smoothed a quarter at a time, so one unlucky step cannot
+                    // swing the rate.
+                    if step_ns > 0u64 {
+                        let extra = if last_step_ns > step_ns { last_step_ns - step_ns } else { 0u64 }
+                        extra_ns = if extra_ns == 0u64 { extra } else { (extra_ns * 3u64 + extra) / 4u64 }
+                    }
+                } else {
+                    step_ns = last_step_ns
+                }
+                if duty != duty_shown {
+                    std.sys.Stdio.write_out("  schedule: duty ${duty} -- a chunk costs ${extra_ns} ns over a plain ${step_ns} ns step\n") catch { _ => () }
+                    duty_shown = duty
+                }
 
                 // Streamed lanes get their new text here: a step late rather than a request late, because
                 // the token is in `out` as soon as the step that produced it returns, and the write lands
@@ -1014,6 +1146,23 @@ test "a request that names no prompt is a 400, not a hang" {
         .Reply { status, .. } => assert status == "400 Bad Request",
         .Admit { .. } => assert false,
     }
+}
+
+test "the adaptive rate turns measured costs into a duty" {
+    // A 52 ms plain step and a chunk that adds 82 ms: 72 ms a token needs 82 / 20 = 4.1, so five steps --
+    // and the live A/B at a fixed four measured 71.4 ms, which is this arithmetic with the ceiling taken off.
+    assert duty_for(72u64, 52000000u64, 82000000u64) == 5u64
+    // A chunk no dearer than the delay already allows needs no gate at all.
+    assert duty_for(72u64, 52000000u64, 10000000u64) == 1u64
+    // Nothing measured yet: no rate to impose, so prefill runs every step as it did before the policy.
+    assert duty_for(72u64, 0u64, 0u64) == 1u64
+    // A step already past the target cannot be helped by any duty, so the widest one is taken rather than a
+    // smaller one that would make the same promise and break it.
+    assert duty_for(50u64, 52000000u64, 82000000u64) == 32u64
+    // At a 262K span both costs are larger and the target is not 72 ms: 130 ms a step, 300 ms a chunk, and
+    // 200 ms allowed a token leaves 70 ms to absorb the chunk, so 300 / 70 = 4.3 and five steps. This is the
+    // case a fixed duty cannot serve: the four that holds 72 ms at 8K would put a 262K lane at 205 ms.
+    assert duty_for(200u64, 130000000u64, 300000000u64) == 5u64
 }
 
 test "a tokens request is admitted, not answered 404" {
