@@ -876,3 +876,33 @@ the shared activation tile is used against all of them: at 64 rows the k=8 tile 
 codes -- which is why all four single-column variants of `gemv_nvfp4` lost. That tile is also where the
 tensor cores belong, so a proper GEMM tile is one piece of work that fixes both the 1.03 TB/s and the
 batching, rather than two.
+
+## What actually limits the GEMV: three of four suspects cleared
+
+The batched product said the activations were the problem, and a previous attempt had said the opposite:
+more rows a block cut the activation traffic four-fold and lost 16%. Both cannot be true, so the kernel was
+taken apart instead of tuned. `gemv_nvfp4_probe` is the one-column kernel with its activation tile removed
+-- same rows, same warps, same group loop, same arithmetic -- so the difference from `gemv_nvfp4` is the
+activations and nothing else. Measured on 16384 x 19968, 184 MB, against `read_bench`'s 1.69 TB/s:
+
+| variant | time | rate |
+|---|---|---|
+| `gemv_nvfp4` as it stands | 179 us | 1.03 TB/s |
+| the probe: no activation tile | 142 us | 1.30 TB/s |
+| the probe, sixteen bytes a lane | 142 us | load width cleared |
+| the probe, E2M1 computed not looked up | 259 us | the table cleared, and arithmetic is much worse |
+
+So the activation tile is 19% of the gap, not all of it: even with no activations the code read reaches
+1.30 where a plain stream reaches 1.69. Cleared as suspects: the eight-byte load width, the shared table
+(computing the magnitude is nearly twice as slow as looking it up, and exact -- so the table stays), and
+the activation tile itself, which is real but second.
+
+What is left, and what the arithmetic points at, is the scale byte. With two groups a lane a warp reads
+four sectors of codes and two of scales for every 512 bytes; 1.69 * 4/6 is 1.13, which is close enough to
+the probe's 1.30 to be the next thing to attack -- and reading four or eight scale bytes a lane would take
+the scale's share down four- or eight-fold.
+
+None of this reaches basalt on its own. Even at the streaming wall, 18.5 GB is 11 ms, which is 91 passes a
+second with no overhead at all -- so a single-token kernel cannot land in 84-110, and the target needs
+speculation. That is why the batched product matters more than the last 20% of the kernel: it is what
+makes a pass carry several tokens.

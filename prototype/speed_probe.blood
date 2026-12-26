@@ -211,6 +211,27 @@ test "k activations against one read of the codes" {
         } catch {
             failure => { bench = .Some(failure) }
         }
+        // (3) and the diagnostic: the same loop with the activation tile taken out. The difference from
+        // the one-column kernel is the activations and nothing else.
+        let probe_ns: u64 = 0u64
+        let probe_fail: Option<cuda.Error> = .None
+        try {
+            cuda.Gpu.gemv_nvfp4_probe(d_y1, d_codes, d_scales, d_x, big_rows, big_cols, ts)?
+            cuda.Gpu.sync()?
+            let t2 = std.sys.Clock.now()
+            for _ in 0..5u64 {
+                cuda.Gpu.gemv_nvfp4_probe(d_y1, d_codes, d_scales, d_x, big_rows, big_cols, ts)?
+            }
+            cuda.Gpu.sync()?
+            probe_ns = (std.sys.Clock.now() - t2) / 5u64
+        } catch {
+            failure => { probe_fail = .Some(failure) }
+        }
+        if probe_fail is .Some(reason) { fail reason }
+        let probe_us = probe_ns / 1000u64
+        let probe_mb = if probe_us > 0u64 { (b_codes.len() + b_scales.len()) / probe_us } else { 0u64 }
+        std.sys.Stdio.write_out("  the same loop with no activation tile: ${probe_us} us, ${probe_mb} MB/s\n") catch { _ => () }
+
         let _ = cuda.Gpu.release(d_codes) catch { _ => () }
         let _ = cuda.Gpu.release(d_scales) catch { _ => () }
         let _ = cuda.Gpu.release(d_x) catch { _ => () }
