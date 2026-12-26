@@ -1,0 +1,24 @@
+query-v2 test scope=workspace
+blood_inference.eight positions through one pass of a tensor larger than the cache (depth 0, Direct) native
+  pass cases=1
+  eight single-lane passes: 1441 us, 127706 MB/s over 184025088 bytes
+  k8 rows 16 / warps 8: 725 us, 253827 MB/s
+  k8 rows 8 / warps 8: 833 us, 220918 MB/s
+  k8 rows 32 / warps 8: 727 us, 253129 MB/s
+  best 725 us against 1441 us, 1.98x; a position 90 us against 1441 us
+  (a token reading 18.4 GB of these at this rate: 289 us for all eight positions)
+()
+
+blood_inference.four lanes through one pass of a tensor larger than the cache (depth 0, Direct) native
+  pass cases=1
+  four single-lane passes: 714 us, 257738 MB/s over 184025088 bytes
+  k4 rows 8 / warps 8: 365 us
+  k4 rows 16 / warps 8: 348 us
+  k4 rows 8 / warps 13: 456 us
+  k4 rows 16 / warps 13: 455 us
+  k4 rows 8 / warps 16: 523 us
+  best 348 us against 714 us, 2.5x
+  (a token reading 18.4 GB of these at this rate: 139 us)
+()
+
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
