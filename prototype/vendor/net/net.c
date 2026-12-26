@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <sys/time.h>
 
@@ -59,6 +60,17 @@ int32_t bi_srv_open(int32_t port, int32_t backlog, int32_t any_iface, int64_t * 
         g_errno = errno; close(fd); return BI_NET_ERR_LISTEN;
     }
     *out = (int64_t) fd;
+    return 0;
+}
+
+/// Nagle off. A streamed token is a few bytes and Nagle holds it until a second one is ready to fill a
+/// segment, which is exactly the stall a streamed reply must not have on the last token of a frame.
+int32_t bi_srv_nodelay(int64_t fd) {
+    if (fd < 0) { g_errno = EINVAL; return BI_NET_ERR_SOCKOPT; }
+    int one = 1;
+    if (setsockopt((int) fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) != 0) {
+        g_errno = errno; return BI_NET_ERR_SOCKOPT;
+    }
     return 0;
 }
 

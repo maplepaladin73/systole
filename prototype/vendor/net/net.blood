@@ -38,6 +38,18 @@ pub fn accept(l: Listener) -> Conn needs { net.Sys } fails { Error } {
     Conn { fd: out[0] }
 }
 
+/// Turns Nagle off on one connection.
+///
+/// A streamed token is a handful of bytes and Nagle holds it back until a second write is ready to fill a
+/// segment, so the last token of every frame can sit in the kernel for a step. That is the difference
+/// between a streamed reply that feels live and one that arrives in bursts.
+pub fn nodelay(c: Conn) needs { net.Sys } fails { Error } {
+    let rc = Sys.bi_srv_nodelay(c.fd)
+    if rc != 0i32 {
+        fail Error.Write { code: rc, errno: Sys.bi_net_errno() }
+    }
+}
+
 /// Sets both the receive and the send timeout on a connection.
 pub fn set_timeout(c: Conn, ms: i32) needs { net.Sys } fails { Error } {
     let rc = Sys.bi_srv_timeout(c.fd, ms)

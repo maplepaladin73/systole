@@ -1238,6 +1238,89 @@ code can turn.
 minimum-blocks argument is standard CUDA, used here the way CUTLASS uses it to pin an occupancy target
 (BSD-3). The rate model and the cookie of the four failed arms are ours.
 
+### 8.15 Frames: Server-Sent Events, the seam, and a 404 that was swallowing every request
+
+The engine had no way to answer before it finished. `decide4` admitted a request, `batch_step` ran it to
+completion, and one JSON body followed. That is why the answer to "can I use the model now" was no: a chat
+client wants its first token, not its last.
+
+**What streaming is.** `"stream": true` turns the reply into Server-Sent Events. The lane writes the head
+(`200 OK`, `text/event-stream`, `Cache-Control: no-cache`, `Connection: keep-alive`, no `Content-Length`)
+the moment it is admitted, so the client owns a socket before the model has run once; then one frame per
+step, written after the step that produced it and before the next step begins. The non-streaming path is
+untouched: the same `completion_json4`, one `write_all`, one `Connection: close`.
+
+**Where the seam is.** Not on the socket and not on the token: on the *step*. `batch_step` returns every
+lane's `out`, so a streaming lane's new text is whatever its whole detokenisation has gained since the last
+frame. The alternative — a per-token callback from inside the forward — would need the forward to know which
+lane is streaming, which is the one thing the loop deliberately does not carry.
+
+**A delta never splits a character.** Detokenising the whole reply each step and sending the bytes beyond
+`sent` would eventually cut a multi-byte character in half, and a client would render a replacement glyph for
+one frame before the rest arrived. `utf8_whole4` walks back at most four bytes, finds the last lead byte, and
+holds the incomplete tail for the token that completes it. The test that pins this splits a two-byte `é`, a
+four-byte emoji, and a whole character followed by half of the next.
+
+**`TCP_NODELAY`.** A frame is 45 to 60 bytes, and Nagle would hold it for the acknowledgement of the last
+one, turning a 52 ms cadence into a stack of 100 ms stalls. `bi_srv_nodelay` is ten lines of `setsockopt` in
+`vendor/net`, named in `package.blood`'s pinned list, exposed as `net.nodelay`, and set once at admission.
+
+**Measured**, server on `BLOOD_SERVE4_PORT=8477`, one client, a three-token prompt, `max_tokens: 10`, log
+`fourlane-s4-forward-evidence/stream-sse-e2e.log`:
+
+| | streamed | whole body |
+|---|---|---|
+| head / first byte | **0.000 s** | 0.674 s |
+| first token | **0.273 s** | 0.674 s |
+| frame cadence | **52 ms** | -- |
+| last token, `[DONE]` | **0.741 s** | 0.674 s |
+| reads on the wire | 11 | 1 |
+| step time | 49.3 ms | 49.3 ms |
+
+The reply is `the province of Alberta, Edmonton is a city of` — real text from the real pack, and the
+detokeniser's own output, since a frame carries what the body would have carried by then. A second run with
+`max_tokens: 6` gave first frame 0.206 s, cadence 52 ms, `[DONE]` at 0.467 s, 466.4 ms and 19.16 tok/s.
+
+The honest reading: streaming does not make the reply faster, it makes the first useful byte arrive at 40% of
+the time the whole reply takes, and a longer reply widens that gap because the cadence is the step time.
+
+**A client that hangs up costs one step.** A frame reports whether it landed; a lane whose write fails is
+closed and retired inside the same flush loop, so a disconnect at position 3 of a 64-token request frees the
+lane instead of decoding 61 more tokens nobody will read. Measured: three frames read, socket closed,
+`lane 0: client gone mid-stream, lane freed`, `/health` at `lanes_free: 4` half a second later, and the next
+stream ran to `[DONE]` at 0.467 s.
+
+**The 404.** This is the part worth reading twice. While proving the streaming path end to end, every
+`POST /v1/completions` answered `404 Not Found` — `{"error":"no such route"}` — on a server whose `GET
+/health` and `GET /v1/models` both worked. Commit `57851653` ("A client can send text") had rewritten the
+token path into a `match text_field4(body)` whose arms *are* the answer, and dropped the `return` in front of
+it, so `admit4`'s `.Admit` was computed and thrown away and execution fell through to the function's final
+`404`. The refusal arms return explicitly, so every test that existed passed: the suite had tests for a
+missing prompt, for both prompts, for text without a tokenizer — all refusals — and none for a request that
+should have been admitted. The four-lane server had not served a request since that commit, and §8.8's
+measurements predate it.
+
+Found by reproducing the live 404 in a unit test built from curl's exact bytes, then instrumenting `decide4`
+to put its own booleans in its own 404 body: `is_post true, path length 15 of 15, content_length 40` — the
+branch was entered and its value discarded. Fixed by returning the match. Three tests were added that a
+refusal-only suite cannot have: a tokens request is **admitted** with the prompt, `want`, `stream`,
+`temperature` and `seed` it asked for; the `stream` flag arrives at the lane; and a full server refuses with
+`503` before it parses. `glimmer_serve4.blood` is 11 of 11 passing.
+
+**What this does not claim.** The finish reason is always `length` — the pack carries no end-of-text id, so
+the engine cannot stop early and nor can a stream. There is no per-token backpressure: the write is on the
+step's path, so a client that stops reading stalls the batch, which is the same head-of-line cost §8.8
+records for a chunk of prefill. The detokenisation is whole over the reply each step, quadratic in the reply
+length and cheap at the few thousand tokens a lane produces. Keep-alive is not reused between requests, and a
+`cancel` is a closed socket rather than a protocol verb.
+
+**Credits.** The SSE envelope — `data: {...}` frames, a `delta` object, and the `data: [DONE]` sentinel — is
+vLLM's serving shape (Apache-2.0, `vllm/entrypoints/openai/serving_completions.py`). Holding an incomplete
+UTF-8 tail back until the next token completes it is what SGLang's detokenizer does (Apache-2.0). Setting
+`TCP_NODELAY` on a small-frame stream is standard practice, and llama.cpp's `server` does it for the same
+reason. None of the code here is copied from any of them; the seam — a step, not a token — is this
+repository's own.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
@@ -1262,6 +1345,10 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | four lanes through one pass of the weights with every sequence's state left private | vLLM's continuous batching makes the same division: sequences stay independent, only the weight traffic is shared, and that is what a batched step is worth |
 | eight positions through one pass of the weights, with the cell writes left serialised per position | the token-batched GEMV of a multi-token prefill, where the prompt is one matrix so a single pass of the weights serves every row: llama.cpp's `mul_mat_q` token batches and vLLM's prefill GEMM (`cutlass_scaled_mm`) are the same shape, and writing cells in position order so a later position reads only earlier ones is what any chunked-prefill pass must preserve. Which axis gets batched -- lanes or positions -- is this repository's own framing. Distinct from chunked *prefill* below: this batches the projections of one prompt's positions, it does not schedule a prompt in chunks across steps |
 | one attention launch over a batch of query rows, with each grid's fastest dimension carrying the batch so one group's keys are read once for all of them | the shape prefill attention has in FlashAttention (Dao et al., 2022), which walks a tile of query rows against the keys rather than a row at a time, and in vLLM's and SGLang's prefill backends, which hand a chunk of the prompt to one attention kernel. Here the sharing is between resident blocks meeting in the cache rather than between rows inside one block, because the block is at its register ceiling (§8.1a) and cannot hold eight query rows. That the ring forbids it past the window is this repository's own finding (§8.6) |
+| a streamed reply as one frame a step, with the delta taken from the whole detokenisation | vLLM's SSE `data:` frames, `delta` object and `data: [DONE]` sentinel (Apache-2.0, `vllm/entrypoints/openai/serving_completions.py`); the seam chosen here -- one frame per `batch_step`, not per token -- is ours, because the forward carries no idea which lane asked for frames |
+| holding an incomplete UTF-8 tail back until the token that completes it | SGLang's detokenizer (Apache-2.0), which buffers a partial character for the same reason: a frame that ends mid-character renders as a replacement glyph |
+| `TCP_NODELAY` on a stream of small frames | standard socket practice; llama.cpp's `server` sets it for the same reason, and that is where the shape of the call was read from |
+| retiring a lane whose client hung up, in the step the write failed | the same thing vLLM's async engine does when a streaming request is aborted; here it is one closed socket and a freed slot, because there is no cancellable future to await |
 
 | the projection kernel going from one block a multiprocessor to two by halving what a lane holds | llama.cpp's `mul_mat_vec_q` register budget and vLLM's Marlin both trade a thread's working set for occupancy in exactly this way (MIT and Apache-2.0); the diagnostic that the rate tracks in-flight bytes rather than sectors is Little's law applied to the kernel's own `ptxas` output, which is ours |
 | the activation staged once a block instead of gathered a warp | llama.cpp's `mul_mat_q` shared-memory activation tile (MIT); the shape here is the same, the reason it now fits is the register budget above |
@@ -1300,6 +1387,10 @@ blood test --release --exact -k 'eight positions prefilled' --show-output
 blood test --release --exact -k 'a pipelined row loop' --show-output
 blood test --release --exact -k 'the context sizes a user runs' --show-output
 blood test --release --exact -k 's7g one attention call' --show-output
+blood test --release -k 'a tokens request is admitted' --show-output
+blood test --release -k 'the stream flag reaches the lane' --show-output
+blood test --release -k 'a delta never splits a character' --show-output
+blood test --release -k 'a body asks for frames only when' --show-output
 ```
 
 `a pipelined row loop` is section 8.13: the bit parity of `gemv_nvfp4_k4r` against k4m and the cold rate
@@ -1315,3 +1406,29 @@ positions prefilled in one call against eight single-position calls. The prefill
 The served A/B needs the model pack and a free port 8477; the script used for the table in §5 runs a
 fresh server per arm, sends one warm-up and two identical requests, and records health, models,
 startup, memory, tokens and port state per arm.
+
+The streaming check in §8.15 is a server, not a test: nothing in the suite can own a socket and a card at
+once. Start one on a free port and time the frames yourself, which is what the log
+`fourlane-s4-forward-evidence/stream-sse-e2e.log` records:
+
+```sh
+export BLOOD_GLIMMER_DEVICE=1 BLOOD_SERVE4_PORT=8477
+blood run blood_inference.main --release &
+
+# frames, timed as they arrive; the first timestamp is the header, so read it as time to first frame
+curl -N -sS -X POST http://127.0.0.1:8477/v1/completions \
+  -d '{"text":"The capital of","max_tokens":10,"stream":true}' | while IFS= read -r l; do
+    printf '%s  %s\n' "$(date +%s.%N)" "$l"; done
+
+# the same request as one body, for the comparison the table makes
+curl -sS -X POST http://127.0.0.1:8477/v1/completions -d '{"text":"The capital of","max_tokens":10}'
+
+# a disconnect: open a long stream, kill curl, then check the lane came back
+curl -N -sS --max-time 1 -X POST http://127.0.0.1:8477/v1/completions \
+  -d '{"text":"The capital of","max_tokens":64,"stream":true}' > /dev/null
+curl -sS http://127.0.0.1:8477/health
+```
+
+If a run reports `AllocFailed`, a previous server still holds the card: `pkill -9 -f 'store-mai[n]/run'` and
+check `nvidia-smi` before starting another. The pattern is bracketed on purpose -- an unbracketed one matches
+the shell that runs it.
