@@ -976,6 +976,24 @@ Measured, four tests, all passing (`--release`, log `fourlane-s4-forward-evidenc
 That first decode line is the one that matters: the ids every earlier table in this document was measured
 on are the ids of readable text, so a client can now send text.
 
+
+**The server takes text now.** `glimmer_serve4.blood` loads the tokenizer once at startup and accepts
+`{"text": "..."}` as well as `{"tokens": [...]}`; a completion carries both the ids and their decoded text,
+so a client can read an answer and a benchmark can still read ids. Baseline behaviour is unchanged when the
+pack has no tokenizer sections: the token path serves and the health line says `"tokenizer": "missing"`.
+
+Six tests guard the parts that are easy to get wrong, all passing:
+
+| case | answer |
+|---|---|
+| neither `text` nor `tokens` | 400, not a hang |
+| both | 400, and refused before the tokenizer is consulted |
+| `text` with no tokenizer loaded | 501 naming the token path, not a crash |
+| a `text` value that contains the words `"tokens":` | one field, not two |
+| `\uXXXX` escapes, which a Python client sends | decoded, surrogate pairs included |
+| generated text in a completion body | escaped, so the body stays parseable |
+
+
 **What is not claimed.** `encode` is exact for ASCII and for the byte-level cases the tests cover; non-ASCII
 grouping is exact for letters and may differ from a reference implementation for punctuation and emoji,
 because the pretokenizer is reimplemented rather than linked. The chat template is not rendered: a prompt is
