@@ -396,14 +396,14 @@ test "k columns at once, tiled: what batching returns" {
                     }
                 }
                 // (2) and the tiled pass over the same kk columns
-                cuda.Gpu.gemv_nvfp4_kt(dev_y, dev_codes, dev_scales, dev_x, rows, cols, kk, ts, 8u64)?
+                cuda.Gpu.gemv_nvfp4_kt(dev_y, dev_codes, dev_scales, dev_x, rows, cols, kk, ts, 16u64)?
                 cuda.Gpu.download_at(mut got.view_of_mut(), 0u64, dev_y, 0u64, rows * kk)?
                 let w = worst_of(got.view_of(), ref.view_of(), rows, kk)
                 if w > worst { worst = w }
                 cuda.Gpu.sync()?
                 let t1 = std.sys.Clock.now()
                 for _ in 0..5u64 {
-                    cuda.Gpu.gemv_nvfp4_kt(dev_y, dev_codes, dev_scales, dev_x, rows, cols, kk, ts, 8u64)?
+                    cuda.Gpu.gemv_nvfp4_kt(dev_y, dev_codes, dev_scales, dev_x, rows, cols, kk, ts, 16u64)?
                 }
                 cuda.Gpu.sync()?
                 let us = (std.sys.Clock.now() - t1) / 5u64 / 1000u64
