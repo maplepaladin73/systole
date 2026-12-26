@@ -415,6 +415,25 @@ So the register ceiling stands at 50 with two blocks a multiprocessor, and every
 three caps and a shape -- is measured and refused. What is left is not a knob: it is a different kernel,
 one that does not keep a query in registers at all.
 
+### 8.4a The next bottleneck, and it is prefill batching
+
+Eight positions cost 883 ms against 114.4 ms for one, so prefill is not sharing anything: each position
+walks all 68 layer calls on its own activation, and the 18.0 GB of weights is read again for each of them.
+That is the same waste the four-lane path removed in the decode direction, one axis over. Four sequences
+share one read of the weights; eight positions of one sequence share nothing.
+
+The mechanism is already there and pointed the wrong way. `gemv_nvfp4_k4m` reads the weights once and
+multiplies four activation vectors; `layer_res4` hands it the four lanes' residuals. A prefill position
+wants the same kernel with eight positions of the *same* lane, and the cache writes want those eight
+positions serialised the way `kv_put` already does per position. Until that exists, a 262144-position cache
+costs hours to build (§8.4) for a reason that has nothing to do with the span -- 8x the weight traffic, not
+8x the attention.
+
+So the ordering of what is left is: batch prefill positions through one weight read first, because it is
+worth up to 8x on the one path that now dominates wall-clock; then, if the attention kernel is to get a
+third block a multiprocessor, it needs a design that keeps no query in registers at all -- four shuffles
+over two positions and three caps over the shipped shape have all been measured and all lost.
+
 ### 8.2 Is a full-span layer reading at the card's rate, or still arithmetic?
 
 The same layer at four spans answers that, and the answer is arithmetic. The groups are chosen from `cap`,
