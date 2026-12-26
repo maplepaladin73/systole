@@ -83,7 +83,7 @@ class Loop:
         return (rf + dk * rf + gam * d).astype(np.float32)
 
 
-def layer(model, x, l, pos, kc, vc, lora=None, step=None, amp=1.0):
+def layer(model, x, l, pos, kc, vc, lora=None, step=None, amp=1.0, probe=None):
     """One decoder layer, optionally wearing a LoRA table."""
     E, hd, nh, nkv = model.E, model.hd, model.n_head, model.n_kv
     qd, kd = nh * hd, nkv * hd
@@ -94,11 +94,17 @@ def layer(model, x, l, pos, kc, vc, lora=None, step=None, amp=1.0):
     wqgkv = model.p.weight(b + "attn_qgkv.weight")
     qg = wqgkv @ a
     del wqgkv
+    if probe is not None:
+        probe["x_in"] = x.copy()
+        probe["a"] = a.copy()
+        probe["qg_base"] = qg.copy()
     if lora is not None:
         qg[:qd] += lora.lora(step, "self_attn.q_proj", a, amp)
         qg[2 * qd:2 * qd + kd] += lora.lora(step, "self_attn.k_proj", a, amp)
         qg[2 * qd + kd:] += lora.lora(step, "self_attn.v_proj", a, amp)
 
+    if probe is not None:
+        probe["qg_lora"] = qg.copy()
     q = qg[:qd].reshape(nh, hd).copy()
     gate = qg[qd:2 * qd].copy()
     k = qg[2 * qd:2 * qd + kd].reshape(nkv, hd).copy()
@@ -131,6 +137,8 @@ def layer(model, x, l, pos, kc, vc, lora=None, step=None, amp=1.0):
         p = p / np.sum(p, dtype=np.float32)
         attn[h] = p @ vals[:, h, :]
     flat = attn.reshape(qd) * (1.0 / (1.0 + np.exp(-gate.astype(np.float32))))
+    if probe is not None:
+        probe["attn"] = flat.copy()
 
     wo = model.p.weight(b + "attn_output.weight")
     o = wo @ flat
@@ -159,10 +167,13 @@ def layer(model, x, l, pos, kc, vc, lora=None, step=None, amp=1.0):
     if lora is not None:
         mlp = mlp + lora.lora(step, "mlp.down_proj", s, amp)
     pfn = model.p.bf16_vector(b + "post_ffw_norm.weight", True)
-    return x + model.rms(mlp, pfn, model.post_eps)
+    out = x + model.rms(mlp, pfn, model.post_eps)
+    if probe is not None:
+        probe["out"] = out.copy()
+    return out
 
 
-def forward_looped(model, lora, tokens, amp=1.0, report=None, keep_residual=None):
+def forward_looped(model, lora, tokens, amp=1.0, report=None, keep_residual=None, keep_core=None, keep_probe=None):
     E = model.E
     n = model.n_layers
     T = len(tokens)
@@ -170,6 +181,10 @@ def forward_looped(model, lora, tokens, amp=1.0, report=None, keep_residual=None
     vc = [[] for _ in range(n)]
     kc3 = [[] for _ in range(n)]
     vc3 = [[] for _ in range(n)]
+    # pass 1 and the coda accumulate keys across tokens, exactly as pass 0 does: in basalt the extra passes
+    # have their own slots in the same cache, so position t of a pass-1 layer attends over positions 0..t.
+    kc2 = [[] for _ in range(n)]
+    vc2 = [[] for _ in range(n)]
     logits = None
     for t, tok in enumerate(tokens):
         x = np.ascontiguousarray(model.p.weight_rows("token_embd.weight", tok, tok + 1)[0])
@@ -190,8 +205,6 @@ def forward_looped(model, lora, tokens, amp=1.0, report=None, keep_residual=None
             report.setdefault("m_rms", []).append(float(np.sqrt(np.mean(mprev * mprev))))
 
         # pass 1 over the core, with its own cache so it cannot see pass 0's keys
-        kc2 = [[] for _ in range(n)]
-        vc2 = [[] for _ in range(n)]
         r = anchor
         for i in range(CORE_END - CORE_START):
             l = CORE_START + i
@@ -202,7 +215,12 @@ def forward_looped(model, lora, tokens, amp=1.0, report=None, keep_residual=None
                         float(np.sqrt(np.mean((r - anchor) ** 2)) / np.sqrt(np.mean(anchor ** 2))))
             if l in MIXERS:
                 r = lora.mixer(i, r, mprev, amp)
-            r = layer(model, r, l, t, kc2, vc2, lora=lora, step=i, amp=amp)
+            pr = {} if (keep_probe is not None and t == T - 1 and i == 0) else None
+            r = layer(model, r, l, t, kc2, vc2, lora=lora, step=i, amp=amp, probe=pr)
+            if pr and keep_probe is not None:
+                keep_probe.update(pr)
+            if keep_core is not None and t == T - 1:
+                keep_core.append(r.copy())
         # the coda: layers after the core, once, in its own cache
         for l in range(CORE_END, n):
             r = layer(model, r, l, t, kc3, vc3)
@@ -231,6 +249,8 @@ def main():
     ap.add_argument("--amp", type=float, default=1.0)
     ap.add_argument("--out", metavar="FILE", help="write the logits as raw f32")
     ap.add_argument("--save-residual", metavar="FILE", help="write the final normed residual as .npy")
+    ap.add_argument("--save-probe", metavar="FILE", help="write layer 18's intermediates as .npz")
+    ap.add_argument("--save-core", metavar="FILE", help="write the pass-1 core stream after each step, last token")
     args = ap.parse_args()
 
     pack = glimmer_ref.Pack(args.pack)
@@ -241,7 +261,9 @@ def main():
     report = {}
     t0 = time.time()
     keep = []
-    logits = forward_looped(model, lora, args.tokens, amp=args.amp, report=report, keep_residual=keep)
+    core_steps = []
+    probe = {} if args.save_probe else None
+    logits = forward_looped(model, lora, args.tokens, amp=args.amp, report=report, keep_residual=keep, keep_core=core_steps, keep_probe=probe)
     xn = keep[0] if keep else None
     print(f"looped forward over {len(args.tokens)} tokens in {time.time() - t0:.1f} s", file=sys.stderr)
 
@@ -251,6 +273,12 @@ def main():
     print(f"logits rms {np.sqrt(np.mean(logits ** 2)):.4f}", file=sys.stderr)
     for k, v in report.items():
         print(f"  {k}: " + ", ".join(f"{x:.6f}" for x in v), file=sys.stderr)
+    if args.save_probe and probe:
+        np.savez(args.save_probe, **probe)
+        print(f"wrote probe with {sorted(probe)} to {args.save_probe}", file=sys.stderr)
+    if args.save_core and core_steps:
+        np.save(args.save_core, np.stack(core_steps).astype(np.float32))
+        print(f"wrote {len(core_steps)} core steps to {args.save_core}", file=sys.stderr)
     if args.save_residual:
         np.save(args.save_residual, xn.astype(np.float32))
         print(f"wrote residual {args.save_residual}", file=sys.stderr)

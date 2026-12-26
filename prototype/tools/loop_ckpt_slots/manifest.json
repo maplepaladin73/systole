@@ -1,0 +1,18 @@
+{
+  "arrays": [
+    {"name": "slot0_x", "file": "slot0_x.f32", "shape": [6656], "elems": 6656},
+    {"name": "slot0_delta", "file": "slot0_delta.f32", "shape": [4096], "elems": 4096},
+    {"name": "slot1_x", "file": "slot1_x.f32", "shape": [6656], "elems": 6656},
+    {"name": "slot1_delta", "file": "slot1_delta.f32", "shape": [256], "elems": 256},
+    {"name": "slot2_x", "file": "slot2_x.f32", "shape": [6656], "elems": 6656},
+    {"name": "slot2_delta", "file": "slot2_delta.f32", "shape": [256], "elems": 256},
+    {"name": "slot3_x", "file": "slot3_x.f32", "shape": [4096], "elems": 4096},
+    {"name": "slot3_delta", "file": "slot3_delta.f32", "shape": [6656], "elems": 6656},
+    {"name": "slot4_x", "file": "slot4_x.f32", "shape": [6656], "elems": 6656},
+    {"name": "slot4_delta", "file": "slot4_delta.f32", "shape": [19968], "elems": 19968},
+    {"name": "slot5_x", "file": "slot5_x.f32", "shape": [6656], "elems": 6656},
+    {"name": "slot5_delta", "file": "slot5_delta.f32", "shape": [19968], "elems": 19968},
+    {"name": "slot6_x", "file": "slot6_x.f32", "shape": [19968], "elems": 19968},
+    {"name": "slot6_delta", "file": "slot6_delta.f32", "shape": [6656], "elems": 6656}
+  ]
+}

@@ -1,0 +1,17 @@
+{
+ "tokens": [
+  954,
+  7963,
+  323,
+  11698,
+  373
+ ],
+ "text": "The capital of France is",
+ "source": "tools/loop_full_ref.py, numpy, from the pack's bytes and ckpt_900.safetensors",
+ "schedule": "pass 0 over layers 0..33; pass 1 over the core [18,34) with entry + mixers at 19,23,27,31; coda 34..51 once",
+ "argmax": 13796,
+ "argmax_logit": 18.44776,
+ "logits_rms": 5.4972,
+ "logits": "logits.bin, f32 little-endian, last position, before sampling",
+ "note": "pass-1 and coda caches persist across tokens; the first version created them per token, so a pass-1 layer saw only its own position"
+}
