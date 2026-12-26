@@ -1,0 +1,35 @@
+query-v2 test scope=workspace release=true
+blood_inference.the five products a four-lane layer issues, at the shapes the engine calls (depth 0, Direct) release
+  pass cases=1
+the five products a four-lane layer issues, cold, at the shapes the engine calls
+  kernel: gemv_nvfp4_k4m, rows_per 16 and warps 8 as dev_matvec_into4 bakes them
+  sweep: rows_per 8 / 16 / 32, everything else fixed, so a shape that wants another tiling shows
+  blocks: 256 threads, 80 registers a thread -> 3 blocks a multiprocessor by registers, 2 by the
+    16 warps the shim measured; 170 multiprocessors, so a wave is 510 or 340 blocks
+  cold, not warm: each arm is (product, 150994944 B flush), the flush's own cost subtracted
+  flush alone: 269.60025 us before the sweep, 270.8025 us after it; 269.60025 us is what the table subtracts (587295.4 MB/s)
+  handles held by this test: 22 of 22
+  attn q|gate|k|v 8704 x 6656: 32587776 B, 2 windows, 544 tiles (3.2 a multiprocessor, 1.6 waves at 2 blocks (340 slots), 1 launch(es), 544 blocks the first)
+    rows 8: 78.32325 us 416067.72 MB/s   |   rows 16: 80.317 us 405739.44 MB/s   |   rows 32: 74.2305 us 439007.9 MB/s
+  attn output    6656 x 4096: 15335424 B, 1 windows, 416 tiles (2.447059 a multiprocessor, 1.2235295 waves at 2 blocks (340 slots), 1 launch(es), 416 blocks the first)
+    rows 8: 32.32125 us 474468.75 MB/s   |   rows 16: 29.1 us 526990.5 MB/s   |   rows 32: 40.82225 us 375663.38 MB/s
+  ffn gate       19968 x 6656: 74760192 B, 2 windows, 1248 tiles (7.3411765 a multiprocessor, 3.6705883 waves at 2 blocks (340 slots), 1 launch(es), 1248 blocks the first)
+    rows 8: 168.32375 us 444145.25 MB/s   |   rows 16: 137.1145 us 545239.1 MB/s   |   rows 32: 147.34125 us 507394.88 MB/s
+  ffn up         19968 x 6656: 74760192 B, 2 windows, 1248 tiles (7.3411765 a multiprocessor, 3.6705883 waves at 2 blocks (340 slots), 1 launch(es), 1248 blocks the first)
+    rows 8: 168.589 us 443446.44 MB/s   |   rows 16: 137.20474 us 544880.5 MB/s   |   rows 32: 147.77225 us 505914.97 MB/s
+  ffn down       6656 x 19968: 74760192 B, 5 windows, 416 tiles (2.447059 a multiprocessor, 1.2235295 waves at 2 blocks (340 slots), 1 launch(es), 416 blocks the first)
+    rows 8: 142.25674 us 525530.06 MB/s   |   rows 16: 127.8995 us 584522.94 MB/s   |   rows 32: 181.5135 us 411871.25 MB/s
+  head (G_OUTPUT 202112 x 6656: 756707328 B, 2 windows, 12632 tiles (74.305885 a multiprocessor, 37.152943 waves at 2 blocks (340 slots), 7 launch(es), 2048 blocks the first)
+    rows 8: 1705.7407 us 443623.88 MB/s   |   rows 16: 1413.803 us 535228.25 MB/s   |   rows 32: 1312.6417 us 576476.7 MB/s
+  flush (16384x16384 16384 x 16384: 150994944 B, 4 windows, 1024 tiles (6.0235295 a multiprocessor, 3.0117648 waves at 2 blocks (340 slots), 1 launch(es), 1024 blocks the first)
+    rows 8: 286.79776 us 526485.8 MB/s   |   rows 16: 270.30176 us 558616.2 MB/s   |   rows 32: 307.8075 us 490549.94 MB/s
+  a layer's five products: 272203776 B, 511.63574 us cold at rows 16 = 532026.5 MB/s
+  a step: 5 products x 68 layer calls + head = 19266564096 B, which is the 19.27 GB it reads
+    at the rate measured here: 36.205036 ms for the weights, 532151.5 MB/s
+    the step is 85.66 ms, so 49.454967 ms of it is not these five products
+    at the 528000.0 MB/s measured alone the same bytes are 36.489704 ms; at peak 10.763443 ms
+    of peak: 29.729134%; the isolated tensor reached 29.497206%
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== done ===
