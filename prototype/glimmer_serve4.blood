@@ -1383,6 +1383,10 @@ pub fn serve4(port: i32)
                 } else {
                     match decide4(raw.view_of(), busy, last_step_ns, maybe_tok) {
                         .Reply { status, body } => {
+                            // Refusals are logged, because a client that gets a 400 and the server that
+                            // sent it should agree on which one it was; an admitted request already has its
+                            // own line.
+                            std.sys.Stdio.write_out("  refused: ${status}\n") catch { _ => () }
                             let sbytes = text_bytes(status)
                             let text = reply(sbytes.view_of(), body)
                             let out = text_bytes(text)
