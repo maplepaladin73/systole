@@ -122,6 +122,16 @@ pub extern service Sys {
 
     /// The LoRA pair in two halves, so neither reads a 425 KB matrix on a single SM: the rank channels,
     /// then the output rows.
+    /// A group of LoRA projections sharing an input, one launch a half of the pair.
+    priv fn bi_res_lora_a3(h: i64, x: i64, a0: i64, a1: i64, a2: i64, gate: i64, goff: i64, k: i64,
+                           rank: i64) -> i32 = "bi_res_lora_a3";
+    priv fn bi_res_lora_b3(y: i64, h: i64, b0: i64, b1: i64, b2: i64, rank: i64, out0: i64, out1: i64,
+                           out2: i64, yoff0: i64, yoff1: i64, yoff2: i64, scale_bits: i64) -> i32 = "bi_res_lora_b3";
+    priv fn bi_res_lora_a2(h: i64, x: i64, a0: i64, a1: i64, gate: i64, goff: i64, k: i64,
+                           rank: i64) -> i32 = "bi_res_lora_a2";
+    priv fn bi_res_lora_b2(y0: i64, y1: i64, h: i64, b0: i64, b1: i64, rank: i64, out: i64, yoff: i64,
+                           scale_bits: i64) -> i32 = "bi_res_lora_b2";
+
     priv fn bi_res_lora_a(h: i64, x: i64, a: i64, gate: i64, goff: i64, k: i64, rank: i64) -> i32 = "bi_res_lora_a";
     priv fn bi_res_lora_b(y: i64, h: i64, b: i64, rank: i64, out: i64, yoff: i64, scale_bits: i64) -> i32 = "bi_res_lora_b";
 
