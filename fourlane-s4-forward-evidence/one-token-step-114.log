@@ -1,0 +1,13 @@
+query-v2 test scope=workspace
+glimmer.one token step at 262144, four lanes, timed whole (depth 0, Direct) native
+  pass cases=1
+  one token step, four lanes at 262144: 114527.57 us
+  so 8.731522 steps a second, 34.926086 tokens across the four lanes
+  phase 0: 49.55583 ms
+  phase 1: 1.18266 ms
+  phase 2: 31.2422 ms
+  phase 3: 28.28446 ms
+  phase 4: 1.591503 ms
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

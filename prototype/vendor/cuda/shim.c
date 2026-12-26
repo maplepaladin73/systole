@@ -999,6 +999,12 @@ static const char * BI_KERNEL_SRC =
     "#define KVC_QPERKV 16\n"
     "#define KVC_CHUNK 512\n"
     "\n"
+    "// fmaxf drops NaN, but the quantiser's safety gate below depends on seeing it. Both reductions\n"
+    "// therefore keep a NaN operand as a deterministic quiet NaN instead of discarding it.\n"
+    "__device__ __forceinline__ float kv_nan_max(float a, float b) {\n"
+    "  return (a != a || b != b) ? __int_as_float(0x7fc00000) : fmaxf(a, b);\n"
+    "}\n"
+    "\n"
     "extern \"C\" __global__ __launch_bounds__(128) void kv_put(signed char * __restrict__ cells,\n"
     "                                  float * __restrict__ scales,\n"
     "                                  const float * __restrict__ kv, long long pos, long long cap) {\n"
@@ -1014,16 +1020,19 @@ static const char * BI_KERNEL_SRC =
     "  for (int g = 0; g < 4; ++g) {\n"
     "    const float v = tile[g * KVC_DIM + t];\n"
     "    float m = fabsf(v);\n"
-    "    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));\n"
+    "    for (int off = 16; off > 0; off >>= 1) m = kv_nan_max(m, __shfl_xor_sync(0xffffffffu, m, off));\n"
     "    if ((t & 31) == 0) red[t >> 5] = m;\n"
     "    __syncthreads();\n"
-    "    m = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));\n"
+    "    m = kv_nan_max(kv_nan_max(red[0], red[1]), kv_nan_max(red[2], red[3]));\n"
     "    const float s = m / 127.0f;\n"
     "    if (t == 0) scales[slot * 4 + g] = s;\n"
     "    // Multiply by 127 and divide by the absmax rather than multiply by a reciprocal: the\n"
     "    // reciprocal of a third is not a third in binary, and the error lands exactly on the\n"
     "    // half-integer ties this quantiser must round anyway. Ties go away from zero, which is a\n"
     "    // rule an independent implementation can reproduce.\n"
+    "    // NaN safety gate: m > 0.0f is false when m is NaN, so q stays finite here and\n"
+    "    // no NaN ever reaches the rounding, clamp, or (int) cast below. Do not rewrite this\n"
+    "    // as m != 0.0f.\n"
     "    float q = (m > 0.0f) ? (v * 127.0f / m) : 0.0f;\n"
     "    q = (q >= 0.0f) ? floorf(q + 0.5f) : ceilf(q - 0.5f);\n"
     "    q = fminf(fmaxf(q, -127.0f), 127.0f);\n"
@@ -1063,7 +1072,17 @@ static const char * BI_KERNEL_SRC =
     "  __shared__ float sc[16][KVC_CHUNK];\n"
     "  float * mine = sc[warp];\n"
     "  const float * qrow = q + qh * KVC_DIM;\n"
-    "  const float4 qv = *(const float4 *) (qrow + qbase);\n"
+    "  // Eight lanes a position, four positions a warp: a lane owns sixteen of the 128 key\n"
+    "  // dimensions and its eight-lane group is one position, so the reduction is three shuffles\n"
+    "  // wide instead of five. Lanes 0..7 read position p0's row, 8..15 the next, and sixteen\n"
+    "  // bytes a lane still fills one 128-byte segment, so the loads keep coalescing.\n"
+    "  const int psl = lane >> 3;\n"
+    "  const int sub = lane & 7;\n"
+    "  const int qoff = sub * 16;\n"
+    "  const float4 qa = *(const float4 *) (qrow + qoff + 0);\n"
+    "  const float4 qb = *(const float4 *) (qrow + qoff + 4);\n"
+    "  const float4 qc = *(const float4 *) (qrow + qoff + 8);\n"
+    "  const float4 qd = *(const float4 *) (qrow + qoff + 12);\n"
     "  float m = -1.0e30f;\n"
     "  float l = 0.0f;\n"
     "  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;\n"
@@ -1076,19 +1095,25 @@ static const char * BI_KERNEL_SRC =
     "    // position and its score is discarded, which costs nothing and avoids a partial warp.\n"
     "    const int npad = (np + 31) & ~31;\n"
     "    const long long keep = (windowed != 0) ? (p0 % cap) : p0;\n"
-    "    // One position an iteration, all thirty-two lanes on its 128 dimensions: four a lane, one\n"
-    "    // shuffle reduction. Striding the positions by lane instead makes the reduction sum four\n"
-    "    // different positions' partial dots, which is invisible when there is only one position.\n"
-    "    for (int i = 0; i < npad; ++i) {\n"
-    "      const long long p = p0 + (i < np ? i : 0);\n"
+    "    for (int i = 0; i < npad; i += 4) {\n"
+    "      const int pi = i + psl;\n"
+    "      const long long p = p0 + (pi < np ? pi : 0);\n"
     "      const long long slot = (windowed != 0) ? (p % cap) : p;\n"
-    "      const signed char * row = cells + slot * 512 + kvh * KVC_DIM;\n"
-    "      const float ks = scales[slot * 4 + kvh];\n"
-    "      const char4 pk = *(const char4 *) (row + qbase);\n"
-    "      float dot = qv.x * (float) pk.x + qv.y * (float) pk.y + qv.z * (float) pk.z\n"
-    "                + qv.w * (float) pk.w;\n"
-    "      for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);\n"
-    "      if (lane == 0) mine[i] = (i < np) ? (dot * ks) : -1.0e30f;\n"
+    "      const signed char * row = cells + slot * 512 + kvh * KVC_DIM + qoff;\n"
+    "      const char4 ka = *(const char4 *) (row + 0);\n"
+    "      const char4 kb = *(const char4 *) (row + 4);\n"
+    "      const char4 kc = *(const char4 *) (row + 8);\n"
+    "      const char4 kd = *(const char4 *) (row + 12);\n"
+    "      float dot = qa.x * (float) ka.x + qa.y * (float) ka.y + qa.z * (float) ka.z\n"
+    "                + qa.w * (float) ka.w;\n"
+    "      dot += qb.x * (float) kb.x + qb.y * (float) kb.y + qb.z * (float) kb.z\n"
+    "                + qb.w * (float) kb.w;\n"
+    "      dot += qc.x * (float) kc.x + qc.y * (float) kc.y + qc.z * (float) kc.z\n"
+    "                + qc.w * (float) kc.w;\n"
+    "      dot += qd.x * (float) kd.x + qd.y * (float) kd.y + qd.z * (float) kd.z\n"
+    "                + qd.w * (float) kd.w;\n"
+    "      for (int off = 4; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);\n"
+    "      if (sub == 0) mine[pi] = (pi < np) ? (dot * scales[slot * 4 + kvh]) : -1.0e30f;\n"
     "    }\n"
     "    __syncwarp();\n"
     "    float cm = -1.0e30f;\n"
@@ -1110,17 +1135,22 @@ static const char * BI_KERNEL_SRC =
     "    __syncwarp();\n"
     "    // Every lane owns four of the 128 dimensions, so one lane has to walk *every* position for\n"
     "    // those four: striding the positions by lane, as the score loop does, gives each dimension a\n"
-    "    // thirty-second of its sum, which is the shape of the bug this line replaces.\n"
-    "    for (int i = 0; i < np; ++i) {\n"
-    "      const long long p = p0 + i;\n"
-    "      const long long slot = (windowed != 0) ? (p % cap) : p;\n"
-    "      const signed char * row = cells + slot * 512 + 256 + kvh * KVC_DIM;\n"
-    "      const float w = mine[i] * scales[slot * 4 + 2 + kvh];\n"
-    "      const char4 pv = *(const char4 *) (row + qbase);\n"
-    "      acc0 += w * (float) pv.x;\n"
-    "      acc1 += w * (float) pv.y;\n"
-    "      acc2 += w * (float) pv.z;\n"
-    "      acc3 += w * (float) pv.w;\n"
+    "    // thirty-second of its sum, which is the shape of the bug this line replaces. Four positions\n"
+    "    // an iteration, because each is an independent load and a single serial walk leaves the warp\n"
+    "    // waiting on one load at a time; a position past the chunk weighs zero and lands nowhere.\n"
+    "    for (int i = 0; i < np; i += 4) {\n"
+    "      for (int k = 0; k < 4; ++k) {\n"
+    "        const int ip = (i + k < np) ? (i + k) : (np - 1);\n"
+    "        const long long p = p0 + ip;\n"
+    "        const long long slot = (windowed != 0) ? (p % cap) : p;\n"
+    "        const signed char * row = cells + slot * 512 + 256 + kvh * KVC_DIM;\n"
+    "        const float w = (i + k < np) ? (mine[ip] * scales[slot * 4 + 2 + kvh]) : 0.0f;\n"
+    "        const char4 pv = *(const char4 *) (row + qbase);\n"
+    "        acc0 += w * (float) pv.x;\n"
+    "        acc1 += w * (float) pv.y;\n"
+    "        acc2 += w * (float) pv.z;\n"
+    "        acc3 += w * (float) pv.w;\n"
+    "      }\n"
     "    }\n"
     "    __syncwarp();\n"
     "    (void) keep;\n"
@@ -1158,7 +1188,7 @@ static const char * BI_KERNEL_SRC =
     "    a = a * c1 + pg[2 + d] * c2;\n"
     "    m = mn;\n"
     "  }\n"
-    "  out[b * KVC_DIM + d] = (l > 0.0f) ? (a / l) : 0.0f;\n"
+    "  out[b * KVC_DIM + d] = (l == 0.0f) ? 0.0f : (a / l);\n"
     "}\n"
 
     "// Four lanes at once: the same weights, four activation vectors, so one pass over 17.1 GB of codes\n"
@@ -1234,6 +1264,126 @@ static const char * BI_KERNEL_SRC =
     "  }\n"
     "}\n"
 
+    "// Four lanes through one pass of the weights, transposed: a lane owns one group of sixteen columns\n"
+    "// instead of one row. It holds that group's sixteen activations for all four lanes in registers -- 64\n"
+    "// floats -- and then walks rows, so the activations are read once for every row the block covers\n"
+    "// rather than once per row, and the codes stay the only per-row traffic: eight bytes a lane, 256 a\n"
+    "// warp, one coalesced request.\n"
+    "// The earlier lane-per-row shape read the whole activation vector for every row, four times over per\n"
+    "// row because four lanes wanted it: 320 KB a row, ~5 GB a pass, and a measured 289 GB/s. It could not\n"
+    "// be fixed by reading harder, only by not reading again.\n"
+    "// A row's sum runs over every group, so a block covers all of them: sixteen warps, each taking 32\n"
+    "// groups at a time and looping over the group windows, with the per-warp partials rejoined through\n"
+    "// shared memory by four threads at the end. One deterministic order, no atomics and no second pass --\n"
+    "// atomic adds would have made the result depend on which block got there first, and a token must not\n"
+    "// depend on that. Split-k over groups with a tree join is how vLLM's Marlin and llama.cpp's mul_mat_q\n"
+    "// handle a row wider than one block; the code here is ours.\n"
+    "extern \"C\" __global__ void gemv_nvfp4_k4m(const u8 * __restrict__ codes,\n"
+    "                                          const u8 * __restrict__ scales,\n"
+    "                                          const float * __restrict__ x0, const float * __restrict__ x1,\n"
+    "                                          const float * __restrict__ x2, const float * __restrict__ x3,\n"
+    "                                          float * __restrict__ y0, float * __restrict__ y1,\n"
+    "                                          float * __restrict__ y2, float * __restrict__ y3,\n"
+    "                                          int rows, int cols, int rows_per, int row_base,\n"
+    "                                          float ts) {\n"
+    "  __shared__ float tab_store[16];\n"
+    "  __shared__ float red[32][16][4];\n"
+    "  float * tab = tab_store;\n"
+    "  if (threadIdx.x < 16) {\n"
+    "    int nib = (int) threadIdx.x;\n"
+    "    float mag = e2m1_magnitude(nib & 7);\n"
+    "    tab[nib] = (nib & 8) ? -mag : mag;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  const int warps = blockDim.x >> 5;\n"
+    "  const int groups = cols >> 4;\n"
+    "  const long long halfcols = (long long) (cols >> 1);\n"
+    "  const int first = row_base + blockIdx.x * rows_per;\n"
+    "  for (int chunk = 0; chunk * warps * 32 < groups; ++chunk) {\n"
+    "    const int g = (chunk * warps + warp) * 32 + lane;\n"
+    "    const bool live = g < groups;\n"
+    "    const int gg = live ? g : (groups - 1);\n"
+    "    const int base16 = gg << 4;\n"
+    "    float a0[16];\n"
+    "    float a1[16];\n"
+    "    float a2[16];\n"
+    "    float a3[16];\n"
+    "    #pragma unroll\n"
+    "    for (int i = 0; i < 16; ++i) {\n"
+    "      a0[i] = live ? __ldg(x0 + base16 + i) : 0.0f;\n"
+    "      a1[i] = live ? __ldg(x1 + base16 + i) : 0.0f;\n"
+    "      a2[i] = live ? __ldg(x2 + base16 + i) : 0.0f;\n"
+    "      a3[i] = live ? __ldg(x3 + base16 + i) : 0.0f;\n"
+    "    }\n"
+    "    const u8 * row0 = codes + ((long long) first) * halfcols + ((long long) gg << 3);\n"
+    "    const u8 * srow0 = scales + ((long long) first) * groups + gg;\n"
+    "    for (int i = 0; i < rows_per; ++i) {\n"
+    "      const int r = first + i;\n"
+    "      if (r >= rows) break;\n"
+    "      const u32 * cp = (const u32 *) (row0 + (long long) i * halfcols);\n"
+    "      const u32 c0 = cp[0];\n"
+    "      const u32 c1 = cp[1];\n"
+    "      const float sc = live ? ue4m3(srow0[(long long) i * groups]) * ts : 0.0f;\n"
+    "      float s0 = 0.0f;\n"
+    "      float s1 = 0.0f;\n"
+    "      float s2 = 0.0f;\n"
+    "      float s3 = 0.0f;\n"
+    "      #pragma unroll\n"
+    "      for (int k = 0; k < 8; ++k) {\n"
+    "        const u32 cw = (k < 4) ? c0 : c1;\n"
+    "        const u8 byte = (u8) ((cw >> ((k & 3) << 3)) & 0xffu);\n"
+    "        const float w0 = tab[byte & 0x0fu];\n"
+    "        const float w1 = tab[byte >> 4];\n"
+    "        const int p = 2 * k;\n"
+    "        s0 += w0 * a0[p] + w1 * a0[p + 1];\n"
+    "        s1 += w0 * a1[p] + w1 * a1[p + 1];\n"
+    "        s2 += w0 * a2[p] + w1 * a2[p + 1];\n"
+    "        s3 += w0 * a3[p] + w1 * a3[p + 1];\n"
+    "      }\n"
+    "      s0 *= sc;\n"
+    "      s1 *= sc;\n"
+    "      s2 *= sc;\n"
+    "      s3 *= sc;\n"
+    "      #pragma unroll\n"
+    "      for (int off = 16; off > 0; off >>= 1) {\n"
+    "        s0 += __shfl_down_sync(0xffffffffu, s0, off);\n"
+    "        s1 += __shfl_down_sync(0xffffffffu, s1, off);\n"
+    "        s2 += __shfl_down_sync(0xffffffffu, s2, off);\n"
+    "        s3 += __shfl_down_sync(0xffffffffu, s3, off);\n"
+    "      }\n"
+    "      if (lane == 0) {\n"
+    "        if (chunk == 0) {\n"
+    "          red[i][warp][0] = s0;\n"
+    "          red[i][warp][1] = s1;\n"
+    "          red[i][warp][2] = s2;\n"
+    "          red[i][warp][3] = s3;\n"
+    "        } else {\n"
+    "          red[i][warp][0] += s0;\n"
+    "          red[i][warp][1] += s1;\n"
+    "          red[i][warp][2] += s2;\n"
+    "          red[i][warp][3] += s3;\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  // Four threads a row: thread j sums column j over the warps in warp order, so the result does not\n"
+    "  // depend on how the blocks were scheduled.\n"
+    "  const int tid = threadIdx.x;\n"
+    "  if (tid < 4) {\n"
+    "    float * yp = (tid == 0) ? y0 : ((tid == 1) ? y1 : ((tid == 2) ? y2 : y3));\n"
+    "    for (int i = 0; i < rows_per; ++i) {\n"
+    "      const int r = first + i;\n"
+    "      if (r >= rows) break;\n"
+    "      float acc = 0.0f;\n"
+    "      for (int w = 0; w < warps; ++w) acc += red[i][w][tid];\n"
+    "      yp[r] = acc;\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "\n"
     "// The elementwise work of a layer, moved off the host: a norm, the SwiGLU product, and the residual\n"
     "// add. Each was 6656 or 19968 values a layer on the wrong side of the bus, and measured at 42.5 ms a\n"
     "// token against the products' 18.8 ms, which is why they are here.\n"
@@ -1546,6 +1696,7 @@ static void * g_kernel_kv_put = 0;
 static void * g_kernel_kv_partial = 0;
 static void * g_kernel_kv_combine = 0;
 static void * g_kernel_gemv_nv4_l4 = 0;
+static void * g_kernel_gemv_nv4_k4m = 0;
 static void * g_kernel_elem_norm = 0;
 static void * g_kernel_elem_silu = 0;
 static void * g_kernel_elem_add = 0;
@@ -1574,6 +1725,10 @@ static char g_kernel_arch[32] = {0};
 // `CUdevice_attribute` values, from cuda.h: 75 is compute capability major, 76 minor.
 #define BI_CU_ATTR_CC_MAJOR 75
 #define BI_CU_ATTR_CC_MINOR 76
+#define BI_CU_ATTR_MULTIPROCESSOR_COUNT 16
+// cuFuncGetAttribute: NUM_REGS is 4 and SHARED_SIZE_BYTES is 1 in the driver API.
+#define BI_CU_FUNC_NUM_REGS 4
+#define BI_CU_FUNC_SHARED_BYTES 1
 
 static void build_arch(char * out, bi_size_t cap, const char * prefix, int major, int minor) {
     snprintf(out, (size_t) cap, "%s%d%d", prefix, major, minor);
@@ -1723,6 +1878,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_kv_partial = 0;
     void * fn_kv_combine = 0;
     void * fn_gemv_nv4_l4 = 0;
+    void * fn_gemv_nv4_k4m = 0;
     void * fn_elem_norm = 0;
     void * fn_elem_silu = 0;
     void * fn_elem_add = 0;
@@ -1749,6 +1905,7 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_kv_put, mod, "kv_put") != 0 || cu_fn(&fn_kv_partial, mod, "kv_attn_partial") != 0
         || cu_fn(&fn_kv_combine, mod, "kv_attn_combine") != 0
         || cu_fn(&fn_gemv_nv4_l4, mod, "gemv_nvfp4_l4") != 0
+        || cu_fn(&fn_gemv_nv4_k4m, mod, "gemv_nvfp4_k4m") != 0
         || cu_fn(&fn_elem_norm, mod, "elem_norm") != 0 || cu_fn(&fn_elem_silu, mod, "elem_silu") != 0
         || cu_fn(&fn_elem_add, mod, "elem_add") != 0
         || cu_fn(&fn_res_norm, mod, "res_norm") != 0 || cu_fn(&fn_res_qk, mod, "res_qk") != 0
@@ -1779,6 +1936,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_kv_partial = fn_kv_partial;
     g_kernel_kv_combine = fn_kv_combine;
     g_kernel_gemv_nv4_l4 = fn_gemv_nv4_l4;
+    g_kernel_gemv_nv4_k4m = fn_gemv_nv4_k4m;
     g_kernel_elem_norm = fn_elem_norm;
     g_kernel_elem_silu = fn_elem_silu;
     g_kernel_elem_add = fn_elem_add;
@@ -2411,6 +2569,78 @@ static int device_cc(int * major, int * minor) {
     return 0;
 }
 
+// Largest position-group count that still fits one wave of `kv_attn_partial` on this device:
+// one block per (group, KV head), so groups * BI_KV_HEADS blocks, and the driver's own occupancy
+// calculation for the 512-thread kernel says how many of them fit on a multiprocessor. Deriving this
+// instead of baking 170 keeps the one-wave property on a card with a different SM count or a future
+// kernel with a different register/shared-memory footprint. Cached after the first successful call.
+int64_t bi_kv_wave_groups(void) {
+    static int64_t cached = 0;
+    if (cached > 0) {
+        return cached;
+    }
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return (int64_t) ready;
+    }
+    static const char * const drv_names[] = {"libcuda.so.1", "libcuda.so", 0};
+    void * drv = bi_dlopen_first(drv_names);
+    if (drv == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    typedef int (*bi_fn_cuocc)(int *, void *, int, size_t);
+    bi_fn_cuinit cu_init = (bi_fn_cuinit) dlsym(drv, "cuInit");
+    bi_fn_cudev cu_dev = (bi_fn_cudev) dlsym(drv, "cuDeviceGet");
+    bi_fn_cuattr cu_attr = (bi_fn_cuattr) dlsym(drv, "cuDeviceGetAttribute");
+    bi_fn_cuocc cu_occ = (bi_fn_cuocc) dlsym(drv, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
+    if (cu_init == 0 || cu_dev == 0 || cu_attr == 0 || cu_occ == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int dev = 0;
+    int sms = 0;
+    int occ = 0;
+    cu_init(0);
+    if (cu_dev(&dev, 0) != 0 || cu_attr(&sms, BI_CU_ATTR_MULTIPROCESSOR_COUNT, dev) != 0) {
+        fprintf(stderr, "systole: kv wave unavailable (device attributes), falling back to the "
+                        "cap-derived group size\n");
+        return BI_ERR_KERNEL_LOAD;
+    }
+    if (cu_occ(&occ, g_kernel_kv_partial, 512, 0) != 0 || occ < 1) {
+        fprintf(stderr, "systole: kv wave unavailable (occupancy query on %d multiprocessors), "
+                        "falling back to the cap-derived group size\n", sms);
+        return BI_ERR_KERNEL_LOAD;
+    }
+    int64_t groups = ((int64_t) sms * (int64_t) occ) / (int64_t) BI_KV_HEADS;
+    if (groups < 1) {
+        groups = 1;
+    }
+    if (groups > 4096) {
+        groups = 4096;
+    }
+    // The two attributes that decide whether more blocks would fit: a block of 512 threads that uses
+    // 33..42 registers per thread holds three blocks a multiprocessor and not four, and the shared
+    // sixteen-by-sixteen score tile is what caps it below that. Printed once so a recorded run says
+    // which of the two is the ceiling rather than leaving it to be inferred from `occ`.
+    typedef int (*bi_fn_cufattr)(int *, int, void *);
+    bi_fn_cufattr cu_fattr = (bi_fn_cufattr) dlsym(drv, "cuFuncGetAttribute");
+    int regs = -1;
+    int shm = -1;
+    if (cu_fattr != 0) {
+        if (cu_fattr(&regs, BI_CU_FUNC_NUM_REGS, g_kernel_kv_partial) != 0) {
+            regs = -1;
+        }
+        if (cu_fattr(&shm, BI_CU_FUNC_SHARED_BYTES, g_kernel_kv_partial) != 0) {
+            shm = -1;
+        }
+    }
+    // One line, once, so a recorded run says how `wave=170` came about: eighty-five
+    // multiprocessors at two blocks each is a different card from one hundred seventy at one.
+    fprintf(stderr, "systole: kv wave groups=%lld sms=%d occ=%d heads=%d regs=%d shared=%d\n",
+            (long long) groups, sms, occ, (int) BI_KV_HEADS, regs, shm);
+    cached = groups;
+    return cached;
+}
+
 // The device's compute capability as "major.minor", so a caller can report what the card is.
 int64_t bi_compute_cap(char * out, int64_t cap) {
     int major = 0;
@@ -2625,6 +2855,100 @@ int32_t bi_gemv_nvfp4_l4(int64_t dst, int64_t codes, int64_t scales, int64_t x, 
 }
 
 // ------------------------------------------------------------------------------------------------
+// The transposed four-lane GEMV: `rows_per` rows a block, sixteen warps taking 32 groups each until
+// the row's 1248 groups are covered. Blocks: ceil(rows / rows_per); activation traffic is one read of
+// the four vectors a block.
+int32_t bi_gemv_nvfp4_k4m(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t codes,
+                          int64_t scales, int64_t x0, int64_t x1, int64_t x2, int64_t x3,
+                          int64_t rows, int64_t cols, int64_t ts_bits, int64_t rows_per,
+                          int64_t warps_in) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_codes = resolve(codes);
+    bi_slot * s_scales = resolve(scales);
+    bi_slot * s_x0 = resolve(x0);
+    bi_slot * s_x1 = resolve(x1);
+    bi_slot * s_x2 = resolve(x2);
+    bi_slot * s_x3 = resolve(x3);
+    bi_slot * s_d0 = resolve(d0);
+    bi_slot * s_d1 = resolve(d1);
+    bi_slot * s_d2 = resolve(d2);
+    bi_slot * s_d3 = resolve(d3);
+    if (s_codes == 0 || s_scales == 0 || s_x0 == 0 || s_x1 == 0 || s_x2 == 0 || s_x3 == 0
+        || s_d0 == 0 || s_d1 == 0 || s_d2 == 0 || s_d3 == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (rows <= 0 || cols <= 0 || cols % 16 != 0 || rows > 2147483647LL || cols > 2147483647LL) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t groups = cols / 16;
+    if (s_codes->bytes < (bi_size_t) (rows * (cols / 2)) ||
+        s_scales->bytes < (bi_size_t) (rows * groups)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_x0->bytes < (bi_size_t) (cols * 4) || s_x1->bytes < (bi_size_t) (cols * 4) ||
+        s_x2->bytes < (bi_size_t) (cols * 4) || s_x3->bytes < (bi_size_t) (cols * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_d0->bytes < (bi_size_t) (rows * 4) || s_d1->bytes < (bi_size_t) (rows * 4) ||
+        s_d2->bytes < (bi_size_t) (rows * 4) || s_d3->bytes < (bi_size_t) (rows * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int64_t codes_addr = s_codes->address;
+    int64_t scales_addr = s_scales->address;
+    int64_t xa0 = s_x0->address;
+    int64_t xa1 = s_x1->address;
+    int64_t xa2 = s_x2->address;
+    int64_t xa3 = s_x3->address;
+    int64_t ya0 = s_d0->address;
+    int64_t ya1 = s_d1->address;
+    int64_t ya2 = s_d2->address;
+    int64_t ya3 = s_d3->address;
+    if (rows_per < 1) {
+        rows_per = 32;
+    }
+    if (rows_per > 32) {
+        rows_per = 32;               // the shared partial table is 32 rows deep
+    }
+    // The group windows a row needs is 39 for the widest tensor, and a warp count that divides it
+    // wastes no lane: thirteen warps cover 39 exactly, where sixteen idle eighteen of forty-eight. The
+    // shared partial table is sixteen warps deep, so that is the ceiling.
+    int64_t warps = warps_in;
+    if (warps < 1 || warps > 16) {
+        warps = 13;
+    }
+    unsigned threads = (unsigned) (warps * 32);
+    int i_rows = (int) rows;
+    int i_cols = (int) cols;
+    int i_rows_per = (int) rows_per;
+    float ts;
+    memcpy(&ts, &ts_bits, sizeof(float));
+    int64_t tiles = (rows + rows_per - 1) / rows_per;
+    int64_t done = 0;
+    while (done < tiles) {
+        int64_t batch = tiles - done;
+        if (batch > (int64_t) MAX_GRID) {
+            batch = (int64_t) MAX_GRID;
+        }
+        int i_first = (int) (done * rows_per);
+        void * args[] = {&codes_addr, &scales_addr, &xa0, &xa1, &xa2, &xa3,
+                         &ya0, &ya1, &ya2, &ya3, &i_rows, &i_cols, &i_rows_per, &i_first, &ts};
+        int rc = launch(g_kernel_gemv_nv4_k4m, (unsigned) batch, 1, 1, threads, 1, 1, 0,
+                        (void *) stream(), args, 0);
+        if (rc != 0) {
+            return BI_ERR_KERNEL_LAUNCH;
+        }
+        done = done + batch;
+    }
+    return 0;
+}
+
 // Elementwise entry points. One block a wave over `n` values; a layer's norm is 6656 values, so a
 // handful of blocks covers it and the launch costs more than the arithmetic.
 // ------------------------------------------------------------------------------------------------

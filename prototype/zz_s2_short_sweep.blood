@@ -1,0 +1,231 @@
+/// What attention costs at short contexts on the split caches, and whether the card-derived group
+/// counts still beat the counts production runs today when only a few positions are live.
+///
+/// The full-cap sweep chose the counts the split cache derives from the card: 170 groups for a
+/// 262144-position global layer (one wave of `kv_attn_partial`) and 64 groups for the 2048-position
+/// windowed ring (32 positions a group). That sweep measured a full cache at full depth. A served
+/// lane at 64 or 700 positions still runs those counts, so the combine is what this test prices: a
+/// group count larger than the live span leaves groups with one position each and pays the whole
+/// combine for them.
+///
+/// Three policies are timed per depth on the same cache and query: (a) the card-derived count the
+/// split cache uses today, (b) the count production runs in the pre-split engine -- the old
+/// cap-derived 16 and 1 -- and (c) the validated span table's count for that span (16, 32 or 64).
+/// Every row is compared against policy (b) at the same depth, so a wider split is only ever chosen
+/// against a measured difference, and the run ends by asserting the derived count never loses to the
+/// count it replaces.
+///
+/// Timing is five calls after one warm-up, each bracketed by a wait before the clock is read and a
+/// wait after the call, with the median resolved by counting strictly-smaller and strictly-larger
+/// values; the shared read-back and diff work happens outside every timed region. Nothing is
+/// allocated inside a timed region, the caches are filled once through `kv_put`, and a partial for
+/// the widest count is allocated once at 32 * 170 * 130 floats.
+namespace glimmer
+
+test "s2 short-context attention policy sweep" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        let cap: u64 = 262144u64
+        let wcap: u64 = 2048u64
+        let windowed: bool = false
+        let wwindowed: bool = true
+        let max_groups: u64 = 170u64
+        let q_n: u64 = 32u64 * 128u64
+        let cells = cuda.Gpu.alloc(cap * 512u64)?
+        let scales = cuda.Gpu.alloc(cap * 16u64)?
+        let wcells = cuda.Gpu.alloc(wcap * 512u64)?
+        let wscales = cuda.Gpu.alloc(wcap * 16u64)?
+        let q = cuda.Gpu.alloc(q_n * 4u64)?
+        let out = cuda.Gpu.alloc(q_n * 4u64)?
+        let part = cuda.Gpu.alloc(32u64 * max_groups * 130u64 * 4u64)?
+        let kv = cuda.Gpu.alloc(512u64 * 4u64)?
+
+        let pat = blood_inference.zeros(512u64)
+        for i in 0..512u64 { pat[i] = ((i * 7u64 % 37u64).to_f32() - 18.0f32) / 20.0f32 }
+        let qv = blood_inference.zeros(q_n)
+        for i in 0..q_n { qv[i] = ((i * 5u64 % 37u64).to_f32() - 18.0f32) / 500.0f32 }
+        let base_g = blood_inference.zeros(q_n)
+        let base_w = blood_inference.zeros(q_n)
+        let got = blood_inference.zeros(q_n)
+
+        // Depths a served lane actually passes through, and the three policies per depth.
+        let gnpos: [u64; 3] = [64u64, 700u64, 2048u64]
+        let wnpos: [u64; 2] = [64u64, 700u64]
+        let reps: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+        let med: u64 = 0u64
+        let mn: u64 = 0u64
+        let gmed: [u64; 9] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let gmin: [u64; 9] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let ggroups: [u64; 9] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let gdepth: [u64; 9] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let gdmax: [f32; 9] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let gdmean: [f32; 9] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let wmed: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let wmin: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let wgroups: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let wdepth: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let wdmax: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let wdmean: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let failed: Option<cuda.Error> = .None
+        try {
+            cuda.Gpu.upload(kv, pat.view_of())?
+            cuda.Gpu.upload(q, qv.view_of())?
+            for pos in 0..cap { cuda.Gpu.kv_put(cells, scales, kv, pos, cap)? }
+            for pos in 0..wcap { cuda.Gpu.kv_put(wcells, wscales, kv, pos, wcap)? }
+            cuda.Gpu.sync()?
+
+            for ni in 0..3u64 {
+                let npos = gnpos[ni]
+                // Policy (b) first: the count the pre-split engine ran, and every row's baseline.
+                cuda.Gpu.kv_attn(cells, scales, q, part, out, npos, cap, 16u64, windowed)?
+                cuda.Gpu.sync()?
+                cuda.Gpu.download(out, mut base_g.view_of_mut())?
+                for pi in 0..3u64 {
+                    // (a) card-derived 170, (b) the old cap-derived 16, (c) the span table's count.
+                    let g = if pi == 0u64 { 170u64 } else if pi == 1u64 { 16u64 } else if npos <= 128u64 { 16u64 } else if npos < 1024u64 { 32u64 } else { 64u64 }
+                    let row = ni * 3u64 + pi
+                    cuda.Gpu.kv_attn(cells, scales, q, part, out, npos, cap, g, windowed)?
+                    cuda.Gpu.sync()?
+                    for r in 0..5u64 {
+                        cuda.Gpu.sync()?
+                        let t = std.sys.Clock.now()
+                        cuda.Gpu.kv_attn(cells, scales, q, part, out, npos, cap, g, windowed)?
+                        cuda.Gpu.sync()?
+                        reps[r] = std.sys.Clock.now() - t
+                    }
+                    mn = reps[0u64]
+                    for i in 0..5u64 {
+                        let below = 0u64
+                        let above = 0u64
+                        for j in 0..5u64 {
+                            if reps[j] < reps[i] { below = below + 1u64 }
+                            if reps[j] > reps[i] { above = above + 1u64 }
+                        }
+                        if below <= 2u64 {
+                            if above <= 2u64 { med = reps[i] }
+                        }
+                        if reps[i] < mn { mn = reps[i] }
+                    }
+                    gmed[row] = med
+                    gmin[row] = mn
+                    ggroups[row] = g
+                    gdepth[row] = npos
+                    cuda.Gpu.sync()?
+                    cuda.Gpu.download(out, mut got.view_of_mut())?
+                    let dmax = 0.0f32
+                    let dsum: f32 = 0.0f32
+                    for i in 0..q_n {
+                        let d = got[i] - base_g[i]
+                        let a = if d < 0.0f32 { 0.0f32 - d } else { d }
+                        if a > dmax { dmax = a }
+                        dsum = dsum + a
+                    }
+                    gdmax[row] = dmax
+                    gdmean[row] = dsum / q_n.to_f32()
+                }
+            }
+
+            for ni in 0..2u64 {
+                let npos = wnpos[ni]
+                cuda.Gpu.kv_attn(wcells, wscales, q, part, out, npos, wcap, 1u64, wwindowed)?
+                cuda.Gpu.sync()?
+                cuda.Gpu.download(out, mut base_w.view_of_mut())?
+                for pi in 0..3u64 {
+                    let g = if pi == 0u64 { 64u64 } else if pi == 1u64 { 1u64 } else if npos <= 128u64 { 16u64 } else { 32u64 }
+                    let row = ni * 3u64 + pi
+                    cuda.Gpu.kv_attn(wcells, wscales, q, part, out, npos, wcap, g, wwindowed)?
+                    cuda.Gpu.sync()?
+                    for r in 0..5u64 {
+                        cuda.Gpu.sync()?
+                        let t = std.sys.Clock.now()
+                        cuda.Gpu.kv_attn(wcells, wscales, q, part, out, npos, wcap, g, wwindowed)?
+                        cuda.Gpu.sync()?
+                        reps[r] = std.sys.Clock.now() - t
+                    }
+                    mn = reps[0u64]
+                    for i in 0..5u64 {
+                        let below = 0u64
+                        let above = 0u64
+                        for j in 0..5u64 {
+                            if reps[j] < reps[i] { below = below + 1u64 }
+                            if reps[j] > reps[i] { above = above + 1u64 }
+                        }
+                        if below <= 2u64 {
+                            if above <= 2u64 { med = reps[i] }
+                        }
+                        if reps[i] < mn { mn = reps[i] }
+                    }
+                    wmed[row] = med
+                    wmin[row] = mn
+                    wgroups[row] = g
+                    wdepth[row] = npos
+                    cuda.Gpu.sync()?
+                    cuda.Gpu.download(out, mut got.view_of_mut())?
+                    let dmax = 0.0f32
+                    let dsum: f32 = 0.0f32
+                    for i in 0..q_n {
+                        let d = got[i] - base_w[i]
+                        let a = if d < 0.0f32 { 0.0f32 - d } else { d }
+                        if a > dmax { dmax = a }
+                        dsum = dsum + a
+                    }
+                    wdmax[row] = dmax
+                    wdmean[row] = dsum / q_n.to_f32()
+                }
+            }
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+
+        let r_cells = blood_inference.try_release(cells)
+        let r_scales = blood_inference.try_release(scales)
+        let r_wcells = blood_inference.try_release(wcells)
+        let r_wscales = blood_inference.try_release(wscales)
+        let r_q = blood_inference.try_release(q)
+        let r_out = blood_inference.try_release(out)
+        let r_part = blood_inference.try_release(part)
+        let r_kv = blood_inference.try_release(kv)
+        if failed is .Some(reason) { fail reason }
+        if r_cells is .Some(reason) { fail reason }
+        if r_scales is .Some(reason) { fail reason }
+        if r_wcells is .Some(reason) { fail reason }
+        if r_wscales is .Some(reason) { fail reason }
+        if r_q is .Some(reason) { fail reason }
+        if r_out is .Some(reason) { fail reason }
+        if r_part is .Some(reason) { fail reason }
+        if r_kv is .Some(reason) { fail reason }
+
+        for row in 0..9u64 {
+            let d = gdepth[row]
+            let g = ggroups[row]
+            let m = gmed[row]
+            let lo = gmin[row]
+            let dmax = gdmax[row]
+            let dmean = gdmean[row]
+            let policy = if row % 3u64 == 0u64 { "auto" } else if row % 3u64 == 1u64 { "static" } else { "table" }
+            std.sys.Stdio.write_out("ATTN_SHORT_GLOBAL npos=${d} groups=${g} policy=${policy} median_ns=${m} min_ns=${lo} max_abs_diff=${dmax} mean_abs_diff=${dmean} calls=5\n")?
+        }
+        for row in 0..6u64 {
+            let d = wdepth[row]
+            let g = wgroups[row]
+            let m = wmed[row]
+            let lo = wmin[row]
+            let dmax = wdmax[row]
+            let dmean = wdmean[row]
+            let policy = if row % 3u64 == 0u64 { "auto" } else if row % 3u64 == 1u64 { "static" } else { "table" }
+            std.sys.Stdio.write_out("ATTN_SHORT_WINDOW npos=${d} groups=${g} policy=${policy} median_ns=${m} min_ns=${lo} max_abs_diff=${dmax} mean_abs_diff=${dmean} calls=5\n")?
+        }
+
+        // Production now takes the table's count at attend time, capped by the cache's own count, so
+        // the table must win or tie against both the card-derived count and the historical one at every
+        // measured depth. The five percent slack covers the windowed 700-position case, where thirty-two
+        // and sixty-four groups are the same pass within timer noise; the global rows do not need it.
+        for ni in 0..3u64 {
+            assert gmed[ni * 3u64 + 2u64] <= gmed[ni * 3u64]
+            assert gmed[ni * 3u64 + 2u64] <= gmed[ni * 3u64 + 1u64]
+        }
+        for ni in 0..2u64 {
+            assert wmed[ni * 3u64 + 2u64] * 100u64 <= wmed[ni * 3u64] * 105u64
+            assert wmed[ni * 3u64 + 2u64] * 100u64 <= wmed[ni * 3u64 + 1u64] * 105u64
+        }
+    }
+}

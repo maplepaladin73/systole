@@ -1,0 +1,20 @@
+query-v2 test scope=workspace
+glimmer.four lanes at 262144 positions: memory, and the split that decides the cost (depth 0, Direct) native
+  pass cases=1
+  global group 2048 (128 groups, 256 blocks): 5646.472 us at 0.09805204 GB/s
+  window group 256 (8 groups, 16 blocks): 1504.469 us at 0.0028750184 GB/s
+  global group 1024 (256 groups, 512 blocks): 5344.14 us at 0.1035991 GB/s
+  window group 256 (8 groups, 16 blocks): 1505.03 us at 0.0028739467 GB/s
+  global group 512 (512 groups, 1024 blocks): 4325.08 us at 0.12800875 GB/s
+  window group 256 (8 groups, 16 blocks): 1510.059 us at 0.0028643755 GB/s
+  global group 256 (1024 groups, 2048 blocks): 4357.441 us at 0.12705809 GB/s
+  window group 128 (16 groups, 32 blocks): 1156.429 us at 0.003740287 GB/s
+  global group 128 (2048 groups, 4096 blocks): 5561.831 us at 0.09954422 GB/s
+  window group 64 (32 groups, 64 blocks): 991.137 us at 0.0043640547 GB/s
+  a token at 262144, tightest split: 145.0991 ms of layer calls (17 full-span + 51 windowed)
+  a token at 262144, group 2048/256: 172.71794 ms
+  shipped four-lane streams: 7366115328 + 2266497024 bytes
+  shipped: full-span 5654.587 us, windowed 990.045 us, 146.62027 ms a token step at 262144
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

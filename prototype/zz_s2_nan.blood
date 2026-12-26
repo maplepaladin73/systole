@@ -1,0 +1,675 @@
+/// S2 NaN A/B test source — the same bytes in `fourlane-s2-nan-base` and `fourlane-s2-nan-patched`
+/// (reviewer: SHIP_S2_NAN_DESIGN). The only source difference between the two exports is
+/// `prototype/vendor/cuda/shim.c`: the patched shim keeps NaN through the `kv_put` absmax
+/// reductions (`kv_nan_max`, at the warp shuffle and the `red[0..3]` combine) and changes the
+/// `kv_attn_combine` epilogue from `(l > 0.0f) ? (a / l) : 0.0f` to `(l == 0.0f) ? 0.0f : (a / l)`.
+/// The base is an intentional-failure control: tests 2, 3 and 4 assert the patched (NaN-visible)
+/// behaviour and are expected to fail on base at their final assertions — after every observed
+/// value has been printed and every buffer released, so a base log preserves the masked values.
+/// Tests 1, 5 and 6 must pass on both.
+///
+/// FRESH PROCESSES — each test runs in its own `blood test` process (the kernels are NVRTC
+/// compiled there, and the process is the isolation unit):
+///   "S2 NaN: combine zero denominator returns finite zero"        (passes on both)
+///   "S2 NaN: combine NaN denominator propagates"                  (expected failure on base)
+///   "S2 NaN: kv_put key NaN poisons scale and cells"              (expected failure on base)
+///   "S2 NaN: kv_put value NaN poisons scale and accumulator"      (expected failure on base)
+///   "S2 NaN: kv_put finite fingerprint unchanged"                 (passes on both)
+///   "S2 NaN: kv_put infinities bit-identical"                     (passes on both)
+///
+/// Buffer sizes (reviewer amendment A3), with cap = 1 and groups = 1 everywhere:
+///   q     = 32 * 128 * 4      = 16384 bytes (4096 f32)
+///   out   = 32 * 128 * 4      = 16384 bytes (4096 f32)
+///   part  = 32 * 1 * 130 * 4  = 16640 bytes (4160 f32)
+///   cells = cap * 512         =   512 bytes (128 f32 read back)
+///   scales= cap * 16          =    16 bytes (4 f32 read back)
+///   kv    = 512 * 4           =  2048 bytes (512 f32)
+/// Where `kv_attn` is the subject the input `cells` and `scales` are uploaded explicitly; where
+/// `kv_put` is the subject it writes all four scales and all 512 cells, so every one of them is
+/// defined by the kernel under test. `part` and `out` are never host-zeroed: the partial kernel
+/// writes m, l and all 128 accumulators of every (head, group) row even at npos = 0, and the
+/// combine writes all 4096 outputs, so an unwritten element would surface as a wrong value rather
+/// than be masked by a pre-zeroed buffer.
+///
+/// Discipline: observed bits and values are printed before every fixed assertion; results are read
+/// with cuda.Gpu.download; a buffer is released exactly once and the process's last statement is
+/// `cuda.Gpu.shutdown() == 0` (it answers -7 while any handle is live, so zero proves no leak path
+/// — this tree has no registry census). NaN is constructed with std.f32.from_bits(0x7fc00000u32)
+/// (A7) and inspected through `.to_bits()`; `glimmer_kv.quantised` is private and is never
+/// consulted on a NaN value (A6). Cross-export identity (tests 5 and 6) is read from the printed
+/// FNV-1a fingerprints: the same bytes in both files must print the same fingerprint, and each
+/// file additionally pins the exact expected bits so a differing fingerprint has an explanation.
+namespace glimmer
+
+/// A deterministic quiet NaN, built from bits rather than a literal (A7).
+priv fn s2_nan() -> f32 {
+    std.f32.from_bits(0x7fc0_0000u32)
+}
+
+/// True when the bit pattern is a NaN: all exponent bits set and a nonzero mantissa.
+priv fn s2_is_nan_bits(bits: u32) -> bool {
+    (bits & 0x7f80_0000u32) == 0x7f80_0000u32 && (bits & 0x007f_ffffu32) != 0u32
+}
+
+/// The f32's bit pattern as a u64, so it prints as one decimal number.
+priv fn s2_bits(v: f32) -> u64 {
+    v.to_bits().to_u64()
+}
+
+/// A byte as u64 for printing: u8 string interpolation has no precedent in this codebase.
+priv fn s2_byte(b: u8) -> u64 {
+    b.to_u64()
+}
+
+/// A deterministic positive finite value in 1..=61. Positive on purpose: a positive magnitude
+/// keeps cell -127 reachable only through the NaN/Inf cast path, which makes the -127 cell count
+/// an exact oracle (`q >= 0` for every finite input).
+priv fn s2_finite_pos(i: u64) -> f32 {
+    ((i * 37u64 + 5u64) % 61u64).to_f32() + 1.0f32
+}
+
+/// A deterministic signed finite value in -30..=30, for the fingerprint test's richer bit stream.
+priv fn s2_finite_mix(i: u64) -> f32 {
+    ((i * 37u64 + 5u64) % 61u64).to_f32() - 30.0f32
+}
+
+/// FNV-1a (64-bit) over a byte stream. `@overflow(wrap)` because the multiply overflows by design.
+@overflow(wrap)
+priv fn s2_fnv1a(seed: u64, bytes: [u8]) -> u64 {
+    let h: u64 = seed
+    for i in 0..bytes.len() {
+        h = h ^ bytes[i].to_u64()
+        h = h * 1099511628211u64
+    }
+    h
+}
+
+/// The FNV-1a offset basis, as its own named value so the seed reads clearly.
+priv fn s2_fnv_basis() -> u64 {
+    0xcbf2_9ce4_8422_2325u64
+}
+
+/// Appends the raw little-endian bytes of a downloaded buffer read through f32 slots: `download`
+/// copies bytes verbatim, so each f32's bits are four consecutive cell/scale bytes.
+priv fn s2_raw_bytes(words: [f32], mut out: Vec<u8>) -> () {
+    for i in 0..words.len() {
+        let w = words[i].to_bits()
+        out.push((w & 0xffu32).to_u8())
+        out.push(((w >> 8u32) & 0xffu32).to_u8())
+        out.push(((w >> 16u32) & 0xffu32).to_u8())
+        out.push(((w >> 24u32) & 0xffu32).to_u8())
+    }
+}
+
+/// Byte `idx` of the 512 cell bytes, read back through the 128 f32 slots `download` produced.
+priv fn s2_cell_at(cells_f32: [f32], idx: u64) -> u8 {
+    let w = cells_f32[idx / 4u64].to_bits()
+    let r = idx % 4u64
+    let out: u8 = 0u8
+    if r == 0u64 {
+        out = (w & 0xffu32).to_u8()
+    }
+    if r == 1u64 {
+        out = ((w >> 8u32) & 0xffu32).to_u8()
+    }
+    if r == 2u64 {
+        out = ((w >> 16u32) & 0xffu32).to_u8()
+    }
+    if r == 3u64 {
+        out = ((w >> 24u32) & 0xffu32).to_u8()
+    }
+    out
+}
+
+/// How many bytes in `first .. first + count` equal `want` (129 is the byte of cell -127).
+priv fn s2_count_cell(cells_f32: [f32], first: u64, count: u64, want: u8) -> u64 {
+    let n: u64 = 0u64
+    for k in 0..count {
+        if s2_cell_at(cells_f32, first + k) == want {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+/// The smallest raw cell byte in a range.
+priv fn s2_cell_min(cells_f32: [f32], first: u64, count: u64) -> u8 {
+    let m: u8 = 255u8
+    for k in 0..count {
+        let b = s2_cell_at(cells_f32, first + k)
+        if b < m {
+            m = b
+        }
+    }
+    m
+}
+
+/// The largest raw cell byte in a range.
+priv fn s2_cell_max(cells_f32: [f32], first: u64, count: u64) -> u8 {
+    let m: u8 = 0u8
+    for k in 0..count {
+        let b = s2_cell_at(cells_f32, first + k)
+        if b > m {
+            m = b
+        }
+    }
+    m
+}
+
+/// The group absmax the kernel's reduction computes for a finite group: max |v| over 128 values,
+/// the same single-precision comparison, so the result is bit-identical to the kernel's.
+priv fn s2_host_hi(all: [f32], gbase: u64) -> f32 {
+    let hi: f32 = 0.0f32
+    for i in 0..128u64 {
+        let a = all[gbase + i].abs()
+        if a > hi {
+            hi = a
+        }
+    }
+    hi
+}
+
+/// The kernel's quantisation rule reproduced byte for byte on the host, for finite inputs only:
+/// `v * 127.0f / m` (multiply then divide, no fused form), ties away from zero, then the clamp to
+/// -127..127 and the (signed char) cast. Positive magnitudes take the `q >= 0` branch and truncate
+/// `q + 0.5`, which is `floorf(q + 0.5)`; negative magnitudes mirror it and land on the two's
+/// complement byte (129 is -127).
+priv fn s2_host_cell_byte(v: f32, hi: f32) -> u8 {
+    let q: f32 = if hi > 0.0f32 { v * 127.0f32 / hi } else { 0.0f32 }
+    let out: u8 = 0u8
+    if q >= 0.0f32 {
+        let r = (q + 0.5f32).to_i64()
+        let rr = if r > 127i64 { 127i64 } else { r }
+        out = rr.to_u64().to_u8()
+    } else {
+        let r = (-q + 0.5f32).to_i64()
+        let rr = if r > 127i64 { 127i64 } else { r }
+        if rr == 0i64 {
+            out = 0u8
+        } else {
+            out = (256u64 - rr.to_u64()).to_u8()
+        }
+    }
+    out
+}
+
+/// Prints one query head's dimension-0 output bit pattern and its NaN-ness.
+priv fn s2_print_head0(tag: str, h: u64, got: [f32]) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let v = got[h * 128u64]
+    std.sys.Stdio.write_out("S2_NAN ${tag} head=${h} dim0_bits=${s2_bits(v)} nan=${s2_is_nan_bits(v.to_bits())}\n")?
+}
+
+/// Requirement 1 — the combine epilogue with a zero denominator, read through npos = 0. Both
+/// exports must yield exactly +0.0 in all 4096 outputs: with no positions the partial rows carry
+/// l = 0, and the patched epilogue `(l == 0.0f) ? 0.0f` and the base epilogue `(l > 0.0f) ? ... :
+/// 0.0f` both select 0.0f. Passes on both; the run also proves npos = 0 is accepted (the shim
+/// refuses only npos < 0, and only a non-windowed npos > cap).
+test "S2 NaN: combine zero denominator returns finite zero" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cells = cuda.Gpu.alloc(512u64)?
+        let scales = cuda.Gpu.alloc(16u64)?
+        let q = cuda.Gpu.alloc(16_384u64)?
+        let part = cuda.Gpu.alloc(16_640u64)?
+        let out = cuda.Gpu.alloc(16_384u64)?
+
+        // Every scale and cell is set explicitly (A3): all zero here, and a finite q of 0.125.
+        let zero_cells = blood_inference.zeros(128u64)
+        cuda.Gpu.upload(cells, zero_cells)?
+        let four = blood_inference.zeros(4u64)
+        cuda.Gpu.upload(scales, four)?
+        let q_host: Vec<f32> = Vec.with_capacity(4096u64)
+        for _ in 0..4096u64 {
+            q_host.push(0.125f32)
+        }
+        cuda.Gpu.upload(q, q_host)?
+
+        // A3: `part` needs no host-side zeroing at npos = 0 — the partial kernel writes m, l and
+        // all 128 accumulators for every (head, group), so leaving it uninitialised is what lets an
+        // unwritten element show up as a wrong output instead of stale zeros.
+        let accepted: bool = try {
+            cuda.Gpu.kv_attn(cells, scales, q, part, out, 0u64, 1u64, 1u64, false)?
+            true
+        } catch {
+            _ => false
+        }
+        let got = blood_inference.zeros(4096u64)
+        cuda.Gpu.download(out, mut got.view_of_mut())?
+
+        cuda.Gpu.release(cells)?
+        cuda.Gpu.release(scales)?
+        cuda.Gpu.release(q)?
+        cuda.Gpu.release(part)?
+        cuda.Gpu.release(out)?
+        let shutdown_status = cuda.Gpu.shutdown()
+
+        // Print before asserting: the acceptance, the leak proof, and the output bits.
+        std.sys.Stdio.write_out("S2_NAN npos0_accepted=${accepted}\n")?
+        std.sys.Stdio.write_out("S2_NAN shutdown_status=${shutdown_status}\n")?
+        for i in 0..8u64 {
+            std.sys.Stdio.write_out("S2_NAN out_${i}_bits=${s2_bits(got[i])}\n")?
+        }
+        let nan_count: u64 = 0u64
+        let nonzero: u64 = 0u64
+        let minus_zero: u64 = 0u64
+        for i in 0..4096u64 {
+            let b = got[i].to_bits()
+            if s2_is_nan_bits(b) {
+                nan_count = nan_count + 1u64
+            }
+            if b != 0u32 {
+                nonzero = nonzero + 1u64
+            }
+            if b == 0x8000_0000u32 {
+                minus_zero = minus_zero + 1u64
+            }
+        }
+        std.sys.Stdio.write_out("S2_NAN out_nan_count=${nan_count} out_non_plus_zero=${nonzero} out_minus_zero=${minus_zero} out_len=${got.len()}\n")?
+
+        assert shutdown_status == 0i32
+        assert accepted
+        assert nan_count == 0u64
+        assert nonzero == 0u64
+        assert minus_zero == 0u64
+    }
+}
+
+/// Requirement 2 — the combine epilogue sees a NaN denominator. A NaN key scale for KV head 0
+/// makes every score of query heads 0..15 NaN, hence l = NaN in their partial rows; the combine's
+/// `lg <= 0.0f` skip is false for NaN, so the rows fold and the epilogue decides:
+///   patched: `(l == 0.0f)` is false for NaN, so out = a / l = NaN  -> heads 0..15 NaN;
+///   base:    `(l > 0.0f)`  is false for NaN, so out = 0.0f         -> heads 0..15 masked to +0.0.
+/// KV head 1 (query heads 16..31) keeps a finite key scale and zero value scales, so those heads
+/// are exactly +0.0 on both exports. Expected failure on base, after all values are printed.
+test "S2 NaN: combine NaN denominator propagates" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cells = cuda.Gpu.alloc(512u64)?
+        let scales = cuda.Gpu.alloc(16u64)?
+        let q = cuda.Gpu.alloc(16_384u64)?
+        let part = cuda.Gpu.alloc(16_640u64)?
+        let out = cuda.Gpu.alloc(16_384u64)?
+
+        // Explicit scales and cells (A3): zero cells; the KV-head-0 key scale (group 0) is NaN,
+        // the other three scales are finite zero. npos = 1, cap = 1, groups = 1, not windowed.
+        let zero_cells = blood_inference.zeros(128u64)
+        cuda.Gpu.upload(cells, zero_cells)?
+        let four = blood_inference.zeros(4u64)
+        four[0] = s2_nan()
+        cuda.Gpu.upload(scales, four)?
+        let q_host: Vec<f32> = Vec.with_capacity(4096u64)
+        for _ in 0..4096u64 {
+            q_host.push(0.125f32)
+        }
+        cuda.Gpu.upload(q, q_host)?
+
+        cuda.Gpu.kv_attn(cells, scales, q, part, out, 1u64, 1u64, 1u64, false)?
+        let got = blood_inference.zeros(4096u64)
+        cuda.Gpu.download(out, mut got.view_of_mut())?
+        let prt = blood_inference.zeros(4160u64)
+        cuda.Gpu.download(part, mut prt.view_of_mut())?
+
+        cuda.Gpu.release(cells)?
+        cuda.Gpu.release(scales)?
+        cuda.Gpu.release(q)?
+        cuda.Gpu.release(part)?
+        cuda.Gpu.release(out)?
+        let shutdown_status = cuda.Gpu.shutdown()
+
+        std.sys.Stdio.write_out("S2_NAN shutdown_status=${shutdown_status}\n")?
+        // The partial row of query head 0: part[0] = m, part[1] = l, part[2] = accumulator(dim 0).
+        std.sys.Stdio.write_out("S2_NAN part_head0 m_bits=${s2_bits(prt[0])} l_bits=${s2_bits(prt[1])} a0_bits=${s2_bits(prt[2])}\n")?
+        for h in 0..32u64 {
+            s2_print_head0("combine_nan", h, got)?
+        }
+        let nan_count: u64 = 0u64
+        for i in 0..4096u64 {
+            if s2_is_nan_bits(got[i].to_bits()) {
+                nan_count = nan_count + 1u64
+            }
+        }
+        std.sys.Stdio.write_out("S2_NAN out_nan_count=${nan_count}\n")?
+
+        assert shutdown_status == 0i32
+        // Patched: heads 0..15 carry a NaN denominator and propagate it.
+        for h in 0..16u64 {
+            assert s2_is_nan_bits(got[h * 128u64].to_bits())
+        }
+        // Exactly the 16 NaN-key-scale heads are NaN (16 * 128 outputs).
+        assert nan_count == 2048u64
+        // Heads 16..31 keep a finite key scale: finite zero on both exports.
+        for h in 16u64..32u64 {
+            assert got[h * 128u64].to_bits() == 0u32
+        }
+    }
+}
+
+/// Requirement 3 — a NaN key value poisons `kv_put`'s scale and cells. A3/A1: the absmax reduction
+/// is the patched `kv_nan_max`, so in the patched shim the NaN survives the warp shuffle and the
+/// `red[0..3]` combine, the group's scale is NaN, and the `(m > 0.0f)` quantiser gate — the NaN
+/// safety gate, deliberately written so a NaN comparison is false — sends every cell of that group
+/// to 0 before any rounding or cast. In the base shim `fmaxf` drops the NaN, so the group gets a
+/// finite (wrong) scale and the NaN element takes the rounding path to a finite -127 cell.
+/// Expected failure on base, after the scale bits, the cell summary and the head outputs print.
+test "S2 NaN: kv_put key NaN poisons scale and cells" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cells = cuda.Gpu.alloc(512u64)?
+        let scales = cuda.Gpu.alloc(16u64)?
+        let kv = cuda.Gpu.alloc(2048u64)?
+        let q = cuda.Gpu.alloc(16_384u64)?
+        let part = cuda.Gpu.alloc(16_640u64)?
+        let out = cuda.Gpu.alloc(16_384u64)?
+
+        // kv: 512 positive finite values (groups 0/1 keys, 2/3 values), NaN at key index 57
+        // (group 0, channel 57). Positive values keep cell -127 out of every finite element.
+        let kv_host: Vec<f32> = Vec.with_capacity(512u64)
+        for i in 0..512u64 {
+            kv_host.push(s2_finite_pos(i))
+        }
+        kv_host[57] = s2_nan()
+        cuda.Gpu.upload(kv, kv_host)?
+        cuda.Gpu.kv_put(cells, scales, kv, 0u64, 1u64)?
+        let sc = blood_inference.zeros(4u64)
+        cuda.Gpu.download(scales, mut sc.view_of_mut())?
+        let cl = blood_inference.zeros(128u64)
+        cuda.Gpu.download(cells, mut cl.view_of_mut())?
+
+        // Attention over the poisoned cache: the NaN key scale reaches query heads 0..15.
+        let q_host: Vec<f32> = Vec.with_capacity(4096u64)
+        for _ in 0..4096u64 {
+            q_host.push(0.125f32)
+        }
+        cuda.Gpu.upload(q, q_host)?
+        cuda.Gpu.kv_attn(cells, scales, q, part, out, 1u64, 1u64, 1u64, false)?
+        let got = blood_inference.zeros(4096u64)
+        cuda.Gpu.download(out, mut got.view_of_mut())?
+        let prt = blood_inference.zeros(4160u64)
+        cuda.Gpu.download(part, mut prt.view_of_mut())?
+
+        cuda.Gpu.release(cells)?
+        cuda.Gpu.release(scales)?
+        cuda.Gpu.release(kv)?
+        cuda.Gpu.release(q)?
+        cuda.Gpu.release(part)?
+        cuda.Gpu.release(out)?
+        let shutdown_status = cuda.Gpu.shutdown()
+
+        std.sys.Stdio.write_out("S2_NAN shutdown_status=${shutdown_status}\n")?
+        for g in 0..4u64 {
+            std.sys.Stdio.write_out("S2_NAN scale_${g}_bits=${s2_bits(sc[g])} nan=${s2_is_nan_bits(sc[g].to_bits())}\n")?
+        }
+        // Group 0 (the poisoned key group): raw byte min/max, the count of -127 cells (byte 129),
+        // and the count of nonzero cells. Base is expected to show min 129 and count 1.
+        let g0_min = s2_cell_min(cl, 0u64, 128u64)
+        let g0_max = s2_cell_max(cl, 0u64, 128u64)
+        let g0_minus127 = s2_count_cell(cl, 0u64, 128u64, 129u8)
+        let g0_nonzero = 128u64 - s2_count_cell(cl, 0u64, 128u64, 0u8)
+        let all_minus127 = s2_count_cell(cl, 0u64, 512u64, 129u8)
+        std.sys.Stdio.write_out("S2_NAN cells_group0 min_byte=${s2_byte(g0_min)} max_byte=${s2_byte(g0_max)} minus127=${g0_minus127} nonzero=${g0_nonzero}\n")?
+        std.sys.Stdio.write_out("S2_NAN cells_all minus127=${all_minus127} cell0_byte=${s2_byte(s2_cell_at(cl, 0u64))}\n")?
+        std.sys.Stdio.write_out("S2_NAN part_head0 m_bits=${s2_bits(prt[0])} l_bits=${s2_bits(prt[1])} a0_bits=${s2_bits(prt[2])}\n")?
+        for h in 0..32u64 {
+            s2_print_head0("kvput_key_nan", h, got)?
+        }
+
+        assert shutdown_status == 0i32
+        // Patched: the group-0 scale is the NaN the reduction kept.
+        assert s2_is_nan_bits(sc[0].to_bits())
+        // Patched: the (m > 0.0f) gate is false for a NaN absmax, so every group-0 cell is 0.
+        assert s2_cell_at(cl, 0u64) == 0u8
+        assert g0_nonzero == 0u64
+        assert g0_minus127 == 0u64
+        assert all_minus127 == 0u64
+        // Patched: the NaN key scale reaches query heads 0..15 through the attention denominator.
+        for h in 0..16u64 {
+            assert s2_is_nan_bits(got[h * 128u64].to_bits())
+        }
+        // KV head 1's key scale and value scales are finite: heads 16..31 stay finite on both.
+        for h in 16u64..32u64 {
+            assert !s2_is_nan_bits(got[h * 128u64].to_bits())
+        }
+    }
+}
+
+/// Requirement 4 — a NaN VALUE poisons `kv_put`'s value scale and the accumulator. The NaN sits in
+/// value group 2 (index 2 * 128 + 57), so the patched scales[2] is NaN and group 2's cells are all
+/// 0; the key scores are finite, so the partial row's denominator l stays finite and the poison
+/// arrives through the accumulator instead: w = e * NaN(value scale) = NaN, a = NaN, and the
+/// epilogue's `a / l` propagates it. SCOPE (A5): this isolates `kv_put` plus the accumulator, not
+/// the epilogue — with l finite the patched `(l == 0.0f)` and the base `(l > 0.0f)` branches agree,
+/// so the output difference measured here is the NaN surviving quantisation and the accumulation,
+/// not the epilogue rewrite. Expected failure on base, after every value is printed.
+test "S2 NaN: kv_put value NaN poisons scale and accumulator" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cells = cuda.Gpu.alloc(512u64)?
+        let scales = cuda.Gpu.alloc(16u64)?
+        let kv = cuda.Gpu.alloc(2048u64)?
+        let q = cuda.Gpu.alloc(16_384u64)?
+        let part = cuda.Gpu.alloc(16_640u64)?
+        let out = cuda.Gpu.alloc(16_384u64)?
+
+        // kv: 512 positive finite values, NaN at value group 2, channel 57.
+        let kv_host: Vec<f32> = Vec.with_capacity(512u64)
+        for i in 0..512u64 {
+            kv_host.push(s2_finite_pos(i))
+        }
+        kv_host[2u64 * 128u64 + 57u64] = s2_nan()
+        cuda.Gpu.upload(kv, kv_host)?
+        cuda.Gpu.kv_put(cells, scales, kv, 0u64, 1u64)?
+        let sc = blood_inference.zeros(4u64)
+        cuda.Gpu.download(scales, mut sc.view_of_mut())?
+        let cl = blood_inference.zeros(128u64)
+        cuda.Gpu.download(cells, mut cl.view_of_mut())?
+
+        let q_host: Vec<f32> = Vec.with_capacity(4096u64)
+        for _ in 0..4096u64 {
+            q_host.push(0.125f32)
+        }
+        cuda.Gpu.upload(q, q_host)?
+        cuda.Gpu.kv_attn(cells, scales, q, part, out, 1u64, 1u64, 1u64, false)?
+        let got = blood_inference.zeros(4096u64)
+        cuda.Gpu.download(out, mut got.view_of_mut())?
+        let prt = blood_inference.zeros(4160u64)
+        cuda.Gpu.download(part, mut prt.view_of_mut())?
+
+        cuda.Gpu.release(cells)?
+        cuda.Gpu.release(scales)?
+        cuda.Gpu.release(kv)?
+        cuda.Gpu.release(q)?
+        cuda.Gpu.release(part)?
+        cuda.Gpu.release(out)?
+        let shutdown_status = cuda.Gpu.shutdown()
+
+        std.sys.Stdio.write_out("S2_NAN shutdown_status=${shutdown_status}\n")?
+        for g in 0..4u64 {
+            std.sys.Stdio.write_out("S2_NAN scale_${g}_bits=${s2_bits(sc[g])} nan=${s2_is_nan_bits(sc[g].to_bits())}\n")?
+        }
+        // Value group 2: raw byte min/max and the -127 (byte 129) and nonzero counts.
+        let g2_min = s2_cell_min(cl, 256u64, 128u64)
+        let g2_max = s2_cell_max(cl, 256u64, 128u64)
+        let g2_minus127 = s2_count_cell(cl, 256u64, 128u64, 129u8)
+        let g2_nonzero = 128u64 - s2_count_cell(cl, 256u64, 128u64, 0u8)
+        let all_minus127 = s2_count_cell(cl, 0u64, 512u64, 129u8)
+        std.sys.Stdio.write_out("S2_NAN cells_value_group2 min_byte=${s2_byte(g2_min)} max_byte=${s2_byte(g2_max)} minus127=${g2_minus127} nonzero=${g2_nonzero}\n")?
+        std.sys.Stdio.write_out("S2_NAN cells_all minus127=${all_minus127} cell_at_256_byte=${s2_byte(s2_cell_at(cl, 256u64))}\n")?
+        // The partial row of query head 0: l must be finite here (the poison is in a, not l).
+        std.sys.Stdio.write_out("S2_NAN part_head0 m_bits=${s2_bits(prt[0])} l_bits=${s2_bits(prt[1])} l_nan=${s2_is_nan_bits(prt[1].to_bits())} a0_bits=${s2_bits(prt[2])}\n")?
+        for h in 0..32u64 {
+            s2_print_head0("kvput_value_nan", h, got)?
+        }
+
+        assert shutdown_status == 0i32
+        // Patched: the value group's scale is NaN and its cells are all 0.
+        assert s2_is_nan_bits(sc[2].to_bits())
+        assert g2_nonzero == 0u64
+        assert g2_minus127 == 0u64
+        assert all_minus127 == 0u64
+        assert s2_cell_at(cl, 256u64) == 0u8
+        // The denominator is finite (scope A5) and the accumulator carries the NaN.
+        assert !s2_is_nan_bits(prt[1].to_bits())
+        assert s2_is_nan_bits(prt[2].to_bits())
+        // Patched: heads 0..15 propagate through a / l with l finite and a NaN.
+        for h in 0..16u64 {
+            assert s2_is_nan_bits(got[h * 128u64].to_bits())
+        }
+        // Heads 16..31 read the other value group's finite scale: finite on both exports.
+        for h in 16u64..32u64 {
+            assert !s2_is_nan_bits(got[h * 128u64].to_bits())
+        }
+    }
+}
+
+/// Requirement 5 — the finite path is untouched. All-finite deterministic inputs, one `kv_put`,
+/// then FNV-1a over the four scale bit patterns and all 512 cell bytes. The fingerprint must be
+/// identical in the base and patched logs (same test bytes on both sides, and neither patch
+/// touches finite arithmetic: `kv_nan_max` equals `fmaxf` for finite operands and the epilogue is
+/// not reached by `kv_put`). In-file the same equality is pinned by reproducing the kernel's rule
+/// on the host and asserting the device bytes equal it — finite inputs only, so A6's ban on NaN
+/// reference comparison does not apply and `glimmer_kv.quantised` stays unused (it is private).
+/// Passes on both.
+test "S2 NaN: kv_put finite fingerprint unchanged" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cells = cuda.Gpu.alloc(512u64)?
+        let scales = cuda.Gpu.alloc(16u64)?
+        let kv = cuda.Gpu.alloc(2048u64)?
+
+        let kv_host: Vec<f32> = Vec.with_capacity(512u64)
+        for i in 0..512u64 {
+            kv_host.push(s2_finite_mix(i))
+        }
+        cuda.Gpu.upload(kv, kv_host)?
+        cuda.Gpu.kv_put(cells, scales, kv, 0u64, 1u64)?
+        let sc = blood_inference.zeros(4u64)
+        cuda.Gpu.download(scales, mut sc.view_of_mut())?
+        let cl = blood_inference.zeros(128u64)
+        cuda.Gpu.download(cells, mut cl.view_of_mut())?
+
+        cuda.Gpu.release(cells)?
+        cuda.Gpu.release(scales)?
+        cuda.Gpu.release(kv)?
+        let shutdown_status = cuda.Gpu.shutdown()
+
+        // Device byte stream: 16 scale bytes then 512 cell bytes, in group order.
+        let device_stream: Vec<u8> = Vec.with_capacity(528u64)
+        s2_raw_bytes(sc, mut device_stream)
+        s2_raw_bytes(cl, mut device_stream)
+        let device_fp = s2_fnv1a(s2_fnv_basis(), device_stream)
+        // Host stream: the kernel's rule reproduced for finite inputs.
+        let host_stream: Vec<u8> = Vec.with_capacity(528u64)
+        for g in 0..4u64 {
+            let hi = s2_host_hi(kv_host, g * 128u64)
+            let s = hi / 127.0f32
+            let w = s.to_bits()
+            host_stream.push((w & 0xffu32).to_u8())
+            host_stream.push(((w >> 8u32) & 0xffu32).to_u8())
+            host_stream.push(((w >> 16u32) & 0xffu32).to_u8())
+            host_stream.push(((w >> 24u32) & 0xffu32).to_u8())
+        }
+        for g in 0..4u64 {
+            let hi = s2_host_hi(kv_host, g * 128u64)
+            for t in 0..128u64 {
+                host_stream.push(s2_host_cell_byte(kv_host[g * 128u64 + t], hi))
+            }
+        }
+        let host_fp = s2_fnv1a(s2_fnv_basis(), host_stream)
+
+        std.sys.Stdio.write_out("S2_NAN shutdown_status=${shutdown_status}\n")?
+        std.sys.Stdio.write_out("S2_NAN finite_fingerprint device=${device_fp} host=${host_fp} stream_len=${device_stream.len()}\n")?
+        for g in 0..4u64 {
+            let hi = s2_host_hi(kv_host, g * 128u64)
+            let s = hi / 127.0f32
+            std.sys.Stdio.write_out("S2_NAN finite_scale_${g} device_bits=${s2_bits(sc[g])} host_bits=${s2_bits(s)} hi_bits=${s2_bits(hi)}\n")?
+        }
+        for i in 0..8u64 {
+            std.sys.Stdio.write_out("S2_NAN finite_cell_${i} device_byte=${s2_byte(s2_cell_at(cl, i))} host_byte=${s2_byte(host_stream[16u64 + i])}\n")?
+        }
+
+        assert shutdown_status == 0i32
+        assert device_stream.len() == 528u64
+        for g in 0..4u64 {
+            let hi = s2_host_hi(kv_host, g * 128u64)
+            let s = hi / 127.0f32
+            assert sc[g].to_bits() == s.to_bits()
+        }
+        assert device_fp == host_fp
+        assert device_fp != 0u64
+    }
+}
+
+/// Requirement 6 — infinities are bit-identical, at the `kv_put` level only (A4: no attention
+/// comparison for Inf, because Inf scores reach the combine's exp/denominator where the two
+/// epilogues legitimately differ). Two cases, +Inf and -Inf at key channel 57: the absmax
+/// reduction sees |Inf| = +Inf in both base and patched shims (`fmaxf` and `kv_nan_max` agree on
+/// infinities), so the group scale is +Inf, every finite element quantises to 0 (finite / Inf is a
+/// signed zero) and the infinite element takes the NaN cast path to byte 129 (-127). The two cases
+/// are therefore bit-identical to each other; the in-file assert pins that, and the printed
+/// fingerprints must also match across the base and patched logs. Passes on both.
+test "S2 NaN: kv_put infinities bit-identical" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cells = cuda.Gpu.alloc(512u64)?
+        let scales = cuda.Gpu.alloc(16u64)?
+        let kv = cuda.Gpu.alloc(2048u64)?
+
+        let kv_host: Vec<f32> = Vec.with_capacity(512u64)
+        for i in 0..512u64 {
+            kv_host.push(s2_finite_pos(i))
+        }
+
+        // Case A: +Inf at key channel 57.
+        kv_host[57] = std.f32.from_bits(0x7f80_0000u32)
+        cuda.Gpu.upload(kv, kv_host)?
+        cuda.Gpu.kv_put(cells, scales, kv, 0u64, 1u64)?
+        let sca = blood_inference.zeros(4u64)
+        cuda.Gpu.download(scales, mut sca.view_of_mut())?
+        let cla = blood_inference.zeros(128u64)
+        cuda.Gpu.download(cells, mut cla.view_of_mut())?
+
+        // Case B: -Inf at key channel 57.
+        kv_host[57] = std.f32.from_bits(0xff80_0000u32)
+        cuda.Gpu.upload(kv, kv_host)?
+        cuda.Gpu.kv_put(cells, scales, kv, 0u64, 1u64)?
+        let scb = blood_inference.zeros(4u64)
+        cuda.Gpu.download(scales, mut scb.view_of_mut())?
+        let clb = blood_inference.zeros(128u64)
+        cuda.Gpu.download(cells, mut clb.view_of_mut())?
+
+        cuda.Gpu.release(cells)?
+        cuda.Gpu.release(scales)?
+        cuda.Gpu.release(kv)?
+        let shutdown_status = cuda.Gpu.shutdown()
+
+        let stream_a: Vec<u8> = Vec.with_capacity(528u64)
+        s2_raw_bytes(sca, mut stream_a)
+        s2_raw_bytes(cla, mut stream_a)
+        let fp_a = s2_fnv1a(s2_fnv_basis(), stream_a)
+        let stream_b: Vec<u8> = Vec.with_capacity(528u64)
+        s2_raw_bytes(scb, mut stream_b)
+        s2_raw_bytes(clb, mut stream_b)
+        let fp_b = s2_fnv1a(s2_fnv_basis(), stream_b)
+
+        std.sys.Stdio.write_out("S2_NAN shutdown_status=${shutdown_status}\n")?
+        for g in 0..4u64 {
+            std.sys.Stdio.write_out("S2_NAN inf_scale_${g} plus_bits=${s2_bits(sca[g])} minus_bits=${s2_bits(scb[g])}\n")?
+        }
+        let a57 = s2_cell_at(cla, 57u64)
+        let b57 = s2_cell_at(clb, 57u64)
+        let a_minus127 = s2_count_cell(cla, 0u64, 128u64, 129u8)
+        let b_minus127 = s2_count_cell(clb, 0u64, 128u64, 129u8)
+        let a_nonzero = 128u64 - s2_count_cell(cla, 0u64, 128u64, 0u8)
+        let b_nonzero = 128u64 - s2_count_cell(clb, 0u64, 128u64, 0u8)
+        std.sys.Stdio.write_out("S2_NAN inf_cells plus57_byte=${s2_byte(a57)} minus57_byte=${s2_byte(b57)} plus_minus127=${a_minus127} minus_minus127=${b_minus127} plus_nonzero=${a_nonzero} minus_nonzero=${b_nonzero}\n")?
+        std.sys.Stdio.write_out("S2_NAN inf_fingerprint plus=${fp_a} minus=${fp_b} stream_len=${stream_a.len()}\n")?
+
+        assert shutdown_status == 0i32
+        // Both cases: group 0's scale is +Inf and only its infinite element is a -127 cell.
+        assert sca[0].to_bits() == 0x7f80_0000u32
+        assert scb[0].to_bits() == 0x7f80_0000u32
+        assert a57 == 129u8
+        assert b57 == 129u8
+        assert a_minus127 == 1u64
+        assert b_minus127 == 1u64
+        assert a_nonzero == 1u64
+        assert b_nonzero == 1u64
+        // +Inf and -Inf agree on every scale and cell byte; the two fingerprints are equal, and the
+        // same bytes print the same fingerprint in the base and patched logs.
+        assert fp_a == fp_b
+    }
+}

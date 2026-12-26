@@ -1,0 +1,260 @@
+/// Four lanes at 262144 positions: memory, and the split that decides what a layer costs.
+///
+/// The split is `cap / group` groups of positions, two blocks a group (one a KV head), so a group size of
+/// 16384 gives 16 groups and 32 blocks on a card with 170 SMs, and a full-context layer there runs at
+/// 10 GB/s: five sixths of the card idle, each block walking 16384 positions one at a time. The group
+/// size is a per-cache knob -- `kv_new_ranged_split` takes one for the global layers and one for the
+/// windowed layers, and they want different answers, because a windowed layer reads 2048 positions
+/// (2.1 MB) and does not need 128 blocks to do it.
+namespace glimmer
+
+/// A lane's starting residual: deterministic, and different for each lane.
+priv fn lane_seed(lane: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(EMBED)
+    for i in 0..EMBED {
+        let k = (i * 37u64 + lane * 1013u64 + 7u64) % 251u64
+        v.push(k.to_f32() / 251.0f32 - 0.5f32)
+    }
+    v
+}
+
+test "four lanes at 262144 positions: memory, and the split that decides the cost" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let cap = 262144u64
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        p.close()?
+
+        let x0 = lane_seed(0u64)
+        let x1 = lane_seed(1u64)
+        let x2 = lane_seed(2u64)
+        let x3 = lane_seed(3u64)
+        let pos = cap - 1u64
+        let step = 2u64
+        // a global layer and a windowed one: the two attention shapes a token crosses, and the two shapes
+        // that want different group sizes
+        let lg = 19u64
+        let lw = 18u64
+
+        // (group for the global layers, group for the windowed layers); 16384 is today's single knob
+        let ggs: [u64; 5] = [2048u64, 1024u64, 512u64, 256u64, 128u64]
+        let gws: [u64; 5] = [256u64, 256u64, 256u64, 128u64, 64u64]
+        let global_ms: Vec<f32> = Vec.with_capacity(5u64)
+        let window_ms: Vec<f32> = Vec.with_capacity(5u64)
+        for ci in 0..5u64 {
+            let gg = ggs[ci]
+            let gw = gws[ci]
+            let kv0 = kv_new_ranged_split(4u64, cap, KV_RING, gg, gw, 0u64, N_LAYER) catch {
+                failure => { fail failure }
+            }
+            let kv1 = kv_new_ranged_split(4u64, cap, KV_RING, gg, gw, CORE_START, CORE_END) catch {
+                failure => { fail failure }
+            }
+            cuda.Gpu.upload(r0.resid, x0.view_of())?
+            cuda.Gpu.upload(r1.resid, x1.view_of())?
+            cuda.Gpu.upload(r2.resid, x2.view_of())?
+            cuda.Gpu.upload(r3.resid, x3.view_of())?
+            // warm, so the timed call is not paying for kernel load or a first touch
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, pos, pos, pos, pos, kv0, kv0, kv0, kv0, w,
+                step, true)?
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lw, pos, pos, pos, pos, kv0, kv0, kv0, kv0, w,
+                step, true)?
+            cuda.Gpu.sync()?
+
+            let t_g = std.sys.Clock.now()
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, pos, pos, pos, pos, kv0, kv0, kv0, kv0, w,
+                step, true)?
+            cuda.Gpu.sync()?
+            let us_g = (std.sys.Clock.now() - t_g).to_f32() / 1.0e3f32
+
+            let t_w = std.sys.Clock.now()
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lw, pos, pos, pos, pos, kv0, kv0, kv0, kv0, w,
+                step, true)?
+            cuda.Gpu.sync()?
+            let us_w = (std.sys.Clock.now() - t_w).to_f32() / 1.0e3f32
+
+            global_ms.push(us_g)
+            window_ms.push(us_w)
+            // the bytes each shape has to read: 528 a position a layer, four lanes
+            let read_g = 4.0f32 * cap.to_f32() * 528.0f32
+            let read_w = 4.0f32 * KV_RING.to_f32() * 528.0f32
+            std.sys.Stdio.write_out("  global group ${gg} (${cap / gg} groups, ${(cap / gg) * 2u64} blocks): ${us_g} us at ${read_g / (us_g * 1.0e6f32)} GB/s\n") catch { _ => () }
+            std.sys.Stdio.write_out("  window group ${gw} (${KV_RING / gw} groups, ${(KV_RING / gw) * 2u64} blocks): ${us_w} us at ${read_w / (us_w * 1.0e6f32)} GB/s\n") catch { _ => () }
+            kv_free(kv0)
+            kv_free(kv1)
+        }
+
+        // What one token crosses at full context: the core is sixteen layers each wearing its own adapter, so
+        // a token is 68 layer calls -- 34 in pass 0, 16 in the core, 18 in the coda -- of which 13 + 4 = 17
+        // attend the whole span and 26 + 12 + 13 = 51 read a 2048 window.
+        let best_g = global_ms[4u64]
+        let best_w = window_ms[4u64]
+        let per_token = 17.0f32 * best_g + 51.0f32 * best_w
+        std.sys.Stdio.write_out("  a token at 262144, tightest split: ${per_token / 1000.0f32} ms of layer calls (17 full-span + 51 windowed)\n") catch { _ => () }
+        // and the same split at the widest groups, which is what the engine ships today
+        let today = 17.0f32 * global_ms[0u64] + 51.0f32 * window_ms[0u64]
+        std.sys.Stdio.write_out("  a token at 262144, group 2048/256: ${today / 1000.0f32} ms\n") catch { _ => () }
+
+        // The constructor the four-lane path ships with, exercised the same way: this is the number a
+        // served four-lane step will have, so it is measured rather than derived from the sweep.
+        let (s0, s1) = kv_new_four_lane(cap) catch { failure => { fail failure } }
+        let ship0 = kv_bytes(s0)
+        let ship1 = kv_bytes(s1)
+        cuda.Gpu.upload(r0.resid, x0.view_of())?
+        cuda.Gpu.upload(r1.resid, x1.view_of())?
+        cuda.Gpu.upload(r2.resid, x2.view_of())?
+        cuda.Gpu.upload(r3.resid, x3.view_of())?
+        layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, pos, pos, pos, pos, s0, s0, s0, s0, w, step,
+            true)?
+        layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lw, pos, pos, pos, pos, s0, s0, s0, s0, w, step,
+            true)?
+        cuda.Gpu.sync()?
+        let t_sg = std.sys.Clock.now()
+        layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, pos, pos, pos, pos, s0, s0, s0, s0, w, step,
+            true)?
+        cuda.Gpu.sync()?
+        let us_sg = (std.sys.Clock.now() - t_sg).to_f32() / 1.0e3f32
+        let t_sw = std.sys.Clock.now()
+        layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lw, pos, pos, pos, pos, s0, s0, s0, s0, w, step,
+            true)?
+        cuda.Gpu.sync()?
+        let us_sw = (std.sys.Clock.now() - t_sw).to_f32() / 1.0e3f32
+        std.sys.Stdio.write_out("  shipped four-lane streams: ${ship0} + ${ship1} bytes\n") catch { _ => () }
+        std.sys.Stdio.write_out("  shipped: full-span ${us_sg} us, windowed ${us_sw} us, ${(17.0f32 * us_sg + 51.0f32 * us_sw) / 1000.0f32} ms a token step at 262144\n") catch { _ => () }
+
+        // Does the full-span layer scale with the span? If its time halves when the positions halve
+        // it is reading cells at the card's rate and the passes over them cannot be restructured for
+        // anything; if it does not, an instruction or a latency is still in the way. The groups stay
+        // whatever `cap` chose, so each group reads a shorter run of positions.
+        let spans = [262144u64, 131072u64, 65536u64, 32768u64]
+        for si in 0..4u64 {
+            let sspan = spans[si]
+            let at = sspan - 1u64
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, at, at, at, at, s0, s0, s0, s0, w,
+                step, true)?
+            cuda.Gpu.sync()?
+            let t_ss = std.sys.Clock.now()
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, at, at, at, at, s0, s0, s0, s0, w,
+                step, true)?
+            cuda.Gpu.sync()?
+            let us_ss = (std.sys.Clock.now() - t_ss).to_f32() / 1.0e3f32
+            let gbs = (sspan.to_f32() * 512.0f32 * 4.0f32) / (us_ss * 1000.0f32)
+            std.sys.Stdio.write_out("  span ${sspan}: ${us_ss} us, ${gbs} GB/s of cells for four lanes\n") catch { _ => () }
+        }
+        kv_free(s0)
+        kv_free(s1)
+
+        res_free(r0)
+        res_free(r1)
+        res_free(r2)
+        res_free(r3)
+    }
+}
+
+test "one token step at 262144, four lanes, timed whole" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let cap = 262144u64
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+
+        let (s0, s1) = kv_new_four_lane(cap) catch { failure => { p.close()?; fail failure } }
+        let t0: [u32; 1] = [954u32]
+        let t1: [u32; 1] = [13796u32]
+        let t2: [u32; 1] = [323u32]
+        let t3: [u32; 1] = [373u32]
+        let at = cap - 1u64
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+        let ph: Vec<f32> = Vec.with_capacity(8u64)
+
+        // A warm-up pass first: it compiles the shim, touches every buffer, and writes each layer's cell
+        // at this position, so the timed pass is a pass over a cache that is not uninitialised memory.
+        let _warm = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+            at, at, at, at, s0, s1, w, lctx, false,
+            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        let t_start = std.sys.Clock.now()
+        let _got = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+            at, at, at, at, s0, s1, w, lctx, true,
+            mut sink, mut ph) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let us = (std.sys.Clock.now() - t_start).to_f32() / 1.0e3f32
+        std.sys.Stdio.write_out("  one token step, four lanes at 262144: ${us} us\n") catch { _ => () }
+        std.sys.Stdio.write_out("  so ${1000000.0f32 / us} steps a second, ${4000000.0f32 / us} tokens across the four lanes\n") catch { _ => () }
+        for i in 0..ph.len() {
+            std.sys.Stdio.write_out("  phase ${i}: ${ph[i]} ms\n") catch { _ => () }
+        }
+
+        // Prefill, the other half of the benchmark: eight new positions handed to the same call, so each
+        // of the 68 layer calls attends a span that grows by one. At full context that is the price of
+        // putting one more position into a cache that is already 262144 deep.
+        let q0: [u32; 8] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32, 954u32]
+        let q1: [u32; 8] = [13796u32, 954u32, 7963u32, 323u32, 11698u32, 373u32, 954u32, 6996u32]
+        let q2: [u32; 8] = [323u32, 13796u32, 373u32, 954u32, 7963u32, 6996u32, 13796u32, 954u32]
+        let q3: [u32; 8] = [373u32, 323u32, 11698u32, 13796u32, 954u32, 6996u32, 373u32, 13796u32]
+        let at8 = cap - 8u64
+        let _pwarm = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, q0, q1, q2, q3,
+            at8, at8, at8, at8, s0, s1, w, lctx, false,
+            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let t_pre = std.sys.Clock.now()
+        let _pgot = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, q0, q1, q2, q3,
+            at8, at8, at8, at8, s0, s1, w, lctx, false,
+            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let us8 = (std.sys.Clock.now() - t_pre).to_f32() / 1.0e3f32
+        std.sys.Stdio.write_out("  prefill eight positions at 262144, four lanes: ${us8} us, ${us8 / 8.0f32} us a position\n") catch { _ => () }
+        // A position costs more the later it comes, since the full-span layers attend up to it, so the
+        // whole-cache figure is the last position is one end and half of it the other.
+        std.sys.Stdio.write_out("  so a prefill of 8 positions runs at ${32000000.0f32 / us8} tokens a second\n") catch { _ => () }
+        std.sys.Stdio.write_out("  and filling 262144 this way is ${(us8 / 8.0f32) * 259692.0f32 / 3600000000.0f32} hours worst case, ${(us8 / 8.0f32) * 259692.0f32 / 7200000000.0f32} with the average position at half the span\n") catch { _ => () }
+
+        res_free(r0)
+        res_free(r1)
+        res_free(r2)
+        res_free(r3)
+        kv_free(s0)
+        kv_free(s1)
+        p.close()?
+    }
+}

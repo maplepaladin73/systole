@@ -1,0 +1,10 @@
+query-v2 test scope=local
+glimmer.four lanes at 262144 positions: memory, one layer, and its cost (depth 0, Direct) native
+  pass cases=1
+  four lanes at 262144: pass0+coda 7366115328 core 2266497024 bytes
+  per lane: 1841528832 + 566624256
+  layer 19 at 262143: four lanes 53021.65 us, four single lanes 53639.832 us, 1.011659x
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+exit=0
