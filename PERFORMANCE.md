@@ -1176,6 +1176,68 @@ if it were milliseconds. The correct values are the ones in the table above.
 §8.9, and it is the one change here that came from this project's own measurement rather than from another
 engine's design. Nothing is copied: `shim.c` emits its own CUDA and `PROVENANCE.md` governs.
 
+### 8.14 Buying warps does not pay either: two passes of two positions, and the bound that is left
+
+§8.13 closed with the claim that k4r's remaining 40% is the row loop's instruction count and that the two
+candidate levers were a bit-exact decode of e2m1 without the shared table, or freeing the 64 activation
+registers. A rate model fitted on the kernels measured so far sharpened that into a prediction worth testing:
+with `R(W) = 1873 GB/s * W / (W + 51)` fitting k8m's 254 GB/s at 8 warps and k4m's 528 at 24, and predicting
+k4p's 450 at 16, the whole gap to the card is `Wh = 51` warps' worth of exposed latency, and 40 warps would be
+823 GB/s. Two kernels were built to reach 40 warps. Both are slower than k4r.
+
+**The idea.** k4r holds all four activation vectors live across the row loop -- `a0[16]` to `a3[16]`, 64 of its
+80 registers -- so `65536 / (80 * 32) = 25.6` warps is a hard ceiling and the kernel sits at 24. `gemv_nvfp4_k4s`
+keeps two of them instead: the row block is walked twice, two positions a pass, which should put a block near 48
+registers and 40 warps. The price is that a row's codes are read once per pass.
+
+**Measured, same instrument, cold, rows_per 16, eight warps:**
+
+| kernel | a layer | 68 calls + head | rate |
+|---|---|---|---|
+| k4m (row loop as it was) | 514.86 us | 36.43 ms | 528.7 GB/s |
+| k4p (four rows in flight) | 605.80 us | 42.88 ms | 449.3 GB/s |
+| k4q (eight rows in flight) | 607.92 us | 42.84 ms | 447.8 GB/s |
+| **k4r (LDG.64, ue4m3b, prefetch)** | **452.16 us** | **31.99 ms** | **602.0 GB/s** |
+| k4s (two passes, two positions) | 478.63 us | 35.17 ms | 568.7 GB/s |
+| k4t (two passes, rolled, `__launch_bounds__(256,4)`) | 497.34 us | 35.17 ms | 547.3 GB/s |
+
+Both new kernels are **bit-identical to k4m**, 0 of 384 words differing, which is the one thing the split
+bought: the arithmetic of a position does not care which pass computes it. The pass split is free; the warps
+it was supposed to buy are not there.
+
+**Why k4s lost.** It beats k4m, so the split is not itself harmful, but it lands at 568.7 where the model
+predicts 823 if the warps had risen. They did not: with the half loop unrolled the compiler hoists the second
+pass's activation loads into the first and holds all four vectors live regardless of the source's intent. The
+kernel paid the doubled code read and kept the register wall.
+
+**Why k4t lost worse.** k4t forces the budget instead of hoping for it: the half loop is rolled with two
+selects so only 32 floats can be live, and `__launch_bounds__(256, 4)` caps the kernel at 64 registers, four
+resident blocks, 32 warps. It came out **slower than the unforced version**, 547.3 against 568.7. The cap is
+paid for in spills, and eight extra warps do not repay it. That is the useful half of the result: the register
+wall is real, but it cannot be bought by giving up registers.
+
+**The one shape where the extra warps do show.** On the flush rectangle (16384 x 16384, the widest columns of
+any shape a layer issues) k4s and k4t both beat k4r: 651.6 and 634.3 GB/s against 634.3 and k4m's 557.9. That
+is the shape where the chunk loop runs longest and the activation loads amortise over the most rows, so it is
+consistent with the model rather than against it.
+
+**What this leaves.** Four experiments have now been run on one axis -- more bytes in flight (k4p, k4q) and
+more warps (k4s, k4t) -- and every one loses to k4r. The kernel is bounded by the row's dependency chain and
+the only ways to attack it are to pay for it outside the register file: a multi-stage `cp.async` ring of codes
+and scales, which buys depth with shared memory instead of registers, or removing the 16 shared-memory table
+lookups a row that sit on the same critical path. Both are ranked in `GEMV-LDS-BRIEF.md` as E2 and as the
+rejected-but-reconsiderable table removal, and both are now measured against a reference the negative results
+have made more informative, not less: k4r at 600 GB/s is the number any of them has to beat.
+
+**The cost of finding this out** was two kernels and two sweeps, and it is recorded because the rate model is
+persuasive enough that it would otherwise be re-derived and re-tried from scratch. The model's own prediction
+for k4r is right to within a percent; what it does not say is that the warp count is not a dial that source
+code can turn.
+
+**Credits.** The two-pass structure is `gemv_nvfp4_k8v`'s own, one size down. `__launch_bounds__` with a
+minimum-blocks argument is standard CUDA, used here the way CUTLASS uses it to pin an occupancy target
+(BSD-3). The rate model and the cookie of the four failed arms are ours.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and

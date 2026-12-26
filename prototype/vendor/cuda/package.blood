@@ -44,6 +44,8 @@ Package {
             "bi_gemv_nvfp4_k4p",
             "bi_gemv_nvfp4_k4q",
             "bi_gemv_nvfp4_k4r",
+            "bi_gemv_nvfp4_k4s",
+            "bi_gemv_nvfp4_k4t",
             "bi_gemv_nvfp4_k8m",
             "bi_gemv_nvfp4_k8v",
             "bi_elem_norm",
