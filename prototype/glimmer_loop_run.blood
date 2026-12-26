@@ -208,6 +208,36 @@ pub fn run_zeroed(
     RunW { entry: entry, mixers: mixers, projs: projs, gates: w.gates.clone(), amp: w.amp }
 }
 
+
+/// Every projection of one core step, against numbers computed in Python from the same checkpoint.
+///
+/// The kernel test only ever exercised a 4096-row projection, and the whole-layer comparison cannot say which
+/// of the seven is wrong, so each one is checked here with its own input.
+test "all seven projections of core step 0 match the numbers from Python" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let gk = golden_open("tools/loop_ckpt")?
+        let slots = golden_open("tools/loop_ckpt_slots")?
+        let lctx = loop_dev(true)?
+        let w = loop_run_load(gk, lctx, 1.0f32)?
+        for slot in 0..N_TARGET {
+            let k = target_in(slot)
+            let out = target_out(slot)
+            let name_x = "slot${slot}_x"
+            let name_d = "slot${slot}_delta"
+            let x = golden_flat(slots, name_x, k)?
+            let want = golden_flat(slots, name_d, out)?
+            let mine = loop_lora(x.view_of(), run_proj(w, 0u64, slot), run_gate(w, 0u64, slot), LOOP_LORA_SCALE, lctx)?
+            let worst: f32 = 0.0f32
+            for i in 0..out {
+                let d = (mine[i] - want[i]).abs()
+                if d > worst { worst = d }
+            }
+            std.sys.Stdio.write_out("  slot ${slot} ${target_name(slot)}: worst |d| ${worst} over ${out} rows\n")?
+            assert worst < 1.0e-4f32
+        }
+    }
+}
+
 test "the checkpoint dump loads into the served adapter shape, and table 0 matches the vector" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let opens: Option<Golden> = try {

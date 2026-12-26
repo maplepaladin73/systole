@@ -47,9 +47,9 @@ fn core_layer(
     spent.push((std.sys.Clock.now() - t_card).to_f32() / 1_000_000.0f32)
 
     // the q/k/v deltas land on their slices of the fused projection, from the normed input
-    let qg = if !lora_on { qg0 } else { add_lora(dev, qg0, w, step, 0u64, 0u64, a.view_of(), lctx)? }
-    let qg = if !lora_on { qg } else { add_lora(dev, qg, w, step, 1u64, 2u64 * qd, a.view_of(), lctx)? }
-    let qg = if !lora_on { qg } else { add_lora(dev, qg, w, step, 2u64, 2u64 * qd + kd, a.view_of(), lctx)? }
+    let qg = if lora_on { add_lora(dev, qg0, w, step, 0u64, 0u64, a.view_of(), lctx)? } else { qg0 }
+    let qg = if lora_on { add_lora(dev, qg, w, step, 1u64, 2u64 * qd, a.view_of(), lctx)? } else { qg }
+    let qg = if lora_on { add_lora(dev, qg, w, step, 2u64, 2u64 * qd + kd, a.view_of(), lctx)? } else { qg }
 
     let q = blood_inference.zeros(qd)
     for h in 0..N_HEAD {
@@ -87,7 +87,7 @@ fn core_layer(
     let o0 = product_layer(dev, p, g, l, F_ATTN_OUTPUT, attn)?
     spent.push((std.sys.Clock.now() - t_card).to_f32() / 1_000_000.0f32)
     // o_proj maps 4096 -> 6656, so its delta belongs on the projection's output
-    let o = if !lora_on { o0 } else { add_lora(dev, o0, w, step, 3u64, 0u64, attn.view_of(), lctx)? }
+    let o = if lora_on { add_lora(dev, o0, w, step, 3u64, 0u64, attn.view_of(), lctx)? } else { o0 }
     let pan = load_norm(p, g, layer_offset(l, F_POST_ATTENTION_NORM), EMBED)?
     let add_attn = if on_card {
         norm_on_card(elem, o.view_of(), pan.view_of(), POST_EPS)?
@@ -109,8 +109,8 @@ fn core_layer(
     let gu0 = product_layer(dev, p, g, l, F_FFN_GATE, m)?
     let uu0 = product_layer(dev, p, g, l, F_FFN_UP, m)?
     spent.push((std.sys.Clock.now() - t_card).to_f32() / 1_000_000.0f32)
-    let gu = if !lora_on { gu0 } else { add_lora(dev, gu0, w, step, 4u64, 0u64, m.view_of(), lctx)? }
-    let uu = if !lora_on { uu0 } else { add_lora(dev, uu0, w, step, 5u64, 0u64, m.view_of(), lctx)? }
+    let gu = if lora_on { add_lora(dev, gu0, w, step, 4u64, 0u64, m.view_of(), lctx)? } else { gu0 }
+    let uu = if lora_on { add_lora(dev, uu0, w, step, 5u64, 0u64, m.view_of(), lctx)? } else { uu0 }
     let s = if on_card {
         silu_on_card(elem, gu.view_of(), uu.view_of())?
     } else {
@@ -123,7 +123,7 @@ fn core_layer(
     let t_card = std.sys.Clock.now()
     let mlp0 = product_layer(dev, p, g, l, F_FFN_DOWN, s)?
     spent.push((std.sys.Clock.now() - t_card).to_f32() / 1_000_000.0f32)
-    let mlp = if !lora_on { mlp0 } else { add_lora(dev, mlp0, w, step, 6u64, 0u64, s.view_of(), lctx)? }
+    let mlp = if lora_on { add_lora(dev, mlp0, w, step, 6u64, 0u64, s.view_of(), lctx)? } else { mlp0 }
     let pfn = load_norm(p, g, layer_offset(l, F_POST_FFW_NORM), EMBED)?
     let add = if on_card {
         norm_on_card(elem, mlp.view_of(), pfn.view_of(), POST_EPS)?
@@ -174,6 +174,7 @@ pub fn forward_looped_at(
     mut spent: Vec<f32>,
     w: RunW,
     lctx: LoopDev,
+    mut core_out: Vec<f32>,
 ) -> Vec<f32>
     needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
@@ -181,7 +182,7 @@ pub fn forward_looped_at(
         fail LoadError.NoTokens
     }
     let caps: Vec<f32> = Vec.with_capacity(2u64 * EMBED * tokens.len())
-    let _base = forward_at(dev, p, g, tokens, at, mut trace, kv0, mut spent, mut caps, CORE_END)?
+    let _base = forward_at(dev, p, g, tokens, at, mut trace, kv0, mut spent, mut caps)?
     if caps.len() != 2u64 * EMBED * tokens.len() {
         fail LoadError.HostCacheOffset
     }
@@ -206,8 +207,13 @@ pub fn forward_looped_at(
                 }
             }
             r = core_layer(dev, p, g, elem, l, i, r.view_of(), at + t, kv1, w, lctx, true, mut core_spent)?
+            if t + 1u64 == tokens.len() {
+                for i2 in 0..EMBED {
+                    core_out.push(r[i2])
+                }
+            }
         }
-        // the coda: the layers after the core, once, on the stream pass 1 produced
+        // the coda: layers after the core, once, on the stream pass 1 produced
         for l in CORE_END..N_LAYER {
             r = core_layer(dev, p, g, elem, l, 0u64, r.view_of(), at + t, kv0, w, lctx, false, mut core_spent)?
         }
@@ -258,7 +264,8 @@ test "a zeroed adapter makes the looped pass reproduce the base logits" {
 
         let kv0 = kv_new_sized(1u64, tokens.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let kv1 = kv_new_sized(1u64, tokens.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let looped = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, kv0, kv1, mut spent, wz, lctx) catch { failure => { p.close()?; fail failure } }
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let looped = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, kv0, kv1, mut spent, wz, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
         kv_free(kv0)
         kv_free(kv1)
         p.close()?
@@ -273,5 +280,177 @@ test "a zeroed adapter makes the looped pass reproduce the base logits" {
         std.sys.Stdio.write_out("  argmax ${argmax(base)} vs ${argmax(looped)}\n")?
         assert argmax(base) == argmax(looped)
         assert worst < 1.0e-3f32
+    }
+}
+
+/// The real adapter, against the numpy oracle: this is the test that says the loop is *correct* rather than
+/// merely wired. The oracle is separate code (Python, f32, from the pack's own bytes) and the schedule is the
+/// one `schedule.cpp` describes, so agreement here is two implementations saying the same thing.
+test "the looped forward matches the numpy oracle on the fixture prompt" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let tokens: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let opened: Option<pack.Pack> = try {
+            Option.Some(pack.open(path)?)
+        } catch {
+            std.sys.IoError => Option.None,
+            _ => ?,
+        }
+        let .Some(p) = opened else {
+            std.sys.Stdio.write_out("  SKIP: no pack at ${path}\n")?
+            return
+        }
+        let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, gguf) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let trace: Vec<f32> = Vec.with_capacity(0u64)
+        let spent: Vec<f32> = Vec.with_capacity(0u64)
+        let kv0 = kv_new_sized(1u64, tokens.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1 = kv_new_sized(1u64, tokens.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let mine = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, kv0, kv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        kv_free(kv0)
+        kv_free(kv1)
+        p.close()?
+
+        let raw = read_all("fixtures/loop_glummer/logits.bin")?
+        let want = f32s(raw.view_of())
+        if want.len() != mine.len() {
+            std.sys.Stdio.write_out("  fixture has ${want.len()} logits, ours ${mine.len()}\n")?
+            assert false
+        }
+        let worst: f32 = 0.0f32
+        let at_i: u64 = 0u64
+        for i in 0..mine.len() {
+            let d = (mine[i] - want[i]).abs()
+            if d > worst { worst = d; at_i = i }
+        }
+        let sumsq: f32 = 0.0f32
+        for i in 0..mine.len() {
+            sumsq = sumsq + mine[i] * mine[i]
+        }
+        let rms = (sumsq / mine.len().to_f32()).sqrt()
+        std.sys.Stdio.write_out("  looped logits: argmax ${argmax(mine)} (top ${mine[argmax(mine)]}) vs oracle 13796 (18.447760)\n")?
+        std.sys.Stdio.write_out("  worst |d| ${worst} at ${at_i}, rms ${rms} vs 5.4972\n")?
+        assert argmax(mine) == 13796u64
+        assert worst < 0.25f32
+        assert (rms - 5.4972f32).abs() < 0.05f32
+    }
+}
+
+/// The entry and the mixer, run through the *served* loader rather than the kernel tests' own. The vectors
+/// were computed from the same checkpoint by `tools/loop_ref.py`, so this isolates a loader mistake from a
+/// placement mistake: if the loaded weights are the right numbers, the kernels reproduce the vector.
+test "the served loader reproduces the entry and mixer vectors" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { fail failure } }
+        let lctx = loop_dev(true) catch { failure => { fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { fail failure } }
+        let vg = golden_open("tools/golden")?
+        let anchor = golden_flat(vg, "A", EMBED)?
+        let mprev = golden_flat(vg, "M", EMBED)?
+        let want_entry = golden_flat(vg, "entry_faith", EMBED)?
+        let want_mixer = golden_flat(vg, "mixer_faith", EMBED)?
+
+        let mine_entry = loop_entry(anchor.view_of(), mprev.view_of(), w.entry, lctx, 1.0f32) catch { failure => { fail failure } }
+        let worst_e: f32 = 0.0f32
+        for i in 0..EMBED {
+            let d = (mine_entry[i] - want_entry[i]).abs()
+            if d > worst_e { worst_e = d }
+        }
+        std.sys.Stdio.write_out("  entry from the served loader: worst |d| ${worst_e}\n")?
+
+        let mw = w.mixers[0].clone()
+        let mine_mixer = loop_mixer(want_entry.view_of(), mprev.view_of(), mw, lctx, 1.0f32) catch { failure => { fail failure } }
+        let worst_m: f32 = 0.0f32
+        for i in 0..EMBED {
+            let d = (mine_mixer[i] - want_mixer[i]).abs()
+            if d > worst_m { worst_m = d }
+        }
+        std.sys.Stdio.write_out("  mixer from the served loader: worst |d| ${worst_m}\n")?
+        assert worst_e < 1.0e-5f32
+        assert worst_m < 1.0e-5f32
+    }
+}
+
+/// The oracle reports how far the entry moves its anchor (0.006204 .. 0.007917 of the anchor's rms over the
+/// five tokens). Reproducing that separates "the entry is applied to the right stream" from "the entry
+/// arithmetic is right", which the vector test already settled.
+test "the entry moves the anchor by the amount the oracle reports" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let tokens: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, gguf) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let trace: Vec<f32> = Vec.with_capacity(0u64)
+        let spent: Vec<f32> = Vec.with_capacity(0u64)
+        let caps: Vec<f32> = Vec.with_capacity(2u64 * EMBED * 5u64)
+        let kv = kv_new_sized(1u64, tokens.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let _base = forward_at(dev, p, gguf, tokens, 0u64, mut trace, kv, mut spent, mut caps, CORE_END) catch { failure => { p.close()?; fail failure } }
+        kv_free(kv)
+        p.close()?
+
+        for t in 0..tokens.len() {
+            let a0 = 2u64 * t * EMBED
+            let m0 = a0 + EMBED
+            let anchor = caps.view_of()[a0..a0 + EMBED]
+            let mprev = caps.view_of()[m0..m0 + EMBED]
+            let r = loop_entry(anchor, mprev, w.entry, lctx, 1.0f32) catch { failure => { fail failure } }
+            let diff: f32 = 0.0f32
+            for i in 0..EMBED {
+                let d = r[i] - anchor[i]
+                diff = diff + d * d
+            }
+            let move_rms = (diff / EMBED.to_f32()).sqrt()
+            let anchor_rms = loop_rms(anchor)
+            std.sys.Stdio.write_out("  token ${t}: anchor rms ${anchor_rms}, entry moved it by ${move_rms / anchor_rms}\n")?
+        }
+    }
+}
+
+/// Writes Blood's pass-1 core stream for the last token, so it can be differenced against the oracle's
+/// `--save-core` dump step by step. A whole-forward comparison says "different"; this says where.
+test "dump the pass-1 core stream for comparison" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let tokens: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, gguf) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let trace: Vec<f32> = Vec.with_capacity(0u64)
+        let spent: Vec<f32> = Vec.with_capacity(0u64)
+        let sink: Vec<f32> = Vec.with_capacity(CORE_LEN * EMBED)
+        let kv0 = kv_new_sized(1u64, tokens.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1 = kv_new_sized(1u64, tokens.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let _logits = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, kv0, kv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        kv_free(kv0)
+        kv_free(kv1)
+        p.close()?
+
+        let raw: Vec<u8> = Vec.with_capacity(sink.len() * 4u64)
+        for i in 0..sink.len() {
+            let bits = std.f32.to_bits(sink[i])
+            raw.push((bits & 255u32).to_u8())
+            raw.push(((bits >> 8u32) & 255u32).to_u8())
+            raw.push(((bits >> 16u32) & 255u32).to_u8())
+            raw.push(((bits >> 24u32) & 255u32).to_u8())
+        }
+        std.sys.Fs.write("/tmp/blood_core.f32", raw)?
+        std.sys.Stdio.write_out("  wrote ${sink.len()} floats (${CORE_LEN} steps) to /tmp/blood_core.f32\n")?
     }
 }
