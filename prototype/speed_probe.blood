@@ -1,0 +1,89 @@
+/// Where a decode step's wall time actually goes, measured where it is spent.
+///
+/// The engine computes each projection as upload `x`, launch `gemv_nvfp4`, download `y`. That download
+/// happens before the next layer can start, so every product is a pipeline flush: the card finishes, the
+/// host reads 6656 to 19968 floats back, does its host-side arithmetic, and launches again. A token has
+/// hundreds of these round trips.
+///
+/// This measures one tensor both ways, so the difference is the cost of the round trip and nothing else:
+/// no arithmetic differs between the two loops.
+namespace blood_inference
+
+test "what a matvec round trip costs against the kernel alone" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        // Twice this card's L2, so the codes cannot be made to fit: the honest decode shape.
+        let rows = 16384u64
+        let cols = 19968u64
+        let ts: f32 = 0.00016421f32
+        let planes = synthetic_planes(rows, cols)
+        let codes = planes.codes
+        let scales = planes.scales
+        let x = zeros(cols)
+        for i in 0..cols { x[i] = (i % 17u64).to_f32() * 0.03125f32 - 0.25f32 }
+
+        let dev_codes = cuda.Gpu.alloc(codes.len())?
+        let dev_scales = cuda.Gpu.alloc(scales.len())?
+        let dev_x = cuda.Gpu.alloc(cols * 4u64)?
+        let dev_y = cuda.Gpu.alloc(rows * 4u64)?
+        let got = zeros(rows)
+        let failed: Option<cuda.Error> = .None
+        let reps = 10u64
+        let kernel_ns: u64 = 0u64
+        let trip_ns: u64 = 0u64
+        let xfer_ns: u64 = 0u64
+        try {
+            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_scales, scales)?
+            cuda.Gpu.gemv_nvfp4(dev_y, dev_codes, dev_scales, dev_x, rows, cols, ts)?
+            cuda.Gpu.sync()?
+
+            // (a) the kernel by itself: ten launches, one wait at the end.
+            let t0 = std.sys.Clock.now()
+            for _ in 0..reps {
+                cuda.Gpu.gemv_nvfp4(dev_y, dev_codes, dev_scales, dev_x, rows, cols, ts)?
+            }
+            cuda.Gpu.sync()?
+            kernel_ns = std.sys.Clock.now() - t0
+
+            // (b) the shape the engine uses: upload x, launch, download y.
+            let t1 = std.sys.Clock.now()
+            for _ in 0..reps {
+                cuda.Gpu.upload_at(dev_x, 0u64, x)?
+                cuda.Gpu.gemv_nvfp4(dev_y, dev_codes, dev_scales, dev_x, rows, cols, ts)?
+                cuda.Gpu.download_at(mut got.view_of_mut(), 0u64, dev_y, 0u64, rows)?
+            }
+            trip_ns = std.sys.Clock.now() - t1
+
+            // (c) the transfers alone, no kernel between them, so (b) minus that is the flushing.
+            let t2 = std.sys.Clock.now()
+            for _ in 0..reps {
+                cuda.Gpu.upload_at(dev_x, 0u64, x)?
+                cuda.Gpu.download_at(mut got.view_of_mut(), 0u64, dev_y, 0u64, rows)?
+            }
+            xfer_ns = std.sys.Clock.now() - t2
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+        let released_codes = try_release(dev_codes)
+        let released_scales = try_release(dev_scales)
+        let released_x = try_release(dev_x)
+        let released_y = try_release(dev_y)
+        if failed is .Some(reason) { fail reason }
+        if released_codes is .Some(reason) { fail reason }
+        if released_scales is .Some(reason) { fail reason }
+        if released_x is .Some(reason) { fail reason }
+        if released_y is .Some(reason) { fail reason }
+
+        let bytes = codes.len() + scales.len()
+        let kernel_us = kernel_ns / reps / 1000u64
+        let trip_us = trip_ns / reps / 1000u64
+        let xfer_us = xfer_ns / reps / 1000u64
+        let mb_per_s = if kernel_us > 0u64 { bytes / kernel_us } else { 0u64 }
+        std.sys.Stdio.write_out("  kernel alone:    ${kernel_us} us  (${mb_per_s} MB/s over ${bytes} bytes)\n")?
+        std.sys.Stdio.write_out("  round trip:      ${trip_us} us, of which ${trip_us - kernel_us} us is not the kernel\n")?
+        std.sys.Stdio.write_out("  transfers alone: ${xfer_us} us for ${cols * 4u64 + rows * 4u64} bytes\n")?
+        let flush = if trip_us > kernel_us + xfer_us { trip_us - kernel_us - xfer_us } else { 0u64 }
+        std.sys.Stdio.write_out("  so one flush costs ${flush} us beyond the copy itself\n")?
+        assert got[0].to_bits() & 0x7f80_0000u32 != 0x7f80_0000u32
+    }
+}
