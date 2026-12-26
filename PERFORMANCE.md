@@ -1321,6 +1321,86 @@ UTF-8 tail back until the next token completes it is what SGLang's detokenizer d
 reason. None of the code here is copied from any of them; the seam — a step, not a token — is this
 repository's own.
 
+### 8.16 A rate instead of a modulo: what a prefill chunk costs a decoding lane, measured live
+
+§8.8 measured four lanes served and called the head-of-line cost by its name: a step that carries a prefill
+chunk is a step no decoding lane gets a token in. It left the schedule at "a chunk in every iteration that can
+carry one, given to the longest prompt", which is duty 1 with `MostRemaining`. This section is what happens
+when that is replaced by a rate, measured through the server rather than inside a test, and then by a rate the
+engine chooses from what it has measured.
+
+**How it is measured.** One arm per server start, four streams over SSE on `127.0.0.1:8477`, all through
+`ab_stream.py`: three lanes with 12-position prompts asking 64 tokens, admitted 0.4 s apart, then a lane with a
+200-position prompt asking 4 — admitted last, so its prefill lands on three lanes that are already waiting for
+tokens. What is recorded is each frame's arrival, so a gap is one lane's own inter-token delay as a client
+feels it, not a step time divided by four.
+
+| arm | lane 1 mean gap | lane 2 | lane 3 | long prompt filled |
+|---|---|---|---|---|
+| duty 1, most remaining — the schedule as it was | 81.7 ms | 81.8 ms | 80.5 ms | **4379 ms** |
+| duty 4, least recently served — the shipped default | **70.0 ms** | 71.4 ms | 72.8 ms | 6087 ms |
+| adaptive, target 72 ms | 70.0 ms | 71.4 ms | 72.8 ms | 6085 ms |
+| adaptive, target 56 ms | **58.4 ms** | 58.5 ms | 58.5 ms | 6480 ms |
+
+The before arm's gaps are worth reading as a sequence rather than a mean: 30 consecutive 134 ms waits while the
+long prompt fills, against 53 ms either side of it. That is not a slow card, it is one lane's prompt being read
+in the same steps that three other lanes need to emit in.
+
+**Why 1.14x and not 1.72x.** The in-process test (§8.8, `zz_s7d_fair.blood`) prices the same policy at 128.8 →
+74.7 ms, 1.72x, on its own cold caches and its own 174 ms chunks. Live, the arithmetic is different and checkable:
+a chunk-free step is 49.7 to 53 ms and a chunk adds 81 ms, so with one chunk in four the mean gap is
+`(3 * 53 + 134) / 4 = 72.5 ms`. The measured 71.4 is that number. The floor at duty 4 is therefore 72.5 ms and no
+policy can beat it; only a larger duty moves it, and each step of duty trades the fill for the wait.
+
+**The rate, chosen from measurement.** `BLOOD_SCHED_TARGET_MS` (default 72) states the promise instead of the
+rate: no decoding lane waits more than that between its own tokens, while a prompt is filling. The duty follows
+from two costs the server already times, the plain step and the chunk's extra over it: one step in `d` carries a
+chunk, so the mean is `step + extra / d`, and holding that at `target` needs `d >= extra / (target - step)`.
+Clamped to [1, 32]. The engine's own log, at a 72 ms target and then at 56 ms, same 200-position prompt:
+
+```
+  schedule: duty 4 -- a chunk costs 80717330 ns over a plain 49706486 ns step      (target 72)
+  schedule: duty 14 -- a chunk costs 81096477 ns over a plain 50015279 ns step     (target 56)
+```
+
+80.7 ms of chunk over a 49.7 ms step against 72 ms leaves 22.3 ms to absorb it, so 3.6 and four steps; against
+56 ms it leaves 5.8 ms, so 14. That is the whole rule, and it is why the target holds at 58.5 ms when asked for
+56: the achieved mean is the promise plus the ceiling.
+
+**What the tighter promise cost.** The long prompt's fill 6085 → 6480 ms, +6%, not the 3.5x the duty alone
+suggests, because the gate only holds prefill back *while a lane is decoding*: once the three short lanes have
+finished there is nothing to protect, and the remaining 19 chunks run back to back. The gate is a protection for
+a waiting lane, not a throttle on prefill.
+
+**The cold first chunk.** The first table's adaptive arm was run before the measurement was guarded, and its log
+says what happened: the process's first chunk cost 217 ms against a steady 84, because that is the first-call
+cost §8.4b records, and charging it in full set duty 10 for one interval (three lanes at 134 ms, once). The rule
+now ignores a chunk that has no plain step to be measured against, and smooths a quarter at a time, so the same
+run settles at duty 4 with no excursion.
+
+**What this does not claim.** The guarantee is a lane's *mean* wait while another prompt fills; the worst single
+gap is one chunk wide, 135 ms, and is not reduced by any duty. A prompt's own fill time is bounded only by the
+cap of 32, so a very long prompt against a live decoder is slow by design. With every lane filling there is no
+protection and none is due. Nothing here was measured at a 262K span: at §8.6's 20.65 ms a position a chunk is
+165 ms, which the same rule turns into a larger duty without being asked, and that is arithmetic, not a
+measurement.
+
+**Tests.** The in-process three-arm test `zz_s7d_fair.blood` passes and prints both the fault and the bound:
+chunks under a waiting lane 10 before, 3 rate, 3 after; smallest gap between two of them 1 step before and 4
+either way at duty 4; mean gap 128.8 → 74.7 ms, asserted at 1.5x. Its assertion on total chunked steps was
+wrong and is now counted over chunks a lane was actually waiting through: after the short lanes finish, the gate
+opens every step by design, so a total-step ratio punishes the tail instead of measuring the starvation.
+`glimmer_serve4.blood` is 12 of 12, with a new test that pins the arithmetic of `duty_for` at four cost pairs,
+including the 262K one a fixed duty cannot serve.
+
+**Credits.** Limiting prefill by a token or time budget so a decoding lane's inter-token latency is held is
+vLLM's chunked prefill and its scheduler (Apache-2.0, `vllm/v1/core/sched/scheduler.py`), which carries an
+explicit prefill-chunk budget against a latency target, and SGLang's scheduler (Apache-2.0) does the same for
+RadixAttention batches. Serving the least recently served prompt first is the round-robin fairness both of them
+give their waiting queue. Deriving the duty from the batch's own measured step and chunk cost, opening the gate
+only while a lane is decoding, and `pace_open` (a freshly admitted prompt is not made to wait a full cycle for
+its first chunk) are this repository's own. No code was copied from either project.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
@@ -1349,6 +1429,8 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | holding an incomplete UTF-8 tail back until the token that completes it | SGLang's detokenizer (Apache-2.0), which buffers a partial character for the same reason: a frame that ends mid-character renders as a replacement glyph |
 | `TCP_NODELAY` on a stream of small frames | standard socket practice; llama.cpp's `server` sets it for the same reason, and that is where the shape of the call was read from |
 | retiring a lane whose client hung up, in the step the write failed | the same thing vLLM's async engine does when a streaming request is aborted; here it is one closed socket and a freed slot, because there is no cancellable future to await |
+| a prefill rate held against a latency target, rather than every step that can carry a chunk taking one | vLLM's chunked prefill with a prefill-chunk budget against an inter-token latency target (Apache-2.0, `vllm/v1/core/sched/scheduler.py`) and SGLang's scheduler (Apache-2.0) for the same trade on a RadixAttention batch. Ours is the duty derived from the batch's own measured step and chunk cost, and a gate that opens only while a lane is decoding (§8.16) |
+| serving the least recently served prompt the next chunk | the round-robin fairness vLLM's and SGLang's waiting queues give their pending requests; ranking a prompt's `due_at` from the same step counter that closes the gate is ours (§8.8, §8.16) |
 
 | the projection kernel going from one block a multiprocessor to two by halving what a lane holds | llama.cpp's `mul_mat_vec_q` register budget and vLLM's Marlin both trade a thread's working set for occupancy in exactly this way (MIT and Apache-2.0); the diagnostic that the rate tracks in-flight bytes rather than sectors is Little's law applied to the kernel's own `ptxas` output, which is ours |
 | the activation staged once a block instead of gathered a warp | llama.cpp's `mul_mat_q` shared-memory activation tile (MIT); the shape here is the same, the reason it now fits is the register budget above |
@@ -1377,6 +1459,8 @@ blood test --release --exact -k 'four lanes through one pass' --show-output
 blood test --release --exact -k 'taller than one grid' --show-output
 blood test --release --exact -k 'four lanes through one layer' --show-output
 blood test --release --exact -k 'four lanes through the loop' --show-output
+blood test --release --exact -k 'the prefill duty cycle stops' --show-output
+blood test --release --exact -k 'the adaptive rate turns measured costs' --show-output
 blood test --release --exact -k 'four lanes through one layer compute' --show-output
 blood test --release --exact -k 'four lanes predict sixteen tokens' --show-output
 blood test --release --exact -k 'four lanes at 262144 positions' --show-output

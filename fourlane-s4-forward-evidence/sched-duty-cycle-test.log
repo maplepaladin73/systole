@@ -1,0 +1,44 @@
+query-v2 test scope=local release=true
+glimmer.the prefill duty cycle stops one long prompt starving the other lanes (depth 0, Direct) release
+  pass cases=1
+prefill duty cycle: one long prompt against three short ones, three arms
+  lane 0: 200 positions, 2 tokens; lanes 1-3: 12 positions, 12 tokens
+  predicted from PERFORMANCE.md 8.8 (174 ms a chunk step, 56.6 ms a step): 3.07 steps a gap before, 1.52 after, so 2.02x
+  order is fixed, each arm warms its own caches first: before, rate, after
+  before: duty 1, most remaining -- the schedule as it was, chunk in every iteration it can
+    short lane 1: 12 tokens, 11 gaps, worst 147.54878 ms = 2.4777093 steps, mean 128.8129 ms = 2.1630874 steps
+    short lane 2: 12 tokens, 11 gaps, worst 147.54878 ms = 2.4777093 steps, mean 128.8129 ms = 2.1630874 steps
+    short lane 3: 12 tokens, 11 gaps, worst 147.54878 ms = 2.4777093 steps, mean 128.8129 ms = 2.1630874 steps
+  duty 1: 26 steps, 22 chunked, cheapest chunk-free step 59.550484 ms
+    chunks with a lane decoding: 10, smallest gap between two of them 1 steps
+    schedule step counter 26, last chunk on step 22
+    long prompt read to 200 positions: true, on step 24, 3171.6367 ms
+    short lanes pooled: worst 147.54878 ms = 2.4777093 steps, mean 128.81291 ms = 2.1630876 steps
+  rate: duty 4, most remaining -- the rate alone, to attribute the gain
+    short lane 1: 12 tokens, 11 gaps, worst 143.46465 ms = 2.612964 steps, mean 79.48362 ms = 1.4476587 steps
+    short lane 2: 12 tokens, 11 gaps, worst 143.46465 ms = 2.612964 steps, mean 79.48362 ms = 1.4476587 steps
+    short lane 3: 12 tokens, 11 gaps, worst 143.46465 ms = 2.612964 steps, mean 79.48362 ms = 1.4476587 steps
+  duty 4: 34 steps, 21 chunked, cheapest chunk-free step 54.904945 ms
+    chunks with a lane decoding: 3, smallest gap between two of them 4 steps
+    schedule step counter 34, last chunk on step 30
+    long prompt read to 200 positions: true, on step 32, 3537.2356 ms
+    short lanes pooled: worst 143.46465 ms = 2.612964 steps, mean 79.48362 ms = 1.4476587 steps
+  after: duty 4, least recently served -- the policy, and the only arm that bounds a wait
+    short lane 1: 12 tokens, 11 gaps, worst 135.76938 ms = 2.6610444 steps, mean 74.67975 ms = 1.4637036 steps
+    short lane 2: 12 tokens, 11 gaps, worst 135.76938 ms = 2.6610444 steps, mean 74.67975 ms = 1.4637036 steps
+    short lane 3: 12 tokens, 11 gaps, worst 135.76938 ms = 2.6610444 steps, mean 74.67975 ms = 1.4637036 steps
+  duty 4: 34 steps, 24 chunked, cheapest chunk-free step 51.021088 ms
+    chunks with a lane decoding: 3, smallest gap between two of them 4 steps
+    schedule step counter 34, last chunk on step 33
+    long prompt read to 200 positions: true, on step 33, 3811.5542 ms
+    short lanes pooled: worst 135.76938 ms = 2.6610444 steps, mean 74.67975 ms = 1.4637036 steps
+  chunked steps: 22 of 26 before, 21 of 34 rate, 24 of 34 after
+  chunks under a waiting lane: 10 before, 3 rate, 3 after
+  smallest gap between two chunks under a decoding lane: 1 steps before, 4 rate, 4 after
+  a co-resident lane's mean gap: 128.81291 ms before, 79.48362 ms with the rate alone, 74.67975 ms after -- 1.7248707x, asserted at 1.5x
+  in steps: 2.1630876 before, 1.4476587 rate, 1.4637036 after -- 1.477818x after, 1.6206222x from the rate alone
+  worst single gap: 147.54878 ms (2.4777093 steps) before, 135.76938 ms (2.6610444 steps) after -- bounded by one chunk, and not claimed to improve
+  long prompt fill: 24 steps / 3171.6367 ms before, 32 / 3537.2356 ms rate, 33 / 3811.5542 ms after -- the trade
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

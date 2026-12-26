@@ -159,6 +159,17 @@ pub fn pace_admit(move pace: Pace, lane: u64) -> Pace {
     pace
 }
 
+/// Opens the rate gate for the next iteration, as if a chunk had run `duty` steps ago.
+///
+/// A request that just arrived has waited for nothing, and a gate closed for a full duty cycle would idle
+/// the card for up to `duty` steps before its first chunk for no gain. Opening it here is not a bypass of
+/// the rate: the chunk that follows closes it again for `duty` steps like any other.
+pub fn pace_open(move pace: Pace, duty: u64) -> Pace {
+    let target = if pace.step + 1u64 > duty { pace.step + 1u64 - duty } else { 0u64 }
+    pace.last_chunk = target
+    pace
+}
+
 /// One iteration's result: the four slots, and whether this iteration spent a prefill chunk.
 ///
 /// The flag is returned rather than inferred because the duty cycle's own test prices an iteration against
@@ -166,6 +177,10 @@ pub fn pace_admit(move pace: Pace, lane: u64) -> Pace {
 pub struct StepOut {
     pub slots: Vec<Slot>
     pub chunked: bool
+    /// The schedule this iteration ran under, carried out so a caller can hand it back. A server that keeps
+    /// no `Pace` is a server that forgets which lane it served last and how many steps are left in the duty
+    /// cycle, which is exactly the schedule the duty gate exists to replace.
+    pub pace: Pace
 }
 
 /// True when some lane is waiting for a token: `.Decode` with tokens still owed. A lane that has all it
@@ -316,7 +331,7 @@ pub fn batch_step(
     needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, 1u64, ChunkPick.MostRemaining,
-        mut pace_new(), mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
+        pace_new(), mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
     move stepped.slots
 }
 
@@ -340,7 +355,7 @@ pub fn batch_step_duty(
     lctx: LoopDev,
     duty: u64,
     pick_by: ChunkPick,
-    mut pace: Pace,
+    move pace: Pace,
     mut r0: Res,
     mut r1: Res,
     mut r2: Res,
@@ -458,7 +473,7 @@ pub fn batch_step_duty(
     lane_apply(mut slots, 1u64, a1, move out.l1)
     lane_apply(mut slots, 2u64, a2, move out.l2)
     lane_apply(mut slots, 3u64, a3, move out.l3)
-    StepOut { slots: slots, chunked: chunked }
+    StepOut { slots: slots, chunked: chunked, pace: pace }
 }
 
 /// Drives four slots to completion and returns them. The server calls `batch_step` itself so it can admit
