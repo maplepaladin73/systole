@@ -1,0 +1,223 @@
+/// One attention call, measured on its own.
+///
+/// The profiler says `kv_attn_partial` is 40% of a capture that holds fourteen decode steps, and that
+/// its median instance is 25.7 us. What that does *not* say is what a single call is made of, so this
+/// file times one call of one layer with nothing else on the stream, at the three geometries that
+/// decide a decode step:
+///
+///   - a windowed layer at its 2048-position ring, which is 51 of the 68 layer calls of a step and
+///     costs the same at any context because its span is `min(npos, cap)`;
+///   - the same layer at 32768 positions, which reads the whole ring and must cost the same again --
+///     the row that proves the window and not the context sizes the work;
+///   - a full-span layer at 2048, 8192 and 32768 positions.
+///
+/// Each geometry is timed for one lane and for four, because a four-lane step issues the windowed
+/// layer's 64-block launch four times, one lane after another, on one stream. The printed `groups` is
+/// the count the call actually used, out of `kv_span_groups`, so a count that follows the span instead
+/// of the window shows up as a number rather than as a claim.
+///
+/// The cache is built with the group pair the shipped four-lane cache uses (`kv_new_four_lane`:
+/// 1024 positions a group for a full-span layer, 64 for a windowed one), over a narrow layer range so
+/// the file costs 74 MB at four lanes rather than 7.3 GB. Nothing here fills a cache: a call's cost is
+/// set by the positions it attends, not by what the cells hold, which is what `zz_s7c_span.blood`
+/// established by placing lanes instead of filling them.
+namespace glimmer
+
+/// The deepest span measured, so one cache serves every row.
+priv const ATTN_CAP: u64 = 32768u64
+/// `kv_new_four_lane`'s group pair: full span 1024 positions a group, window 64, so a 2048 ring is
+/// 2048 / 64 = 32 groups and one partial launch is 2 x 32 = 64 blocks of 512 threads.
+priv const ATTN_GROUP_GLOBAL: u64 = 1024u64
+priv const ATTN_GROUP_WINDOW: u64 = 64u64
+/// `BI_KV_HEADS` in `vendor/cuda/shim.c`: the partial launch is `groups * this` blocks, one a KV head.
+priv const ATTN_KV_HEADS: u64 = 2u64
+/// `kv_attn_combine` launches 32 blocks, one a query head.
+priv const ATTN_COMBINE_BLOCKS: u64 = 32u64
+/// Timed repetitions after one warm call; the printed figure is the median.
+priv const ATTN_REPS: u64 = 5u64
+/// A windowed layer and a full-span one, both inside the range the cache allocates.
+priv const ATTN_LAYER_WINDOW: u64 = 0u64
+priv const ATTN_LAYER_GLOBAL: u64 = 3u64
+
+/// What one call, or one set of four call sets, measured.
+pub struct AttnCost {
+    /// Median of `ATTN_REPS` timings, the warm call discarded.
+    pub us: f32,
+    /// Kernel launches in the set: two a call, the partial pass and the fold.
+    pub launches: u64,
+    /// Blocks across every launch of the set.
+    pub blocks: u64,
+    /// Blocks in one partial launch, which is the number the occupancy argument is about.
+    pub part_blocks: u64,
+    /// The group count the set actually used, from `kv_span_groups`.
+    pub groups: u64,
+    /// Cell bytes one call set reads: positions attended x 512 (two KV heads of keys, then of values)
+    /// x lanes.
+    pub cells_bytes: u64,
+    /// Attention calls in the set: one a lane, or one for all four lanes.
+    pub calls: u64,
+}
+
+/// The middle timing of a set of five, counting rather than sorting so ties still answer.
+priv fn attn_median(v: Vec<f32>) -> f32 {
+    let pick: f32 = v[0u64]
+    for i in 0..v.len() {
+        let lo: u64 = 0u64
+        let hi: u64 = 0u64
+        for j in 0..v.len() {
+            if v[j] < v[i] {
+                lo = lo + 1u64
+            }
+            if v[j] > v[i] {
+                hi = hi + 1u64
+            }
+        }
+        if lo < 3u64 && hi < 3u64 {
+            pick = v[i]
+        }
+    }
+    pick
+}
+
+/// One attention call set: `lanes` single-lane calls, or the one launch pair that answers all four.
+///
+/// The lane's query and answer buffers are its own scratch, so nothing is uploaded here and the call
+/// is the call the resident path makes.
+priv fn attn_once(c: KvCache, lanes: u64, layer: u64, npos: u64, batched: bool)
+    -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if batched {
+        kv_attend_dev4(c, layer,
+            c.lanes[0u64].scratch.q, c.lanes[1u64].scratch.q,
+            c.lanes[2u64].scratch.q, c.lanes[3u64].scratch.q,
+            c.lanes[0u64].scratch.out, c.lanes[1u64].scratch.out,
+            c.lanes[2u64].scratch.out, c.lanes[3u64].scratch.out,
+            npos, npos, npos, npos)?
+    } else {
+        for lane in 0..lanes {
+            kv_attend_dev(c, lane, layer, c.lanes[lane].scratch.q, c.lanes[lane].scratch.out, npos)?
+        }
+    }
+}
+
+/// Times `attn_once` and reports the geometry it used alongside.
+priv fn attn_cost(c: KvCache, lanes: u64, layer: u64, npos: u64, batched: bool)
+    -> AttnCost needs { std.sys.Clock, cuda.Gpu } fails { cuda.Error, KvError } {
+    let l = kv_layer_at(c, 0u64, layer)?
+    let span = if npos < l.cap { npos } else { l.cap }
+    let groups = kv_span_groups(l.groups, span)
+    let calls = if batched { 1u64 } else { lanes }
+    let part_blocks = groups * ATTN_KV_HEADS
+    let launches = calls * 2u64
+    let blocks = calls * (part_blocks + ATTN_COMBINE_BLOCKS)
+    let cells_bytes = span * 512u64 * lanes
+    attn_once(c, lanes, layer, npos, batched)?
+    cuda.Gpu.sync()?
+    let reps: Vec<f32> = Vec.with_capacity(ATTN_REPS)
+    for _ in 0..ATTN_REPS {
+        let t0 = std.sys.Clock.now()
+        attn_once(c, lanes, layer, npos, batched)?
+        cuda.Gpu.sync()?
+        reps.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+    }
+    AttnCost { us: attn_median(reps), launches: launches, blocks: blocks,
+               part_blocks: part_blocks, groups: groups, cells_bytes: cells_bytes, calls: calls }
+}
+
+/// One row of the table: the geometry, what it launched, what it read, and what that came to in
+/// bytes a second.
+priv fn attn_line(mode: str, kind: str, npos: u64, lanes: u64, cost: AttnCost)
+    -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let mb = cost.cells_bytes.to_f32() / 1000000.0f32
+    let gbs = if cost.us > 0.0f32 { cost.cells_bytes.to_f32() / cost.us / 1000.0f32 } else { 0.0f32 }
+    std.sys.Stdio.write_out(
+        "ATTN_CALL mode=${mode} kind=${kind} npos=${npos} lanes=${lanes} calls=${cost.calls} launches=${cost.launches} blocks=${cost.blocks} part_blocks=${cost.part_blocks} groups=${cost.groups} cells_mb=${mb} us=${cost.us} gbs=${gbs}\n")?
+}
+
+test "s7g one attention call at a 2048-position window" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let wave = cuda.Gpu.kv_wave_groups()?
+        let w = if wave > 0i64 { wave.to_u64() } else { 0u64 }
+        std.sys.Stdio.write_out(
+            "s7g one attention call: the window, and the spans, one lane and four\n")?
+        std.sys.Stdio.write_out(
+            "  geometry: KV_RING=${KV_RING} WINDOW=${WINDOW} group_global=${ATTN_GROUP_GLOBAL} group_window=${ATTN_GROUP_WINDOW} kv_heads=${ATTN_KV_HEADS} combine_blocks=${ATTN_COMBINE_BLOCKS}\n")?
+        std.sys.Stdio.write_out(
+            "  card: wave_groups=${w} block slots=${w * ATTN_KV_HEADS} (170 multiprocessors x 2 blocks a multiprocessor)\n")?
+        std.sys.Stdio.write_out(
+            "  cache: cap ${ATTN_CAP}, layers 0..3 (0 windowed, 3 full span); cells_mb is the set's cell bytes, gbs is those over its us\n")?
+
+        let lane_counts: [u64; 2] = [1u64, 4u64]
+        for li in 0..2u64 {
+            let lanes = lane_counts[li]
+            let c = kv_new_ranged_split(lanes, ATTN_CAP, KV_RING, ATTN_GROUP_GLOBAL,
+                ATTN_GROUP_WINDOW, 0u64, 4u64)?
+            // Every lane gets a real query and one written position a layer, so the cells and the
+            // scales hold values rather than whatever the allocation left there.
+            let q = blood_inference.pattern(32u64 * 128u64, 11u64)
+            for lane in 0..lanes {
+                cuda.Gpu.upload(c.lanes[lane].scratch.q, q.view_of())?
+                let kw = blood_inference.pattern(KV_ROWS, 3u64)
+                let vw = blood_inference.pattern(KV_ROWS, 5u64)
+                kv_write(c, lane, ATTN_LAYER_WINDOW, WINDOW - 1u64, kw.view_of(), vw.view_of())?
+                kv_write(c, lane, ATTN_LAYER_GLOBAL, ATTN_CAP - 1u64, kw.view_of(), vw.view_of())?
+            }
+
+            // The window, at its own span and at a span past its cap: the second row must cost the
+            // same as the first, which is what "windowed" means to the arithmetic and to the clock.
+            let cw = attn_cost(c, lanes, ATTN_LAYER_WINDOW, WINDOW, false)?
+            attn_line("serial", "window", WINDOW, lanes, cw)?
+            let cwp = attn_cost(c, lanes, ATTN_LAYER_WINDOW, ATTN_CAP, false)?
+            attn_line("serial", "window", ATTN_CAP, lanes, cwp)?
+
+            // Full span, three depths.
+            let spans: [u64; 3] = [2048u64, 8192u64, ATTN_CAP]
+            for si in 0..3u64 {
+                let cg = attn_cost(c, lanes, ATTN_LAYER_GLOBAL, spans[si], false)?
+                attn_line("serial", "global", spans[si], lanes, cg)?
+            }
+
+            // Four lanes as one launch pair, and the bit-for-bit check that says the batch moved the
+            // geometry and not the arithmetic: the fold order is untouched, so equality is exact and a
+            // tolerance here would hide the bug this file exists to rule out.
+            if lanes == 4u64 {
+                attn_once(c, lanes, ATTN_LAYER_WINDOW, WINDOW, false)?
+                cuda.Gpu.sync()?
+                let serial_w: Vec<f32> = Vec.with_capacity(32u64 * 128u64 * 4u64)
+                for lane in 0..4u64 {
+                    let got: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+                    cuda.Gpu.download(c.lanes[lane].scratch.out, mut got.view_of_mut())?
+                    for i in 0..32u64 * 128u64 {
+                        serial_w.push(got[i])
+                    }
+                }
+                let cb = attn_cost(c, lanes, ATTN_LAYER_WINDOW, WINDOW, true)?
+                attn_line("batched", "window", WINDOW, lanes, cb)?
+                let worst_w: f32 = 0.0f32
+                for lane in 0..4u64 {
+                    let got: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+                    cuda.Gpu.download(c.lanes[lane].scratch.out, mut got.view_of_mut())?
+                    for i in 0..32u64 * 128u64 {
+                        let d = got[i] - serial_w[lane * 32u64 * 128u64 + i]
+                        if d.abs() > worst_w {
+                            worst_w = d.abs()
+                        }
+                    }
+                }
+                assert worst_w == 0.0f32
+                std.sys.Stdio.write_out(
+                    "ATTN_PARITY kind=window npos=${WINDOW} lanes=4 batch_vs_serial_worst=${worst_w}\n")?
+
+                let cg4 = attn_cost(c, lanes, ATTN_LAYER_GLOBAL, ATTN_CAP, false)?
+                let cb4 = attn_cost(c, lanes, ATTN_LAYER_GLOBAL, ATTN_CAP, true)?
+                attn_line("batched", "global", ATTN_CAP, lanes, cb4)?
+                let gain_w = if cb.us > 0.0f32 { cw.us / cb.us } else { 0.0f32 }
+                let gain_g = if cb4.us > 0.0f32 { cg4.us / cb4.us } else { 0.0f32 }
+                std.sys.Stdio.write_out(
+                    "ATTN_GAIN window_npos=${WINDOW} serial_us=${cw.us} batched_us=${cb.us} x=${gain_w}\n")?
+                std.sys.Stdio.write_out(
+                    "ATTN_GAIN global_npos=${ATTN_CAP} serial_us=${cg4.us} batched_us=${cb4.us} x=${gain_g}\n")?
+            }
+            kv_free(c)
+        }
+    }
+}

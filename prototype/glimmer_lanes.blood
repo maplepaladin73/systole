@@ -6,23 +6,94 @@
 /// cell it overwrites already holds the result -- so the replay cannot change what the lane later sees; it
 /// only spends the lane share of a weight read the other lanes were making anyway.
 ///
-/// Each iteration is at most one eight-position prefill chunk (one slot, chosen as the one with the most
-/// prompt left) and then one four-lane step. The chunk is where `forward_prefill`'s batched GEMV pays off;
-/// the step is where four requests share one read of the weights. A slot whose prompt has fewer than eight
-/// positions left finishes its prompt a position at a time in the step, so no token is ever duplicated to
-/// fill a batch.
+/// Each iteration is at most one eight-position prefill chunk and then one four-lane step. The chunk is
+/// where `forward_prefill`'s batched GEMV pays off; the step is where four requests share one read of the
+/// weights. A slot whose prompt has fewer than eight positions left finishes its prompt a position at a
+/// time in the step, so no token is ever duplicated to fill a batch.
+///
+/// **A chunk is indivisible, so the schedule spends it as a duty cycle rather than a slice.** Eight
+/// positions is the width the batched weight read pays off over (§8.4b: a chunk is 4.5 to 5.0 times a
+/// position), so a chunk cannot be made smaller without throwing away the reason it exists -- but it costs
+/// about three decode steps (§8.8: 168 to 174 ms a step while a 200-token prompt chunked, against 56.4 to
+/// 56.8 ms with prompts done). Running one in every iteration is what made a co-resident lane answer 5.8
+/// tok/s where it does 17.0 alone. `batch_step_duty` therefore admits at most one chunk every `duty` steps
+/// while any lane is decoding, and one every step while none is, so a single request's prefill is exactly
+/// as fast as it was.
+///
+/// The policy is carried in a `Pace` the caller passes and keeps: a step number, the step of the last chunk
+/// and, per lane, the step after which that lane may next be served. It is deliberately *not* derived from
+/// the lanes on each call. A gate read from the live lanes is not monotone -- a prompt that finishes its
+/// tail joins `.Decode` with an empty output and a fresh clock, and a retiring lane moves the clock on --
+/// so a gate built that way opens early (two chunks back to back) and then shuts for up to 2N-1 steps. A
+/// counter that only ever moves forward cannot do either.
 ///
 /// Borrowed, with credit, and not copied: a slot that holds one request's state while other requests
 /// advance is continuous batching as vLLM describes it (Apache-2.0, `vllm/v1/core/scheduler.py`); splitting
 /// one prompt into pieces scheduled between decode steps is its chunked prefill (Apache-2.0,
-/// `vllm/v1/core/sched/scheduler.py`, `enable_chunked_prefill`). Padding a batch with fake work is the
-/// thing both engines avoid, which is why the short-prompt tail is stepped a position at a time rather
-/// than padded up to eight.
+/// `vllm/v1/core/sched/scheduler.py`, `enable_chunked_prefill`). The duty cycle is vLLM's per-step token
+/// budget with a different unit: there a step is a budget that prompt tokens and decode tokens both draw
+/// on, so a long prompt cannot take the whole step. Here a chunk is all-or-nothing, so the same idea buys a
+/// rate instead of a split. Padding a batch with fake work is the thing both engines avoid, which is why
+/// the short-prompt tail is stepped a position at a time rather than padded up to eight.
 namespace glimmer
+
+/// What one eight-position chunk costs, in units of one four-lane decode step, measured.
+///
+/// PERFORMANCE.md §8.8, the four-concurrent-client run: a step with a 200-token prompt chunking in flight
+/// was 168 to 174 ms, and a step with one or two lanes decoding and prompts done was 56.4 to 56.8 ms. The
+/// ratio is 174 / 56.6 = 3.07, so a chunk-bearing step is worth three plain steps. This constant is that
+/// floor, and it is the only number the duty cycle is derived from.
+pub const CHUNK_STEPS: u64 = 3u64
+
+/// The default prefill duty cycle: at most one chunk every N = 4 steps while any lane is decoding.
+///
+/// The arithmetic, from `CHUNK_STEPS`: a chunk-bearing step costs 3.07 plain steps, and over 4 steps a
+/// decoding lane then gets 3 steps at 1 unit and one at 3.07, so its mean inter-token gap is
+/// `(3 x 1 + 3.07) / 4 = 1.52` steps -- 86 ms at §8.8's 56.6 ms step, where before every gap was 3.07
+/// steps, 174 ms. That is 5.8 tok/s to 11.6 tok/s on a co-resident lane, against 17.0 alone. 4 is
+/// `floor(3.07) + 1`: the smallest N that leaves the decode lanes more plain steps than chunk steps (3 of
+/// 4), so the majority of tokens stay cheap while prefill still moves.
+///
+/// What it costs: a prompt's 25 chunks now take 25 x 4 iterations instead of 25, so a 200-token prompt
+/// fills about twice as slowly while another lane decodes -- 25 x 3.07 = 77 step-units before, 25 x 3.07 +
+/// 75 = 152 after. That is the trade, and it is only paid while someone else is waiting for a token: with
+/// no lane decoding the gate is open and the fill is unchanged.
+///
+/// What bounds a prompt, and why it holds under admission and retirement -- two separate guarantees:
+///
+///   * **The rate.** No two chunks are closer than `duty` steps while a lane is decoding, because
+///     `Pace.last_chunk` is only ever moved to the current step and the gate reopens at `last_chunk +
+///     duty`. It is a counter that only moves forward, so a lane joining `.Decode`, a lane retiring or a
+///     prompt finishing cannot move it. (A gate read from the live lanes can: `min(out.len()) % duty`
+///     re-opens on the very step a prompt finishes its tail, because the new decode lane's count is 0, and
+///     then shuts for up to 2N-1 steps when that lane retires. That is the [1, 2N-1] spacing this replaces.)
+///   * **The queue.** The chunk goes to the unfinished prompt with the smallest `due_at`, which is its last
+///     service (or its admission) plus `duty`, so `due_at` *is* the queue position and the lanes are served
+///     first in first out. A prompt can be passed over only by lanes served after it, at most one chunk
+///     each, so its service interval is at most `duty x K` steps with K <= 4 prompts competing -- 16 steps
+///     at N = 4 -- and exactly `duty` when it is the only unfinished prompt. `pace_admit` stamps `due_at`
+///     per lane at admission, so a new prompt joins the back of the queue and inherits nobody's credit,
+///     and a retiring lane's deadline leaves with it.
+///
+/// Neither bound depends on how many lanes are live or on which one goes quiet, which is the property the
+/// modulo clock could not offer.
+pub const PREFILL_DUTY: u64 = CHUNK_STEPS + 1u64
 
 /// What a slot is doing. `Empty` is a slot nobody owns; `Parked` is not a state a request ends in, it is
 /// what a lane does in a step where the request it holds has no position to write.
 pub enum SlotState { Empty, Prefill, Decode }
+
+/// Which lane a chunk goes to, and therefore what the schedule guarantees about waiting.
+pub enum ChunkPick {
+    /// The unfinished prompt with the most left: the choice the schedule made before the duty cycle. Kept
+    /// because it is the "before" half of the A/B, and because `batch_step` cannot carry a `Pace` (see
+    /// below) and so has to keep the schedule it had.
+    MostRemaining
+    /// The unfinished prompt with the smallest `due_at`: least recently served, first in first out. This is
+    /// the only choice that bounds a prompt's wait, because the lane it serves is exactly the lane the rate
+    /// gate has been holding back.
+    LeastRecent
+}
 
 /// One request, and the little the forward needs to resume it: the position it will write next, and the
 /// last position it wrote, which is the one a park replay repeats.
@@ -53,6 +124,60 @@ pub struct LaneAction {
     pub decode: bool
     /// True when the lane is replaying its last position because it had nothing to write.
     pub park: bool
+}
+
+/// The schedule's own state, held by whoever runs the loop -- the server, or a test.
+///
+/// It travels with the caller rather than in the slots or in a global, so it survives admission and
+/// retirement untouched: `step` and `last_chunk` only ever move forward, and `due_at` is per lane. `step`
+/// is the iteration being run, numbered from 1, and `last_chunk = 0` means no chunk has run yet.
+pub struct Pace {
+    pub step: u64
+    pub last_chunk: u64
+    /// Per lane: the first step at which that lane may be served a chunk again, which is also its queue
+    /// position, because every lane's is its last service plus the same `duty`.
+    pub due_at: Vec<u64>
+}
+
+/// A fresh schedule: step 0, no chunk yet, every lane due at once.
+pub fn pace_new() -> Pace {
+    let due: Vec<u64> = Vec.with_capacity(4u64)
+    for i in 0..4u64 {
+        due.push(0u64)
+    }
+    Pace { step: 0u64, last_chunk: 0u64, due_at: due }
+}
+
+/// Records a request arriving on `lane`: it is stamped with the last completed step, so it joins the back
+/// of the queue and cannot open the gate for itself or anybody else. A server calls this wherever it puts a
+/// `slot_open` on a lane.
+pub fn pace_admit(move pace: Pace, lane: u64) -> Pace {
+    if lane < 4u64 {
+        let at = pace.step
+        pace.due_at[lane] = at
+    }
+    pace
+}
+
+/// One iteration's result: the four slots, and whether this iteration spent a prefill chunk.
+///
+/// The flag is returned rather than inferred because the duty cycle's own test prices an iteration against
+/// whether it carried a chunk, and because a server that logs step time wants the same fact.
+pub struct StepOut {
+    pub slots: Vec<Slot>
+    pub chunked: bool
+}
+
+/// True when some lane is waiting for a token: `.Decode` with tokens still owed. A lane that has all it
+/// asked for is parked, and a lane still reading its prompt is not waiting on a token, so neither holds the
+/// schedule back -- the duty cycle exists only for a lane whose next token is being delayed.
+priv fn any_decoding(slots: [Slot]) -> bool {
+    for i in 0..slots.len() {
+        if slots[i].state is .Decode && slots[i].out.len() < slots[i].want {
+            return true
+        }
+    }
+    false
 }
 
 /// A slot nobody owns.
@@ -163,10 +288,13 @@ priv fn lane_apply(mut slots: Vec<Slot>, i: u64, a: LaneAction, move logits: Vec
     slots[i].logits = move logits
 }
 
-/// One iteration of the schedule: at most one eight-position prefill chunk, then one four-lane step.
+/// One iteration of the schedule as it was, at duty 1: a chunk every step that can carry one, given to the
+/// unfinished prompt with the most left.
 ///
-/// `r0..r3` carry the four lanes of the step; `r0..r7` carry the eight positions of a chunk, so the same
-/// eight buffers serve both phases and no lane owns a buffer.
+/// This signature carries no `Pace` and cannot: it is the four lanes and their blocks, and the callers that
+/// hold it (the server, §8.7's and §8.9's measurements) keep their step time unchanged. A caller that wants
+/// the duty cycle holds a `Pace` across iterations and calls `batch_step_duty`, which is two lines in the
+/// loop it already has: `pace = pace_admit(mut pace, lane)` on admission, and the paced call below.
 pub fn batch_step(
     dev: Dev,
     p: pack.Pack,
@@ -187,22 +315,95 @@ pub fn batch_step(
 ) -> Vec<Slot>
     needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, 1u64, ChunkPick.MostRemaining,
+        mut pace_new(), mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
+    move stepped.slots
+}
+
+/// One iteration of the schedule at an explicit duty cycle: at most one eight-position prefill chunk every
+/// `duty` steps while a lane is decoding, and every step while none is, then one four-lane step.
+///
+/// `duty = 1` with `ChunkPick.MostRemaining` is the schedule before the policy -- a chunk in every
+/// iteration that can carry one, given to the longest prompt -- so a test can run both arms in one process
+/// and price them against the same prompts. The duty cycle's own rate gate is transparent at duty 1: the
+/// first chunk runs on step 1 (`last_chunk = 0`), so nothing is held back that was not held back before.
+///
+/// `r0..r3` carry the four lanes of the step; `r0..r7` carry the eight positions of a chunk, so the same
+/// eight buffers serve both phases and no lane owns a buffer.
+pub fn batch_step_duty(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    kv0: KvCache,
+    kv1: KvCache,
+    w: RunW,
+    lctx: LoopDev,
+    duty: u64,
+    pick_by: ChunkPick,
+    mut pace: Pace,
+    mut r0: Res,
+    mut r1: Res,
+    mut r2: Res,
+    mut r3: Res,
+    mut r4: Res,
+    mut r5: Res,
+    mut r6: Res,
+    mut r7: Res,
+    move slots: Vec<Slot>,
+) -> StepOut
+    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     if slots.len() != 4u64 {
         // Four slots is the width the four-lane forward has. A narrower engine is a different kernel.
         fail LoadError.NoTokens
     }
+    if duty == 0u64 {
+        // A duty cycle of zero steps is not a slower prefill, it is no prefill: the gate would never reopen
+        // and a prompt would sit unfinished while its lane kept replaying.
+        fail LoadError.NoTokens
+    }
 
-    // The chunk: the slot with the most prompt left, so the longest job is not the one that finishes last.
-    let chunk_at = 4u64
-    let most = 0u64
+    // The step number this iteration runs under. It only ever goes up, which is what makes the gate below a
+    // bound rather than a function of which lanes happen to be live.
+    let now = pace.step + 1u64
+    pace.step = now
+
+    // Which lane would carry the chunk, by the choice this schedule was asked for.
+    let pick_at = 4u64
+    let most_rem = 0u64
+    let least_due = 0u64
     for i in 0..4u64 {
         let rem = slot_remaining(slots[i])
-        if rem >= PREFILL_K && rem > most {
-            most = rem
-            chunk_at = i
+        let due = pace.due_at[i]
+        if rem >= PREFILL_K {
+            if pick_by is .LeastRecent {
+                if pick_at == 4u64 || due < least_due {
+                    least_due = due
+                    pick_at = i
+                }
+            } else {
+                if pick_at == 4u64 || rem > most_rem {
+                    most_rem = rem
+                    pick_at = i
+                }
+            }
         }
     }
-    if chunk_at < 4u64 {
+
+    // The gate. With no lane decoding nothing is waiting on a token, so prefill runs every step -- the
+    // single-request case, and the case §8.9's fill numbers were measured in: it must not change. With a
+    // lane decoding, a chunk costs about three of its steps, so one chunk every `duty` steps is the rate and
+    // `last_chunk` is the only thing that decides when the next may run.
+    let allowed = if pick_at == 4u64 {
+        false
+    } else if !any_decoding(slots.view_of()) {
+        true
+    } else {
+        now - pace.last_chunk >= duty
+    }
+    let chunk_at = if allowed { pick_at } else { 4u64 }
+    let chunked = chunk_at < 4u64
+    if chunked {
         let start = slots[chunk_at].taken
         let pos = slots[chunk_at].pos
         let plen = slots[chunk_at].prompt.len()
@@ -224,9 +425,17 @@ pub fn batch_step(
         if after == plen {
             slots[chunk_at].state = SlotState.Decode
         }
+        // The two stamps the next iterations read: this is when the schedule last spent a chunk, and this
+        // is where the served lane goes in the queue -- behind every lane served before it, because every
+        // lane's due_at is its last service plus the same `duty`.
+        let next_due = now + duty
+        pace.last_chunk = now
+        pace.due_at[chunk_at] = next_due
     }
 
-    // The step: one position a lane, all four lanes present.
+    // The step: one position a lane, all four lanes present. It runs whether or not this iteration carried
+    // a chunk, which is why the duty cycle costs a decoding lane the price of a step and not its token: a
+    // chunk in the same iteration delays the token by the chunk and never skips it.
     let a0 = lane_action(slots[0u64])
     let a1 = lane_action(slots[1u64])
     let a2 = lane_action(slots[2u64])
@@ -249,7 +458,7 @@ pub fn batch_step(
     lane_apply(mut slots, 1u64, a1, move out.l1)
     lane_apply(mut slots, 2u64, a2, move out.l2)
     lane_apply(mut slots, 3u64, a3, move out.l3)
-    slots
+    StepOut { slots: slots, chunked: chunked }
 }
 
 /// Drives four slots to completion and returns them. The server calls `batch_step` itself so it can admit
