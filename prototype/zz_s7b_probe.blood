@@ -1,0 +1,31 @@
+/// Which cache geometries this card will actually allocate. A probe, not a claim: it exists because
+/// `kv_new_sized(1, 2560, 2048, KV_GROUP)` refused with a CUDA error inside the lane engine's wrap case,
+/// and the failure has to be attributed to a geometry rather than guessed at.
+namespace glimmer
+
+/// One geometry, and whether it allocated.
+priv fn geom_probe(lanes: u64, cap: u64, win: u64, group: u64) -> u64 needs { std.sys.Stdio, cuda.Gpu } fails { cuda.Error } {
+    let c = kv_new_sized(lanes, cap, win, group) catch { _ => kv_empty()? }
+    let ok = 1u64
+    if c.lanes.len() == 0u64 {
+        ok = 0u64
+    }
+    std.sys.Stdio.write_out("  lanes=${lanes} cap=${cap} window=${win} group=${group} -> ${ok}\n") catch { _ => () }
+    ok
+}
+
+test "which cache geometries allocate" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
+        let wins = geom_probe(1u64, 64u64, KV_RING, KV_GROUP)?
+        let wins2 = geom_probe(4u64, 64u64, KV_RING, KV_GROUP)?
+        let a = geom_probe(1u64, 2560u64, 2048u64, KV_GROUP)?
+        let b = geom_probe(1u64, 2048u64, 2048u64, KV_GROUP)?
+        let c = geom_probe(1u64, 4096u64, 2048u64, KV_GROUP)?
+        let d = geom_probe(1u64, 2560u64, 2048u64, 1024u64)?
+        let e = geom_probe(1u64, 4096u64, 2048u64, 1024u64)?
+        let f = geom_probe(1u64, 2560u64, 64u64, 1024u64)?
+        let g = geom_probe(4u64, 4096u64, 2048u64, 1024u64)?
+        std.sys.Stdio.write_out("  small=${wins} small4=${wins2} 2560/2048=${a} 2048/2048=${b} 4096/2048=${c} 2560/g1024=${d} 4096/g1024=${e} 2560/w64=${f} four4096=${g}\n") catch { _ => () }
+        assert wins == 1u64
+    }
+}
