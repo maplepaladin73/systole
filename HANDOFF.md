@@ -731,3 +731,20 @@ byte-level BPE for this pack and is what a Blood port should be checked against;
 per-step core dump (`--save-core` in the oracle, the `core_out` sink in Blood) is what localised three
 separate defects. Second, `kill` on `blood run` does not release the card — the runner process
 (`.blood/store-main/run/...`) must be killed by pid, and a second server then fails with `AllocFailed`.
+
+### Speed: measured, and two experiments that did not help
+
+A looped token costs **106 ms** (`measure where a looped token spends its time`), against the base engine's
+44 ms. Of that, the pass-0 and coda products account for 197 ms of card time and 262 ms of host time across the
+eleven calls the test makes, so the loop's own deltas are somewhere in the rest. Two things were tried:
+
+* **Prefetching the core and coda norm weights** so a layer does not re-read them: no change (9.52 against
+  9.69 tok/s, inside noise). The cost is inside `norm_on_card`, which uploads its weights on every call, not in
+  the pack reads.
+* **Moving the 112 rank-16 deltas to the host** in f32, on the theory that a cuBLAS launch and a round trip
+  cost more than 106k multiply-adds: **worse**, 157 ms against 105. Reverted, with the number recorded in the
+  code so it is not retried.
+
+Both are the same lesson the project already learned once: time first, and the plumbing is not where the time
+is. The 9.7 → 84 gap is not in the adapter; it needs the tensor-core GEMV path, where a layer's 44 million
+multiply-adds stop being a dequantise-then-SGEMM.
