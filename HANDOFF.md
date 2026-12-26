@@ -906,3 +906,87 @@ None of this reaches basalt on its own. Even at the streaming wall, 18.5 GB is 1
 second with no overhead at all -- so a single-token kernel cannot land in 84-110, and the target needs
 speculation. That is why the batched product matters more than the last 20% of the kernel: it is what
 makes a pass carry several tokens.
+## Where the throughput actually is, measured (2026-12-25)
+
+`blood test -k "rows to a lane"`, on 16384 x 19968, plus ptxas from `--ptxas-options=-v`
+on the module the shim compiles.
+
+### The GEMV is not tile-bound, and not spilling
+
+`gemv_nvfp4` reads 184 MB in 179 us, 1.03 TB/s, against `read_bench`'s 1.69 TB/s for the
+same bytes. A lane re-reads sixteen activation floats for every eight bytes of codes, so
+that looked like the gap. It is not: giving a lane R rows at one column offset, one
+activation group reused R times,
+
+    R=2  181 us (4 warps)   R=4  169 us (4 warps)   R=8  291 us
+    R=2  179 us (8 warps)   R=4  173 us (16 warps)  R=8  295 us
+
+each bit-identical to the one-row kernel (worst 0.0, the reduction order within a row is
+unchanged). Reusing the tile four times buys 6 us where *removing* it entirely -- the
+`_probe` kernel -- bought 37. ptxas reports 40 registers and zero spill bytes for
+`gemv_nvfp4`, and 77 registers with no spills at R=8, so the R=8 cliff at 291 us is
+occupancy, not spilling.
+
+So the 179 decomposes as: 109 the bytes at the stream rate, ~33 the dequant (a table
+lookup and an FMA a weight, ~1 instruction per weight at a quarter of issue), ~37 the
+activation tile. The two fixed parts are near their floor.
+
+### And it does not transfer to the engine's shapes
+
+Serving through the four-row mapping costs **25.9 ms a token against 24.2** for the
+one-row kernel, at both four and sixteen warps. The engine's projections are thousands of
+rows, not sixteen thousand; the 184 MB benchmark is a shape it never asks for. The one-row
+kernel stays the default and the variants stay probes.
+
+### No FP4 tensor core on this card, so no dequant shortcut
+
+NVRTC and ptxas on this machine, arch by arch (`sm_120a`, compute cap 12.0):
+
+    mma.sync.aligned.m16n8k16.f32.f16.f16.f32      sm_120a  OK      (control)
+    mma.sync ... kind::mxf4nvf4.block_scale        sm_120a  ptxas: Unexpected instruction types
+    mma.sync.aligned.m16n8k32.kind::f8f6f4         sm_120a  ptxas: Unexpected instruction types
+
+The control assembles, so the constraint style is right and these are real rejections: the
+RTX 5090 exposes no `mma.sync` route to FP4 or FP8 matrix multiply. There is no dequant in
+hardware on this part, which is why the scalar kernel's 3 instructions a weight cannot be
+traded away.
+
+### Which leaves batching, and the ratio that decides it
+
+Per code byte a lane spends 64 bytes of activation reads at k=1, R=1. With k tokens
+verified at once and R rows to a lane that ratio is **8k/R**: batching multiplies the
+activation traffic by k and row-reuse divides it by R. The existing `gemv_nvfp4_k` -- 16
+rows a block, one row a lane -- therefore needs 8x the activations at k=8 and measures
+1155 us against 179, a 1.24x return. It is an untuned probe, not a ceiling: at k=8 with
+R=4 the same read of the codes carries twice the activation traffic of k=1, so ~216 us for
+eight columns against 179 for one.
+
+That is what makes speculative decoding worth building rather than hopeless, and the
+arithmetic of it on this engine:
+
+    a token now                     24.27 ms   41 tok/s
+    the code read inside it         17.95 ms   (68 layers x 0.264, 74% of the token)
+    a verify pass at k=8, tiled     ~24-28 ms  one code read, shared; the rest scales
+    2.5 accepted drafts             9.6-11.2 ms a token    83-104 tok/s
+
+So the order of work is: a **tiled k-column product** (BM rows a block, R=4 rows a lane,
+k columns, the codes read once, activations in shared memory), then a drafter on top of
+it. Nothing else gets past ~52 tok/s, which is what the single-token path reaches even if
+the activation tile were free.
+
+### The engine-side cheap win, still unclaimed
+
+Not in the GEMV: the core's 16 layers cost 0.497 ms each against 0.295 in pass 0 and the
+coda, 3.2 ms a token. 14 `res_lora_a`/`res_lora_b` launches a layer, 224 a token, plus
+four mixer round trips (download, host blend, upload) that drain the queue. The two
+`lora_add` calls per group -- q, k, v from the normed input; gate and up from `m` -- are the
+first thing to fuse, 14 launches to 8. `res_lora`, the one-launch version, was measured at
+52 us a projection on one SM and is why they were split; a group-wide version is a
+multi-block A and B, not that kernel.
+
+### Quality is still unmeasured
+
+Only logit agreement exists: argmax 13796 against the numpy oracle, worst 0.055 against
+the host path, 0.19 host against numpy, and the int8 KV cache at 0.01 of a logit. No
+perplexity, so "no compromise in output quality" is not yet evidenced by anything that
+measures quality.
