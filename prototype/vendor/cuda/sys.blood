@@ -103,6 +103,23 @@ pub extern service Sys {
     /// `x += y`, the residual.
     priv fn bi_elem_add(x: i64, y: i64, n: i64) -> i32 = "bi_elem_add";
 
+    /// `dst = src * inv_rms * w[woff ..]`, `w` handle 0 for a weightless norm.
+    priv fn bi_res_norm(dst: i64, src: i64, w: i64, woff: i64, n: i64, eps_bits: i64) -> i32 = "bi_res_norm";
+
+    /// Per-head norm of the query and key rows, the queries scaled, both rotated when `rope` is set.
+    priv fn bi_res_qk(q: i64, k: i64, src: i64, koff: i64, qscale_bits: i64, cos: i64, sin: i64,
+                      dim: i64, nq: i64, nk: i64, rope: i64, eps_bits: i64) -> i32 = "bi_res_qk";
+
+    /// `out[i] *= sigmoid(src[goff + i])`.
+    priv fn bi_res_gate(out: i64, src: i64, goff: i64, n: i64) -> i32 = "bi_res_gate";
+
+    /// `dst[doff + i] = src[soff + i]` on the card.
+    priv fn bi_res_copy(dst: i64, doff: i64, src: i64, soff: i64, n: i64) -> i32 = "bi_res_copy";
+
+    /// One LoRA projection fused: `y[yoff + r] += scale * B (gate * A x)`.
+    priv fn bi_res_lora(y: i64, x: i64, a: i64, b: i64, gate: i64, goff: i64, k: i64, rank: i64,
+                        out: i64, yoff: i64, scale_bits: i64) -> i32 = "bi_res_lora";
+
     /// Four lanes through one pass of the same weights: `x` and the destination are interleaved by lane.
     priv fn bi_gemv_nvfp4_l4(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64, ts_bits: i64) -> i32 = "bi_gemv_nvfp4_l4";
 

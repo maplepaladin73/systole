@@ -913,7 +913,127 @@ static const char * BI_KERNEL_SRC =
     "extern \"C\" __global__ void elem_add(float * __restrict__ x, const float * __restrict__ y, int n) {\n"
     "  const int stride = blockDim.x * gridDim.x;\n"
     "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) x[i] += y[i];\n"
-    "}\n";
+    "}\n"
+    "\n"
+    "// --- the resident decode path ------------------------------------------------------------------\n"
+    "// These five kernels exist so that a decode step never leaves the card. What they replace, and what each\n"
+    "// of those round trips measured at, is in speed_probe.blood and HANDOFF.md.\n"
+    "\n"
+    "// dst = src * (1/sqrt(mean(src^2) + eps)) * w[woff ..], with w == 0 for a weightless norm. One block: the\n"
+    "// sum needs a block reduction, so it cannot be a grid without a second kernel between them. `src` may be\n"
+    "// `dst`: every read of src completes before the first write.\n"
+    "extern \"C\" __global__ void res_norm(const float * __restrict__ src, const float * __restrict__ w,\n"
+    "                                    float * __restrict__ dst, long long woff, int n, float eps) {\n"
+    "  __shared__ float red[32];\n"
+    "  __shared__ float total;\n"
+    "  const int stride = blockDim.x * gridDim.x;\n"
+    "  float sumsq = 0.0f;\n"
+    "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) sumsq += src[i] * src[i];\n"
+    "  for (int off = 16; off > 0; off >>= 1) sumsq += __shfl_down_sync(0xffffffffu, sumsq, off);\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  if (lane == 0) red[warp] = sumsq;\n"
+    "  __syncthreads();\n"
+    "  if (threadIdx.x == 0) {\n"
+    "    float t = 0.0f;\n"
+    "    for (int k = 0; k < (int) (blockDim.x >> 5); ++k) t += red[k];\n"
+    "    total = t;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const float inv = rsqrtf(total / (float) n + eps);\n"
+    "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
+    "    dst[i] = src[i] * inv * (w == 0 ? 1.0f : w[woff + i]);\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// One block a head: the first `nq` blocks norm, scale and rotate a query head, the next `nk` a key head.\n"
+    "// `src` holds q | gate | k | v by rows, so the key heads start at `koff`. The rotation is rotate-half, the\n"
+    "// convention `rope_rotate_tab` uses: `cos[i]` and `sin[i]` turn `(i, i + dim/2)`.\n"
+    "extern \"C\" __global__ void res_qk(float * __restrict__ q, float * __restrict__ k,\n"
+    "                                  const float * __restrict__ src, long long koff, float qscale,\n"
+    "                                  const float * __restrict__ cos, const float * __restrict__ sin,\n"
+    "                                  int dim, int nq, int nk, int rope, float eps) {\n"
+    "  __shared__ float red[32];\n"
+    "  __shared__ float inv;\n"
+    "  const int blk = blockIdx.x;\n"
+    "  const int isq = blk < nq;\n"
+    "  const int h = isq ? blk : (blk - nq);\n"
+    "  if (!isq && h >= nk) return;\n"
+    "  const float * row = src + (isq ? (long long) h * dim : koff + (long long) h * dim);\n"
+    "  float * dst = isq ? (q + (long long) h * dim) : (k + (long long) h * dim);\n"
+    "  float sumsq = 0.0f;\n"
+    "  for (int i = threadIdx.x; i < dim; i += blockDim.x) sumsq += row[i] * row[i];\n"
+    "  for (int off = 16; off > 0; off >>= 1) sumsq += __shfl_down_sync(0xffffffffu, sumsq, off);\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  if (lane == 0) red[warp] = sumsq;\n"
+    "  __syncthreads();\n"
+    "  if (threadIdx.x == 0) {\n"
+    "    float t = 0.0f;\n"
+    "    for (int w2 = 0; w2 < (int) (blockDim.x >> 5); ++w2) t += red[w2];\n"
+    "    inv = rsqrtf(t / (float) dim + eps);\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const float sc = inv * (isq ? qscale : 1.0f);\n"
+    "  if (rope == 0) {\n"
+    "    for (int i = threadIdx.x; i < dim; i += blockDim.x) dst[i] = row[i] * sc;\n"
+    "    return;\n"
+    "  }\n"
+    "  const int half = dim >> 1;\n"
+    "  for (int i = threadIdx.x; i < half; i += blockDim.x) {\n"
+    "    const float a = row[i] * sc;\n"
+    "    const float b = row[i + half] * sc;\n"
+    "    dst[i] = a * cos[i] - b * sin[i];\n"
+    "    dst[i + half] = b * cos[i] + a * sin[i];\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// out[i] *= sigmoid(src[goff + i]): the per-channel gate the attention output is multiplied by, read\n"
+    "// straight out of the fused projection's gate rows.\n"
+    "extern \"C\" __global__ void res_gate(float * __restrict__ out, const float * __restrict__ src,\n"
+    "                                    long long goff, int n) {\n"
+    "  const int stride = blockDim.x * gridDim.x;\n"
+    "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
+    "    const float g = src[goff + i];\n"
+    "    out[i] = out[i] * (1.0f / (1.0f + __expf(-g)));\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// dst[doff + i] = src[soff + i], which the value rows need: `kv_put` wants k and v adjacent.\n"
+    "extern \"C\" __global__ void res_copy(float * __restrict__ dst, long long doff,\n"
+    "                                    const float * __restrict__ src, long long soff, int n) {\n"
+    "  const int stride = blockDim.x * gridDim.x;\n"
+    "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) dst[doff + i] = src[soff + i];\n"
+    "}\n"
+    "\n"
+    "// One LoRA projection, fused: y[yoff + r] += scale * sum_i b[r*rank+i] * (gate[goff+i] * sum_c a[i*k+c] * x[c]).\n"
+    "// A warp a rank channel for the first product and every thread over the output rows for the second, so one\n"
+    "// launch stands in for two matvecs and four round trips. The rank channels are multiplied by their gate\n"
+    "// before the second product, which is where the gate belongs: multiplying the finished delta is a different\n"
+    "// function whenever the channels differ, and glimmer_loop.blood's test pins that.\n"
+    "extern \"C\" __global__ void res_lora(float * __restrict__ y, const float * __restrict__ x,\n"
+    "                                    const float * __restrict__ a, const float * __restrict__ b,\n"
+    "                                    const float * __restrict__ gate, long long goff, int k, int rank,\n"
+    "                                    int out, long long yoff, float scale) {\n"
+    "  __shared__ float h[32];\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  if (warp < rank) {\n"
+    "    const float * row = a + (long long) warp * k;\n"
+    "    float acc = 0.0f;\n"
+    "    for (int c = lane; c < k; c += 32) acc += row[c] * x[c];\n"
+    "    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);\n"
+    "    if (lane == 0) h[warp] = acc * gate[goff + warp];\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  for (int r = threadIdx.x; r < out; r += blockDim.x) {\n"
+    "    const float * brow = b + (long long) r * rank;\n"
+    "    float s = 0.0f;\n"
+    "    for (int i = 0; i < rank; ++i) s += brow[i] * h[i];\n"
+    "    y[yoff + r] += scale * s;\n"
+    "  }\n"
+    "}\n"
+    ;
 
 static int32_t g_kernel_state = 0;   // 0 = not tried, 1 = ready, negative = the failure
 static void * g_kernel_module = 0;
@@ -928,6 +1048,11 @@ static void * g_kernel_gemv_nv4_l4 = 0;
 static void * g_kernel_elem_norm = 0;
 static void * g_kernel_elem_silu = 0;
 static void * g_kernel_elem_add = 0;
+static void * g_kernel_res_norm = 0;
+static void * g_kernel_res_qk = 0;
+static void * g_kernel_res_gate = 0;
+static void * g_kernel_res_copy = 0;
+static void * g_kernel_res_lora = 0;
 // Which `--gpu-architecture` the kernel was actually compiled for, so a caller can print it and see
 // at a glance whether the seed ran native or through JIT.
 static char g_kernel_arch[32] = {0};
@@ -1087,13 +1212,21 @@ static int32_t bi_kernels_init(void) {
     void * fn_elem_norm = 0;
     void * fn_elem_silu = 0;
     void * fn_elem_add = 0;
+    void * fn_res_norm = 0;
+    void * fn_res_qk = 0;
+    void * fn_res_gate = 0;
+    void * fn_res_copy = 0;
+    void * fn_res_lora = 0;
     if (cu_fn(&fn, mod, "dequant_q8_0") != 0 || cu_fn(&fn_gemv, mod, "gemv_q8_0") != 0
         || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0 || cu_fn(&fn_read, mod, "read_bench") != 0
         || cu_fn(&fn_kv_put, mod, "kv_put") != 0 || cu_fn(&fn_kv_partial, mod, "kv_attn_partial") != 0
         || cu_fn(&fn_kv_combine, mod, "kv_attn_combine") != 0
         || cu_fn(&fn_gemv_nv4_l4, mod, "gemv_nvfp4_l4") != 0
         || cu_fn(&fn_elem_norm, mod, "elem_norm") != 0 || cu_fn(&fn_elem_silu, mod, "elem_silu") != 0
-        || cu_fn(&fn_elem_add, mod, "elem_add") != 0) {
+        || cu_fn(&fn_elem_add, mod, "elem_add") != 0
+        || cu_fn(&fn_res_norm, mod, "res_norm") != 0 || cu_fn(&fn_res_qk, mod, "res_qk") != 0
+        || cu_fn(&fn_res_gate, mod, "res_gate") != 0 || cu_fn(&fn_res_copy, mod, "res_copy") != 0
+        || cu_fn(&fn_res_lora, mod, "res_lora") != 0) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
         return g_kernel_state;
     }
@@ -1109,6 +1242,11 @@ static int32_t bi_kernels_init(void) {
     g_kernel_elem_norm = fn_elem_norm;
     g_kernel_elem_silu = fn_elem_silu;
     g_kernel_elem_add = fn_elem_add;
+    g_kernel_res_norm = fn_res_norm;
+    g_kernel_res_qk = fn_res_qk;
+    g_kernel_res_gate = fn_res_gate;
+    g_kernel_res_copy = fn_res_copy;
+    g_kernel_res_lora = fn_res_lora;
     g_kernel_state = 1;
     return 0;
 }
@@ -1876,4 +2014,214 @@ int32_t bi_elem_add(int64_t x, int64_t y, int64_t n) {
     int i_n = (int) n;
     void * args[] = {&x_addr, &y_addr, &i_n};
     return bi_launch_elem(g_kernel_elem_add, 32u, 256u, args);
+}
+
+// --- the resident decode path's entry points ------------------------------------------------------
+// Every one takes an f32 as its bit pattern, the ABI rule the rest of this shim follows: integer arguments
+// are the one thing the Blood side cannot get subtly wrong.
+
+static int32_t res_size(int64_t handle, bi_slot ** slot, int64_t need) {
+    if (handle == 0) {
+        *slot = 0;
+        return 0;
+    }
+    *slot = resolve(handle);
+    if (*slot == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (need > 0 && (*slot)->bytes < (bi_size_t) need) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    return 0;
+}
+
+// `dst = src * (1/sqrt(mean(src^2) + eps)) * w[woff ..]`, `w` handle 0 for a weightless norm.
+int32_t bi_res_norm(int64_t dst, int64_t src, int64_t w, int64_t woff, int64_t n, int64_t eps_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_dst;
+    bi_slot * s_src;
+    bi_slot * s_w;
+    if (n <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int32_t rc = res_size(dst, &s_dst, n * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(src, &s_src, n * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(w, &s_w, (woff + n) * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    int64_t src_addr = s_src->address;
+    int64_t w_addr = s_w == 0 ? 0 : s_w->address;
+    int64_t dst_addr = s_dst->address;
+    int i_n = (int) n;
+    float eps;
+    memcpy(&eps, &eps_bits, sizeof(float));
+    void * args[] = {&src_addr, &w_addr, &dst_addr, &woff, &i_n, &eps};
+    return bi_launch_elem(g_kernel_res_norm, 1u, 1024u, args);
+}
+
+// One block a head: `nq` query heads then `nk` key heads, normed, the queries scaled, both rotated when
+// `rope` is set.
+int32_t bi_res_qk(int64_t q, int64_t k, int64_t src, int64_t koff, int64_t qscale_bits, int64_t cos,
+                  int64_t sin, int64_t dim, int64_t nq, int64_t nk, int64_t rope, int64_t eps_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_q;
+    bi_slot * s_k;
+    bi_slot * s_src;
+    bi_slot * s_cos;
+    bi_slot * s_sin;
+    if (dim <= 0 || nq <= 0 || nk < 0 || dim % 2 != 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int32_t rc = res_size(q, &s_q, nq * dim * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(k, &s_k, nk * dim * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(src, &s_src, (koff + nk * dim) * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(cos, &s_cos, (dim / 2) * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(sin, &s_sin, (dim / 2) * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    int64_t q_addr = s_q->address;
+    int64_t k_addr = s_k->address;
+    int64_t src_addr = s_src->address;
+    int64_t cos_addr = s_cos->address;
+    int64_t sin_addr = s_sin->address;
+    int i_dim = (int) dim;
+    int i_nq = (int) nq;
+    int i_nk = (int) nk;
+    int i_rope = (int) rope;
+    float qscale;
+    memcpy(&qscale, &qscale_bits, sizeof(float));
+    float eps;
+    memcpy(&eps, &eps_bits, sizeof(float));
+    void * args[] = {&q_addr, &k_addr, &src_addr, &koff, &qscale, &cos_addr, &sin_addr,
+                     &i_dim, &i_nq, &i_nk, &i_rope, &eps};
+    unsigned blocks = (unsigned) (nq + nk);
+    return bi_launch_elem(g_kernel_res_qk, blocks, 128u, args);
+}
+
+// `out[i] *= sigmoid(src[goff + i])`.
+int32_t bi_res_gate(int64_t out, int64_t src, int64_t goff, int64_t n) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_out;
+    bi_slot * s_src;
+    if (n <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int32_t rc = res_size(out, &s_out, n * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(src, &s_src, (goff + n) * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    int64_t out_addr = s_out->address;
+    int64_t src_addr = s_src->address;
+    int i_n = (int) n;
+    void * args[] = {&out_addr, &src_addr, &goff, &i_n};
+    return bi_launch_elem(g_kernel_res_gate, 32u, 256u, args);
+}
+
+// `dst[doff + i] = src[soff + i]`.
+int32_t bi_res_copy(int64_t dst, int64_t doff, int64_t src, int64_t soff, int64_t n) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_dst;
+    bi_slot * s_src;
+    if (n <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int32_t rc = res_size(dst, &s_dst, (doff + n) * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(src, &s_src, (soff + n) * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    int64_t dst_addr = s_dst->address;
+    int64_t src_addr = s_src->address;
+    int i_n = (int) n;
+    void * args[] = {&dst_addr, &doff, &src_addr, &soff, &i_n};
+    return bi_launch_elem(g_kernel_res_copy, 32u, 256u, args);
+}
+
+// One LoRA projection, fused: `y[yoff + r] += scale * B (gate * A x)`.
+int32_t bi_res_lora(int64_t y, int64_t x, int64_t a, int64_t b, int64_t gate, int64_t goff,
+                    int64_t k, int64_t rank, int64_t out, int64_t yoff, int64_t scale_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_y;
+    bi_slot * s_x;
+    bi_slot * s_a;
+    bi_slot * s_b;
+    bi_slot * s_gate;
+    if (k <= 0 || rank <= 0 || rank > 32 || out <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int32_t rc = res_size(y, &s_y, (yoff + out) * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(x, &s_x, k * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(a, &s_a, rank * k * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(b, &s_b, out * rank * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(gate, &s_gate, (goff + rank) * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    int64_t y_addr = s_y->address;
+    int64_t x_addr = s_x->address;
+    int64_t a_addr = s_a->address;
+    int64_t b_addr = s_b->address;
+    int64_t gate_addr = s_gate->address;
+    int i_k = (int) k;
+    int i_rank = (int) rank;
+    int i_out = (int) out;
+    float scale;
+    memcpy(&scale, &scale_bits, sizeof(float));
+    void * args[] = {&y_addr, &x_addr, &a_addr, &b_addr, &gate_addr, &goff, &i_k, &i_rank, &i_out,
+                     &yoff, &scale};
+    return bi_launch_elem(g_kernel_res_lora, 1u, (unsigned) (32 * rank), args);
 }

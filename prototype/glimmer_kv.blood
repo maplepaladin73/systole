@@ -167,6 +167,36 @@ pub fn kv_free(c: KvCache) -> () needs { cuda.Gpu } {
     let _ = cuda.Gpu.release(c.kv) catch { _ => () }
 }
 
+/// Writes one layer's keys and values from a buffer that already holds them, `k | v`, so the resident path
+/// never builds the pair on the host.
+pub fn kv_put_dev(
+    c: KvCache,
+    lane: u64,
+    layer: u64,
+    pos: u64,
+    both: cuda.Buffer,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l = c.lanes[lane].layers[layer]
+    if !l.windowed && pos >= l.cap {
+        fail KvError.PastCapacity { pos: pos, cap: l.cap }
+    }
+    cuda.Gpu.kv_put(l.cells, l.scales, both, pos, l.cap)?
+}
+
+/// Attention over `npos` positions of one layer with the query and the answer both on the card: the weighted
+/// values, `N_HEAD` heads of `HEAD_DIM`.
+pub fn kv_attend_dev(
+    c: KvCache,
+    lane: u64,
+    layer: u64,
+    q: cuda.Buffer,
+    out: cuda.Buffer,
+    npos: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    let l = c.lanes[lane].layers[layer]
+    cuda.Gpu.kv_attn(l.cells, l.scales, q, c.part, out, npos, l.cap, l.groups, l.windowed)?
+}
+
 /// Attention over `npos` positions of one layer: the weighted values, `N_HEAD` heads of `HEAD_DIM`.
 pub fn kv_attend(
     c: KvCache,
