@@ -330,3 +330,112 @@ test "rows to a lane: what the codes actually cost when the tile is reused" {
 priv fn version_fits(variant: u64, warps: u64) -> bool {
     if variant >= 8u64 && warps >= 32u64 { false } else { true }
 }
+
+/// What verifying k tokens at once actually returns. `gemv_nvfp4_k` reads the codes once for all k
+/// columns and still measures 1155 us at k=8 against 179 for one, because 16 rows a block and one row a
+/// lane means the activation tile is re-read eight times over. This is the same claim with the
+/// activations tiled: four rows a lane, the columns' activations in shared memory once a block, so the
+/// ratio of activation traffic per code byte is 8k/4 rather than 8k.
+test "k columns at once, tiled: what batching returns" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        let rows = 16384u64
+        let cols = 19968u64
+        let ts: f32 = 0.00016421f32
+        let planes = synthetic_planes(rows, cols)
+        let codes = planes.codes
+        let scales = planes.scales
+        let xall: Vec<f32> = Vec.with_capacity(cols * 8u64)
+        for j in 0..8u64 {
+            for c in 0..cols {
+                xall.push((((c * 7u64 + j * 17u64) % 43u64).to_f32() - 21.0f32) * 0.03125f32)
+            }
+        }
+        let dev_codes = cuda.Gpu.alloc(codes.len())?
+        let dev_scales = cuda.Gpu.alloc(scales.len())?
+        let dev_x = cuda.Gpu.alloc(cols * 8u64 * 4u64)?
+        let dev_xj = cuda.Gpu.alloc(cols * 4u64)?
+        let dev_y = cuda.Gpu.alloc(rows * 8u64 * 4u64)?
+        let dev_one = cuda.Gpu.alloc(rows * 4u64)?
+        let got = zeros(rows * 8u64)
+        let ref = zeros(rows * 8u64)
+        let bytes = codes.len() + scales.len()
+        let failed: Option<cuda.Error> = .None
+        let worst: f32 = 0.0f32
+        try {
+            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_scales, scales)?
+            cuda.Gpu.upload_at(dev_x, 0u64, xall.view_of())?
+            let x0: Vec<f32> = Vec.with_capacity(cols)
+            for c in 0..cols {
+                x0.push(xall[c])
+            }
+            cuda.Gpu.upload_at(dev_xj, 0u64, x0.view_of())?
+            cuda.Gpu.gemv_nvfp4(dev_one, dev_codes, dev_scales, dev_xj, rows, cols, ts)?
+            cuda.Gpu.sync()?
+            let t0 = std.sys.Clock.now()
+            for _ in 0..5u64 {
+                cuda.Gpu.gemv_nvfp4(dev_one, dev_codes, dev_scales, dev_xj, rows, cols, ts)?
+            }
+            cuda.Gpu.sync()?
+            let base_us = (std.sys.Clock.now() - t0) / 5u64 / 1000u64
+            std.sys.Stdio.write_out("  the one-column kernel: ${base_us} us a pass\n") catch { _ => () }
+
+            for kk in 1..9u64 {
+                // (1) the reference, kk separate products of the one-column kernel
+                for j in 0..kk {
+                    let xc: Vec<f32> = Vec.with_capacity(cols)
+                    for c in 0..cols {
+                        xc.push(xall[j * cols + c])
+                    }
+                    cuda.Gpu.upload_at(dev_xj, 0u64, xc.view_of())?
+                    cuda.Gpu.gemv_nvfp4(dev_one, dev_codes, dev_scales, dev_xj, rows, cols, ts)?
+                    let col = zeros(rows)
+                    cuda.Gpu.download_at(mut col.view_of_mut(), 0u64, dev_one, 0u64, rows)?
+                    for r in 0..rows {
+                        ref[r * kk + j] = col[r]
+                    }
+                }
+                // (2) and the tiled pass over the same kk columns
+                cuda.Gpu.gemv_nvfp4_kt(dev_y, dev_codes, dev_scales, dev_x, rows, cols, kk, ts, 8u64)?
+                cuda.Gpu.download_at(mut got.view_of_mut(), 0u64, dev_y, 0u64, rows * kk)?
+                let w = worst_of(got.view_of(), ref.view_of(), rows, kk)
+                if w > worst { worst = w }
+                cuda.Gpu.sync()?
+                let t1 = std.sys.Clock.now()
+                for _ in 0..5u64 {
+                    cuda.Gpu.gemv_nvfp4_kt(dev_y, dev_codes, dev_scales, dev_x, rows, cols, kk, ts, 8u64)?
+                }
+                cuda.Gpu.sync()?
+                let us = (std.sys.Clock.now() - t1) / 5u64 / 1000u64
+                let mb = if us > 0u64 { bytes / us } else { 0u64 }
+                let per_col = if us > 0u64 { us / kk } else { 0u64 }
+                let ratio = if base_us > 0u64 { (base_us * kk) / us } else { 0u64 }
+                std.sys.Stdio.write_out("  ${kk} columns: ${us} us, ${mb} MB/s, ${per_col} us a column, ${ratio}x the passes, worst ${w}\n") catch { _ => () }
+            }
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+        let _ = cuda.Gpu.release(dev_codes) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_scales) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_x) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_xj) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_y) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_one) catch { _ => () }
+        if failed is .Some(reason) { fail reason }
+        // The tiled pass sums each row's terms in a different order than kk separate passes, so this is
+        // float reassociation over 19968 terms and not a different computation.
+        assert worst < 1.0e-3f32
+    }
+}
+
+/// The worst |difference| between two `rows * k` matrices stored k to a row.
+priv fn worst_of(a: [f32], b: [f32], rows: u64, k: u64) -> f32 {
+    let worst: f32 = 0.0f32
+    for r in 0..rows {
+        for j in 0..k {
+            let d = (a[r * k + j] - b[r * k + j]).abs()
+            if d > worst { worst = d }
+        }
+    }
+    worst
+}
