@@ -28,18 +28,22 @@ fn core_layer(
     kv: KvCache,
     w: RunW,
     lctx: LoopDev,
+    lhost: LoopDev,
     lora_on: bool,
     mut spent: Vec<f32>,
+    an: [f32],
+    pan: [f32],
+    fnorm: [f32],
+    pfn: [f32],
 ) -> Vec<f32> needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock } fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, KvError } {
     let on_card = dev.ready
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
     let qd = Q_ROWS
     let kd = KV_ROWS
-    let an = load_norm(p, g, layer_offset(l, F_ATTN_NORM), EMBED)?
     let a = if on_card {
-        norm_on_card(elem, x_in, an.view_of(), RMS_EPS)?
+        norm_on_card(elem, x_in, an, RMS_EPS)?
     } else {
-        rms_centered(x_in, an.view_of(), RMS_EPS)
+        rms_centered(x_in, an, RMS_EPS)
     }
 
     let t_card = std.sys.Clock.now()
@@ -88,22 +92,20 @@ fn core_layer(
     spent.push((std.sys.Clock.now() - t_card).to_f32() / 1_000_000.0f32)
     // o_proj maps 4096 -> 6656, so its delta belongs on the projection's output
     let o = if lora_on { add_lora(dev, o0, w, step, 3u64, 0u64, attn.view_of(), lctx)? } else { o0 }
-    let pan = load_norm(p, g, layer_offset(l, F_POST_ATTENTION_NORM), EMBED)?
     let add_attn = if on_card {
-        norm_on_card(elem, o.view_of(), pan.view_of(), POST_EPS)?
+        norm_on_card(elem, o.view_of(), pan, POST_EPS)?
     } else {
-        rms_centered(o.view_of(), pan.view_of(), POST_EPS)
+        rms_centered(o.view_of(), pan, POST_EPS)
     }
     let x = blood_inference.zeros(EMBED)
     for i in 0..EMBED {
         x[i] = x_in[i] + add_attn[i]
     }
 
-    let fnorm = load_norm(p, g, layer_offset(l, F_FFN_NORM), EMBED)?
     let m = if on_card {
-        norm_on_card(elem, x.view_of(), fnorm.view_of(), RMS_EPS)?
+        norm_on_card(elem, x.view_of(), fnorm, RMS_EPS)?
     } else {
-        rms_centered(x.view_of(), fnorm.view_of(), RMS_EPS)
+        rms_centered(x.view_of(), fnorm, RMS_EPS)
     }
     let t_card = std.sys.Clock.now()
     let gu0 = product_layer(dev, p, g, l, F_FFN_GATE, m)?
@@ -124,11 +126,10 @@ fn core_layer(
     let mlp0 = product_layer(dev, p, g, l, F_FFN_DOWN, s)?
     spent.push((std.sys.Clock.now() - t_card).to_f32() / 1_000_000.0f32)
     let mlp = if lora_on { add_lora(dev, mlp0, w, step, 6u64, 0u64, s.view_of(), lctx)? } else { mlp0 }
-    let pfn = load_norm(p, g, layer_offset(l, F_POST_FFW_NORM), EMBED)?
     let add = if on_card {
-        norm_on_card(elem, mlp.view_of(), pfn.view_of(), POST_EPS)?
+        norm_on_card(elem, mlp.view_of(), pfn, POST_EPS)?
     } else {
-        rms_centered(mlp.view_of(), pfn.view_of(), POST_EPS)
+        rms_centered(mlp.view_of(), pfn, POST_EPS)
     }
     let out = blood_inference.zeros(EMBED)
     for i in 0..EMBED {
@@ -187,7 +188,22 @@ pub fn forward_looped_at(
         fail LoadError.HostCacheOffset
     }
 
+    // The deltas stay on the card. Measured: rank-16 products on one host core cost 157 ms a token against
+    // 105 with the round trips, even though a delta is 106k multiply-adds against a layer's 44 million.
+    let lhost = loop_dev(true)?
     let elem = elem_new()?
+    // One read of every norm the core and the coda use, in the same order forward_at builds its own: four
+    // weights a layer, so a slice lookup replaces four pack reads and uploads per layer per token.
+    let norms: Vec<f32> = Vec.with_capacity(4u64 * EMBED * (N_LAYER - CORE_START))
+    let fams: [u64; 4] = [F_ATTN_NORM, F_POST_ATTENTION_NORM, F_FFN_NORM, F_POST_FFW_NORM]
+    for l in CORE_START..N_LAYER {
+        for fi in 0..4u64 {
+            let w = load_norm(p, g, layer_offset(l, fams[fi]), EMBED)?
+            for i in 0..EMBED {
+                norms.push(w[i])
+            }
+        }
+    }
     let core_spent: Vec<f32> = Vec.with_capacity(64u64)
     let logits = blood_inference.zeros(VOCAB_ROWS)
     for t in 0..tokens.len() {
@@ -206,7 +222,12 @@ pub fn forward_looped_at(
                     r = loop_mixer(r.view_of(), mprev, mw, lctx, w.amp)?
                 }
             }
-            r = core_layer(dev, p, g, elem, l, i, r.view_of(), at + t, kv1, w, lctx, true, mut core_spent)?
+            let nb = (l - CORE_START) * 4u64 * EMBED
+            r = core_layer(dev, p, g, elem, l, i, r.view_of(), at + t, kv1, w, lctx, lhost, true, mut core_spent,
+                norms.view_of()[nb..nb + EMBED],
+                norms.view_of()[nb + EMBED..nb + 2u64 * EMBED],
+                norms.view_of()[nb + 2u64 * EMBED..nb + 3u64 * EMBED],
+                norms.view_of()[nb + 3u64 * EMBED..nb + 4u64 * EMBED])?
             if t + 1u64 == tokens.len() {
                 for i2 in 0..EMBED {
                     core_out.push(r[i2])
@@ -215,7 +236,12 @@ pub fn forward_looped_at(
         }
         // the coda: layers after the core, once, on the stream pass 1 produced
         for l in CORE_END..N_LAYER {
-            r = core_layer(dev, p, g, elem, l, 0u64, r.view_of(), at + t, kv0, w, lctx, false, mut core_spent)?
+            let nb = (l - CORE_START) * 4u64 * EMBED
+            r = core_layer(dev, p, g, elem, l, 0u64, r.view_of(), at + t, kv0, w, lctx, lhost, false, mut core_spent,
+                norms.view_of()[nb..nb + EMBED],
+                norms.view_of()[nb + EMBED..nb + 2u64 * EMBED],
+                norms.view_of()[nb + 2u64 * EMBED..nb + 3u64 * EMBED],
+                norms.view_of()[nb + 3u64 * EMBED..nb + 4u64 * EMBED])?
         }
         if t + 1u64 == tokens.len() {
             let on = load_norm(p, g, global_offset(G_OUTPUT_NORM), EMBED)?
@@ -499,5 +525,54 @@ test "one token at a time lands where the batch lands" {
         std.sys.Stdio.write_out("  batch argmax ${argmax(batch)} vs stepped ${argmax(stepped)}, worst |d| ${worst}\n")?
         assert argmax(batch) == argmax(stepped)
         assert worst < 0.25f32
+    }
+}
+
+/// Where a looped token's time goes, split the way `forward_at` already splits it: milliseconds inside the
+/// products on the card, and everything else. The loop's own products are summed separately, because the
+/// question is whether the 16 extra layer visits or the 112 rank-16 matvec pairs are the cost.
+test "measure where a looped token spends its time" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let five: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
+        let one: [u32; 1] = [13796u32]
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, gguf) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let trace: Vec<f32> = Vec.with_capacity(0u64)
+        let spent: Vec<f32> = Vec.with_capacity(0u64)
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let kv0 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+
+        // prefill, then six decode steps, so the numbers describe the served shape
+        let t0 = std.sys.Clock.now()
+        let _pre = forward_looped_at(dev, p, gguf, five, 0u64, mut trace, kv0, kv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        let prefill = std.sys.Clock.now() - t0
+        let t1 = std.sys.Clock.now()
+        for i in 0..6u64 {
+            let _l = forward_looped_at(dev, p, gguf, one, five.len() + i, mut trace, kv0, kv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        }
+        let decode = std.sys.Clock.now() - t1
+        kv_free(kv0)
+        kv_free(kv1)
+        p.close()?
+
+        let card_ms: f32 = 0.0f32
+        let host_ms: f32 = 0.0f32
+        let i = 0u64
+        while i + 1u64 < spent.len() {
+            card_ms = card_ms + spent[i]
+            host_ms = host_ms + spent[i + 1u64]
+            i = i + 2u64
+        }
+        std.sys.Stdio.write_out("  prefill 5 tokens: ${prefill.to_f64() / 1.0e6f64} ms\n")?
+        std.sys.Stdio.write_out("  decode 6 tokens:  ${decode.to_f64() / 1.0e6f64} ms total, ")?
+        std.sys.Stdio.write_out("${decode.to_f64() / 6.0e6f64} ms a token\n")?
+        std.sys.Stdio.write_out("  products on the card ${card_ms} ms, host side ${host_ms} ms (all calls)\n")?
     }
 }
