@@ -39,6 +39,8 @@ pub struct Res {
     pub onorm: cuda.Buffer
     /// The rank-wide gate of every LoRA projection, `N_TARGET * LOOP_RANK` a step.
     pub gates: cuda.Buffer
+    /// The rank channels a LoRA projection has just computed, between the two halves of the pair.
+    pub rank_h: cuda.Buffer
     /// Which position the rope table currently on the card is for. Every head of every layer at one position
     /// turns by the same angles, so the table is a token's worth of work, and `layer_res` refreshes it itself
     /// rather than trusting a caller to: a table of zeros is invisible at position 0, where a window layer
@@ -68,6 +70,7 @@ pub fn res_new() -> Res needs { cuda.Gpu } fails { cuda.Error } {
         norms: cuda.Gpu.alloc(N_LAYER * 4u64 * EMBED * 4u64)?,
         onorm: cuda.Gpu.alloc(EMBED * 4u64)?,
         gates: cuda.Gpu.alloc(CORE_LEN * N_TARGET * LOOP_RANK * 4u64)?,
+        rank_h: cuda.Gpu.alloc(32u64 * 4u64)?,
         rope_pos: 0u64,
         rope_set: false,
         ready: true,
@@ -95,6 +98,7 @@ pub fn res_free(r: Res) -> () needs { cuda.Gpu } {
     let _ = cuda.Gpu.release(r.norms) catch { _ => () }
     let _ = cuda.Gpu.release(r.onorm) catch { _ => () }
     let _ = cuda.Gpu.release(r.gates) catch { _ => () }
+    let _ = cuda.Gpu.release(r.rank_h) catch { _ => () }
 }
 
 /// Every norm weight and the output norm, read once and uploaded once.
@@ -152,7 +156,10 @@ fn lora_add(
 ) -> () needs { cuda.Gpu } fails { cuda.Error } {
     let p = run_proj(w, step, slot)
     let gbase = (step * N_TARGET + slot) * LOOP_RANK
-    cuda.Gpu.res_lora(y, x, p.a_dev, p.b_dev, r.gates, gbase, p.k, p.rank, p.out, yoff, LOOP_LORA_SCALE)?
+    // Two launches rather than one: the single-launch version reads the rank-by-k matrix on one SM, which
+    // for the ffn is 425 KB and measured 52 us a projection, and the core has 112 of them a token.
+    cuda.Gpu.res_lora_a(r.rank_h, x, p.a_dev, r.gates, gbase, p.k, p.rank)?
+    cuda.Gpu.res_lora_b(y, r.rank_h, p.b_dev, p.rank, p.out, yoff, LOOP_LORA_SCALE)?
 }
 
 /// One layer, start to finish, on the card. The body is `forward_at`'s and `core_layer`'s arithmetic in the
@@ -252,8 +259,9 @@ pub fn forward_looped_res(
     lctx: LoopDev,
     record: bool,
     mut core_out: Vec<f32>,
+    mut phases: Vec<f32>,
 ) -> Vec<f32>
-    needs { std.sys.Fs, cuda.Gpu, libm.Math }
+    needs { std.sys.Fs, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     if tokens.len() == 0u64 {
         fail LoadError.NoTokens
@@ -272,6 +280,12 @@ pub fn forward_looped_res(
         cuda.Gpu.res_norm(r.resid, r.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64, EMBED,
             RMS_EPS)?
 
+        // A phase is timed with the card drained first, so what is reported is the card's work and not the
+        // host's submission time: which of the two is the gap is the question these numbers answer.
+        if record {
+            cuda.Gpu.sync()?
+        }
+        let t_pass0 = std.sys.Clock.now()
         // pass 0, stopping at the coda: the two streams pass 1 needs are the residual entering core step 0
         // and the one leaving the last core step
         for l in 0..CORE_END {
@@ -281,11 +295,21 @@ pub fn forward_looped_res(
             layer_res(mut r, dev, l, pos, kv0, 0u64, w, 0u64, false, seen)?
         }
         cuda.Gpu.download_at(mut mprev.view_of_mut(), 0u64, r.resid, 0u64, EMBED)?
+        if record {
+            cuda.Gpu.sync()?
+            phases.push((std.sys.Clock.now() - t_pass0).to_f32() / 1.0e6f32)
+        }
 
+        let t_entry = std.sys.Clock.now()
         // the entry rewrites the residual before core step 0's norm, which the layer recomputes
         let entered = loop_entry(anchor.view_of(), mprev.view_of(), w.entry, lctx, w.amp)?
         cuda.Gpu.upload(r.resid, entered.view_of())?
+        if record {
+            cuda.Gpu.sync()?
+            phases.push((std.sys.Clock.now() - t_entry).to_f32() / 1.0e6f32)
+        }
 
+        let t_core = std.sys.Clock.now()
         // the core, wearing its adapter, with a mixer before steps 1, 5, 9 and 13
         for i in 0..CORE_LEN {
             let l = CORE_START + i
@@ -309,19 +333,32 @@ pub fn forward_looped_res(
             }
         }
 
+        if record {
+            cuda.Gpu.sync()?
+            phases.push((std.sys.Clock.now() - t_core).to_f32() / 1.0e6f32)
+        }
+
+        let t_coda = std.sys.Clock.now()
         // the coda: the layers after the core, once, on the stream pass 1 produced
         for l in CORE_END..N_LAYER {
             layer_res(mut r, dev, l, pos, kv0, 0u64, w, 0u64, false, seen)?
         }
+        if record {
+            cuda.Gpu.sync()?
+            phases.push((std.sys.Clock.now() - t_coda).to_f32() / 1.0e6f32)
+        }
 
         if t + 1u64 == tokens.len() {
+            let t_head = std.sys.Clock.now()
             cuda.Gpu.res_norm(r.m, r.resid, r.onorm, 0u64, EMBED, RMS_EPS)?
             let (ko, ro) = global_shape(G_OUTPUT)
             dev_matvec_into(dev, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT), r.m, dev.y)?
-            let hraw = blood_inference.zeros(VOCAB_ROWS)
-            cuda.Gpu.download_at(mut hraw.view_of_mut(), 0u64, dev.y, 0u64, VOCAB_ROWS)?
-            for i in 0..VOCAB_ROWS {
-                logits[i] = softcap(hraw[i], OUT_MULT, LOGIT_CAP)
+            // The cap on the card: 202112 tanhs on the host were 1.3 ms of a 2.07 ms head.
+            cuda.Gpu.res_softcap(dev.y, dev.y, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+            cuda.Gpu.download_at(mut logits.view_of_mut(), 0u64, dev.y, 0u64, VOCAB_ROWS)?
+            if record {
+                cuda.Gpu.sync()?
+                phases.push((std.sys.Clock.now() - t_head).to_f32() / 1.0e6f32)
             }
         }
     }
@@ -484,6 +521,16 @@ test "the resident kernels agree with the host arithmetic" {
         let got_lora = blood_inference.zeros(yoff + rows)
         cuda.Gpu.download(dev_y, mut got_lora.view_of_mut())?
 
+        // The same pair through the two launches the served path uses, which must land where the single
+        // launch does: they differ only in how the rank reduction is spread across the card.
+        let dev_h = cuda.Gpu.alloc(rank * 4u64)?
+        cuda.Gpu.upload(dev_y, yv.view_of())?
+        cuda.Gpu.res_lora_a(dev_h, dev_x, dev_a, dev_gate, rank, k, rank)?
+        cuda.Gpu.res_lora_b(dev_y, dev_h, dev_b, rank, rows, yoff, LOOP_LORA_SCALE)?
+        let got_split = blood_inference.zeros(yoff + rows)
+        cuda.Gpu.download(dev_y, mut got_split.view_of_mut())?
+        let _ = cuda.Gpu.release(dev_h) catch { _ => () }
+
         // The same product through cuBLAS: `h = A x`, gated, then `B h`, which is what `loop_lora` does.
         let ld = loop_dev(true)?
         let proj = LoraProj {
@@ -531,7 +578,16 @@ test "the resident kernels agree with the host arithmetic" {
         // The gate goes through __expf, the fast exponential elem_silu uses as well, so it is one f32
         // step off libm's exp at 2.4e-7: a rounding difference, not a wrong index.
         assert worst_gate < 1.0e-6f32
+        let worst_split: f32 = 0.0f32
+        for i in 0..yoff + rows {
+            let diff = (got_split[i] - got_lora[i]).abs()
+            if diff > worst_split {
+                worst_split = diff
+            }
+        }
+        std.sys.Stdio.write_out("  split LoRA against the single launch: worst ${worst_split}\n")?
         assert worst_lora < 1.0e-5f32
+        assert worst_split < 1.0e-6f32
         assert untouched == 0.0f32
     }
 }
@@ -593,6 +649,7 @@ test "the resident loop lands where the host loop lands, and costs less" {
         let trace: Vec<f32> = Vec.with_capacity(0u64)
         let spent: Vec<f32> = Vec.with_capacity(0u64)
         let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
         let h0 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let h1 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let c0 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
@@ -602,7 +659,7 @@ test "the resident loop lands where the host loop lands, and costs less" {
 
         let host = forward_looped_at(dev, p, gguf, five, 0u64, mut trace, h0, h1, mut spent, w, lctx,
             mut sink) catch { failure => { p.close()?; fail failure } }
-        let mine = forward_looped_res(mut r, dev, p, gguf, five, 0u64, c0, c1, w, lctx, false, mut sink) catch {
+        let mine = forward_looped_res(mut r, dev, p, gguf, five, 0u64, c0, c1, w, lctx, false, mut sink, mut tail) catch {
             failure => { p.close()?; fail failure }
         }
 
@@ -616,12 +673,12 @@ test "the resident loop lands where the host loop lands, and costs less" {
         }
         let host_tok_us = (std.sys.Clock.now() - t2) / 6000u64
 
-        let _rp = forward_looped_res(mut r, dev, p, gguf, five, 0u64, d0, d1, w, lctx, false, mut sink) catch {
+        let _rp = forward_looped_res(mut r, dev, p, gguf, five, 0u64, d0, d1, w, lctx, false, mut sink, mut tail) catch {
             failure => { p.close()?; fail failure }
         }
         let t3 = std.sys.Clock.now()
         for i in 0..6u64 {
-            let _x = forward_looped_res(mut r, dev, p, gguf, one, five.len() + i, d0, d1, w, lctx, false, mut sink) catch {
+            let _x = forward_looped_res(mut r, dev, p, gguf, one, five.len() + i, d0, d1, w, lctx, false, mut sink, mut tail) catch {
                 failure => { p.close()?; fail failure }
             }
         }
@@ -774,7 +831,7 @@ test "each resident core step lands where the host core stream does" {
 
         let host_logits = forward_looped_at(dev, p, gguf, one, 0u64, mut trace, kh0, kh1, mut spent, w, lctx,
             mut theirs) catch { failure => { p.close()?; fail failure } }
-        let mine_logits = forward_looped_res(mut r, dev, p, gguf, one, 0u64, kc0, kc1, w, lctx, true, mut mine) catch {
+        let mine_logits = forward_looped_res(mut r, dev, p, gguf, one, 0u64, kc0, kc1, w, lctx, true, mut mine, mut sink) catch {
             failure => { p.close()?; fail failure }
         }
         // The logits for the same single token, which is the comparison the core stream cannot make: it is
@@ -826,5 +883,68 @@ test "each resident core step lands where the host core stream does" {
         res_free(r)
         p.close()?
         assert first_bad == CORE_LEN
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Where a resident token's 28 ms goes. The products are 18.5 GB at the kernel's measured 1.03 TB/s, which
+// is 18 ms, so something like ten milliseconds is somewhere else. This says where.
+// ------------------------------------------------------------------------------------------------
+
+test "measure where a resident token's time goes" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let five: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
+        let one: [u32; 1] = [13796u32]
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, gguf) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r = res_new() catch { failure => { p.close()?; fail failure } }
+        let r = res_load_norms(mut r, p, gguf) catch { failure => { p.close()?; fail failure } }
+        let r = res_load_gates(mut r, w) catch { failure => { p.close()?; fail failure } }
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+        let phases: Vec<f32> = Vec.with_capacity(64u64)
+        let d0 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let d1 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+
+        let warmed = forward_looped_res(mut r, dev, p, gguf, five, 0u64, d0, d1, w, lctx, false, mut sink,
+            mut tail) catch { failure => { p.close()?; fail failure } }
+        let _w = warmed
+        // six decode steps, the last one measured through the recorder
+        let i = 0u64
+        while i + 1u64 < 6u64 {
+            let _x = forward_looped_res(mut r, dev, p, gguf, one, five.len() + i, d0, d1, w, lctx, false,
+                mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+            i = i + 1u64
+        }
+        let t0 = std.sys.Clock.now()
+        let _last = forward_looped_res(mut r, dev, p, gguf, one, five.len() + 5u64, d0, d1, w, lctx, true,
+            mut tail, mut phases) catch { failure => { p.close()?; fail failure } }
+        let whole_us = (std.sys.Clock.now() - t0) / 1000u64
+
+        kv_free(d0)
+        kv_free(d1)
+        res_free(r)
+        let base = phases.len() - 5u64
+        let pass0 = phases[base]
+        let entry = phases[base + 1u64]
+        let core = phases[base + 2u64]
+        let coda = phases[base + 3u64]
+        let head = phases[base + 4u64]
+        let total = pass0 + entry + core + coda + head
+        std.sys.Stdio.write_out("  pass 0 (34 layers): ${pass0} ms\n") catch { _ => () }
+        std.sys.Stdio.write_out("  the entry:          ${entry} ms\n") catch { _ => () }
+        std.sys.Stdio.write_out("  the core (16):      ${core} ms\n") catch { _ => () }
+        std.sys.Stdio.write_out("  the coda (18):      ${coda} ms\n") catch { _ => () }
+        std.sys.Stdio.write_out("  the head:           ${head} ms\n") catch { _ => () }
+        std.sys.Stdio.write_out("  sum ${total} ms, of which the products are 18.0 at 1.03 TB/s\n") catch { _ => () }
+        std.sys.Stdio.write_out("  a token with the recorder draining: ${whole_us} us\n") catch { _ => () }
+        p.close()?
+        assert total > 0.0f32
     }
 }

@@ -128,6 +128,14 @@ pub service Gpu {
     /// One LoRA projection in one launch: `y[yoff + r] += scale * B (gate[goff ..] * A x)`.
     fn res_lora(y: Buffer, x: Buffer, a: Buffer, b: Buffer, gate: Buffer, goff: u64, k: u64, rank: u64,
                 out: u64, yoff: u64, scale: f32) fails { Error }
+
+    /// The LoRA pair in two halves. `res_lora_a` writes the rank channels, `res_lora_b` the output rows:
+    /// one launch each, sharing the work across the card rather than reading `a` on a single SM.
+    fn res_lora_a(h: Buffer, x: Buffer, a: Buffer, gate: Buffer, goff: u64, k: u64, rank: u64) fails { Error }
+    fn res_lora_b(y: Buffer, h: Buffer, b: Buffer, rank: u64, out: u64, yoff: u64, scale: f32) fails { Error }
+
+    /// `dst[i] = cap * tanh(src[i] * mult / cap)`.
+    fn res_softcap(dst: Buffer, src: Buffer, n: u64, mult: f32, cap: f32) fails { Error }
     /// `y[rows] = dequant(codes, scales) * x[cols]` for four lanes at once: `x` holds `cols` positions
     /// of four interleaved floats and `y` is `rows` positions of four. One pass over the weights serves
     /// four sequences, which is what makes batching lanes nearly free on a bandwidth-bound decode.
@@ -537,6 +545,66 @@ pub layer Live: Gpu needs { Sys } {
             fail Error.KernelLaunchFailed { code: rc }
         }
         fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn res_lora_a(h: Buffer, x: Buffer, a: Buffer, gate: Buffer, goff: u64, k: u64, rank: u64) fails { Error } {
+        if rank == 0u64 || rank > 32u64 {
+            fail Error.SizeMismatch { expected: 32u64, actual: rank }
+        }
+        if h.bytes < rank * 4u64 {
+            fail Error.SizeMismatch { expected: rank * 4u64, actual: h.bytes }
+        }
+        if x.bytes < k * 4u64 {
+            fail Error.SizeMismatch { expected: k * 4u64, actual: x.bytes }
+        }
+        if a.bytes < rank * k * 4u64 {
+            fail Error.SizeMismatch { expected: rank * k * 4u64, actual: a.bytes }
+        }
+        if gate.bytes < (goff + rank) * 4u64 {
+            fail Error.SizeMismatch { expected: (goff + rank) * 4u64, actual: gate.bytes }
+        }
+        let rc = Sys.bi_res_lora_a(h.handle.to_i64(), x.handle.to_i64(), a.handle.to_i64(),
+            gate.handle.to_i64(), goff.to_i64(), k.to_i64(), rank.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn res_lora_b(y: Buffer, h: Buffer, b: Buffer, rank: u64, out: u64, yoff: u64, scale: f32) fails { Error } {
+        if rank == 0u64 || rank > 32u64 {
+            fail Error.SizeMismatch { expected: 32u64, actual: rank }
+        }
+        if y.bytes < (yoff + out) * 4u64 {
+            fail Error.SizeMismatch { expected: (yoff + out) * 4u64, actual: y.bytes }
+        }
+        if h.bytes < rank * 4u64 {
+            fail Error.SizeMismatch { expected: rank * 4u64, actual: h.bytes }
+        }
+        if b.bytes < out * rank * 4u64 {
+            fail Error.SizeMismatch { expected: out * rank * 4u64, actual: b.bytes }
+        }
+        let rc = Sys.bi_res_lora_b(y.handle.to_i64(), h.handle.to_i64(), b.handle.to_i64(),
+            rank.to_i64(), out.to_i64(), yoff.to_i64(), scale.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn res_softcap(dst: Buffer, src: Buffer, n: u64, mult: f32, cap: f32) fails { Error } {
+        if dst.bytes < n * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4u64, actual: dst.bytes }
+        }
+        if src.bytes < n * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4u64, actual: src.bytes }
+        }
+        let rc = Sys.bi_res_softcap(dst.handle.to_i64(), src.handle.to_i64(), n.to_i64(),
+            mult.to_bits().to_i64(), cap.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
 
     fn gemv_nvfp4_l4(dst: Buffer, codes: Buffer, scales: Buffer, x: Buffer, rows: u64, cols: u64, ts: f32) fails { Error } {
