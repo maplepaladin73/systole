@@ -133,7 +133,7 @@ fn parse_port(s: str) -> i32 {
     n
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, blas.Error, LoadError, cuda.Error, ParityError, glimmer.LoadError, glimmer.KvError, pack.Status, pack.ShapeError, net.Error } {
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, blas.Error, LoadError, cuda.Error, ParityError, glimmer.LoadError, glimmer.KvError, pack.Status, pack.ShapeError, net.Error, std.Malformed } {
     // Serving is a different program with the same binary, and it is chosen before anything loads: a server
     // that first ran the step-2a demo would waste a minute and a model's worth of memory on the way.
     if std.sys.Env.var("BLOOD_SERVE_PORT") is .Some(port_text) {

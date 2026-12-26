@@ -694,3 +694,40 @@ So the shape to implement is: entry norm and gate, then four rounds of (four LoR
 with `pass_delta` scaling a step's delta where it is applied and `rem_delta` scaling what it leaves on the
 residual. Cross-check names and ordering against basalt's `src/models/museglimmer/loop/` before writing it —
 the gating semantics are the part most likely to be misread from tensor names alone.
+
+## The loop, serving, and what is left (state at the end of this session)
+
+**Working, with evidence:**
+
+| what | evidence |
+|---|---|
+| the looped forward matches an independent oracle | argmax 13796 both, top logit 18.4557 vs 18.4478, rms 5.5061 vs 5.4972, worst element 0.19 of 202112 |
+| a neutral adapter reproduces the base model exactly | `worst |d| 0.0`, argmax 13796 both |
+| one token at a time equals a batch pass | argmax 26 both, `worst |d| 0.0` |
+| the entry moves the anchor as the oracle says | 0.0062044 .. 0.0079172 against 0.006204 .. 0.007917 |
+| all seven projections of a core step | worst 4e-9 against Python, through the served loader |
+| Glummer answers over HTTP from Blood | `{"tokens":[13796],"ms":612.16,"tok_per_s":9.69}` — token 13796 is `' Paris'` |
+
+**The files that matter now:** `glimmer_loop_run.blood` (the real adapter: entry, 4 mixers, 112 LoRA tables,
+loaded from `tools/loop_ckpt`), `glimmer_loop_pass.blood` (`core_layer`, `forward_looped_at`, and the gates),
+`glimmer_serve.blood` (the server), `tools/loop_full_ref.py` (the numpy oracle), `vendor/net/` (sockets).
+
+**The schedule, which cost three attempts to get right:** pass 0 runs layers 0..33 only; pass 1 revisits
+[18, 34) with the entry before step 0 and a mixer before steps 1, 5, 9, 13, each layer wearing LoRA table i;
+then the coda — layers 34..51 — runs **once** on pass 1's stream. Pass 1 and the coda keep their own KV caches
+that persist across tokens. Getting any of that wrong yields plausible logits, not an error.
+
+**Not done: throughput.** At 9.69 tok/s the looped engine is ~9x off basalt's 84-110. The per-token cost is
+68 layer visits against the base model's 52, plus 112 rank-16 matvec pairs and the entry/mixer, so the loop
+itself is not the main problem — the base engine at 17.8 tok/s was already 5x off. Closing this needs the
+tensor-core GEMV path (dequantise a code tile to bf16 in shared memory, `mma` into f32 accumulators) or
+speculative decoding, as ROADMAP.md says. Nothing here has been optimised for speed yet.
+
+**Also not done:** a tokenizer, so clients must send token ids. `tools/glimmer_tok.py` is a working GPT-2
+byte-level BPE for this pack and is what a Blood port should be checked against; the pack carries
+`tokenizer/vocab.json`, `merges.txt`, `token_type.json` and a chat template.
+
+**Two process notes worth keeping.** First, a whole-forward logit comparison only ever says "wrong"; the
+per-step core dump (`--save-core` in the oracle, the `core_out` sink in Blood) is what localised three
+separate defects. Second, `kill` on `blood run` does not release the card — the runner process
+(`.blood/store-main/run/...`) must be killed by pid, and a second server then fails with `AllocFailed`.
