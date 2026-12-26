@@ -1,0 +1,18 @@
+query-v2 test scope=workspace
+glimmer.s2 attention split geometry and parity (depth 0, Direct) native
+  pass cases=1
+SPLIT_GEOMETRY wave=170 global_group=1543 global_groups=170 window_group=32 window_groups=64 part_bytes=2828800
+SPLIT_SPAN_TABLE npos6=2 npos64=16 npos700=32 npos2048=64 npos4000=125 full=170 window64=16 window_full=64
+SPLIT_PARITY npos=6 global_max_abs_diff=0.0 window_max_abs_diff=1.1920929e-7
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2
+
+glimmer.s2 attention split parity at long context (depth 0, Direct) native
+  pass cases=1
+LONG_GEOMETRY old_global_groups=16 old_window_groups=1 new_global_groups=170 new_window_groups=64 npos=4000
+LONG_PARITY_GLOBAL npos=4000 old_groups=16 new_groups=170 partition_max_abs_diff=2.6077032e-8 same_partition_max_abs_diff=0.0
+LONG_PARITY_WINDOW npos=2048 old_groups=1 new_groups=64 partition_max_abs_diff=1.0803342e-7 same_partition_max_abs_diff=0.0
+()
+
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0

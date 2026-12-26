@@ -1,0 +1,73 @@
+/// The partition change at depths where the two partitions actually differ.
+///
+/// The six-position split test cannot see a reordering: both the old sixteen groups and the new one
+/// hundred seventy give every live group one position there, so the sums fold in the same order by
+/// construction. This test fills four thousand positions through the production quantiser and attends
+/// them twice, once through the geometry production ran before the split (16 global groups, one
+/// windowed group) and once through the wave-sized geometry (170 and 64), then compares. A third cache
+/// is built with the same split as the second and compared with it, so a nonzero reading above is
+/// attributable to the partition rather than to the allocator, the fill or the read-back.
+///
+/// Only layers zero and three are present: zero is windowed, three is global, and a ranged cache of
+/// four layers is enough to exercise both kinds without allocating the full model's cells twice.
+namespace glimmer
+
+test "s2 attention split parity at long context" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let first: u64 = 0u64
+        let end: u64 = 4u64
+        let npos: u64 = 4000u64
+        let old = kv_new_ranged_split(1u64, KV_CONTEXT, KV_RING, KV_GROUP, KV_GROUP, first, end)?
+        let new = kv_new_ranged_split(1u64, KV_CONTEXT, KV_RING, 1543u64, KV_WINDOW_POSITIONS, first, end)?
+        let ctl = kv_new_ranged_split(1u64, KV_CONTEXT, KV_RING, 1543u64, KV_WINDOW_POSITIONS, first, end)?
+        std.sys.Stdio.write_out("LONG_GEOMETRY old_global_groups=${old.lanes[0u64].layers[3u64].groups} old_window_groups=${old.lanes[0u64].layers[0u64].groups} new_global_groups=${new.lanes[0u64].layers[3u64].groups} new_window_groups=${new.lanes[0u64].layers[0u64].groups} npos=${npos}\n")?
+        assert old.lanes[0u64].layers[0u64].groups == 1u64
+        assert old.lanes[0u64].layers[3u64].groups == 16u64
+        assert new.lanes[0u64].layers[0u64].groups == 64u64
+        assert new.lanes[0u64].layers[3u64].groups == 170u64
+        assert ctl.lanes[0u64].layers[3u64].groups == 170u64
+
+        let q: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+        for i in 0..32u64 * 128u64 {
+            q.push(((i * 5u64 % 37u64).to_f32() - 18.0f32) / 500.0f32)
+        }
+        for pos in 0..npos {
+            let k = blood_inference.pattern(KV_ROWS, pos + 1u64)
+            let v = blood_inference.pattern(KV_ROWS, pos + 100u64)
+            kv_write(old, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(new, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(ctl, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+        }
+        let g_old = kv_attend(old, 0u64, 3u64, q.view_of(), npos)?
+        let g_new = kv_attend(new, 0u64, 3u64, q.view_of(), npos)?
+        let g_ctl = kv_attend(ctl, 0u64, 3u64, q.view_of(), npos)?
+        let g_part = blood_inference.max_abs_diff(g_old.view_of(), g_new.view_of())
+        let g_self = blood_inference.max_abs_diff(g_new.view_of(), g_ctl.view_of())
+        std.sys.Stdio.write_out("LONG_PARITY_GLOBAL npos=${npos} old_groups=16 new_groups=170 partition_max_abs_diff=${g_part} same_partition_max_abs_diff=${g_self}\n")?
+
+        for pos in 0..KV_RING {
+            let k = blood_inference.pattern(KV_ROWS, pos + 1u64)
+            let v = blood_inference.pattern(KV_ROWS, pos + 100u64)
+            kv_write(old, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+            kv_write(new, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+            kv_write(ctl, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+        }
+        let w_old = kv_attend(old, 0u64, 0u64, q.view_of(), KV_RING)?
+        let w_new = kv_attend(new, 0u64, 0u64, q.view_of(), KV_RING)?
+        let w_ctl = kv_attend(ctl, 0u64, 0u64, q.view_of(), KV_RING)?
+        let w_part = blood_inference.max_abs_diff(w_old.view_of(), w_new.view_of())
+        let w_self = blood_inference.max_abs_diff(w_new.view_of(), w_ctl.view_of())
+        std.sys.Stdio.write_out("LONG_PARITY_WINDOW npos=${KV_RING} old_groups=1 new_groups=64 partition_max_abs_diff=${w_part} same_partition_max_abs_diff=${w_self}\n")?
+
+        kv_free(old)
+        kv_free(new)
+        kv_free(ctl)
+
+        // A partition change may only move the summation order, so the same-partition control must be
+        // exactly zero and the partition difference must stay inside the existing 1e-3 attention bar.
+        assert g_self == 0.0f32
+        assert w_self == 0.0f32
+        assert g_part <= 1.0e-3f32
+        assert w_part <= 1.0e-3f32
+    }
+}

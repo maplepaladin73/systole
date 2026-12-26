@@ -64,6 +64,10 @@ pub extern service Sys {
     /// Writes the device's compute capability as `major.minor` into `out`.
     priv fn bi_compute_cap(@ptr mut out: [u8], cap: i64) -> i64 = "bi_compute_cap";
 
+    /// Largest position-group count that fills one wave of `kv_attn_partial` on this device, or a
+    /// negative shim error code. Queried from the driver's SM count and the kernel's occupancy.
+    priv fn bi_kv_wave_groups() -> i64 = "bi_kv_wave_groups";
+
     /// 1 when the architecture the kernel was compiled for matches device 0's compute capability.
     priv fn bi_arch_targets_device() -> i32 = "bi_arch_targets_device";
 
@@ -157,6 +161,11 @@ pub extern service Sys {
 
     /// Four lanes through one pass of the same weights: `x` and the destination are interleaved by lane.
     priv fn bi_gemv_nvfp4_l4(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64, ts_bits: i64) -> i32 = "bi_gemv_nvfp4_l4";
+    /// The transposed four lanes: a lane owns a group and keeps its four activations in registers,
+    /// walking `rows_per` rows a block, so one read of the codes serves four lanes.
+    priv fn bi_gemv_nvfp4_k4m(d0: i64, d1: i64, d2: i64, d3: i64, codes: i64, scales: i64,
+                              x0: i64, x1: i64, x2: i64, x3: i64, rows: i64, cols: i64,
+                              ts_bits: i64, rows_per: i64, warps: i64) -> i32 = "bi_gemv_nvfp4_k4m";
 
     /// Stores one position's keys and values as int8 cells, `pos % cap` being the slot.
     priv fn bi_kv_put(cells: i64, scales: i64, kv: i64, pos: i64, cap: i64) -> i32 = "bi_kv_put";

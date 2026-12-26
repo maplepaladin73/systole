@@ -1,0 +1,504 @@
+# Performance: what a token costs, what was measured, what is next
+
+This file is the measurement record for `systole`. Every number below was produced on the RTX 5090
+in this machine (`host`, 170 multiprocessors, 1.79 TB/s of GDDR7) by a test in `prototype/` or by
+the served HTTP path, and every entry names the test or the run that produced it. Numbers without a
+source do not belong in this file.
+
+The engine reads Amuse-Glummer-30B-v1-NVFP4 (19.3 GB on disk, SHA `24cf16df…`). The trunk is looped:
+one token walks the same weight bytes more than once, so the pack is read once per token, not once
+per layer-pass.
+
+## 1. Where a token's time goes today
+
+`glimmer.measure where a resident token's time goes`, one lane, resident path:
+
+| phase | measured |
+|---|---|
+| one 34-layer pass | 10.03 ms |
+| the entry | 0.104 ms |
+| the core (16 layers) | 6.637 ms |
+| the coda (18 layers) | 5.290 ms |
+| the head | 0.698 ms |
+| the products | 18.0 GB at 1.03 TB/s |
+| a token, recorder draining | 22.9 ms |
+
+The products are the whole story: 18.0 GB of weight bytes at 1.03 TB/s is 17.5 ms, and 1.03 TB/s is
+**58 % of the card's 1.79 TB/s peak**. Everything else in the engine — attention, norms, the head,
+the gate, the sampling — together costs a few milliseconds.
+
+What the card loop costs, and what serving adds around it:
+
+| path | per token |
+|---|---|
+| one token of the resident loop, card side (`glimmer.the resident loop lands where the host loop lands…`) | 18.34 ms |
+| the same token's host reference path | 11.96 ms |
+| served decode over HTTP, lane 0, both arms (16 tokens after a 5-token prompt) | 22.0–23.6 ms |
+| the first served request, including one-time weight page-in and the prefill | 107–112 ms |
+| **four lanes at 262144 positions, one token step** (`glimmer.one token step at 262144, four lanes, timed whole`) | **114.4 ms** — 34.9 tokens a second across the four lanes |
+| the same step at 262144 with one lane, before the four-lane path existed | 993 ms |
+| a prefill position at 262144, four lanes | 110.4 ms |
+
+The last three rows are what §8 is about: four sequences at full 262144 context on one 5090, which is the
+shape this engine is built for and the one the single-lane rows above do not answer. They are 114.4 ms a
+step for all four lanes together -- the four lanes share one read of the weights -- against 993 ms the same
+step cost a single lane before that path existed.
+
+The served decode is `engine_tok_per_s` inverted, not `ms / max_new`: `ms` covers the whole request,
+so dividing it by sixteen charges the prefill and the one-time ~90 ms first-call cost to every token.
+Served decode at 22.6 ms against a resident loop at 18.34 ms leaves **~4.3 ms per token of
+orchestration** around the loop — the logits download, the host `pick`, and a synchronisation per
+step. That is 19 % of a token rather than the majority; the weight traffic below is the majority.
+
+## 2. Attention: the full-capacity blocker, and its fix
+
+Measured before the split, at the real capacities a served lane uses
+(`fourlane-attn-depth-evidence-1798289915643625501`, test SHA `185d923b…`):
+
+| pass | measured |
+|---|---|
+| global layer, 262144 positions, 16 cap-derived groups | 13.055 ms |
+| windowed layer, 2048-position ring, 1 group | 1.095 ms |
+| served mix, 17 global + 51 windowed | **277.8 ms/token** of attention alone |
+
+That is a hard ceiling of ~3.6 tok/s before a single weight byte is read, which is why the split came
+first. The partial launch is `(groups × 2)` blocks of 512 threads against 170 multiprocessors, so
+sixteen groups put 32 blocks in front of the card and leave it idle.
+
+Group sweep at full capacity (`fourlane-attn-groups-evidence-1798290280002735100`, test SHA
+`33641e9d…`), median of five timed calls, one warm-up, global 262144 positions:
+
+| groups | median |
+|---|---|
+| 16 | 13.073 ms |
+| 32 | 6.463 ms |
+| 64 | 3.181 ms |
+| 128 | 1.606 ms |
+| **170** | **1.218 ms** |
+| 256 | 1.586 ms |
+| 384 | 1.598 ms |
+| 512 | 1.616 ms |
+| 768 | 1.446 ms |
+| 1024 | 1.551 ms |
+
+170 is the minimum and it is exactly one wave; 171 is the first count that needs two, and the curve
+says so. Windowed ring, 2048 positions:
+
+| groups | median |
+|---|---|
+| 1 | 1.097 ms |
+| 2 | 560 µs |
+| 4 | 284 µs |
+| 8 | 147 µs |
+| 16 | 78 µs |
+| 32 | 45 µs |
+| **64** | **32 µs** |
+| 128 | 36 µs |
+| 256 | 60 µs |
+| 512 | 104 µs |
+
+Numerical cost of the repartition, same run: max drift ≤ 2.0e-4 against the sixteen-group result at
+full depth, mean 4.3e-5–5.4e-5, and ≤ 2.4e-5 on the ring. The split only changes the order the
+partial maxima and sums fold in.
+
+With the split, the same served mix is **17 × 1.218 + 51 × 0.0316 = 22.3 ms/token** of attention at
+full capacity — **12.5× less**, and no longer the ceiling. That figure is a full-capacity
+projection built from the two component measurements above, not a served 262144-position request;
+the served four-lane run is still ahead (see §5).
+
+## 3. Short contexts: the count has to follow the span
+
+A cache is built for the deepest pass it will ever serve, so it carries 170 groups even when only a
+few dozen positions are live. `s2 short-context attention policy sweep` measured three policies at
+each depth — the card-derived count, the count production ran before the split, and the span table's
+count — median of five calls, same cache, same query:
+
+| layer | live positions | card-derived | pre-split | span table |
+|---|---|---|---|---|
+| global | 64 | 26.700 µs (170) | 13.506 µs (16) | **13.486 µs (16)** |
+| global | 700 | 32.641 µs (170) | 28.304 µs (16) | **20.259 µs (32)** |
+| global | 2048 | 35.767 µs (170) | 59.312 µs (16) | **26.721 µs (64)** |
+| windowed | 64 | 20.529 µs (64) | 40.597 µs (1) | **15.970 µs (16)** |
+| windowed | 700 | 24.005 µs (64) | 379.168 µs (1) | **24.146 µs (32)** |
+
+So the one-wave count is the right count only at depth: at 64 live positions it costs twice the
+pre-split pass, because the combine folds 170 partials of which 106 are empty. The engine therefore
+picks the count per pass from the span table in `kv_span_groups`, capped by the count the lane's
+partial buffer was sized for:
+
+| span | groups |
+|---|---|
+| ≤ 8 | 2 |
+| ≤ 128 | 16 |
+| < 1024 | 32 |
+| ≤ 2048 | 64 |
+| ≤ 4096 | `ceil(span / 32)` |
+| ≤ 12288 | 129 |
+| beyond | the count the cache was built with |
+
+Every entry is the fastest of the three measured policies at that depth, and the sweep asserts the
+table wins or ties at each one (`SPLIT_SPAN_TABLE` in `s2 attention split geometry and parity`).
+
+## 4. What the repartition costs numerically
+
+| check | measured |
+|---|---|
+| six positions, global, old geometry vs split | **0.0** (bit-identical) |
+| six positions, windowed | 1.19e-7 |
+| 4000 positions, global, 16 groups vs 170 | 2.61e-8 |
+| 4000 positions, windowed, 1 group vs 64 | 9.69e-8 |
+| same-partition control, both depths | **0.0** |
+
+The six-position global case is bit-identical for a structural reason, not by luck: both partitions
+give every live group one position, so the sums fold in the same order. The long-context test
+(`s2 attention split parity at long context`) is the one that can see a reordering, and a third cache
+built with the same split pins that the difference is the partition and not the allocator.
+
+## 5. Served path, lane 0, this increment
+
+`fourlane-s2-http-ab.py`, fresh server per arm, prompt `[954, 7963, 323, 11698, 373]`, 16 tokens,
+temperature 0, seed 1, pack SHA `24cf16df…`:
+
+| arm | tokens | engine ms | startup | memory after boot |
+|---|---|---|---|---|
+| pre-change base | `[13796, 26, 13796, 373, 5711, 393, 290, 427, 161580, 47214, 26, 589, 427, 161580, 47214, 373]` | 473.24 | 11.0 s | 18148 MiB |
+| split + span table | identical | 468.07 | 12.0 s | 18156 MiB |
+
+Both arms answered the same request twice with identical tokens, and both closed port 8477. The
+1.1 % gain is what this change should show at 21 live positions: the split is aimed at full
+capacity, and at short context the count is back to 16 groups.
+
+## 6. Bottlenecks, in the order they cost time
+
+1. **Weight bandwidth.** 18.0 GB per token at 1.03 TB/s, 17.5 ms of every token, at any context.
+   The card's peak is 1.79 TB/s, so the headroom here is ~7 ms/token if the GEMV can be pushed to
+   75 %. This is the largest single lever left and it is not an attention problem.
+2. **Served-path overhead.** 22.6 ms served decode against an 18.34 ms resident loop: ~4.3 ms/token
+   of host work and synchronisation per step. It needs measuring and cutting, not a kernel, and it is
+   the second lever after bandwidth.
+3. **Attention at full capacity** was 277.8 ms/token and is now a 22.3 ms projection. Remaining cost
+   is the windowed path (51 × 32 µs ≈ 1.6 ms) plus 17 × 1.2 ms of global passes.
+4. **One lane at a time.** Attention is issued per lane, and each lane owns one partial buffer
+   (`32 × groups × 130 × 4` bytes, 2.83 MB at 170 groups). Four concurrent 262144-position lanes
+   need that buffer per lane in flight, and a scheduler that keeps four lanes' passes in the same
+   wave. This is the next construction step, not a tuning step. The weight read for four lanes at
+   once now exists (`gemv_nvfp4_k4m`, 2.05x), so what is left here is the step that uses it.
+5. **No scheduler, no chunked prefill.** A prompt is one synchronous pass, so a long prompt blocks
+   the other lanes and there is no batching to amortise the weight read across lanes.
+
+## 7. Four lanes through one read of the weights
+
+The four-lane step's whole premise is that a weight byte read once can serve four sequences, so the
+token cost of the products divides by four. The first attempt at that, `gemv_nvfp4_l4`, kept the
+one-row-per-warp shape and gave each lane its own column of the activation: it read the whole
+activation vector once per row, four columns wide, which is 320 KB a row and about 5 GB a pass. It
+measured **289 GB/s** and 637 us for four columns, so four lanes bought ~11 % a lane instead of 4x.
+Reading harder cannot fix a vector read once per row; the read has to happen once per block.
+
+`gemv_nvfp4_k4m` transposes the ownership. A lane owns one group of sixteen columns and keeps that
+group's sixteen activations **for all four lanes** in registers -- 64 floats -- then walks `rows_per`
+rows. The codes are the only per-row traffic: 8 bytes a lane, 256 bytes a warp, one coalesced
+request. A row's sum still runs over all 1248 groups, so a block covers all of them: `warps`
+warps, each taking 32 groups a time and looping over the group windows (39 windows of 32 groups for
+19968 columns), with the per-warp partials rejoined through shared memory by four threads in fixed
+warp order.
+
+| shape | one pass (1 lane) | four passes (4 lanes, today) | `k4m` (4 lanes) | per-lane cost |
+|---|---|---|---|---|
+| 16384 x 19968, 184 MB | 177 us at 1.04 TB/s | 710 us | **346 us** at 8 warps, 16 rows | 86.5 us, **2.05x better** |
+
+Measured on the same tensor as every other GEMV number here, 10 reps after a warm pass, and the
+k4m result is bit-identical to the four separate passes when a row fits one group window and within
+4.8e-7 of them when it needs three.
+
+Two things had to be built and one had to be thrown away, in this order:
+
+- **A windowed write was wrong and looked right.** With one block per 32 groups, several blocks write
+  the same row, so the first version had them all store `y[r]`, which races. The 512-column parity
+  test -- one window -- passed at 0.0, and the timing was believable, so only a parity run at 19968
+  columns caught it. The fix is the shared-memory join above, which is also what keeps the result
+  independent of scheduling: atomic adds into `y` would have made a token depend on which block
+  arrived first.
+- **A test read the wrong buffer and blamed the kernel.** The parity test ran four single-lane
+  passes first, each uploading its own activation into lane 0's buffer, so the four-lane call read
+  the fourth activation on lane 0 and the comparison failed by a whole sequence. The kernel was
+  correct; the test was not.
+- **Warps and rows want to be small.** 16 warps of 512 threads is the wrong shape: it is one block an
+  SM and 16 warps of latency hiding over a 184 MB stream. 8 warps with 16 rows measured 346 us
+  against 527 us at 16 warps, and 13 warps -- which divides 39 windows exactly and so wastes no lane
+  -- measured 456 us, so a tight window count is worth less than occupancy here.
+
+What this is worth on a token: the products are 17.5 ms of a 22.6 ms token, and 2.05x on them is
+about 8.5 ms, so a four-lane decode step should land near 13.6 ms/token/lane before any other work.
+It is not the 4x the arithmetic suggests, and the gap is measured rather than guessed: the tail window
+(1248 groups is 2.4 passes of 512), the register cost of 64 activation floats a thread, and the
+twenty shuffles a row that the reduction needs are all still in the way.
+
+## 8. Four lanes through the whole loop
+
+`gemv_nvfp4_k4m` splits a four-lane step's products (section 7). A step is more than products, so the
+layer and then the schedule were split next.
+
+`layer_res4` is `layer_res` with the five projections a layer reads issued once for four activations:
+`q|gate|k|v`, the attention output projection, and the ffn's gate, up and down. Everything else stays
+per lane -- the rotation table, which is a different position per lane; the KV ring writes; attention,
+which attends over its own length per lane; the residual, the normed results, every intermediate, and
+the LoRA rank buffers. The order of operations inside the layer is the one-lane order exactly, because
+the parity test is against exactly that.
+
+| one layer, four lanes against four single-lane layers | |
+|---|---|
+| per step, worst disagreement | **8.1e-6** on residuals of magnitude 6.7 to 86.9 |
+| the same comparison after six chained steps | **0.063** on one lane |
+
+The second row is not a regression, and it is the more useful number. A chained comparison lets the
+int8 KV cell be the amplifier: two runs that differ by 1e-5 in a key land on opposite sides of the same
+quantization boundary, and the attention that reads that key moves by a quantization step rather than
+by 1e-5. Measured rather than assumed -- the same four lanes disagree by 8.1e-6 at every one of six
+steps and by 0.063 after all six. So the parity test compares per step, and the end-to-end test asks
+the question that actually matters: does the model predict the same token.
+
+`forward_looped_res4` is the whole schedule for four lanes: pass 0, the entry, sixteen core steps with
+a mixer before steps 1, 5, 9 and 13, the coda, and the head. Shared: the schedule and every weight
+read. Per lane: the token row, the positions, the two KV streams, the residual, the rotation table, and
+the entry and mixer results, which are host arithmetic and run a lane at a time because that is the
+code the one-lane path runs.
+
+| four lanes through the loop against four single-lane runs | |
+|---|---|
+| argmax, four lanes | **13796 / 954 / 6996 / 954** -- all four equal to the single-lane prediction |
+| worst logit difference | 0.043 / 0.298 / 0.314 / 1.36, logits capped at +/-3.92 |
+
+Those logit differences are the int8 KV amplification above, at 68 layers and five tokens, where the
+per-layer paths agree to 8.1e-6. What the test asserts is the prediction, because a quantization step
+in a key is a real difference in the arithmetic, not a defect in the merge. A future parity gate that
+wants bit-exact logits has to compare an f32 KV, which is a different memory budget.
+
+Two bugs this found, both in the launcher rather than in the kernel:
+
+- **One launch covers 2048 blocks.** `MAX_GRID` is 2048 and `rows_per` 16, so one `k4m` call reaches
+  32768 rows. The output projection is 202112 rows -- 12632 tiles -- so the four-lane head returned
+  `SizeMismatch` and the four-lane forward failed at its last step, after 52 layers had passed. The
+  kernel now takes the row it starts at (`row_base`) and the launcher walks the tensor in grid-sized
+  chunks: 40000 rows over two launches is **bit-identical** (worst 0.0) to the four single-lane passes.
+- **A comparison after chained steps blames the merge for the cache's rounding**, as above: six steps
+  of a per-step 8.1e-6 became 0.063 on one lane and looked like that lane's bug. The kernel was right
+  and the harness was wrong, which is the second time in this work that a test accused the kernel.
+
+### 8.1 What a full-context layer costs, and the split that decides it
+
+Four lanes of 262144 fits on the card, measured rather than budgeted: the two streams a lane needs are
+1841528832 + 566624256 bytes, so 9.63 GB against 18.4 GB of weights, and the allocation agrees with the
+arithmetic to the byte.
+
+The first full-context layer measured 53 ms for four lanes, and four single lanes cost the same, so the
+merge was not the problem: attention is per-lane work. The cause was the split. `kv_attn_partial` runs
+one block a position group and two blocks a group (one a KV head), so a group size of 16384 across
+262144 positions is 16 groups and 32 blocks on a card with 170 SMs, each block walking 16384 positions
+one at a time: 10 GB/s and five sixths of the card idle.
+
+| group | groups | blocks | full-span layer | read rate |
+|---|---|---|---|---|
+| 16384 | 16 | 32 | 53.1 ms | 10 GB/s |
+| 4096 | 64 | 128 | 13.5 ms | 41 GB/s |
+| 2048 | 128 | 256 | **7.2 ms** | 77 GB/s |
+| 1024 | 256 | 512 | 7.1 ms | 78 GB/s |
+| 512 | 512 | 1024 | 7.1 ms | 78 GB/s |
+| 256 | 1024 | 2048 | 6.9 ms | 80 GB/s |
+| 128 | 2048 | 4096 | 7.9 ms | 70 GB/s |
+
+So the plateau was about 7 ms and the split stopped being the limit at 2048; past 256 groups the extra
+blocks cost more than they buy. 553 MB in 6 ms of attention (the layer's five weight reads were the other
+~1 ms) was **92 GB/s**, which was not the memory system but the kernel's per-position dot: one position an
+iteration, all 32 lanes on its 128 dimensions, five shuffles to reduce it, then a second walk over every
+position for the value pass with one dependent load in flight.
+
+Two changes, both measured on the full-span layer at 262144 with four lanes:
+
+| change | full-span layer | token step at 262144 |
+| --- | --- | --- |
+| one position a shuffle, one load in flight (before) | 7.196 ms | 176.2 ms |
+| four positions a shuffle: 8 lanes a position, 16 dims a lane, 3 shuffles | 5.655 ms | 146.6 ms |
+| and the value pass four positions an iteration, four loads in flight | **3.853 ms** | **115.6 ms** |
+
+Folding four positions into one reduction is the trick FlashAttention's own head-dimension tiling and
+llama.cpp's `mul_mat` inner loops use for the same reason: the reduction, not the multiply, is what a
+short key row wastes. Lanes 0..7 now read one position's row, 8..15 the next, so sixteen bytes a lane still
+fill one 128-byte segment and nothing about the layout changed. The value pass needs no reduction at all,
+so its fix was only to stop walking one position at a time: each is an independent load and a serial walk
+leaves the warp waiting on one at a time.
+
+### 8.4 Prefill, and why 262144 cannot be filled at speed
+
+The same call, eight new positions handed to it at once instead of one, at 262144:
+
+| prefill, four lanes | |
+| --- | --- |
+| eight positions | 883 ms |
+| a position | **110.4 ms** |
+| so | 36.2 tokens a second |
+| filling 262144 this way | 8.0 hours worst case, 4.0 with the average position at half the span |
+
+At full context prefill and decode cost the same, because each new position crosses the same 17 full-span
+layers and attends nearly the whole span; the only thing the eight positions share is the launch, and that
+is 2.3 per cent of a step. The consequence matters more than the number: a 262144-position cache cannot be
+filled from empty at this rate. It has to be built while spans are short, or the 17 full-span layers have
+to cost less per position, and nothing done to decode touches this. This is the one part of the budget
+where the full-span layers rather than the 51 windowed ones decide what is affordable.
+
+### 8.3 The whole token step, measured rather than added up
+
+Every number so far is a layer. `forward_looped_res4` at 262144 with four lanes, one warm-up pass and
+then one timed pass, is the figure a served four-lane step would have:
+
+| | |
+| --- | --- |
+| one token step, four lanes at 262144 | **114.5 ms** |
+| so | 8.73 steps a second, **34.9 tokens a second across the four lanes** |
+
+Its own phase record splits the step: pass 0, all 34 layers, **49.6 ms**; the entry, 1.2 ms; the core's 16
+adapter-stepped layers, **31.2 ms**; the coda's 18, **28.3 ms**; the head, 1.6 ms. Those sum to 111.9 ms
+against 114.5 ms measured, so 2.6 ms -- 2.3 per cent -- is launch and host gaps, which is the room left in
+running the step as one queued stream rather than a wait a layer.
+
+The phases also say the per-layer arithmetic above is a guide and not a prediction: 49.6 ms for pass 0 is
+below the 55.4 ms that 8 full-span and 26 windowed layers add to, and the coda's 28.3 ms is below its 31.4,
+while the core's 31.2 ms is above its 26.7. What a layer costs depends on what the layer before it left in
+L2, and only a whole step measures the whole step.
+
+### 8.1a What the attention kernel's occupancy actually is, and two things it refuses
+
+The wave query now prints the kernel's own attributes rather than leaving them to be inferred from `occ`:
+
+```
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=50 shared=32768
+```
+
+Fifty registers a thread and 32 KB of shared. Sixty-five thousand registers an SM over 512 threads a block
+allows **two blocks an SM, 32 warps of the 64 it could hold** -- so the kernel runs at half occupancy and
+the shared sixteen-by-sixteen score tile is not the ceiling, the registers are. That is consistent with
+§8.2: half the warps, each waiting on a load per position.
+
+The obvious lever is to ask the compiler for more blocks and let it cap registers. Measured on the whole
+token step at 262144, four lanes:
+
+| `__launch_bounds__` | registers | one token step |
+| --- | --- | --- |
+| `(512)`, uncapped | 50 | **114.4 ms** |
+| `(512, 4)` | 32, spilling | 116.1 ms |
+| `(512, 3)` | 42, spilling | 125.4 ms |
+
+Both caps are worse. The extra warps do not hide what the spills cost, and the three-block cap is worse
+than the four-block one, which says the cost is not monotonic in the cap and is not worth searching. This
+is the same lesson `shim.c` already records against the GEMV kernel, where forcing 32 registers cost 185 us
+against 178, arrived at again on a different kernel.
+
+It also settles the fused value pass. Its sixteen per-lane accumulators would be added to a kernel already
+at 50 registers, so it would buy one walk per chunk and pay for it with the occupancy the kernel cannot
+spare. The way to fewer instructions here is not a wider accumulator, it is fewer registers per position --
+a shape change, not a tweak, and the honest next attempt rather than the next tweak.
+
+### 8.2 Is a full-span layer reading at the card's rate, or still arithmetic?
+
+The same layer at four spans answers that, and the answer is arithmetic. The groups are chosen from `cap`,
+so they stay at 256 and every group simply reads a shorter run:
+
+| span, four lanes | full-span layer | cells |
+| --- | --- | --- |
+| 262144 | 3720 us | 537 MB |
+| 131072 | 2325 us | 268 MB |
+| 65536 | 1626 us | 134 MB |
+| 32768 | 1278 us | 67 MB |
+
+Eight times the cells costs 2.9 times the time. Fit a line through it and a full-span layer is ~0.87 ms of
+fixed cost -- its five weight reads -- plus **11 ns a position**, which is 180 GB/s marginal at 2048 bytes a
+position for the four lanes. A card that streams at over a terabyte a second is not the limit here: each
+position is a load whose result the next instruction needs, and at 2.5 GHz the warp issues about six per
+cent of what the schedulers could take.
+
+So the two things this section used to promise need correcting:
+
+- **The cells are not read twice.** A cell is 512 bytes -- 128 keys and 128 values for each of two KV
+  heads -- and a `kvh` block reads its own 256 bytes of it in two halves. Folding the value pass into the
+  score loop would not halve the traffic. What it would remove is the second walk's dependent loads, its
+  index arithmetic and the shared-memory round trip for the scores; the online rescale it needs is already
+  there per chunk, so it stays a fair next step, on latency rather than on bytes.
+- **The split optimum moved.** The 2048-positions-a-group answer was measured against a kernel three times
+  slower per position. With the cheaper kernel the full-span sweep is 2048 -> 3845 us (256 blocks), 1024 ->
+  **3726 us** (512 blocks), 512 -> 3887, 256 -> 4102, 128 -> 5325: 1024 is now the best, worth 125 us a
+  layer and 2 ms a token. Past that the extra blocks cost more than they buy. `kv_new_four_lane` ships 1024
+  and 64, and the measured token step at 262144 is **113.4 ms** -- 3720 us a full-span layer, 983 us a
+  windowed one.
+position an iteration, all 32 lanes on its 128 dimensions, five shuffles to reduce it -- and the next
+paragraph is what folding four positions into a shuffle did about it.
+
+The windowed layers want a different answer, and get one: 1768 us a layer at group 256 (8 blocks) and
+1055 us at group 64 (32 blocks), against 2.1 MB a lane of cells -- so those 1055 us are the layer's five
+weight reads, ~0.9 ms at 1 TB/s, and the attention in them is ~0.15 ms.
+
+One correction to a number that was computed here before: the core is sixteen layers each wearing its
+own adapter step, not sixteen iterations of the whole core. A token is therefore 68 layer calls -- 34 in
+pass 0, 16 in the core, 18 in the coda -- of which **17 attend the whole span** (8 + 4 + 5) and 51 read a
+2048 window. At 262144 that is 17 x 3.85 + 51 x 0.98 = **115.6 ms a token step** for four lanes, of which
+47 ms is full-span attention, 65 ms is the same layers' weight reads and splits, and 50 ms is the windowed
+layers -- nearly all of it weight reads, which is the part the fourth lane already divided by four. At short context the same step is ~14 ms, which is section 7's number.
+
+Both figures are measured through the shipped path, not only through the sweep: `kv_new_four_lane` takes
+2048 positions a group on the full-span layers and 64 on the windowed ones, and the four lanes then
+report **3.720 ms** and **0.983 ms** a layer, **113.4 ms** a token step at 262144 -- against 146.6 ms
+before the attention changes, 212.5 ms at the earlier 2048/256 and 993 ms at the single-lane knob of 16384.
+The window group alone was 36 ms of the 176.2 ms: 51 layers x 0.71 ms.
+
+## 9. Credits: where the ideas came from
+
+The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
+`PROVENANCE.md` is the rule that keeps it that way.
+
+| technique in `systole` | where the idea comes from |
+|---|---|
+| splitting one attention pass over position groups, then folding partial maxima and sums | FlashAttention's split-KV and FlashDecoding (Dao et al., 2022–2023); the same decomposition appears in vLLM's attention backends and in llama.cpp's `soft_max`/`mul_mat` tiling for long contexts |
+| sizing the partial launch to exactly one wave of the card, from the driver's occupancy query | standard occupancy-driven launch sizing, as in llama.cpp's `ggml_cuda` grid heuristics and vLLM's custom kernels; the API is `cuOccupancyMaxActiveBlocksPerMultiprocessor` |
+| choosing the group count from the live span rather than from the cache capacity | the same "parallelism follows the live sequence length" rule FlashDecoding and vLLM's split-KV scheduling use, and what SGLang's attention backends do for short batches |
+| a windowed ring cache for the windowed layers | StreamingLLM's attention sinks (Xiao et al., 2023) and sliding-window attention as in Mistral 7B; llama.cpp's KV `cell` reuse is the same ring |
+| int8 KV cells with a per-head scale | llama.cpp's Q8_0 KV cache, which quantises in blocks of 32 with one scale |
+| four positions a shuffle, and four positions of the value pass in flight | the same idea as FlashAttention's head-dimension tiling and llama.cpp's `mul_mat` inner loops: a short key row wastes the reduction, not the multiply |
+| a fused NVFP4 GEMV that dequantises in registers instead of materialising f32 | llama.cpp's `mul_mat_vec_q` design; the NVFP4 format itself is NVIDIA's |
+| one read of the codes serving four sequences, with the small operand resident in registers and the big one streamed | vLLM's Marlin split-k row blocks and SGLang's w8a8 Triton tiles are the same idea; llama.cpp's `mul_mat_q` publishes a warp-tiled variant of it |
+| rejoining a row's group windows through shared memory in fixed warp order rather than with atomics | the deterministic split-k join in vLLM's Marlin and in Triton's split-k reduction kernels |
+| fused residual, norm, gate and LoRA launches grouped per layer | the launch-grouping practice in llama.cpp's CUDA graph work and vLLM's CUDA-graph capture, applied by hand here because the loop shape is fixed |
+| continuous batching, chunked prefill, prefix reuse | Orca (Yu et al., 2022), vLLM's PagedAttention (Kwon et al., 2023), SGLang's RadixAttention and chunked prefill (Zheng et al., 2024) — **planned, not implemented**; listed here so the debt is visible |
+| the bar to beat, and an oracle for a fixed prompt | `basalt`'s published journal and its served logits, used as a measurement (see `PROVENANCE.md`) |
+
+| walking a tensor taller than one grid in row chunks, with the kernel taking its row base | the chunked-grid launches in llama.cpp's `ggml_cuda` and vLLM's row-parallel GEMM kernels; the same cap-and-walk shape this repository's attention kernels already use |
+| four lanes through one pass of the weights with every sequence's state left private | vLLM's continuous batching makes the same division: sequences stay independent, only the weight traffic is shared, and that is what a batched step is worth |
+
+Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
+nothing here was read from it.
+
+## 10. How to re-run any of this
+
+```sh
+export PATH=$HOME/.blood/bin:$PATH
+export LIBRARY_PATH=/tmp:${LIBRARY_PATH:-}
+export BLOOD_TEST_COHORT=0 BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_TIMEOUT_MS=1800000
+export BLOOD_GLIMMER_DEVICE=1
+unset BLOOD_PACK BLOOD_SHIM_FAIL_ALLOC BLOOD_SHIM_FAIL_FREE BLOOD_SHIM_FAIL_COPY
+
+cd prototype
+blood test --release --exact -k 's2 attention split geometry and parity' --show-output
+blood test --release --exact -k 's2 attention split parity at long context' --show-output
+blood test --release --exact -k 's2 short-context attention policy sweep' --show-output
+blood test --release --exact -k 'measure where a resident token' --show-output
+blood test --release --exact -k 'transposed four-lane GEMV' --show-output
+blood test --release --exact -k 'four lanes through one pass' --show-output
+blood test --release --exact -k 'taller than one grid' --show-output
+blood test --release --exact -k 'four lanes through one layer' --show-output
+blood test --release --exact -k 'four lanes through the loop' --show-output
+blood test --release --exact -k 'four lanes at 262144 positions' --show-output
+blood test --release --exact -k 'one token step at 262144' --show-output
+blood test --release --exact -k 'the split that decides the cost' --show-output
+```
+
+The served A/B needs the model pack and a free port 8477; the script used for the table in §5 runs a
+fresh server per arm, sends one warm-up and two identical requests, and records health, models,
+startup, memory, tokens and port state per arm.

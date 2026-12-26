@@ -1,0 +1,69 @@
+query-v2 test scope=workspace
+blood_inference.four lanes through one pass of a tensor larger than the cache (depth 0, Direct) native
+  pass cases=1
+  four single-lane passes: 709 us, 259555 MB/s over 184025088 bytes
+  k4 rows 8 / warps 8: 362 us
+  k4 rows 16 / warps 8: 346 us
+  k4 rows 8 / warps 13: 454 us
+  k4 rows 16 / warps 13: 454 us
+  k4 rows 8 / warps 16: 523 us
+  best 346 us against 709 us, 2.4x
+  (a token reading 18.4 GB of these at this rate: 138 us)
+()
+
+glimmer.four lanes at 262144 positions: memory, and the split that decides the cost (depth 0, Direct) native
+  pass cases=1
+  global group 2048 (128 groups, 256 blocks): 3854.408 us at 0.14364025 GB/s
+  window group 256 (8 groups, 16 blocks): 1489.24 us at 0.0029044184 GB/s
+  global group 1024 (256 groups, 512 blocks): 3721.236 us at 0.1487807 GB/s
+  window group 256 (8 groups, 16 blocks): 1489.541 us at 0.0029038314 GB/s
+  global group 512 (512 groups, 1024 blocks): 3863.206 us at 0.14331312 GB/s
+  window group 256 (8 groups, 16 blocks): 1489.53 us at 0.0029038528 GB/s
+  global group 256 (1024 groups, 2048 blocks): 4090.987 us at 0.13533363 GB/s
+  window group 128 (16 groups, 32 blocks): 1149.046 us at 0.0037643192 GB/s
+  global group 128 (2048 groups, 4096 blocks): 5321.186 us at 0.10404601 GB/s
+  window group 64 (32 groups, 64 blocks): 982.791 us at 0.004401115 GB/s
+  a token at 262144, tightest split: 140.5825 ms of layer calls (17 full-span + 51 windowed)
+  a token at 262144, group 2048/256: 141.47617 ms
+  shipped four-lane streams: 7366115328 + 2266497024 bytes
+  shipped: full-span 3716.788 us, windowed 983.091 us, 113.32304 ms a token step at 262144
+  span 262144: 3714.193 us, 144.54578 GB/s of cells for four lanes
+  span 131072: 2326.295 us, 115.39184 GB/s of cells for four lanes
+  span 65536: 1628.354 us, 82.4254 GB/s of cells for four lanes
+  span 32768: 1279.062 us, 52.467247 GB/s of cells for four lanes
+()
+
+glimmer.four lanes cost one pass over the weights, not four (depth 0, Direct) native
+  pass cases=1
+  12288x19968: one lane 131 us, four lanes 585 us, 1053572 GB/s over 138018 MB
+  four lanes cost 4.46 passes
+()
+
+glimmer.four lanes in one pass equal four single-lane passes (depth 0, Direct) native
+  pass cases=1
+  128 values, worst 0.0, bit for bit\n()
+
+glimmer.four lanes through one layer match four single-lane layers (depth 0, Direct) native
+  pass cases=1
+  layer 18 t0 of 6.713597: 3.8146973e-6 2.1457672e-6 1.9073486e-6 2.861023e-6
+  layer 18 t1 of 20.273294: 1.9073486e-6 3.8146973e-6 1.9073486e-6 2.861023e-6
+  layer 18 t2 of 26.702291: 2.861023e-6 3.0994415e-6 3.8146973e-6 1.9073486e-6
+  layer 18 t3 of 33.505806: 3.8146973e-6 3.8146973e-6 3.8146973e-6 3.8146973e-6
+  layer 18 t4 of 41.29272: 2.861023e-6 3.8146973e-6 3.8146973e-6 3.8146973e-6
+  layer 18 t5 of 48.32231: 3.8146973e-6 3.8146973e-6 3.8146973e-6 7.6293945e-6
+  layer 19 t0 of 20.33162: 3.8146973e-6 1.9073486e-6 1.9073486e-6 2.861023e-6
+  layer 19 t1 of 22.036839: 4.2915344e-6 3.8146973e-6 2.861023e-6 1.9073486e-6
+  layer 19 t2 of 36.823: 3.8146973e-6 2.861023e-6 3.8146973e-6 3.8146973e-6
+  layer 19 t3 of 52.95385: 7.6293945e-6 3.8146973e-6 3.8146973e-6 3.8146973e-6
+  layer 19 t4 of 69.192924: 7.6293945e-6 3.8146973e-6 7.6293945e-6 3.8146973e-6
+  layer 19 t5 of 86.90362: 7.6293945e-6 3.8146973e-6 3.8146973e-6 1.9073486e-6
+  worst of the four lanes: 7.6293945e-6
+()
+
+glimmer.four lanes through the loop predict what four single lanes predict (depth 0, Direct) native
+  pass cases=1
+  logits: 2.4318695e-5 0.35907483 0.39145967 1.2983923
+  argmax: 13796/13796 954/954 6996/6996 954/954
+()
+
+ok listed=0 picked=6 executed=6 passed=6 failed=0 skipped=0 refused=0

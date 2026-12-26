@@ -171,6 +171,7 @@ pub service Gpu {
     /// of four interleaved floats and `y` is `rows` positions of four. One pass over the weights serves
     /// four sequences, which is what makes batching lanes nearly free on a bandwidth-bound decode.
     fn gemv_nvfp4_l4(dst: Buffer, codes: Buffer, scales: Buffer, x: Buffer, rows: u64, cols: u64, ts: f32) fails { Error }
+    fn gemv_nvfp4_k4m(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
     /// Stores one position's two keys and two values as int8 cells with a scale a head and a part.
     /// `kv` holds 2 x 128 keys then 2 x 128 values; the slot written is `pos % cap`, so a windowed
     /// layer's ring wraps without the caller tracking it. Cells are `cap * 512` bytes, scales
@@ -200,6 +201,10 @@ pub service Gpu {
     /// The device's compute capability as `major.minor`, e.g. `12.0` for an RTX 5090 and `12.1` for
     /// a DGX Spark's GB10.
     fn compute_cap() -> str fails { Error }
+    /// Largest position-group count that still fits one wave of `kv_attn_partial` on this device.
+    /// One block is launched per (group, KV head); the value comes from the driver's SM count and
+    /// the kernel's own occupancy, so it is a property of the card and not a hardware constant here.
+    fn kv_wave_groups() -> i64 fails { Error }
     /// Whether the architecture the kernel was compiled for matches the device it is running on.
     fn arch_targets_device() -> bool fails { Error }
     /// Blocks until the device queue is drained.
@@ -746,6 +751,35 @@ pub layer Live: Gpu needs { Sys } {
         fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
 
+    /// Four lanes through one pass of the codes: `d{j}[r] = dequant(row r) * x{j} * ts`.
+    fn gemv_nvfp4_k4m(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error } {
+        if cols % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 16u64 }
+        }
+        let codes_need = rows * (cols / 2u64)
+        if codes_need > codes.bytes {
+            fail Error.SizeMismatch { expected: codes_need, actual: codes.bytes }
+        }
+        let scales_need = rows * (cols / 16u64)
+        if scales_need > scales.bytes {
+            fail Error.SizeMismatch { expected: scales_need, actual: scales.bytes }
+        }
+        if cols * 4u64 > x0.bytes || cols * 4u64 > x1.bytes || cols * 4u64 > x2.bytes || cols * 4u64 > x3.bytes {
+            fail Error.SizeMismatch { expected: cols * 4u64, actual: x0.bytes }
+        }
+        if rows * 4u64 > d0.bytes || rows * 4u64 > d1.bytes || rows * 4u64 > d2.bytes || rows * 4u64 > d3.bytes {
+            fail Error.SizeMismatch { expected: rows * 4u64, actual: d0.bytes }
+        }
+        let rc = Sys.bi_gemv_nvfp4_k4m(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(), x0.handle.to_i64(),
+            x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), rows.to_i64(), cols.to_i64(),
+            ts.to_bits().to_i64(), rows_per.to_i64(), warps.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
     fn kv_put(cells: Buffer, scales: Buffer, kv: Buffer, pos: u64, cap: u64) fails { Error } {
         if kv.bytes < 512u64 * 4u64 {
             fail Error.SizeMismatch { expected: 512u64 * 4u64, actual: kv.bytes }
@@ -1000,6 +1034,12 @@ pub layer Live: Gpu needs { Sys } {
         std.text.from_utf8_slice(all[0u64..written.to_u64()]) catch {
             std.Malformed { .. } => "?"
         }
+    }
+
+    fn kv_wave_groups() -> i64 fails { Error } {
+        let groups = Sys.bi_kv_wave_groups()
+        if groups < 1i64 { fail Error.KernelLoadFailed { code: groups.to_i32() } }
+        groups
     }
 
     fn kernel_arch() -> str fails { Error } {

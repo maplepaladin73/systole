@@ -1,0 +1,94 @@
+/// The attention split production now uses: one wave of `kv_attn_partial` for a global layer and the
+/// measured 32-position window group, derived from the card rather than written down. This test pins
+/// the geometry the constructors actually produce and checks the two properties the change must keep:
+/// the global path stays bit-identical at six positions, where both the old 16-group cache and the
+/// new wave-sized cache give every non-empty group one position, and the windowed path stays inside
+/// the existing 1e-3 attention parity bar where the old ring was one group over all six positions.
+namespace glimmer
+
+test "s2 attention split geometry and parity" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let wave = cuda.Gpu.kv_wave_groups()?
+        assert wave > 0i64
+        let w = wave.to_u64()
+        let g_global = (KV_CONTEXT + w - 1u64) / w
+        let by_wave = (KV_RING + w - 1u64) / w
+        let g_window = if by_wave < KV_WINDOW_POSITIONS { KV_WINDOW_POSITIONS } else { by_wave }
+        let n_global = (KV_CONTEXT + g_global - 1u64) / g_global
+        let n_window = (KV_RING + g_window - 1u64) / g_window
+        let gmax = if n_global > n_window { n_global } else { n_window }
+        let part_bytes = 32u64 * gmax * 130u64 * 4u64
+        std.sys.Stdio.write_out("SPLIT_GEOMETRY wave=${wave} global_group=${g_global} global_groups=${n_global} window_group=${g_window} window_groups=${n_window} part_bytes=${part_bytes}\n")?
+
+        // The count a pass actually launches: the measured span table, capped by what the cache was
+        // sized for, at the depths the sweep measured and at the depths a production lane passes.
+        assert kv_span_groups(n_global, 6u64) == 2u64
+        assert kv_span_groups(n_global, 64u64) == 16u64
+        assert kv_span_groups(n_global, 700u64) == 32u64
+        assert kv_span_groups(n_global, 2048u64) == 64u64
+        assert kv_span_groups(n_global, 4000u64) == 125u64
+        assert kv_span_groups(n_global, 12288u64) == 129u64
+        assert kv_span_groups(n_global, KV_CONTEXT) == n_global
+        assert kv_span_groups(n_window, 64u64) == 16u64
+        assert kv_span_groups(1u64, 64u64) == 1u64
+        assert kv_span_groups(n_window, KV_RING) == 64u64
+        std.sys.Stdio.write_out("SPLIT_SPAN_TABLE npos6=${kv_span_groups(n_global, 6u64)} npos64=${kv_span_groups(n_global, 64u64)} npos700=${kv_span_groups(n_global, 700u64)} npos2048=${kv_span_groups(n_global, 2048u64)} npos4000=${kv_span_groups(n_global, 4000u64)} full=${kv_span_groups(n_global, KV_CONTEXT)} window64=${kv_span_groups(n_window, 64u64)} window_full=${kv_span_groups(n_window, KV_RING)}\n")?
+
+        // The full cache the serve path asks for: derived groups, exact part scratch, unchanged cell
+        // bytes (the split changes only the partial count, never the cells or scales).
+        let split = kv_new(1u64)?
+        assert split.group == g_global
+        assert split.lanes.len() == 1u64
+        assert split.lanes[0u64].layers[0u64].groups == n_window
+        assert split.lanes[0u64].layers[3u64].groups == n_global
+        assert split.lanes[0u64].scratch.part.bytes == part_bytes
+        assert kv_bytes(split) == kv_range_bytes(0u64, N_LAYER, KV_CONTEXT, KV_RING)
+        kv_free(split)
+
+        // The core-only second cache: absent layers stay absent, present layers keep their kind's
+        // derived count, and the one part buffer still covers the larger kind.
+        let core = kv_new_ranged_auto(1u64, KV_CONTEXT, KV_RING, CORE_START, CORE_END)?
+        assert core.lanes[0u64].layers[0u64].groups == 0u64
+        assert core.lanes[0u64].layers[CORE_START].groups == n_window
+        assert core.lanes[0u64].layers[CORE_START + 1u64].groups == n_global
+        assert core.lanes[0u64].scratch.part.bytes == part_bytes
+        kv_free(core)
+
+        // Six positions through the old production geometry and the new one. Global: both partitions
+        // give each non-empty group one position, so the split cannot move the sum. Windowed: the old
+        // ring is one group over all six, the new one is six single-position partials, so the combine
+        // order moves and the bar is the existing 1e-3.
+        let legacy = kv_new_sized(1u64, KV_CONTEXT, KV_RING, KV_GROUP)?
+        let adapted = kv_new_auto(1u64, KV_CONTEXT, KV_RING)?
+        // The control has to be the old geometry, or the windowed comparison below becomes a cache
+        // compared with itself: it would report zero for the wrong reason and still pass.
+        assert legacy.group == KV_GROUP
+        assert legacy.lanes[0u64].layers[0u64].groups == 1u64
+        assert legacy.lanes[0u64].layers[3u64].groups == 16u64
+        assert adapted.lanes[0u64].layers[0u64].groups == n_window
+        assert adapted.lanes[0u64].layers[3u64].groups == n_global
+        let q: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+        for i in 0..32u64 * 128u64 {
+            q.push(((i * 5u64 % 37u64).to_f32() - 18.0f32) / 500.0f32)
+        }
+        for pos in 0..6u64 {
+            let k = blood_inference.pattern(KV_ROWS, pos + 1u64)
+            let v = blood_inference.pattern(KV_ROWS, pos + 100u64)
+            kv_write(legacy, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(legacy, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+            kv_write(adapted, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(adapted, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+        }
+        let g0 = kv_attend(legacy, 0u64, 3u64, q.view_of(), 6u64)?
+        let g1 = kv_attend(adapted, 0u64, 3u64, q.view_of(), 6u64)?
+        let gd = blood_inference.max_abs_diff(g0.view_of(), g1.view_of())
+        assert gd == 0.0f32
+        let w0 = kv_attend(legacy, 0u64, 0u64, q.view_of(), 6u64)?
+        let w1 = kv_attend(adapted, 0u64, 0u64, q.view_of(), 6u64)?
+        let wd = blood_inference.max_abs_diff(w0.view_of(), w1.view_of())
+        assert wd <= 1.0e-3f32
+        std.sys.Stdio.write_out("SPLIT_PARITY npos=6 global_max_abs_diff=${gd} window_max_abs_diff=${wd}\n")?
+        kv_free(legacy)
+        kv_free(adapted)
+    }
+}

@@ -1,0 +1,448 @@
+query-v2 test scope=local
+glimmer.four lanes through the loop predict what four single lanes predict (depth 0, Direct) native
+  fail cases=1:   got4 ok
+  call6 ok
+  call7 ok
+  call8 ok
+  call9 ok
+  call10 ok
+  call11 ok
+  call12 ok
+  call13 ok
+  call14 ok
+  call15 ok
+  call16 ok
+  call17 ok
+  call18 ok
+  call19 ok
+  call20 ok
+  call21 ok
+  call22 ok
+  call23 ok
+  call24 ok
+  call25 ok
+  call26 ok
+  call27 ok
+  call28 ok
+  ref0 start
+  call29 ok
+  ref1 start
+  call30 ok
+  ref2 start
+  call31 ok
+  ref3 start
+  call32 ok
+  got4 start
+  pass0 done
+  entry done
+  core i 0
+  core i 1
+  core i 2
+  core i 3
+  core i 4
+  core i 5
+  core i 6
+  core i 7
+  core i 8
+  core i 9
+  core i 10
+  core i 11
+  core i 12
+  core i 13
+  core i 14
+  core i 15
+  core done
+  coda l 34
+  coda l 35
+  coda l 36
+  coda l 37
+  coda l 38
+  coda l 39
+  coda l 40
+  coda l 41
+  coda l 42
+  coda l 43
+  coda l 44
+  coda l 45
+  coda l 46
+  coda l 47
+  coda l 48
+  coda l 49
+  coda l 50
+  coda l 51
+  pass0 done
+  entry done
+  core i 0
+  core i 1
+  core i 2
+  core i 3
+  core i 4
+  core i 5
+  core i 6
+  core i 7
+  core i 8
+  core i 9
+  core i 10
+  core i 11
+  core i 12
+  core i 13
+  core i 14
+  core i 15
+  core done
+  coda l 34
+  coda l 35
+  coda l 36
+  coda l 37
+  coda l 38
+  coda l 39
+  coda l 40
+  coda l 41
+  coda l 42
+  coda l 43
+  coda l 44
+  coda l 45
+  coda l 46
+  coda l 47
+  coda l 48
+  coda l 49
+  coda l 50
+  coda l 51
+  pass0 done
+  entry done
+  core i 0
+  core i 1
+  core i 2
+  core i 3
+  core i 4
+  core i 5
+  core i 6
+  core i 7
+  core i 8
+  core i 9
+  core i 10
+  core i 11
+  core i 12
+  core i 13
+  core i 14
+  core i 15
+  core done
+  coda l 34
+  coda l 35
+  coda l 36
+  coda l 37
+  coda l 38
+  coda l 39
+  coda l 40
+  coda l 41
+  coda l 42
+  coda l 43
+  coda l 44
+  coda l 45
+  coda l 46
+  coda l 47
+  coda l 48
+  coda l 49
+  coda l 50
+  coda l 51
+  pass0 done
+  entry done
+  core i 0
+  core i 1
+  core i 2
+  core i 3
+  core i 4
+  core i 5
+  core i 6
+  core i 7
+  core i 8
+  core i 9
+  core i 10
+  core i 11
+  core i 12
+  core i 13
+  core i 14
+  core i 15
+  core done
+  coda l 34
+  coda l 35
+  coda l 36
+  coda l 37
+  coda l 38
+  coda l 39
+  coda l 40
+  coda l 41
+  coda l 42
+  coda l 43
+  coda l 44
+  coda l 45
+  coda l 46
+  coda l 47
+  coda l 48
+  coda l 49
+  coda l 50
+  coda l 51
+  pass0 done
+  entry done
+  core i 0
+  core i 1
+  core i 2
+  core i 3
+  core i 4
+  core i 5
+  core i 6
+  core i 7
+  core i 8
+  core i 9
+  core i 10
+  core i 11
+  core i 12
+  core i 13
+  core i 14
+  core i 15
+  core done
+  coda l 34
+  coda l 35
+  coda l 36
+  coda l 37
+  coda l 38
+  coda l 39
+  coda l 40
+  coda l 41
+  coda l 42
+  coda l 43
+  coda l 44
+  coda l 45
+  coda l 46
+  coda l 47
+  coda l 48
+  coda l 49
+  coda l 50
+  coda l 51
+  coda done
+blood failure: test glimmer.four lanes through the loop predict what four single lanes predict returned error cuda.Error (tag 3), propagated by '?' or 'fail'
+
+  got4 ok
+  call6 ok
+  call7 ok
+  call8 ok
+  call9 ok
+  call10 ok
+  call11 ok
+  call12 ok
+  call13 ok
+  call14 ok
+  call15 ok
+  call16 ok
+  call17 ok
+  call18 ok
+  call19 ok
+  call20 ok
+  call21 ok
+  call22 ok
+  call23 ok
+  call24 ok
+  call25 ok
+  call26 ok
+  call27 ok
+  call28 ok
+  ref0 start
+  call29 ok
+  ref1 start
+  call30 ok
+  ref2 start
+  call31 ok
+  ref3 start
+  call32 ok
+  got4 start
+  pass0 done
+  entry done
+  core i 0
+  core i 1
+  core i 2
+  core i 3
+  core i 4
+  core i 5
+  core i 6
+  core i 7
+  core i 8
+  core i 9
+  core i 10
+  core i 11
+  core i 12
+  core i 13
+  core i 14
+  core i 15
+  core done
+  coda l 34
+  coda l 35
+  coda l 36
+  coda l 37
+  coda l 38
+  coda l 39
+  coda l 40
+  coda l 41
+  coda l 42
+  coda l 43
+  coda l 44
+  coda l 45
+  coda l 46
+  coda l 47
+  coda l 48
+  coda l 49
+  coda l 50
+  coda l 51
+  pass0 done
+  entry done
+  core i 0
+  core i 1
+  core i 2
+  core i 3
+  core i 4
+  core i 5
+  core i 6
+  core i 7
+  core i 8
+  core i 9
+  core i 10
+  core i 11
+  core i 12
+  core i 13
+  core i 14
+  core i 15
+  core done
+  coda l 34
+  coda l 35
+  coda l 36
+  coda l 37
+  coda l 38
+  coda l 39
+  coda l 40
+  coda l 41
+  coda l 42
+  coda l 43
+  coda l 44
+  coda l 45
+  coda l 46
+  coda l 47
+  coda l 48
+  coda l 49
+  coda l 50
+  coda l 51
+  pass0 done
+  entry done
+  core i 0
+  core i 1
+  core i 2
+  core i 3
+  core i 4
+  core i 5
+  core i 6
+  core i 7
+  core i 8
+  core i 9
+  core i 10
+  core i 11
+  core i 12
+  core i 13
+  core i 14
+  core i 15
+  core done
+  coda l 34
+  coda l 35
+  coda l 36
+  coda l 37
+  coda l 38
+  coda l 39
+  coda l 40
+  coda l 41
+  coda l 42
+  coda l 43
+  coda l 44
+  coda l 45
+  coda l 46
+  coda l 47
+  coda l 48
+  coda l 49
+  coda l 50
+  coda l 51
+  pass0 done
+  entry done
+  core i 0
+  core i 1
+  core i 2
+  core i 3
+  core i 4
+  core i 5
+  core i 6
+  core i 7
+  core i 8
+  core i 9
+  core i 10
+  core i 11
+  core i 12
+  core i 13
+  core i 14
+  core i 15
+  core done
+  coda l 34
+  coda l 35
+  coda l 36
+  coda l 37
+  coda l 38
+  coda l 39
+  coda l 40
+  coda l 41
+  coda l 42
+  coda l 43
+  coda l 44
+  coda l 45
+  coda l 46
+  coda l 47
+  coda l 48
+  coda l 49
+  coda l 50
+  coda l 51
+  pass0 done
+  entry done
+  core i 0
+  core i 1
+  core i 2
+  core i 3
+  core i 4
+  core i 5
+  core i 6
+  core i 7
+  core i 8
+  core i 9
+  core i 10
+  core i 11
+  core i 12
+  core i 13
+  core i 14
+  core i 15
+  core done
+  coda l 34
+  coda l 35
+  coda l 36
+  coda l 37
+  coda l 38
+  coda l 39
+  coda l 40
+  coda l 41
+  coda l 42
+  coda l 43
+  coda l 44
+  coda l 45
+  coda l 46
+  coda l 47
+  coda l 48
+  coda l 49
+  coda l 50
+  coda l 51
+  coda done
+
+blood failure: test glimmer.four lanes through the loop predict what four single lanes predict returned error cuda.Error (tag 3), propagated by '?' or 'fail'
+
+  rerun: blood test 'glimmer.four lanes through the loop predict what four single lanes predict' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+runner.exit=1

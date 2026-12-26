@@ -1,0 +1,264 @@
+--- gemv k4m ---
+query-v2 test scope=local
+blood_inference.four lanes through one pass of a tensor larger than the cache (depth 0, Direct) native
+  pass cases=1
+  four single-lane passes: 711 us, 258825 MB/s over 184025088 bytes
+  k4 rows 8 / warps 8: 363 us
+  k4 rows 16 / warps 8: 347 us
+  k4 rows 8 / warps 13: 454 us
+  k4 rows 16 / warps 13: 453 us
+  k4 rows 8 / warps 16: 522 us
+  best 347 us against 711 us, 2.4x
+  (a token reading 18.4 GB of these at this rate: 138 us)
+()
+
+blood_inference.the transposed four-lane GEMV agrees when a row is wider than one warp group window (depth 0, Direct) native
+  pass cases=1
+  PASS: 8 rows x 19968 columns over three windows, worst 4.7683716e-7
+()
+
+blood_inference.the transposed four-lane GEMV matches four single-lane passes (depth 0, Direct) native
+  pass cases=1
+  PASS: 48 rows x 4 lanes agree, worst 0.0 of terms 3.654241
+()
+
+blood_inference.the transposed four-lane GEMV walks a tensor taller than one grid (depth 0, Direct) native
+  pass cases=1
+  40000 rows over two launches, worst 0.0
+()
+
+ok listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0
+gemv.exit=0
+--- forward four lanes ---
+query-v2 test scope=local
+glimmer.four lanes through the loop predict what four single lanes predict (depth 0, Direct) native
+  pass cases=1
+  got4 ok
+  call6 ok
+  call7 ok
+  call8 ok
+  call9 ok
+  call10 ok
+  call11 ok
+  call12 ok
+  call13 ok
+  call14 ok
+  call15 ok
+  call16 ok
+  call17 ok
+  call18 ok
+  call19 ok
+  call20 ok
+  call21 ok
+  call22 ok
+  call23 ok
+  call24 ok
+  call25 ok
+  call26 ok
+  call27 ok
+  call28 ok
+  ref0 start
+  call29 ok
+  ref1 start
+  call30 ok
+  ref2 start
+  call31 ok
+  ref3 start
+  call32 ok
+  got4 start
+  pass0 done
+  entry done
+  core i 0
+  core i 1
+  core i 2
+  core i 3
+  core i 4
+  core i 5
+  core i 6
+  core i 7
+  core i 8
+  core i 9
+  core i 10
+  core i 11
+  core i 12
+  core i 13
+  core i 14
+  core i 15
+  core done
+  coda l 34
+  coda l 35
+  coda l 36
+  coda l 37
+  coda l 38
+  coda l 39
+  coda l 40
+  coda l 41
+  coda l 42
+  coda l 43
+  coda l 44
+  coda l 45
+  coda l 46
+  coda l 47
+  coda l 48
+  coda l 49
+  coda l 50
+  coda l 51
+  pass0 done
+  entry done
+  core i 0
+  core i 1
+  core i 2
+  core i 3
+  core i 4
+  core i 5
+  core i 6
+  core i 7
+  core i 8
+  core i 9
+  core i 10
+  core i 11
+  core i 12
+  core i 13
+  core i 14
+  core i 15
+  core done
+  coda l 34
+  coda l 35
+  coda l 36
+  coda l 37
+  coda l 38
+  coda l 39
+  coda l 40
+  coda l 41
+  coda l 42
+  coda l 43
+  coda l 44
+  coda l 45
+  coda l 46
+  coda l 47
+  coda l 48
+  coda l 49
+  coda l 50
+  coda l 51
+  pass0 done
+  entry done
+  core i 0
+  core i 1
+  core i 2
+  core i 3
+  core i 4
+  core i 5
+  core i 6
+  core i 7
+  core i 8
+  core i 9
+  core i 10
+  core i 11
+  core i 12
+  core i 13
+  core i 14
+  core i 15
+  core done
+  coda l 34
+  coda l 35
+  coda l 36
+  coda l 37
+  coda l 38
+  coda l 39
+  coda l 40
+  coda l 41
+  coda l 42
+  coda l 43
+  coda l 44
+  coda l 45
+  coda l 46
+  coda l 47
+  coda l 48
+  coda l 49
+  coda l 50
+  coda l 51
+  pass0 done
+  entry done
+  core i 0
+  core i 1
+  core i 2
+  core i 3
+  core i 4
+  core i 5
+  core i 6
+  core i 7
+  core i 8
+  core i 9
+  core i 10
+  core i 11
+  core i 12
+  core i 13
+  core i 14
+  core i 15
+  core done
+  coda l 34
+  coda l 35
+  coda l 36
+  coda l 37
+  coda l 38
+  coda l 39
+  coda l 40
+  coda l 41
+  coda l 42
+  coda l 43
+  coda l 44
+  coda l 45
+  coda l 46
+  coda l 47
+  coda l 48
+  coda l 49
+  coda l 50
+  coda l 51
+  pass0 done
+  entry done
+  core i 0
+  core i 1
+  core i 2
+  core i 3
+  core i 4
+  core i 5
+  core i 6
+  core i 7
+  core i 8
+  core i 9
+  core i 10
+  core i 11
+  core i 12
+  core i 13
+  core i 14
+  core i 15
+  core done
+  coda l 34
+  coda l 35
+  coda l 36
+  coda l 37
+  coda l 38
+  coda l 39
+  coda l 40
+  coda l 41
+  coda l 42
+  coda l 43
+  coda l 44
+  coda l 45
+  coda l 46
+  coda l 47
+  coda l 48
+  coda l 49
+  coda l 50
+  coda l 51
+  coda done
+  head norm ok k 6656 rows 202112 logit 808448 m 26624 y 3233792
+  head gemv ok
+  head softcap ok 202112
+  call33 ok
+  logits: 0.04347515 0.2982974 0.31352007 1.3624272
+  argmax: 13796/13796 954/954 6996/6996 954/954
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+fwd.exit=0
