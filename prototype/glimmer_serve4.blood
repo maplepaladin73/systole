@@ -91,6 +91,9 @@ pub enum Decision {
         stops: Vec<Vec<u8>>
         /// Stop token ids: the reply ends the step one of them is drawn, and that token is not in it.
         stop_ids: Vec<u32>
+        /// The request came to `/v1/chat/completions`, so the whole-body reply is a chat completion and
+        /// not a plain one. The frames are the same for both, which is why nothing else here changes.
+        chat: bool
     }
 }
 
@@ -324,6 +327,39 @@ priv fn unescape4(body: [u8], start: u64, stop: u64, mut out: Vec<u8>) -> bool {
     true
 }
 
+/// The index of the `}` that closes the object at `open`, or `None` when the body ends first.
+///
+/// Walks the bytes with strings skipped, because a `}` inside a message's content is content and not the
+/// end of anything. The depth counter is what makes a message holding a nested object -- a tool call, say
+/// -- one message and not a parse error.
+priv fn object_end4(body: [u8], open: u64) -> Option<u64> {
+    if open >= body.len() || body[open] != 123u8 {
+        return Option.None
+    }
+    let depth = 0u64
+    let i = open
+    while i < body.len() {
+        let c = body[i]
+        if c == 34u8 {
+            let .Some(span) = string_span4(body, i) else { return Option.None }
+            let (_, close) = span
+            i = close + 1u64
+        } else {
+            if c == 123u8 {
+                depth = depth + 1u64
+            }
+            if c == 125u8 {
+                depth = depth - 1u64
+                if depth == 0u64 {
+                    return Option.Some(i)
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    Option.None
+}
+
 priv enum StopField4 {
     Absent
     Got { strings: Vec<Vec<u8>> }
@@ -379,6 +415,67 @@ priv fn stop_field4(body: [u8]) -> StopField4 {
         return StopField4.BadValue
     }
     StopField4.NotString
+}
+
+/// The `messages` of a chat request, joined into the one prompt the engine runs.
+///
+/// Each message's `content` is taken and the rest of the message -- its role above all -- is skipped,
+/// and one newline is put between contents. No chat template is applied beyond that, and this function
+/// says so by returning the joined text rather than token ids: what a client sends is what the model
+/// reads, and a client that wants a template can put it in its own messages. Stops, sampling and streaming
+/// are the same knobs the plain route already reads, because the body is parsed by the same `admit4`.
+priv fn chat_join4(body: [u8]) -> TextField4 {
+    let key = text_bytes("messages")
+    let .Some(at) = value_at4(body, key.view_of()) else { return TextField4.Absent }
+    if at >= body.len() || body[at] != 91u8 {
+        return TextField4.NotString
+    }
+    let joined: Vec<u8> = Vec.with_capacity(256u64)
+    let n_messages = 0u64
+    let i = skip_ws4(body, at + 1u64)
+    while i < body.len() {
+        if body[i] == 93u8 {
+            if n_messages == 0u64 {
+                return TextField4.BadValue
+            }
+            let decoded: Option<str> = try {
+                Option.Some(std.text.from_utf8_slice(joined.view_of())?)
+            } catch {
+                _ => Option.None,
+            }
+            let .Some(value) = decoded else { return TextField4.BadValue }
+            return TextField4.Got { value: value }
+        }
+        if body[i] != 123u8 {
+            return TextField4.NotString
+        }
+        let .Some(close) = object_end4(body, i) else { return TextField4.BadValue }
+        let inner: [u8] = body[i..close + 1u64]
+        let ckey = text_bytes("content")
+        let .Some(c_at) = value_at4(inner, ckey.view_of()) else { return TextField4.BadValue }
+        if c_at >= inner.len() || inner[c_at] != 34u8 {
+            return TextField4.BadValue
+        }
+        let .Some(span) = string_span4(inner, c_at) else { return TextField4.BadValue }
+        let (start, stop) = span
+        if n_messages > 0u64 {
+            joined.push(10u8)
+        }
+        if !unescape4(inner, start, stop, mut joined) {
+            return TextField4.BadValue
+        }
+        n_messages = n_messages + 1u64
+        let after = skip_ws4(body, close + 1u64)
+        if after >= body.len() {
+            return TextField4.BadValue
+        }
+        if body[after] == 44u8 {
+            i = skip_ws4(body, after + 1u64)
+        } else {
+            i = after
+        }
+    }
+    TextField4.BadValue
 }
 
 /// The `text` field of a request body, decoded.
@@ -544,8 +641,11 @@ priv fn cut_text4(move text: str, cut: u64) -> str {
 /// `{"tokens":[...],"text":"...","ms":...,"tok_per_s":...}`, the same shape the single-request server
 /// returns plus the decoded text, so a client needs no second parser when the engine grows to four lanes
 /// and a benchmark still gets the ids it counts.
+/// The whole-body reply for the plain route. `prompt_len` is what the request cost to read, and the usage
+/// block says so in the field every client library totals.
 priv fn completion_json4(
     tokens: [u32],
+    prompt_len: u64,
     ms: f64,
     tok_per_s: f64,
     cut: u64,
@@ -567,8 +667,35 @@ priv fn completion_json4(
     // `length` is what a reply that ran to its count ends with; `stop` is what a request-ended one ends
     // with, and a client reading only this field can tell the two apart.
     let reason = if stopped { "stop" } else { "length" }
+    let completion_len = tokens.len()
+    let total = prompt_len + completion_len
     std.text.push(mut s, ",\"finish_reason\":\"${reason}\"")
+    std.text.push(mut s, ",\"usage\":{\"prompt_tokens\":${prompt_len},\"completion_tokens\":${completion_len},\"total_tokens\":${total}}")
     std.text.push(mut s, "}")
+    s
+}
+
+/// The whole-body reply for the chat route: the same tokens, the same text, the same reason and the same
+/// usage, in the envelope a chat client reads. The streaming frames need no envelope of their own -- a
+/// plain frame and a chat chunk are the same bytes, which is why nothing in the frame path changed.
+priv fn chat_json4(
+    tokens: [u32],
+    prompt_len: u64,
+    ms: f64,
+    tok_per_s: f64,
+    cut: u64,
+    stopped: bool,
+    tok: Option<Tok>,
+) -> str {
+    let s = std.text.with_capacity(256u64 + tokens.len() * 8u64)
+    std.text.push(mut s, "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"")
+    std.text.push(mut s, json_escape4(cut_text4(decoded4(tokens, tok), cut)))
+    let reason = if stopped { "stop" } else { "length" }
+    std.text.push(mut s, "\"},\"finish_reason\":\"${reason}\"}],\"model\":\"glummer-looped\"")
+    let completion_len = tokens.len()
+    let total = prompt_len + completion_len
+    std.text.push(mut s, ",\"usage\":{\"prompt_tokens\":${prompt_len},\"completion_tokens\":${completion_len},\"total_tokens\":${total}}")
+    std.text.push(mut s, ",\"ms\":${ms},\"tok_per_s\":${tok_per_s}}")
     s
 }
 
@@ -746,7 +873,7 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>) -> Dec
                 if prompt.len() == 0u64 {
                     return Decision.Reply { status: "400 Bad Request", body: "{\"error\":\"tokens is empty\"}" }
                 }
-                admit4(body, move prompt)
+                admit4(body, move prompt, false)
             },
             .NotString => {
                 // The key is there and its value is a number, an array, null: the client meant a prompt and
@@ -793,7 +920,49 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>) -> Dec
                         body: "{\"error\":\"text encodes to zero tokens: send at least one character, a single space is one id\"}",
                     }
                 }
-                admit4(body, move prompt)
+                admit4(body, move prompt, false)
+            },
+        }
+    }
+    // The chat route: the same engine, the same knobs, one different reply shape. A client that speaks
+    // only this route -- every chat UI -- can point at the server as-is.
+    if is_post && is_path(raw, h, text_bytes("/v1/chat/completions").view_of()) {
+        if busy >= LANES4 {
+            return Decision.Reply {
+                status: "503 Service Unavailable",
+                body: "{\"error\":\"all ${LANES4} lanes are busy\",\"lanes_busy\":${busy},\"lanes_free\":0}",
+            }
+        }
+        let body = raw[h.body_start..h.body_start + h.content_length]
+        return match chat_join4(body) {
+            .Absent => Decision.Reply {
+                status: "400 Bad Request",
+                body: "{\"error\":\"the request names no messages: send a messages array of {role, content} objects\"}",
+            },
+            .NotString => Decision.Reply {
+                status: "400 Bad Request",
+                body: "{\"error\":\"messages must be an array of objects\"}",
+            },
+            .BadValue => Decision.Reply {
+                status: "400 Bad Request",
+                body: "{\"error\":\"a message is not readable: an undefined escape, a lone surrogate, content that is not a string, or bytes that are not UTF-8\"}",
+            },
+            .Got { value } => {
+                let .Some(t) = tok else {
+                    // No tokenizer, no chat: the messages are text and this process cannot read text.
+                    return Decision.Reply {
+                        status: "501 Not Implemented",
+                        body: "{\"error\":\"this server started without a tokenizer, so it cannot read messages: send a tokens array of ids\"}",
+                    }
+                }
+                let prompt = t.encode(value)
+                if prompt.len() == 0u64 {
+                    return Decision.Reply {
+                        status: "400 Bad Request",
+                        body: "{\"error\":\"the messages encode to zero tokens: send at least one character, a single space is one id\"}",
+                    }
+                }
+                admit4(body, move prompt, true)
             },
         }
     }
@@ -805,7 +974,7 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>) -> Dec
 ///
 /// A prompt plus its completion has to fit one lane's positions: past KV_CONTEXT the lane would write where
 /// the cache does not reach, and a refusal is cheaper than a wrong answer at position 262145.
-priv fn admit4(body: [u8], move prompt: Vec<u32>) -> Decision {
+priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool) -> Decision {
     let want = json_u64(body, text_bytes("max_tokens").view_of()) ?? 16u64
     if prompt.len() + want > KV_CONTEXT {
         return Decision.Reply {
@@ -844,6 +1013,7 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>) -> Decision {
             top_p: top_p,
             stops: Vec.with_capacity(0u64),
             stop_ids: stop_ids,
+            chat: chat,
         },
         .Got { strings } => Decision.Admit {
             prompt: prompt,
@@ -855,6 +1025,7 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>) -> Decision {
             top_p: top_p,
             stops: strings,
             stop_ids: stop_ids,
+            chat: chat,
         },
     }
 }
@@ -1009,14 +1180,20 @@ priv fn stream_lane4(fd: i64, out: [u32], sent: u64, cap: u64, tok: Option<Tok>)
 priv fn finish_lane(
     fd: i64,
     tokens: [u32],
+    prompt_len: u64,
     ms: f64,
     tok_per_s: f64,
     cut: u64,
     stopped: bool,
+    chat: bool,
     tok: Option<Tok>,
 ) needs { net.Sys } {
     let c = net.Conn { fd: fd }
-    let body = completion_json4(tokens, ms, tok_per_s, cut, stopped, tok)
+    let body = if chat {
+        chat_json4(tokens, prompt_len, ms, tok_per_s, cut, stopped, tok)
+    } else {
+        completion_json4(tokens, prompt_len, ms, tok_per_s, cut, stopped, tok)
+    }
     let status = text_bytes("200 OK")
     let text = reply(status.view_of(), body)
     let bytes = text_bytes(text)
@@ -1126,6 +1303,9 @@ pub fn serve4(port: i32)
         let stopped4: Vec<bool> = Vec.with_capacity(LANES4)
         let cut4: Vec<u64> = Vec.with_capacity(LANES4)
         let drop4: Vec<bool> = Vec.with_capacity(LANES4)
+        // Which envelope the request asked its whole-body reply in: a plain completion or a chat one. The
+        // frames are the same bytes for both, so only `finish_lane` reads this.
+        let chat4: Vec<bool> = Vec.with_capacity(LANES4)
         let slots: Vec<Slot> = Vec.with_capacity(LANES4)
         let fds: Vec<i64> = Vec.with_capacity(LANES4)
         let started: Vec<u64> = Vec.with_capacity(LANES4)
@@ -1142,6 +1322,7 @@ pub fn serve4(port: i32)
             stopped4.push(false)
             cut4.push(0u64)
             drop4.push(false)
+            chat4.push(false)
         }
         let last_step_ns = 0u64
         // The schedule lives across iterations: which step we are on, when the last chunk ran, and where each
@@ -1193,7 +1374,7 @@ pub fn serve4(port: i32)
                             net.write_all(got, out.view_of()) catch { _ => () }
                             net.close(got) catch { _ => () }
                         },
-                        .Admit { prompt, want, temperature, seed, stream, top_k, top_p, stops, stop_ids } => {
+                        .Admit { prompt, want, temperature, seed, stream, top_k, top_p, stops, stop_ids, chat } => {
                             let at = free_lane(slots.view_of())
                             slots[at] = slot_open_p(prompt.view_of(), want, temperature, seed, top_k, top_p)
                             // The counts are read before the lists are moved into the lane's own state,
@@ -1205,6 +1386,7 @@ pub fn serve4(port: i32)
                             stopped4[at] = false
                             cut4[at] = 0u64
                             drop4[at] = false
+                            chat4[at] = chat
                             // Stamped with the last completed step, so a new request joins the back of the
                             // queue and cannot open the rate gate for itself.
                             pace = pace_open(pace_admit(pace, at), duty)
@@ -1323,6 +1505,7 @@ pub fn serve4(port: i32)
                                 stopped4[i] = false
                                 cut4[i] = 0u64
                                 drop4[i] = false
+                                chat4[i] = false
                                 stops4[i] = Vec.with_capacity(0u64)
                                 stop_ids4[i] = Vec.with_capacity(0u64)
                                 slots[i] = slot_retire()
@@ -1367,7 +1550,10 @@ pub fn serve4(port: i32)
                                 let held = out_len
                                 let minus = if stopped4[i] && drop4[i] { 1u64 } else { 0u64 }
                                 let shown: [u32] = slots[i].out.view_of()[0u64..held - minus]
-                                finish_lane(fds[i], shown, ms, tok_per_s, cut4[i], stopped4[i], maybe_tok)
+                                // The prompt was fully read by the time a lane retires, so its length is
+                                // what the request cost to read and the usage block reports it.
+                                let prompt_len = slots[i].prompt.len()
+                                finish_lane(fds[i], shown, prompt_len, ms, tok_per_s, cut4[i], stopped4[i], chat4[i], maybe_tok)
                             }
                             std.sys.Stdio.write_out("  lane ${i}: ${out_len} tokens, ${ms} ms, ${tok_per_s} tok/s\n") catch { _ => () }
                             fds[i] = -1i64
@@ -1378,6 +1564,7 @@ pub fn serve4(port: i32)
                             stopped4[i] = false
                             cut4[i] = 0u64
                             drop4[i] = false
+                            chat4[i] = false
                             stops4[i] = Vec.with_capacity(0u64)
                             stop_ids4[i] = Vec.with_capacity(0u64)
                             slots[i] = slot_retire()
@@ -1466,6 +1653,76 @@ test "a tokens request is admitted, not answered 404" {
             assert seed == 1u64
         }
     }
+}
+
+test "chat messages join into one prompt, and nothing else in them is read" {
+    let body = completions_request("{\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital\"},{\"role\":\"assistant\",\"content\":\"a } brace { inside\"},{\"role\":\"user\",\"content\":\"of Alberta?\"}]}")
+    match chat_join4(body.view_of()) {
+        .Absent => assert false,
+        .NotString => assert false,
+        .BadValue => assert false,
+        .Got { value } => {
+            // One newline between contents, roles and every other key skipped, and a brace inside a
+            // message's content is content and not the end of anything.
+            assert value == "What is the capital\na } brace { inside\nof Alberta?"
+        },
+    }
+    // A content that is not a string is not a prompt this server can guess.
+    let bad = completions_request("{\"messages\":[{\"role\":\"user\",\"content\":5}]}")
+    match chat_join4(bad.view_of()) {
+        .BadValue => (),
+        _ => assert false,
+    }
+    // Not an array, an empty array, an undefined escape: three different refusals of the same fact -- no
+    // readable prompt was named.
+    let notarr = completions_request("{\"messages\":{\"a\":1}}")
+    match chat_join4(notarr.view_of()) {
+        .NotString => (),
+        _ => assert false,
+    }
+    let empty = completions_request("{\"messages\":[]}")
+    match chat_join4(empty.view_of()) {
+        .BadValue => (),
+        _ => assert false,
+    }
+    let esc = completions_request("{\"messages\":[{\"content\":\"a\\x\"}]}")
+    match chat_join4(esc.view_of()) {
+        .BadValue => (),
+        _ => assert false,
+    }
+    let absent = completions_request("{\"max_tokens\":4}")
+    match chat_join4(absent.view_of()) {
+        .Absent => (),
+        _ => assert false,
+    }
+}
+
+test "the chat route answers, and without a tokenizer it says so" {
+    // The route is reached and the messages are read: without a tokenizer the join cannot be encoded, and
+    // the answer says which route refused and why.
+    let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Length: "
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":4}"
+    let raw = text_bytes(std.text.concat(head, "${std.text.len(body)}\r\n\r\n${body}"))
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { status, .. } => assert status == "501 Not Implemented",
+        .Admit { .. } => assert false,
+    }
+    // No messages named at all.
+    let bare = text_bytes(std.text.concat(head, "2\r\n\r\n{}"))
+    match decide4(bare.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { status, .. } => assert status == "400 Bad Request",
+        .Admit { .. } => assert false,
+    }
+    // A full server refuses before it reads a word of the messages, as the plain route does.
+    let full = text_bytes(std.text.concat(head, "${std.text.len(body)}\r\n\r\n${body}"))
+    match decide4(full.view_of(), 4u64, 0u64, Option.None) {
+        .Reply { status, .. } => assert status == "503 Service Unavailable",
+        .Admit { .. } => assert false,
+    }
+    // The chat envelope, pinned: the same tokens, text and reason as the plain body, in the shape a chat
+    // client reads, with the usage both routes now carry.
+    let chat = chat_json4([11u32, 12u32], 3u64, 1.0f64, 2.0f64, 0u64, false, Option.None)
+    assert chat == "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"length\"}],\"model\":\"glummer-looped\",\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5},\"ms\":1.0,\"tok_per_s\":2.0}"
 }
 
 test "a stop is found at its earliest place, or not at all" {
@@ -1564,10 +1821,10 @@ test "stop arrives decoded, as a string or an array, and a bad one is refused" {
     }
     // A stop that fired cuts the text at its occurrence and names the reason; one that did not leaves the
     // text whole and names the count.
-    let plain = completion_json4([11u32, 12u32], 1.0f64, 2.0f64, 0u64, false, Option.None)
-    assert plain == "{\"tokens\":[11,12],\"text\":\"\",\"ms\":1.0,\"tok_per_s\":2.0,\"finish_reason\":\"length\"}"
-    let stopped = completion_json4([11u32, 12u32], 1.0f64, 2.0f64, 5u64, true, Option.None)
-    assert stopped == "{\"tokens\":[11,12],\"text\":\"\",\"ms\":1.0,\"tok_per_s\":2.0,\"finish_reason\":\"stop\"}"
+    let plain = completion_json4([11u32, 12u32], 3u64, 1.0f64, 2.0f64, 0u64, false, Option.None)
+    assert plain == "{\"tokens\":[11,12],\"text\":\"\",\"ms\":1.0,\"tok_per_s\":2.0,\"finish_reason\":\"length\",\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}"
+    let stopped = completion_json4([11u32, 12u32], 3u64, 1.0f64, 2.0f64, 5u64, true, Option.None)
+    assert stopped == "{\"tokens\":[11,12],\"text\":\"\",\"ms\":1.0,\"tok_per_s\":2.0,\"finish_reason\":\"stop\",\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}"
     // A cut past the end of the text, or at zero, changes nothing.
     assert cut_text4("Edmonton", 0u64) == "Edmonton"
     assert cut_text4("Edmonton", 99u64) == "Edmonton"

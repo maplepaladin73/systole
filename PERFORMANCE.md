@@ -1534,6 +1534,50 @@ id-spelled stop of vLLM's and TensorRT-LLM's samplers. Checking in the step the 
 frame that would show it — so a stop is never half sent and the lane stops one token past it — is this
 repository's own seam, the same step-boundary seam §8.15 chose for frames.
 
+### 8.20 The chat route: `/v1/chat/completions`, and usage a client can total
+
+Until now the server spoke one route. Every chat UI posts to `/v1/chat/completions` with a `messages` array, and
+this server answered what it answers anything it does not know: `404`. A benchmark speaks the plain route; a
+person does not.
+
+**What the route does.** `chat_join4` walks the `messages` array, takes each message's `content`, skips
+everything else in the message — its `role` above all — and puts one newline between contents. That joined
+string is the prompt, encoded by the same tokenizer the `text` field already uses. **No chat template is
+applied beyond that**, and the choice is deliberate rather than apologetic: what a client sends is what the
+model reads, and a client that wants a template can put it in its own messages. The rest of the body is
+parsed by the same `admit4`, so `max_tokens`, `temperature`, `seed`, `top_k`, `top_p`, `stop` and `stream` all
+work on the chat route unchanged, and the 503-before-parse and the no-tokenizer 501 are the same answers a
+client of the plain route already receives.
+
+**The frames did not change, and that is the finding.** A plain SSE frame here is
+`data: {"choices":[{"index":0,"delta":{"content":"..."}}]}` — which is also, byte for byte, a chat completion
+chunk — and the end frame names its finish reason either way. So the whole difference between the routes is
+the whole-body reply: `chat_json4` answers with `choices[0].message.content`, the reason, the model and the
+usage; `completion_json4` keeps its `tokens` and `text` and gained the same usage block.
+
+**Usage.** Both routes now carry `"usage":{"prompt_tokens":P,"completion_tokens":C,"total_tokens":P+C}`, the
+field every client library totals. `P` is what the request cost to read, and it is exact because a lane
+retires only after its prompt was fully written, so the length is known at the moment the body is built.
+
+**Tests.** `glimmer_serve4.blood` is 17 of 17. The join test pins: three messages whose roles are skipped and
+one of whose contents holds a `}` join to one prompt, one newline apart, the brace read as content and not as
+the end of anything; and `messages` that is not an array, an empty array, a content that is not a string, and
+an undefined escape are each refused rather than guessed. The route test pins the 501 without a tokenizer, the
+400 for no messages, the 503 of a full server, the chat envelope to the byte, and the two completion bodies
+re-pinned with their usage block.
+
+**What this does not claim.** Roles are not honoured — a system message is content like any other — and no
+template is applied, both said above. There is no `n > 1`, no `logprobs`, no tool calls, and a message whose
+`content` is an array (tool-call content) is refused rather than half-read. Nothing here is verified live
+yet: the card is mid-way through the 262K fill of §8.17's last operating point, and the first live run after
+it should post a two-message chat, stream it, and read back one chunk a step.
+
+**Credits.** The route, the request and reply shapes, and the message semantics are OpenAI's chat completions
+API, implemented identically in vLLM (Apache-2.0, `vllm/entrypoints/openai/serving_chat.py`) and in
+llama.cpp's server (MIT). That a plain SSE frame and a chat chunk are the same bytes, so the frame path
+needed no change at all, is this repository's own observation; so is the joined-prompt rule that refuses
+rather than guesses.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
@@ -1566,6 +1610,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | serving the least recently served prompt the next chunk | the round-robin fairness vLLM's and SGLang's waiting queues give their pending requests; ranking a prompt's `due_at` from the same step counter that closes the gate is ours (§8.8, §8.16) |
 | `top_k` and nucleus (`top_p`) truncation of the next-token draw | nucleus sampling is Holtzman et al. (2019); the pair as request parameters is OpenAI's completions API, applied in vLLM's sampler (Apache-2.0, sorted softmax and cumulative sum) and llama.cpp's `llama-sampler` (MIT). Holding the top 64 in one pass instead of sorting the vocabulary is ours (§8.18) |
 | `stop` strings that truncate a reply at their earliest occurrence, `stop_token_ids`, and a finish reason that says which ended it | OpenAI's completions API semantics, implemented the same way in vLLM's `SamplingParams.stop` (Apache-2.0) and llama.cpp's server (MIT). The check in the step the stop completes, before the frame that would show it, is ours (§8.19) |
+| the `/v1/chat/completions` route, its message semantics and its reply envelope, and the `usage` block both routes now carry | OpenAI's chat completions API, implemented identically in vLLM (Apache-2.0, `entrypoints/openai/serving_chat.py`) and llama.cpp's server (MIT). That a plain SSE frame and a chat chunk are the same bytes, so the frame path needed no change, is ours (§8.20) |
 
 | the projection kernel going from one block a multiprocessor to two by halving what a lane holds | llama.cpp's `mul_mat_vec_q` register budget and vLLM's Marlin both trade a thread's working set for occupancy in exactly this way (MIT and Apache-2.0); the diagnostic that the rate tracks in-flight bytes rather than sectors is Little's law applied to the kernel's own `ptxas` output, which is ours |
 | the activation staged once a block instead of gathered a warp | llama.cpp's `mul_mat_q` shared-memory activation tile (MIT); the shape here is the same, the reason it now fits is the register budget above |
@@ -1600,6 +1645,8 @@ blood test --release --exact -k 'top_k and top_p restrict' --show-output
 blood test --release --exact -k 'top_p and top_k reach the lane' --show-output
 blood test --release --exact -k 'a stop is found' --show-output
 blood test --release --exact -k 'stop arrives decoded' --show-output
+blood test --release --exact -k 'chat messages join' --show-output
+blood test --release --exact -k 'the chat route answers' --show-output
 blood test --release --exact -k 'four lanes through one layer compute' --show-output
 blood test --release --exact -k 'four lanes predict sixteen tokens' --show-output
 blood test --release --exact -k 'four lanes at 262144 positions' --show-output
