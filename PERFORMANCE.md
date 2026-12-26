@@ -395,8 +395,25 @@ against 178, arrived at again on a different kernel.
 
 It also settles the fused value pass. Its sixteen per-lane accumulators would be added to a kernel already
 at 50 registers, so it would buy one walk per chunk and pay for it with the occupancy the kernel cannot
-spare. The way to fewer instructions here is not a wider accumulator, it is fewer registers per position --
-a shape change, not a tweak, and the honest next attempt rather than the next tweak.
+spare.
+
+The shape change that looked like the way out -- eight query dims a lane, sixteen lanes a position, so a
+lane keeps eight query floats instead of sixteen and the kernel might reach a third block -- was built and
+measured too, and it is the worst of the four:
+
+| shape | one token step at 262144 |
+| --- | --- |
+| eight lanes a position, sixteen dims a lane, three shuffles (shipped) | **114.4 ms** |
+| sixteen lanes a position, eight dims a lane, four shuffles | 139.3 ms |
+
+Twenty-two per cent worse. Halving the live query does not pay for doubling the reduction per position,
+which says the reduction and not the register count was doing the work all along -- the same thing the
+first four-position fold said from the other side. Two positions a warp is the wrong direction; the
+shipped four is not a compromise made for registers.
+
+So the register ceiling stands at 50 with two blocks a multiprocessor, and every lever tried against it --
+three caps and a shape -- is measured and refused. What is left is not a knob: it is a different kernel,
+one that does not keep a query in registers at all.
 
 ### 8.2 Is a full-span layer reading at the card's rate, or still arithmetic?
 
