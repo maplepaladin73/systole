@@ -266,13 +266,15 @@ code the one-lane path runs.
 
 | four lanes through the loop against four single-lane runs | |
 |---|---|
-| argmax, four lanes | **13796 / 954 / 6996 / 954** -- all four equal to the single-lane prediction |
-| worst logit difference | 0.043 / 0.298 / 0.314 / 1.36, logits capped at +/-3.92 |
+| argmax, four lanes | **13796 / 24 / 323 / 323** -- all four equal to the single-lane prediction |
+| worst logit difference | 2.4e-5 / 0.049 / 0.156 / 0.096, on logits that reach +/-18.0 |
 
-Those logit differences are the int8 KV amplification above, at 68 layers and five tokens, where the
-per-layer paths agree to 8.1e-6. What the test asserts is the prediction, because a quantization step
-in a key is a real difference in the arithmetic, not a defect in the merge. A future parity gate that
-wants bit-exact logits has to compare an f32 KV, which is a different memory budget.
+Those are not the numbers this section first carried, and both parts of that first version were wrong:
+the logits do not stop at +/-3.92 (the cap is twenty) and the comparison was reading cells no lane had
+written. Section 8.5 is the audit: what the merge costs a layer, what the chain does to that, and the
+state each number was measured in. The comparison is a chain, and it is the int8 KV cell that amplifies:
+two runs that differ by a few 1e-6 in a key eventually land on opposite sides of the same quantization
+boundary, and the attention that reads that key moves by a quantization step.
 
 Two bugs this found, both in the launcher rather than in the kernel:
 
@@ -568,10 +570,115 @@ that first crossing. The test asserts 8/8 and bounds the worst at 0.15 -- wide e
 land a position earlier, narrow enough that a wrong rotation, a shifted window or a cell written out of
 order, any of which moves a logit by order one, fails.
 
-Two of the untracked scratch files in `prototype/` that the `-k "four lanes"` filter also picks
-(`zz_s4_fourlane_parity.blood`, `zz_s4_fourlane_prefill.blood`) fail. They fail at `HEAD` with this
-increment's changes reverted, at the same numbers, so they are an earlier session's investigation that was
-never committed and never passed, not part of the seven shipped four-lane tests, which do pass.
+The `-k "four lanes"` filter also picks one measurement probe, `prototype/zz_s4_fourlane_lanes.blood`.
+That file is the lane-isolation and position-split check behind section 8.5, it passes, and it is not one
+of the seven shipped four-lane tests.
+
+### 8.5 What the four-lane path's numerical agreement actually is
+
+Section 8 asserted the argmax and left four logit differences unexplained. The audit behind this
+subsection separates the merge's own arithmetic from everything a chained comparison does around it. It
+found one defect, in the harness rather than in the kernel, and the growth law the unexplained numbers
+came from.
+
+**First, the comparison itself.** Four lanes in one cache against four single-lane caches can only be
+compared if the two sides split positions the same way: a different group count over the same keys is a
+different reduction order, and a test that conflates the two measures nothing. Both sides of every test
+here are built with `kv_new_sized` at the same capacity, ring and group size -- `(4, 64, KV_RING,
+KV_GROUP)` against four `(1, 64, KV_RING, KV_GROUP)` -- and `prototype/zz_s4_fourlane_lanes.blood` walks
+all fifty-two layers of each side to check it: layers whose geometry differs, **0**, with 16384-key groups
+everywhere, one group per position pass, a 2048-key window and a 2048 ring. The same file checks lane
+ownership rather than assuming it: a pattern written per lane at a known position and read back per lane
+matches an independent reimplementation of `kv_put`'s quantiser to **0.0**, and two lanes' cells for the
+same probe differ by at least **58.98**, so a lane reading its neighbour's cells could not hide inside any
+figure below. One lane in a four-lane cache with three parked neighbours agrees with a lane in a one-lane
+cache to **0.0**, a sequence run through all four lanes is bit-identical in each (**0.0** between lanes),
+and giving that lane three live neighbours instead of parked ones costs it **2.4e-5** -- the merge's
+reduction, nothing else. Log: `fourlane-s4-forward-evidence/fourlane-cache-geometry.log` and
+`fourlane-lane-separation.log`.
+
+**One layer, both sides from the same state.** Each probed layer starts from the same normed embedding row
+on both sides, the sixteen positions its attention can read are written on both sides, and the four lanes
+sit at 0, 3, 7 and 11:
+
+| four lanes through one layer against four single-lane layers | |
+|---|---|
+| worst residual difference, layers 0, 17, 18, 19, 20 and 33 | **1.9e-6 to 6.7e-6** |
+| residuals those layers reach | +/-14.0 to +/-41.3 |
+| so, in ulp of f32 at that magnitude | 1 to 2 |
+
+The figure is the same at position 11 as at position 0, which rules out the four things that are position
+or lane dependent: each lane's rotation table, the per-lane KV caches, the cell addressing, and the lane
+index. A lane reading another lane's cells, or a rotation table for the wrong position, would be orders of
+magnitude above this. What is left is `gemv_nvfp4_k4m` -- 32-key windows per warp, joined over warps in a
+fixed order -- against `gemv_nvfp4_k`, which reduces lane-strided over groups and then through a shuffle
+tree: the same f32 products, summed in two orders. There is nothing to fix at that size, and forcing bit
+equality would mean giving up the four-lane reduction. Test: `-k 'four lanes through one layer compute'`.
+
+**Chained, that seed grows, and this is what section 8 was looking at.** Pass 0, thirty-four layers, four
+lanes at 0/3/7/11, the residual difference after each layer:
+
+| after | lane 0, pos 0 | lane 1, pos 3 | lane 2, pos 7 | lane 3, pos 11 |
+|---|---|---|---|---|
+| layer 0 | 1.9e-6 | 2.9e-6 | 2.9e-6 | 3.3e-6 |
+| layer 18 | 1.2e-4 | 1.2e-4 | 2.7e-5 | 3.4e-5 |
+| layer 19 | 1.2e-4 | 1.2e-4 | 4.3e-5 | **2.4e-3** |
+| layer 33 | 1.2e-4 | 1.8e-4 | 5.2e-4 | **0.125** |
+
+Lane 3 is the one that runs away, and it starts at layer 19, where the first of its int8 KV cells rounds
+the other way: 383 of the 6656 cell words that lane writes across the fifty-two layers differ between the
+two paths, and the first differing layer is 19. Lanes 0, 1 and 2 write identical cells across the whole
+pass. From that layer the difference grows by 52 over fourteen layers, 1.32 a layer, which is the loop's
+conditioning and not a rate the merge sets. A token passes sixty-eight layer calls, so this is the
+mechanism by which a 1-ulp seed becomes a logit, and it applies to any two runs of this engine that differ
+at all -- including two runs of the single-lane path on different hardware. The committed test prints this
+table; the cell count is in `fourlane-s4-forward-evidence/fourlane-growth-probe.log`.
+
+**End to end, the answer depends on what the lanes read, so the state is part of the number.** Sixteen
+tokens, all four lanes at position 11, each on an eleven-token context its own path wrote:
+
+| state the lanes read | steps where all four argmax agreed | worst logit difference | logits reach |
+|---|---|---|---|
+| written by the path that reads it, eleven tokens a lane | **16 of 16** | **0.247** | +/-18.4 |
+| nothing but their own sequence, all four at position 0 | 15 of 16 | 0.19 | +/-19.0 |
+| a synthetic sawtooth in every layer, lanes at 0/3/7/11 | **0 of 16** | 14.63 | +/-19.0 |
+
+The first row is the state a served lane is in and it is the claim: sixteen tokens, every step agreeing on
+all four lanes, a worst logit difference of a quarter of a logit on a range of eighteen. Tests:
+`-k 'four lanes predict sixteen tokens'` for the first row
+(`fourlane-s4-forward-evidence/fourlane-parity-sixteen-tokens.log`), the audit's probe logs for the other
+two (`fourlane-steps-aligned.log` and `fourlane-steps-synthetic.log`). The one
+step that differs in the second row swapped two candidates 0.19 apart, which a logit difference of 0.19
+cannot separate.
+
+The third row is why the number has to be quoted with its state. A sawtooth prefill -- the same key vector
+in every head, every layer, every lane, stepped by a constant per position -- makes the twelve keys in a
+lane's context very nearly collinear, so the softmax over positions is nearly tied and which position wins
+is decided by ulps. The merge's per-layer cost there is still 1.9e-6 to 6.7e-6; the logits part by 14.6.
+That is the state's conditioning, not the merge's arithmetic, and no forward produces that state. It also
+means a comparison that reads a degenerate context measures the context.
+
+**The harness defect.** Section 8's table reported 0.043 / 0.298 / 0.314 / 1.36 "on logits capped at
++/-3.92". The cap is twenty -- `LOGIT_CAP` is 20 and `res_softcap` is `cap * tanh(x / cap)` -- and the
+logits reach +/-18.0 to +/-19.0 in these runs. And the comparison started every lane on unwritten cells: a
+lane beginning at position 11 read eleven cells per layer that no pass had written, so part of the
+difference it reported as the merge's was two allocations' contents differing. With each lane's context
+written by the path that reads it, the same five-token comparison gives 2.4e-5 / 0.049 / 0.156 / 0.096
+with the argmax equal on all four lanes, against 0.024 / 0.359 / 0.391 / 1.298 before -- that is
+`fourlane-s4-forward-evidence/fourlane-parity-five-tokens.log` against
+`fourlane-baseline-before-context.log`. The test now writes the context first and asserts the bound as
+well as the prediction.
+
+**What is not claimed.** Sixteen tokens is the length that was measured. Nothing here says the argmax
+agrees at thirty-two or at five hundred, and the residue of this audit is that the parity question for a
+long decode is open: what the numbers above establish is that the merge costs one reduction order a layer,
+that the loop amplifies any such difference through the int8 KV cell, and that on the states a forward
+actually produces four lanes and four single lanes predict the same token for sixteen of them.
+
+The three four-lane tests that carry this section -- `-k 'four lanes through one layer compute'`,
+`-k 'four lanes through the loop predict'` and `-k 'four lanes predict sixteen tokens'` -- pass in one
+run, with the tables above printed in it:
+`fourlane-s4-forward-evidence/fourlane-parity-suite.log`.
 
 ## 9. Credits: where the ideas came from
 
@@ -619,6 +726,8 @@ blood test --release --exact -k 'four lanes through one pass' --show-output
 blood test --release --exact -k 'taller than one grid' --show-output
 blood test --release --exact -k 'four lanes through one layer' --show-output
 blood test --release --exact -k 'four lanes through the loop' --show-output
+blood test --release --exact -k 'four lanes through one layer compute' --show-output
+blood test --release --exact -k 'four lanes predict sixteen tokens' --show-output
 blood test --release --exact -k 'four lanes at 262144 positions' --show-output
 blood test --release --exact -k 'one token step at 262144' --show-output
 blood test --release --exact -k 'the split that decides the cost' --show-output

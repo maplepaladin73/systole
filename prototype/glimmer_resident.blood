@@ -1790,6 +1790,265 @@ pub fn forward_looped_res4(
 // the logits move with it. The prediction is the thing that has to hold.
 // ------------------------------------------------------------------------------------------------
 
+/// A value in a small range that a position and a channel are both told apart by, and a cell written with
+/// it: the per-layer test does not care what the attention reads, only that both sides read the same thing.
+priv fn parity_probe(at: u64, i: u64, salt: u64) -> f32 {
+    let n = (i * 37u64 + at * 1013u64 + salt * 7u64 + 11u64) % 67u64
+    n.to_f32() - 33.0f32
+}
+
+/// Fill one lane's caches up to `upto` positions with keys and values both sides of a comparison share, so
+/// a layer that attends over positions before its own reads a cell that was written rather than whatever
+/// the allocation held.
+priv fn parity_prefill(c: KvCache, lane: u64, upto: u64) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    for l in 0..N_LAYER {
+        let lay = c.lanes[lane].layers[l]
+        if lay.present {
+            for pos in 0..upto {
+                let k: Vec<f32> = Vec.with_capacity(KV_ROWS)
+                let v: Vec<f32> = Vec.with_capacity(KV_ROWS)
+                for i in 0..KV_ROWS {
+                    k.push(parity_probe(l * 31u64 + pos, i, 3u64) / 8.0f32)
+                    v.push(parity_probe(l * 31u64 + pos, i, 5u64) / 8.0f32)
+                }
+                kv_write(c, lane, l, pos, k.view_of(), v.view_of())?
+            }
+        }
+    }
+}
+
+/// Put all eight lanes back to the state a token enters the layer stack in: the same row, normed, on both
+/// sides of a comparison.
+priv fn parity_start(
+    r0: Res,
+    r1: Res,
+    r2: Res,
+    r3: Res,
+    s0: Res,
+    s1: Res,
+    s2: Res,
+    s3: Res,
+    row: [f32],
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    let nothing = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+    cuda.Gpu.upload(r0.resid, row)?
+    cuda.Gpu.upload(r1.resid, row)?
+    cuda.Gpu.upload(r2.resid, row)?
+    cuda.Gpu.upload(r3.resid, row)?
+    cuda.Gpu.upload(s0.resid, row)?
+    cuda.Gpu.upload(s1.resid, row)?
+    cuda.Gpu.upload(s2.resid, row)?
+    cuda.Gpu.upload(s3.resid, row)?
+    cuda.Gpu.res_norm(r0.resid, r0.resid, nothing, 0u64, EMBED, RMS_EPS)?
+    cuda.Gpu.res_norm(r1.resid, r1.resid, nothing, 0u64, EMBED, RMS_EPS)?
+    cuda.Gpu.res_norm(r2.resid, r2.resid, nothing, 0u64, EMBED, RMS_EPS)?
+    cuda.Gpu.res_norm(r3.resid, r3.resid, nothing, 0u64, EMBED, RMS_EPS)?
+    cuda.Gpu.res_norm(s0.resid, s0.resid, nothing, 0u64, EMBED, RMS_EPS)?
+    cuda.Gpu.res_norm(s1.resid, s1.resid, nothing, 0u64, EMBED, RMS_EPS)?
+    cuda.Gpu.res_norm(s2.resid, s2.resid, nothing, 0u64, EMBED, RMS_EPS)?
+    cuda.Gpu.res_norm(s3.resid, s3.resid, nothing, 0u64, EMBED, RMS_EPS)?
+}
+
+/// One lane's residual as the host sees it, for comparing two lanes that were given the same input.
+priv fn parity_resid(r: Res) -> Vec<f32> needs { cuda.Gpu } fails { cuda.Error } {
+    let out = blood_inference.zeros(EMBED)
+    cuda.Gpu.download_at(mut out.view_of_mut(), 0u64, r.resid, 0u64, EMBED)?
+    out
+}
+
+/// What one layer costs the merge, at four positions.
+///
+/// `layer_res4` is `layer_res` with the five projections issued once for four activations, so the question
+/// this asks is narrow: given the same residual, the same caches and the same positions, do four lanes
+/// through one weight read produce what four single-lane layers produce? Every probed layer starts from the
+/// same state on both sides and the cells the attention reads are written, so the only difference left is
+/// the reduction order of `gemv_nvfp4_k4m` against `gemv_nvfp4_k`.
+///
+/// Measured 1.9e-6 to 6.7e-6 on residuals that reach +/-29.8, which is one to three ulp of f32 at that
+/// magnitude, and the same at position 11 as at position 0 (`PERFORMANCE.md` 8.5).
+test "four lanes through one layer compute what four single lanes compute" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let s0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let s0 = res_load_norms(mut s0, p, g) catch { failure => { p.close()?; fail failure } }
+        let s0 = res_load_gates(mut s0, w) catch { failure => { p.close()?; fail failure } }
+        let s1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let s1 = res_load_norms(mut s1, p, g) catch { failure => { p.close()?; fail failure } }
+        let s1 = res_load_gates(mut s1, w) catch { failure => { p.close()?; fail failure } }
+        let s2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let s2 = res_load_norms(mut s2, p, g) catch { failure => { p.close()?; fail failure } }
+        let s2 = res_load_gates(mut s2, w) catch { failure => { p.close()?; fail failure } }
+        let s3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let s3 = res_load_norms(mut s3, p, g) catch { failure => { p.close()?; fail failure } }
+        let s3 = res_load_gates(mut s3, w) catch { failure => { p.close()?; fail failure } }
+
+        // four lanes at four positions, the arrangement the loop test uses
+        let pos0 = 0u64
+        let pos1 = 3u64
+        let pos2 = 7u64
+        let pos3 = 11u64
+        let m0 = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let m1 = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let a0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let a1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let b0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let b1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let c0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let c1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let d0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let d1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+
+        // sixteen positions written on both sides, so no layer reads a cell nobody wrote
+        for lane in 0..4u64 {
+            parity_prefill(m0, lane, 16u64) catch { failure => { p.close()?; fail failure } }
+            parity_prefill(m1, lane, 16u64) catch { failure => { p.close()?; fail failure } }
+        }
+        parity_prefill(a0, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
+        parity_prefill(a1, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
+        parity_prefill(b0, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
+        parity_prefill(b1, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
+        parity_prefill(c0, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
+        parity_prefill(c1, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
+        parity_prefill(d0, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
+        parity_prefill(d1, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
+
+        // the state a token enters the stack in, the way `forward_looped_res` uploads it, and the layers
+        // probed: the first, one before the core, the core's first two, and its last
+        let row = row_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS, 954u64,
+            global_scale(G_TOKEN_EMBD)) catch { failure => { p.close()?; fail failure } }
+        let probe: [u64; 6] = [0u64, 17u64, 18u64, 19u64, 20u64, 33u64]
+        let worst_all: f32 = 0.0f32
+        for j in 0..6u64 {
+            let l = probe[j]
+            let core = l >= CORE_START && l < CORE_END
+            parity_start(r0, r1, r2, r3, s0, s1, s2, s3,
+                row.view_of()) catch { failure => { p.close()?; fail failure } }
+
+            let fc = if core { m1 } else { m0 }
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, fc, fc, fc, fc, w,
+                0u64, false) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s0, dev, l, pos0, if core { a1 } else { a0 }, 0u64, w, 0u64, false, pos0 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s1, dev, l, pos1, if core { b1 } else { b0 }, 0u64, w, 0u64, false, pos1 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s2, dev, l, pos2, if core { c1 } else { c0 }, 0u64, w, 0u64, false, pos2 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s3, dev, l, pos3, if core { d1 } else { d0 }, 0u64, w, 0u64, false, pos3 + 1u64) catch { failure => { p.close()?; fail failure } }
+
+            let h0 = parity_resid(r0) catch { failure => { p.close()?; fail failure } }
+            let h1 = parity_resid(r1) catch { failure => { p.close()?; fail failure } }
+            let h2 = parity_resid(r2) catch { failure => { p.close()?; fail failure } }
+            let h3 = parity_resid(r3) catch { failure => { p.close()?; fail failure } }
+            let k0 = parity_resid(s0) catch { failure => { p.close()?; fail failure } }
+            let k1 = parity_resid(s1) catch { failure => { p.close()?; fail failure } }
+            let k2 = parity_resid(s2) catch { failure => { p.close()?; fail failure } }
+            let k3 = parity_resid(s3) catch { failure => { p.close()?; fail failure } }
+            let d0w = worst_of(h0.view_of(), k0.view_of())
+            let d1w = worst_of(h1.view_of(), k1.view_of())
+            let d2w = worst_of(h2.view_of(), k2.view_of())
+            let d3w = worst_of(h3.view_of(), k3.view_of())
+            std.sys.Stdio.write_out("  layer ${l}: residual ${d0w} ${d1w} ${d2w} ${d3w}, reach +/-${max_abs_of(k0.view_of())}\n") catch { _ => () }
+            if d0w > worst_all {
+                worst_all = d0w
+            }
+            if d1w > worst_all {
+                worst_all = d1w
+            }
+            if d2w > worst_all {
+                worst_all = d2w
+            }
+            if d3w > worst_all {
+                worst_all = d3w
+            }
+        }
+        std.sys.Stdio.write_out("  worst over the six layers: ${worst_all}\n") catch { _ => () }
+
+        // Pass 0 chained, from one start: thirty-four layers, the difference after each. A token goes through
+        // sixty-eight layer calls, so the question is not whether one layer's difference is small but what
+        // the chain does to it. Lane 3 is the one that runs away, from the layer where its int8 KV cells
+        // first round the other way.
+        parity_start(r0, r1, r2, r3, s0, s1, s2, s3,
+            row.view_of()) catch { failure => { p.close()?; fail failure } }
+        let chained0: f32 = 0.0f32
+        let chained1: f32 = 0.0f32
+        let chained2: f32 = 0.0f32
+        let chained3: f32 = 0.0f32
+        for l in 0..CORE_END {
+            let core = l >= CORE_START && l < CORE_END
+            let fc = if core { m1 } else { m0 }
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, fc, fc, fc, fc, w,
+                0u64, false) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s0, dev, l, pos0, if core { a1 } else { a0 }, 0u64, w, 0u64, false, pos0 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s1, dev, l, pos1, if core { b1 } else { b0 }, 0u64, w, 0u64, false, pos1 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s2, dev, l, pos2, if core { c1 } else { c0 }, 0u64, w, 0u64, false, pos2 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s3, dev, l, pos3, if core { d1 } else { d0 }, 0u64, w, 0u64, false, pos3 + 1u64) catch { failure => { p.close()?; fail failure } }
+            let h0 = parity_resid(r0) catch { failure => { p.close()?; fail failure } }
+            let h1 = parity_resid(r1) catch { failure => { p.close()?; fail failure } }
+            let h2 = parity_resid(r2) catch { failure => { p.close()?; fail failure } }
+            let h3 = parity_resid(r3) catch { failure => { p.close()?; fail failure } }
+            let k0 = parity_resid(s0) catch { failure => { p.close()?; fail failure } }
+            let k1 = parity_resid(s1) catch { failure => { p.close()?; fail failure } }
+            let k2 = parity_resid(s2) catch { failure => { p.close()?; fail failure } }
+            let k3 = parity_resid(s3) catch { failure => { p.close()?; fail failure } }
+            chained0 = worst_of(h0.view_of(), k0.view_of())
+            chained1 = worst_of(h1.view_of(), k1.view_of())
+            chained2 = worst_of(h2.view_of(), k2.view_of())
+            chained3 = worst_of(h3.view_of(), k3.view_of())
+            std.sys.Stdio.write_out("  layer ${l}: ${chained0} ${chained1} ${chained2} ${chained3}\n") catch { _ => () }
+        }
+        std.sys.Stdio.write_out("  after pass 0: ${chained0} ${chained1} ${chained2} ${chained3}\n") catch { _ => () }
+
+        res_free(r0)
+        res_free(r1)
+        res_free(r2)
+        res_free(r3)
+        res_free(s0)
+        res_free(s1)
+        res_free(s2)
+        res_free(s3)
+        kv_free(m0)
+        kv_free(m1)
+        kv_free(a0)
+        kv_free(a1)
+        kv_free(b0)
+        kv_free(b1)
+        kv_free(c0)
+        kv_free(c1)
+        kv_free(d0)
+        kv_free(d1)
+        p.close()?
+
+        // 1e-5 against a measured 6.7e-6: a reduction reorder of one f32 sum is one to three ulp of a
+        // residual at +/-30, and a lane reading another lane's cells, a wrong rotation table or a wrong KV
+        // slot would be orders of magnitude above this, not twice it.
+        assert worst_all < 1.0e-5f32
+        // Chained, lane 0 stays at a rounding note and lane 3 does not: 1.2e-4 and 0.125 measured, so the
+        // three bounded lanes are asserted at the size of a rounding note and lane 3 at the size a KV cell
+        // that rounds the other way costs. `PERFORMANCE.md` 8.5 has the growth and what starts it.
+        assert chained0 < 1.0e-3f32
+        assert chained1 < 1.0e-3f32
+        assert chained2 < 1.0e-3f32
+        assert chained3 < 0.5f32
+    }
+}
+
 test "four lanes through the loop predict what four single lanes predict" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
@@ -1824,6 +2083,20 @@ test "four lanes through the loop predict what four single lanes predict" {
         let at2 = 7u64
         let at3 = 11u64
 
+        // Eleven tokens a lane, run before the compared sequence and through the same path that reads them.
+        // A lane that starts at position three has already read three tokens; without a prefix those three
+        // cells are whatever the allocation happened to hold, so the comparison is against undefined memory
+        // rather than against four single lanes. The cells each lane reads below its own start are written
+        // here, and the sequence below overwrites only the ones it reaches.
+        let x0: [u32; 11] = [1000u32, 8919u32, 16838u32, 24757u32, 32676u32, 40595u32, 48514u32,
+            56433u32, 64352u32, 72271u32, 80190u32]
+        let x1: [u32; 11] = [105729u32, 113648u32, 121567u32, 129486u32, 137405u32, 145324u32, 153243u32,
+            161162u32, 169081u32, 177000u32, 184919u32]
+        let x2: [u32; 11] = [20458u32, 28377u32, 36296u32, 44215u32, 52134u32, 60053u32, 67972u32,
+            75891u32, 83810u32, 91729u32, 99648u32]
+        let x3: [u32; 11] = [125187u32, 133106u32, 141025u32, 148944u32, 156863u32, 164782u32, 172701u32,
+            180620u32, 188539u32, 6458u32, 14377u32]
+
         // a stream a lane a pass for the reference, and two streams of four lanes for the merged run
         let a0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let a1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
@@ -1838,6 +2111,17 @@ test "four lanes through the loop predict what four single lanes predict" {
         let sink: Vec<f32> = Vec.with_capacity(0u64)
         let tail: Vec<f32> = Vec.with_capacity(0u64)
 
+        // the prefix, through the merged path for the merged caches and a lane at a time for the reference
+        let _pre0 = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, x0, x1, x2, x3,
+            0u64, 0u64, 0u64, 0u64, m0, m1, w, lctx, false, mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        let _pre1 = forward_looped_res(mut r0, dev, p, g, x0, 0u64, a0, a1, w, lctx, false,
+            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+        let _pre2 = forward_looped_res(mut r1, dev, p, g, x1, 0u64, b0, b1, w, lctx, false,
+            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+        let _pre3 = forward_looped_res(mut r2, dev, p, g, x2, 0u64, c0, c1, w, lctx, false,
+            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+        let _pre4 = forward_looped_res(mut r3, dev, p, g, x3, 0u64, d0, d1, w, lctx, false,
+            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
         let ref0 = forward_looped_res(mut r0, dev, p, g, t0, at0, a0, a1, w, lctx, false,
             mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
         let ref1 = forward_looped_res(mut r1, dev, p, g, t1, at1, b0, b1, w, lctx, false,
@@ -1865,6 +2149,7 @@ test "four lanes through the loop predict what four single lanes predict" {
         let m3t = argmax(got.l3.view_of())
         std.sys.Stdio.write_out("  logits: ${w0} ${w1} ${w2} ${w3}\n") catch { _ => () }
         std.sys.Stdio.write_out("  argmax: ${top0}/${m0t} ${top1}/${m1t} ${top2}/${m2t} ${top3}/${m3t}\n") catch { _ => () }
+        std.sys.Stdio.write_out("  logits reach +/-${max_abs_of(ref3.view_of())}\n") catch { _ => () }
 
         res_free(r0)
         res_free(r1)
@@ -1886,6 +2171,190 @@ test "four lanes through the loop predict what four single lanes predict" {
         assert top1 == m1t
         assert top2 == m2t
         assert top3 == m3t
+        // The prediction is the claim, but not the only one: the merge costs one reduction reorder a layer,
+        // measured at 1.9e-6 to 6.7e-6 on residuals that reach +/-29.8 (`PERFORMANCE.md` 8.5), and 68 layer
+        // calls a token turn that into the differences printed above. A bound of 1.0 is several times what
+        // was measured here and still an order of magnitude under the logit range, so a regression in the
+        // merge moves this number and fails the test that used to pass on the argmax alone.
+        assert w0 < 1.0f32
+        assert w1 < 1.0f32
+        assert w2 < 1.0f32
+        assert w3 < 1.0f32
+    }
+}
+
+/// The same comparison at the length this document reports: sixteen tokens, on a context each lane wrote
+/// with its own forward.
+///
+/// The five-token test above asks whether four lanes predict what four single lanes predict from a short
+/// sequence. This one asks the same question after a context, which is where the amplification section 8.5
+/// describes has room to act, and it asserts both the prediction and the bound on the logit difference.
+test "four lanes predict sixteen tokens on a context each lane wrote" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+
+        // eleven tokens a lane, then sixteen of one sequence on top, each lane at the same position so the
+        // comparison is about the merge and not about four different span lengths
+        let c0: [u32; 11] = [1000u32, 8919u32, 16838u32, 24757u32, 32676u32, 40595u32, 48514u32,
+            56433u32, 64352u32, 72271u32, 80190u32]
+        let c1: [u32; 11] = [105729u32, 113648u32, 121567u32, 129486u32, 137405u32, 145324u32, 153243u32,
+            161162u32, 169081u32, 177000u32, 184919u32]
+        let c2: [u32; 11] = [20458u32, 28377u32, 36296u32, 44215u32, 52134u32, 60053u32, 67972u32,
+            75891u32, 83810u32, 91729u32, 99648u32]
+        let c3: [u32; 11] = [125187u32, 133106u32, 141025u32, 148944u32, 156863u32, 164782u32, 172701u32,
+            180620u32, 188539u32, 6458u32, 14377u32]
+        let q0: [u32; 16] = [8919u32, 16838u32, 24757u32, 32676u32, 40595u32, 48514u32, 56433u32,
+            64352u32, 72271u32, 80190u32, 88109u32, 96028u32, 103947u32, 111866u32, 119785u32, 127704u32]
+        let q1: [u32; 16] = [113648u32, 121567u32, 129486u32, 137405u32, 145324u32, 153243u32, 161162u32,
+            169081u32, 177000u32, 184919u32, 2838u32, 10757u32, 18676u32, 26595u32, 34514u32, 42433u32]
+        let q2: [u32; 16] = [28377u32, 36296u32, 44215u32, 52134u32, 60053u32, 67972u32, 75891u32,
+            83810u32, 91729u32, 99648u32, 107567u32, 115486u32, 123405u32, 131324u32, 139243u32, 147162u32]
+        let q3: [u32; 16] = [133106u32, 141025u32, 148944u32, 156863u32, 164782u32, 172701u32, 180620u32,
+            188539u32, 6458u32, 14377u32, 22296u32, 30215u32, 38134u32, 46053u32, 53972u32, 61891u32]
+        let at = 11u64
+
+        let a0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let a1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let b0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let b1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let c0c = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let c1c = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let d0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let d1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let m0 = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let m1 = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+
+        // the context, written by whichever path will read it
+        let _pre0 = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, c0, c1, c2, c3,
+            0u64, 0u64, 0u64, 0u64, m0, m1, w, lctx, false, mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        let _pre1 = forward_looped_res(mut r0, dev, p, g, c0, 0u64, a0, a1, w, lctx, false,
+            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+        let _pre2 = forward_looped_res(mut r1, dev, p, g, c1, 0u64, b0, b1, w, lctx, false,
+            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+        let _pre3 = forward_looped_res(mut r2, dev, p, g, c2, 0u64, c0c, c1c, w, lctx, false,
+            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+        let _pre4 = forward_looped_res(mut r3, dev, p, g, c3, 0u64, d0, d1, w, lctx, false,
+            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+
+        // A prefix at a time, so every step is compared and not only the last: the caches are never reset,
+        // because a prefix rewritten from position eleven puts the same keys back in the same slots.
+        let agree = 0u64
+        let differed = 0u64
+        let w0: f32 = 0.0f32
+        let w1: f32 = 0.0f32
+        let w2: f32 = 0.0f32
+        let w3: f32 = 0.0f32
+        let reach: f32 = 0.0f32
+        for step in 0..16u64 {
+            let n = step + 1u64
+            let f0q: Vec<u32> = Vec.with_capacity(n)
+            let f1q: Vec<u32> = Vec.with_capacity(n)
+            let f2q: Vec<u32> = Vec.with_capacity(n)
+            let f3q: Vec<u32> = Vec.with_capacity(n)
+            for i in 0..n {
+                f0q.push(q0[i])
+                f1q.push(q1[i])
+                f2q.push(q2[i])
+                f3q.push(q3[i])
+            }
+            let ref0 = forward_looped_res(mut r0, dev, p, g, f0q.view_of(), at, a0, a1, w, lctx, false,
+                mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            let ref1 = forward_looped_res(mut r1, dev, p, g, f1q.view_of(), at, b0, b1, w, lctx, false,
+                mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            let ref2 = forward_looped_res(mut r2, dev, p, g, f2q.view_of(), at, c0c, c1c, w, lctx, false,
+                mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            let ref3 = forward_looped_res(mut r3, dev, p, g, f3q.view_of(), at, d0, d1, w, lctx, false,
+                mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            let got = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, f0q.view_of(),
+                f1q.view_of(), f2q.view_of(), f3q.view_of(), at, at, at, at, m0, m1, w, lctx, false,
+                mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+
+            let d0 = worst_of(ref0.view_of(), got.l0.view_of())
+            let d1 = worst_of(ref1.view_of(), got.l1.view_of())
+            let d2 = worst_of(ref2.view_of(), got.l2.view_of())
+            let d3 = worst_of(ref3.view_of(), got.l3.view_of())
+            if d0 > w0 {
+                w0 = d0
+            }
+            if d1 > w1 {
+                w1 = d1
+            }
+            if d2 > w2 {
+                w2 = d2
+            }
+            if d3 > w3 {
+                w3 = d3
+            }
+            let high = max_abs_of(ref3.view_of())
+            if high > reach {
+                reach = high
+            }
+            let t0r = argmax(ref0.view_of())
+            let t1r = argmax(ref1.view_of())
+            let t2r = argmax(ref2.view_of())
+            let t3r = argmax(ref3.view_of())
+            let t0m = argmax(got.l0.view_of())
+            let t1m = argmax(got.l1.view_of())
+            let t2m = argmax(got.l2.view_of())
+            let t3m = argmax(got.l3.view_of())
+            std.sys.Stdio.write_out("  step ${n}: |d| ${d0} ${d1} ${d2} ${d3}, argmax") catch { _ => () }
+            std.sys.Stdio.write_out(" ${t0r}/${t0m} ${t1r}/${t1m} ${t2r}/${t2m} ${t3r}/${t3m}\n") catch { _ => () }
+            if t0r == t0m && t1r == t1m && t2r == t2m && t3r == t3m {
+                agree = agree + 1u64
+            } else {
+                differed = differed + 1u64
+            }
+        }
+        std.sys.Stdio.write_out("  steps where all four argmax agreed: ${agree} of 16\n") catch { _ => () }
+        std.sys.Stdio.write_out("  worst logit difference ${w0} ${w1} ${w2} ${w3}, logits reach +/-${reach}\n") catch { _ => () }
+
+        res_free(r0)
+        res_free(r1)
+        res_free(r2)
+        res_free(r3)
+        kv_free(a0)
+        kv_free(a1)
+        kv_free(b0)
+        kv_free(b1)
+        kv_free(c0c)
+        kv_free(c1c)
+        kv_free(d0)
+        kv_free(d1)
+        kv_free(m0)
+        kv_free(m1)
+        p.close()?
+
+        assert agree == 16u64
+        assert differed == 0u64
+        // 0.5 against a measured 0.25: sixteen tokens on written contexts disagree by 0.11 to 0.25 on logits
+        // that reach +/-17.6, and the merge's own cost is 1.9e-6 to 6.7e-6 of a residual that reaches +/-41.3.
+        // Half a logit is twice what was measured here and a fortieth of the range.
+        assert w0 < 0.5f32
+        assert w1 < 0.5f32
+        assert w2 < 0.5f32
+        assert w3 < 0.5f32
     }
 }
 

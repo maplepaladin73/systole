@@ -1,0 +1,9 @@
+query-v2 test scope=workspace
+glimmer.four lanes through the loop predict what four single lanes predict (depth 0, Direct) native
+  pass cases=1
+  logits: 2.4318695e-5 0.35907483 0.39145967 1.2983923
+  argmax: 13796/13796 954/954 6996/6996 954/954
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+runner.exit=0

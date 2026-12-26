@@ -1,0 +1,12 @@
+start 2026-12-26T16:57:34Z
+query-v2 test scope=local
+glimmer.a four lane cache holds its lanes apart, and splits positions like one lane does (depth 0, Direct) native
+  pass cases=1
+  group=16384 global: cap=64 groups=1 windowed: cap=2048 groups=1 ring=2048
+  layers whose geometry differs between one lane and four: 0
+  lane readback, worst against the quantiser: 0.0
+  smallest disagreement between two lanes: 58.984253
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+end 2026-12-26T16:57:35Z
