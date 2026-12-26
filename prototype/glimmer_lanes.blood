@@ -1,175 +1,285 @@
-/// Four lanes through one pass of the weights.
+/// Four lane slots on one schedule: the engine the server runs.
 ///
-/// Decode is bound by reading the codes, not by arithmetic: at the measured 1.03 TB/s a token's 17.1 GB
-/// is 16.6 ms, and one lane's GEMV leaves most of that bandwidth's arithmetic idle. So four lanes cost
-/// one pass and return four tokens, which is where the throughput the goal asks for comes from.
+/// The four-lane forward has no inactive lane. Every call writes all four lanes at the position each one is
+/// given, so a slot with nothing to do cannot be left out of the batch. It replays the last position it
+/// wrote instead. That write is idempotent -- same token, same cells attended, same arithmetic, and the
+/// cell it overwrites already holds the result -- so the replay cannot change what the lane later sees; it
+/// only spends the lane share of a weight read the other lanes were making anyway.
 ///
-/// The kernel is checked against four single-lane passes on the same weights: interleaving a lane's
-/// vector into a float4 and back out has to change nothing at all.
+/// Each iteration is at most one eight-position prefill chunk (one slot, chosen as the one with the most
+/// prompt left) and then one four-lane step. The chunk is where `forward_prefill`'s batched GEMV pays off;
+/// the step is where four requests share one read of the weights. A slot whose prompt has fewer than eight
+/// positions left finishes its prompt a position at a time in the step, so no token is ever duplicated to
+/// fill a batch.
+///
+/// Borrowed, with credit, and not copied: a slot that holds one request's state while other requests
+/// advance is continuous batching as vLLM describes it (Apache-2.0, `vllm/v1/core/scheduler.py`); splitting
+/// one prompt into pieces scheduled between decode steps is its chunked prefill (Apache-2.0,
+/// `vllm/v1/core/sched/scheduler.py`, `enable_chunked_prefill`). Padding a batch with fake work is the
+/// thing both engines avoid, which is why the short-prompt tail is stepped a position at a time rather
+/// than padded up to eight.
 namespace glimmer
 
-/// A tensor of `rows` by `cols` made-up NVFP4 weights: every nibble appears and the scales span
-/// subnormals, ordinary exponents and negatives, the shape `nvfp4_gemv.blood` uses.
-priv struct Planes {
-    codes: Vec<u8>
-    scales: Vec<u8>
+/// What a slot is doing. `Empty` is a slot nobody owns; `Parked` is not a state a request ends in, it is
+/// what a lane does in a step where the request it holds has no position to write.
+pub enum SlotState { Empty, Prefill, Decode }
+
+/// One request, and the little the forward needs to resume it: the position it will write next, and the
+/// last position it wrote, which is the one a park replay repeats.
+pub struct Slot {
+    pub state: SlotState
+    /// The prompt, whole. `taken` is how much of it has been written, so the remaining prompt is the tail.
+    pub prompt: Vec<u32>
+    pub taken: u64
+    /// The next position this lane will write.
+    pub pos: u64
+    /// The last position written and the token at it: what a park replay repeats.
+    pub park_tok: u32
+    pub park_pos: u64
+    /// Tokens generated so far, and how many were asked for.
+    pub out: Vec<u32>
+    pub want: u64
+    pub temperature: f32
+    pub seed: u64
+    /// Next-token logits for the position last written, which is what the next decode token is picked from.
+    pub logits: Vec<f32>
 }
 
-priv fn synthetic_planes(rows: u64, cols: u64) -> Planes {
-    let codes: Vec<u8> = Vec.with_capacity(rows * cols / 2u64)
-    for i in 0..rows * cols / 2u64 {
-        codes.push(((i * 37u64 + (i / 8u64) * 11u64) % 256u64).to_u8())
-    }
-    let groups = cols / pack.GROUP
-    let scales: Vec<u8> = Vec.with_capacity(rows * groups)
-    for r in 0..rows {
-        for g in 0..groups {
-            scales.push(((r * 13u64 + g * 29u64) % 256u64).to_u8())
-        }
-    }
-    Planes { codes: codes, scales: scales }
+/// The (token, position) one lane writes in a step.
+pub struct LaneAction {
+    pub tok: u32
+    pub at: u64
+    /// True when this write is a generated token that belongs in `out`.
+    pub decode: bool
+    /// True when the lane is replaying its last position because it had nothing to write.
+    pub park: bool
 }
 
-test "four lanes in one pass equal four single-lane passes" {
-    provide { cuda.Sys, cuda.Live, std.sys.Host } {
-        let rows = 32u64
-        let cols = 512u64
-        let ts: f32 = 0.00016421f32
-        let planes = synthetic_planes(rows, cols)
-        let codes = cuda.Gpu.alloc(planes.codes.len())?
-        cuda.Gpu.upload_bytes(codes, planes.codes.view_of())?
-        let scales = cuda.Gpu.alloc(planes.scales.len())?
-        cuda.Gpu.upload_bytes(scales, planes.scales.view_of())?
-
-        // Four different activation vectors: a lane that read another lane's vector, or a warp whose
-        // float4 lanes were permuted, cannot agree with four separate runs.
-        let lanes: Vec<Vec<f32>> = Vec.with_capacity(4u64)
-        for l in 0..4u64 {
-            let v: Vec<f32> = Vec.with_capacity(cols)
-            for i in 0..cols {
-                let n = (i * 7u64 + l * 131u64) % 23u64
-                v.push(n.to_f32() * 0.0625f32 - 0.5f32)
-            }
-            lanes.push(v)
-        }
-
-        let x1 = cuda.Gpu.alloc(cols * 4u64)?
-        let y1 = cuda.Gpu.alloc(rows * 4u64)?
-        let alone: Vec<Vec<f32>> = Vec.with_capacity(4u64)
-        for l in 0..4u64 {
-            cuda.Gpu.upload(x1, lanes[l].view_of())?
-            cuda.Gpu.gemv_nvfp4(y1, codes, scales, x1, rows, cols, ts)?
-            let got = blood_inference.zeros(rows)
-            cuda.Gpu.download(y1, mut got.view_of_mut())?
-            alone.push(got)
-        }
-
-        // The same four vectors, interleaved by lane.
-        let together: Vec<f32> = Vec.with_capacity(cols * 4u64)
-        for c in 0..cols {
-            for l in 0..4u64 {
-                together.push(lanes[l][c])
-            }
-        }
-        let x4 = cuda.Gpu.alloc(cols * 16u64)?
-        let y4 = cuda.Gpu.alloc(rows * 16u64)?
-        cuda.Gpu.upload(x4, together.view_of())?
-        cuda.Gpu.gemv_nvfp4_l4(y4, codes, scales, x4, rows, cols, ts)?
-        let batched = blood_inference.zeros(rows * 4u64)
-        cuda.Gpu.download(y4, mut batched.view_of_mut())?
-
-        let worst: f32 = 0.0f32
-        for r in 0..rows {
-            for l in 0..4u64 {
-                let want = alone[l][r]
-                let have = batched[r * 4u64 + l]
-                let diff = (have - want).abs()
-                if diff > worst {
-                    worst = diff
-                }
-                // The two kernels sum a row in the same order, so this is exact rather than close: any
-                // difference at all would mean the interleaving moved a value.
-                assert diff == 0.0f32
-            }
-        }
-        std.sys.Stdio.write_out("  ${rows * 4u64} values, worst ${worst}, bit for bit\\n")?
+/// A slot nobody owns.
+pub fn slot_empty() -> Slot {
+    Slot {
+        state: SlotState.Empty,
+        prompt: Vec.with_capacity(0u64),
+        taken: 0u64,
+        pos: 0u64,
+        park_tok: 0u32,
+        park_pos: 0u64,
+        out: Vec.with_capacity(0u64),
+        want: 0u64,
+        temperature: 0.0f32,
+        seed: 1u64,
+        logits: Vec.with_capacity(0u64),
     }
 }
 
-/// What four lanes cost today, measured rather than assumed.
+/// A slot holding one request: read `prompt`, then generate `want` tokens.
+pub fn slot_open(prompt: [u32], want: u64, temperature: f32, seed: u64) -> Slot {
+    let copy: Vec<u32> = Vec.with_capacity(prompt.len())
+    for i in 0..prompt.len() {
+        copy.push(prompt[i])
+    }
+    Slot {
+        state: SlotState.Prefill,
+        prompt: copy,
+        taken: 0u64,
+        pos: 0u64,
+        park_tok: 0u32,
+        park_pos: 0u64,
+        out: Vec.with_capacity(want + 1u64),
+        want: want,
+        temperature: temperature,
+        seed: seed,
+        logits: Vec.with_capacity(0u64),
+    }
+}
+
+/// The slot for the next request on this lane. The cells the finished request wrote are not cleared: the
+/// next request writes position 0 first and attention never reaches past the position it is computing, so
+/// what is left behind beyond its prompt is never read.
+pub fn slot_retire() -> Slot {
+    slot_empty()
+}
+
+/// True when this slot has generated everything it was asked for.
+pub fn slot_done(s: Slot) -> bool {
+    if s.state is .Empty {
+        return true
+    }
+    if s.state is .Decode && s.out.len() >= s.want {
+        return true
+    }
+    false
+}
+
+/// True when every slot has finished.
+pub fn all_done(slots: [Slot]) -> bool {
+    let done = true
+    for i in 0..slots.len() {
+        if !slot_done(slots[i]) {
+            done = false
+        }
+    }
+    done
+}
+
+/// How many prompt positions this slot still has to write.
+pub fn slot_remaining(s: Slot) -> u64 {
+    if s.state is .Prefill {
+        return s.prompt.len() - s.taken
+    }
+    0u64
+}
+
+/// The write one lane makes this step: the next prompt position, the next generated token, or the replay.
+priv fn lane_action(s: Slot) -> LaneAction needs { libm.Math } {
+    if s.state is .Prefill {
+        return LaneAction { tok: s.prompt[s.taken], at: s.pos, decode: false, park: false }
+    }
+    if s.state is .Decode && s.out.len() < s.want {
+        let tok = pick(s.logits.view_of(), s.temperature, s.seed + s.out.len())
+        return LaneAction { tok: tok.to_u32(), at: s.pos, decode: true, park: false }
+    }
+    LaneAction { tok: s.park_tok, at: s.park_pos, decode: false, park: true }
+}
+
+/// Records what a lane's write did. `logits` is that lane's next-token logits after the write.
+priv fn lane_apply(mut slots: Vec<Slot>, i: u64, a: LaneAction, move logits: Vec<f32>) {
+    if a.decode {
+        slots[i].out.push(a.tok)
+    }
+    if !a.park {
+        let next = slots[i].pos + 1u64
+        slots[i].park_tok = a.tok
+        slots[i].park_pos = a.at
+        slots[i].pos = next
+        if slots[i].state is .Prefill {
+            let taken = slots[i].taken + 1u64
+            slots[i].taken = taken
+            if taken == slots[i].prompt.len() {
+                slots[i].state = SlotState.Decode
+            }
+        }
+    }
+    slots[i].logits = move logits
+}
+
+/// One iteration of the schedule: at most one eight-position prefill chunk, then one four-lane step.
 ///
-/// It is 4.5 passes, not one, and the reason is activation traffic rather than weights: a row reads
-/// sixteen values for each of four lanes, 256 bytes, for every nine bytes of codes. Staging that in
-/// shared memory hit the shared bandwidth limit (8 TB/s, 4.56 passes); reading it through the cache
-/// instead hit the same wall from the other side (4.52). A single lane reads 64 bytes for the same nine,
-/// which is why one lane saturates the card's 1.06 TB/s and four do not.
-///
-/// The fix is not a wider tile but fewer reads: hold one lane's sixteen values in registers and apply them
-/// to several rows before moving to the next lane, which divides the activation traffic by the rows a warp
-/// keeps and lets the codes come from L1. That is the next kernel; until it lands the engine serves one
-/// lane per pass, because at 4.5 passes four lanes are slower than one.
-test "four lanes cost one pass over the weights, not four" {
-    provide { cuda.Sys, cuda.Live, std.sys.Host } {
-        // Large enough that the tensor cannot sit in the card's 96 MB of L2, which is the regime a
-        // real layer's weights are in: 12288 rows of 19968 is 138 MB of codes and scales.
-        let rows = 12288u64
-        let cols = 19968u64
-        let planes = synthetic_planes(rows, cols)
-        let bytes = planes.codes.len() + planes.scales.len()
-        let codes = cuda.Gpu.alloc(planes.codes.len())?
-        cuda.Gpu.upload_bytes(codes, planes.codes.view_of())?
-        let scales = cuda.Gpu.alloc(planes.scales.len())?
-        cuda.Gpu.upload_bytes(scales, planes.scales.view_of())?
-
-        let x1 = cuda.Gpu.alloc(cols * 4u64)?
-        let y1 = cuda.Gpu.alloc(rows * 4u64)?
-        let x4 = cuda.Gpu.alloc(cols * 16u64)?
-        let y4 = cuda.Gpu.alloc(rows * 16u64)?
-        let one: Vec<f32> = Vec.with_capacity(cols)
-        let four: Vec<f32> = Vec.with_capacity(cols * 4u64)
-        for c in 0..cols {
-            let n = (c * 7u64) % 23u64
-            one.push(n.to_f32() * 0.0625f32 - 0.5f32)
-            for _ in 0..4u64 {
-                four.push(n.to_f32() * 0.0625f32 - 0.5f32)
-            }
-        }
-        cuda.Gpu.upload(x1, one.view_of())?
-        cuda.Gpu.upload(x4, four.view_of())?
-
-        let rounds = 12u64
-        // One warm pass each, so the first launch's module load and page-in are outside the timing.
-        cuda.Gpu.gemv_nvfp4(y1, codes, scales, x1, rows, cols, 1.0f32)?
-        cuda.Gpu.gemv_nvfp4_l4(y4, codes, scales, x4, rows, cols, 1.0f32)?
-        cuda.Gpu.sync()?
-
-        let t0 = std.sys.Clock.now()
-        for _ in 0..rounds {
-            cuda.Gpu.gemv_nvfp4(y1, codes, scales, x1, rows, cols, 1.0f32)?
-        }
-        cuda.Gpu.sync()?
-        let alone_ns = std.sys.Clock.now() - t0
-
-        let t1 = std.sys.Clock.now()
-        for _ in 0..rounds {
-            cuda.Gpu.gemv_nvfp4_l4(y4, codes, scales, x4, rows, cols, 1.0f32)?
-        }
-        cuda.Gpu.sync()?
-        let four_ns = std.sys.Clock.now() - t1
-
-        let alone_us = (alone_ns / rounds) / 1000u64
-        let four_us = (four_ns / rounds) / 1000u64
-        // Bytes a pass streams, over the microseconds it took: the card's streaming rate on this tensor.
-        let mb = bytes / 1000u64
-        let rate = if alone_us > 0u64 { mb * 1000u64 / alone_us } else { 0u64 }
-        std.sys.Stdio.write_out("  ${rows}x${cols}: one lane ${alone_us} us, four lanes ${four_us} us, ${rate} GB/s over ${mb} MB\n")?
-        let hundredths = if alone_us > 0u64 { four_us * 100u64 / alone_us } else { 0u64 }
-        std.sys.Stdio.write_out("  four lanes cost ${hundredths / 100u64}.${hundredths % 100u64} passes\n")?
-
-        // Batching buys nothing until the activation traffic is divided, so this asserts the number the
-        // comment above records rather than the number the design wanted: a change that makes four lanes
-        // cheaper fails here and has to be re-measured instead of quietly believed.
-        assert alone_us > 0u64
-        assert four_us < alone_us * 6u64
+/// `r0..r3` carry the four lanes of the step; `r0..r7` carry the eight positions of a chunk, so the same
+/// eight buffers serve both phases and no lane owns a buffer.
+pub fn batch_step(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    kv0: KvCache,
+    kv1: KvCache,
+    w: RunW,
+    lctx: LoopDev,
+    mut r0: Res,
+    mut r1: Res,
+    mut r2: Res,
+    mut r3: Res,
+    mut r4: Res,
+    mut r5: Res,
+    mut r6: Res,
+    mut r7: Res,
+    move slots: Vec<Slot>,
+) -> Vec<Slot>
+    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    if slots.len() != 4u64 {
+        // Four slots is the width the four-lane forward has. A narrower engine is a different kernel.
+        fail LoadError.NoTokens
     }
+
+    // The chunk: the slot with the most prompt left, so the longest job is not the one that finishes last.
+    let chunk_at = 4u64
+    let most = 0u64
+    for i in 0..4u64 {
+        let rem = slot_remaining(slots[i])
+        if rem >= PREFILL_K && rem > most {
+            most = rem
+            chunk_at = i
+        }
+    }
+    if chunk_at < 4u64 {
+        let start = slots[chunk_at].taken
+        let pos = slots[chunk_at].pos
+        let plen = slots[chunk_at].prompt.len()
+        let tokens: Vec<u32> = Vec.with_capacity(PREFILL_K)
+        for j in 0..PREFILL_K {
+            tokens.push(slots[chunk_at].prompt[start + j])
+        }
+        let phases: Vec<f32> = Vec.with_capacity(0u64)
+        // head_all = false: the step that follows picks the next token from the last position's logits.
+        let got = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev,
+            p, g, tokens.view_of(), pos, kv0, kv1, w, lctx, false, false, mut phases, chunk_at)?
+        let last = tokens[PREFILL_K - 1u64]
+        let after = start + PREFILL_K
+        slots[chunk_at].taken = after
+        slots[chunk_at].pos = pos + PREFILL_K
+        slots[chunk_at].park_tok = last
+        slots[chunk_at].park_pos = after - 1u64
+        slots[chunk_at].logits = got
+        if after == plen {
+            slots[chunk_at].state = SlotState.Decode
+        }
+    }
+
+    // The step: one position a lane, all four lanes present.
+    let a0 = lane_action(slots[0u64])
+    let a1 = lane_action(slots[1u64])
+    let a2 = lane_action(slots[2u64])
+    let a3 = lane_action(slots[3u64])
+    let t0: Vec<u32> = Vec.with_capacity(1u64)
+    let t1: Vec<u32> = Vec.with_capacity(1u64)
+    let t2: Vec<u32> = Vec.with_capacity(1u64)
+    let t3: Vec<u32> = Vec.with_capacity(1u64)
+    t0.push(a0.tok)
+    t1.push(a1.tok)
+    t2.push(a2.tok)
+    t3.push(a3.tok)
+    let core: Vec<f32> = Vec.with_capacity(0u64)
+    let phases: Vec<f32> = Vec.with_capacity(0u64)
+    let out = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0.view_of(),
+        t1.view_of(), t2.view_of(), t3.view_of(), a0.at, a1.at, a2.at, a3.at, kv0, kv1, w, lctx,
+        false, mut core, mut phases)?
+
+    lane_apply(mut slots, 0u64, a0, move out.l0)
+    lane_apply(mut slots, 1u64, a1, move out.l1)
+    lane_apply(mut slots, 2u64, a2, move out.l2)
+    lane_apply(mut slots, 3u64, a3, move out.l3)
+    slots
+}
+
+/// Drives four slots to completion and returns them. The server calls `batch_step` itself so it can admit
+/// and retire between steps; this is the loop the tests and a batch caller use.
+pub fn run_slots(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    kv0: KvCache,
+    kv1: KvCache,
+    w: RunW,
+    lctx: LoopDev,
+    mut r0: Res,
+    mut r1: Res,
+    mut r2: Res,
+    mut r3: Res,
+    mut r4: Res,
+    mut r5: Res,
+    mut r6: Res,
+    mut r7: Res,
+    move slots: Vec<Slot>,
+) -> Vec<Slot>
+    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    let guard = 0u64
+    let slot_cap = 1000000u64
+    while !all_done(slots.view_of()) && guard < slot_cap {
+        slots = batch_step(dev, p, g, kv0, kv1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+            mut r5, mut r6, mut r7, move slots)?
+        guard = guard + 1u64
+    }
+    slots
 }

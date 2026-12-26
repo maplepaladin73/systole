@@ -788,6 +788,38 @@ two timed runs each, same host and same session; `prefill-attn-batch-suite.log` 
 kernel attribute line behind the register table; and `regress-s2-split-k8.log` for the fifty registers
 this section's fifty-three grew from.
 
+### 8.7 Four lane slots on one schedule, measured
+
+The four-lane forward has no inactive lane: every call writes all four lanes, at the position each one is
+given. A server therefore cannot batch "whichever requests are ready" by leaving the other lanes out.
+`prototype/glimmer_lanes.blood` is the schedule that fits that shape.
+
+- `Slot` is one request: its prompt, how much of it has been read, the position it writes next, the last
+  position it wrote, the tokens generated so far, and its next-token logits.
+- `batch_step` runs at most one eight-position prefill chunk — the slot with the most prompt left, through
+  `forward_prefill` — and then one four-lane step in which every slot writes exactly one position: its next
+  prompt position, its next generated token, or a **replay of the last position it wrote** when its request
+  has nothing left to do. The replay is idempotent: same token, same cells attended, same arithmetic, and
+  the cell it overwrites already held that result. A lane with nothing to do therefore cannot change what it
+  later sees, and it costs only the lane share of a weight read the other lanes were making anyway.
+- A prompt with fewer than eight positions left is finished a position at a time in the step. Nothing is
+  padded and no token is duplicated to fill a batch.
+
+Measured on the 5090 by `prototype/zz_s7_lane_engine.blood`:
+
+| check | result |
+|---|---|
+| four requests, prompts of 20 / 11 / 3 / 5 positions, decode 4 / 3 / 1 / 2 tokens | argmax agreed **10 of 10** against each request run alone on its own cache through the single-lane path |
+| worst final logit difference | 0.111 (lanes 0.111 / 0.094 / 0.046 / 0.083), inside the 0.156 bound of §8.5 |
+| lane parks | 7 of 8 steps: the shortest request finished first and replayed while the others ran, and still answered what it answered alone |
+| one slot admitted mid flight, after another was retired | agreed **3 of 3**, worst 0.073, with lanes 1-3 holding positions 14 / 4 / 7 at the moment of admission |
+
+What this does not claim yet. The transport is unchanged: `serve` still answers one request at a time on a
+single cache, so the schedule above is the engine a four-slot server needs, not yet a server with four
+sockets. A chunk of eight positions at 262144 costs about 197 ms (§8.4b), and while it runs the decoding
+lanes wait, so chunked prefill is interleaved with steps but not yet sliced finer than a chunk. Prefix
+reuse, preemption and a step measured with lanes at 8K, 32K and 262144 at once are all still open.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
@@ -805,7 +837,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | one read of the codes serving four sequences, with the small operand resident in registers and the big one streamed | vLLM's Marlin split-k row blocks and SGLang's w8a8 Triton tiles are the same idea; llama.cpp's `mul_mat_q` publishes a warp-tiled variant of it |
 | rejoining a row's group windows through shared memory in fixed warp order rather than with atomics | the deterministic split-k join in vLLM's Marlin and in Triton's split-k reduction kernels |
 | fused residual, norm, gate and LoRA launches grouped per layer | the launch-grouping practice in llama.cpp's CUDA graph work and vLLM's CUDA-graph capture, applied by hand here because the loop shape is fixed |
-| continuous batching, chunked prefill, prefix reuse | Orca (Yu et al., 2022), vLLM's PagedAttention (Kwon et al., 2023), SGLang's RadixAttention and chunked prefill (Zheng et al., 2024) — **planned, not implemented**; listed here so the debt is visible |
+| per-request lane state, chunked prefill, a batch that is never padded with fake work | Orca (Yu et al., 2022) and vLLM's PagedAttention (Kwon et al., 2023) for continuous batching; vLLM's **chunked prefill** (Apache-2.0, `vllm/v1/core/sched/scheduler.py`) and SGLang (Zheng et al., 2024) for slicing one prompt between decode steps — **implemented** in `glimmer_lanes.blood`, §8.7. The reconciliation to a forward that has no inactive lane (an idempotent replay of a lane's last position) is ours. Prefix reuse and preemption remain **planned, not implemented** |
 | the bar to beat, and an oracle for a fixed prompt | `basalt`'s published journal and its served logits, used as a measurement (see `PROVENANCE.md`) |
 
 | walking a tensor taller than one grid in row chunks, with the kernel taking its row base | the chunked-grid launches in llama.cpp's `ggml_cuda` and vLLM's row-parallel GEMM kernels; the same cap-and-walk shape this repository's attention kernels already use |
