@@ -40,6 +40,11 @@ Package {
             "bi_elem_norm",
             "bi_elem_silu",
             "bi_elem_add",
+            "bi_res_norm",
+            "bi_res_qk",
+            "bi_res_gate",
+            "bi_res_copy",
+            "bi_res_lora",
         ]
         linux: Link {
             c_sources: ["shim.c"]
