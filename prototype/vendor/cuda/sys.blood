@@ -182,6 +182,16 @@ pub extern service Sys {
     /// Attention over `npos` positions of a lane's layer: `q` 32 heads of 128 in, `out` the same out.
     priv fn bi_kv_attn(cells: i64, scales: i64, q: i64, part: i64, out: i64, npos: i64, cap: i64, groups: i64, windowed: i64) -> i32 = "bi_kv_attn";
 
+    /// The same over eight consecutive positions in one launch: `q0`..`q7` are the eight query rows,
+    /// `o0`..`o7` the eight answers, and `part` holds one partial block a position.
+    priv fn bi_kv_attn_batch(cells: i64, scales: i64,
+                             q0: i64, q1: i64, q2: i64, q3: i64,
+                             q4: i64, q5: i64, q6: i64, q7: i64, part: i64,
+                             o0: i64, o1: i64, o2: i64, o3: i64,
+                             o4: i64, o5: i64, o6: i64, o7: i64,
+                             npos: i64, nbatch: i64, cap: i64, groups: i64,
+                             windowed: i64) -> i32 = "bi_kv_attn_batch";
+
     /// Row-major `c = a * b` over windows of three allocations.
     priv fn bi_sgemm_at(m: i64, n: i64, k: i64, a: i64, a_elem: i64, b: i64, b_elem: i64, c: i64, c_elem: i64) -> i32 = "bi_sgemm_at";
 }

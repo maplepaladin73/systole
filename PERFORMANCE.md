@@ -680,6 +680,114 @@ The three four-lane tests that carry this section -- `-k 'four lanes through one
 run, with the tables above printed in it:
 `fourlane-s4-forward-evidence/fourlane-parity-suite.log`.
 
+### 8.6 One attention launch over eight prefill positions, measured
+
+Section 8.4b left the batch's attention as its largest remaining term and named the lever: one launch
+over eight query rows, with the cell writes still serialised per position. This is that, and it is worth
+**12.6 per cent of the batch** -- not because there are fewer launches: the launch and host gaps the batch
+carries are 5.1 ms of its 224.7 (section 8.4b), so the launch count at its best could have moved a sixth
+of the 28.3 ms that moved. Where the rest came from is in the grid.
+
+**What changed.** `kv_attn_partial` takes the positions of one batch as a third grid dimension, so its
+grid is (position, group, KV head) and block `b` answers position `npos + b - 1` from its own query row,
+one of eight the kernel now takes. The partial a block writes is still (head, group, 130 floats); it is
+just addressed with the position in front, so `kv_attn_combine` folds a position's groups into that
+position's output exactly as it did, and its grid is thirty-two blocks a position. Both kernels take the
+batch width, and a batch of one *is* the launch it was -- grid (1, groups, 2), then thirty-two blocks --
+so the decode path's geometry, its reduction order and its arithmetic are untouched. The eight positions'
+partials live in a buffer of their own (`part8`), not in a wider `part`, so a single-position pass still
+allocates one position's partials and not eight.
+
+**The batch is the fastest grid dimension, and that is where the time came from.** Blocks are dispatched
+in `x + gridDim.x * (y + gridDim.y * z)` order, so with the batch in `x` the eight blocks answering one
+group of eight consecutive positions are resident together: one group's cells are read from memory once
+between them instead of once each. Putting the batch in `z` would have put all of position 0's blocks
+ahead of all of position 1's and kept the eight full reads, which is the version that would have
+measured the launch count and nothing else. The measured saving per layer says the same thing: 28.3 ms
+over the batch's 17 full-span layers is 1.66 ms a layer, and eight sequential reads of a layer's 537 MB
+of cells (§8.2) is not 1.66 ms of anything but cache.
+
+**The ring decides where it may be used, and that is not a tuning choice.** A windowed layer's ring holds
+exactly its window. Past the ring, every position's window is the *whole* ring, so the seven positions
+written after position `j` land in the slots its seven oldest keys occupy: position `j` then attends
+seven positions it must not see and misses seven it must. That is a different model, not a rounding, and
+no ordering of the writes repairs it, because any later write collides with every earlier position's
+window. So past the ring, and only there, a windowed layer keeps the interleaved write-then-attend order
+it had. `kv_batch_ok` is what decides, and it refuses a second case: the group count is chosen from the
+live span, so a batch whose eight spans would split into different counts cannot be one launch either.
+
+For a linear layer the hoist is exact and needs no argument: position `j` reads `[0, npos_j)`, every
+later write lands at or past `npos_j`, and the eight writes are still made in position order. That is
+why the parity below moves no digit.
+
+**Launches, counted.** One eight-position prefill is 68 layer calls, 17 of which attend the whole span.
+
+| what it launches | before | after, below the ring | after, at 262144 |
+|---|---|---|---|
+| cell writes, `kv_put` | 544 | 544 | 544 |
+| attention launches, a position | 544 | **68** | 425 |
+| attention kernels, partial plus combine | 1088 | **136** | 850 |
+| kernels in total | 1632 | **680** | 1394 |
+
+At 262144 the batch starts at position 262136, so the ring has long wrapped and 51 of the 68 calls take
+the interleaved path: 17 x 1 + 51 x 8 attention launches. A prefill that has not yet filled the ring --
+the first 2048 positions, and every prefill of a fresh cache -- takes one launch on all 68, which is the
+8x this section was asked for. Below the ring that is 544 launches and 1088 kernels down to 68 and 136.
+
+**The batch, timed.** One warm-up pass and one timed pass, both prefills on the same cache in the same
+run (`-k "timed whole"`), two runs of each state on this host in this session:
+
+| prefill, eight positions at 262144 | before | after |
+|---|---|---|
+| eight positions, one lane, batched | 224.7 / 224.7 ms | **196.5 / 196.4 ms** |
+| a position | 28.09 / 28.08 ms | **24.57 / 24.55 ms** |
+| against the four-lane arm, 110.7 / 110.6 ms a position | 3.94x | **4.52x** |
+| so, tokens a second | 35.6 | **40.7** |
+| filling 262144 this way | 2.0 hours worst case | **1.77**, 0.89 with the average position at half the span |
+
+Its phases, before to after: pass 0, 34 layer calls, 98.98 to **85.62 ms**; the entry 2.37 to 2.37; the
+core's 16 adapter-stepped layers 60.92 to **54.27**; the coda's 18 56.64 to **48.39**; the head 0.74 to
+0.72. Those sum to 219.7 against 224.7 measured before and 191.4 against 196.5 after, so 5.1 and 5.2 ms
+-- 2.3 and 2.6 per cent -- are still launch and host gaps. The change is worth 28.3 ms of the 32.5 the
+measured total moved, and it is worth it in the eighteen layers that do not read a ring: pass 0's 8
+full-span layers and the coda's 5 are 13.4 ms of pass 0's and 8.2 ms of the coda's.
+
+**What it cost the decode path, measured rather than asserted.** The kernel takes eight query pointers
+whether or not the batch uses them, and the query select is three registers it did not have:
+
+| the attention kernel | registers | blocks an SM | one token step at 262144 |
+|---|---|---|---|
+| before (§8.1a, `fourlane-s4-forward-evidence/regress-s2-split-k8.log`) | 50 | 2 | 114.4 ms |
+| after (`fourlane-s4-forward-evidence/prefill-attn-batch-suite.log`) | **53** | **2** | 115.0 ms |
+
+Two blocks a multiprocessor is where §8.1a says the ceiling is and 53 does not move it -- 65536 / (512 x
+2) is 64 registers a thread. The 0.53 per cent on a decode step was measured by taking the whole change
+out and putting it back on this host in this session, not read across sessions: 114465 and 114334 us
+before, 115039 and 115017 us after, and the prefill numbers above are from those same four runs. Three
+registers buy 3.5 ms a prefill position and cost 0.6 ms a decode step; that is taken, and this is the
+paragraph to read if it ever has to be untaken, because the query pointers are where the registers went.
+
+**Parity, and why it did not move.** The batched path is what the eight-position parity test runs, all 68
+calls of it, since it starts at position 0. It reports the numbers §8.4b recorded, to the digit -- 1.22e-5,
+9.95e-6, 8.34e-6, 8.23e-6, 2.43e-5, 0.049, 0.055, 0.103, eight of eight argmax equal, worst 0.1026 -- and
+that is the claim rather than a coincidence: a position's partials, its group split and the fold over them
+are the ones it had a launch to itself. The 0.15 bound and the 8/8 assertion are §8.4b's, unchanged, and
+§8.5's account of what eight positions' agreement is and is not stands unaltered. The seven `four lanes`
+tests, both `s2 attention split` tests, the sixteen-token test at 16 of 16 and the three S1b scratch tests
+pass in the run behind the two logs below.
+
+**What was not built.** The windowed layers' launches past the ring could be had by keeping the seven
+slots about to be clobbered aside and resolving each read against them, which puts a branch in the inner
+loop of every windowed block. A windowed layer is 2.1 MB of cells and §8.2 measures ~0.15 ms of attention
+in it, so the ceiling on that work is a few milliseconds of a 196 ms batch, and it trades a measured 12.6
+per cent for an unmeasured one. It is not built, and the ring above is the reason the shipped path does
+not need it.
+
+Logs: `fourlane-s4-forward-evidence/prefill-attn-batch-before.log` and `prefill-attn-batch-after.log`,
+two timed runs each, same host and same session; `prefill-attn-batch-suite.log` for the tests and for the
+kernel attribute line behind the register table; and `regress-s2-split-k8.log` for the fifty registers
+this section's fifty-three grew from.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
@@ -703,6 +811,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | walking a tensor taller than one grid in row chunks, with the kernel taking its row base | the chunked-grid launches in llama.cpp's `ggml_cuda` and vLLM's row-parallel GEMM kernels; the same cap-and-walk shape this repository's attention kernels already use |
 | four lanes through one pass of the weights with every sequence's state left private | vLLM's continuous batching makes the same division: sequences stay independent, only the weight traffic is shared, and that is what a batched step is worth |
 | eight positions through one pass of the weights, with the cell writes left serialised per position | the token-batched GEMV of a multi-token prefill, where the prompt is one matrix so a single pass of the weights serves every row: llama.cpp's `mul_mat_q` token batches and vLLM's prefill GEMM (`cutlass_scaled_mm`) are the same shape, and writing cells in position order so a later position reads only earlier ones is what any chunked-prefill pass must preserve. Which axis gets batched -- lanes or positions -- is this repository's own framing. Distinct from chunked *prefill* below: this batches the projections of one prompt's positions, it does not schedule a prompt in chunks across steps |
+| one attention launch over a batch of query rows, with each grid's fastest dimension carrying the batch so one group's keys are read once for all of them | the shape prefill attention has in FlashAttention (Dao et al., 2022), which walks a tile of query rows against the keys rather than a row at a time, and in vLLM's and SGLang's prefill backends, which hand a chunk of the prompt to one attention kernel. Here the sharing is between resident blocks meeting in the cache rather than between rows inside one block, because the block is at its register ceiling (§8.1a) and cannot hold eight query rows. That the ring forbids it past the window is this repository's own finding (§8.6) |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.

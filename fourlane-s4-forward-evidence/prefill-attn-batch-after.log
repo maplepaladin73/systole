@@ -1,0 +1,52 @@
+===== run 1 =====
+query-v2 test scope=workspace
+glimmer.one token step at 262144, four lanes, timed whole (depth 0, Direct) native
+  pass cases=1
+  one token step, four lanes at 262144: 115038.77 us
+  so 8.692721 steps a second, 34.770885 tokens across the four lanes
+  phase 0: 49.80976 ms
+  phase 1: 1.202096 ms
+  phase 2: 31.410944 ms
+  phase 3: 28.459484 ms
+  phase 4: 1.614266 ms
+  prefill eight positions at 262144, four lanes: 887322.06 us, 110915.26 us a position
+  so a prefill of 8 positions runs at 36.06357 tokens a second
+  and filling 262144 this way is 8.001057 hours worst case, 4.0005283 with the average position at half the span
+  prefill eight positions at 262144, batched, one lane: 196548.36 us, 24568.545 us a position
+  against 110915.26 us a position unbatched: 4.514523 times
+  so a prefill of 8 positions runs at 40.70245 tokens a second
+  and filling 262144 this way is 1.772293 hours worst case, 0.8861465 with the average position at half the span
+  batched phase 0: 85.616776 ms
+  batched phase 1: 2.372231 ms
+  batched phase 2: 54.265957 ms
+  batched phase 3: 48.3898 ms
+  batched phase 4: 0.721336 ms
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+===== run 2 =====
+query-v2 test scope=workspace
+glimmer.one token step at 262144, four lanes, timed whole (depth 0, Direct) native
+  pass cases=1
+  one token step, four lanes at 262144: 115017.03 us
+  so 8.694365 steps a second, 34.77746 tokens across the four lanes
+  phase 0: 49.807304 ms
+  phase 1: 1.2094 ms
+  phase 2: 31.44004 ms
+  phase 3: 28.444696 ms
+  phase 4: 1.610961 ms
+  prefill eight positions at 262144, four lanes: 887038.1 us, 110879.766 us a position
+  so a prefill of 8 positions runs at 36.07511 tokens a second
+  and filling 262144 this way is 7.9984965 hours worst case, 3.9992483 with the average position at half the span
+  prefill eight positions at 262144, batched, one lane: 196425.53 us, 24553.191 us a position
+  against 110879.766 us a position unbatched: 4.5159 times
+  so a prefill of 8 positions runs at 40.7279 tokens a second
+  and filling 262144 this way is 1.7711854 hours worst case, 0.8855927 with the average position at half the span
+  batched phase 0: 85.63602 ms
+  batched phase 1: 2.35028 ms
+  batched phase 2: 54.214554 ms
+  batched phase 3: 48.358 ms
+  batched phase 4: 0.731084 ms
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
