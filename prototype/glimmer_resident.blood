@@ -148,7 +148,7 @@ fn dev_matvec_into(
 }
 
 /// Four products against one weight read: lanes 0..3 each get their own activation in and their own
-/// vector out, and the kernel reads the weights once (`gemv_nvfp4_k4m`, 2.05x the four single-lane
+/// vector out, and the kernel reads the weights once (`gemv_nvfp4_k4r`, 2.05x the four single-lane
 /// passes on the widest tensor). 16 rows a block with 8 warps measured best across the sweep, so those
 /// are the values baked in here rather than a knob every caller has to reason about.
 fn dev_matvec_into4(
@@ -169,7 +169,7 @@ fn dev_matvec_into4(
     let .Some(i) = dev_index(dev, offset) else {
         fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
     }
-    cuda.Gpu.gemv_nvfp4_k4m(y0, y1, y2, y3, dev.codes[i], dev.scales[i], x0, x1, x2, x3, rows, k, ts,
+    cuda.Gpu.gemv_nvfp4_k4r(y0, y1, y2, y3, dev.codes[i], dev.scales[i], x0, x1, x2, x3, rows, k, ts,
         16u64, 8u64)?
 }
 
@@ -1192,7 +1192,7 @@ priv fn argmax_from(v: [f32], o: u64) -> u64 {
 /// the same sequence, and that is what its parity test asserts. What changes is that the five
 /// projections a layer reads its weights for are issued once for four activations instead of four
 /// times: the weight read is 17.5 ms of a 22.6 ms token, and it now serves four sequences
-/// (`gemv_nvfp4_k4m`, measured at 2.05x on the widest tensor).
+/// (`gemv_nvfp4_k4r`, 599.8 GB/s in a cold sweep, measured at 2.05x on the widest tensor).
 ///
 /// Everything per-lane stays per lane. The rotation table is each lane's own, because four sequences
 /// sit at four positions; the KV ring is each lane's own; the residual, the normed workspace and every

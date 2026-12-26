@@ -1,0 +1,470 @@
+/// The prefill duty cycle's test: one long prompt against three short ones, and the attribution of the gain.
+///
+/// The fault, from PERFORMANCE.md §8.8's four-concurrent-client run: with four lanes busy and one
+/// 200-token prompt chunking, a co-resident lane answered six tokens in 3.12 s -- 5.8 tok/s, where the same
+/// lane alone does 17.0 -- and a step during the chunk was 168 to 174 ms against 56.4 to 56.8 ms with
+/// prompts done. The cause is that a chunk and a step ran in every iteration and a chunk costs about three
+/// steps. A chunk is indivisible at eight positions (§8.4b), so the fix is a rate, not a smaller chunk.
+///
+/// Three arms, one process, the same prompts and seeds, each on caches of its own in a fixed order:
+///
+///   * **before** -- `duty = 1`, `ChunkPick.MostRemaining`: the schedule as it was, a chunk in every
+///     iteration that can carry one, given to the longest prompt. This is the old policy exactly, not an
+///     approximation of it, which is what makes the two columns comparable;
+///   * **rate** -- `duty = PREFILL_DUTY`, `MostRemaining`: the rate gate alone, with the old choice. This
+///     arm exists to attribute the gain: if it carries it, the duty cycle bought the tokens and the choice
+///     of lane did not;
+///   * **after** -- `duty = PREFILL_DUTY`, `ChunkPick.LeastRecent`: the policy, where the lane served is the
+///     lane the gate has been holding back, which is what bounds a prompt's wait.
+///
+/// Each arm gets its own cache pair and runs a three-iteration warm pass on it first (`fair_warm`), so no
+/// arm inherits another's warm cells and no arm pays the process's first launch of `forward_prefill` in its
+/// measured gaps. The order is fixed and printed.
+///
+/// What is reported for each short lane: its worst inter-token gap in ms, its mean gap, and both again in
+/// steps. The *count* of steps between two tokens is 1 in every arm and that is a property of the engine
+/// rather than of the policy -- every lane writes exactly one position a step, so a decoding lane is served
+/// every iteration and a chunk delays its next token instead of skipping it. What the policy changes is the
+/// *price* of the iteration, so a gap in steps is the measured gap over that arm's own cheapest chunk-free
+/// step: 3.07 before (§8.8's 174 over 56.6), 1.52 after, by the arithmetic in `PREFILL_DUTY`.
+///
+/// And the defect that made the first version of this policy wrong, measured rather than argued: the
+/// smallest number of steps between two chunks that both ran while a lane was decoding must be `duty`.
+/// A gate read from the live lanes cannot promise that -- a prompt finishing its tail joins `.Decode` with
+/// an empty output and re-opens the gate on the next step -- so `before` must show 1 there and `after` must
+/// show at least `PREFILL_DUTY`.
+namespace glimmer
+
+/// The long prompt: 200 positions, the length §8.8's starvation was measured with, and 25 chunks.
+priv const FAIR_LONG: u64 = 200u64
+
+/// The three short requests: 12 positions each, so one chunk of eight and four stepped positions, then
+/// enough tokens that the measurement window covers several chunk opportunities.
+priv const FAIR_SHORT: u64 = 12u64
+
+/// Tokens the long request asks for. Two is enough to say its prompt was read and its lane moved on.
+priv const FAIR_LONG_WANT: u64 = 2u64
+
+/// Tokens each short request asks for. 12 tokens is 11 gaps a lane, and in the "before" arm every one of
+/// them straddles a chunk, so the window is the fault itself rather than the fault's tail: a longer window
+/// would let the long prompt finish before the short lanes had said anything, which flatters the old
+/// schedule. At `PREFILL_DUTY` three or four of the eleven straddle a chunk, which is the 1 in 4 the policy
+/// predicts, so this is the smallest window that measures both arms fairly.
+priv const FAIR_SHORT_WANT: u64 = 12u64
+
+/// Cells a lane's cache needs: 200 positions and 2 tokens is 202, 12 and 24 is 36.
+priv const FAIR_CAP: u64 = 256u64
+
+/// Iterations before an arm gives up. The gated arms need about a hundred; a schedule that never finishes
+/// is the failure this catches, so it is set well above the honest count rather than at it.
+priv const FAIR_GUARD: u64 = 4000u64
+
+/// How much better the mean gap must be for the policy to have paid for itself. Predicted 2.02x from
+/// §8.8's 174 / 86 ms, asserted at 1.5x so the test is about the policy and not about a warm card.
+priv const FAIR_FACTOR: f32 = 1.5f32
+
+/// A prompt of `FAIR_LONG` token ids, built rather than typed, and in vocabulary range.
+priv fn fair_long_prompt() -> [u32; 200] {
+    let a: [u32; 200] = [0u32; 200]
+    for i in 0..200u64 {
+        a[i] = 200u32 + ((i * 977u64) % 12000u64).to_u32()
+    }
+    a
+}
+
+/// A short prompt, different per lane, so a gap attributed to the wrong lane would show as a different
+/// answer, and in vocabulary range.
+priv fn fair_short_prompt(seed: u64) -> [u32; 12] {
+    let a: [u32; 12] = [0u32; 12]
+    for i in 0..12u64 {
+        a[i] = 200u32 + ((i * 131u64 + seed * 617u64) % 12000u64).to_u32()
+    }
+    a
+}
+
+/// True when some lane is waiting for a token: `.Decode` with tokens still owed. A parked lane and a lane
+/// still reading its prompt are not waiting, so neither is what the duty cycle protects.
+priv fn fair_decoding(slots: [Slot]) -> bool {
+    for i in 0..slots.len() {
+        if slots[i].state is .Decode && slots[i].out.len() < slots[i].want {
+            return true
+        }
+    }
+    false
+}
+
+/// One arm's numbers, small enough to be copied out of the helper.
+priv struct FairArm {
+    /// The worst inter-token gap over the three short lanes, in ms and in cheap steps.
+    worst_ms: f32
+    worst_units: f32
+    /// Every short-lane gap pooled, in ms and in cheap steps.
+    mean_ms: f32
+    mean_units: f32
+    /// What this arm's cheapest chunk-free step cost: the unit above.
+    cheap_ms: f32
+    /// Iterations run, of which `chunks` carried a prefill chunk.
+    steps: u64
+    chunks: u64
+    /// The smallest number of steps between two chunks that both ran while a lane was decoding, and how many
+    /// such chunks there were. 0 when the arm never chunked with a lane waiting.
+    min_chunk_gap: u64
+    /// The long prompt was read to its end, and how many steps and ms that took from the first iteration.
+    prompt_done: bool
+    prompt_steps: u64
+    prompt_ms: f32
+}
+
+/// Three iterations on the caches an arm is about to use, so the arm's first measured iteration is not the
+/// process's first launch of `forward_prefill` or of the four-lane step. Runs a 12-position prompt on all
+/// four lanes, which launches both kernels; what it writes is overwritten by the arm from position 0.
+priv fn fair_warm(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    kv0: KvCache,
+    kv1: KvCache,
+    w: RunW,
+    lctx: LoopDev,
+    mut r0: Res,
+    mut r1: Res,
+    mut r2: Res,
+    mut r3: Res,
+    mut r4: Res,
+    mut r5: Res,
+    mut r6: Res,
+    mut r7: Res,
+)
+    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    let pace = pace_new()
+    let s: [u32; 12] = fair_short_prompt(9u64)
+    let slots: Vec<Slot> = Vec.with_capacity(4u64)
+    for i in 0..4u64 {
+        slots.push(slot_open(s, 2u64, 0.0f32, 5u64))
+    }
+    let k = 0u64
+    while k < 3u64 && !all_done(slots.view_of()) {
+        let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, 1u64, ChunkPick.MostRemaining,
+            mut pace, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
+        slots = move stepped.slots
+        k = k + 1u64
+    }
+}
+
+/// Four lanes -- one long prompt and three short ones -- through `batch_step_duty` at `duty` and `pick_by`,
+/// with each short lane's inter-token gaps measured as they arrive.
+priv fn run_arm(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    kv0: KvCache,
+    kv1: KvCache,
+    w: RunW,
+    lctx: LoopDev,
+    mut r0: Res,
+    mut r1: Res,
+    mut r2: Res,
+    mut r3: Res,
+    mut r4: Res,
+    mut r5: Res,
+    mut r6: Res,
+    mut r7: Res,
+    long: [u32],
+    s1: [u32],
+    s2: [u32],
+    s3: [u32],
+    duty: u64,
+    pick_by: ChunkPick,
+) -> FairArm
+    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    let long_len = long.len()
+    let slots: Vec<Slot> = Vec.with_capacity(4u64)
+    slots.push(slot_open(long, FAIR_LONG_WANT, 0.0f32, 1u64))
+    slots.push(slot_open(s1, FAIR_SHORT_WANT, 0.0f32, 11u64))
+    slots.push(slot_open(s2, FAIR_SHORT_WANT, 0.0f32, 13u64))
+    slots.push(slot_open(s3, FAIR_SHORT_WANT, 0.0f32, 17u64))
+
+    // The schedule's own state, stamped at admission exactly as a server would: a lane that arrives joins
+    // the queue at the step it arrived on and inherits no credit and no debt.
+    let pace = pace_new()
+    pace = pace_admit(move pace, 0u64)
+    pace = pace_admit(move pace, 1u64)
+    pace = pace_admit(move pace, 2u64)
+    pace = pace_admit(move pace, 3u64)
+
+    // Per lane, for the three short lanes: tokens seen the last time the lane was looked at, when its last
+    // token arrived, and the gaps before the others.
+    let seen: [u64; 4] = [0u64; 4]
+    let last_ns: [u64; 4] = [0u64; 4]
+    let worst_ns: [u64; 4] = [0u64; 4]
+    let total_ns: [u64; 4] = [0u64; 4]
+    let gaps: [u64; 4] = [0u64; 4]
+
+    let cheap_ns = 0u64
+    let steps = 0u64
+    let chunks = 0u64
+    let decoding_chunks = 0u64
+    let prev_dchunk = 0u64
+    let min_chunk_gap = 0u64
+    let spent_ns = 0u64
+    let prompt_done = false
+    let prompt_steps = 0u64
+    let prompt_ns = 0u64
+
+    let guard = 0u64
+    while !all_done(slots.view_of()) && guard < FAIR_GUARD {
+        // Whether this iteration is one the duty cycle is meant to protect: a lane waiting for a token
+        // before the chunk runs, read from the slots because this is the arm's own view of them.
+        let watched = fair_decoding(slots.view_of())
+        // The clock is read either side of a synchronised iteration, so a gap is what the card took and not
+        // what the launch queue took to accept it.
+        cuda.Gpu.sync() catch { failure => { fail failure } }
+        let t0 = std.sys.Clock.now()
+        let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, duty, pick_by, mut pace, mut r0,
+            mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
+        cuda.Gpu.sync() catch { failure => { fail failure } }
+        let t1 = std.sys.Clock.now()
+        let took = t1 - t0
+        let chunked = stepped.chunked
+        slots = move stepped.slots
+        steps = steps + 1u64
+        spent_ns = spent_ns + took
+        if chunked {
+            chunks = chunks + 1u64
+        }
+        // A chunk-free step is what a co-resident lane's token costs when nothing else is chunking, so the
+        // cheapest of them is this arm's unit.
+        if !chunked && (cheap_ns == 0u64 || took < cheap_ns) {
+            cheap_ns = took
+        }
+        // The spacing, which is the whole point of a rate: measured only between chunks that both ran while
+        // a lane was waiting for a token, because with no lane decoding a chunk a step is the schedule
+        // working as intended and not a violation.
+        if chunked && watched {
+            decoding_chunks = decoding_chunks + 1u64
+            if prev_dchunk > 0u64 {
+                let apart = steps - prev_dchunk
+                if min_chunk_gap == 0u64 || apart < min_chunk_gap {
+                    min_chunk_gap = apart
+                }
+            }
+            prev_dchunk = steps
+        }
+
+        // The long lane's fill: the step its prompt was read to the end on, which is the cost side of the
+        // trade the policy makes.
+        if !prompt_done && slots[0u64].taken == long_len {
+            prompt_done = true
+            prompt_steps = steps
+            prompt_ns = spent_ns
+        }
+
+        // The gaps, for the short lanes only, counted from the arrival of one token to the arrival of the
+        // next. A lane's first token has no previous one and is therefore not a gap.
+        for i in 1..4u64 {
+            let have = slots[i].out.len()
+            if have > seen[i] {
+                if seen[i] > 0u64 {
+                    let gap = t1 - last_ns[i]
+                    total_ns[i] = total_ns[i] + gap
+                    gaps[i] = gaps[i] + 1u64
+                    if gap > worst_ns[i] {
+                        worst_ns[i] = gap
+                    }
+                }
+                seen[i] = have
+                last_ns[i] = t1
+            }
+        }
+        guard = guard + 1u64
+    }
+
+    // A lane that did not answer what it was asked for would make every gap above a shorter run than the
+    // one it claims to measure.
+    for i in 1..4u64 {
+        assert slots[i].out.len() == FAIR_SHORT_WANT
+        assert gaps[i] > 0u64
+    }
+
+    let cheap_ms = cheap_ns.to_f32() / 1.0e6f32
+    let worst_ms = 0.0f32
+    let pool_ns = 0u64
+    let pool_gaps = 0u64
+    for i in 1..4u64 {
+        let lane_worst_ms = worst_ns[i].to_f32() / 1.0e6f32
+        let lane_mean_ms = (total_ns[i].to_f32() / gaps[i].to_f32()) / 1.0e6f32
+        let lane_worst_units = if cheap_ms > 0.0f32 { lane_worst_ms / cheap_ms } else { 0.0f32 }
+        let lane_mean_units = if cheap_ms > 0.0f32 { lane_mean_ms / cheap_ms } else { 0.0f32 }
+        let got = slots[i].out.len()
+        std.sys.Stdio.write_out("    short lane ${i}: ${got} tokens, ${gaps[i]} gaps, worst ${lane_worst_ms} ms = ${lane_worst_units} steps, mean ${lane_mean_ms} ms = ${lane_mean_units} steps\n") catch { _ => () }
+        if lane_worst_ms > worst_ms {
+            worst_ms = lane_worst_ms
+        }
+        pool_ns = pool_ns + total_ns[i]
+        pool_gaps = pool_gaps + gaps[i]
+    }
+    let mean_ms = if pool_gaps > 0u64 { (pool_ns.to_f32() / pool_gaps.to_f32()) / 1.0e6f32 } else { 0.0f32 }
+    let worst_units = if cheap_ms > 0.0f32 { worst_ms / cheap_ms } else { 0.0f32 }
+    let mean_units = if cheap_ms > 0.0f32 { mean_ms / cheap_ms } else { 0.0f32 }
+    let prompt_ms = prompt_ns.to_f32() / 1.0e6f32
+
+    std.sys.Stdio.write_out("  duty ${duty}: ${steps} steps, ${chunks} chunked, cheapest chunk-free step ${cheap_ms} ms\n") catch { _ => () }
+    std.sys.Stdio.write_out("    chunks with a lane decoding: ${decoding_chunks}, smallest gap between two of them ${min_chunk_gap} steps\n") catch { _ => () }
+    std.sys.Stdio.write_out("    schedule step counter ${pace.step}, last chunk on step ${pace.last_chunk}\n") catch { _ => () }
+    std.sys.Stdio.write_out("    long prompt read to ${long_len} positions: ${prompt_done}, on step ${prompt_steps}, ${prompt_ms} ms\n") catch { _ => () }
+    std.sys.Stdio.write_out("    short lanes pooled: worst ${worst_ms} ms = ${worst_units} steps, mean ${mean_ms} ms = ${mean_units} steps\n") catch { _ => () }
+
+    // Printed before asserted, so a failure here says which number was wrong rather than only that one was.
+    // The counter advancing once an iteration is what makes the gate monotone: if it does not, the arm
+    // above is the old schedule wearing a new name and the numbers after it mean nothing.
+    assert pace.step == steps
+
+    FairArm {
+        worst_ms: worst_ms,
+        worst_units: worst_units,
+        mean_ms: mean_ms,
+        mean_units: mean_units,
+        cheap_ms: cheap_ms,
+        steps: steps,
+        chunks: chunks,
+        min_chunk_gap: min_chunk_gap,
+        prompt_done: prompt_done,
+        prompt_steps: prompt_steps,
+        prompt_ms: prompt_ms,
+    }
+}
+
+test "the prefill duty cycle stops one long prompt starving the other lanes" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        // The descriptor is linear: from here every exit path closes it, so each call below carries the
+        // same failure arm instead of `?`.
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        // The eight blocks a chunk needs, because the schedule's buffers are the four lanes' and the eight
+        // chunk positions' at once -- which is how the engine runs and therefore how it has to be timed.
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        // Three cache pairs, one an arm, never shared: the shim's 4096-buffer registry does not hand buffers
+        // back, and a pair used by two arms would make the second arm's cells warm.
+        let ka0 = kv_new_sized(4u64, FAIR_CAP, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ka1 = kv_new_sized(4u64, FAIR_CAP, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kb0 = kv_new_sized(4u64, FAIR_CAP, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kb1 = kv_new_sized(4u64, FAIR_CAP, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kc0 = kv_new_sized(4u64, FAIR_CAP, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kc1 = kv_new_sized(4u64, FAIR_CAP, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+
+        let long = fair_long_prompt()
+        let s1 = fair_short_prompt(1u64)
+        let s2 = fair_short_prompt(2u64)
+        let s3 = fair_short_prompt(3u64)
+
+        std.sys.Stdio.write_out("prefill duty cycle: one long prompt against three short ones, three arms\n") catch { _ => () }
+        std.sys.Stdio.write_out("  lane 0: ${FAIR_LONG} positions, ${FAIR_LONG_WANT} tokens; lanes 1-3: ${FAIR_SHORT} positions, ${FAIR_SHORT_WANT} tokens\n") catch { _ => () }
+        std.sys.Stdio.write_out("  predicted from PERFORMANCE.md 8.8 (174 ms a chunk step, 56.6 ms a step): 3.07 steps a gap before, 1.52 after, so 2.02x\n") catch { _ => () }
+        std.sys.Stdio.write_out("  order is fixed, each arm warms its own caches first: before, rate, after\n") catch { _ => () }
+
+        std.sys.Stdio.write_out("  before: duty 1, most remaining -- the schedule as it was, chunk in every iteration it can\n") catch { _ => () }
+        fair_warm(dev, p, g, ka0, ka1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
+            mut r6, mut r7) catch { failure => { p.close()?; fail failure } }
+        let before = run_arm(dev, p, g, ka0, ka1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+            mut r5, mut r6, mut r7, long, s1, s2, s3, 1u64, ChunkPick.MostRemaining) catch { failure => { p.close()?; fail failure } }
+
+        std.sys.Stdio.write_out("  rate: duty ${PREFILL_DUTY}, most remaining -- the rate alone, to attribute the gain\n") catch { _ => () }
+        fair_warm(dev, p, g, kb0, kb1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
+            mut r6, mut r7) catch { failure => { p.close()?; fail failure } }
+        let rate = run_arm(dev, p, g, kb0, kb1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+            mut r5, mut r6, mut r7, long, s1, s2, s3, PREFILL_DUTY, ChunkPick.MostRemaining) catch { failure => { p.close()?; fail failure } }
+
+        std.sys.Stdio.write_out("  after: duty ${PREFILL_DUTY}, least recently served -- the policy, and the only arm that bounds a wait\n") catch { _ => () }
+        fair_warm(dev, p, g, kc0, kc1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
+            mut r6, mut r7) catch { failure => { p.close()?; fail failure } }
+        let after = run_arm(dev, p, g, kc0, kc1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+            mut r5, mut r6, mut r7, long, s1, s2, s3, PREFILL_DUTY, ChunkPick.LeastRecent) catch { failure => { p.close()?; fail failure } }
+
+        // The fault first: before the policy nearly every step carried a chunk, which is the starvation.
+        std.sys.Stdio.write_out("  chunked steps: ${before.chunks} of ${before.steps} before, ${rate.chunks} of ${rate.steps} rate, ${after.chunks} of ${after.steps} after\n") catch { _ => () }
+        assert before.chunks * 2u64 > before.steps
+        assert after.chunks * 2u64 < after.steps
+
+        // The rate is a bound, not an average: no two chunks closer than `duty` while a lane is decoding.
+        // The old schedule had one every step, and a modulo gate read from the live lanes could not do
+        // better than [1, 2N-1].
+        std.sys.Stdio.write_out("  smallest gap between two chunks under a decoding lane: ${before.min_chunk_gap} steps before, ${rate.min_chunk_gap} rate, ${after.min_chunk_gap} after\n") catch { _ => () }
+        assert before.min_chunk_gap == 1u64
+        assert rate.min_chunk_gap >= PREFILL_DUTY
+        assert after.min_chunk_gap >= PREFILL_DUTY
+
+        // A prompt that stopped being read would make every arm look fast.
+        assert before.prompt_done
+        assert rate.prompt_done
+        assert after.prompt_done
+
+        let gain = if after.mean_ms > 0.0f32 { before.mean_ms / after.mean_ms } else { 0.0f32 }
+        let gain_units = if after.mean_units > 0.0f32 { before.mean_units / after.mean_units } else { 0.0f32 }
+        let gain_rate = if rate.mean_ms > 0.0f32 { before.mean_ms / rate.mean_ms } else { 0.0f32 }
+        std.sys.Stdio.write_out("  a co-resident lane's mean gap: ${before.mean_ms} ms before, ${rate.mean_ms} ms with the rate alone, ${after.mean_ms} ms after -- ${gain}x, asserted at ${FAIR_FACTOR}x\n") catch { _ => () }
+        std.sys.Stdio.write_out("  in steps: ${before.mean_units} before, ${rate.mean_units} rate, ${after.mean_units} after -- ${gain_units}x after, ${gain_rate}x from the rate alone\n") catch { _ => () }
+        assert after.mean_ms * FAIR_FACTOR <= before.mean_ms
+        // Attribution: the rate gate alone carries the gain, so what the choice of lane buys is the bound
+        // on how long a prompt waits (asserted above) and not the tokens.
+        assert rate.mean_ms * FAIR_FACTOR <= before.mean_ms
+
+        // And the part that does not improve, said out loud: one indivisible chunk still bounds the worst
+        // single gap, so the policy must not make it worse either.
+        std.sys.Stdio.write_out("  worst single gap: ${before.worst_ms} ms (${before.worst_units} steps) before, ${after.worst_ms} ms (${after.worst_units} steps) after -- bounded by one chunk, and not claimed to improve\n") catch { _ => () }
+        assert after.worst_ms <= before.worst_ms * 1.1f32
+
+        // The price, asserted rather than left to a reader: the long prompt's own fill is slower, because
+        // the iterations it gave up are the iterations the decode lanes got.
+        std.sys.Stdio.write_out("  long prompt fill: ${before.prompt_steps} steps / ${before.prompt_ms} ms before, ${rate.prompt_steps} / ${rate.prompt_ms} ms rate, ${after.prompt_steps} / ${after.prompt_ms} ms after -- the trade\n") catch { _ => () }
+        assert after.prompt_steps > before.prompt_steps
+
+        kv_free(ka0)
+        kv_free(ka1)
+        kv_free(kb0)
+        kv_free(kb1)
+        kv_free(kc0)
+        kv_free(kc1)
+        res_free(r0)
+        res_free(r1)
+        res_free(r2)
+        res_free(r3)
+        res_free(r4)
+        res_free(r5)
+        res_free(r6)
+        res_free(r7)
+        p.close()?
+    }
+}

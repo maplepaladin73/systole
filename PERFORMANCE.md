@@ -1088,6 +1088,94 @@ is right for a full-span layer and leaves a windowed layer with the parallelism 
 elementwise, of which the elementwise chain is measured at 3.05 ms over 1 904 launches (§8.11). Attention is
 the target, and it is a launch-decomposition and occupancy problem, not a bytes problem.
 
+### 8.13 The row loop was not the bound: three register-neutral fixes, 532 to 600 GB/s
+
+§8.12 closed the GEMV line of enquiry at 532 GB/s and pointed at attention. This section reopens it once,
+because the reason given for stopping was wrong in a way worth recording: the kernel was assumed to be short
+of bytes in flight, and it was short of *instructions issued per row*.
+
+**The unroll that did not test the hypothesis.** `gemv_nvfp4_k4p` and `gemv_nvfp4_k4q` fetch four and eight
+rows of codes and scales into registers before consuming any, taking in-flight bytes a warp from 288 to 1152
+and 2304. Both came out **slower**: 450.5 and 451.9 GB/s against k4m's 532.8. The unroll costs about twelve
+registers, which takes a 256-thread block from three resident blocks to two, so 24 warps of one row became
+16 warps of four rows. In-flight bytes rose and warps fell, and the two moved in opposite directions. The
+hypothesis was not tested; it was confounded by occupancy.
+
+**The kernel that isolates it.** `gemv_nvfp4_k4r` keeps k4m's exact shape -- one row in flight, `rows_per` 16,
+eight warps, the same chunked-grid row walk and the same shared-memory join of a row's group windows, so the
+reduction order is untouched -- and changes only what costs no register worth counting:
+
+1. the code load becomes one `LDG.64` as a `uint2`, where k4m issues two `LDG.32` because a `u32 *` proves only
+   four-byte alignment while the address is eight-byte aligned by construction (`gg << 3`): one scoreboard
+   entry a row instead of two, for the same bytes;
+2. the scale is decoded by `ue4m3b`, exact in the bit pattern (§8.9 proves it over all 256 byte values), where
+   k4m runs `ue4m3`'s loop of up to fifteen dependent multiplies that diverges across a warp and sits on the
+   row's critical path;
+3. the row three ahead is prefetched into L2. No register destination, so no occupancy query can see it.
+
+**Measured**, cold, each arm preceded by a 150 994 944-byte flush whose own cost is subtracted, rows_per 16,
+eight warps:
+
+| product | rows x cols | bytes | k4m us | k4m GB/s | k4r us | k4r GB/s |
+|---|---|---|---|---|---|---|
+| attn q/gate/k/v | 8704 x 6656 | 32 587 776 | 80.480 | 404.9 | **69.256** | **470.5** |
+| attn output | 6656 x 4096 | 15 335 424 | 29.704 | 516.3 | **25.631** | **598.3** |
+| ffn gate | 19968 x 6656 | 74 760 192 | 136.546 | 547.5 | **121.543** | **615.1** |
+| ffn up | 19968 x 6656 | 74 760 192 | 136.785 | 546.6 | **121.876** | **613.4** |
+| ffn down | 6656 x 19968 | 74 760 192 | 127.404 | 586.8 | **115.519** | **647.2** |
+| head (G_OUTPUT) | 202112 x 6656 | 756 707 328 | 1410.162 | 536.6 | **1244.257** | **608.2** |
+| flush | 16384 x 16384 | 150 994 944 | 270.613 | 558.0 | **236.353** | **638.9** |
+
+A layer's five products: **510.92 us cold at k4m, 453.83 at k4r**, 532.8 to **599.8 GB/s**, and 68 layer calls
+plus the head (19 266 564 096 B read once) is **36.15 ms at k4m against 32.10 at k4r**. No shape regresses:
+the smallest gain is attn q/gate/k/v at 16.2%, the largest ffn down, which is 9.3% of its time for 10.3
+points of rate.
+
+**Bit-identical.** `zz_s7h_pipe.blood` runs both kernels on 48 x 6656 at `rows_per` 16 and compares the whole
+48 x 4 output: **0 of 384 words differ from k4m, worst difference 0.0**. The three fixes change when bytes
+arrive, never the arithmetic or its order, so the four-lane parity in §8.5 carries over unchanged.
+
+**In the step.** With `dev_matvec_into4` calling k4r:
+
+| span | step before | step after | aggregate tokens/s |
+|---|---|---|---|
+| 8192 | 85.66 ms | **83.67 ms** | 47.80 |
+| 32768 | 85.67 ms | **83.54 ms** | 47.88 |
+| 262144 | 110.24 ms | **107.99 ms** | 37.04 |
+
+A step's phases at 8192 after the change: 37.47 / 0.39 / 22.91 / 20.80 / 1.56 ms.
+
+**The gain is smaller than the kernel's, and the reason matters.** 12.6% off a 36.15 ms product budget is
+4.05 ms; the step moved 1.99 ms. In a cold sweep the weights come from HBM, and the prefetch converts latency
+into overlap. In a real step the four lanes have just read the same tensors one layer ago and much of the
+layer is already in L2, so there is less latency left for the prefetch to hide and the L2 hint has less to
+convert. The 2.0 ms is what is real in the step; the 32.10 ms is what the kernel does when the cache is cold.
+
+**What k4r's remaining 40% is.** The row loop's cost per row per lane is now 2 LDG (8 B of codes, 1 B scale),
+**16 shared-memory table lookups** for the e2m1 magnitudes, and **64 FP32 FMA** against the four activation
+vectors. That is about 7.1 FMA per byte of weight data, and at 600 GB/s it is 25.5 TFLOPS -- a quarter of the
+card's FP32 pipe -- while the LDS traffic for a 16-entry table with 32 lanes reading it randomly is where the
+rest goes. Since in-flight bytes bought nothing and occupancy is already three blocks, the next lever is the
+instruction count of the inner loop, not the bytes: either a bit-exact decode of e2m1 that avoids the shared
+table, or stashing the activation tile in shared memory to free the 64 registers it occupies and so pay for a
+deeper unroll out of the register file's spare room. Both are written up in `GEMV-LDS-BRIEF.md`.
+
+**Recorded so it is not retried:** four and eight rows in flight are slower than one, and the reason is
+occupancy, not the idea.
+
+**Prefill is unchanged**, because it reads weights through `gemv_nvfp4_k8v`, which already had `ue4m3b` and
+16-byte activation loads. Chunk rates are the same 12.45 / 13.10 / 20.65 ms a position as §8.11.
+
+**A units bug in the probe's own summary line**, kept rather than hidden: `zz_s7h_pipe.blood` prints the
+68-call total as `34742.492 ms` where it is 34.74 ms -- the per-layer microsecond figure is being multiplied as
+if it were milliseconds. The correct values are the ones in the table above.
+
+**Credits.** The prefetch distance and the idea of hinting the next row's weights into L2 come from llama.cpp's
+`mul_mat_vec_q` / `mmvq_prefetch_l2` (MIT); the 64-bit packed weight load is the same idea as llama.cpp's
+`block_q4_0` loads and vLLM's marlin decode (Apache-2.0). The branch-free `e4m3` decode is ours, proven in
+§8.9, and it is the one change here that came from this project's own measurement rather than from another
+engine's design. Nothing is copied: `shim.c` emits its own CUDA and `PROVENANCE.md` governs.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
@@ -1147,7 +1235,16 @@ blood test --release --exact -k 'one token step at 262144' --show-output
 blood test --release --exact -k 'the split that decides the cost' --show-output
 blood test --release --exact -k 'eight positions through one pass' --show-output
 blood test --release --exact -k 'eight positions prefilled' --show-output
+blood test --release --exact -k 'a pipelined row loop' --show-output
+blood test --release --exact -k 'the context sizes a user runs' --show-output
+blood test --release --exact -k 's7g one attention call' --show-output
 ```
+
+`a pipelined row loop` is section 8.13: the bit parity of `gemv_nvfp4_k4r` against k4m and the cold rate
+sweep over six shapes and four kernels. `the context sizes a user runs` is the step and chunk table at 8192,
+32768 and 262144 -- the number the k4r change moved. `s7g one attention call` is the attention decomposition
+probe; its four-lane arm (`kv_attn_l4`) currently fails with a `cuda.Error` and is the open item recorded in
+section 8.13 and in `SERVE-STREAMING-BRIEF.md`.
 
 The last two are section 8.4b: the batched GEMV's parity and shape sweep, and the parity of eight
 positions prefilled in one call against eight single-position calls. The prefill benchmark is the

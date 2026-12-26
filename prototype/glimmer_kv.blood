@@ -484,6 +484,53 @@ pub fn kv_attend_dev8(
 
 /// Attention over `npos` positions of one layer with the query and the answer both on the card: the weighted
 /// values, `N_HEAD` heads of `HEAD_DIM`.
+/// Attention over one layer's four lanes in one pair of launches, where four single-lane calls make
+/// eight. Lane `j` reads its own cache's cells and folds through its own partial buffer, and its
+/// span decides its group count on its own, because the split follows the live span: two lanes of
+/// one step can sit on opposite sides of a row of `kv_span_groups`.
+///
+/// Nothing inside a block moves, so lane `j`'s output is bit-identical to
+/// `kv_attend_dev(c, j, layer, q{j}, o{j}, npos{j})` -- which is what the parity tests compare, and
+/// why this is a launch-geometry change rather than a numerical one (PERFORMANCE.md 8.6). What it
+/// buys is the fill: a windowed layer at a 2048-position ring is 2 x 32 = 64 blocks of 512 threads
+/// against 170 multiprocessors that hold two blocks each, so one lane's partial pass leaves 81% of
+/// the card idle and four of them leave it idle four times, one after another on one stream.
+pub fn kv_attend_dev4(
+    c: KvCache,
+    layer: u64,
+    q0: cuda.Buffer,
+    q1: cuda.Buffer,
+    q2: cuda.Buffer,
+    q3: cuda.Buffer,
+    o0: cuda.Buffer,
+    o1: cuda.Buffer,
+    o2: cuda.Buffer,
+    o3: cuda.Buffer,
+    npos0: u64,
+    npos1: u64,
+    npos2: u64,
+    npos3: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l0 = kv_layer_at(c, 0u64, layer)?
+    let l1 = kv_layer_at(c, 1u64, layer)?
+    let l2 = kv_layer_at(c, 2u64, layer)?
+    let l3 = kv_layer_at(c, 3u64, layer)?
+    let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
+    let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
+    let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
+    let s3 = if npos3 < l3.cap { npos3 } else { l3.cap }
+    cuda.Gpu.kv_attn_l4(l0.cells, l1.cells, l2.cells, l3.cells,
+        l0.scales, l1.scales, l2.scales, l3.scales,
+        q0, q1, q2, q3,
+        c.lanes[0u64].scratch.part, c.lanes[1u64].scratch.part,
+        c.lanes[2u64].scratch.part, c.lanes[3u64].scratch.part,
+        o0, o1, o2, o3,
+        npos0, npos1, npos2, npos3,
+        kv_span_groups(l0.groups, s0), kv_span_groups(l1.groups, s1),
+        kv_span_groups(l2.groups, s2), kv_span_groups(l3.groups, s3),
+        l0.cap, l0.windowed)?
+}
+
 pub fn kv_attend_dev(
     c: KvCache,
     lane: u64,

@@ -167,6 +167,19 @@ pub extern service Sys {
                               x0: i64, x1: i64, x2: i64, x3: i64, rows: i64, cols: i64,
                               ts_bits: i64, rows_per: i64, warps: i64) -> i32 = "bi_gemv_nvfp4_k4m";
 
+    /// The same product as `bi_gemv_nvfp4_k4m` with four rows of codes in flight a warp, and eight
+    /// for `k4q`: the row loop pipelined, which is the whole of the bandwidth difference.
+    priv fn bi_gemv_nvfp4_k4p(d0: i64, d1: i64, d2: i64, d3: i64, codes: i64, scales: i64,
+                              x0: i64, x1: i64, x2: i64, x3: i64, rows: i64, cols: i64,
+                              ts_bits: i64, rows_per: i64, warps: i64) -> i32 = "bi_gemv_nvfp4_k4p";
+    priv fn bi_gemv_nvfp4_k4q(d0: i64, d1: i64, d2: i64, d3: i64, codes: i64, scales: i64,
+                              x0: i64, x1: i64, x2: i64, x3: i64, rows: i64, cols: i64,
+                              ts_bits: i64, rows_per: i64, warps: i64) -> i32 = "bi_gemv_nvfp4_k4q";
+    /// `bi_gemv_nvfp4_k4m`'s shape with one LDG.64 a row, the exact scale decode, and an L2 prefetch.
+    priv fn bi_gemv_nvfp4_k4r(d0: i64, d1: i64, d2: i64, d3: i64, codes: i64, scales: i64,
+                              x0: i64, x1: i64, x2: i64, x3: i64, rows: i64, cols: i64,
+                              ts_bits: i64, rows_per: i64, warps: i64) -> i32 = "bi_gemv_nvfp4_k4r";
+
     /// Eight positions of one lane through one pass of the codes, `rows_per` rows a block: the prefill
     /// mirror of the four-lane kernel, where the eight activations are eight consecutive positions of
     /// the same sequence rather than eight sequences.
@@ -199,6 +212,18 @@ pub extern service Sys {
                              o4: i64, o5: i64, o6: i64, o7: i64,
                              npos: i64, nbatch: i64, cap: i64, groups: i64,
                              windowed: i64) -> i32 = "bi_kv_attn_batch";
+
+    /// Attention over one layer of four lanes in two launches: per lane its own cells, scales, query,
+    /// partial buffer, span and group count, with `cap` and `windowed` shared because the four lanes
+    /// of a step are one layer. Each lane's block folds the range and the order it folded alone.
+    priv fn bi_kv_attn_l4(cells0: i64, cells1: i64, cells2: i64, cells3: i64,
+                          scales0: i64, scales1: i64, scales2: i64, scales3: i64,
+                          q0: i64, q1: i64, q2: i64, q3: i64,
+                          part0: i64, part1: i64, part2: i64, part3: i64,
+                          o0: i64, o1: i64, o2: i64, o3: i64,
+                          npos0: i64, npos1: i64, npos2: i64, npos3: i64,
+                          groups0: i64, groups1: i64, groups2: i64, groups3: i64,
+                          cap: i64, windowed: i64) -> i32 = "bi_kv_attn_l4";
 
     /// Row-major `c = a * b` over windows of three allocations.
     priv fn bi_sgemm_at(m: i64, n: i64, k: i64, a: i64, a_elem: i64, b: i64, b_elem: i64, c: i64, c_elem: i64) -> i32 = "bi_sgemm_at";

@@ -83,7 +83,11 @@ test "four lanes at the context sizes a user runs" {
                 mut sink, mut ph) catch { failure => { p.close()?; fail failure } }
             cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
             let us_step = (std.sys.Clock.now() - t_step).to_f32() / 1.0e3f32
+            let step_ph: Vec<f32> = ph
 
+            if step_ph.len() >= 5u64 {
+                std.sys.Stdio.write_out("    step phases: ${step_ph[0u64]} ${step_ph[1u64]} ${step_ph[2u64]} ${step_ph[3u64]} ${step_ph[4u64]} ms\n") catch { _ => () }
+            }
             let at8 = span - 8u64
             let b0: [u32; 8] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32, 954u32]
             let bph: Vec<f32> = Vec.with_capacity(8u64)

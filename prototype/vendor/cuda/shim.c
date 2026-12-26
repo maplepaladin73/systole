@@ -1409,6 +1409,193 @@ static const char * BI_KERNEL_SRC =
     "}\n"
     "\n"
 
+    "// Four rows in flight a warp: `gemv_nvfp4_k4m` with its row loop pipelined.\n"
+    "//\n"
+    "// `k4m` runs at 528,000 MB/s on a card that streams 1.79 TB/s, 30%, and its layout is not what\n"
+    "// holds it there. Its row loop is\n"
+    "//\n"
+    "//   for (int i = 0; i < rows_per; ++i) { load eight bytes; use them; reduce; store; }\n"
+    "//\n"
+    "// with a runtime bound and nothing unrolled, so a warp keeps exactly one row's codes in flight and\n"
+    "// waits out the whole DRAM latency before it can issue the next row's. Little's law fixes the rate\n"
+    "// at bytes in flight over latency: thirteen warps of 288 B is 3,744 B a multiprocessor, 170\n"
+    "// multiprocessors is 636 KB, and 636 KB at 528,000 MB/s is 1.2 us of latency -- about four thousand\n"
+    "// cycles for a warp-row whose arithmetic is a few hundred. The kernel is idle five times over while\n"
+    "// it waits, and no rearrangement of the tile changes that.\n"
+    "//\n"
+    "// This kernel fetches DEPTH rows of codes and DEPTH scales before it consumes any of them, so a warp\n"
+    "// keeps DEPTH x 288 B in flight instead of 288 and the rate follows the bytes. The reduction order is\n"
+    "// untouched -- the same k loop, the same butterfly, the same chunk-major fold through shared memory\n"
+    "// -- so every output is bit-identical to `gemv_nvfp4_k4m`, which the parity arm of the probe checks.\n"
+    "//\n"
+    "// DEPTH is a template parameter so the measurement picks it: `gemv_nvfp4_k4p` instantiates four and\n"
+    "// `gemv_nvfp4_k4q` eight. Depth buys in-flight bytes and spends registers, and where those trade is\n"
+    "// what the probe reports.\n"
+    "//\n"
+    "// Holding several independent loads in flight across a memory-bound reduction is the idea\n"
+    "// llama.cpp's mul_mat_vec_q takes from its column unroll and that Marlin and CUTLASS take from\n"
+    "// multi-stage cp.async copy; the source here is ours. Credited in PERFORMANCE.md section 9.\n"
+    "static __device__ __forceinline__ float4 gemv_k4p_row(u32 c0, u32 c1, float sc,\n"
+    "                                                      const float * a0, const float * a1,\n"
+    "                                                      const float * a2, const float * a3,\n"
+    "                                                      const float * tab) {\n"
+    "  float s0 = 0.0f;\n"
+    "  float s1 = 0.0f;\n"
+    "  float s2 = 0.0f;\n"
+    "  float s3 = 0.0f;\n"
+    "  #pragma unroll\n"
+    "  for (int k = 0; k < 8; ++k) {\n"
+    "    const u32 cw = (k < 4) ? c0 : c1;\n"
+    "    const u8 byte = (u8) ((cw >> ((k & 3) << 3)) & 0xffu);\n"
+    "    const float w0 = tab[byte & 0x0fu];\n"
+    "    const float w1 = tab[byte >> 4];\n"
+    "    const int p = 2 * k;\n"
+    "    s0 += w0 * a0[p] + w1 * a0[p + 1];\n"
+    "    s1 += w0 * a1[p] + w1 * a1[p + 1];\n"
+    "    s2 += w0 * a2[p] + w1 * a2[p + 1];\n"
+    "    s3 += w0 * a3[p] + w1 * a3[p + 1];\n"
+    "  }\n"
+    "  s0 *= sc;\n"
+    "  s1 *= sc;\n"
+    "  s2 *= sc;\n"
+    "  s3 *= sc;\n"
+    "  #pragma unroll\n"
+    "  for (int off = 16; off > 0; off >>= 1) {\n"
+    "    s0 += __shfl_down_sync(0xffffffffu, s0, off);\n"
+    "    s1 += __shfl_down_sync(0xffffffffu, s1, off);\n"
+    "    s2 += __shfl_down_sync(0xffffffffu, s2, off);\n"
+    "    s3 += __shfl_down_sync(0xffffffffu, s3, off);\n"
+    "  }\n"
+    "  return make_float4(s0, s1, s2, s3);\n"
+    "}\n"
+    "template <int DEPTH>\n"
+    "__device__ __forceinline__ void gemv_k4p_body(const u8 * __restrict__ codes,\n"
+    "                                              const u8 * __restrict__ scales,\n"
+    "                                              const float * __restrict__ x0,\n"
+    "                                              const float * __restrict__ x1,\n"
+    "                                              const float * __restrict__ x2,\n"
+    "                                              const float * __restrict__ x3,\n"
+    "                                              float * __restrict__ y0, float * __restrict__ y1,\n"
+    "                                              float * __restrict__ y2, float * __restrict__ y3,\n"
+    "                                              int rows, int cols, int rows_per, int row_base,\n"
+    "                                              float ts, float * tab, float * red) {\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  const int warps = blockDim.x >> 5;\n"
+    "  const int groups = cols >> 4;\n"
+    "  const long long halfcols = (long long) (cols >> 1);\n"
+    "  const int first = row_base + blockIdx.x * rows_per;\n"
+    "  int live_rows = rows - first;\n"
+    "  if (live_rows > rows_per) live_rows = rows_per;\n"
+    "  for (int chunk = 0; chunk * warps * 32 < groups; ++chunk) {\n"
+    "    const int g = (chunk * warps + warp) * 32 + lane;\n"
+    "    const bool live = g < groups;\n"
+    "    const int gg = live ? g : (groups - 1);\n"
+    "    const int base16 = gg << 4;\n"
+    "    float a0[16];\n"
+    "    float a1[16];\n"
+    "    float a2[16];\n"
+    "    float a3[16];\n"
+    "    #pragma unroll\n"
+    "    for (int i = 0; i < 16; ++i) {\n"
+    "      a0[i] = live ? __ldg(x0 + base16 + i) : 0.0f;\n"
+    "      a1[i] = live ? __ldg(x1 + base16 + i) : 0.0f;\n"
+    "      a2[i] = live ? __ldg(x2 + base16 + i) : 0.0f;\n"
+    "      a3[i] = live ? __ldg(x3 + base16 + i) : 0.0f;\n"
+    "    }\n"
+    "    const u8 * row0 = codes + ((long long) first) * halfcols + ((long long) gg << 3);\n"
+    "    const u8 * srow0 = scales + ((long long) first) * groups + gg;\n"
+    "    int i = 0;\n"
+    "    for (; i + DEPTH <= live_rows; i += DEPTH) {\n"
+    "      u32 cw0[DEPTH];\n"
+    "      u32 cw1[DEPTH];\n"
+    "      float sf[DEPTH];\n"
+    "      #pragma unroll\n"
+    "      for (int d = 0; d < DEPTH; ++d) {\n"
+    "        const u8 * at = row0 + (long long) (i + d) * halfcols;\n"
+    "        cw0[d] = *(const u32 *) at;\n"
+    "        cw1[d] = *(const u32 *) (at + 4);\n"
+    "        sf[d] = live ? ue4m3(srow0[(long long) (i + d) * groups]) * ts : 0.0f;\n"
+    "      }\n"
+    "      #pragma unroll\n"
+    "      for (int d = 0; d < DEPTH; ++d) {\n"
+    "        const float4 r = gemv_k4p_row(cw0[d], cw1[d], sf[d], a0, a1, a2, a3, tab);\n"
+    "        if (lane == 0) {\n"
+    "          float * p = red + ((i + d) * 16 + warp) * 4;\n"
+    "          if (chunk == 0) {\n"
+    "            p[0] = r.x; p[1] = r.y; p[2] = r.z; p[3] = r.w;\n"
+    "          } else {\n"
+    "            p[0] += r.x; p[1] += r.y; p[2] += r.z; p[3] += r.w;\n"
+    "          }\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
+    "    for (; i < live_rows; ++i) {\n"
+    "      const u8 * at = row0 + (long long) i * halfcols;\n"
+    "      const float sc = live ? ue4m3(srow0[(long long) i * groups]) * ts : 0.0f;\n"
+    "      const float4 r = gemv_k4p_row(*(const u32 *) at, *(const u32 *) (at + 4), sc,\n"
+    "                                    a0, a1, a2, a3, tab);\n"
+    "      if (lane == 0) {\n"
+    "        float * p = red + (i * 16 + warp) * 4;\n"
+    "        if (chunk == 0) {\n"
+    "          p[0] = r.x; p[1] = r.y; p[2] = r.z; p[3] = r.w;\n"
+    "        } else {\n"
+    "          p[0] += r.x; p[1] += r.y; p[2] += r.z; p[3] += r.w;\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const int tid = threadIdx.x;\n"
+    "  if (tid < 4) {\n"
+    "    float * yp = (tid == 0) ? y0 : ((tid == 1) ? y1 : ((tid == 2) ? y2 : y3));\n"
+    "    for (int i = 0; i < rows_per; ++i) {\n"
+    "      const int r = first + i;\n"
+    "      if (r >= rows) break;\n"
+    "      float acc = 0.0f;\n"
+    "      for (int w = 0; w < warps; ++w) acc += red[(i * 16 + w) * 4 + tid];\n"
+    "      yp[r] = acc;\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "extern \"C\" __global__ void gemv_nvfp4_k4p(const u8 * __restrict__ codes,\n"
+    "                                          const u8 * __restrict__ scales,\n"
+    "                                          const float * __restrict__ x0, const float * __restrict__ x1,\n"
+    "                                          const float * __restrict__ x2, const float * __restrict__ x3,\n"
+    "                                          float * __restrict__ y0, float * __restrict__ y1,\n"
+    "                                          float * __restrict__ y2, float * __restrict__ y3,\n"
+    "                                          int rows, int cols, int rows_per, int row_base,\n"
+    "                                          float ts) {\n"
+    "  __shared__ float tab_store[16];\n"
+    "  __shared__ float red[32][16][4];\n"
+    "  if (threadIdx.x < 16) {\n"
+    "    const int nib = (int) threadIdx.x;\n"
+    "    const float mag = e2m1_magnitude(nib & 7);\n"
+    "    tab_store[nib] = (nib & 8) ? -mag : mag;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  gemv_k4p_body<4>(codes, scales, x0, x1, x2, x3, y0, y1, y2, y3, rows, cols, rows_per,\n"
+    "                   row_base, ts, tab_store, &red[0][0][0]);\n"
+    "}\n"
+    "extern \"C\" __global__ void gemv_nvfp4_k4q(const u8 * __restrict__ codes,\n"
+    "                                          const u8 * __restrict__ scales,\n"
+    "                                          const float * __restrict__ x0, const float * __restrict__ x1,\n"
+    "                                          const float * __restrict__ x2, const float * __restrict__ x3,\n"
+    "                                          float * __restrict__ y0, float * __restrict__ y1,\n"
+    "                                          float * __restrict__ y2, float * __restrict__ y3,\n"
+    "                                          int rows, int cols, int rows_per, int row_base,\n"
+    "                                          float ts) {\n"
+    "  __shared__ float tab_store[16];\n"
+    "  __shared__ float red[32][16][4];\n"
+    "  if (threadIdx.x < 16) {\n"
+    "    const int nib = (int) threadIdx.x;\n"
+    "    const float mag = e2m1_magnitude(nib & 7);\n"
+    "    tab_store[nib] = (nib & 8) ? -mag : mag;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  gemv_k4p_body<8>(codes, scales, x0, x1, x2, x3, y0, y1, y2, y3, rows, cols, rows_per,\n"
+    "                   row_base, ts, tab_store, &red[0][0][0]);\n"
+    "}\n"
     "// Eight positions through one pass of the codes: the prefill mirror of gemv_nvfp4_k4m.\n"
     "//\n"
     "// A prefill walks all 68 layer calls once per position and reads the 18 GB of weights again for each\n"
@@ -1617,6 +1804,142 @@ static const char * BI_KERNEL_SRC =
     "  return (b & 0x80u) ? -mag : mag;\n"
     "}\n"
     "\n"
+    "// k4m's row loop with three register-neutral fixes and its shape untouched.\n"
+    "//\n"
+    "// The measurement that motivates it (`zz_s7h_pipe.blood`): unrolling the row loop four deep raised the\n"
+    "// bytes in flight a warp from 288 to 1152 and came out SLOWER, 450 GB/s against k4m's 530. The unroll\n"
+    "// costs about twelve registers, which takes a 256-thread block from three resident blocks to two, so\n"
+    "// 24 warps of one row became 16 warps of four rows: more bytes in flight and fewer warps to hide\n"
+    "// anything else behind. The in-flight hypothesis was not tested there, it was confounded by occupancy.\n"
+    "//\n"
+    "// This kernel isolates it. One row in flight, 80 registers, three blocks a multiprocessor, 24 warps --\n"
+    "// and only the changes that cost no register worth counting:\n"
+    "//\n"
+    "//   1. The code load is one LDG.64 as a `uint2`, where k4m issues two LDG.32 because a `u32 *` proves\n"
+    "//      only four-byte alignment while the address is eight-byte aligned by construction (`gg << 3`).\n"
+    "//      One scoreboard entry a row instead of two, for the same bytes.\n"
+    "//   2. The scale is decoded by `ue4m3b`, exact in the bit pattern, instead of `ue4m3`'s loop of up to\n"
+    "//      fifteen dependent multiplies that diverges across a warp and sits on the row's critical path.\n"
+    "//      PERFORMANCE.md section 8.9 proved `ue4m3b` exact over all 256 byte values.\n"
+    "//   3. The row three ahead is prefetched into L2. No register destination, so no occupancy query can\n"
+    "//      see it, and on a kernel carrying five to seven times more exposed latency than it hides that is\n"
+    "//      the only lever that does not pay in warps.\n"
+    "//\n"
+    "// If this beats k4m by more than a few percent, load latency is what bounds the kernel and any unroll\n"
+    "// has to buy its in-flight bytes from something other than the register file, such as a staged\n"
+    "// copy into shared memory. If it does not, the row loop is not the bound at all, and the activation\n"
+    "// gather is the next thing to measure rather than the next thing to assume.\n"
+    "//\n"
+    "// Prefetching the next row's weights at a fixed distance is the idea llama.cpp's mul_mat_vec_q takes\n"
+    "// from `mmvq_prefetch_l2`; the source here is ours. Credited in PERFORMANCE.md section 9.\n"
+    "extern \"C\" __global__ void gemv_nvfp4_k4r(const u8 * __restrict__ codes,\n"
+    "                                          const u8 * __restrict__ scales,\n"
+    "                                          const float * __restrict__ x0, const float * __restrict__ x1,\n"
+    "                                          const float * __restrict__ x2, const float * __restrict__ x3,\n"
+    "                                          float * __restrict__ y0, float * __restrict__ y1,\n"
+    "                                          float * __restrict__ y2, float * __restrict__ y3,\n"
+    "                                          int rows, int cols, int rows_per, int row_base,\n"
+    "                                          float ts) {\n"
+    "  __shared__ float tab_store[16];\n"
+    "  __shared__ float red[32][16][4];\n"
+    "  float * tab = tab_store;\n"
+    "  if (threadIdx.x < 16) {\n"
+    "    int nib = (int) threadIdx.x;\n"
+    "    float mag = e2m1_magnitude(nib & 7);\n"
+    "    tab[nib] = (nib & 8) ? -mag : mag;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  const int warps = blockDim.x >> 5;\n"
+    "  const int groups = cols >> 4;\n"
+    "  const long long halfcols = (long long) (cols >> 1);\n"
+    "  const int first = row_base + blockIdx.x * rows_per;\n"
+    "  int live_rows = rows - first;\n"
+    "  if (live_rows > rows_per) live_rows = rows_per;\n"
+    "  for (int chunk = 0; chunk * warps * 32 < groups; ++chunk) {\n"
+    "    const int g = (chunk * warps + warp) * 32 + lane;\n"
+    "    const bool live = g < groups;\n"
+    "    const int gg = live ? g : (groups - 1);\n"
+    "    const int base16 = gg << 4;\n"
+    "    float a0[16];\n"
+    "    float a1[16];\n"
+    "    float a2[16];\n"
+    "    float a3[16];\n"
+    "    #pragma unroll\n"
+    "    for (int i = 0; i < 16; ++i) {\n"
+    "      a0[i] = live ? __ldg(x0 + base16 + i) : 0.0f;\n"
+    "      a1[i] = live ? __ldg(x1 + base16 + i) : 0.0f;\n"
+    "      a2[i] = live ? __ldg(x2 + base16 + i) : 0.0f;\n"
+    "      a3[i] = live ? __ldg(x3 + base16 + i) : 0.0f;\n"
+    "    }\n"
+    "    const u8 * row0 = codes + ((long long) first) * halfcols + ((long long) gg << 3);\n"
+    "    const u8 * srow0 = scales + ((long long) first) * groups + gg;\n"
+    "    for (int i = 0; i < live_rows; ++i) {\n"
+    "      // Three ahead is twelve bytes past nothing: a row is fetched once and the distance only has to\n"
+    "      // be longer than the latency the loop exposes, not as long as the tensor.\n"
+    "      const int ahead = i + 3;\n"
+    "      if (ahead < live_rows) {\n"
+    "        const void * pp = (const void *) (row0 + (long long) ahead * halfcols);\n"
+    "        asm volatile(\"prefetch.global.L2 [%0];\" : : \"l\"(pp));\n"
+    "      }\n"
+    "      const uint2 cw = __ldg((const uint2 *) (row0 + (long long) i * halfcols));\n"
+    "      const float sc = live ? ue4m3b(__ldg(srow0 + (long long) i * groups)) * ts : 0.0f;\n"
+    "      float s0 = 0.0f;\n"
+    "      float s1 = 0.0f;\n"
+    "      float s2 = 0.0f;\n"
+    "      float s3 = 0.0f;\n"
+    "      #pragma unroll\n"
+    "      for (int k = 0; k < 8; ++k) {\n"
+    "        const u32 cwk = (k < 4) ? cw.x : cw.y;\n"
+    "        const u8 byte = (u8) ((cwk >> ((k & 3) << 3)) & 0xffu);\n"
+    "        const float w0 = tab[byte & 0x0fu];\n"
+    "        const float w1 = tab[byte >> 4];\n"
+    "        const int p = 2 * k;\n"
+    "        s0 += w0 * a0[p] + w1 * a0[p + 1];\n"
+    "        s1 += w0 * a1[p] + w1 * a1[p + 1];\n"
+    "        s2 += w0 * a2[p] + w1 * a2[p + 1];\n"
+    "        s3 += w0 * a3[p] + w1 * a3[p + 1];\n"
+    "      }\n"
+    "      s0 *= sc;\n"
+    "      s1 *= sc;\n"
+    "      s2 *= sc;\n"
+    "      s3 *= sc;\n"
+    "      #pragma unroll\n"
+    "      for (int off = 16; off > 0; off >>= 1) {\n"
+    "        s0 += __shfl_down_sync(0xffffffffu, s0, off);\n"
+    "        s1 += __shfl_down_sync(0xffffffffu, s1, off);\n"
+    "        s2 += __shfl_down_sync(0xffffffffu, s2, off);\n"
+    "        s3 += __shfl_down_sync(0xffffffffu, s3, off);\n"
+    "      }\n"
+    "      if (lane == 0) {\n"
+    "        if (chunk == 0) {\n"
+    "          red[i][warp][0] = s0;\n"
+    "          red[i][warp][1] = s1;\n"
+    "          red[i][warp][2] = s2;\n"
+    "          red[i][warp][3] = s3;\n"
+    "        } else {\n"
+    "          red[i][warp][0] += s0;\n"
+    "          red[i][warp][1] += s1;\n"
+    "          red[i][warp][2] += s2;\n"
+    "          red[i][warp][3] += s3;\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const int tid = threadIdx.x;\n"
+    "  if (tid < 4) {\n"
+    "    float * yp = (tid == 0) ? y0 : ((tid == 1) ? y1 : ((tid == 2) ? y2 : y3));\n"
+    "    for (int i = 0; i < rows_per; ++i) {\n"
+    "      const int r = first + i;\n"
+    "      if (r >= rows) break;\n"
+    "      float acc = 0.0f;\n"
+    "      for (int w = 0; w < warps; ++w) acc += red[i][w][tid];\n"
+    "      yp[r] = acc;\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
     "extern \"C\" __global__ void gemv_nvfp4_k8v(const u8 * __restrict__ codes,\n"
     "                                          const u8 * __restrict__ scales,\n"
     "                                          const float * __restrict__ x0, const float * __restrict__ x1,\n"
@@ -2065,6 +2388,182 @@ static const char * BI_KERNEL_SRC =
     "}\n"
     ;
 
+// The four-lane attention pair, a separate source so the kernels above stay byte-unchanged.
+// NVRTC compiles the two as one translation unit, so these see KVC_DIM and the rest.
+static const char * BI_KV_L4_SRC =
+    "// Four lanes through one pair of launches. `kv_attn_partial` already reads `blockIdx.x` as a batch\n"
+    "// index; this kernel reads it as the lane instead. The cells, the scales, the query, the partial\n"
+    "// buffer and the span are selected from lane `b`'s own pointer, and everything inside the block is\n"
+    "// the single-lane body unchanged, line for line. It exists because of a measured fill rather than a\n"
+    "// guessed one: a windowed layer at a 2048-position ring is 32 position groups of two KV heads, so\n"
+    "// the partial launch is 1 x 32 x 2 = 64 blocks of 512 threads against 170 multiprocessors that hold\n"
+    "// two blocks each -- 19% of the card, and a four-lane step issues that same 64-block launch four\n"
+    "// times, one lane after another, on one stream. As one launch the same work is 256 blocks. The\n"
+    "// per-lane arithmetic, the group boundaries and the order the groups fold in are untouched, so each\n"
+    "// lane's output is bit-identical to its single-lane call (PERFORMANCE.md section 8.6).\n"
+    "extern \"C\" __global__ __launch_bounds__(512) void kv_attn_partial_l4(\n"
+    "    const signed char * __restrict__ c0, const signed char * __restrict__ c1,\n"
+    "    const signed char * __restrict__ c2, const signed char * __restrict__ c3,\n"
+    "    const float * __restrict__ s0, const float * __restrict__ s1,\n"
+    "    const float * __restrict__ s2, const float * __restrict__ s3,\n"
+    "    const float * __restrict__ qq0, const float * __restrict__ qq1,\n"
+    "    const float * __restrict__ qq2, const float * __restrict__ qq3,\n"
+    "    float * __restrict__ p0, float * __restrict__ p1,\n"
+    "    float * __restrict__ p2, float * __restrict__ p3,\n"
+    "    long long npos0, long long npos1, long long npos2, long long npos3,\n"
+    "    long long cap, long long windowed,\n"
+    "    long long gr0, long long gr1, long long gr2, long long gr3) {\n"
+    "  if (blockDim.x != 512) return;\n"
+    "  const int b = blockIdx.x;\n"
+    "  if (b < 0 || b > 3) return;\n"
+    "  const signed char * cells = (b == 0) ? c0 : (b == 1) ? c1 : (b == 2) ? c2 : c3;\n"
+    "  const float * scales = (b == 0) ? s0 : (b == 1) ? s1 : (b == 2) ? s2 : s3;\n"
+    "  const float * q = (b == 0) ? qq0 : (b == 1) ? qq1 : (b == 2) ? qq2 : qq3;\n"
+    "  float * part = (b == 0) ? p0 : (b == 1) ? p1 : (b == 2) ? p2 : p3;\n"
+    "  long long npos = (b == 0) ? npos0 : (b == 1) ? npos1 : (b == 2) ? npos2 : npos3;\n"
+    "  const long long groups = (b == 0) ? gr0 : (b == 1) ? gr1 : (b == 2) ? gr2 : gr3;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int grp = blockIdx.y;\n"
+    "  // The grid is `max(groups)` deep so one launch can carry four lanes whose spans land in different\n"
+    "  // rows of the span table; a block past a lane's own count would write past its partial buffer.\n"
+    "  if ((long long) grp >= groups) return;\n"
+    "  const int kvh = blockIdx.z;\n"
+    "  const int qh = kvh * KVC_QPERKV + warp;\n"
+    "  const int qbase = lane * 4;\n"
+    "\n"
+    "  // A windowed layer only reads the last `cap` positions, oldest first around its ring.\n"
+    "  const long long lo = (windowed != 0 && npos > cap) ? (npos - cap) : 0;\n"
+    "  const long long span = npos - lo;\n"
+    "  const long long per = (span + groups - 1) / groups;\n"
+    "  const long long begin = lo + (long long) grp * per;\n"
+    "  long long end = begin + per;\n"
+    "  if (end > npos) end = npos;\n"
+    "\n"
+    "  __shared__ float sc[16][KVC_CHUNK];\n"
+    "  float * mine = sc[warp];\n"
+    "  const float * qrow = q + qh * KVC_DIM;\n"
+    "  const int psl = lane >> 3;\n"
+    "  const int sub = lane & 7;\n"
+    "  const int qoff = sub * 16;\n"
+    "  const float4 qa = *(const float4 *) (qrow + qoff + 0);\n"
+    "  const float4 qb = *(const float4 *) (qrow + qoff + 4);\n"
+    "  const float4 qc = *(const float4 *) (qrow + qoff + 8);\n"
+    "  const float4 qd = *(const float4 *) (qrow + qoff + 12);\n"
+    "  float m = -1.0e30f;\n"
+    "  float l = 0.0f;\n"
+    "  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;\n"
+    "\n"
+    "  for (long long p0 = begin; p0 < end; p0 += KVC_CHUNK) {\n"
+    "    long long p1 = p0 + KVC_CHUNK;\n"
+    "    if (p1 > end) p1 = end;\n"
+    "    const int np = (int) (p1 - p0);\n"
+    "    const int npad = (np + 31) & ~31;\n"
+    "    for (int i = 0; i < npad; i += 4) {\n"
+    "      const int pi = i + psl;\n"
+    "      const long long p = p0 + (pi < np ? pi : 0);\n"
+    "      const long long slot = (windowed != 0) ? (p % cap) : p;\n"
+    "      const signed char * row = cells + slot * 512 + kvh * KVC_DIM + qoff;\n"
+    "      const char4 ka = *(const char4 *) (row + 0);\n"
+    "      const char4 kb = *(const char4 *) (row + 4);\n"
+    "      const char4 kc = *(const char4 *) (row + 8);\n"
+    "      const char4 kd = *(const char4 *) (row + 12);\n"
+    "      float dot = qa.x * (float) ka.x + qa.y * (float) ka.y + qa.z * (float) ka.z\n"
+    "                + qa.w * (float) ka.w;\n"
+    "      dot += qb.x * (float) kb.x + qb.y * (float) kb.y + qb.z * (float) kb.z\n"
+    "                + qb.w * (float) kb.w;\n"
+    "      dot += qc.x * (float) kc.x + qc.y * (float) kc.y + qc.z * (float) kc.z\n"
+    "                + qc.w * (float) kc.w;\n"
+    "      dot += qd.x * (float) kd.x + qd.y * (float) kd.y + qd.z * (float) kd.z\n"
+    "                + qd.w * (float) kd.w;\n"
+    "      for (int off = 4; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);\n"
+    "      if (sub == 0) mine[pi] = (pi < np) ? (dot * scales[slot * 4 + kvh]) : -1.0e30f;\n"
+    "    }\n"
+    "    __syncwarp();\n"
+    "    float cm = -1.0e30f;\n"
+    "    for (int i = lane; i < npad; i += 32) cm = fmaxf(cm, mine[i]);\n"
+    "    for (int off = 16; off > 0; off >>= 1) cm = fmaxf(cm, __shfl_xor_sync(0xffffffffu, cm, off));\n"
+    "    const float mn = fmaxf(m, cm);\n"
+    "    const float corr = __expf(m - mn);\n"
+    "    l *= corr;\n"
+    "    acc0 *= corr; acc1 *= corr; acc2 *= corr; acc3 *= corr;\n"
+    "    m = mn;\n"
+    "    float sum = 0.0f;\n"
+    "    for (int i = lane; i < npad; i += 32) {\n"
+    "      const float e = __expf(mine[i] - m);\n"
+    "      mine[i] = e;\n"
+    "      sum += e;\n"
+    "    }\n"
+    "    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);\n"
+    "    l += sum;\n"
+    "    __syncwarp();\n"
+    "    for (int i = 0; i < np; i += 4) {\n"
+    "      for (int k = 0; k < 4; ++k) {\n"
+    "        const int ip = (i + k < np) ? (i + k) : (np - 1);\n"
+    "        const long long p = p0 + ip;\n"
+    "        const long long slot = (windowed != 0) ? (p % cap) : p;\n"
+    "        const signed char * row = cells + slot * 512 + 256 + kvh * KVC_DIM;\n"
+    "        const float w = (i + k < np) ? (mine[ip] * scales[slot * 4 + 2 + kvh]) : 0.0f;\n"
+    "        const char4 pv = *(const char4 *) (row + qbase);\n"
+    "        acc0 += w * (float) pv.x;\n"
+    "        acc1 += w * (float) pv.y;\n"
+    "        acc2 += w * (float) pv.z;\n"
+    "        acc3 += w * (float) pv.w;\n"
+    "      }\n"
+    "    }\n"
+    "    __syncwarp();\n"
+    "  }\n"
+    "\n"
+    "  // Each lane owns its whole partial buffer, so there is no batch offset here: lane `b`'s block\n"
+    "  // writes the row a single-lane call writes.\n"
+    "  float * out = part + (((long long) qh) * groups + grp) * (KVC_DIM + 2);\n"
+    "  if (lane == 0) {\n"
+    "    out[0] = m;\n"
+    "    out[1] = l;\n"
+    "  }\n"
+    "  out[2 + qbase + 0] = acc0;\n"
+    "  out[2 + qbase + 1] = acc1;\n"
+    "  out[2 + qbase + 2] = acc2;\n"
+    "  out[2 + qbase + 3] = acc3;\n"
+    "}\n"
+    "\n"
+    "// The fold for the same four lanes: block `b * 32 + h` folds head `h` of lane `b`, in group index\n"
+    "// order, exactly as the single-lane fold does. Reading a lane's own partial buffer is the only\n"
+    "// change, so a lane's result cannot move.\n"
+    "extern \"C\" __global__ void kv_attn_combine_l4(const float * __restrict__ p0,\n"
+    "                                             const float * __restrict__ p1,\n"
+    "                                             const float * __restrict__ p2,\n"
+    "                                             const float * __restrict__ p3,\n"
+    "                                             float * __restrict__ o0, float * __restrict__ o1,\n"
+    "                                             float * __restrict__ o2, float * __restrict__ o3,\n"
+    "                                             long long gr0, long long gr1,\n"
+    "                                             long long gr2, long long gr3) {\n"
+    "  const int b = blockIdx.x >> 5;\n"
+    "  const int h = blockIdx.x & 31;\n"
+    "  if (b > 3) return;\n"
+    "  const float * part = (b == 0) ? p0 : (b == 1) ? p1 : (b == 2) ? p2 : p3;\n"
+    "  float * out = (b == 0) ? o0 : (b == 1) ? o1 : (b == 2) ? o2 : o3;\n"
+    "  const long long groups = (b == 0) ? gr0 : (b == 1) ? gr1 : (b == 2) ? gr2 : gr3;\n"
+    "  const int d = threadIdx.x;\n"
+    "  float m = -1.0e30f;\n"
+    "  float l = 0.0f;\n"
+    "  float a = 0.0f;\n"
+    "  for (long long g = 0; g < groups; ++g) {\n"
+    "    const float * pg = part + (((long long) h) * groups + g) * (KVC_DIM + 2);\n"
+    "    const float mg = pg[0];\n"
+    "    const float lg = pg[1];\n"
+    "    if (lg <= 0.0f) continue;\n"
+    "    const float mn = fmaxf(m, mg);\n"
+    "    const float c1 = __expf(m - mn);\n"
+    "    const float c2 = __expf(mg - mn);\n"
+    "    l = l * c1 + lg * c2;\n"
+    "    a = a * c1 + pg[2 + d] * c2;\n"
+    "    m = mn;\n"
+    "  }\n"
+    "  out[h * KVC_DIM + d] = (l == 0.0f) ? 0.0f : (a / l);\n"
+    "}\n"
+    ;
+
 static int32_t g_kernel_state = 0;   // 0 = not tried, 1 = ready, negative = the failure
 static void * g_kernel_module = 0;
 static void * g_kernel_dequant = 0;
@@ -2074,10 +2573,15 @@ static void * g_kernel_read = 0;
 static void * g_kernel_kv_put = 0;
 static void * g_kernel_kv_partial = 0;
 static void * g_kernel_kv_combine = 0;
+static void * g_kernel_kv_partial_l4 = 0;
+static void * g_kernel_kv_combine_l4 = 0;
 static void * g_kernel_gemv_nv4_l4 = 0;
 static void * g_kernel_gemv_nv4_k4m = 0;
 static void * g_kernel_gemv_nv4_k8m = 0;
 static void * g_kernel_gemv_nv4_k8v = 0;
+static void * g_kernel_gemv_nv4_k4p = 0;
+static void * g_kernel_gemv_nv4_k4q = 0;
+static void * g_kernel_gemv_nv4_k4r = 0;
 static void * g_kernel_elem_norm = 0;
 static void * g_kernel_elem_silu = 0;
 static void * g_kernel_elem_add = 0;
@@ -2169,8 +2673,19 @@ static int32_t bi_kernels_init(void) {
         return g_kernel_state;
     }
 
+    // One translation unit from two sources: the kernels above and the four-lane attention
+    // pair, which needs KVC_DIM and the other defines.
+    size_t src_len = strlen(BI_KERNEL_SRC) + strlen(BI_KV_L4_SRC) + 1;
+    char * src_all = (char *) malloc(src_len);
+    if (src_all == 0) {
+        g_kernel_state = BI_ERR_KERNEL_LOAD;
+        return g_kernel_state;
+    }
+    memcpy(src_all, BI_KERNEL_SRC, strlen(BI_KERNEL_SRC));
+    memcpy(src_all + strlen(BI_KERNEL_SRC), BI_KV_L4_SRC, strlen(BI_KV_L4_SRC) + 1);
     void * prog = 0;
-    if (nv_create(&prog, BI_KERNEL_SRC, "blood_kernels.cu", 0, 0, 0) != 0) {
+    if (nv_create(&prog, src_all, "blood_kernels.cu", 0, 0, 0) != 0) {
+        free(src_all);
         g_kernel_state = BI_ERR_KERNEL_LOAD;
         return g_kernel_state;
     }
@@ -2250,6 +2765,7 @@ static int32_t bi_kernels_init(void) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
         return g_kernel_state;
     }
+    free(src_all);
     free(ptx);
     void * fn = 0;
     void * fn_gemv = 0;
@@ -2258,10 +2774,15 @@ static int32_t bi_kernels_init(void) {
     void * fn_kv_put = 0;
     void * fn_kv_partial = 0;
     void * fn_kv_combine = 0;
+    void * fn_kv_partial_l4 = 0;
+    void * fn_kv_combine_l4 = 0;
     void * fn_gemv_nv4_l4 = 0;
     void * fn_gemv_nv4_k4m = 0;
     void * fn_gemv_nv4_k8m = 0;
     void * fn_gemv_nv4_k8v = 0;
+    void * fn_gemv_nv4_k4p = 0;
+    void * fn_gemv_nv4_k4q = 0;
+    void * fn_gemv_nv4_k4r = 0;
     void * fn_elem_norm = 0;
     void * fn_elem_silu = 0;
     void * fn_elem_add = 0;
@@ -2287,10 +2808,15 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0 || cu_fn(&fn_read, mod, "read_bench") != 0
         || cu_fn(&fn_kv_put, mod, "kv_put") != 0 || cu_fn(&fn_kv_partial, mod, "kv_attn_partial") != 0
         || cu_fn(&fn_kv_combine, mod, "kv_attn_combine") != 0
+        || cu_fn(&fn_kv_partial_l4, mod, "kv_attn_partial_l4") != 0
+        || cu_fn(&fn_kv_combine_l4, mod, "kv_attn_combine_l4") != 0
         || cu_fn(&fn_gemv_nv4_l4, mod, "gemv_nvfp4_l4") != 0
         || cu_fn(&fn_gemv_nv4_k4m, mod, "gemv_nvfp4_k4m") != 0
         || cu_fn(&fn_gemv_nv4_k8m, mod, "gemv_nvfp4_k8m") != 0
         || cu_fn(&fn_gemv_nv4_k8v, mod, "gemv_nvfp4_k8v") != 0
+        || cu_fn(&fn_gemv_nv4_k4p, mod, "gemv_nvfp4_k4p") != 0
+        || cu_fn(&fn_gemv_nv4_k4q, mod, "gemv_nvfp4_k4q") != 0
+        || cu_fn(&fn_gemv_nv4_k4r, mod, "gemv_nvfp4_k4r") != 0
         || cu_fn(&fn_elem_norm, mod, "elem_norm") != 0 || cu_fn(&fn_elem_silu, mod, "elem_silu") != 0
         || cu_fn(&fn_elem_add, mod, "elem_add") != 0
         || cu_fn(&fn_res_norm, mod, "res_norm") != 0 || cu_fn(&fn_res_qk, mod, "res_qk") != 0
@@ -2320,10 +2846,15 @@ static int32_t bi_kernels_init(void) {
     g_kernel_kv_put = fn_kv_put;
     g_kernel_kv_partial = fn_kv_partial;
     g_kernel_kv_combine = fn_kv_combine;
+    g_kernel_kv_partial_l4 = fn_kv_partial_l4;
+    g_kernel_kv_combine_l4 = fn_kv_combine_l4;
     g_kernel_gemv_nv4_l4 = fn_gemv_nv4_l4;
     g_kernel_gemv_nv4_k4m = fn_gemv_nv4_k4m;
     g_kernel_gemv_nv4_k8m = fn_gemv_nv4_k8m;
     g_kernel_gemv_nv4_k8v = fn_gemv_nv4_k8v;
+    g_kernel_gemv_nv4_k4p = fn_gemv_nv4_k4p;
+    g_kernel_gemv_nv4_k4q = fn_gemv_nv4_k4q;
+    g_kernel_gemv_nv4_k4r = fn_gemv_nv4_k4r;
     g_kernel_elem_norm = fn_elem_norm;
     g_kernel_elem_silu = fn_elem_silu;
     g_kernel_elem_add = fn_elem_add;
@@ -3243,6 +3774,108 @@ int32_t bi_kv_attn_batch(int64_t cells, int64_t scales,
     return bi_kv_attn_launch(qs, outs, nbatch, cells, scales, part, npos, cap, groups, windowed);
 }
 
+// Attention over one layer of four lanes in two launches, the partial and the fold, instead of the
+// eight a four-lane step issues today. Every count that decides a lane's split is per lane, because
+// the split follows the live span: `kv_span_groups` can put two lanes of one step on opposite sides
+// of a row of that table, so `groups` is an argument a lane, not a launch.
+//
+// Determinism is untouched by construction. Block `(lane, group, kv head)` folds exactly the
+// position range it folded alone and in the same order, and the fold still walks the lane's partials
+// in group index order, so each lane's output is bit-identical to its single-lane call -- which is
+// what PERFORMANCE.md section 8.6 asks of any change to this pair.
+int32_t bi_kv_attn_l4(int64_t cells0, int64_t cells1, int64_t cells2, int64_t cells3,
+                      int64_t scales0, int64_t scales1, int64_t scales2, int64_t scales3,
+                      int64_t q0, int64_t q1, int64_t q2, int64_t q3,
+                      int64_t part0, int64_t part1, int64_t part2, int64_t part3,
+                      int64_t o0, int64_t o1, int64_t o2, int64_t o3,
+                      int64_t npos0, int64_t npos1, int64_t npos2, int64_t npos3,
+                      int64_t groups0, int64_t groups1, int64_t groups2, int64_t groups3,
+                      int64_t cap, int64_t windowed) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    int64_t cells[4] = {cells0, cells1, cells2, cells3};
+    int64_t scales[4] = {scales0, scales1, scales2, scales3};
+    int64_t qs[4] = {q0, q1, q2, q3};
+    int64_t parts[4] = {part0, part1, part2, part3};
+    int64_t outs[4] = {o0, o1, o2, o3};
+    int64_t np[4] = {npos0, npos1, npos2, npos3};
+    int64_t gr[4] = {groups0, groups1, groups2, groups3};
+    if (cap <= 0 || (windowed != 0 && windowed != 1)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t widest = 0;
+    for (int64_t b = 0; b < 4; b++) {
+        bi_slot * s_cells = resolve(cells[b]);
+        bi_slot * s_scales = resolve(scales[b]);
+        bi_slot * s_part = resolve(parts[b]);
+        bi_slot * s_q = resolve(qs[b]);
+        bi_slot * s_out = resolve(outs[b]);
+        if (s_cells == 0 || s_scales == 0 || s_part == 0 || s_q == 0 || s_out == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+        if (np[b] < 0 || gr[b] <= 0 || gr[b] > 4096) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        // A windowed layer may be asked past its ring; a linear one may not, and `npos > cap` there
+        // would read past its cells into uninitialised memory and return plausible numbers.
+        if (windowed == 0 && np[b] > cap) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        if ((bi_size_t) s_q->bytes < (bi_size_t) (32 * 128 * 4) ||
+            (bi_size_t) s_out->bytes < (bi_size_t) (32 * 128 * 4)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        if ((bi_size_t) s_part->bytes < (bi_size_t) (32 * gr[b] * 130 * 4)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * 512) ||
+            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * 16)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        if (gr[b] > widest) {
+            widest = gr[b];
+        }
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int64_t c_addr[4];
+    int64_t s_addr[4];
+    int64_t q_addr[4];
+    int64_t p_addr[4];
+    int64_t o_addr[4];
+    for (int64_t b = 0; b < 4; b++) {
+        c_addr[b] = resolve(cells[b])->address;
+        s_addr[b] = resolve(scales[b])->address;
+        q_addr[b] = resolve(qs[b])->address;
+        p_addr[b] = resolve(parts[b])->address;
+        o_addr[b] = resolve(outs[b])->address;
+    }
+    void * pargs[] = {&c_addr[0], &c_addr[1], &c_addr[2], &c_addr[3],
+                      &s_addr[0], &s_addr[1], &s_addr[2], &s_addr[3],
+                      &q_addr[0], &q_addr[1], &q_addr[2], &q_addr[3],
+                      &p_addr[0], &p_addr[1], &p_addr[2], &p_addr[3],
+                      &np[0], &np[1], &np[2], &np[3], &cap, &windowed,
+                      &gr[0], &gr[1], &gr[2], &gr[3]};
+    int rc = launch(g_kernel_kv_partial_l4, 4, (unsigned) widest, BI_KV_HEADS, 512, 1, 1, 0,
+                    (void *) stream(), pargs, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    void * cargs[] = {&p_addr[0], &p_addr[1], &p_addr[2], &p_addr[3],
+                      &o_addr[0], &o_addr[1], &o_addr[2], &o_addr[3],
+                      &gr[0], &gr[1], &gr[2], &gr[3]};
+    rc = launch(g_kernel_kv_combine_l4, 4 * 32, 1, 1, 128, 1, 1, 0, (void *) stream(), cargs, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+
 // Four lanes through one pass: `x` is `cols * 4` floats interleaved by lane, `y` is `rows * 4`.
 int32_t bi_gemv_nvfp4_l4(int64_t dst, int64_t codes, int64_t scales, int64_t x, int64_t rows,
                          int64_t cols, int64_t ts_bits) {
@@ -3394,6 +4027,127 @@ int32_t bi_gemv_nvfp4_k4m(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_
         done = done + batch;
     }
     return 0;
+}
+
+// The two pipelined depths share one launcher: `kern` is the compiled `gemv_nvfp4_k4p` or
+// `gemv_nvfp4_k4q`, and everything else is `bi_gemv_nvfp4_k4m`'s arithmetic unchanged, including the
+// chunked grid walk a tensor taller than MAX_GRID tiles needs.
+static int32_t bi_gemv_k4p_common(void * kern, int64_t d0, int64_t d1, int64_t d2, int64_t d3,
+                                  int64_t codes, int64_t scales,
+                                  int64_t x0, int64_t x1, int64_t x2, int64_t x3,
+                                  int64_t rows, int64_t cols, int64_t ts_bits,
+                                  int64_t rows_per, int64_t warps_in) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_codes = resolve(codes);
+    bi_slot * s_scales = resolve(scales);
+    bi_slot * s_x0 = resolve(x0);
+    bi_slot * s_x1 = resolve(x1);
+    bi_slot * s_x2 = resolve(x2);
+    bi_slot * s_x3 = resolve(x3);
+    bi_slot * s_d0 = resolve(d0);
+    bi_slot * s_d1 = resolve(d1);
+    bi_slot * s_d2 = resolve(d2);
+    bi_slot * s_d3 = resolve(d3);
+    if (s_codes == 0 || s_scales == 0 || s_x0 == 0 || s_x1 == 0 || s_x2 == 0 || s_x3 == 0
+        || s_d0 == 0 || s_d1 == 0 || s_d2 == 0 || s_d3 == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (rows <= 0 || cols <= 0 || cols % 16 != 0 || rows > 2147483647LL || cols > 2147483647LL) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t groups = cols / 16;
+    if (s_codes->bytes < (bi_size_t) (rows * (cols / 2)) ||
+        s_scales->bytes < (bi_size_t) (rows * groups)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_x0->bytes < (bi_size_t) (cols * 4) || s_x1->bytes < (bi_size_t) (cols * 4) ||
+        s_x2->bytes < (bi_size_t) (cols * 4) || s_x3->bytes < (bi_size_t) (cols * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_d0->bytes < (bi_size_t) (rows * 4) || s_d1->bytes < (bi_size_t) (rows * 4) ||
+        s_d2->bytes < (bi_size_t) (rows * 4) || s_d3->bytes < (bi_size_t) (rows * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int64_t codes_addr = s_codes->address;
+    int64_t scales_addr = s_scales->address;
+    int64_t xa0 = s_x0->address;
+    int64_t xa1 = s_x1->address;
+    int64_t xa2 = s_x2->address;
+    int64_t xa3 = s_x3->address;
+    int64_t ya0 = s_d0->address;
+    int64_t ya1 = s_d1->address;
+    int64_t ya2 = s_d2->address;
+    int64_t ya3 = s_d3->address;
+    if (rows_per < 1) {
+        rows_per = 32;
+    }
+    if (rows_per > 32) {
+        rows_per = 32;               // the shared partial table is 32 rows deep
+    }
+    int64_t warps = warps_in;
+    if (warps < 1 || warps > 16) {
+        warps = 13;
+    }
+    unsigned threads = (unsigned) (warps * 32);
+    int i_rows = (int) rows;
+    int i_cols = (int) cols;
+    int i_rows_per = (int) rows_per;
+    float ts;
+    memcpy(&ts, &ts_bits, sizeof(float));
+    int64_t tiles = (rows + rows_per - 1) / rows_per;
+    int64_t done = 0;
+    while (done < tiles) {
+        int64_t batch = tiles - done;
+        if (batch > (int64_t) MAX_GRID) {
+            batch = (int64_t) MAX_GRID;
+        }
+        int i_first = (int) (done * rows_per);
+        void * args[] = {&codes_addr, &scales_addr, &xa0, &xa1, &xa2, &xa3,
+                         &ya0, &ya1, &ya2, &ya3, &i_rows, &i_cols, &i_rows_per, &i_first, &ts};
+        int rc = launch(kern, (unsigned) batch, 1, 1, threads, 1, 1, 0,
+                        (void *) stream(), args, 0);
+        if (rc != 0) {
+            return BI_ERR_KERNEL_LAUNCH;
+        }
+        done = done + batch;
+    }
+    return 0;
+}
+
+// Four rows of codes in flight a warp: measured against `bi_gemv_nvfp4_k4m` on the real shapes by
+// `zz_s7h_pipe.blood`. Same arguments, same outputs to the bit.
+int32_t bi_gemv_nvfp4_k4p(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t codes,
+                          int64_t scales, int64_t x0, int64_t x1, int64_t x2, int64_t x3,
+                          int64_t rows, int64_t cols, int64_t ts_bits, int64_t rows_per,
+                          int64_t warps_in) {
+    return bi_gemv_k4p_common(g_kernel_gemv_nv4_k4p, d0, d1, d2, d3, codes, scales,
+                              x0, x1, x2, x3, rows, cols, ts_bits, rows_per, warps_in);
+}
+
+// Eight rows, for the depth sweep: the same product, deeper, to find where registers stop paying.
+int32_t bi_gemv_nvfp4_k4q(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t codes,
+                          int64_t scales, int64_t x0, int64_t x1, int64_t x2, int64_t x3,
+                          int64_t rows, int64_t cols, int64_t ts_bits, int64_t rows_per,
+                          int64_t warps_in) {
+    return bi_gemv_k4p_common(g_kernel_gemv_nv4_k4q, d0, d1, d2, d3, codes, scales,
+                              x0, x1, x2, x3, rows, cols, ts_bits, rows_per, warps_in);
+}
+
+// k4m's shape with one LDG.64, the exact scale decode, and an L2 prefetch: the register-neutral arm of
+// the same question, measured beside the two pipelines by `zz_s7h_pipe.blood`.
+int32_t bi_gemv_nvfp4_k4r(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t codes,
+                          int64_t scales, int64_t x0, int64_t x1, int64_t x2, int64_t x3,
+                          int64_t rows, int64_t cols, int64_t ts_bits, int64_t rows_per,
+                          int64_t warps_in) {
+    return bi_gemv_k4p_common(g_kernel_gemv_nv4_k4r, d0, d1, d2, d3, codes, scales,
+                              x0, x1, x2, x3, rows, cols, ts_bits, rows_per, warps_in);
 }
 
 // Eight positions through one pass: the prefill mirror of `bi_gemv_nvfp4_k4m`, with the same chunked

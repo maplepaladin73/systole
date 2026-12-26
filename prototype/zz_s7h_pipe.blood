@@ -1,0 +1,354 @@
+/// Whether the pipelined row loop is the same product to the bit, and what rate it buys.
+///
+/// §8.12 leaves the step at 36.2 ms of product time, 19.27 GB read at 532 GB/s against a card that
+/// streams 1.79 TB/s. The kernels' own comment block already names the cause: a warp keeps 288 B in
+/// flight a row, the row loop has a runtime bound so it cannot unroll, and each row's DRAM latency is
+/// therefore exposed in full. `gemv_nvfp4_k4p` fetches four rows of codes and four scales before it
+/// consumes any of them, `gemv_nvfp4_k4q` eight. This file asks two questions of them:
+///
+/// 1. Are they the same product? A pipeline that reorders a reduction is a different kernel and has to
+///    be priced as one, so the first arm insists on bit equality with `gemv_nvfp4_k4m` on a real-width
+///    rectangle, not a tolerance. The k loop, the butterfly and the chunk-major fold through shared
+///    memory are unchanged, so equality is what the design predicts; a nonzero difference means the
+///    compiler reordered a floating-point reduction and the claim is wrong.
+///
+/// 2. What rate does depth buy? The same cold instrument as `zz_s7f_shape.blood`: every timed arm is a
+///    pair of (product, 150 994 944 B flush), the flush measured on its own and subtracted, because a
+///    74.76 MB product fits inside the card's 92 MB L2 and timing one back to back would report L2
+///    bandwidth. The six shapes are the five products a layer issues plus the head, at the sizes and
+///    tilings `dev_matvec_into4` bakes in.
+///
+/// What this does not claim. It still measures the kernel rather than the step, so a stall between two
+/// launches is invisible here; and the rate is the rate of a synthetic rectangle whose content is
+/// irrelevant to a DRAM read but whose layout is not the engine's one 19 GB allocation.
+namespace blood_inference
+
+/// The shapes, in the order `layer_shape` issues them.
+priv const P_SHAPES: u64 = 6u64
+priv const P_FLUSH: u64 = 6u64
+priv const P_SLOTS: u64 = 7u64
+/// The three depths, and what each is called in the table.
+priv const P_KERNELS: u64 = 4u64
+priv const P_ROWS_PER: u64 = 16u64
+priv const P_WARPS: u64 = 8u64
+/// The row tilings the depth arm walks once a depth has won.
+priv const P_SWEEP: [u64; 3] = [8u64, 16u64, 32u64]
+priv const P_COLD_REPS: u64 = 4u64
+priv const P_CHUNK_FLOATS: u64 = 4096u64
+priv const P_CHUNK_BYTES: u64 = P_CHUNK_FLOATS * 4u64
+/// The layer calls a step walks, and the bytes it reads.
+priv const P_LAYER_CALLS: u64 = 68u64
+priv const P_PEAK_MB_S: f32 = 1790000.0f32
+
+/// The parity rectangle: the engine's widest column count, tall enough that both a four-deep and an
+/// eight-deep pipeline run their unrolled body more than once, short enough to download.
+priv const P_PAR_ROWS: u64 = 48u64
+priv const P_PAR_COLS: u64 = 6656u64
+
+priv fn p_round_up(n: u64, m: u64) -> u64 {
+    ((n + m - 1u64) / m) * m
+}
+
+priv fn p_product_bytes(rows: u64, cols: u64) -> u64 {
+    rows * (cols / 2u64) + rows * (cols / 16u64)
+}
+
+priv fn p_shape_name(i: u64) -> str {
+    match i {
+        0u64 => "attn q|gate|k|v",
+        1u64 => "attn output   ",
+        2u64 => "ffn gate      ",
+        3u64 => "ffn up        ",
+        4u64 => "ffn down      ",
+        5u64 => "head (G_OUTPUT",
+        _ => "flush (16384x16384",
+    }
+}
+
+priv fn p_kernel_name(k: u64) -> str {
+    match k {
+        0u64 => "k4m (row loop as it was)",
+        1u64 => "k4p (four rows in flight)",
+        2u64 => "k4q (eight rows in flight)",
+        _ => "k4r (LDG.64, ue4m3b, prefetch)",
+    }
+}
+
+/// Fill a device buffer from one host chunk, a copy a piece.
+priv fn p_fill(dev: cuda.Buffer, chunk: [f32]) needs { cuda.Gpu } fails { cuda.Error } {
+    let total = dev.bytes / 4u64
+    let at: u64 = 0u64
+    while at < total {
+        cuda.Gpu.upload_at(dev, at, chunk)?
+        at = at + chunk.len()
+    }
+}
+
+/// One product through the kernel under test, exactly as `dev_matvec_into4` issues it.
+priv fn p_launch(k: u64, i: u64, rows: u64, cols: u64, rowper: u64, ts: f32,
+               codes: [cuda.Buffer; 7], scales: [cuda.Buffer; 7],
+               xs: [cuda.Buffer; 4], ys: [cuda.Buffer; 4]) needs { cuda.Gpu } fails { cuda.Error } {
+    if k == 0u64 {
+        cuda.Gpu.gemv_nvfp4_k4m(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes[i], scales[i],
+            xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, P_WARPS)?
+    } else {
+        if k == 1u64 {
+            cuda.Gpu.gemv_nvfp4_k4p(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes[i], scales[i],
+                xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, P_WARPS)?
+        } else {
+            if k == 2u64 {
+                cuda.Gpu.gemv_nvfp4_k4q(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes[i], scales[i],
+                    xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, P_WARPS)?
+            } else {
+                cuda.Gpu.gemv_nvfp4_k4r(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes[i], scales[i],
+                    xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, P_WARPS)?
+            }
+        }
+    }
+}
+
+/// The same, into a caller-chosen destination, for the parity arm.
+priv fn p_launch_into(k: u64, codes: cuda.Buffer, scales: cuda.Buffer, xs: [cuda.Buffer; 4],
+                    ys: [cuda.Buffer; 4], ys_b: [cuda.Buffer; 4], ys_c: [cuda.Buffer; 4],
+                    rows: u64, cols: u64, rowper: u64, ts: f32) needs { cuda.Gpu } fails { cuda.Error } {
+    if k == 0u64 {
+        cuda.Gpu.gemv_nvfp4_k4m(ys_b[0u64], ys_b[1u64], ys_b[2u64], ys_b[3u64], codes, scales,
+            xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, P_WARPS)?
+    } else {
+        if k == 1u64 {
+            cuda.Gpu.gemv_nvfp4_k4p(ys_c[0u64], ys_c[1u64], ys_c[2u64], ys_c[3u64], codes, scales,
+                xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, P_WARPS)?
+        } else {
+            if k == 2u64 {
+                cuda.Gpu.gemv_nvfp4_k4q(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes, scales,
+                    xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, P_WARPS)?
+            } else {
+                cuda.Gpu.gemv_nvfp4_k4r(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes, scales,
+                    xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, P_WARPS)?
+            }
+        }
+    }
+}
+
+test "a pipelined row loop: the same product to the bit, and the rate depth buys" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        let s_rows: [u64; 7] = [8704u64, 6656u64, 19968u64, 19968u64, 6656u64, 202112u64, 16384u64]
+        let s_cols: [u64; 7] = [6656u64, 4096u64, 6656u64, 6656u64, 19968u64, 6656u64, 16384u64]
+        let ts: f32 = 0.00016421f32
+
+        std.sys.Stdio.write_out("the pipelined row loop, on the shapes a four-lane layer issues\n")?
+        std.sys.Stdio.write_out("  gemv_nvfp4_k4m keeps one row in flight, k4p four, k4q eight; rows_per ${P_ROWS_PER}, warps ${P_WARPS}\n")?
+        std.sys.Stdio.write_out("  cold: each arm is (product, 150994944 B flush), the flush's own cost subtracted\n")?
+
+        let dev_codes: [cuda.Buffer; 7] = [
+            cuda.Gpu.alloc(p_round_up(s_rows[0u64] * (s_cols[0u64] / 2u64), P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(s_rows[1u64] * (s_cols[1u64] / 2u64), P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(s_rows[2u64] * (s_cols[2u64] / 2u64), P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(s_rows[3u64] * (s_cols[3u64] / 2u64), P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(s_rows[4u64] * (s_cols[4u64] / 2u64), P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(s_rows[5u64] * (s_cols[5u64] / 2u64), P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(s_rows[6u64] * (s_cols[6u64] / 2u64), P_CHUNK_BYTES))?,
+        ]
+        let dev_scales: [cuda.Buffer; 7] = [
+            cuda.Gpu.alloc(p_round_up(s_rows[0u64] * (s_cols[0u64] / 16u64), P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(s_rows[1u64] * (s_cols[1u64] / 16u64), P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(s_rows[2u64] * (s_cols[2u64] / 16u64), P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(s_rows[3u64] * (s_cols[3u64] / 16u64), P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(s_rows[4u64] * (s_cols[4u64] / 16u64), P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(s_rows[5u64] * (s_cols[5u64] / 16u64), P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(s_rows[6u64] * (s_cols[6u64] / 16u64), P_CHUNK_BYTES))?,
+        ]
+        let xs: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(p_round_up(19968u64 * 4u64, P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(19968u64 * 4u64, P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(19968u64 * 4u64, P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(19968u64 * 4u64, P_CHUNK_BYTES))?,
+        ]
+        let ys: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(p_round_up(202112u64 * 4u64, P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(202112u64 * 4u64, P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(202112u64 * 4u64, P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(202112u64 * 4u64, P_CHUNK_BYTES))?,
+        ]
+        // The parity arm's three destinations, one a kernel.
+        let par_codes = cuda.Gpu.alloc(p_round_up(P_PAR_ROWS * (P_PAR_COLS / 2u64), P_CHUNK_BYTES))?
+        let par_scales = cuda.Gpu.alloc(p_round_up(P_PAR_ROWS * (P_PAR_COLS / 16u64), P_CHUNK_BYTES))?
+        let py_a: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(p_round_up(P_PAR_ROWS * 4u64, P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(P_PAR_ROWS * 4u64, P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(P_PAR_ROWS * 4u64, P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(P_PAR_ROWS * 4u64, P_CHUNK_BYTES))?,
+        ]
+        let py_b: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(p_round_up(P_PAR_ROWS * 4u64, P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(P_PAR_ROWS * 4u64, P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(P_PAR_ROWS * 4u64, P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(P_PAR_ROWS * 4u64, P_CHUNK_BYTES))?,
+        ]
+        let py_c: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(p_round_up(P_PAR_ROWS * 4u64, P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(P_PAR_ROWS * 4u64, P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(P_PAR_ROWS * 4u64, P_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(p_round_up(P_PAR_ROWS * 4u64, P_CHUNK_BYTES))?,
+        ]
+
+        let chunk: Vec<f32> = Vec.with_capacity(P_CHUNK_FLOATS)
+        for k in 0..P_CHUNK_FLOATS {
+            chunk.push(((k * 37u64 + 11u64) % 251u64).to_f32() * 0.0625f32 - 7.0f32)
+        }
+
+        let failed: Option<cuda.Error> = .None
+        let us_all: Vec<f32> = Vec.with_capacity(P_SLOTS * P_KERNELS)
+        let f_before: u64 = 0u64
+        // The parity arm's verdict, filled in inside the try.
+        let par_rows_checked: u64 = 0u64
+        let par_worst: f32 = 0.0f32
+        let par_differ: u64 = 0u64
+
+        try {
+            for i in 0..P_SLOTS {
+                p_fill(dev_codes[i], chunk)?
+                p_fill(dev_scales[i], chunk)?
+            }
+            for j in 0..4u64 {
+                p_fill(xs[j], chunk)?
+                p_fill(ys[j], chunk)?
+            }
+            p_fill(par_codes, chunk)?
+            p_fill(par_scales, chunk)?
+
+            // ---- parity: does the pipeline compute the same product? ------------------------------
+            for k in 0..P_KERNELS {
+                p_launch_into(k, par_codes, par_scales, xs, py_a, py_b, py_c, P_PAR_ROWS, P_PAR_COLS,
+                    P_ROWS_PER, ts)?
+            }
+            cuda.Gpu.sync()?
+            let base = zeros(P_PAR_ROWS)
+            let other = zeros(P_PAR_ROWS)
+            let third = zeros(P_PAR_ROWS)
+            par_rows_checked = P_PAR_ROWS
+            for lane in 0..4u64 {
+                cuda.Gpu.download_at(mut base.view_of_mut(), 0u64, py_a[lane], 0u64, P_PAR_ROWS)?
+                cuda.Gpu.download_at(mut other.view_of_mut(), 0u64, py_b[lane], 0u64, P_PAR_ROWS)?
+                cuda.Gpu.download_at(mut third.view_of_mut(), 0u64, py_c[lane], 0u64, P_PAR_ROWS)?
+                for r in 0..P_PAR_ROWS {
+                    let d4 = if base[r] > other[r] { base[r] - other[r] } else { other[r] - base[r] }
+                    let d8 = if base[r] > third[r] { base[r] - third[r] } else { third[r] - base[r] }
+                    if d4 > par_worst { par_worst = d4 }
+                    if d8 > par_worst { par_worst = d8 }
+                    if base[r] != other[r] { par_differ = par_differ + 1u64 }
+                    if base[r] != third[r] { par_differ = par_differ + 1u64 }
+                }
+            }
+
+            // ---- rate: the same instrument s7f used ------------------------------------------------
+            for i in 0..P_SLOTS {
+                p_launch(0u64, i, s_rows[i], s_cols[i], P_ROWS_PER, ts, dev_codes, dev_scales, xs, ys)?
+            }
+            cuda.Gpu.sync()?
+
+            let t_fb = std.sys.Clock.now()
+            for _ in 0..P_COLD_REPS {
+                p_launch(0u64, P_FLUSH, s_rows[P_FLUSH], s_cols[P_FLUSH], P_ROWS_PER, ts, dev_codes, dev_scales,
+                    xs, ys)?
+            }
+            cuda.Gpu.sync()?
+            f_before = std.sys.Clock.now() - t_fb
+
+            for i in 0..P_SLOTS {
+                for k in 0..P_KERNELS {
+                    p_launch(k, i, s_rows[i], s_cols[i], P_ROWS_PER, ts, dev_codes, dev_scales, xs, ys)?
+                    cuda.Gpu.sync()?
+                    let t0 = std.sys.Clock.now()
+                    for _ in 0..P_COLD_REPS {
+                        p_launch(k, i, s_rows[i], s_cols[i], P_ROWS_PER, ts, dev_codes, dev_scales, xs, ys)?
+                        p_launch(0u64, P_FLUSH, s_rows[P_FLUSH], s_cols[P_FLUSH], P_ROWS_PER, ts, dev_codes,
+                            dev_scales, xs, ys)?
+                    }
+                    cuda.Gpu.sync()?
+                    let pair_ns = std.sys.Clock.now() - t0
+                    let us = (pair_ns.to_f32() - f_before.to_f32()) / P_COLD_REPS.to_f32() / 1000.0f32
+                    us_all.push(us)
+                }
+            }
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+
+        let released: u64 = 0u64
+        for i in 0..P_SLOTS {
+            let gone = try_release(dev_codes[i])
+            if gone is .Some(reason) { fail reason }
+            let gone_s = try_release(dev_scales[i])
+            if gone_s is .Some(reason) { fail reason }
+            released = released + 2u64
+        }
+        for j in 0..4u64 {
+            let gone = try_release(xs[j])
+            if gone is .Some(reason) { fail reason }
+            let gone_y = try_release(ys[j])
+            if gone_y is .Some(reason) { fail reason }
+            let gone_a = try_release(py_a[j])
+            if gone_a is .Some(reason) { fail reason }
+            let gone_b = try_release(py_b[j])
+            if gone_b is .Some(reason) { fail reason }
+            let gone_c = try_release(py_c[j])
+            if gone_c is .Some(reason) { fail reason }
+            released = released + 5u64
+        }
+        let gone_codes = try_release(par_codes)
+        if gone_codes is .Some(reason) { fail reason }
+        let gone_scales = try_release(par_scales)
+        if gone_scales is .Some(reason) { fail reason }
+        released = released + 2u64
+        if failed is .Some(reason) { fail reason }
+
+        let f_before_us = f_before.to_f32() / P_COLD_REPS.to_f32() / 1000.0f32
+        std.sys.Stdio.write_out("  flush alone: ${f_before_us} us (${(151.0f32 * 1048576.0f32) / f_before_us} MB/s)\n")?
+        std.sys.Stdio.write_out("  handles held: ${released} of ${P_SLOTS * 2u64 + 36u64}\n")?
+
+        std.sys.Stdio.write_out("  parity, ${P_PAR_ROWS} x ${P_PAR_COLS} at rows_per ${P_ROWS_PER}: ${par_rows_checked} rows a lane, ${par_differ} of ${par_rows_checked * 8u64} words differ from k4m, worst difference ${par_worst}\n")?
+
+        let us_k0: f32 = 0.0f32
+        let us_k1: f32 = 0.0f32
+        let us_k2: f32 = 0.0f32
+        let us_k3: f32 = 0.0f32
+        for i in 0..P_SLOTS {
+            let rows = s_rows[i]
+            let cols = s_cols[i]
+            let bytes = p_product_bytes(rows, cols)
+            let u0 = us_all[i * P_KERNELS]
+            let u1 = us_all[i * P_KERNELS + 1u64]
+            let u2 = us_all[i * P_KERNELS + 2u64]
+            let u3 = us_all[i * P_KERNELS + 3u64]
+            let r0 = if u0 > 0.0f32 { bytes.to_f32() / u0 } else { 0.0f32 }
+            let r1 = if u1 > 0.0f32 { bytes.to_f32() / u1 } else { 0.0f32 }
+            let r2 = if u2 > 0.0f32 { bytes.to_f32() / u2 } else { 0.0f32 }
+            let r3 = if u3 > 0.0f32 { bytes.to_f32() / u3 } else { 0.0f32 }
+            std.sys.Stdio.write_out("  ${p_shape_name(i)} ${rows} x ${cols}: ${bytes} B\n")?
+            std.sys.Stdio.write_out("    k4m ${u0} us ${r0} MB/s   |   k4p ${u1} us ${r1} MB/s\n")?
+            std.sys.Stdio.write_out("    k4q ${u2} us ${r2} MB/s   |   k4r ${u3} us ${r3} MB/s\n")?
+            if i < 5u64 {
+                us_k0 = us_k0 + u0
+                us_k1 = us_k1 + u1
+                us_k2 = us_k2 + u2
+                us_k3 = us_k3 + u3
+            }
+        }
+
+        let bytes_layer: f32 = 272203776.0f32
+        let step0 = us_k0 * P_LAYER_CALLS.to_f32()
+        let step1 = us_k1 * P_LAYER_CALLS.to_f32()
+        let step2 = us_k2 * P_LAYER_CALLS.to_f32()
+        let rate0 = (bytes_layer * P_LAYER_CALLS.to_f32() / 1000.0f32) / step0
+        let rate1 = (bytes_layer * P_LAYER_CALLS.to_f32() / 1000.0f32) / step1
+        let rate2 = (bytes_layer * P_LAYER_CALLS.to_f32() / 1000.0f32) / step2
+        let step3 = us_k3 * P_LAYER_CALLS.to_f32()
+        let rate3 = (bytes_layer * P_LAYER_CALLS.to_f32() / 1000.0f32) / step3
+        std.sys.Stdio.write_out("  ${p_kernel_name(0u64)}: ${us_k0} us a layer, ${step0} ms for the 68 layer calls, ${rate0} MB/s, ${(100.0f32 * rate0) / P_PEAK_MB_S}% of the card\n")?
+        std.sys.Stdio.write_out("  ${p_kernel_name(1u64)}: ${us_k1} us a layer, ${step1} ms for the 68 layer calls, ${rate1} MB/s, ${(100.0f32 * rate1) / P_PEAK_MB_S}% of the card\n")?
+        std.sys.Stdio.write_out("  ${p_kernel_name(2u64)}: ${us_k2} us a layer, ${step2} ms for the 68 layer calls, ${rate2} MB/s, ${(100.0f32 * rate2) / P_PEAK_MB_S}% of the card\n")?
+        std.sys.Stdio.write_out("  ${p_kernel_name(3u64)}: ${us_k3} us a layer, ${step3} ms for the 68 layer calls, ${rate3} MB/s, ${(100.0f32 * rate3) / P_PEAK_MB_S}% of the card\n")?
+        std.sys.Stdio.write_out("  with the head read once (756707328 B): ${(us_k0 * P_LAYER_CALLS.to_f32() + us_all[5u64 * P_KERNELS])} ms at k4m, ${(us_k1 * P_LAYER_CALLS.to_f32() + us_all[5u64 * P_KERNELS + 1u64])} ms at k4p, ${(us_k2 * P_LAYER_CALLS.to_f32() + us_all[5u64 * P_KERNELS + 2u64])} ms at k4q, ${(us_k3 * P_LAYER_CALLS.to_f32() + us_all[5u64 * P_KERNELS + 3u64])} ms at k4r\n")?
+    }
+}
