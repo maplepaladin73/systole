@@ -703,6 +703,67 @@ static const char * BI_KERNEL_SRC =
     "    }\n"
     "  }\n"
     "}\n"
+    "// A diagnostic, not a product: the one-column kernel with the activation tile removed, so the only thing\n"
+    "// left is the code read. Everything else is identical -- same rows, same warps, same group loop, same\n"
+    "// arithmetic -- so the difference from `gemv_nvfp4` is the activations and nothing else.\n"
+    "//\n"
+    "// It exists because two measurements disagreed with the traffic model: more rows a block should have cut\n"
+    "// the activation traffic four-fold and instead lost 16%. Measured on 16384 x 19968, 184 MB:\n"
+    "//   gemv_nvfp4, as it stands                                179 us  1.03 TB/s\n"
+    "//   this probe, same loop with no activation tile           142 us  1.30 TB/s\n"
+    "//   the same probe reading sixteen bytes a lane             142 us  (no change)\n"
+    "//   the same probe computing E2M1 instead of looking it up  259 us  (much worse)\n"
+    "// read_bench streams the same 184 MB at 1.69 TB/s, so the tile is 19% of the gap and the rest is in the\n"
+    "// code read itself -- the eight-byte load width is not it and the table is not it. What is left is the\n"
+    "// scale byte: a warp reads four sectors of codes and two of scales for every 512 bytes, and 1.69 * 4/6\n"
+    "// is 1.13, near enough to what the probe gets to be the next thing to attack.\n"
+    "//\n"
+    "// It computes a wrong answer on purpose and is never called by the engine.\n"
+    "extern \"C\" __global__ void gemv_nvfp4_probe(const u8 * __restrict__ codes, const u8 * __restrict__ scales,\n"
+    "                                            const float * __restrict__ x, float * __restrict__ y,\n"
+    "                                            int rows, int cols, float ts) {\n"
+    "  __shared__ float tab[16];\n"
+    "  if (threadIdx.x < 16) {\n"
+    "    int nib = (int)threadIdx.x;\n"
+    "    float mag = e2m1_magnitude(nib & 7);\n"
+    "    tab[nib] = (nib & 8) ? -mag : mag;\n"
+    "  }\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  const int warps = blockDim.x >> 5;\n"
+    "  const int groups = cols >> 4;\n"
+    "  const int r = blockIdx.x * warps + warp;\n"
+    "  const bool active = r < rows;\n"
+    "  const int rr = active ? r : 0;\n"
+    "  const u8 * row = codes + (long long)rr * (cols >> 1);\n"
+    "  const u8 * srow = scales + (long long)rr * groups;\n"
+    "  // One activation value, read once, standing in for the 16 a group really needs.\n"
+    "  const float xone = x[lane & 15];\n"
+    "  float acc = 0.0f;\n"
+    "  if (active) {\n"
+    "    for (int g = 2 * lane; g + 1 < groups; g += 64) {\n"
+    "      const uint4 c = *(const uint4 *)(row + ((long long)g << 3));\n"
+    "      const u32 wa[2] = {c.x, c.y};\n"
+    "      const u32 wb[2] = {c.z, c.w};\n"
+    "      float s0 = 0.0f;\n"
+    "      float s1 = 0.0f;\n"
+    "      #pragma unroll\n"
+    "      for (int i = 0; i < 8; ++i) {\n"
+    "        const u8 ba = (u8)((wa[i >> 2] >> (((i & 3) << 3))) & 0xffu);\n"
+    "        const u8 bb = (u8)((wb[i >> 2] >> (((i & 3) << 3))) & 0xffu);\n"
+    "        s0 += tab[ba & 0x0fu] * xone + tab[ba >> 4] * xone;\n"
+    "        s1 += tab[bb & 0x0fu] * xone + tab[bb >> 4] * xone;\n"
+    "      }\n"
+    "      const u16 sc = *(const u16 *)(srow + g);\n"
+    "      acc += (ue4m3((u8)(sc & 0xffu)) * ts) * s0;\n"
+    "      acc += (ue4m3((u8)(sc >> 8)) * ts) * s1;\n"
+    "    }\n"
+    "  }\n"
+    "  if (active) {\n"
+    "    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);\n"
+    "    if (lane == 0) y[r] = acc;\n"
+    "  }\n"
+    "}\n"
     // What the card can stream at all, so the GEMV has something honest to be measured against: sixteen
     // bytes a thread per step, XORed so nothing is optimised away, and the result only stored when an
     // impossible condition holds.
@@ -1207,6 +1268,7 @@ static void * g_kernel_res_lora_a = 0;
 static void * g_kernel_res_lora_b = 0;
 static void * g_kernel_res_softcap = 0;
 static void * g_kernel_gemv_nv4_k = 0;
+static void * g_kernel_gemv_nv4_probe = 0;
 // Which `--gpu-architecture` the kernel was actually compiled for, so a caller can print it and see
 // at a glance whether the seed ran native or through JIT.
 static char g_kernel_arch[32] = {0};
@@ -1375,6 +1437,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_res_lora_b = 0;
     void * fn_res_softcap = 0;
     void * fn_gemv_nv4_k = 0;
+    void * fn_gemv_nv4_probe = 0;
     if (cu_fn(&fn, mod, "dequant_q8_0") != 0 || cu_fn(&fn_gemv, mod, "gemv_q8_0") != 0
         || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0 || cu_fn(&fn_read, mod, "read_bench") != 0
         || cu_fn(&fn_kv_put, mod, "kv_put") != 0 || cu_fn(&fn_kv_partial, mod, "kv_attn_partial") != 0
@@ -1388,7 +1451,8 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_res_lora_a, mod, "res_lora_a") != 0
         || cu_fn(&fn_res_lora_b, mod, "res_lora_b") != 0
         || cu_fn(&fn_res_softcap, mod, "res_softcap") != 0
-        || cu_fn(&fn_gemv_nv4_k, mod, "gemv_nvfp4_k") != 0) {
+        || cu_fn(&fn_gemv_nv4_k, mod, "gemv_nvfp4_k") != 0
+        || cu_fn(&fn_gemv_nv4_probe, mod, "gemv_nvfp4_probe") != 0) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
         return g_kernel_state;
     }
@@ -1413,6 +1477,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_res_lora_b = fn_res_lora_b;
     g_kernel_res_softcap = fn_res_softcap;
     g_kernel_gemv_nv4_k = fn_gemv_nv4_k;
+    g_kernel_gemv_nv4_probe = fn_gemv_nv4_probe;
     g_kernel_state = 1;
     return 0;
 }
@@ -2573,6 +2638,57 @@ int32_t bi_gemv_nvfp4_k(int64_t dst, int64_t codes, int64_t scales, int64_t x, i
         if (rc2 != 0) {
             return rc2;
         }
+        done = done + chunk;
+    }
+    return 0;
+}
+
+// The diagnostic above. Same launch shape as `bi_gemv_nvfp4`, no dynamic shared memory.
+int32_t bi_gemv_nvfp4_probe(int64_t dst, int64_t codes, int64_t scales, int64_t x, int64_t rows, int64_t cols,
+                            int64_t ts_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    int64_t groups = cols / 16;
+    bi_slot * s_dst;
+    bi_slot * s_codes;
+    bi_slot * s_scales;
+    bi_slot * s_x;
+    if (rows <= 0 || cols <= 0 || cols % 16 != 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int32_t rc = res_size(dst, &s_dst, rows * 4);
+    if (rc != 0) return rc;
+    rc = res_size(codes, &s_codes, rows * (cols / 2));
+    if (rc != 0) return rc;
+    rc = res_size(scales, &s_scales, rows * groups);
+    if (rc != 0) return rc;
+    rc = res_size(x, &s_x, 16 * 4);
+    if (rc != 0) return rc;
+    int64_t codes_addr = s_codes->address;
+    int64_t scales_addr = s_scales->address;
+    int64_t x_addr = s_x->address;
+    int64_t y_addr = s_dst->address;
+    int i_rows = (int) rows;
+    int i_cols = (int) cols;
+    float ts;
+    memcpy(&ts, &ts_bits, sizeof(float));
+    void * args[] = {&codes_addr, &scales_addr, &x_addr, &y_addr, &i_rows, &i_cols, &ts};
+    unsigned warps = 16;
+    unsigned threads = warps * 32;
+    const int64_t chunk_rows = (int64_t) (MAX_GRID * warps);
+    int64_t done = 0;
+    while (done < rows) {
+        int64_t left = rows - done;
+        int chunk = (int) (left < chunk_rows ? left : chunk_rows);
+        int64_t c_addr = codes_addr + done * (cols / 2);
+        int64_t s_addr = scales_addr + done * groups;
+        int64_t y_at = y_addr + done * 4;
+        void * chunk_args[] = {&c_addr, &s_addr, &x_addr, &y_at, &chunk, &i_cols, &ts};
+        unsigned grid = ((unsigned) chunk + warps - 1) / warps;
+        int rc2 = bi_launch_elem(g_kernel_gemv_nv4_probe, grid, threads, chunk_args);
+        if (rc2 != 0) return rc2;
         done = done + chunk;
     }
     return 0;

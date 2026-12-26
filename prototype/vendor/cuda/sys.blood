@@ -133,6 +133,11 @@ pub extern service Sys {
     priv fn bi_gemv_nvfp4_k(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64, k: i64,
                             ts_bits: i64) -> i32 = "bi_gemv_nvfp4_k";
 
+    /// The diagnostic kernel: the one-column GEMV with its activation tile removed, to say whether the
+    /// activations or the codes are what limits it.
+    priv fn bi_gemv_nvfp4_probe(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64,
+                                ts_bits: i64) -> i32 = "bi_gemv_nvfp4_probe";
+
     /// Four lanes through one pass of the same weights: `x` and the destination are interleaved by lane.
     priv fn bi_gemv_nvfp4_l4(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64, ts_bits: i64) -> i32 = "bi_gemv_nvfp4_l4";
 
