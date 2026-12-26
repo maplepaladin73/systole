@@ -1111,3 +1111,36 @@ re-checking rather than assuming:
 before the kernel work (40.59), and 13796 is the same first token. `gemv_nvfp4` is the
 committed kernel byte for byte: the four-row mapping is a probe, not the default. Card
 released to 3303 MiB, 0%.
+
+### Quality at six positions, against the numpy oracle (2026-12-25, later still)
+
+The fixture gate had one position, the last of "The capital of France is". One sample says little:
+a port that agrees there can be wrong a token later, where the pass-1 and coda caches have grown,
+a window layer sees more than itself, and the KV ring has not wrapped.
+
+`tools/loop_full_ref.py` now computes the head at every position and `--out-all` writes them
+(6 x 202112 f32, 491 s for six tokens, 82 minutes of CPU). The tokens are the five-token prompt
+plus the model's own next token, so the sixth position is a state the caches reached rather than
+one hand-picked:
+
+    position 1: argmax   198 vs   198, worst |d| 0.335,  9.96% of rms
+    position 2: argmax   323 vs   323, worst |d| 0.223,  4.57%
+    position 3: argmax   290 vs   290, worst |d| 0.289,  6.71%
+    position 4: argmax   373 vs   373, worst |d| 0.166,  3.93%
+    position 5: argmax 13796 vs 13796, worst |d| 0.190,  3.45%
+    position 6: argmax    26 vs    26, worst |d| 0.174,  3.46%
+
+`blood test -k "every position"`. **The argmax agrees at all six**, which is what sampling would
+see, and the worst single logit of 202112 is within 10% of that position's rms, typically 3.5%.
+
+The bound is a fraction of rms and not an absolute, because the positions do not share a scale:
+position 1 carries the anchor's scale and position 5 a residual rms of 5, so one absolute number
+would be lax at the front and impossible at the back. Position 1 at 9.96% is the tight one, and
+it is the one to look at if a future change moves the numerics -- it is where the loop has moved
+the least and the residual is largest.
+
+What is compared is the whole engine against an implementation that shares no code with it: numpy
+reading the same 19 GB of packed weights and the same checkpoint, from `src/model/loop/schedule.cpp`
+independently. Reassociation over 68 layers and a 4-bit dequant a term is the whole of the
+difference; there is no path by which a mis-wired loop produces argmax agreement at six positions
+in a row.

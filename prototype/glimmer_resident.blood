@@ -1050,3 +1050,100 @@ test "what the core's adapter launches cost a token" {
         assert queued_ns > 0u64
     }
 }
+
+/// The looped arithmetic at every position, against the numpy oracle that read the checkpoint itself.
+///
+/// The fixture gate agrees at one position -- the last of "The capital of France is" -- and one position
+/// is one sample: a port that matches there can still be wrong a token later, where the pass-1 and coda
+/// caches have grown, a window layer sees more than itself, and the ring has not yet wrapped. This runs
+/// the engine once per prefix and compares each prefix's last position to the oracle's, so six positions
+/// are six checks rather than one.
+test "every position's logits land where the numpy oracle put them" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let all: [u32; 6] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32]
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, gguf) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r = res_new() catch { failure => { p.close()?; fail failure } }
+        let r = res_load_norms(mut r, p, gguf) catch { failure => { p.close()?; fail failure } }
+        let r = res_load_gates(mut r, w) catch { failure => { p.close()?; fail failure } }
+
+        let raw = read_all("fixtures/loop_glummer/logits_all.bin") catch { failure => { p.close()?; fail failure } }
+        let want = f32s(raw.view_of())
+        if want.len() != 6u64 * VOCAB_ROWS {
+            std.sys.Stdio.write_out("  the fixture has ${want.len()} logits, six positions is ${6u64 * VOCAB_ROWS}\n") catch { _ => () }
+            p.close()?
+            assert false
+        }
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+        let c0 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let c1 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+
+        let worst_all: f32 = 0.0f32
+        let worst_rel: f32 = 0.0f32
+        let argmaxes_agree: bool = true
+        for n in 1..7u64 {
+            let prefix: Vec<u32> = Vec.with_capacity(n)
+            for i in 0..n {
+                prefix.push(all[i])
+            }
+            // The same cache every time: a prefix rewritten from position 0 puts the same keys back in the
+            // same slots, so a run never has to reset it.
+            let lg = forward_looped_res(mut r, dev, p, gguf, prefix.view_of(), 0u64, c0, c1, w, lctx, false,
+                mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+            let base = (n - 1u64) * VOCAB_ROWS
+            let worst: f32 = 0.0f32
+            let at: u64 = 0u64
+            for i in 0..VOCAB_ROWS {
+                let d = (lg[i] - want[base + i]).abs()
+                if d > worst {
+                    worst = d
+                    at = i
+                }
+            }
+            if worst > worst_all { worst_all = worst }
+            let mine = argmax(lg)
+            let theirs = argmax_from(want.view_of(), base)
+            if mine != theirs { argmaxes_agree = false }
+            // A fraction of the position's own logit rms, not an absolute bound: position 1 carries the
+            // anchor's scale of 13 and position 5 a residual rms of 5, so one number for both would be
+            // either lax at the front of the sequence or impossible at position 1.
+            let sumsq: f32 = 0.0f32
+            for i in 0..VOCAB_ROWS {
+                sumsq = sumsq + lg[i] * lg[i]
+            }
+            let rel = (worst / (sumsq / VOCAB_ROWS.to_f32()).sqrt()) * 100.0f32
+            if rel > worst_rel { worst_rel = rel }
+            std.sys.Stdio.write_out("  position ${n}: argmax ${mine} vs ${theirs}, worst |d| ${worst} at ${at}, ${rel}% of rms\n") catch { _ => () }
+        }
+        kv_free(c0)
+        kv_free(c1)
+        res_free(r)
+        p.close()?
+        // 0.25 is where the fixture gate already sits: the oracle sums 6656 and 19968 terms in a different
+        // order and carries a 4-bit dequant per term, so agreement is to reassociation and not to bits.
+        assert argmaxes_agree
+        // Ten per cent of the logit rms at the worst position: the oracle sums 6656 and 19968 terms in a
+        // different order and carries a 4-bit dequant a term, and the engine's answer agrees to 4%.
+        assert worst_rel < 10.0f32
+    }
+}
+
+/// The argmax of `v[o .. o + n)`, for reading one position out of a stack of them.
+priv fn argmax_from(v: [f32], o: u64) -> u64 {
+    let best = 0u64
+    let top = v[o]
+    for i in 1..VOCAB_ROWS {
+        if v[o + i] > top {
+            top = v[o + i]
+            best = i
+        }
+    }
+    best
+}

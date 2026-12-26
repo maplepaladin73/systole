@@ -173,7 +173,7 @@ def layer(model, x, l, pos, kc, vc, lora=None, step=None, amp=1.0, probe=None):
     return out
 
 
-def forward_looped(model, lora, tokens, amp=1.0, report=None, keep_residual=None, keep_core=None, keep_probe=None):
+def forward_looped(model, lora, tokens, amp=1.0, report=None, keep_residual=None, keep_core=None, keep_probe=None, all_positions=None):
     E = model.E
     n = model.n_layers
     T = len(tokens)
@@ -226,18 +226,22 @@ def forward_looped(model, lora, tokens, amp=1.0, report=None, keep_residual=None
             r = layer(model, r, l, t, kc3, vc3)
         x = r
 
-        if t == T - 1:
-            on = model.p.bf16_vector("output_norm.weight", True)
-            xn = model.rms(x, on, model.rms_eps)
-            _k, n_rows = model.p.shape("output.weight")
-            hraw = np.empty(n_rows, dtype=np.float32)
-            for r0 in range(0, n_rows, 8192):
-                r1 = min(r0 + 8192, n_rows)          # the last chunk is short; the reader refuses an overrun
-                hraw[r0:r1] = model.p.weight_rows("output.weight", r0, r1) @ xn
-            logits = (np.float32(model.softcap) * np.tanh(
-                hraw * np.float32(model.out_mult) / np.float32(model.softcap))).astype(np.float32)
-            if keep_residual is not None:
-                keep_residual.append(xn.copy())
+        # The head, at every position and not only the last: one position a prompt is one sample of the
+        # looped arithmetic, and a port that agrees there can still be wrong a token later, where the
+        # pass-1 and coda caches have grown and a window layer sees more than itself.
+        on = model.p.bf16_vector("output_norm.weight", True)
+        xn = model.rms(x, on, model.rms_eps)
+        _k, n_rows = model.p.shape("output.weight")
+        hraw = np.empty(n_rows, dtype=np.float32)
+        for r0 in range(0, n_rows, 8192):
+            r1 = min(r0 + 8192, n_rows)          # the last chunk is short; the reader refuses an overrun
+            hraw[r0:r1] = model.p.weight_rows("output.weight", r0, r1) @ xn
+        logits = (np.float32(model.softcap) * np.tanh(
+            hraw * np.float32(model.out_mult) / np.float32(model.softcap))).astype(np.float32)
+        if all_positions is not None:
+            all_positions.append(logits.copy())
+        if t == T - 1 and keep_residual is not None:
+            keep_residual.append(xn.copy())
     return logits
 
 
@@ -251,6 +255,7 @@ def main():
     ap.add_argument("--save-residual", metavar="FILE", help="write the final normed residual as .npy")
     ap.add_argument("--save-probe", metavar="FILE", help="write layer 18's intermediates as .npz")
     ap.add_argument("--save-core", metavar="FILE", help="write the pass-1 core stream after each step, last token")
+    ap.add_argument("--out-all", metavar="FILE", help="write every position's logits as raw f32, tokens by vocab")
     args = ap.parse_args()
 
     pack = glimmer_ref.Pack(args.pack)
@@ -263,9 +268,15 @@ def main():
     keep = []
     core_steps = []
     probe = {} if args.save_probe else None
-    logits = forward_looped(model, lora, args.tokens, amp=args.amp, report=report, keep_residual=keep, keep_core=core_steps, keep_probe=probe)
+    allpos = [] if args.out_all else None
+    logits = forward_looped(model, lora, args.tokens, amp=args.amp, report=report, keep_residual=keep, keep_core=core_steps, keep_probe=probe, all_positions=allpos)
     xn = keep[0] if keep else None
     print(f"looped forward over {len(args.tokens)} tokens in {time.time() - t0:.1f} s", file=sys.stderr)
+
+    if args.out_all:
+        arr = np.stack(allpos).astype(np.float32)
+        arr.tofile(args.out_all)
+        print(f"wrote {arr.shape[0]} positions x {arr.shape[1]} to {args.out_all}", file=sys.stderr)
 
     top = np.argsort(-logits)[:5]
     print("top 5:", [(int(i), round(float(logits[i]), 4)) for i in top], file=sys.stderr)
