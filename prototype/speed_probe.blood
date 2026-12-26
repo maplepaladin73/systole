@@ -241,3 +241,92 @@ test "k activations against one read of the codes" {
         assert base_ns > 0u64
     }
 }
+
+/// Whether a lane holding several rows beats a warp holding one. The one-column kernel gives a warp
+/// a row and costs 179 us for 184 MB -- 1.03 TB/s, against the 1.69 the same bytes stream at in
+/// `read_bench`. Its tile read is sixteen floats per eight bytes of codes; a lane with R rows spends
+/// one tile read on R rows, so this sweeps R against the block shape and prints the read rate.
+///
+/// The answer, measured: four rows a lane is 169 us at four warps and 173 at sixteen, against the
+/// one-row mapping's 179 -- and 291 at eight rows, where the activations no longer fit registers. All
+/// of them are bit-identical to the one-row kernel, worst 0.0, because the reduction order within a row
+/// is the same. So the tile was never the limiter: taking it out entirely bought 37 us, but reusing it
+/// four times buys 6, which leaves the dequant itself -- a table lookup and an FMA a weight -- holding
+/// the kernel at 1.09 TB/s rather than the 1.69 the same bytes stream at in `read_bench`.
+///
+/// And it does not transfer: the engine's own shapes are thousands of rows, not sixteen thousand, and
+/// serving through the four-row mapping costs 25.9 ms a token against 24.2 for the one-row kernel. The
+/// 184 MB benchmark is a shape the engine never asks for, which is why this stayed a probe.
+test "rows to a lane: what the codes actually cost when the tile is reused" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        let rows = 16384u64
+        let cols = 19968u64
+        let ts: f32 = 0.00016421f32
+        let planes = synthetic_planes(rows, cols)
+        let codes = planes.codes
+        let scales = planes.scales
+        let x = zeros(cols)
+        for i in 0..cols { x[i] = (i % 17u64).to_f32() * 0.03125f32 - 0.25f32 }
+
+        let dev_codes = cuda.Gpu.alloc(codes.len())?
+        let dev_scales = cuda.Gpu.alloc(scales.len())?
+        let dev_x = cuda.Gpu.alloc(cols * 4u64)?
+        let dev_y = cuda.Gpu.alloc(rows * 4u64)?
+        let dev_ref = cuda.Gpu.alloc(rows * 4u64)?
+        let got = zeros(rows)
+        let ref = zeros(rows)
+        let bytes = codes.len() + scales.len()
+        let failed: Option<cuda.Error> = .None
+        let worst: f32 = 0.0f32
+        try {
+            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_scales, scales)?
+            cuda.Gpu.upload_at(dev_x, 0u64, x)?
+            cuda.Gpu.gemv_nvfp4(dev_ref, dev_codes, dev_scales, dev_x, rows, cols, ts)?
+            cuda.Gpu.download_at(mut ref.view_of_mut(), 0u64, dev_ref, 0u64, rows)?
+            cuda.Gpu.sync()?
+
+            for vi in 0..3u64 {
+                let variant = if vi == 0u64 { 2u64 } else if vi == 1u64 { 4u64 } else { 8u64 }
+                for wi in 0..4u64 {
+                    let warps = if wi == 0u64 { 4u64 } else if wi == 1u64 { 8u64 } else if wi == 2u64 { 16u64 } else { 32u64 }
+                    // Eight rows a lane is forty registers of activations before addressing, so a
+                    // thousand threads a block is past what the block can hold: refuse it here rather
+                    // than have the launch fail and take the sweep with it.
+                    if version_fits(variant, warps) {
+                    cuda.Gpu.gemv_nvfp4_r(dev_y, dev_codes, dev_scales, dev_x, rows, cols, ts, variant, warps)?
+                    cuda.Gpu.download_at(mut got.view_of_mut(), 0u64, dev_y, 0u64, rows)?
+                    let w = max_abs_diff(got.view_of(), ref.view_of())
+                    if w > worst { worst = w }
+                    cuda.Gpu.sync()?
+                    let t0 = std.sys.Clock.now()
+                    for _ in 0..5u64 {
+                        cuda.Gpu.gemv_nvfp4_r(dev_y, dev_codes, dev_scales, dev_x, rows, cols, ts, variant, warps)?
+                    }
+                    cuda.Gpu.sync()?
+                    let us = (std.sys.Clock.now() - t0) / 5u64 / 1000u64
+                    let mb = if us > 0u64 { bytes / us } else { 0u64 }
+                    std.sys.Stdio.write_out("  ${variant} rows a lane, ${warps} warps: ${us} us, ${mb} MB/s, worst ${w}\n") catch { _ => () }
+                    }
+                }
+            }
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+        let _ = cuda.Gpu.release(dev_codes) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_scales) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_x) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_y) catch { _ => () }
+        let _ = cuda.Gpu.release(dev_ref) catch { _ => () }
+        if failed is .Some(reason) { fail reason }
+        // Every mapping sums the same products in a different order, so agreement here is against
+        // float reassociation on 19968 terms, not against a different computation.
+        assert worst < 1.0e-3f32
+    }
+}
+
+/// Whether a block of this shape can hold these registers: eight rows a lane needs about forty
+/// registers of activations before addressing, so it stops at sixteen warps.
+priv fn version_fits(variant: u64, warps: u64) -> bool {
+    if variant >= 8u64 && warps >= 32u64 { false } else { true }
+}

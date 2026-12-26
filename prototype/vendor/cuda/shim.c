@@ -615,6 +615,94 @@ static const char * BI_KERNEL_SRC =
     "    if (lane == 0) y[r] = acc;\n"
     "  }\n"
     "}\n"
+    "// --- R rows to a lane ----------------------------------------------------------------------------\n"
+    "// The one-column kernel gives a warp one row and a lane one group of that row, so the codes of a\n"
+    "// warp arrive as 256 contiguous bytes -- coalesced, and still only 1.03 TB/s against the 1.69 the\n"
+    "// same bytes stream at in `read_bench`. The activation side is why: a lane re-reads sixteen floats\n"
+    "// of the tile for every eight bytes of codes it consumes, sixteen times the tile traffic the codes\n"
+    "// need, and the tile read is 37 of the 179 us. Giving a lane R rows at the same column offset makes\n"
+    "// one sixteen-float read serve R rows, so the tile traffic per code byte falls by R, while each row\n"
+    "// still arrives as a warp-wide 256-byte run -- coalescing and reuse pull in opposite directions here\n"
+    "// and this is the mapping where they do not.\n"
+    "template <int R>\n"
+    "__device__ __forceinline__ void gemv_r_body(const u8 * __restrict__ codes, const u8 * __restrict__ scales,\n"
+    "                                            const float * __restrict__ x, float * __restrict__ y,\n"
+    "                                            int rows, int cols, float ts) {\n"
+    "  __shared__ float tab[16];\n"
+    "  if (threadIdx.x < 16) {\n"
+    "    const int nib = (int) threadIdx.x;\n"
+    "    const float mag = e2m1_magnitude(nib & 7);\n"
+    "    tab[nib] = (nib & 8) ? -mag : mag;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  const int warps = blockDim.x >> 5;\n"
+    "  const int groups = cols >> 4;\n"
+    "  const long long hc = cols >> 1;\n"
+    "  const int r0 = (blockIdx.x * warps + warp) * R;\n"
+    "  float acc[R];\n"
+    "  #pragma unroll\n"
+    "  for (int j = 0; j < R; ++j) acc[j] = 0.0f;\n"
+    "  for (int g = lane; g < groups; g += 32) {\n"
+    "    // One group of activations, sixteen floats, read as four float4s: it is what the codes of all R\n"
+    "    // rows are multiplied by, and x is small enough to be served from the cache rather than a tile.\n"
+    "    const float4 * xv = (const float4 *) (x + ((long long) g << 4));\n"
+    "    const float4 a = xv[0];\n"
+    "    const float4 b = xv[1];\n"
+    "    const float4 c = xv[2];\n"
+    "    const float4 d = xv[3];\n"
+    "    float xs[16];\n"
+    "    xs[0] = a.x; xs[1] = a.y; xs[2] = a.z; xs[3] = a.w;\n"
+    "    xs[4] = b.x; xs[5] = b.y; xs[6] = b.z; xs[7] = b.w;\n"
+    "    xs[8] = c.x; xs[9] = c.y; xs[10] = c.z; xs[11] = c.w;\n"
+    "    xs[12] = d.x; xs[13] = d.y; xs[14] = d.z; xs[15] = d.w;\n"
+    "    #pragma unroll\n"
+    "    for (int j = 0; j < R; ++j) {\n"
+    "      const int r = r0 + j;\n"
+    "      if (r < rows) {\n"
+    "        const u8 * row = codes + (long long) r * hc;\n"
+    "        const u32 * cg = (const u32 *) (row + ((long long) g << 3));\n"
+    "        const u32 w0 = cg[0];\n"
+    "        const u32 w1 = cg[1];\n"
+    "        float s = 0.0f;\n"
+    "        #pragma unroll\n"
+    "        for (int i = 0; i < 4; ++i) {\n"
+    "          const u8 by = (u8) ((w0 >> (i << 3)) & 0xffu);\n"
+    "          s += tab[by & 0x0fu] * xs[2 * i] + tab[by >> 4] * xs[2 * i + 1];\n"
+    "        }\n"
+    "        #pragma unroll\n"
+    "        for (int i = 0; i < 4; ++i) {\n"
+    "          const u8 by = (u8) ((w1 >> (i << 3)) & 0xffu);\n"
+    "          s += tab[by & 0x0fu] * xs[8 + 2 * i] + tab[by >> 4] * xs[9 + 2 * i];\n"
+    "        }\n"
+    "        acc[j] += (ue4m3(scales[(long long) r * groups + g]) * ts) * s;\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  #pragma unroll\n"
+    "  for (int j = 0; j < R; ++j) {\n"
+    "    float v = acc[j];\n"
+    "    #pragma unroll\n"
+    "    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);\n"
+    "    if (lane == 0 && r0 + j < rows) y[r0 + j] = v;\n"
+    "  }\n"
+    "}\n"
+    "extern \"C\" __global__ void gemv_nvfp4_r2(const u8 * __restrict__ codes, const u8 * __restrict__ scales,\n"
+    "                                         const float * __restrict__ x, float * __restrict__ y,\n"
+    "                                         int rows, int cols, float ts) {\n"
+    "  gemv_r_body<2>(codes, scales, x, y, rows, cols, ts);\n"
+    "}\n"
+    "extern \"C\" __global__ void gemv_nvfp4_r4(const u8 * __restrict__ codes, const u8 * __restrict__ scales,\n"
+    "                                         const float * __restrict__ x, float * __restrict__ y,\n"
+    "                                         int rows, int cols, float ts) {\n"
+    "  gemv_r_body<4>(codes, scales, x, y, rows, cols, ts);\n"
+    "}\n"
+    "extern \"C\" __global__ void gemv_nvfp4_r8(const u8 * __restrict__ codes, const u8 * __restrict__ scales,\n"
+    "                                         const float * __restrict__ x, float * __restrict__ y,\n"
+    "                                         int rows, int cols, float ts) {\n"
+    "  gemv_r_body<8>(codes, scales, x, y, rows, cols, ts);\n"
+    "}\n"
     "// --- several activations against one weight read ------------------------------------------------\n"
     "// `y[r*k + j] = dequant(codes row r) * x[:, j] * ts`, with `x` column-major at `x[j*cols + c]`. The codes\n"
     "// are read once for all k columns, which is the whole claim: a decode pass that has k tokens to place --\n"
@@ -1264,6 +1352,9 @@ static void * g_kernel_res_qk = 0;
 static void * g_kernel_res_gate = 0;
 static void * g_kernel_res_copy = 0;
 static void * g_kernel_res_lora = 0;
+static void * g_kernel_gemv_nv4_r2 = 0;
+static void * g_kernel_gemv_nv4_r4 = 0;
+static void * g_kernel_gemv_nv4_r8 = 0;
 static void * g_kernel_res_lora_a = 0;
 static void * g_kernel_res_lora_b = 0;
 static void * g_kernel_res_softcap = 0;
@@ -1438,6 +1529,9 @@ static int32_t bi_kernels_init(void) {
     void * fn_res_softcap = 0;
     void * fn_gemv_nv4_k = 0;
     void * fn_gemv_nv4_probe = 0;
+    void * fn_gemv_nv4_r2 = 0;
+    void * fn_gemv_nv4_r4 = 0;
+    void * fn_gemv_nv4_r8 = 0;
     if (cu_fn(&fn, mod, "dequant_q8_0") != 0 || cu_fn(&fn_gemv, mod, "gemv_q8_0") != 0
         || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0 || cu_fn(&fn_read, mod, "read_bench") != 0
         || cu_fn(&fn_kv_put, mod, "kv_put") != 0 || cu_fn(&fn_kv_partial, mod, "kv_attn_partial") != 0
@@ -1452,7 +1546,10 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_res_lora_b, mod, "res_lora_b") != 0
         || cu_fn(&fn_res_softcap, mod, "res_softcap") != 0
         || cu_fn(&fn_gemv_nv4_k, mod, "gemv_nvfp4_k") != 0
-        || cu_fn(&fn_gemv_nv4_probe, mod, "gemv_nvfp4_probe") != 0) {
+        || cu_fn(&fn_gemv_nv4_probe, mod, "gemv_nvfp4_probe") != 0
+        || cu_fn(&fn_gemv_nv4_r2, mod, "gemv_nvfp4_r2") != 0
+        || cu_fn(&fn_gemv_nv4_r4, mod, "gemv_nvfp4_r4") != 0
+        || cu_fn(&fn_gemv_nv4_r8, mod, "gemv_nvfp4_r8") != 0) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
         return g_kernel_state;
     }
@@ -1478,6 +1575,9 @@ static int32_t bi_kernels_init(void) {
     g_kernel_res_softcap = fn_res_softcap;
     g_kernel_gemv_nv4_k = fn_gemv_nv4_k;
     g_kernel_gemv_nv4_probe = fn_gemv_nv4_probe;
+    g_kernel_gemv_nv4_r2 = fn_gemv_nv4_r2;
+    g_kernel_gemv_nv4_r4 = fn_gemv_nv4_r4;
+    g_kernel_gemv_nv4_r8 = fn_gemv_nv4_r8;
     g_kernel_state = 1;
     return 0;
 }
@@ -1645,6 +1745,85 @@ int32_t bi_gemv_q8(int64_t dst, int64_t w, int64_t x, int64_t rows, int64_t cols
         unsigned grid = ((unsigned) chunk + warps - 1) / warps;
         int rc = launch(g_kernel_gemv, grid, 1, 1, threads, 1, 1, (unsigned) (cols * 4),
                         (void *) stream(), chunk_args, 0);
+        if (rc != 0) {
+            return BI_ERR_KERNEL_LAUNCH;
+        }
+        done = done + chunk;
+    }
+    return 0;
+}
+
+// R rows to a lane, `variant` choosing R and `warps` the block shape: the two numbers that decide
+// whether reuse or coalescing wins on this card. Same arguments as `bi_gemv_nvfp4` otherwise.
+int32_t bi_gemv_nvfp4_r(int64_t dst, int64_t codes, int64_t scales, int64_t x, int64_t rows,
+                        int64_t cols, int64_t ts_bits, int64_t variant, int64_t warps_in) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_dst = resolve(dst);
+    bi_slot * s_codes = resolve(codes);
+    bi_slot * s_scales = resolve(scales);
+    bi_slot * s_x = resolve(x);
+    if (s_dst == 0 || s_codes == 0 || s_scales == 0 || s_x == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (rows <= 0 || cols <= 0 || cols % 16 != 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t groups = cols / 16;
+    if (s_codes->bytes < rows * (cols / 2) || s_scales->bytes < rows * groups) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_x->bytes < cols * 4 || s_dst->bytes < rows * 4) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    void * kern = 0;
+    int r_rows = 0;
+    if (variant == 2) {
+        kern = g_kernel_gemv_nv4_r2;
+        r_rows = 2;
+    } else if (variant == 4) {
+        kern = g_kernel_gemv_nv4_r4;
+        r_rows = 4;
+    } else if (variant == 8) {
+        kern = g_kernel_gemv_nv4_r8;
+        r_rows = 8;
+    } else {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    static bi_fn_culaunch launch = 0;
+    if (launch == 0) {
+        void * drv = bi_dlopen_first((const char * const[]) {"libcuda.so.1", "libcuda.so", 0});
+        if (drv == 0) {
+            return BI_ERR_NO_NVRTC;
+        }
+        launch = (bi_fn_culaunch) dlsym(drv, "cuLaunchKernel");
+        if (launch == 0) {
+            return BI_ERR_NO_NVRTC;
+        }
+    }
+    int64_t codes_addr = s_codes->address;
+    int64_t scales_addr = s_scales->address;
+    int64_t x_addr = s_x->address;
+    int64_t y_addr = s_dst->address;
+    int i_cols = (int) cols;
+    float ts;
+    memcpy(&ts, &ts_bits, sizeof(float));
+    unsigned warps = (unsigned) (warps_in <= 0 ? 8 : warps_in);
+    unsigned threads = warps * 32;
+    const int64_t rows_per_block = (int64_t) warps * r_rows;
+    const int64_t chunk_rows = (int64_t) MAX_GRID * rows_per_block;
+    int64_t done = 0;
+    while (done < rows) {
+        int64_t left = rows - done;
+        int chunk = (int) (left < chunk_rows ? left : chunk_rows);
+        int64_t c_at = codes_addr + done * (cols / 2);
+        int64_t s_at = scales_addr + done * groups;
+        int64_t y_at = y_addr + done * 4;
+        void * args[] = {&c_at, &s_at, &x_addr, &y_at, &chunk, &i_cols, &ts};
+        unsigned grid = (unsigned) (((int64_t) chunk + rows_per_block - 1) / rows_per_block);
+        int rc = launch(kern, grid, 1, 1, threads, 1, 1, 0u, (void *) stream(), args, 0);
         if (rc != 0) {
             return BI_ERR_KERNEL_LAUNCH;
         }
