@@ -128,6 +128,11 @@ pub extern service Sys {
     /// `dst[i] = cap * tanh(src[i] * mult / cap)`, the head's softcap.
     priv fn bi_res_softcap(dst: i64, src: i64, n: i64, mult_bits: i64, cap_bits: i64) -> i32 = "bi_res_softcap";
 
+    /// Several activations against one read of the codes: `dst[r*k + j] = dequant(row r) * x[:, j] * ts`,
+    /// with `x` column-major.
+    priv fn bi_gemv_nvfp4_k(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64, k: i64,
+                            ts_bits: i64) -> i32 = "bi_gemv_nvfp4_k";
+
     /// Four lanes through one pass of the same weights: `x` and the destination are interleaved by lane.
     priv fn bi_gemv_nvfp4_l4(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64, ts_bits: i64) -> i32 = "bi_gemv_nvfp4_l4";
 

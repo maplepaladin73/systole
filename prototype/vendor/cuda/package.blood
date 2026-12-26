@@ -48,6 +48,7 @@ Package {
             "bi_res_lora_a",
             "bi_res_lora_b",
             "bi_res_softcap",
+            "bi_gemv_nvfp4_k",
         ]
         linux: Link {
             c_sources: ["shim.c"]
