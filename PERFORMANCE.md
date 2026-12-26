@@ -878,6 +878,75 @@ up to 5 ms of admission latency per iteration.
 Credits: a polled accept loop and a connection a request is the shape of llama.cpp's server loop and vLLM's
 asyncio frontend (Apache-2.0); the admission and retirement policy is the continuous batching of §8.7.
 
+### 8.9 The weight-read kernel at 14% of peak: 253 to 407 GB/s, and prefill to 22.01 ms a position
+
+§8.4b left the projection at 253 827 MB/s on a card that sustains about 1 790 GB/s: 14% of peak, with rows
+8, 16 and 32 all landing inside four microseconds of each other, which said the row tiling was not the
+limit. It was not. It was occupancy, and the arithmetic is short.
+
+**The diagnosis, from the kernel's own register count.** `ptxas` for sm_120 puts `gemv_nvfp4_k8m` at **167
+registers, 0 spills**: 256 threads x 167 is past the register file for two blocks, so the kernel holds **one
+block a multiprocessor, eight warps**. `gemv_nvfp4_k4m` is 80 registers and holds sixteen warps. Measured
+rate tracks in-flight bytes and nothing else: k8m 8 warps x 288 B = 2 304 B at 253 827 MB/s; k4m 16 x 288 =
+4 608 B at 528 000 MB/s. Doubling what is in flight doubles the rate -- 2.08x measured against 2.00x
+predicted. Little's law on the card's latency confirms the shape of the loss: 1 360 warps x 288 B = 383 KB
+in flight at 254 GB/s is about 1.51 us of exposed latency, and 4700 cycles a warp-iteration across roughly
+322 warp-instructions a lane-row is 15 cycles of stall each, 13% of issue. The weight traffic itself is only
+103 to 109 us of the 725. So the ceiling was never bytes; it was warps, and warps were registers.
+
+**The kernel.** `gemv_nvfp4_k8v` in `vendor/cuda/shim.c`, beside the old one and not replacing it until it
+won: **four positions a pass** instead of eight, so a lane holds 64 activation floats rather than 128;
+branch-free exact UE4M3; `float4` activation loads, 32 vector loads where the old kernel issued 128 scalar
+ones. Result: **96 registers, 0 spills, two blocks a multiprocessor, sixteen warps, two rows in flight** --
+9 216 B, four times the old kernel. It is still one read of the weights serving eight positions, because the
+two four-position passes of a tile happen in the same block.
+
+**Measured** on the same 184 025 088-byte tensor, 4 repetitions an arm, same run, log
+`fourlane-s4-forward-evidence/prefill-k8v-occupancy.log`:
+
+| arm | time | rate | of peak |
+|---|---|---|---|
+| eight single-lane passes | 1456 us | 126 390 MB/s | 7% |
+| `k8m` rows 16 / warps 8 (before) | **726 us** | 253 478 MB/s | 14% |
+| `k8m` rows 32 / warps 8 | 732 us | 251 400 MB/s | 14% |
+| `k8m` rows 8 / warps 8 | 837 us | 219 862 MB/s | 12% |
+| `k8v` rows 16 / warps 8 (after) | **457 us** | 402 680 MB/s | 23% |
+| `k8v` rows 32 / warps 8 | 452 us | 407 135 MB/s | 23% |
+| `k8v` rows 8 / warps 8 | 461 us | 399 186 MB/s | 22% |
+
+Rows 16 is what the engine calls: the three shapes are inside 9 us of each other, so the shared partial
+table depth is not worth trading against the larger footprint of 32.
+
+**It is correct, and the test that says so tests the kernel that ships.** The eight-positions-against-eight-
+single-passes agreement test now drives `k8v`: worst **4.4703484e-7** against an independent dequantising
+reference, the same order as the 4.7683716e-7 the replaced kernel scored. One caller changed
+(`dev_matvec_into8` in `glimmer_resident.blood`); the signature is the old one's, so nothing else moved.
+
+**End to end, one eight-position prefill at 262144, A/B by kernel alone** (log
+`fourlane-s4-forward-evidence/prefill-k8v-batch.log`):
+
+| | before | after |
+|---|---|---|
+| batched prefill, 8 positions | 196 548 us | **176 056 us** |
+| ms a position | 24.55 | **22.01** |
+| against the unbatched arm (110.94 ms a position) | 4.52x | **5.04x** |
+| pass 0 | 85.62 ms | 75.48 ms |
+| core | 54.27 ms | 49.45 ms |
+| coda | 48.39 ms | 42.95 ms |
+| decode step at 262144, four lanes | 115 005 us | 115 005 us |
+
+The decode row is the honest part of the table: **decode did not move**, because a four-lane step reads the
+weights through `gemv_nvfp4_k4m`, which is 80 registers and already holds sixteen warps. This kernel is a
+prefill lever, not a decode one. The projection fell by 1.59x and the batch by 1.12x, which is the same
+fraction §8.4b's sweep predicted: 28.7 ms of a 196.5 ms batch was never the projection, and still is not.
+
+**What is left in this kernel.** 407 GB/s is 23% of peak, not 100%. The fourfold increase in what is in
+flight bought 1.59x, not 4x, so the remaining loss is no longer in-flight bytes: it is the 32 sectors a warp
+load touches to use 128 B of the 1024 it fetches, which is L1/L2 work at a fixed cost a pass. Getting past
+that needs the activation staged once in shared memory for the whole block rather than gathered per warp,
+which is what llama.cpp's `mul_mat_q` does and what §8.4a's shape sweep could not reach at 128 floats a
+lane. At 64 floats a lane the block has the registers for it now. Not built, and not claimed.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
@@ -902,6 +971,9 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | four lanes through one pass of the weights with every sequence's state left private | vLLM's continuous batching makes the same division: sequences stay independent, only the weight traffic is shared, and that is what a batched step is worth |
 | eight positions through one pass of the weights, with the cell writes left serialised per position | the token-batched GEMV of a multi-token prefill, where the prompt is one matrix so a single pass of the weights serves every row: llama.cpp's `mul_mat_q` token batches and vLLM's prefill GEMM (`cutlass_scaled_mm`) are the same shape, and writing cells in position order so a later position reads only earlier ones is what any chunked-prefill pass must preserve. Which axis gets batched -- lanes or positions -- is this repository's own framing. Distinct from chunked *prefill* below: this batches the projections of one prompt's positions, it does not schedule a prompt in chunks across steps |
 | one attention launch over a batch of query rows, with each grid's fastest dimension carrying the batch so one group's keys are read once for all of them | the shape prefill attention has in FlashAttention (Dao et al., 2022), which walks a tile of query rows against the keys rather than a row at a time, and in vLLM's and SGLang's prefill backends, which hand a chunk of the prompt to one attention kernel. Here the sharing is between resident blocks meeting in the cache rather than between rows inside one block, because the block is at its register ceiling (§8.1a) and cannot hold eight query rows. That the ring forbids it past the window is this repository's own finding (§8.6) |
+
+| the projection kernel going from one block a multiprocessor to two by halving what a lane holds | llama.cpp's `mul_mat_vec_q` register budget and vLLM's Marlin both trade a thread's working set for occupancy in exactly this way (MIT and Apache-2.0); the diagnostic that the rate tracks in-flight bytes rather than sectors is Little's law applied to the kernel's own `ptxas` output, which is ours |
+| the activation staged once a block instead of gathered a warp | llama.cpp's `mul_mat_q` shared-memory activation tile (MIT); the shape here is the same, the reason it now fits is the register budget above |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.

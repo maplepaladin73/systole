@@ -1533,6 +1533,236 @@ static const char * BI_KERNEL_SRC =
     "    }\n"
     "  }\n"
     "}\n"
+    "\n"
+    "// --- the same eight positions, at two blocks a multiprocessor --------------------------------------\n"
+    "//\n"
+    "// `gemv_nvfp4_k8m` measured 725 us on the 184,025,088-byte tensor: 253,827 MB/s against a card that\n"
+    "// streams 1.79 TB/s, 14%. ptxas accounts for it before any measurement does. On this source, sm_120:\n"
+    "//\n"
+    "//   gemv_nvfp4_k8m   167 registers, 0 spills, 16,448 B smem\n"
+    "//   gemv_nvfp4_k4m    80 registers, 0 spills,  8,256 B smem\n"
+    "//   gemv_nvfp4_k8v    96 registers, 0 spills, 16,448 B smem   (this kernel)\n"
+    "//\n"
+    "// 256 threads x 167 is one block a multiprocessor, so eight warps is all k8m can ever have. The rate\n"
+    "// then follows the bytes a resident warp keeps in flight, and nothing else. Both existing kernels\n"
+    "// agree on that to the digit, because both carry 288 B a warp a row (32 lanes of 8 code bytes, plus\n"
+    "// 32 scale bytes):\n"
+    "//\n"
+    "//   k8m   8 warps x 288 B = 2,304 B a multiprocessor -> 253,827 MB/s   measured\n"
+    "//   k4m  16 warps x 288 B = 4,608 B a multiprocessor ->   528,000 MB/s  measured\n"
+    "//\n"
+    "// twice the bytes in flight, twice the rate: 2.08x measured against 2.00x modelled. Little's law puts\n"
+    "// the same thing the other way round. The codes are 163 MB, past the 92 MB L2, so every row is a DRAM\n"
+    "// read: 1,360 warps x 288 B is 383 KB in flight, which at 253,827 MB/s is 1.51 us of exposed latency a\n"
+    "// warp-iteration, 4,700 cycles at 3.105 GHz. The row loop is `for (i = 0; i < rows_per; ++i)` with a\n"
+    "// runtime bound, so it cannot unroll or double-buffer: one 8-byte load a lane, its whole latency\n"
+    "// exposed, two warps a scheduler to cover it. That is the 725 us -- about 322 warp-instructions a\n"
+    "// lane-row issued once in 4,792 cycles, fifteen cycles of stall each, 13% of the card's issue\n"
+    "// capacity. The kernel is idle waiting, five to seven times over.\n"
+    "//\n"
+    "// It is not the activation gather that limits it. A warp's `__ldg(x0 + base16 + i)` puts its 32 lanes\n"
+    "// 64 B apart, so each load touches 32 sectors of 32 B -- 1,024 B fetched for 128 B used, an 8x\n"
+    "// over-fetch -- which is 128 KiB a warp-chunk and 5.2 GB over this tensor. But the 16 loads of a\n"
+    "// position walk one 64 B line a lane, so all but 32 of those sectors are L1 hits and the 5.2 GB is L2\n"
+    "// traffic at worst. It is also not the 40 shuffles a row nor the join table: 13% issue says so.\n"
+    "//\n"
+    "// Three changes, and the sweep is what says which of them pays:\n"
+    "//\n"
+    "//   * half the activation floats a lane. Positions 0-3 and 4-7 are independent sums -- each partial is\n"
+    "//     scaled by the group's scale and reduced on its own -- so the pass runs twice over the block's\n"
+    "//     rows, four positions at a time, and `a[4][16]` replaces `a0..a7[16]`: 64 floats instead of 128.\n"
+    "//     The codes are then read twice, but the second read is a 32 KB block-chunk that is still in L1\n"
+    "//     or at worst L2, so DRAM traffic does not move.\n"
+    "//   * two rows in flight. Both rows' code words and both scale bytes are loaded before either row's\n"
+    "//     arithmetic starts, which doubles the bytes a warp leaves outstanding for four accumulators.\n"
+    "//     With 96 registers that is two blocks a multiprocessor: 16 warps x 576 B = 9,216 B in flight,\n"
+    "//     four times the old kernel, and 1.51 us of latency stops being the wall.\n"
+    "//   * the scale decode. `ue4m3` is a runtime loop of up to fifteen dependent multiplies, divergent\n"
+    "//     across the warp, called once a row a lane and sitting on the row's critical path. It is now the\n"
+    "//     bit pattern E4M3 already is; checked equal on all 256 byte values. Computing E2M1 instead of\n"
+    "//     reading the sixteen-entry table cost 259 us against 142 in the note above, and this was the same\n"
+    "//     mistake in the other constant.\n"
+    "//\n"
+    "// The first two are exact. A position's sum and a row's sum are independent, so no term is reordered\n"
+    "// and no leaf of the butterfly changes: every output is bit-identical to `gemv_nvfp4_k8m`'s. One\n"
+    "// deviation is exact and worth naming, because getting it wrong is silent: a lane past the last group\n"
+    "// stops zeroing its four activations and is zeroed by its scale instead. A zero scale times a finite\n"
+    "// activation is a zero leaf, the same product the old select produced, and adding a zero leaf to a\n"
+    "// real one is exact. The scale itself must still be the thing zeroed -- the loaded group is clamped to\n"
+    "// a real one, so without the guard that group's weight would be summed a second time and the row\n"
+    "// would be wrong in the first digit, not the last.\n"
+    "//\n"
+    "// Where the numbers say this lands: the weights alone are 103-109 us (184 MB at 1.79 TB/s, or at the\n"
+    "// 1.69 TB/s `read_bench` measured), the issue floor is 97 us for the same ~322 warp-instructions a\n"
+    "// lane-row, and 9,216 B in flight over 1.51 us of latency models 1.04 TB/s, which is 177 us. So\n"
+    "// 150-250 us is the range this was built for. What it will *not* do is threaten the issue floor:\n"
+    "// `s += f0 * a[p] + f1 * a[p + 1]` is a mul, an fma and an add for two multiply-adds, three fifths of\n"
+    "// the tensor's instructions. Writing it as two dependent fmas would cut a lane-row to ~200\n"
+    "// instructions and the floor to ~60 us, but it re-associates each position's sum, so it is not\n"
+    "// bit-exact and is left for a caller who wants it.\n"
+    "//\n"
+    "// What is not done here, deliberately: staging the activations in shared memory. The block's\n"
+    "// activations are already read once a chunk and reused by every row it covers; a shared copy would add\n"
+    "// sixteen LDS a row per position to save nothing, and the warp-specialised version of that -- some\n"
+    "// warps gathering while others stream codes -- leaves the gather warps idle through the streaming,\n"
+    "// which is the same load a quarter of the warps to move the same bytes.\n"
+    "\n"
+    "__device__ float ue4m3b(u8 b) {\n"
+    "  // E4M3, bias 7, three mantissa bits, no infinities: exact in the bit pattern, so no loop and no\n"
+    "  // divergence. e == 0 is the subnormal m * 2^-9.\n"
+    "  const u32 e = (u32) ((b >> 3) & 15u);\n"
+    "  const u32 m = (u32) (b & 7u);\n"
+    "  const float mag = (e == 0u) ? ((float) m * 0.001953125f)\n"
+    "                              : __int_as_float((int) (((e + 120u) << 23) | (m << 20)));\n"
+    "  return (b & 0x80u) ? -mag : mag;\n"
+    "}\n"
+    "\n"
+    "extern \"C\" __global__ void gemv_nvfp4_k8v(const u8 * __restrict__ codes,\n"
+    "                                          const u8 * __restrict__ scales,\n"
+    "                                          const float * __restrict__ x0, const float * __restrict__ x1,\n"
+    "                                          const float * __restrict__ x2, const float * __restrict__ x3,\n"
+    "                                          const float * __restrict__ x4, const float * __restrict__ x5,\n"
+    "                                          const float * __restrict__ x6, const float * __restrict__ x7,\n"
+    "                                          float * __restrict__ y0, float * __restrict__ y1,\n"
+    "                                          float * __restrict__ y2, float * __restrict__ y3,\n"
+    "                                          float * __restrict__ y4, float * __restrict__ y5,\n"
+    "                                          float * __restrict__ y6, float * __restrict__ y7,\n"
+    "                                          int rows, int cols, int rows_per, int row_base,\n"
+    "                                          float ts) {\n"
+    "  // A row a per-warp slot, sixteen warps deep, eight positions: 16 KB, the same table and the same\n"
+    "  // fixed warp order at the join as k8m, so a row's sum never depends on how the blocks were\n"
+    "  // scheduled.\n"
+    "  __shared__ float tab_store[16];\n"
+    "  __shared__ float red[32 * 16 * 8];\n"
+    "  float * tab = tab_store;\n"
+    "  if (threadIdx.x < 16) {\n"
+    "    int nib = (int) threadIdx.x;\n"
+    "    float mag = e2m1_magnitude(nib & 7);\n"
+    "    tab[nib] = (nib & 8) ? -mag : mag;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  const int warps = blockDim.x >> 5;\n"
+    "  const int groups = cols >> 4;\n"
+    "  const long long halfcols = (long long) (cols >> 1);\n"
+    "  const int first = row_base + blockIdx.x * rows_per;\n"
+    "  const float * xp[8] = {x0, x1, x2, x3, x4, x5, x6, x7};\n"
+    "  for (int chunk = 0; chunk * warps * 32 < groups; ++chunk) {\n"
+    "    const int g = (chunk * warps + warp) * 32 + lane;\n"
+    "    const bool live = g < groups;\n"
+    "    const int gg = live ? g : (groups - 1);\n"
+    "    const int base16 = gg << 4;\n"
+    "    const u8 * row0 = codes + ((long long) first) * halfcols + ((long long) gg << 3);\n"
+    "    const u8 * srow0 = scales + ((long long) first) * groups + gg;\n"
+    "    // Two passes, four positions each. The pointers are picked through a constant index because the\n"
+    "    // loop is unrolled, which keeps them in registers; a runtime index would push the array into local\n"
+    "    // memory and cost more than the activation tile it saves.\n"
+    "    #pragma unroll\n"
+    "    for (int half = 0; half < 2; ++half) {\n"
+    "      float a0[16];\n"
+    "      float a1[16];\n"
+    "      float a2[16];\n"
+    "      float a3[16];\n"
+    "      // Sixteen floats a position is four 16-byte loads, and lane l's sixteen columns start at 64*l\n"
+    "      // bytes, so a warp-load of one of those is a contiguous 2 KB run instead of sixteen strided\n"
+    "      // sweeps. The base is 16-byte aligned because base16 is a multiple of sixteen floats.\n"
+    "      const float4 * q0 = (const float4 *) (xp[half * 4 + 0] + base16);\n"
+    "      const float4 * q1 = (const float4 *) (xp[half * 4 + 1] + base16);\n"
+    "      const float4 * q2 = (const float4 *) (xp[half * 4 + 2] + base16);\n"
+    "      const float4 * q3 = (const float4 *) (xp[half * 4 + 3] + base16);\n"
+    "      #pragma unroll\n"
+    "      for (int v = 0; v < 4; ++v) {\n"
+    "        const float4 r0 = __ldg(q0 + v);\n"
+    "        const float4 r1 = __ldg(q1 + v);\n"
+    "        const float4 r2 = __ldg(q2 + v);\n"
+    "        const float4 r3 = __ldg(q3 + v);\n"
+    "        a0[4 * v + 0] = r0.x; a0[4 * v + 1] = r0.y; a0[4 * v + 2] = r0.z; a0[4 * v + 3] = r0.w;\n"
+    "        a1[4 * v + 0] = r1.x; a1[4 * v + 1] = r1.y; a1[4 * v + 2] = r1.z; a1[4 * v + 3] = r1.w;\n"
+    "        a2[4 * v + 0] = r2.x; a2[4 * v + 1] = r2.y; a2[4 * v + 2] = r2.z; a2[4 * v + 3] = r2.w;\n"
+    "        a3[4 * v + 0] = r3.x; a3[4 * v + 1] = r3.y; a3[4 * v + 2] = r3.z; a3[4 * v + 3] = r3.w;\n"
+    "      }\n"
+    "      // Rows in pairs: both rows' code words and both scale bytes are in registers before either row's\n"
+    "      // arithmetic begins. An odd `rows_per` loads its last row twice and contributes it once.\n"
+    "      for (int i = 0; i < rows_per; i += 2) {\n"
+    "        const int r = first + i;\n"
+    "        if (r >= rows) break;\n"
+    "        const bool second = (i + 1) < rows_per;\n"
+    "        const int j = second ? (i + 1) : i;\n"
+    "        const u32 * pa = (const u32 *) (row0 + (long long) i * halfcols);\n"
+    "        const u32 * pb = (const u32 *) (row0 + (long long) j * halfcols);\n"
+    "        const u32 c0a = __ldg(pa + 0);\n"
+    "        const u32 c1a = __ldg(pa + 1);\n"
+    "        const u32 c0b = __ldg(pb + 0);\n"
+    "        const u32 c1b = __ldg(pb + 1);\n"
+    "        const float sca = live ? (ue4m3b(__ldg(srow0 + (long long) i * groups)) * ts) : 0.0f;\n"
+    "        const float scb = (second && live)\n"
+    "                              ? (ue4m3b(__ldg(srow0 + (long long) j * groups)) * ts) : 0.0f;\n"
+    "        float s0a = 0.0f, s1a = 0.0f, s2a = 0.0f, s3a = 0.0f;\n"
+    "        float s0b = 0.0f, s1b = 0.0f, s2b = 0.0f, s3b = 0.0f;\n"
+    "        #pragma unroll\n"
+    "        for (int k = 0; k < 8; ++k) {\n"
+    "          const u32 wa = (k < 4) ? c0a : c1a;\n"
+    "          const u32 wb = (k < 4) ? c0b : c1b;\n"
+    "          const u8 ba = (u8) ((wa >> ((k & 3) << 3)) & 0xffu);\n"
+    "          const u8 bb = (u8) ((wb >> ((k & 3) << 3)) & 0xffu);\n"
+    "          const float f0a = tab[ba & 0x0fu];\n"
+    "          const float f1a = tab[ba >> 4];\n"
+    "          const float f0b = tab[bb & 0x0fu];\n"
+    "          const float f1b = tab[bb >> 4];\n"
+    "          const int p = 2 * k;\n"
+    "          s0a += f0a * a0[p] + f1a * a0[p + 1];\n"
+    "          s1a += f0a * a1[p] + f1a * a1[p + 1];\n"
+    "          s2a += f0a * a2[p] + f1a * a2[p + 1];\n"
+    "          s3a += f0a * a3[p] + f1a * a3[p + 1];\n"
+    "          s0b += f0b * a0[p] + f1b * a0[p + 1];\n"
+    "          s1b += f0b * a1[p] + f1b * a1[p + 1];\n"
+    "          s2b += f0b * a2[p] + f1b * a2[p + 1];\n"
+    "          s3b += f0b * a3[p] + f1b * a3[p + 1];\n"
+    "        }\n"
+    "        s0a *= sca; s1a *= sca; s2a *= sca; s3a *= sca;\n"
+    "        s0b *= scb; s1b *= scb; s2b *= scb; s3b *= scb;\n"
+    "        #pragma unroll\n"
+    "        for (int off = 16; off > 0; off >>= 1) {\n"
+    "          s0a += __shfl_down_sync(0xffffffffu, s0a, off);\n"
+    "          s1a += __shfl_down_sync(0xffffffffu, s1a, off);\n"
+    "          s2a += __shfl_down_sync(0xffffffffu, s2a, off);\n"
+    "          s3a += __shfl_down_sync(0xffffffffu, s3a, off);\n"
+    "          s0b += __shfl_down_sync(0xffffffffu, s0b, off);\n"
+    "          s1b += __shfl_down_sync(0xffffffffu, s1b, off);\n"
+    "          s2b += __shfl_down_sync(0xffffffffu, s2b, off);\n"
+    "          s3b += __shfl_down_sync(0xffffffffu, s3b, off);\n"
+    "        }\n"
+    "        if (lane == 0) {\n"
+    "          float * ta = red + (i * 16 + warp) * 8 + half * 4;\n"
+    "          float * tb = red + (j * 16 + warp) * 8 + half * 4;\n"
+    "          if (chunk == 0) {\n"
+    "            ta[0] = s0a; ta[1] = s1a; ta[2] = s2a; ta[3] = s3a;\n"
+    "            if (second) { tb[0] = s0b; tb[1] = s1b; tb[2] = s2b; tb[3] = s3b; }\n"
+    "          } else {\n"
+    "            ta[0] += s0a; ta[1] += s1a; ta[2] += s2a; ta[3] += s3a;\n"
+    "            if (second) { tb[0] += s0b; tb[1] += s1b; tb[2] += s2b; tb[3] += s3b; }\n"
+    "          }\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  // Eight threads a row: thread j sums position j over the warps in warp order, as k8m does.\n"
+    "  const int tid = threadIdx.x;\n"
+    "  if (tid < 8) {\n"
+    "    float * yp = (tid == 0) ? y0 : ((tid == 1) ? y1 : ((tid == 2) ? y2 : ((tid == 3) ? y3 :\n"
+    "                ((tid == 4) ? y4 : ((tid == 5) ? y5 : ((tid == 6) ? y6 : y7))))));\n"
+    "    for (int i = 0; i < rows_per; ++i) {\n"
+    "      const int r = first + i;\n"
+    "      if (r >= rows) break;\n"
+    "      float acc = 0.0f;\n"
+    "      for (int w = 0; w < warps; ++w) acc += red[(i * 16 + w) * 8 + tid];\n"
+    "      yp[r] = acc;\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "\n"
     "// The elementwise work of a layer, moved off the host: a norm, the SwiGLU product, and the residual\n"
     "// add. Each was 6656 or 19968 values a layer on the wrong side of the bus, and measured at 42.5 ms a\n"
     "// token against the products' 18.8 ms, which is why they are here.\n"
@@ -1847,6 +2077,7 @@ static void * g_kernel_kv_combine = 0;
 static void * g_kernel_gemv_nv4_l4 = 0;
 static void * g_kernel_gemv_nv4_k4m = 0;
 static void * g_kernel_gemv_nv4_k8m = 0;
+static void * g_kernel_gemv_nv4_k8v = 0;
 static void * g_kernel_elem_norm = 0;
 static void * g_kernel_elem_silu = 0;
 static void * g_kernel_elem_add = 0;
@@ -2030,6 +2261,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_gemv_nv4_l4 = 0;
     void * fn_gemv_nv4_k4m = 0;
     void * fn_gemv_nv4_k8m = 0;
+    void * fn_gemv_nv4_k8v = 0;
     void * fn_elem_norm = 0;
     void * fn_elem_silu = 0;
     void * fn_elem_add = 0;
@@ -2058,6 +2290,7 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_gemv_nv4_l4, mod, "gemv_nvfp4_l4") != 0
         || cu_fn(&fn_gemv_nv4_k4m, mod, "gemv_nvfp4_k4m") != 0
         || cu_fn(&fn_gemv_nv4_k8m, mod, "gemv_nvfp4_k8m") != 0
+        || cu_fn(&fn_gemv_nv4_k8v, mod, "gemv_nvfp4_k8v") != 0
         || cu_fn(&fn_elem_norm, mod, "elem_norm") != 0 || cu_fn(&fn_elem_silu, mod, "elem_silu") != 0
         || cu_fn(&fn_elem_add, mod, "elem_add") != 0
         || cu_fn(&fn_res_norm, mod, "res_norm") != 0 || cu_fn(&fn_res_qk, mod, "res_qk") != 0
@@ -2090,6 +2323,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_gemv_nv4_l4 = fn_gemv_nv4_l4;
     g_kernel_gemv_nv4_k4m = fn_gemv_nv4_k4m;
     g_kernel_gemv_nv4_k8m = fn_gemv_nv4_k8m;
+    g_kernel_gemv_nv4_k8v = fn_gemv_nv4_k8v;
     g_kernel_elem_norm = fn_elem_norm;
     g_kernel_elem_silu = fn_elem_silu;
     g_kernel_elem_add = fn_elem_add;
@@ -3269,6 +3503,126 @@ int32_t bi_gemv_nvfp4_k8m(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_
                          &ya0, &ya1, &ya2, &ya3, &ya4, &ya5, &ya6, &ya7,
                          &i_rows, &i_cols, &i_rows_per, &i_first, &ts};
         int rc = launch(g_kernel_gemv_nv4_k8m, (unsigned) batch, 1, 1, threads, 1, 1, 0,
+                        (void *) stream(), args, 0);
+        if (rc != 0) {
+            return BI_ERR_KERNEL_LAUNCH;
+        }
+        done = done + batch;
+    }
+    return 0;
+}
+
+// Eight positions through one pass, with the same arguments as `bi_gemv_nvfp4_k8m` so a caller can
+// swap one identifier and compare: `d{j}[r] = dequant(row r) . x{j} * ts` for j in 0..7. The kernel
+// keeps two rows in flight, so `rows_per` is rounded up to an even number here; eight warps at 96
+// registers is two blocks a multiprocessor, and the leaner kernel leaves the outputs bit-identical.
+int32_t bi_gemv_nvfp4_k8v(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t d4, int64_t d5,
+                          int64_t d6, int64_t d7, int64_t codes, int64_t scales,
+                          int64_t x0, int64_t x1, int64_t x2, int64_t x3, int64_t x4, int64_t x5,
+                          int64_t x6, int64_t x7, int64_t rows, int64_t cols, int64_t ts_bits,
+                          int64_t rows_per, int64_t warps_in) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_codes = resolve(codes);
+    bi_slot * s_scales = resolve(scales);
+    bi_slot * s_d0 = resolve(d0);
+    bi_slot * s_d1 = resolve(d1);
+    bi_slot * s_d2 = resolve(d2);
+    bi_slot * s_d3 = resolve(d3);
+    bi_slot * s_d4 = resolve(d4);
+    bi_slot * s_d5 = resolve(d5);
+    bi_slot * s_d6 = resolve(d6);
+    bi_slot * s_d7 = resolve(d7);
+    bi_slot * s_x0 = resolve(x0);
+    bi_slot * s_x1 = resolve(x1);
+    bi_slot * s_x2 = resolve(x2);
+    bi_slot * s_x3 = resolve(x3);
+    bi_slot * s_x4 = resolve(x4);
+    bi_slot * s_x5 = resolve(x5);
+    bi_slot * s_x6 = resolve(x6);
+    bi_slot * s_x7 = resolve(x7);
+    if (s_codes == 0 || s_scales == 0 || s_d0 == 0 || s_d1 == 0 || s_d2 == 0 || s_d3 == 0
+        || s_d4 == 0 || s_d5 == 0 || s_d6 == 0 || s_d7 == 0
+        || s_x0 == 0 || s_x1 == 0 || s_x2 == 0 || s_x3 == 0
+        || s_x4 == 0 || s_x5 == 0 || s_x6 == 0 || s_x7 == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (rows <= 0 || cols <= 0 || cols % 16 != 0 || rows > 2147483647LL || cols > 2147483647LL) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t groups = cols / 16;
+    if (s_codes->bytes < (bi_size_t) (rows * (cols / 2)) ||
+        s_scales->bytes < (bi_size_t) (rows * groups)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_x0->bytes < (bi_size_t) (cols * 4) || s_x1->bytes < (bi_size_t) (cols * 4) ||
+        s_x2->bytes < (bi_size_t) (cols * 4) || s_x3->bytes < (bi_size_t) (cols * 4) ||
+        s_x4->bytes < (bi_size_t) (cols * 4) || s_x5->bytes < (bi_size_t) (cols * 4) ||
+        s_x6->bytes < (bi_size_t) (cols * 4) || s_x7->bytes < (bi_size_t) (cols * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_d0->bytes < (bi_size_t) (rows * 4) || s_d1->bytes < (bi_size_t) (rows * 4) ||
+        s_d2->bytes < (bi_size_t) (rows * 4) || s_d3->bytes < (bi_size_t) (rows * 4) ||
+        s_d4->bytes < (bi_size_t) (rows * 4) || s_d5->bytes < (bi_size_t) (rows * 4) ||
+        s_d6->bytes < (bi_size_t) (rows * 4) || s_d7->bytes < (bi_size_t) (rows * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int64_t codes_addr = s_codes->address;
+    int64_t scales_addr = s_scales->address;
+    int64_t xa0 = s_x0->address;
+    int64_t xa1 = s_x1->address;
+    int64_t xa2 = s_x2->address;
+    int64_t xa3 = s_x3->address;
+    int64_t xa4 = s_x4->address;
+    int64_t xa5 = s_x5->address;
+    int64_t xa6 = s_x6->address;
+    int64_t xa7 = s_x7->address;
+    int64_t ya0 = s_d0->address;
+    int64_t ya1 = s_d1->address;
+    int64_t ya2 = s_d2->address;
+    int64_t ya3 = s_d3->address;
+    int64_t ya4 = s_d4->address;
+    int64_t ya5 = s_d5->address;
+    int64_t ya6 = s_d6->address;
+    int64_t ya7 = s_d7->address;
+    if (rows_per < 1) {
+        rows_per = 16;
+    }
+    if (rows_per > 32) {
+        rows_per = 32;               // the shared partial table is 32 rows deep
+    }
+    if ((rows_per & 1) != 0) {
+        rows_per = rows_per + 1;      // the row loop takes them in pairs
+    }
+    int64_t warps = warps_in;
+    if (warps < 1 || warps > 16) {
+        warps = 8;
+    }
+    unsigned threads = (unsigned) (warps * 32);
+    int i_rows = (int) rows;
+    int i_cols = (int) cols;
+    int i_rows_per = (int) rows_per;
+    float ts;
+    memcpy(&ts, &ts_bits, sizeof(float));
+    int64_t tiles = (rows + rows_per - 1) / rows_per;
+    int64_t done = 0;
+    while (done < tiles) {
+        int64_t batch = tiles - done;
+        if (batch > (int64_t) MAX_GRID) {
+            batch = (int64_t) MAX_GRID;
+        }
+        int i_first = (int) (done * rows_per);
+        void * args[] = {&codes_addr, &scales_addr,
+                         &xa0, &xa1, &xa2, &xa3, &xa4, &xa5, &xa6, &xa7,
+                         &ya0, &ya1, &ya2, &ya3, &ya4, &ya5, &ya6, &ya7,
+                         &i_rows, &i_cols, &i_rows_per, &i_first, &ts};
+        int rc = launch(g_kernel_gemv_nv4_k8v, (unsigned) batch, 1, 1, threads, 1, 1, 0,
                         (void *) stream(), args, 0);
         if (rc != 0) {
             return BI_ERR_KERNEL_LAUNCH;

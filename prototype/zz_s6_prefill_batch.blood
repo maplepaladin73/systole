@@ -211,7 +211,7 @@ test "eight positions through one pass agree when a row is wider than one warp g
                 cuda.Gpu.gemv_nvfp4(dev_y, dev_codes, dev_scales, dev_x8[which], rows, cols, ts)?
                 cuda.Gpu.download(dev_y, mut single[which].view_of_mut())?
             }
-            cuda.Gpu.gemv_nvfp4_k8m(dev_y8[0u64], dev_y8[1u64], dev_y8[2u64], dev_y8[3u64],
+            cuda.Gpu.gemv_nvfp4_k8v(dev_y8[0u64], dev_y8[1u64], dev_y8[2u64], dev_y8[3u64],
                 dev_y8[4u64], dev_y8[5u64], dev_y8[6u64], dev_y8[7u64], dev_codes, dev_scales,
                 dev_x8[0u64], dev_x8[1u64], dev_x8[2u64], dev_x8[3u64], dev_x8[4u64],
                 dev_x8[5u64], dev_x8[6u64], dev_x8[7u64], rows, cols, ts, 8u64, 8u64)?
@@ -292,6 +292,9 @@ test "eight positions through one pass of a tensor larger than the cache" {
         let ns_b: u64 = 0u64
         let ns_c: u64 = 0u64
         let ns_d: u64 = 0u64
+        let ns_v: u64 = 0u64
+        let ns_w: u64 = 0u64
+        let ns_t: u64 = 0u64
         let reps = 4u64
         try {
             cuda.Gpu.upload_bytes(dev_codes, codes)?
@@ -344,6 +347,33 @@ test "eight positions through one pass of a tensor larger than the cache" {
             }
             cuda.Gpu.sync()?
             ns_d = std.sys.Clock.now() - start5
+            let start6 = std.sys.Clock.now()
+            for _ in 0..reps {
+                cuda.Gpu.gemv_nvfp4_k8v(dev_y[0u64], dev_y[1u64], dev_y[2u64], dev_y[3u64],
+                    dev_y[4u64], dev_y[5u64], dev_y[6u64], dev_y[7u64], dev_codes, dev_scales,
+                    dev_x[0u64], dev_x[1u64], dev_x[2u64], dev_x[3u64], dev_x[4u64],
+                    dev_x[5u64], dev_x[6u64], dev_x[7u64], rows, cols, ts, 16u64, 8u64)?
+            }
+            cuda.Gpu.sync()?
+            ns_v = std.sys.Clock.now() - start6
+            let start7 = std.sys.Clock.now()
+            for _ in 0..reps {
+                cuda.Gpu.gemv_nvfp4_k8v(dev_y[0u64], dev_y[1u64], dev_y[2u64], dev_y[3u64],
+                    dev_y[4u64], dev_y[5u64], dev_y[6u64], dev_y[7u64], dev_codes, dev_scales,
+                    dev_x[0u64], dev_x[1u64], dev_x[2u64], dev_x[3u64], dev_x[4u64],
+                    dev_x[5u64], dev_x[6u64], dev_x[7u64], rows, cols, ts, 32u64, 8u64)?
+            }
+            cuda.Gpu.sync()?
+            ns_w = std.sys.Clock.now() - start7
+            let start8 = std.sys.Clock.now()
+            for _ in 0..reps {
+                cuda.Gpu.gemv_nvfp4_k8v(dev_y[0u64], dev_y[1u64], dev_y[2u64], dev_y[3u64],
+                    dev_y[4u64], dev_y[5u64], dev_y[6u64], dev_y[7u64], dev_codes, dev_scales,
+                    dev_x[0u64], dev_x[1u64], dev_x[2u64], dev_x[3u64], dev_x[4u64],
+                    dev_x[5u64], dev_x[6u64], dev_x[7u64], rows, cols, ts, 8u64, 8u64)?
+            }
+            cuda.Gpu.sync()?
+            ns_t = std.sys.Clock.now() - start8
             cuda.Gpu.download(dev_y[0u64], mut got.view_of_mut())?
         } catch {
             failure => { failed = .Some(failure) }
@@ -362,6 +392,12 @@ test "eight positions through one pass of a tensor larger than the cache" {
         // sweep is over `rows_per` rather than over warps.
         std.sys.Stdio.write_out("  k8 rows 8 / warps 8: ${b} us, ${bytes / b} MB/s\n")?
         std.sys.Stdio.write_out("  k8 rows 32 / warps 8: ${d} us, ${bytes / d} MB/s\n")?
+        let v = ns_v / reps / 1000u64
+        let wv = ns_w / reps / 1000u64
+        let tv = ns_t / reps / 1000u64
+        std.sys.Stdio.write_out("  k8v rows 16 / warps 8: ${v} us, ${bytes / v} MB/s\n")?
+        std.sys.Stdio.write_out("  k8v rows 32 / warps 8: ${wv} us, ${bytes / wv} MB/s\n")?
+        std.sys.Stdio.write_out("  k8v rows 8 / warps 8: ${tv} us, ${bytes / tv} MB/s\n")?
         let small0 = if a < b { a } else { b }
         let small1 = d
         let best = if small0 < small1 { small0 } else { small1 }
