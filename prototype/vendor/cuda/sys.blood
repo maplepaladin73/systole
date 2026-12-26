@@ -120,6 +120,14 @@ pub extern service Sys {
     priv fn bi_res_lora(y: i64, x: i64, a: i64, b: i64, gate: i64, goff: i64, k: i64, rank: i64,
                         out: i64, yoff: i64, scale_bits: i64) -> i32 = "bi_res_lora";
 
+    /// The LoRA pair in two halves, so neither reads a 425 KB matrix on a single SM: the rank channels,
+    /// then the output rows.
+    priv fn bi_res_lora_a(h: i64, x: i64, a: i64, gate: i64, goff: i64, k: i64, rank: i64) -> i32 = "bi_res_lora_a";
+    priv fn bi_res_lora_b(y: i64, h: i64, b: i64, rank: i64, out: i64, yoff: i64, scale_bits: i64) -> i32 = "bi_res_lora_b";
+
+    /// `dst[i] = cap * tanh(src[i] * mult / cap)`, the head's softcap.
+    priv fn bi_res_softcap(dst: i64, src: i64, n: i64, mult_bits: i64, cap_bits: i64) -> i32 = "bi_res_softcap";
+
     /// Four lanes through one pass of the same weights: `x` and the destination are interleaved by lane.
     priv fn bi_gemv_nvfp4_l4(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64, ts_bits: i64) -> i32 = "bi_gemv_nvfp4_l4";
 

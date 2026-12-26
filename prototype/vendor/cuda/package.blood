@@ -45,6 +45,9 @@ Package {
             "bi_res_gate",
             "bi_res_copy",
             "bi_res_lora",
+            "bi_res_lora_a",
+            "bi_res_lora_b",
+            "bi_res_softcap",
         ]
         linux: Link {
             c_sources: ["shim.c"]

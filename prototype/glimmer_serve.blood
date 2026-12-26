@@ -44,7 +44,11 @@ fn generate(
     // `sink` is the core-stream recorder, which serving never asks for: it is one download a token that
     // only a comparison wants.
     let sink: Vec<f32> = Vec.with_capacity(0u64)
-    let logits = forward_looped_res(mut r, dev, p, g, prompt, 0u64, kv, kv1, w, lctx, false, mut sink)?
+    // The phase recorder is off while serving; it exists so a measurement can say where a token's time
+    // goes without a second copy of this orchestration.
+    let tail: Vec<f32> = Vec.with_capacity(0u64)
+    let logits = forward_looped_res(mut r, dev, p, g, prompt, 0u64, kv, kv1, w, lctx, false, mut sink,
+        mut tail)?
     let prefill_done = std.sys.Clock.now()
     let position = prompt.len()
 
@@ -55,7 +59,7 @@ fn generate(
         // one token of work, at the position it belongs to
         let one: [u32; 1] = [tok.to_u32()]
         let next = forward_looped_res(mut r, dev, p, g, one, position + t, kv, kv1, w, lctx, false,
-            mut sink)?
+            mut sink, mut tail)?
         logits = next
         t = t + 1u64
     }

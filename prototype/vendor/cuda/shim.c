@@ -1044,6 +1044,55 @@ static const char * BI_KERNEL_SRC =
     "    y[yoff + r] += scale * s;\n"
     "  }\n"
     "}\n"
+    "// --- the LoRA pair, split so that neither phase runs on one SM ---------------------------------------\n"
+    "// The single-launch version below reads `a` -- 425 KB for the ffn projections -- on one block, which is\n"
+    "// one SM, and a measured 52 us a projection: 5.8 ms of a 28 ms token across the core's sixteen layers.\n"
+    "// These two launches share the work across the card and cost 2.4 us of launch each instead.\n"
+    "\n"
+    "extern \"C\" __global__ void res_lora_a(float * __restrict__ h, const float * __restrict__ x,\n"
+    "                                      const float * __restrict__ a, const float * __restrict__ gate,\n"
+    "                                      long long goff, int k, int rank) {\n"
+    "  __shared__ float red[32];\n"
+    "  const int i = blockIdx.x;\n"
+    "  if (i >= rank) return;\n"
+    "  const float * row = a + (long long)i * k;\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  float acc = 0.0f;\n"
+    "  for (int c = threadIdx.x; c < k; c += blockDim.x) acc += row[c] * x[c];\n"
+    "  for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);\n"
+    "  if (lane == 0) red[warp] = acc;\n"
+    "  __syncthreads();\n"
+    "  if (threadIdx.x == 0) {\n"
+    "    float t = 0.0f;\n"
+    "    for (int w = 0; w < (int) (blockDim.x >> 5); ++w) t += red[w];\n"
+    "    h[i] = t * gate[goff + i];\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// `y[yoff + r] += scale * sum_i b[r*rank+i] * h[i]`, an output row a thread.\n"
+    "extern \"C\" __global__ void res_lora_b(float * __restrict__ y, const float * __restrict__ h,\n"
+    "                                      const float * __restrict__ b, int rank, int out,\n"
+    "                                      long long yoff, float scale) {\n"
+    "  const int stride = blockDim.x * gridDim.x;\n"
+    "  for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < out; r += stride) {\n"
+    "    const float * brow = b + (long long)r * rank;\n"
+    "    float s = 0.0f;\n"
+    "    for (int i = 0; i < rank; ++i) s += brow[i] * h[i];\n"
+    "    y[yoff + r] += scale * s;\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// `dst[i] = cap * tanh(src[i] * mult / cap)`, the head's softcap. It was a loop over 202112 values on the\n"
+    "// host, which is 1.3 ms of a 2.07 ms head.\n"
+    "extern \"C\" __global__ void res_softcap(float * __restrict__ dst, const float * __restrict__ src, int n,\n"
+    "                                       float mult, float cap) {\n"
+    "  const int stride = blockDim.x * gridDim.x;\n"
+    "  const float k = mult / cap;\n"
+    "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
+    "    dst[i] = cap * tanhf(src[i] * k);\n"
+    "  }\n"
+    "}\n"
     ;
 
 static int32_t g_kernel_state = 0;   // 0 = not tried, 1 = ready, negative = the failure
@@ -1064,6 +1113,9 @@ static void * g_kernel_res_qk = 0;
 static void * g_kernel_res_gate = 0;
 static void * g_kernel_res_copy = 0;
 static void * g_kernel_res_lora = 0;
+static void * g_kernel_res_lora_a = 0;
+static void * g_kernel_res_lora_b = 0;
+static void * g_kernel_res_softcap = 0;
 // Which `--gpu-architecture` the kernel was actually compiled for, so a caller can print it and see
 // at a glance whether the seed ran native or through JIT.
 static char g_kernel_arch[32] = {0};
@@ -1228,6 +1280,9 @@ static int32_t bi_kernels_init(void) {
     void * fn_res_gate = 0;
     void * fn_res_copy = 0;
     void * fn_res_lora = 0;
+    void * fn_res_lora_a = 0;
+    void * fn_res_lora_b = 0;
+    void * fn_res_softcap = 0;
     if (cu_fn(&fn, mod, "dequant_q8_0") != 0 || cu_fn(&fn_gemv, mod, "gemv_q8_0") != 0
         || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0 || cu_fn(&fn_read, mod, "read_bench") != 0
         || cu_fn(&fn_kv_put, mod, "kv_put") != 0 || cu_fn(&fn_kv_partial, mod, "kv_attn_partial") != 0
@@ -1237,7 +1292,10 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_elem_add, mod, "elem_add") != 0
         || cu_fn(&fn_res_norm, mod, "res_norm") != 0 || cu_fn(&fn_res_qk, mod, "res_qk") != 0
         || cu_fn(&fn_res_gate, mod, "res_gate") != 0 || cu_fn(&fn_res_copy, mod, "res_copy") != 0
-        || cu_fn(&fn_res_lora, mod, "res_lora") != 0) {
+        || cu_fn(&fn_res_lora, mod, "res_lora") != 0
+        || cu_fn(&fn_res_lora_a, mod, "res_lora_a") != 0
+        || cu_fn(&fn_res_lora_b, mod, "res_lora_b") != 0
+        || cu_fn(&fn_res_softcap, mod, "res_softcap") != 0) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
         return g_kernel_state;
     }
@@ -1258,6 +1316,9 @@ static int32_t bi_kernels_init(void) {
     g_kernel_res_gate = fn_res_gate;
     g_kernel_res_copy = fn_res_copy;
     g_kernel_res_lora = fn_res_lora;
+    g_kernel_res_lora_a = fn_res_lora_a;
+    g_kernel_res_lora_b = fn_res_lora_b;
+    g_kernel_res_softcap = fn_res_softcap;
     g_kernel_state = 1;
     return 0;
 }
@@ -2235,4 +2296,111 @@ int32_t bi_res_lora(int64_t y, int64_t x, int64_t a, int64_t b, int64_t gate, in
     void * args[] = {&y_addr, &x_addr, &a_addr, &b_addr, &gate_addr, &goff, &i_k, &i_rank, &i_out,
                      &yoff, &scale};
     return bi_launch_elem(g_kernel_res_lora, 1u, (unsigned) (32 * rank), args);
+}
+
+int32_t bi_res_lora_a(int64_t h, int64_t x, int64_t a, int64_t gate, int64_t goff, int64_t k,
+                      int64_t rank) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_h;
+    bi_slot * s_x;
+    bi_slot * s_a;
+    bi_slot * s_gate;
+    if (k <= 0 || rank <= 0 || rank > 32) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int32_t rc = res_size(h, &s_h, rank * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(x, &s_x, k * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(a, &s_a, rank * k * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(gate, &s_gate, (goff + rank) * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    int64_t h_addr = s_h->address;
+    int64_t x_addr = s_x->address;
+    int64_t a_addr = s_a->address;
+    int64_t gate_addr = s_gate->address;
+    int i_k = (int) k;
+    int i_rank = (int) rank;
+    void * args[] = {&h_addr, &x_addr, &a_addr, &gate_addr, &goff, &i_k, &i_rank};
+    return bi_launch_elem(g_kernel_res_lora_a, (unsigned) rank, 256u, args);
+}
+
+int32_t bi_res_lora_b(int64_t y, int64_t h, int64_t b, int64_t rank, int64_t out, int64_t yoff,
+                      int64_t scale_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_y;
+    bi_slot * s_h;
+    bi_slot * s_b;
+    if (rank <= 0 || rank > 32 || out <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int32_t rc = res_size(y, &s_y, (yoff + out) * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(h, &s_h, rank * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(b, &s_b, out * rank * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    int64_t y_addr = s_y->address;
+    int64_t h_addr = s_h->address;
+    int64_t b_addr = s_b->address;
+    int i_rank = (int) rank;
+    int i_out = (int) out;
+    float scale;
+    memcpy(&scale, &scale_bits, sizeof(float));
+    void * args[] = {&y_addr, &h_addr, &b_addr, &i_rank, &i_out, &yoff, &scale};
+    unsigned blocks = (unsigned) ((out + 255) / 256);
+    if (blocks > MAX_GRID) blocks = MAX_GRID;
+    return bi_launch_elem(g_kernel_res_lora_b, blocks, 256u, args);
+}
+
+int32_t bi_res_softcap(int64_t dst, int64_t src, int64_t n, int64_t mult_bits, int64_t cap_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_dst;
+    bi_slot * s_src;
+    if (n <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int32_t rc = res_size(dst, &s_dst, n * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(src, &s_src, n * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    int64_t dst_addr = s_dst->address;
+    int64_t src_addr = s_src->address;
+    int i_n = (int) n;
+    float mult;
+    memcpy(&mult, &mult_bits, sizeof(float));
+    float cap;
+    memcpy(&cap, &cap_bits, sizeof(float));
+    void * args[] = {&dst_addr, &src_addr, &i_n, &mult, &cap};
+    unsigned blocks = (unsigned) ((n + 255) / 256);
+    if (blocks > MAX_GRID) blocks = MAX_GRID;
+    return bi_launch_elem(g_kernel_res_softcap, blocks, 256u, args);
 }
