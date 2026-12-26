@@ -116,6 +116,14 @@ pub struct Slot {
     /// is what a request that names neither gets, so the field is opt-in on the wire and not here.
     pub top_k: u64
     pub top_p: f32
+    /// The repetition penalties the request asked for, applied to the logits before anything else. Both
+    /// zero is no penalty at all, and then `counts` stays empty and the draw pays nothing for the feature.
+    pub presence: f32
+    pub frequency: f32
+    /// How many times each token id occurs in this request's context, sized to the vocabulary. Empty
+    /// unless a penalty was named: 202112 u32 is three quarters of a megabyte a lane, spent only when the
+    /// request asked for the thing that needs it.
+    pub counts: Vec<u32>
     /// Next-token logits for the position last written, which is what the next decode token is picked from.
     pub logits: Vec<f32>
 }
@@ -214,6 +222,9 @@ pub fn slot_empty() -> Slot {
         seed: 1u64,
         top_k: 0u64,
         top_p: 1.0f32,
+        presence: 0.0f32,
+        frequency: 0.0f32,
+        counts: Vec.with_capacity(0u64),
         logits: Vec.with_capacity(0u64),
     }
 }
@@ -237,6 +248,9 @@ pub fn slot_open(prompt: [u32], want: u64, temperature: f32, seed: u64) -> Slot 
         seed: seed,
         top_k: 0u64,
         top_p: 1.0f32,
+        presence: 0.0f32,
+        frequency: 0.0f32,
+        counts: Vec.with_capacity(0u64),
         logits: Vec.with_capacity(0u64),
     }
 }
@@ -253,10 +267,27 @@ pub fn slot_open_p(
     seed: u64,
     top_k: u64,
     top_p: f32,
+    presence: f32,
+    frequency: f32,
 ) -> Slot {
     let s = slot_open(prompt, want, temperature, seed)
     s.top_k = top_k
     s.top_p = top_p
+    s.presence = presence
+    s.frequency = frequency
+    // The counts exist only when a penalty needs them, and are built from the prompt: the API penalises a
+    // token for being in the context at all, and the prompt is in the context. Each generated token is
+    // counted as it is appended, in `lane_apply`.
+    if presence != 0.0f32 || frequency != 0.0f32 {
+        let counts: Vec<u32> = Vec.with_capacity(VOCAB_ROWS)
+        for _ in 0..VOCAB_ROWS {
+            counts.push(0u32)
+        }
+        for i in 0..prompt.len() {
+            counts[prompt[i]] = counts[prompt[i]] + 1u32
+        }
+        s.counts = counts
+    }
     s
 }
 
@@ -303,7 +334,8 @@ priv fn lane_action(s: Slot) -> LaneAction needs { libm.Math } {
         return LaneAction { tok: s.prompt[s.taken], at: s.pos, decode: false, park: false }
     }
     if s.state is .Decode && s.out.len() < s.want {
-        let tok = pick_n(s.logits.view_of(), s.temperature, s.top_k, s.top_p, s.seed + s.out.len())
+        let tok = pick_n(s.logits.view_of(), s.temperature, s.top_k, s.top_p, s.presence, s.frequency,
+            s.counts.view_of(), s.seed + s.out.len())
         return LaneAction { tok: tok.to_u32(), at: s.pos, decode: true, park: false }
     }
     LaneAction { tok: s.park_tok, at: s.park_pos, decode: false, park: true }
@@ -313,6 +345,12 @@ priv fn lane_action(s: Slot) -> LaneAction needs { libm.Math } {
 priv fn lane_apply(mut slots: Vec<Slot>, i: u64, a: LaneAction, move logits: Vec<f32>) {
     if a.decode {
         slots[i].out.push(a.tok)
+        // A generated token joins the context the penalties read, counted as it is appended so the next
+        // draw sees it without a walk over the reply.
+        if slots[i].counts.len() > 0u64 {
+            let at = a.tok.to_u64()
+            slots[i].counts[at] = slots[i].counts[at] + 1u32
+        }
     }
     if !a.park {
         let next = slots[i].pos + 1u64

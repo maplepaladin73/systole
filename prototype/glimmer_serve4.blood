@@ -94,6 +94,10 @@ pub enum Decision {
         /// The request came to `/v1/chat/completions`, so the whole-body reply is a chat completion and
         /// not a plain one. The frames are the same for both, which is why nothing else here changes.
         chat: bool
+        /// The repetition penalties, clamped to the API's [-2, 2] when they were read. Both zero, which is
+        /// what a request that names neither gets, costs nothing at draw time.
+        presence: f32
+        frequency: f32
     }
 }
 
@@ -989,6 +993,19 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>) -> Dec
 ///
 /// A prompt plus its completion has to fit one lane's positions: past KV_CONTEXT the lane would write where
 /// the cache does not reach, and a refusal is cheaper than a wrong answer at position 262145.
+/// A repetition penalty on the range the API defines: [-2, 2]. A value outside it is clamped rather than
+/// refused, because a client that sends 10 means "a lot" and one that sends -10 means "repeat yourself",
+/// and both are served by the end of the range; a refusal would serve neither.
+priv fn clamp_penalty4(x: f64) -> f32 {
+    if x > 2.0f64 {
+        2.0f32
+    } else if x < -2.0f64 {
+        -2.0f32
+    } else {
+        x.to_f32()
+    }
+}
+
 priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool) -> Decision {
     let want = json_u64(body, text_bytes("max_tokens").view_of()) ?? 16u64
     if prompt.len() + want > KV_CONTEXT {
@@ -1007,6 +1024,13 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool) -> Decision {
     let top_k = json_u64(body, text_bytes("top_k").view_of()) ?? 0u64
     let told_p = json_f64(body, text_bytes("top_p").view_of()) ?? 1.0f64
     let top_p = if told_p > 0.0f64 && told_p <= 1.0f64 { told_p.to_f32() } else { 1.0f32 }
+    // The penalties, on the range the API defines. A value outside [-2, 2] is clamped rather than refused,
+    // because a client that sends 10 means "a lot" and one that sends -10 means "repeat yourself", and
+    // both are served by the end of the range; a refusal would serve neither.
+    let told_pre = json_f64(body, text_bytes("presence_penalty").view_of()) ?? 0.0f64
+    let told_fre = json_f64(body, text_bytes("frequency_penalty").view_of()) ?? 0.0f64
+    let presence = clamp_penalty4(told_pre)
+    let frequency = clamp_penalty4(told_fre)
     let no_ids: Vec<u32> = Vec.with_capacity(0u64)
     let stop_ids = json_u32_list(body, text_bytes("stop_token_ids").view_of()) ?? no_ids
     match stop_field4(body) {
@@ -1029,6 +1053,8 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool) -> Decision {
             stops: Vec.with_capacity(0u64),
             stop_ids: stop_ids,
             chat: chat,
+            presence: presence,
+            frequency: frequency,
         },
         .Got { strings } => Decision.Admit {
             prompt: prompt,
@@ -1041,6 +1067,8 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool) -> Decision {
             stops: strings,
             stop_ids: stop_ids,
             chat: chat,
+            presence: presence,
+            frequency: frequency,
         },
     }
 }
@@ -1393,9 +1421,9 @@ pub fn serve4(port: i32)
                             net.write_all(got, out.view_of()) catch { _ => () }
                             net.close(got) catch { _ => () }
                         },
-                        .Admit { prompt, want, temperature, seed, stream, top_k, top_p, stops, stop_ids, chat } => {
+                        .Admit { prompt, want, temperature, seed, stream, top_k, top_p, stops, stop_ids, chat, presence, frequency } => {
                             let at = free_lane(slots.view_of())
-                            slots[at] = slot_open_p(prompt.view_of(), want, temperature, seed, top_k, top_p)
+                            slots[at] = slot_open_p(prompt.view_of(), want, temperature, seed, top_k, top_p, presence, frequency)
                             // The counts are read before the lists are moved into the lane's own state,
                             // because the log line below says what was armed.
                             let n_stops = stops.len()
@@ -1865,6 +1893,35 @@ test "stop arrives decoded, as a string or an array, and a bad one is refused" {
     assert cut_text4("Edmonton", 0u64) == "Edmonton"
     assert cut_text4("Edmonton", 99u64) == "Edmonton"
     assert cut_text4("Edmonton", 3u64) == "Edm"
+}
+
+test "presence and frequency penalties reach the lane, clamped to the range the API defines" {
+    let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"presence_penalty\":0.5,\"frequency_penalty\":-1.5}")
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { status, .. } => {
+            assert status == "200 OK"
+            assert status == "a request naming penalties must be admitted"
+        },
+        .Admit { presence, frequency, .. } => {
+            assert presence == 0.5f32
+            assert frequency == -1.5f32
+        },
+    }
+    // Absent: no penalty, which costs nothing at draw time.
+    let plain = completions_request("{\"tokens\":[1,2],\"max_tokens\":2}")
+    match decide4(plain.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { .. } => assert false,
+        .Admit { presence, frequency, .. } => {
+            assert presence == 0.0f32
+            assert frequency == 0.0f32
+        },
+    }
+    // Outside the range: clamped to its end, not refused and not passed through.
+    let wide = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"presence_penalty\":10}")
+    match decide4(wide.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { .. } => assert false,
+        .Admit { presence, .. } => assert presence == 2.0f32,
+    }
 }
 
 test "top_p and top_k reach the lane, and an absurd top_p is read as no truncation" {
