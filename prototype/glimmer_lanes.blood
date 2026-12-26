@@ -112,6 +112,10 @@ pub struct Slot {
     pub want: u64
     pub temperature: f32
     pub seed: u64
+    /// The truncation the request asked for. `top_k = 0` with `top_p = 1` leaves the draw untruncated, which
+    /// is what a request that names neither gets, so the field is opt-in on the wire and not here.
+    pub top_k: u64
+    pub top_p: f32
     /// Next-token logits for the position last written, which is what the next decode token is picked from.
     pub logits: Vec<f32>
 }
@@ -208,6 +212,8 @@ pub fn slot_empty() -> Slot {
         want: 0u64,
         temperature: 0.0f32,
         seed: 1u64,
+        top_k: 0u64,
+        top_p: 1.0f32,
         logits: Vec.with_capacity(0u64),
     }
 }
@@ -229,8 +235,29 @@ pub fn slot_open(prompt: [u32], want: u64, temperature: f32, seed: u64) -> Slot 
         want: want,
         temperature: temperature,
         seed: seed,
+        top_k: 0u64,
+        top_p: 1.0f32,
         logits: Vec.with_capacity(0u64),
     }
+}
+
+/// The same slot with the truncation a request named.
+///
+/// A separate spelling rather than a wider `slot_open`, because every benchmark and scratch test in this
+/// repository opens a slot with a prompt, a count and a temperature, and none of them should have to name a
+/// truncation they do not want. `top_k = 0` with `top_p = 1` is the untruncated draw.
+pub fn slot_open_p(
+    prompt: [u32],
+    want: u64,
+    temperature: f32,
+    seed: u64,
+    top_k: u64,
+    top_p: f32,
+) -> Slot {
+    let s = slot_open(prompt, want, temperature, seed)
+    s.top_k = top_k
+    s.top_p = top_p
+    s
 }
 
 /// The slot for the next request on this lane. The cells the finished request wrote are not cleared: the
@@ -276,7 +303,7 @@ priv fn lane_action(s: Slot) -> LaneAction needs { libm.Math } {
         return LaneAction { tok: s.prompt[s.taken], at: s.pos, decode: false, park: false }
     }
     if s.state is .Decode && s.out.len() < s.want {
-        let tok = pick(s.logits.view_of(), s.temperature, s.seed + s.out.len())
+        let tok = pick_n(s.logits.view_of(), s.temperature, s.top_k, s.top_p, s.seed + s.out.len())
         return LaneAction { tok: tok.to_u32(), at: s.pos, decode: true, park: false }
     }
     LaneAction { tok: s.park_tok, at: s.park_pos, decode: false, park: true }

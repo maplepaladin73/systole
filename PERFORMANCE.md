@@ -1401,6 +1401,94 @@ give their waiting queue. Deriving the duty from the batch's own measured step a
 only while a lane is decoding, and `pace_open` (a freshly admitted prompt is not made to wait a full cycle for
 its first chunk) are this repository's own. No code was copied from either project.
 
+### 8.17 The operating points, live: four lanes through the server at 8K and 32K
+
+The fill and decode numbers elsewhere in this document are bench measurements: a test opens caches, fills them
+itself and times a step. This section is the same question asked of the shipped server over HTTP, with four
+clients holding a socket each, because that is the shape a user runs.
+
+**Method.** One server, `BLOOD_SERVE4_PORT=8477`, the default adaptive schedule of §8.16, then four concurrent
+SSE streams from `op_lanes.py`: a prompt of N positions each, 8 tokens each, `temperature: 0`. A lane's first
+frame is its own fill finishing; the gaps after it are the four-lane decode. One log a point, both in
+`fourlane-s4-forward-evidence/`.
+
+| point | fill, per lane (four filling at once) | after the first token | decode, mean gap a lane |
+|---|---|---|---|
+| 8K | 423.6 to 423.8 s | 8 frames each, done within 0.7 s of each other | 82.6, 68.3, 52.7, 51.4 ms |
+| 32K | 1801.7 to 1802.3 s | 8 frames each, done within 0.6 s | 59.8, 56.0, 55.5, 53.1 ms |
+
+**What the fill costs, and what that means for 262K.** Four times the positions took 4.25 times the time (424 s
+to 1802 s), so the rate is flat: 19.3 positions a second a lane at 8K and 18.2 at 32K, with all four filling at
+once, or 73 to 77 positions a second for the batch. A cold 262K fill is therefore four to seven hours by
+extrapolation from these two points, and the spread is honest rather than a straight line, because §8.4b's cost
+a position grows with the span: 12.45 ms at 8K, 13.10 at 32K, 20.65 at 262K. That is the shape of the operating
+point: **four lanes at 262K decode fine and fill for hours.** It is why §8.4b's batching was worth building, and
+it is why prefix reuse — warm one long context, answer many requests from it — is now worth more than another
+kernel.
+
+**The adaptive rate, seen from outside.** The server's own log across these two runs is the §8.16 rule working
+without being told the span: `duty 5` once a chunk cost 86 ms over a 52.7 ms step, `duty 6` at 98.6 ms, `duty 7`
+at 116 ms. A fixed duty of four would have let a lane wait 194 ms at the 32K point, and nothing in the reply
+would have said so.
+
+**What this does not claim.** Eight tokens is not steady state, so the decode column is a short-reply
+observation and not a throughput claim; §8.8's and §8.13's bench steps remain the steady-state numbers, and a
+64-token four-lane run at 32K is what would replace that column. Both logs' final line — an aggregate "tok/s from
+the first token on" — is a thousand times too large, because the client divided a figure that was already in
+seconds as if it were milliseconds; the per-lane gaps above come from frame timestamps and are unaffected, and
+the script is fixed for the next run rather than the logs being re-cut. Nothing here is measured at 262K live:
+that fill is hours, and §8.11's 262K point stays a bench measurement, labelled as one.
+
+**Credits.** Reporting a serving point as fill time, per-request decode latency and aggregate throughput at a set
+context is the shape of vLLM's `benchmarks/` suite (Apache-2.0) and SGLang's `bench_serving` (Apache-2.0); the
+streams, the two points and the arithmetic are ours.
+
+### 8.18 Sampling a client will set: `top_k` and `top_p` in one pass, with no sort
+
+Until now `pick` was a temperature and nothing else: the argmax at zero, a softmax draw above it. That is what
+the parity tests and every benchmark in this document need, and it is not enough for a chat client, because a
+draw from a 128k vocabulary at a temperature of 0.7 is how a 30B model produces fluent nonsense.
+
+**What was added.** `pick_n(logits, temperature, top_k, top_p, seed)` applies `top_k` first, as the set it
+names, then the nucleus as a prefix of what is left. Both are set restrictions: a token they cut cannot be
+drawn however the draw lands, which is the property a truncation has to have and the one a mistake in the
+cumulative walk breaks while every other number still looks plausible.
+
+**No sort over the vocabulary.** A nucleus done naively sorts 128k logits a token, which at a 52 ms step is not
+free. `pick_n` walks the logits once and holds the largest 64 in a descending list: a compare for almost every
+logit, at most one insertion into 64 entries, one exponential a logit — the same order as `pick` was. That is
+exact for any `top_k` up to 64, and exact for `top_p` whenever 64 candidates carry that much of the mass, which
+at a settable temperature they do by orders of magnitude. Past that the sampler keeps all 64, and `TOP_MAX`
+says so in the code rather than in a footnote.
+
+**Opt-in, so no number above changes.** `top_k = 0` with `top_p = 1` is the untruncated draw, `pick_n` then
+being the same walk in a different order over the same candidates. A temperature at or below zero is greedy and
+ignores both, in either direction: a caller asking for the argmax is not asking for a truncation of anything.
+Every measurement in this document was taken with both switched off.
+
+**On the wire.** `top_p` and `top_k` are parsed in `admit4`, carried on `Decision.Admit`, and set on the slot by
+`slot_open_p` — a separate spelling, because the benchmarks open slots with a prompt, a count and a temperature
+and should not have to name a truncation they do not want. A `top_p` outside `(0, 1]` is read as one: a client
+that sends `0` means no truncation, and one that sends `100` means a percentage it forgot to divide, and neither
+means an empty candidate set.
+
+**Tests.** `glimmer_sample.blood` gains one test that pins the properties rather than the numbers: `top_k = 1`
+is the argmax over 64 seeds; a `top_p` of 0.001 also is, over 64 seeds; `top_k = 2` at a temperature of 4 never
+draws the third candidate in 512 draws — the set restriction, which a bias would fail; zero temperature is the
+argmax with either knob set; one seed gives one token; and with both off the winner is drawn 785 of 1000 draws.
+`glimmer_serve4.blood` gains one test that the knobs arrive at the lane as sent, that a request naming neither
+arrives as `0` and `1.0`, and that `top_p: 100` is read as no truncation. That file is 13 of 13.
+
+**What this does not claim.** No `min_p`, `typical_p`, repetition or presence penalty, and no logit bias — the
+two knobs are the two a completions client sends most, not the whole of a sampler's surface. The 64-candidate
+bound is a documented approximation, not an exact nucleus, and it is exact up to the `top_k` a client can name.
+
+**Credits.** Nucleus sampling is Holtzman et al. (2019), *The Curious Case of Neural Text Degeneration*; the
+`top_k`/`top_p` pair as request parameters is OpenAI's completions API. vLLM applies them with a sorted softmax
+and a cumulative sum (Apache-2.0, `vllm/v1/sample/`), and llama.cpp's sampler chain does the same in
+`llama-sampler` (MIT). Selecting the top 64 in one pass instead of sorting the vocabulary, and reading a
+`top_p` outside `(0, 1]` as no truncation, are this repository's own. No code was copied from either project.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
@@ -1431,6 +1519,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | retiring a lane whose client hung up, in the step the write failed | the same thing vLLM's async engine does when a streaming request is aborted; here it is one closed socket and a freed slot, because there is no cancellable future to await |
 | a prefill rate held against a latency target, rather than every step that can carry a chunk taking one | vLLM's chunked prefill with a prefill-chunk budget against an inter-token latency target (Apache-2.0, `vllm/v1/core/sched/scheduler.py`) and SGLang's scheduler (Apache-2.0) for the same trade on a RadixAttention batch. Ours is the duty derived from the batch's own measured step and chunk cost, and a gate that opens only while a lane is decoding (§8.16) |
 | serving the least recently served prompt the next chunk | the round-robin fairness vLLM's and SGLang's waiting queues give their pending requests; ranking a prompt's `due_at` from the same step counter that closes the gate is ours (§8.8, §8.16) |
+| `top_k` and nucleus (`top_p`) truncation of the next-token draw | nucleus sampling is Holtzman et al. (2019); the pair as request parameters is OpenAI's completions API, applied in vLLM's sampler (Apache-2.0, sorted softmax and cumulative sum) and llama.cpp's `llama-sampler` (MIT). Holding the top 64 in one pass instead of sorting the vocabulary is ours (§8.18) |
 
 | the projection kernel going from one block a multiprocessor to two by halving what a lane holds | llama.cpp's `mul_mat_vec_q` register budget and vLLM's Marlin both trade a thread's working set for occupancy in exactly this way (MIT and Apache-2.0); the diagnostic that the rate tracks in-flight bytes rather than sectors is Little's law applied to the kernel's own `ptxas` output, which is ours |
 | the activation staged once a block instead of gathered a warp | llama.cpp's `mul_mat_q` shared-memory activation tile (MIT); the shape here is the same, the reason it now fits is the register budget above |
@@ -1461,6 +1550,8 @@ blood test --release --exact -k 'four lanes through one layer' --show-output
 blood test --release --exact -k 'four lanes through the loop' --show-output
 blood test --release --exact -k 'the prefill duty cycle stops' --show-output
 blood test --release --exact -k 'the adaptive rate turns measured costs' --show-output
+blood test --release --exact -k 'top_k and top_p restrict' --show-output
+blood test --release --exact -k 'top_p and top_k reach the lane' --show-output
 blood test --release --exact -k 'four lanes through one layer compute' --show-output
 blood test --release --exact -k 'four lanes predict sixteen tokens' --show-output
 blood test --release --exact -k 'four lanes at 262144 positions' --show-output
