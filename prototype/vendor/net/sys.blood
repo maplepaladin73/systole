@@ -12,6 +12,8 @@ pub extern service Sys {
     priv fn bi_srv_open(port: i32, backlog: i32, any_iface: i32, @ptr mut out: [i64]) -> i32 = "bi_srv_open";
     /// Blocks for one client into `out`.
     priv fn bi_srv_accept(lfd: i64, @ptr mut out: [i64]) -> i32 = "bi_srv_accept";
+    /// Nagle off on one connection: a streamed token must not wait for a second one to make a segment.
+    priv fn bi_srv_nodelay(fd: i64) -> i32 = "bi_srv_nodelay";
     /// Receive and send timeout in milliseconds, so a silent client cannot pin the model forever.
     priv fn bi_srv_timeout(fd: i64, ms: i32) -> i32 = "bi_srv_timeout";
     /// Reads up to `cap` bytes into `buf`: the count, 0 at end of stream, negative on error.

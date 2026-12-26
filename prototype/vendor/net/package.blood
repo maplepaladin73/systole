@@ -8,6 +8,7 @@ Package {
             "bi_net_errno",
             "bi_srv_open",
             "bi_srv_accept",
+            "bi_srv_nodelay",
             "bi_srv_timeout",
             "bi_srv_read",
             "bi_srv_write",
