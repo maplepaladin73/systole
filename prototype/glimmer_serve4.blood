@@ -44,7 +44,18 @@
 ///
 ///     GET  /health          -> ok, engine, loop, tokenizer, plus lanes_busy / lanes_free / last_step_ms
 ///     GET  /v1/models       -> one model
-///     POST /v1/completions  -> {"tokens":[...],"ms":...,"tok_per_s":...}
+///     POST /v1/completions  -> {"tokens":[...],"text":"...","ms":...,"tok_per_s":...}
+///
+/// A request names its prompt one of two ways, and exactly one of them:
+///
+///     {"tokens":[954,7963],"max_tokens":8}   ids, the path every benchmark speaks, and
+///     {"text":"The capital of France is","max_tokens":8}  text, encoded on admission.
+///
+/// The second is new and costs the tokenizer one load at startup, not one per request. A request that
+/// names no prompt, that names both, whose `text` is not a JSON string, whose `text` has an escape JSON
+/// does not define or bytes that are not UTF-8, or whose `text` encodes to zero ids, gets a 400 naming
+/// which of those it was; a `text` request to a server whose pack carried no tokenizer gets a 501. No
+/// refusal opens a lane, so none of them can hang, and none of them is a panic.
 ///
 /// A fifth concurrent request gets a 503 naming the busy lane count instead of a queue: a queue would be
 /// this process holding prompts nobody has measured, and a client that can retry is better served by being
@@ -105,16 +116,289 @@ priv fn free_lane(slots: [Slot]) -> u64 {
     0u64
 }
 
-/// `{"tokens":[...],"ms":...,"tok_per_s":...}`, the same shape the single-request server returns, so a
-/// client needs no second parser when the engine grows to four lanes.
-priv fn completion_json4(tokens: [u32], ms: f64, tok_per_s: f64) -> str {
+// ---------------------------------------------------------------------------
+// The two ways a client can name a prompt
+// ---------------------------------------------------------------------------
+
+/// What the `text` field of a request turned out to be.
+///
+/// Four answers and not an `Option`, because each one is a different refusal and a client that sent a
+/// number in place of a string deserves to be told that instead of being told its prompt was empty.
+pub enum TextField4 {
+    /// There is no `text` key at all: the token path, or a request that named no prompt.
+    Absent,
+    /// The key is there and its value is not a string: `{"text": 5}`.
+    NotString,
+    /// A string, but not one JSON defines: an undefined escape (`\x`), a `\u` without four hex digits, a
+    /// surrogate with no other half, or bytes that are not UTF-8 once the escapes are resolved.
+    BadValue,
+    /// A string that decoded to `value`.
+    Got { value: str },
+}
+
+fn is_ws4(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+
+priv fn skip_ws4(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && is_ws4(b[at]) { at = at + 1u64 }
+    at
+}
+
+/// The contents span of the JSON string that opens at `quote`: `start` is its first byte and `stop` is the
+/// offset of its closing quote. Two bytes are consumed for a backslash, so the closing quote of `"a\"b"`
+/// is not read as the end of the string at the `\"`.
+priv fn string_span4(body: [u8], quote: u64) -> Option<(u64, u64)> {
+    let i = quote + 1u64
+    while i < body.len() {
+        let c = body[i]
+        if c == 92u8 {
+            i = i + 2u64
+        } else if c == 34u8 {
+            return Option.Some((quote + 1u64, i))
+        } else {
+            i = i + 1u64
+        }
+    }
+    Option.None
+}
+
+priv fn bytes_equal4(body: [u8], start: u64, stop: u64, key: [u8]) -> bool {
+    if stop < start || stop - start != key.len() { return false }
+    for k in 0..key.len() {
+        if body[start + k] != key[k] { return false }
+    }
+    true
+}
+
+/// The offset of the value of `key` in the JSON object `body`, or `None` when the key is not there.
+///
+/// The scan walks strings it is not looking for all the way to their closing quote, which is the whole
+/// reason this is not the one-liner `glimmer_http`'s private `find_key` is: a prompt may legitimately
+/// contain the bytes `"tokens":[1]`, and a key read out of the *inside* of a prompt would refuse a
+/// request that is fine. Only a key found outside every string counts here.
+priv fn value_at4(body: [u8], key: [u8]) -> Option<u64> {
+    let i = 0u64
+    while i < body.len() {
+        if body[i] != 34u8 {
+            i = i + 1u64
+        } else {
+            let .Some(span) = string_span4(body, i) else { return Option.None }
+            let (start, stop) = span
+            let after = stop + 1u64
+            if bytes_equal4(body, start, stop, key) {
+                let colon = skip_ws4(body, after)
+                if colon < body.len() && body[colon] == 58u8 {
+                    return Option.Some(skip_ws4(body, colon + 1u64))
+                }
+            }
+            i = after
+        }
+    }
+    Option.None
+}
+
+fn hex_val4(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return Option.Some((b - 48u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return Option.Some((b - 55u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return Option.Some((b - 87u8).to_u32()) }
+    Option.None
+}
+
+/// The four hex digits of a `\uXXXX` escape, as a code unit. `None` on anything else, so `\uZZZZ` is a
+/// refusal and not a replacement character.
+priv fn hex4_4(body: [u8], at: u64, stop: u64) -> Option<u32> {
+    if at + 4u64 > stop { return Option.None }
+    let v = 0u32
+    for k in 0..4u64 {
+        let .Some(d) = hex_val4(body[at + k]) else { return Option.None }
+        v = v * 16u32 + d
+    }
+    Option.Some(v)
+}
+
+/// Appends `cp` to `out` as UTF-8. Written here rather than found in `std.text` so that the decoder below
+/// has no effect row of its own: an escape becomes bytes, and the bytes are checked once, at the end.
+priv fn push_scalar4(mut out: Vec<u8>, cp: u32) {
+    let c = cp.to_u64()
+    if c < 128u64 {
+        out.push(c.to_u8())
+    } else if c < 2048u64 {
+        out.push((192u64 + (c >> 6u64)).to_u8())
+        out.push((128u64 + (c & 63u64)).to_u8())
+    } else if c < 65536u64 {
+        out.push((224u64 + (c >> 12u64)).to_u8())
+        out.push((128u64 + ((c >> 6u64) & 63u64)).to_u8())
+        out.push((128u64 + (c & 63u64)).to_u8())
+    } else {
+        out.push((240u64 + (c >> 18u64)).to_u8())
+        out.push((128u64 + ((c >> 12u64) & 63u64)).to_u8())
+        out.push((128u64 + ((c >> 6u64) & 63u64)).to_u8())
+        out.push((128u64 + (c & 63u64)).to_u8())
+    }
+}
+
+/// Resolves the escapes of one JSON string body into raw bytes. `false` on an escape JSON does not define
+/// or a surrogate pair that is not a pair, which the caller turns into a 400 rather than a guess.
+///
+/// `\u` is not optional politeness: Python's `json.dumps` escapes every non-ASCII character by default, so
+/// a client sending `café` sends `caf\u00e9` and a decoder without `\u` would refuse real text.
+priv fn unescape4(body: [u8], start: u64, stop: u64, mut out: Vec<u8>) -> bool {
+    let i = start
+    while i < stop {
+        let c = body[i]
+        if c != 92u8 {
+            out.push(c)
+            i = i + 1u64
+        } else if i + 1u64 >= stop {
+            // A backslash with nothing after it, which cannot end a well-formed string.
+            return false
+        } else {
+            let e = body[i + 1u64]
+            if e == 34u8 {
+                out.push(34u8)
+                i = i + 2u64
+            } else if e == 92u8 {
+                out.push(92u8)
+                i = i + 2u64
+            } else if e == 47u8 {
+                out.push(47u8)
+                i = i + 2u64
+            } else if e == 98u8 {
+                out.push(8u8)
+                i = i + 2u64
+            } else if e == 102u8 {
+                out.push(12u8)
+                i = i + 2u64
+            } else if e == 110u8 {
+                out.push(10u8)
+                i = i + 2u64
+            } else if e == 114u8 {
+                out.push(13u8)
+                i = i + 2u64
+            } else if e == 116u8 {
+                out.push(9u8)
+                i = i + 2u64
+            } else if e == 117u8 {
+                let .Some(cp) = hex4_4(body, i + 2u64, stop) else { return false }
+                i = i + 6u64
+                if cp >= 55296u32 && cp <= 56319u32 {
+                    // The high half of an astral character. Alone it is not text, so a second escape is
+                    // required and it must be the low half.
+                    if i + 6u64 > stop { return false }
+                    if body[i] != 92u8 || body[i + 1u64] != 117u8 { return false }
+                    let .Some(lo) = hex4_4(body, i + 2u64, stop) else { return false }
+                    if lo < 56320u32 || lo > 57343u32 { return false }
+                    push_scalar4(mut out, 65536u32 + ((cp - 55296u32) << 10u32) + (lo - 56320u32))
+                    i = i + 6u64
+                } else if cp >= 56320u32 && cp <= 57343u32 {
+                    // A low half with no high half before it.
+                    return false
+                } else {
+                    push_scalar4(mut out, cp)
+                }
+            } else {
+                // An escape JSON does not define: `\x`, `\'`, or a bare backslash before a real character.
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// The `text` field of a request body, decoded.
+priv fn text_field4(body: [u8]) -> TextField4 {
+    let key = text_bytes("text")
+    let .Some(at) = value_at4(body, key.view_of()) else { return TextField4.Absent }
+    if at >= body.len() || body[at] != 34u8 { return TextField4.NotString }
+    let .Some(span) = string_span4(body, at) else { return TextField4.BadValue }
+    let (start, stop) = span
+    let raw: Vec<u8> = Vec.with_capacity(stop - start)
+    if !unescape4(body, start, stop, mut raw) { return TextField4.BadValue }
+    let decoded: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(raw.view_of())?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some(value) = decoded else { return TextField4.BadValue }
+    TextField4.Got { value: value }
+}
+
+// ---------------------------------------------------------------------------
+// Writing a completion
+// ---------------------------------------------------------------------------
+
+fn hex_digit4(n: u32) -> u8 {
+    if n < 10u32 { (48u32 + n).to_u8() } else { (87u32 + n).to_u8() }
+}
+
+/// `text` as the contents of a JSON string: quotes, backslashes and the control bytes escaped, everything
+/// else passed through, because the text a model produces routinely contains newlines and quotes and a
+/// body that is not valid JSON is worse than no text at all.
+priv fn json_escape4(text: str) -> str {
+    let n = std.text.len(text)
+    let out: Vec<u8> = Vec.with_capacity(n + 16u64)
+    let i = 0u64
+    while i < n {
+        let b = std.text.byte(text, i)
+        if b == 34u8 {
+            out.push(92u8)
+            out.push(34u8)
+        } else if b == 92u8 {
+            out.push(92u8)
+            out.push(92u8)
+        } else if b == 8u8 {
+            out.push(92u8)
+            out.push(98u8)
+        } else if b == 12u8 {
+            out.push(92u8)
+            out.push(102u8)
+        } else if b == 10u8 {
+            out.push(92u8)
+            out.push(110u8)
+        } else if b == 13u8 {
+            out.push(92u8)
+            out.push(114u8)
+        } else if b == 9u8 {
+            out.push(92u8)
+            out.push(116u8)
+        } else if b < 32u8 {
+            out.push(92u8)
+            out.push(117u8)
+            out.push(48u8)
+            out.push(48u8)
+            out.push(hex_digit4(b.to_u32() >> 4u32))
+            out.push(hex_digit4(b.to_u32() & 15u32))
+        } else {
+            out.push(b)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The text the generated ids stand for, or `""` when the server has no tokenizer or one of the ids has no
+/// text. The ids are still the answer in that case; the text is the convenience on top of them.
+///
+/// `decode` and not `decode_all`: a control token that the loop emitted on its way to `<|end_of_text|>` is
+/// not something to show a reader, which is exactly the distinction `glimmer_tokens` draws.
+priv fn decoded4(tokens: [u32], tok: Option<Tok>) -> str {
+    let .Some(t) = tok else { return "" }
+    t.decode(tokens) catch { _ => "" }
+}
+
+/// `{"tokens":[...],"text":"...","ms":...,"tok_per_s":...}`, the same shape the single-request server
+/// returns plus the decoded text, so a client needs no second parser when the engine grows to four lanes
+/// and a benchmark still gets the ids it counts.
+priv fn completion_json4(tokens: [u32], ms: f64, tok_per_s: f64, tok: Option<Tok>) -> str {
     let s = std.text.with_capacity(256u64 + tokens.len() * 8u64)
     std.text.push(mut s, "{\"tokens\":[")
     for i in 0..tokens.len() {
         if i > 0u64 { std.text.push(mut s, ",") }
         std.text.push(mut s, "${tokens[i]}")
     }
-    std.text.push(mut s, "],\"ms\":")
+    std.text.push(mut s, "],\"text\":\"")
+    std.text.push(mut s, json_escape4(decoded4(tokens, tok)))
+    std.text.push(mut s, "\",\"ms\":")
     std.text.push(mut s, "${ms}")
     std.text.push(mut s, ",\"tok_per_s\":")
     std.text.push(mut s, "${tok_per_s}")
@@ -153,7 +437,10 @@ priv fn read_request4(c: net.Conn) -> Vec<u8> needs { net.Sys } fails { net.Erro
 ///
 /// `busy` is how many lanes hold a request and `last_step_ns` is the measured duration of the last
 /// `batch_step`, which is the number worth looking at when the card is shared with something else.
-pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64) -> Decision {
+/// `tok` is the tokenizer loaded at startup, or `None` when the pack carried no tokenizer sections: it is
+/// a parameter rather than a global so that the whole decision stays a pure function of the request bytes
+/// and can be tested without a pack, a card or a socket.
+pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>) -> Decision {
     let .Some(h) = parse_head(raw) else {
         return Decision.Reply { status: "400 Bad Request", body: "{\"error\":\"incomplete request head\"}" }
     }
@@ -163,8 +450,11 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64) -> Decision {
     if is_get && is_path(raw, h, text_bytes("/health").view_of()) {
         let freed = if busy >= LANES4 { 0u64 } else { LANES4 - busy }
         let last_ms = last_step_ns.to_f64() / 1.0e6f64
+        // The one field that changed meaning: `loaded` means this process can read `text`, and `missing`
+        // means it cannot and will answer a text request with 501. Saying which is the point of the field.
+        let tokenizer = if tok is .Some(_) { "loaded" } else { "missing" }
         let s = std.text.with_capacity(256u64)
-        std.text.push(mut s, "{\"ok\":true,\"engine\":\"blood\",\"loop\":\"on\",\"tokenizer\":\"not applied\",\"lanes_busy\":")
+        std.text.push(mut s, "{\"ok\":true,\"engine\":\"blood\",\"loop\":\"on\",\"tokenizer\":\"${tokenizer}\",\"lanes_busy\":")
         std.text.push(mut s, "${busy}")
         std.text.push(mut s, ",\"lanes_free\":")
         std.text.push(mut s, "${freed}")
@@ -187,34 +477,102 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64) -> Decision {
             }
         }
         let body = raw[h.body_start..h.body_start + h.content_length]
-        let .Some(prompt) = json_u32_list(body, text_bytes("tokens").view_of()) else {
-            return Decision.Reply {
-                status: "400 Bad Request",
-                body: "{\"error\":\"send the tokens field as an array of ids; text prompts need the tokenizer\"}",
-            }
-        }
-        if prompt.len() == 0u64 {
-            return Decision.Reply { status: "400 Bad Request", body: "{\"error\":\"tokens is empty\"}" }
-        }
-        let want = json_u64(body, text_bytes("max_tokens").view_of()) ?? 16u64
-        // A prompt plus its completion has to fit one lane's positions: past KV_CONTEXT the lane would write
-        // where the cache does not reach, and a refusal is cheaper than a wrong answer at position 262145.
-        if prompt.len() + want > KV_CONTEXT {
-            return Decision.Reply {
-                status: "400 Bad Request",
-                body: "{\"error\":\"tokens plus max_tokens exceeds the KV context of ${KV_CONTEXT} positions\"}",
-            }
-        }
-        let temperature = json_f64(body, text_bytes("temperature").view_of()) ?? 0.0f64
-        let seed = json_u64(body, text_bytes("seed").view_of()) ?? 1u64
-        return Decision.Admit {
-            prompt: prompt,
-            want: want,
-            temperature: temperature.to_f32(),
-            seed: seed,
+        // A `tokens` key is looked for only to catch the request that sent both, so the search is the one
+        // that skips string contents: a prompt containing the bytes `"tokens":[1]` is not a second field.
+        let has_tokens = value_at4(body, text_bytes("tokens").view_of()) is .Some(_)
+        match text_field4(body) {
+            .Absent => {
+                // No `text` key: the token path, unchanged to the byte, because every benchmark speaks it.
+                if !has_tokens {
+                    return Decision.Reply {
+                        status: "400 Bad Request",
+                        body: "{\"error\":\"the request names no prompt: send a tokens array of ids, or a text string\"}",
+                    }
+                }
+                let .Some(prompt) = json_u32_list(body, text_bytes("tokens").view_of()) else {
+                    return Decision.Reply {
+                        status: "400 Bad Request",
+                        body: "{\"error\":\"tokens must be an array of ids\"}",
+                    }
+                }
+                if prompt.len() == 0u64 {
+                    return Decision.Reply { status: "400 Bad Request", body: "{\"error\":\"tokens is empty\"}" }
+                }
+                admit4(body, move prompt)
+            },
+            .NotString => {
+                // The key is there and its value is a number, an array, null: the client meant a prompt and
+                // this server cannot guess which bytes it meant.
+                Decision.Reply {
+                    status: "400 Bad Request",
+                    body: "{\"error\":\"text must be a JSON string\"}",
+                }
+            },
+            .BadValue => {
+                // A string, but not one JSON defines: an undefined escape, a `\u` that is not four hex
+                // digits, half a surrogate pair, or bytes that are not UTF-8 once the escapes are resolved.
+                // Encoding it anyway would send the model a prompt nobody wrote.
+                Decision.Reply {
+                    status: "400 Bad Request",
+                    body: "{\"error\":\"text is not readable JSON string content: an undefined escape, a lone surrogate, or bytes that are not UTF-8\"}",
+                }
+            },
+            .Got { value } => {
+                if has_tokens {
+                    // Both prompts and no rule for which wins. Refusing is the only answer that cannot be
+                    // wrong: picking one silently is how a benchmark measures the wrong prompt.
+                    return Decision.Reply {
+                        status: "400 Bad Request",
+                        body: "{\"error\":\"send text or tokens, not both: there is no rule for which prompt would win\"}",
+                    }
+                }
+                let .Some(t) = tok else {
+                    // The compressor's pack carried no `tokenizer/*`, so this process has no encoder. The
+                    // token path still works, so this is a refusal of this request, not of the server.
+                    return Decision.Reply {
+                        status: "501 Not Implemented",
+                        body: "{\"error\":\"this server started without a tokenizer, so it cannot read text: send a tokens array of ids\"}",
+                    }
+                }
+                let prompt = t.encode(value)
+                if prompt.len() == 0u64 {
+                    // The empty string, and only the empty string: every other byte has a stand-in id. A
+                    // lane opened on zero prompt tokens has nothing to condition its first token on, so it
+                    // would either refuse deeper in or spend a step producing nothing -- both worse than
+                    // saying so here.
+                    return Decision.Reply {
+                        status: "400 Bad Request",
+                        body: "{\"error\":\"text encodes to zero tokens: send at least one character, a single space is one id\"}",
+                    }
+                }
+                admit4(body, move prompt)
+            },
         }
     }
     Decision.Reply { status: "404 Not Found", body: "{\"error\":\"no such route\"}" }
+}
+
+/// The tail every admitted prompt shares, whichever way it was named: the knobs, the KV bound, and the lane
+/// request. Split out so the token path and the text path cannot drift apart on what they check.
+///
+/// A prompt plus its completion has to fit one lane's positions: past KV_CONTEXT the lane would write where
+/// the cache does not reach, and a refusal is cheaper than a wrong answer at position 262145.
+priv fn admit4(body: [u8], move prompt: Vec<u32>) -> Decision {
+    let want = json_u64(body, text_bytes("max_tokens").view_of()) ?? 16u64
+    if prompt.len() + want > KV_CONTEXT {
+        return Decision.Reply {
+            status: "400 Bad Request",
+            body: "{\"error\":\"prompt plus max_tokens exceeds the KV context of ${KV_CONTEXT} positions\"}",
+        }
+    }
+    let temperature = json_f64(body, text_bytes("temperature").view_of()) ?? 0.0f64
+    let seed = json_u64(body, text_bytes("seed").view_of()) ?? 1u64
+    Decision.Admit {
+        prompt: prompt,
+        want: want,
+        temperature: temperature.to_f32(),
+        seed: seed,
+    }
 }
 
 /// Writes one lane's completion and closes the connection that asked for it.
@@ -222,9 +580,9 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64) -> Decision {
 /// A write that fails means the client went away between the request and the answer. That is not
 /// recoverable information -- there is nobody left to tell -- so the lane retires either way and its cells
 /// are reused by the next request. The close is best-effort for the same reason.
-priv fn finish_lane(fd: i64, tokens: [u32], ms: f64, tok_per_s: f64) needs { net.Sys } {
+priv fn finish_lane(fd: i64, tokens: [u32], ms: f64, tok_per_s: f64, tok: Option<Tok>) needs { net.Sys } {
     let c = net.Conn { fd: fd }
-    let body = completion_json4(tokens, ms, tok_per_s)
+    let body = completion_json4(tokens, ms, tok_per_s, tok)
     let status = text_bytes("200 OK")
     let text = reply(status.view_of(), body)
     let bytes = text_bytes(text)
@@ -295,6 +653,25 @@ pub fn serve4(port: i32)
         let r7 = res_load_norms(mut r7, p, g)?
         let r7 = res_load_gates(mut r7, w)?
 
+        // The tokenizer, once, here, and not on a request: `tokens_load` re-opens this same pack, reads the
+        // 9.9 MB of `tokenizer/vocab.json` and `tokenizer/merges.txt`, and builds the hash of 439802 merges.
+        // That is 10 MB of I/O and one pass over it -- startup work, where a request would pay it while the
+        // other three lanes wait.
+        //
+        // A pack without `tokenizer/*` is not fatal. The token path every benchmark speaks needs no
+        // tokenizer, so a failure here is reported and the server answers text requests with 501 instead of
+        // refusing to serve at all: one missing section must not cost the engine its users.
+        let maybe_tok: Option<Tok> = try {
+            Option.Some(tokens_load(path)?)
+        } catch {
+            _ => Option.None,
+        }
+        if maybe_tok is .Some(_) {
+            std.sys.Stdio.write_out("  tokenizer loaded: a request may name its prompt as text\n")?
+        } else {
+            std.sys.Stdio.write_out("  no tokenizer in the pack: text prompts will be refused, tokens still work\n")?
+        }
+
         let l = net.listen(port, false, 8)?
         std.sys.Stdio.write_out("  serving four lanes on 127.0.0.1:${port}\n")?
 
@@ -327,7 +704,7 @@ pub fn serve4(port: i32)
                     // A peer that connected and left, or one that stalled past HEAD_MS. Nothing to answer.
                     net.close(got) catch { _ => () }
                 } else {
-                    match decide4(raw.view_of(), busy, last_step_ns) {
+                    match decide4(raw.view_of(), busy, last_step_ns, maybe_tok) {
                         .Reply { status, body } => {
                             let sbytes = text_bytes(status)
                             let text = reply(sbytes.view_of(), body)
@@ -384,7 +761,7 @@ pub fn serve4(port: i32)
                                 0.0f64
                             }
                             let ms = total_ns.to_f64() / 1.0e6f64
-                            finish_lane(fds[i], slots[i].out.view_of(), ms, tok_per_s)
+                            finish_lane(fds[i], slots[i].out.view_of(), ms, tok_per_s, maybe_tok)
                             std.sys.Stdio.write_out("  lane ${i}: ${out_len} tokens, ${ms} ms, ${tok_per_s} tok/s\n") catch { _ => () }
                             fds[i] = -1i64
                             started[i] = 0u64
@@ -402,4 +779,81 @@ pub fn serve4(port: i32)
         }
     }
     p.close()?
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+//
+// These need no pack, no card and no socket: `decide4` is a function of the request bytes, the lane count
+// and the tokenizer it is handed, and every refusal below is decided from the bytes alone. The tokenizer is
+// passed as `Option.None` here, which is exactly the state of a server whose pack had no `tokenizer/*`, so
+// these check the refusals that do not need 10 MB of vocab to reach.
+// ---------------------------------------------------------------------------
+
+/// A `POST /v1/completions` carrying `body`, with `Content-Length` counted rather than typed, so a test
+/// cannot pass on a length that no longer matches its body.
+priv fn completions_request(body: str) -> Vec<u8> {
+    let head = "POST /v1/completions HTTP/1.1\r\nHost: t\r\nContent-Length: ${std.text.len(body)}\r\n\r\n"
+    text_bytes(std.text.concat(head, body))
+}
+
+/// The value a `text` field decoded to, for the tests that care about the decoding and not the admission.
+priv fn text_value4(body: str) -> str {
+    let raw = text_bytes(body)
+    match text_field4(raw.view_of()) {
+        .Got { value } => value,
+        .Absent => "ABSENT",
+        .NotString => "NOT-A-STRING",
+        .BadValue => "BAD-VALUE",
+    }
+}
+
+test "a request that names no prompt is a 400, not a hang" {
+    let raw = completions_request("{\"max_tokens\":4}")
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { status, .. } => assert status == "400 Bad Request",
+        .Admit { .. } => assert false,
+    }
+}
+
+test "a request that names both prompts is a 400, and it is refused before the tokenizer is consulted" {
+    // No tokenizer is passed, so a 400 here also shows the both-prompts refusal comes first: the answer
+    // must not depend on whether this server happens to have an encoder.
+    let raw = completions_request("{\"tokens\":[1,2],\"text\":\"hi\"}")
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { status, .. } => assert status == "400 Bad Request",
+        .Admit { .. } => assert false,
+    }
+}
+
+test "text without a tokenizer is a 501 that names the token path, not a crash" {
+    let raw = completions_request("{\"text\":\"hi\"}")
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { status, .. } => assert status == "501 Not Implemented",
+        .Admit { .. } => assert false,
+    }
+}
+
+test "a text value holding a tokens field name is one field, not two" {
+    // The escaped quotes inside the prompt are the case a naive key scan gets wrong: it would find
+    // `"tokens":` inside the string and refuse a request that is fine.
+    assert text_value4("{\"text\":\"a \\\"tokens\\\": [1] b\"}") == "a \"tokens\": [1] b"
+    assert text_value4("{\"tokens\":[1],\"text\":\"ok\"}") == "ok"
+    assert text_value4("{\"max_tokens\":4}") == "ABSENT"
+    assert text_value4("{\"text\":5}") == "NOT-A-STRING"
+    assert text_value4("{\"text\":\"a\\qb\"}") == "BAD-VALUE"
+    assert text_value4("{\"text\":\"\\ud800\"}") == "BAD-VALUE"
+}
+
+test "unicode escapes decode, because a Python client sends them escaped" {
+    // `json.dumps` escapes non-ASCII by default, so `café A` arrives as the escapes below. A decoder
+    // without `\u` would refuse text that a client considered plain.
+    assert text_value4("{\"text\":\"caf\\u00e9 \\u0041\"}") == "caf\u{00e9} A"
+    // An astral character is written as a surrogate pair, and half a pair is not text.
+    assert text_value4("{\"text\":\"\\ud83d\\ude00\"}") == "\u{1f600}"
+}
+
+test "the text in a completion body is escaped, so the body stays parseable" {
+    assert json_escape4("a\"b\n") == "a\\\"b\\n"
+    assert json_escape4("plain") == "plain"
 }
