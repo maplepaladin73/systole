@@ -78,7 +78,15 @@ pub enum Decision {
     /// A reply the caller can write as it stands: a route, a refusal, or the 503 for a full server.
     Reply { status: str, body: str }
     /// A lane to open, and the knobs the request set.
-    Admit { prompt: Vec<u32>, want: u64, temperature: f32, seed: u64, stream: bool }
+    Admit {
+        prompt: Vec<u32>,
+        want: u64,
+        temperature: f32,
+        seed: u64,
+        stream: bool,
+        top_k: u64,
+        top_p: f32,
+    }
 }
 
 /// The width of the batch: four lanes is the width the four-lane forward has.
@@ -656,12 +664,21 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>) -> Decision {
     let stream = json_true4(body, text_bytes("stream").view_of())
     let temperature = json_f64(body, text_bytes("temperature").view_of()) ?? 0.0f64
     let seed = json_u64(body, text_bytes("seed").view_of()) ?? 1u64
+    // Truncation is opt-in: a request that names neither is sampled exactly as it was before the knobs
+    // existed, so every benchmark in this repository keeps the numbers it was measured with. A `top_p`
+    // outside (0, 1] is read as one, because a client that sends 0 means no truncation and one that sends
+    // 100 means a percentage it forgot to divide.
+    let top_k = json_u64(body, text_bytes("top_k").view_of()) ?? 0u64
+    let told_p = json_f64(body, text_bytes("top_p").view_of()) ?? 1.0f64
+    let top_p = if told_p > 0.0f64 && told_p <= 1.0f64 { told_p.to_f32() } else { 1.0f32 }
     Decision.Admit {
         prompt: prompt,
         want: want,
         temperature: temperature.to_f32(),
         seed: seed,
         stream: stream,
+        top_k: top_k,
+        top_p: top_p,
     }
 }
 
@@ -972,9 +989,9 @@ pub fn serve4(port: i32)
                             net.write_all(got, out.view_of()) catch { _ => () }
                             net.close(got) catch { _ => () }
                         },
-                        .Admit { prompt, want, temperature, seed, stream } => {
+                        .Admit { prompt, want, temperature, seed, stream, top_k, top_p } => {
                             let at = free_lane(slots.view_of())
-                            slots[at] = slot_open(prompt.view_of(), want, temperature, seed)
+                            slots[at] = slot_open_p(prompt.view_of(), want, temperature, seed, top_k, top_p)
                             // Stamped with the last completed step, so a new request joins the back of the
                             // queue and cannot open the rate gate for itself.
                             pace = pace_open(pace_admit(pace, at), duty)
@@ -1183,6 +1200,36 @@ test "a tokens request is admitted, not answered 404" {
             assert temperature == 0.0f32
             assert seed == 1u64
         }
+    }
+}
+
+test "top_p and top_k reach the lane, and an absurd top_p is read as no truncation" {
+    // What a chat client sends when it wants nucleus sampling, and the numbers it must arrive as.
+    let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"temperature\":0.7,\"top_p\":0.9,\"top_k\":40}")
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { status, .. } => {
+            assert status == "200 OK"
+            assert status == "a request that names top_p and top_k must be admitted"
+        }
+        .Admit { top_k, top_p, .. } => {
+            assert top_k == 40u64
+            assert top_p == 0.9f32
+        }
+    }
+    // Absent: the untruncated draw, which is what every measurement in this repository ran at.
+    let plain = completions_request("{\"tokens\":[1,2],\"max_tokens\":2}")
+    match decide4(plain.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { .. } => assert false,
+        .Admit { top_k, top_p, .. } => {
+            assert top_k == 0u64
+            assert top_p == 1.0f32
+        }
+    }
+    // A client that sends a percentage, and one that sends zero: both mean no truncation, not an empty set.
+    let wide = completions_request("{\"tokens\":[1,2],\"top_p\":100}")
+    match decide4(wide.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { .. } => assert false,
+        .Admit { top_p, .. } => assert top_p == 1.0f32,
     }
 }
 

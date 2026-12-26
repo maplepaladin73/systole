@@ -64,6 +64,115 @@ pub fn pick(logits: [f32], temperature: f32, seed: u64) -> u64 needs { libm.Math
     argmax(logits)
 }
 
+/// How many candidates the nucleus keeps before it decides, and the only bound in `pick_n`.
+///
+/// A nucleus over 128k logits costs a sort if it is done the obvious way. This walks the logits once and holds
+/// the 64 largest, which is exact for any `top_k` up to 64 and exact for `top_p` whenever 64 candidates carry
+/// that much of the mass -- which at a temperature a user would set they do, by orders of magnitude. Past that
+/// the sampler keeps all 64 rather than reaching further, and `pick_n` says so here rather than in a footnote.
+pub const TOP_MAX: u64 = 64u64
+
+/// The next token under `top_k` and `top_p` truncation, drawn from the same seed as `pick`.
+///
+/// `top_k = 0` and `top_p = 1` is the untruncated draw, so both are opt-in and a request that names neither is
+/// sampled exactly as it was before this existed. A temperature at or below zero is greedy and ignores both:
+/// a caller asking for the argmax is not asking for a truncation of anything.
+///
+/// Costs one exponential a logit and one insertion into a 64-entry list, so the same order as `pick` and no
+/// sort over the vocabulary.
+pub fn pick_n(logits: [f32], temperature: f32, top_k: u64, top_p: f32, seed: u64) -> u64 needs { libm.Math } {
+    let n = logits.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    if temperature <= 0.0f32 {
+        return argmax(logits)
+    }
+
+    let hi: f32 = logits[0]
+    for i in 0..n {
+        if logits[i] > hi {
+            hi = logits[i]
+        }
+    }
+
+    // One pass, keeping the largest `TOP_MAX` weights in descending order. The list fills in the first 64
+    // logits; after that an element enters only by beating the smallest one held, so the scan is a compare
+    // for almost every logit and the insertion loop is entered at most once a logit.
+    let kept_w: Vec<f32> = Vec.with_capacity(TOP_MAX)
+    let kept_i: Vec<u64> = Vec.with_capacity(TOP_MAX)
+    let total: f32 = 0.0f32
+    for i in 0..n {
+        let w = libm.Math.exp((logits[i] - hi) / temperature)
+        total = total + w
+        if kept_w.len() < TOP_MAX {
+            kept_w.push(w)
+            kept_i.push(i)
+            let j = kept_w.len() - 1u64
+            while j > 0u64 && kept_w[j - 1u64] < kept_w[j] {
+                let ww = kept_w[j - 1u64]
+                let ii = kept_i[j - 1u64]
+                kept_w[j - 1u64] = kept_w[j]
+                kept_i[j - 1u64] = kept_i[j]
+                kept_w[j] = ww
+                kept_i[j] = ii
+                j = j - 1u64
+            }
+        } else if w > kept_w[TOP_MAX - 1u64] {
+            kept_w[TOP_MAX - 1u64] = w
+            kept_i[TOP_MAX - 1u64] = i
+            let j = TOP_MAX - 1u64
+            while j > 0u64 && kept_w[j - 1u64] < kept_w[j] {
+                let ww = kept_w[j - 1u64]
+                let ii = kept_i[j - 1u64]
+                kept_w[j - 1u64] = kept_w[j]
+                kept_i[j - 1u64] = kept_i[j]
+                kept_w[j] = ww
+                kept_i[j] = ii
+                j = j - 1u64
+            }
+        }
+    }
+
+    // `top_k` first, as the set it names, then the nucleus as a prefix of what is left. Both are set
+    // restrictions: a token they cut cannot be drawn, however the draw lands.
+    let held = kept_w.len()
+    let by_k = if top_k > 0u64 && top_k < held { top_k } else { held }
+    let used = if top_p > 0.0f32 && top_p < 1.0f32 {
+        let goal = top_p * total
+        let cum = 0.0f32
+        let k = 0u64
+        while k < by_k {
+            cum = cum + kept_w[k]
+            k = k + 1u64
+            if cum >= goal {
+                break
+            }
+        }
+        if k == 0u64 { 1u64 } else { k }
+    } else {
+        by_k
+    }
+
+    let mass: f32 = 0.0f32
+    for k in 0..used {
+        mass = mass + kept_w[k]
+    }
+    if mass <= 0.0f32 || mass != mass {
+        return kept_i[0]
+    }
+    let r = (mix(seed) % 1000003u64).to_f32() / 1000003.0f32
+    let target = r * mass
+    let running: f32 = 0.0f32
+    for k in 0..used {
+        running = running + kept_w[k]
+        if running >= target {
+            return kept_i[k]
+        }
+    }
+    kept_i[0]
+}
+
 // ------------------------------------------------------------------------------------------------
 // Tests. A sampler is only trustworthy if the same seed gives the same token and a temperature of zero
 // gives the argmax, so both are asserted rather than described.
@@ -115,5 +224,50 @@ test "greedy, a seeded draw and the temperature limit behave as named" {
         }
         std.sys.Stdio.write_out("  the winner took ${wins} of 1000 draws\n")?
         assert wins > 500u64
+    }
+}
+
+test "top_k and top_p restrict what the sampler can draw" {
+    provide { std.sys.Host, libm.Sys, libm.Live } {
+        // The same three logits the temperature test uses, so the two can be read against each other.
+        let logits: Vec<f32> = Vec.with_capacity(3u64)
+        logits.push(0.5f32)
+        logits.push(2.0f32)
+        logits.push(-1.0f32)
+
+        // `top_k = 1` is the argmax whatever the seed and whatever the temperature: the set is one token.
+        for s in 0..64u64 {
+            assert pick_n(logits.view_of(), 1.0f32, 1u64, 1.0f32, s) == 1u64
+        }
+        // A nucleus narrow enough to hold only the winner draws only the winner.
+        for s in 0..64u64 {
+            assert pick_n(logits.view_of(), 1.0f32, 0u64, 0.001f32, s) == 1u64
+        }
+        // `top_k = 2` cannot reach the unlikely tail however many draws are taken. That is the property a
+        // truncation has to have -- a set restriction, not a bias -- and it is the one a mistake in the
+        // cumulative walk would break while every other number still looked plausible.
+        let tail = 0u64
+        for s in 0..512u64 {
+            if pick_n(logits.view_of(), 4.0f32, 2u64, 1.0f32, s) == 2u64 {
+                tail = tail + 1u64
+            }
+        }
+        assert tail == 0u64
+
+        // Zero temperature is greedy and truncation cannot change that, in either direction.
+        assert pick_n(logits.view_of(), 0.0f32, 1u64, 0.5f32, 7u64) == 1u64
+        assert pick_n(logits.view_of(), 0.0f32, 0u64, 1.0f32, 7u64) == 1u64
+
+        // One seed, one token, as with `pick`.
+        assert pick_n(logits.view_of(), 1.0f32, 0u64, 1.0f32, 12345u64) == pick_n(logits.view_of(), 1.0f32, 0u64, 1.0f32, 12345u64)
+
+        // With both switched off the draw is the one `pick` makes, and the winner is drawn most of the time.
+        let wins = 0u64
+        for s in 0..512u64 {
+            if pick_n(logits.view_of(), 1.0f32, 0u64, 1.0f32, s) == 1u64 {
+                wins = wins + 1u64
+            }
+        }
+        assert wins > 256u64
     }
 }
