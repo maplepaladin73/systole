@@ -2577,24 +2577,44 @@ pub fn layer_res8(
     cuda.Gpu.res_copy(r5.kvbuf, KV_ROWS, r5.qg, 2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
     cuda.Gpu.res_copy(r6.kvbuf, KV_ROWS, r6.qg, 2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
     cuda.Gpu.res_copy(r7.kvbuf, KV_ROWS, r7.qg, 2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
-    // Cell j is written before position j attends, in position order: the ring a window layer reads
-    // must not hold a position this one is not allowed to see.
-    kv_put_dev(kv, lane, l, pos0, r0.kvbuf)?
-    kv_attend_dev(kv, lane, l, r0.q, r0.attn, pos0 + 1u64)?
-    kv_put_dev(kv, lane, l, pos0 + 1u64, r1.kvbuf)?
-    kv_attend_dev(kv, lane, l, r1.q, r1.attn, pos0 + 1u64 + 1u64)?
-    kv_put_dev(kv, lane, l, pos0 + 2u64, r2.kvbuf)?
-    kv_attend_dev(kv, lane, l, r2.q, r2.attn, pos0 + 2u64 + 1u64)?
-    kv_put_dev(kv, lane, l, pos0 + 3u64, r3.kvbuf)?
-    kv_attend_dev(kv, lane, l, r3.q, r3.attn, pos0 + 3u64 + 1u64)?
-    kv_put_dev(kv, lane, l, pos0 + 4u64, r4.kvbuf)?
-    kv_attend_dev(kv, lane, l, r4.q, r4.attn, pos0 + 4u64 + 1u64)?
-    kv_put_dev(kv, lane, l, pos0 + 5u64, r5.kvbuf)?
-    kv_attend_dev(kv, lane, l, r5.q, r5.attn, pos0 + 5u64 + 1u64)?
-    kv_put_dev(kv, lane, l, pos0 + 6u64, r6.kvbuf)?
-    kv_attend_dev(kv, lane, l, r6.q, r6.attn, pos0 + 6u64 + 1u64)?
-    kv_put_dev(kv, lane, l, pos0 + 7u64, r7.kvbuf)?
-    kv_attend_dev(kv, lane, l, r7.q, r7.attn, pos0 + 7u64 + 1u64)?
+    // The eight cells first, in position order, then one attention launch over their eight query
+    // rows: the sixteen launches a layer made become nine. Where a windowed layer's ring has already
+    // wrapped that is not the same computation -- position 0's window is then the whole ring, so the
+    // seven positions written after it land in the slots its seven oldest keys occupy -- so there
+    // the write and the read stay interleaved, a position at a time, and `kv_batch_ok` is what
+    // decides. section 8.6 of PERFORMANCE.md measures both and says why the ring forbids the other.
+    if kv_batch_ok(kv, lane, l, pos0, PREFILL_K)? {
+        kv_put_dev(kv, lane, l, pos0, r0.kvbuf)?
+        kv_put_dev(kv, lane, l, pos0 + 1u64, r1.kvbuf)?
+        kv_put_dev(kv, lane, l, pos0 + 2u64, r2.kvbuf)?
+        kv_put_dev(kv, lane, l, pos0 + 3u64, r3.kvbuf)?
+        kv_put_dev(kv, lane, l, pos0 + 4u64, r4.kvbuf)?
+        kv_put_dev(kv, lane, l, pos0 + 5u64, r5.kvbuf)?
+        kv_put_dev(kv, lane, l, pos0 + 6u64, r6.kvbuf)?
+        kv_put_dev(kv, lane, l, pos0 + 7u64, r7.kvbuf)?
+        kv_attend_dev8(kv, lane, l, r0.q, r1.q, r2.q, r3.q, r4.q, r5.q, r6.q, r7.q,
+            r0.attn, r1.attn, r2.attn, r3.attn, r4.attn, r5.attn, r6.attn, r7.attn,
+            pos0 + 1u64)?
+    } else {
+        // Cell j is written before position j attends, in position order: the ring a window layer
+        // reads must not hold a position this one is not allowed to see.
+        kv_put_dev(kv, lane, l, pos0, r0.kvbuf)?
+        kv_attend_dev(kv, lane, l, r0.q, r0.attn, pos0 + 1u64)?
+        kv_put_dev(kv, lane, l, pos0 + 1u64, r1.kvbuf)?
+        kv_attend_dev(kv, lane, l, r1.q, r1.attn, pos0 + 1u64 + 1u64)?
+        kv_put_dev(kv, lane, l, pos0 + 2u64, r2.kvbuf)?
+        kv_attend_dev(kv, lane, l, r2.q, r2.attn, pos0 + 2u64 + 1u64)?
+        kv_put_dev(kv, lane, l, pos0 + 3u64, r3.kvbuf)?
+        kv_attend_dev(kv, lane, l, r3.q, r3.attn, pos0 + 3u64 + 1u64)?
+        kv_put_dev(kv, lane, l, pos0 + 4u64, r4.kvbuf)?
+        kv_attend_dev(kv, lane, l, r4.q, r4.attn, pos0 + 4u64 + 1u64)?
+        kv_put_dev(kv, lane, l, pos0 + 5u64, r5.kvbuf)?
+        kv_attend_dev(kv, lane, l, r5.q, r5.attn, pos0 + 5u64 + 1u64)?
+        kv_put_dev(kv, lane, l, pos0 + 6u64, r6.kvbuf)?
+        kv_attend_dev(kv, lane, l, r6.q, r6.attn, pos0 + 6u64 + 1u64)?
+        kv_put_dev(kv, lane, l, pos0 + 7u64, r7.kvbuf)?
+        kv_attend_dev(kv, lane, l, r7.q, r7.attn, pos0 + 7u64 + 1u64)?
+    }
 
     // the per-channel gate on the attention output, then the output projection for all eight
     cuda.Gpu.res_gate(r0.attn, r0.qg, Q_ROWS, Q_ROWS)?

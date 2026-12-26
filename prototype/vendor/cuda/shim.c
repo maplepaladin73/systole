@@ -1047,18 +1047,33 @@ static const char * BI_KERNEL_SRC =
     "extern \"C\" __global__ __launch_bounds__(512) void kv_attn_partial(\n"
     "    const signed char * __restrict__ cells,\n"
     "                                           const float * __restrict__ scales,\n"
-    "                                           const float * __restrict__ q,\n"
+    "                                           const float * __restrict__ q0,\n"
+    "                                           const float * __restrict__ q1,\n"
+    "                                           const float * __restrict__ q2,\n"
+    "                                           const float * __restrict__ q3,\n"
+    "                                           const float * __restrict__ q4,\n"
+    "                                           const float * __restrict__ q5,\n"
+    "                                           const float * __restrict__ q6,\n"
+    "                                           const float * __restrict__ q7,\n"
     "                                           float * __restrict__ part,\n"
     "                                           long long npos, long long cap, long long groups,\n"
-    "                                           long long windowed) {\n"
+    "                                           long long windowed, long long nbatch) {\n"
     "  // 512 threads: sc has exactly sixteen rows, one a warp, and a narrower block would leave eight\n"
     "  // of the sixteen query heads with no partial at all, which the combine would then fold as zeros.\n"
     "  if (blockDim.x != 512) return;\n"
+    "  // A third grid dimension over the positions of one prefill batch: block `b` answers position\n"
+    "  // `npos + b - 1` from its own query row, and the batch is the fastest dimension so the blocks\n"
+    "  // of eight consecutive positions are dispatched together and meet in the cache.\n"
+    "  const int b = blockIdx.x;\n"
     "  const int warp = threadIdx.x >> 5;\n"
     "  const int lane = threadIdx.x & 31;\n"
-    "  const int grp = blockIdx.x;\n"
-    "  const int kvh = blockIdx.y;\n"
+    "  const int grp = blockIdx.y;\n"
+    "  const int kvh = blockIdx.z;\n"
     "  const int qh = kvh * KVC_QPERKV + warp;\n"
+    "  const float * q = (b == 0) ? q0 : (b == 1) ? q1 : (b == 2) ? q2 : (b == 3) ? q3\n"
+    "                     : (b == 4) ? q4 : (b == 5) ? q5 : (b == 6) ? q6 : q7;\n"
+    "  // One position a block, so a batch of one is the single-position call unchanged.\n"
+    "  npos += (long long) b;\n"
     "  const int qbase = lane * 4;\n"
     "\n"
     "  // A windowed layer only reads the last `cap` positions, oldest first around its ring.\n"
@@ -1156,7 +1171,7 @@ static const char * BI_KERNEL_SRC =
     "    (void) keep;\n"
     "  }\n"
     "\n"
-    "  float * out = part + ((long long) qh * groups + grp) * (KVC_DIM + 2);\n"
+    "  float * out = part + (((long long) b * 32 + qh) * groups + grp) * (KVC_DIM + 2);\n"
     "  if (lane == 0) {\n"
     "    out[0] = m;\n"
     "    out[1] = l;\n"
@@ -1169,15 +1184,24 @@ static const char * BI_KERNEL_SRC =
     "\n"
     "// Folds the group partials of one query head: the largest max wins, every group's denominator and\n"
     "// sums are rescaled by its distance from it, and the sums are divided by the total.\n"
-    "extern \"C\" __global__ void kv_attn_combine(const float * __restrict__ part, float * __restrict__ out,\n"
-    "                                           long long groups) {\n"
-    "  const int b = blockIdx.x;\n"
+    "extern \"C\" __global__ void kv_attn_combine(const float * __restrict__ part,\n"
+    "                                           float * __restrict__ o0, float * __restrict__ o1,\n"
+    "                                           float * __restrict__ o2, float * __restrict__ o3,\n"
+    "                                           float * __restrict__ o4, float * __restrict__ o5,\n"
+    "                                           float * __restrict__ o6, float * __restrict__ o7,\n"
+    "                                           long long groups, long long nbatch) {\n"
+    "  // Thirty-two blocks a position, so block `b * 32 + h` folds head `h` of position `b` and a\n"
+    "  // batch of one is the thirty-two-block launch it always was.\n"
+    "  const int b = blockIdx.x >> 5;\n"
+    "  const int h = blockIdx.x & 31;\n"
+    "  float * out = (b == 0) ? o0 : (b == 1) ? o1 : (b == 2) ? o2 : (b == 3) ? o3\n"
+    "                : (b == 4) ? o4 : (b == 5) ? o5 : (b == 6) ? o6 : o7;\n"
     "  const int d = threadIdx.x;\n"
     "  float m = -1.0e30f;\n"
     "  float l = 0.0f;\n"
     "  float a = 0.0f;\n"
     "  for (long long g = 0; g < groups; ++g) {\n"
-    "    const float * pg = part + (b * groups + g) * (KVC_DIM + 2);\n"
+    "    const float * pg = part + (((long long) b * 32 + h) * groups + g) * (KVC_DIM + 2);\n"
     "    const float mg = pg[0];\n"
     "    const float lg = pg[1];\n"
     "    if (lg <= 0.0f) continue;\n"
@@ -1188,7 +1212,7 @@ static const char * BI_KERNEL_SRC =
     "    a = a * c1 + pg[2 + d] * c2;\n"
     "    m = mn;\n"
     "  }\n"
-    "  out[b * KVC_DIM + d] = (l == 0.0f) ? 0.0f : (a / l);\n"
+    "  out[h * KVC_DIM + d] = (l == 0.0f) ? 0.0f : (a / l);\n"
     "}\n"
 
     "// Four lanes at once: the same weights, four activation vectors, so one pass over 17.1 GB of codes\n"
@@ -2188,6 +2212,11 @@ int32_t bi_dequant_q8_0(int64_t dst, int64_t dst_block, int64_t src, int64_t src
 // many blocks, one a KV head, so the number is not a literal at the launch site.
 #define BI_KV_HEADS 2
 
+// Positions one attention launch covers, matching the prefill batch the resident path hands it. A
+// kernel takes this many query pointers whether or not the batch uses them, so the number is the
+// width of the attention entry point rather than a tuning knob.
+#define BI_KV_BATCH 8
+
 // The most blocks a launch asks for. Beyond it the launcher loops, one launch a chunk, so a tensor taller
 // than the cap is fully covered; the value is a driver-limit guard, not a tuning knob.
 #define MAX_GRID 2048u
@@ -2868,20 +2897,25 @@ int32_t bi_kv_put(int64_t cells, int64_t scales, int64_t kv, int64_t pos, int64_
     return 0;
 }
 
-// Attention over `npos` positions of a lane's layer: `q` is 32 heads of 128, `out` the same shape,
-// and `part` is the scratch the group partials go through, `32 * groups * 130` floats.
-int32_t bi_kv_attn(int64_t cells, int64_t scales, int64_t q, int64_t part, int64_t out,
-                   int64_t npos, int64_t cap, int64_t groups, int64_t windowed) {
+// One attention launch over `nbatch` consecutive positions of a lane's layer: `qs[b]` is position
+// `npos + b - 1`'s 32 heads of 128, `outs[b]` the same shape back, and `part` is the scratch the
+// group partials go through, `nbatch * 32 * groups * 130` floats -- one partial block a position,
+// so the fold of a position's groups is the fold it always was.
+//
+// The grid is (position, group, KV head): the batch is the fastest dimension because blocks are
+// dispatched in that order, so the blocks answering eight consecutive positions of one group land
+// on the card together and read that group's cells once between them instead of once each.
+static int32_t bi_kv_attn_launch(const int64_t * qs, const int64_t * outs, int64_t nbatch,
+                                 int64_t cells, int64_t scales, int64_t part, int64_t npos,
+                                 int64_t cap, int64_t groups, int64_t windowed) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) {
         return ready;
     }
     bi_slot * s_cells = resolve(cells);
     bi_slot * s_scales = resolve(scales);
-    bi_slot * s_q = resolve(q);
     bi_slot * s_part = resolve(part);
-    bi_slot * s_out = resolve(out);
-    if (s_cells == 0 || s_scales == 0 || s_q == 0 || s_part == 0 || s_out == 0) {
+    if (s_cells == 0 || s_scales == 0 || s_part == 0) {
         return BI_ERR_UNKNOWN_HANDLE;
     }
     // A windowed layer reads only the newest `cap` positions, so `npos` may run past `cap`; a global
@@ -2890,13 +2924,23 @@ int32_t bi_kv_attn(int64_t cells, int64_t scales, int64_t q, int64_t part, int64
     if (npos < 0 || cap <= 0 || groups <= 0 || groups > 4096) {
         return BI_ERR_SIZE_MISMATCH;
     }
-    if (windowed == 0 && npos > cap) {
+    if (nbatch < 1 || nbatch > BI_KV_BATCH) {
         return BI_ERR_SIZE_MISMATCH;
     }
-    if (s_q->bytes < 32 * 128 * 4 || s_out->bytes < 32 * 128 * 4) {
+    if (windowed == 0 && npos + nbatch - 1 > cap) {
         return BI_ERR_SIZE_MISMATCH;
     }
-    if (s_part->bytes < (bi_size_t) (32 * groups * 130 * 4)) {
+    for (int64_t b = 0; b < nbatch; b++) {
+        bi_slot * s_q = resolve(qs[b]);
+        bi_slot * s_out = resolve(outs[b]);
+        if (s_q == 0 || s_out == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+        if (s_q->bytes < 32 * 128 * 4 || s_out->bytes < 32 * 128 * 4) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+    }
+    if (s_part->bytes < (bi_size_t) (nbatch * 32 * groups * 130 * 4)) {
         return BI_ERR_SIZE_MISMATCH;
     }
     if (s_cells->bytes < (bi_size_t) (cap * 512) || s_scales->bytes < (bi_size_t) (cap * 16)) {
@@ -2908,21 +2952,61 @@ int32_t bi_kv_attn(int64_t cells, int64_t scales, int64_t q, int64_t part, int64
     }
     int64_t cells_addr = s_cells->address;
     int64_t scales_addr = s_scales->address;
-    int64_t q_addr = s_q->address;
     int64_t part_addr = s_part->address;
-    int64_t out_addr = s_out->address;
-    void * pargs[] = {&cells_addr, &scales_addr, &q_addr, &part_addr, &npos, &cap, &groups, &windowed};
-    int rc = launch(g_kernel_kv_partial, (unsigned) groups, BI_KV_HEADS, 1, 512, 1, 1, 0,
-                    (void *) stream(), pargs, 0);
+    // A kernel takes all eight pointers whatever the batch, so the unused ones repeat position 0's:
+    // the launch signature is the same one, and the kernel never reads a position past `nbatch`.
+    int64_t q_addr[BI_KV_BATCH];
+    int64_t out_addr[BI_KV_BATCH];
+    for (int64_t b = 0; b < BI_KV_BATCH; b++) {
+        int64_t use = (b < nbatch) ? b : 0;
+        q_addr[b] = resolve(qs[use])->address;
+        out_addr[b] = resolve(outs[use])->address;
+    }
+    void * pargs[] = {&cells_addr, &scales_addr,
+                      &q_addr[0], &q_addr[1], &q_addr[2], &q_addr[3],
+                      &q_addr[4], &q_addr[5], &q_addr[6], &q_addr[7],
+                      &part_addr, &npos, &cap, &groups, &windowed, &nbatch};
+    int rc = launch(g_kernel_kv_partial, (unsigned) nbatch, (unsigned) groups, BI_KV_HEADS, 512,
+                    1, 1, 0, (void *) stream(), pargs, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }
-    void * cargs[] = {&part_addr, &out_addr, &groups};
-    rc = launch(g_kernel_kv_combine, 32, 1, 1, 128, 1, 1, 0, (void *) stream(), cargs, 0);
+    void * cargs[] = {&part_addr,
+                      &out_addr[0], &out_addr[1], &out_addr[2], &out_addr[3],
+                      &out_addr[4], &out_addr[5], &out_addr[6], &out_addr[7],
+                      &groups, &nbatch};
+    rc = launch(g_kernel_kv_combine, (unsigned) (32 * nbatch), 1, 1, 128, 1, 1, 0,
+                (void *) stream(), cargs, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }
     return 0;
+}
+
+// Attention over `npos` positions of a lane's layer, one position.
+int32_t bi_kv_attn(int64_t cells, int64_t scales, int64_t q, int64_t part, int64_t out,
+                   int64_t npos, int64_t cap, int64_t groups, int64_t windowed) {
+    int64_t qs[BI_KV_BATCH];
+    int64_t outs[BI_KV_BATCH];
+    for (int b = 0; b < (int) BI_KV_BATCH; b++) {
+        qs[b] = q;
+        outs[b] = out;
+    }
+    return bi_kv_attn_launch(qs, outs, 1, cells, scales, part, npos, cap, groups, windowed);
+}
+
+// The same, over eight consecutive positions of one prefill batch: `npos` is the first position's
+// count, so position `b` attends `npos + b` and its partial lands in block `b`.
+int32_t bi_kv_attn_batch(int64_t cells, int64_t scales,
+                         int64_t q0, int64_t q1, int64_t q2, int64_t q3,
+                         int64_t q4, int64_t q5, int64_t q6, int64_t q7, int64_t part,
+                         int64_t o0, int64_t o1, int64_t o2, int64_t o3,
+                         int64_t o4, int64_t o5, int64_t o6, int64_t o7,
+                         int64_t npos, int64_t nbatch, int64_t cap, int64_t groups,
+                         int64_t windowed) {
+    int64_t qs[BI_KV_BATCH] = {q0, q1, q2, q3, q4, q5, q6, q7};
+    int64_t outs[BI_KV_BATCH] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    return bi_kv_attn_launch(qs, outs, nbatch, cells, scales, part, npos, cap, groups, windowed);
 }
 
 // Four lanes through one pass: `x` is `cols * 4` floats interleaved by lane, `y` is `rows * 4`.

@@ -52,8 +52,12 @@ pub struct KvScratch {
     pub q: cuda.Buffer
     /// The same shape coming back.
     pub out: cuda.Buffer
-    /// The group partials, `32 * groups * 130` floats.
+    /// The group partials of one position, `32 * groups * 130` floats.
     pub part: cuda.Buffer
+    /// The group partials of one prefill batch: the same block `PREFILL_K` times, a position each, so
+    /// eight positions fold through one launch. Separate from `part` rather than wider, because a
+    /// single-position pass then still pays for one position's partials and not for eight.
+    pub part8: cuda.Buffer
     /// One position's keys and values, 512 floats, going up.
     pub kv: cuda.Buffer
 }
@@ -146,6 +150,7 @@ pub fn kv_new_ranged_split(
             q: cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
             out: cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
             part: cuda.Gpu.alloc(32u64 * gmax * 130u64 * 4u64)?,
+            part8: cuda.Gpu.alloc(PREFILL_K * 32u64 * gmax * 130u64 * 4u64)?,
             kv: cuda.Gpu.alloc(512u64 * 4u64)?,
         }
         let layers: Vec<KvLayer> = Vec.with_capacity(N_LAYER)
@@ -377,6 +382,7 @@ pub fn kv_free(c: KvCache) -> () needs { cuda.Gpu } {
         let _ = cuda.Gpu.release(c.lanes[lane].scratch.q) catch { _ => () }
         let _ = cuda.Gpu.release(c.lanes[lane].scratch.out) catch { _ => () }
         let _ = cuda.Gpu.release(c.lanes[lane].scratch.part) catch { _ => () }
+        let _ = cuda.Gpu.release(c.lanes[lane].scratch.part8) catch { _ => () }
         let _ = cuda.Gpu.release(c.lanes[lane].scratch.kv) catch { _ => () }
     }
 }
@@ -417,6 +423,63 @@ fn kv_span_groups(allocated: u64, span: u64) -> u64 {
         else if span <= 12288u64 { 129u64 }
         else { allocated }
     if table < allocated { table } else { allocated }
+}
+
+/// Whether one attention launch can answer the `n` consecutive positions starting at `pos0`, or
+/// whether the writes and the reads have to stay interleaved a position at a time.
+///
+/// Two things decide it, and the second is the one that is not obvious. The split is chosen from
+/// the live span (`kv_span_groups`), so a batch that straddles a boundary in that table would need a
+/// different group count a position and cannot be one launch. And a windowed layer's ring holds
+/// exactly its window: once the batch is past the ring, position j's window is the *whole* ring, so
+/// the seven positions written after it land in the slots its seven oldest keys occupy. Position j
+/// then attends seven positions it must not see and misses seven it must, which is a different
+/// model, not a rounding. Past the ring a windowed layer therefore keeps the interleaved order,
+/// which is what `layer_res8` did before there was a batch at all.
+pub fn kv_batch_ok(c: KvCache, lane: u64, layer: u64, pos0: u64, n: u64) -> bool
+    fails { KvError } {
+    let l = kv_layer_at(c, lane, layer)?
+    if l.windowed && pos0 + n > l.cap {
+        return false
+    }
+    let first = kv_span_groups(l.groups, if pos0 + 1u64 < l.cap { pos0 + 1u64 } else { l.cap })
+    let last = kv_span_groups(l.groups, if pos0 + n < l.cap { pos0 + n } else { l.cap })
+    first == last
+}
+
+/// Attention over eight consecutive positions of one layer in one launch, the query and the answer
+/// both on the card: position `j` attends `npos0 + j` positions and its weighted values land in
+/// `o{j}`, `N_HEAD` heads of `HEAD_DIM`.
+pub fn kv_attend_dev8(
+    c: KvCache,
+    lane: u64,
+    layer: u64,
+    q0: cuda.Buffer,
+    q1: cuda.Buffer,
+    q2: cuda.Buffer,
+    q3: cuda.Buffer,
+    q4: cuda.Buffer,
+    q5: cuda.Buffer,
+    q6: cuda.Buffer,
+    q7: cuda.Buffer,
+    o0: cuda.Buffer,
+    o1: cuda.Buffer,
+    o2: cuda.Buffer,
+    o3: cuda.Buffer,
+    o4: cuda.Buffer,
+    o5: cuda.Buffer,
+    o6: cuda.Buffer,
+    o7: cuda.Buffer,
+    npos0: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l = kv_layer_at(c, lane, layer)?
+    // `kv_batch_ok` has already refused a batch whose spans split into different counts, so the
+    // first position's count serves all eight.
+    let span = if npos0 < l.cap { npos0 } else { l.cap }
+    let groups = kv_span_groups(l.groups, span)
+    cuda.Gpu.kv_attn_batch(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
+        c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
+        npos0, PREFILL_K, l.cap, groups, l.windowed)?
 }
 
 /// Attention over `npos` positions of one layer with the query and the answer both on the card: the weighted
@@ -1107,8 +1170,9 @@ test "S1b: a zero-lane cache allocates no scratch and refuses lane zero" {
     }
 }
 
-/// One lane's scratch is four live, distinct buffers of exactly the formula sizes, and a present
-/// layer serves through them: the write uses `kv`, the attention uses `q`, `part` and `out`.
+/// One lane's scratch is five live, distinct buffers of exactly the formula sizes, and a present
+/// layer serves through them: the write uses `kv`, a single-position attention `q`, `part` and
+/// `out`, and a prefill batch's attention `part8` for its eight positions' partials.
 test "S1b: one lane owns and frees its attention scratch" {
     provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
         let cache = kv_new_sized(1u64, 8u64, 8u64, 8u64)?
@@ -1116,23 +1180,30 @@ test "S1b: one lane owns and frees its attention scratch" {
         let sq = cache.lanes[0u64].scratch.q
         let so = cache.lanes[0u64].scratch.out
         let sp = cache.lanes[0u64].scratch.part
+        let sp8 = cache.lanes[0u64].scratch.part8
         let sk = cache.lanes[0u64].scratch.kv
-        // Four live allocations, no two of them the same buffer.
+        // Five live allocations, no two of them the same buffer.
         assert sq.handle != 0u64
         assert so.handle != 0u64
         assert sp.handle != 0u64
+        assert sp8.handle != 0u64
         assert sk.handle != 0u64
         assert sq.handle != so.handle
         assert sq.handle != sp.handle
+        assert sq.handle != sp8.handle
         assert sq.handle != sk.handle
         assert so.handle != sp.handle
+        assert so.handle != sp8.handle
         assert so.handle != sk.handle
+        assert sp.handle != sp8.handle
         assert sp.handle != sk.handle
-        // The exact sizing formulas, `part` included: 32 * ceil(cap_global / group) * 130 floats at
-        // cap_global 8 and group 8, which is one group.
+        assert sp8.handle != sk.handle
+        // The exact sizing formulas: 32 * ceil(cap_global / group) * 130 floats a position at
+        // cap_global 8 and group 8, which is one group, and a batch of `PREFILL_K` positions.
         assert sq.bytes == 32u64 * 128u64 * 4u64
         assert so.bytes == 32u64 * 128u64 * 4u64
         assert sp.bytes == 32u64 * ((8u64 + 8u64 - 1u64) / 8u64) * 130u64 * 4u64
+        assert sp8.bytes == PREFILL_K * 32u64 * ((8u64 + 8u64 - 1u64) / 8u64) * 130u64 * 4u64
         assert sk.bytes == 512u64 * 4u64
         // The scratch move does not change what `kv_bytes` counts: layers only.
         assert kv_bytes(cache) == kv_range_bytes(0u64, N_LAYER, 8u64, 8u64)
@@ -1160,22 +1231,23 @@ test "S1b: one lane owns and frees its attention scratch" {
     }
 }
 
-/// Two lanes hold eight distinct scratch handles — pairwise distinct within a lane and across
+/// Two lanes hold ten distinct scratch handles — pairwise distinct within a lane and across
 /// lanes — each sized by the same formulas, beside layer buffers that were already per-lane.
 test "S1b: two tiny lanes own distinct attention scratch" {
     provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
         let cache = kv_new_sized(2u64, 8u64, 8u64, 8u64)?
         assert cache.lanes.len() == 2u64
-        let handles: Vec<u64> = Vec.with_capacity(8u64)
+        let handles: Vec<u64> = Vec.with_capacity(10u64)
         for lane in 0..2u64 {
             handles.push(cache.lanes[lane].scratch.q.handle)
             handles.push(cache.lanes[lane].scratch.out.handle)
             handles.push(cache.lanes[lane].scratch.part.handle)
+            handles.push(cache.lanes[lane].scratch.part8.handle)
             handles.push(cache.lanes[lane].scratch.kv.handle)
         }
-        for i in 0..8u64 {
+        for i in 0..10u64 {
             assert handles[i] != 0u64
-            for j in 0..8u64 {
+            for j in 0..10u64 {
                 if i != j {
                     assert handles[i] != handles[j]
                 }
@@ -1186,6 +1258,7 @@ test "S1b: two tiny lanes own distinct attention scratch" {
             assert cache.lanes[lane].scratch.q.bytes == 32u64 * 128u64 * 4u64
             assert cache.lanes[lane].scratch.out.bytes == 32u64 * 128u64 * 4u64
             assert cache.lanes[lane].scratch.part.bytes == 32u64 * ((8u64 + 8u64 - 1u64) / 8u64) * 130u64 * 4u64
+            assert cache.lanes[lane].scratch.part8.bytes == PREFILL_K * 32u64 * ((8u64 + 8u64 - 1u64) / 8u64) * 130u64 * 4u64
             assert cache.lanes[lane].scratch.kv.bytes == 512u64 * 4u64
         }
         // A present layer's cells and scales are distinct allocations across lanes, as before.
