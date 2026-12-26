@@ -72,6 +72,36 @@ pub fn pick(logits: [f32], temperature: f32, seed: u64) -> u64 needs { libm.Math
 /// the sampler keeps all 64 rather than reaching further, and `pick_n` says so here rather than in a footnote.
 pub const TOP_MAX: u64 = 64u64
 
+/// The penalty one token carries: `presence` once for being in the context at all, and `frequency` once
+/// for every time it occurs in it. Both are the API's two knobs and both are subtracted from the logit
+/// itself, which is the order OpenAI defines: the penalty changes what the distribution is, not how it
+/// is sampled.
+priv fn pen_at4(presence: f32, frequency: f32, counts: [u32], i: u64) -> f32 {
+    let c = counts[i].to_f32()
+    if c > 0.0f32 {
+        presence + frequency * c
+    } else {
+        0.0f32
+    }
+}
+
+/// One token's logit after whatever the request asked for. `pen` is false when no penalty was named, which
+/// is the default path, and then the logit is read as it arrived and nothing is computed.
+priv fn score_at4(
+    logits: [f32],
+    pen: bool,
+    presence: f32,
+    frequency: f32,
+    counts: [u32],
+    i: u64,
+) -> f32 {
+    if pen {
+        logits[i] - pen_at4(presence, frequency, counts, i)
+    } else {
+        logits[i]
+    }
+}
+
 /// The next token under `top_k` and `top_p` truncation, drawn from the same seed as `pick`.
 ///
 /// `top_k = 0` and `top_p = 1` is the untruncated draw, so both are opt-in and a request that names neither is
@@ -80,19 +110,44 @@ pub const TOP_MAX: u64 = 64u64
 ///
 /// Costs one exponential a logit and one insertion into a 64-entry list, so the same order as `pick` and no
 /// sort over the vocabulary.
-pub fn pick_n(logits: [f32], temperature: f32, top_k: u64, top_p: f32, seed: u64) -> u64 needs { libm.Math } {
+pub fn pick_n(
+    logits: [f32],
+    temperature: f32,
+    top_k: u64,
+    top_p: f32,
+    presence: f32,
+    frequency: f32,
+    counts: [u32],
+    seed: u64,
+) -> u64 needs { libm.Math } {
     let n = logits.len()
     if n == 0u64 {
         return 0u64
     }
+    // `counts` is sized to the vocabulary only when the request named a penalty, so the default path pays
+    // nothing for the feature: no second pass, no per-token arithmetic, the logits as they arrived.
+    let pen = counts.len() == n
     if temperature <= 0.0f32 {
-        return argmax(logits)
+        if !pen {
+            return argmax(logits)
+        }
+        let best = 0u64
+        let top = score_at4(logits, pen, presence, frequency, counts, 0u64)
+        for i in 0..n {
+            let v = score_at4(logits, pen, presence, frequency, counts, i)
+            if v > top {
+                top = v
+                best = i
+            }
+        }
+        return best
     }
 
-    let hi: f32 = logits[0]
+    let hi: f32 = score_at4(logits, pen, presence, frequency, counts, 0u64)
     for i in 0..n {
-        if logits[i] > hi {
-            hi = logits[i]
+        let v = score_at4(logits, pen, presence, frequency, counts, i)
+        if v > hi {
+            hi = v
         }
     }
 
@@ -103,7 +158,7 @@ pub fn pick_n(logits: [f32], temperature: f32, top_k: u64, top_p: f32, seed: u64
     let kept_i: Vec<u64> = Vec.with_capacity(TOP_MAX)
     let total: f32 = 0.0f32
     for i in 0..n {
-        let w = libm.Math.exp((logits[i] - hi) / temperature)
+        let w = libm.Math.exp((score_at4(logits, pen, presence, frequency, counts, i) - hi) / temperature)
         total = total + w
         if kept_w.len() < TOP_MAX {
             kept_w.push(w)
@@ -235,39 +290,83 @@ test "top_k and top_p restrict what the sampler can draw" {
         logits.push(2.0f32)
         logits.push(-1.0f32)
 
+        // No penalties named: `counts` is empty and every property of the truncation is unchanged.
+        let none: Vec<u32> = Vec.with_capacity(0u64)
+        let nc: [u32] = none.view_of()
         // `top_k = 1` is the argmax whatever the seed and whatever the temperature: the set is one token.
         for s in 0..64u64 {
-            assert pick_n(logits.view_of(), 1.0f32, 1u64, 1.0f32, s) == 1u64
+            assert pick_n(logits.view_of(), 1.0f32, 1u64, 1.0f32, 0.0f32, 0.0f32, nc, s) == 1u64
         }
         // A nucleus narrow enough to hold only the winner draws only the winner.
         for s in 0..64u64 {
-            assert pick_n(logits.view_of(), 1.0f32, 0u64, 0.001f32, s) == 1u64
+            assert pick_n(logits.view_of(), 1.0f32, 0u64, 0.001f32, 0.0f32, 0.0f32, nc, s) == 1u64
         }
         // `top_k = 2` cannot reach the unlikely tail however many draws are taken. That is the property a
         // truncation has to have -- a set restriction, not a bias -- and it is the one a mistake in the
         // cumulative walk would break while every other number still looked plausible.
         let tail = 0u64
         for s in 0..512u64 {
-            if pick_n(logits.view_of(), 4.0f32, 2u64, 1.0f32, s) == 2u64 {
+            if pick_n(logits.view_of(), 4.0f32, 2u64, 1.0f32, 0.0f32, 0.0f32, nc, s) == 2u64 {
                 tail = tail + 1u64
             }
         }
         assert tail == 0u64
 
         // Zero temperature is greedy and truncation cannot change that, in either direction.
-        assert pick_n(logits.view_of(), 0.0f32, 1u64, 0.5f32, 7u64) == 1u64
-        assert pick_n(logits.view_of(), 0.0f32, 0u64, 1.0f32, 7u64) == 1u64
+        assert pick_n(logits.view_of(), 0.0f32, 1u64, 0.5f32, 0.0f32, 0.0f32, nc, 7u64) == 1u64
+        assert pick_n(logits.view_of(), 0.0f32, 0u64, 1.0f32, 0.0f32, 0.0f32, nc, 7u64) == 1u64
 
         // One seed, one token, as with `pick`.
-        assert pick_n(logits.view_of(), 1.0f32, 0u64, 1.0f32, 12345u64) == pick_n(logits.view_of(), 1.0f32, 0u64, 1.0f32, 12345u64)
+        assert pick_n(logits.view_of(), 1.0f32, 0u64, 1.0f32, 0.0f32, 0.0f32, nc, 12345u64) == pick_n(logits.view_of(), 1.0f32, 0u64, 1.0f32, 0.0f32, 0.0f32, nc, 12345u64)
 
         // With both switched off the draw is the one `pick` makes, and the winner is drawn most of the time.
         let wins = 0u64
         for s in 0..512u64 {
-            if pick_n(logits.view_of(), 1.0f32, 0u64, 1.0f32, s) == 1u64 {
+            if pick_n(logits.view_of(), 1.0f32, 0u64, 1.0f32, 0.0f32, 0.0f32, nc, s) == 1u64 {
                 wins = wins + 1u64
             }
         }
         assert wins > 256u64
+    }
+}
+
+test "presence and frequency penalties move the draw before anything else samples it" {
+    provide { std.sys.Host, libm.Sys, libm.Live } {
+        // Three logits and the counts a context would hold: token 0 seen twice, token 1 never, token 2 once.
+        let logits: Vec<f32> = Vec.with_capacity(3u64)
+        logits.push(5.0f32)
+        logits.push(4.0f32)
+        logits.push(1.0f32)
+        let counts: Vec<u32> = Vec.with_capacity(3u64)
+        counts.push(2u32)
+        counts.push(0u32)
+        counts.push(1u32)
+        let c: [u32] = counts.view_of()
+
+        // No penalty: the argmax is token 0.
+        assert pick_n(logits.view_of(), 0.0f32, 0u64, 1.0f32, 0.0f32, 0.0f32, c, 7u64) == 0u64
+        // Presence only, at 2.0: token 0 scores 5-2=3, token 1 stays 4, so the argmax moves to 1.
+        assert pick_n(logits.view_of(), 0.0f32, 0u64, 1.0f32, 2.0f32, 0.0f32, c, 7u64) == 1u64
+        // Frequency only, at 2.0: token 0 scores 5-4=1, token 2 scores 1-2=-1, so token 1 wins again.
+        assert pick_n(logits.view_of(), 0.0f32, 0u64, 1.0f32, 0.0f32, 2.0f32, c, 7u64) == 1u64
+        // A penalty too small to matter changes nothing.
+        assert pick_n(logits.view_of(), 0.0f32, 0u64, 1.0f32, 0.5f32, 0.0f32, c, 7u64) == 0u64
+        // The same at a temperature, over many seeds: the penalized winner is drawn most of the time.
+        let wins1 = 0u64
+        for s in 0..512u64 {
+            if pick_n(logits.view_of(), 1.0f32, 0u64, 1.0f32, 2.0f32, 0.0f32, c, s) == 1u64 {
+                wins1 = wins1 + 1u64
+            }
+        }
+        assert wins1 > 256u64
+        // A negative presence is a boost, which the API allows on the same range: token 2, never the
+        // argmax, is now drawn sometimes and the boosted token 0 most of the time.
+        let boosted = 0u64
+        for s in 0..512u64 {
+            if pick_n(logits.view_of(), 1.0f32, 0u64, 1.0f32, -2.0f32, 0.0f32, c, s) == 2u64 {
+                boosted = boosted + 1u64
+            }
+        }
+        assert boosted > 0u64
     }
 }
