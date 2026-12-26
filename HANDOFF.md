@@ -1063,3 +1063,38 @@ here, in order:
    rests on logit agreement alone: argmax 13796 against the numpy oracle, worst 0.055 against
    the host path, int8 KV at 0.01 of a logit. A held-out corpus run twice, looped and with
    the adapter zeroed, is what would make that clause evidence rather than assertion.
+
+### Where the core's 3.2 ms goes, measured (2026-12-25, later still)
+
+Two new measurements, because the 3.2 ms was an inference and it was the wrong size.
+
+`blood test -k "adapter launches cost a token"`, on the core's own shapes (q 6656->4096,
+k and v 6656->256, o 4096->6656, gate and up 6656->19968, down 19968->6656), 224 launches a
+token:
+
+    all 224 queued, one wait at the end:   4521 us
+    the same with a wait after each layer:  937 us
+    four mixer round trips:                  60 us
+
+Queued deep it is 4.0 us a launch; with a wait every fourteen it is 0.84. Counter-intuitive
+until you see that a deep queue is the driver's problem and a shallow one the GPU's.
+
+In situ, though, the answer is neither: with the adapter off for the whole engine the token
+goes **24.27 ms to 22.55 ms**, so the adapter costs **1.73 ms**, and 1.73/224 = 7.6 us of
+critical path a launch. That is the 3.2 ms explained -- 1.73 adapter, 0.06 mixers, and the
+rest the recorder's sixteen residual reads, which the served path does not do.
+
+So the core is not doing hidden work; it is paying launch latency on 224 tiny dependent
+kernels. The fix is to stop launching them one at a time:
+
+- 14 launches a layer becomes 8 by fusing groups that share a shape (q|k|v take the same
+  input, gate|up differ only in destination), worth ~0.7 ms.
+- Better, and what the dependency actually allows: every B writes into the buffer its next
+  consumer reads, so B can be folded *into* that consumer instead of launched -- `res_qk`
+  takes q|k|v, `elem_silu` takes gate and up, `res_gate` takes o, the norm after down takes
+  that one. B disappears as a launch and its write stops being a hazard on the product before
+  it, which is what serialises now. That is 14 down to 4, worth ~1.2 ms, and it is a
+  five-kernel change rather than a new kernel.
+
+Ceiling for this line of work: 44 tok/s (the token with the adapter off), against 41 served
+and the 52 that only a free activation tile would give.
