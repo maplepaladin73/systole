@@ -1,0 +1,25 @@
+query-v2 test scope=workspace release=true
+glimmer.four lanes at the context sizes a user runs (depth 0, Direct) release
+  pass cases=1
+four lanes, one schedule, the context sizes a user runs
+  geometry: KV_CONTEXT=262144 KV_RING=2048 KV_GROUP=16384 WINDOW=2048 PREFILL_K=8
+  caches: kv_new_four_lane(span), the shipped split (1024 / 64 groups)
+  step: four lanes writing one token each at position span-1, after a warm pass
+  chunk: eight positions ending at span-1 through forward_prefill, after a warm call
+  placed, not filled: the work a step or a chunk does depends on the positions attended, not on the cells
+  span 8192: step 85.65856 ms, 46.697025 tokens a second across four lanes
+    chunk eight positions: 100.28059 ms, 12.535073 ms a position, 79.77616 tokens a second
+    a prompt of 8192 from empty, derived not measured: 102.68732 s at this per-position rate
+    phases: 44.41452 0.800874 29.45237 23.529787 0.726003 ms
+  span 32768: step 85.665695 ms, 46.69314 tokens a second across four lanes
+    chunk eight positions: 105.63825 ms, 13.204782 ms a position, 75.73015 tokens a second
+    a prompt of 32768 from empty, derived not measured: 432.69427 s at this per-position rate
+    phases: 47.062164 0.789764 30.840666 25.189468 0.725542 ms
+  span 262144: step 110.23722 ms, 36.285385 tokens a second across four lanes
+    chunk eight positions: 166.35503 ms, 20.794378 ms a position, 48.08992 tokens a second
+    a prompt of 262144 from empty, derived not measured: 5451.1216 s at this per-position rate
+    phases: 75.57001 0.826884 45.140713 43.04714 0.726054 ms
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== done ===

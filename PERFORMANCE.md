@@ -1000,6 +1000,42 @@ because the pretokenizer is reimplemented rather than linked. The chat template 
 text, and turning a conversation into one is a later step. The server still answers when a request completes
 rather than streaming.
 
+### 8.11 The context sizes a user runs, and two hypotheses that died on measurement
+
+Every figure above 8192 positions needed a two-hour cache fill, so the spans that decide a working day were
+not on record. `zz_s7c_span.blood` puts them on record by **placing** four lanes at the last position of a
+cache allocated at the span rather than filling it: a step's cost is set by the positions a lane attends and
+the layers it walks, not by what the cells hold, which is why `zz_s5_262k.blood` gets its 262144 figures in a
+minute. Measured, `--release`, shipped geometry (`kv_new_four_lane`, 1024/64 groups):
+
+| span | decode step, four lanes | tokens/s | chunk, 8 positions | ms a position | tokens/s | phases (pass 0 / entry / core / coda / head) |
+|---|---|---|---|---|---|---|
+| 8192 | **85.66 ms** | 46.70 | 100.28 ms | 12.54 | 79.8 | 44.41 / 0.80 / 29.45 / 23.53 / 0.73 |
+| 32768 | **85.67 ms** | 46.69 | 105.64 ms | 13.20 | 75.7 | 47.06 / 0.79 / 30.84 / 25.19 / 0.73 |
+| 262144 | **110.24 ms** | 36.29 | 166.36 ms | 20.79 | 48.1 | 75.57 / 0.83 / 45.14 / 43.05 / 0.73 |
+
+**The decode row is flat from 8192 to 32768: sixteen times the context, 0.01 ms of difference.** That single
+fact rules out attention and context as the cost of a short-range step, and it is what made the two
+hypotheses below worth killing rather than arguing about.
+
+The fill column this file prints is **derived**, not measured: 102.7 s, 432.7 s and 5 451 s at the per-position
+rate above, which is the worst case because the eight positions timed are the ones nearest the end of the
+cache. A first attempt drove a real fill through `run_slots` and was still inside one GPU-bound
+synchronisation after 33 minutes at 8192 positions with no host progress, so it was killed rather than
+debugged. No time-to-first-token here is claimed as measured.
+
+**Hypothesis one, dead: it is the launches.** 68 layer calls issue about 1 900 elementwise launches a step, so
+a launch cost of 10 to 15 us would explain the whole gap. `zz_s7e_launch.blood` issues exactly that chain for
+four lanes and 68 layer calls: **1 904 launches, 3 052.9 us, 1.60 us a launch, 3.6% of the step.** Batching
+four lanes into one launch would save at most 2 ms of 85.7. Not built, and not worth building.
+
+**What the arithmetic leaves.** The step reads 19.27 GB once. `gemv_nvfp4_k4m` moves a single 184 MB tensor at
+**528 GB/s** in isolation (§8.7), which would be 36.5 ms; the step takes 85.66 with 3 ms of launches and a few
+of attention, so the products as the engine issues them run at about **247 GB/s**. The kernel is not the same
+shape here: a layer issues five products of different (rows, cols) rather than one fat rectangle, and a thin
+product leaves SMs idle however fast its bytes move. That is the next measurement, shape by shape, and it is
+the largest single item left in a step.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and

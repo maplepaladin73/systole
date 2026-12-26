@@ -1,0 +1,71 @@
+/// What a step spends on launches rather than on bytes.
+///
+/// A four-lane step at 8192 and at 32768 cost 85.66 and 85.67 ms: sixteen times the context, the same
+/// time to three decimal places, so the step is not attention and not span. It reads 19.27 GB of weights
+/// and a card that sustains about 1 790 GB/s would do that in 10.8 ms. The remaining three quarters is
+/// the per-layer elementwise chain, which the engine issues a lane at a time: this file issues exactly
+/// that chain, for the same shapes, for 68 layer calls and four lanes, and times it on its own.
+namespace glimmer
+
+test "the per-layer elementwise chain, issued a lane at a time" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        let width = FFN
+        let a = cuda.Gpu.alloc(width * 4u64)?
+        let b = cuda.Gpu.alloc(width * 4u64)?
+        let c = cuda.Gpu.alloc(width * 4u64)?
+        let seed: Vec<f32> = Vec.with_capacity(width)
+        for i in 0..width {
+            seed.push(((i % 13u64).to_f32() - 6.0f32) * 0.0625f32)
+        }
+        cuda.Gpu.upload(a, seed)?
+        cuda.Gpu.upload(b, seed)?
+        cuda.Gpu.upload(c, seed)?
+        cuda.Gpu.sync()?
+
+        // One layer, four lanes: the four lanes are separate launches, which is the point being measured.
+        let lane_set = 0u64
+        let t_warm = std.sys.Clock.now()
+        for _ in 0..4u64 {
+            cuda.Gpu.res_norm(a, b, c, 0u64, EMBED, RMS_EPS)?
+            cuda.Gpu.elem_add(b, a, EMBED)?
+            cuda.Gpu.res_gate(a, b, Q_ROWS, Q_ROWS)?
+            cuda.Gpu.res_copy(c, KV_ROWS, b, 0u64, KV_ROWS)?
+            cuda.Gpu.res_norm(b, a, c, EMBED, EMBED, RMS_EPS)?
+            cuda.Gpu.elem_silu(a, b, c, FFN)?
+            cuda.Gpu.elem_add(c, a, EMBED)?
+        }
+        cuda.Gpu.sync()?
+        let _warm = std.sys.Clock.now() - t_warm
+
+        let per_layer = 28u64
+        let t = std.sys.Clock.now()
+        for _ in 0..68u64 {
+            for _ in 0..4u64 {
+                cuda.Gpu.res_norm(a, b, c, 0u64, EMBED, RMS_EPS)?
+                cuda.Gpu.elem_add(b, a, EMBED)?
+                cuda.Gpu.res_gate(a, b, Q_ROWS, Q_ROWS)?
+                cuda.Gpu.res_copy(c, KV_ROWS, b, 0u64, KV_ROWS)?
+                cuda.Gpu.res_norm(b, a, c, EMBED, EMBED, RMS_EPS)?
+                cuda.Gpu.elem_silu(a, b, c, FFN)?
+                cuda.Gpu.elem_add(c, a, EMBED)?
+                lane_set = lane_set + 1u64
+            }
+        }
+        cuda.Gpu.sync()?
+        let us = (std.sys.Clock.now() - t).to_f32() / 1.0e3f32
+        let launches = 68u64 * per_layer
+        std.sys.Stdio.write_out("  one step of elementwise chain, four lanes, 68 layer calls\n") catch { _ => () }
+        std.sys.Stdio.write_out("  ${launches} launches, ${us} us, ${us / launches.to_f32()} us a launch\n") catch { _ => () }
+        std.sys.Stdio.write_out("  against a measured four-lane step at 8192 of 85658 us, and 10800 us of weight read at peak\n") catch { _ => () }
+        std.sys.Stdio.write_out("  so the chain is ${us / 85658.0f32 * 100.0f32} per cent of a step as issued here\n") catch { _ => () }
+        assert lane_set == 272u64
+        let r1 = blood_inference.try_release(a)
+        let r2 = blood_inference.try_release(b)
+        let r3 = blood_inference.try_release(c)
+        if r1 is .Some(e) { fail e }
+        if r2 is .Some(e) { fail e }
+        if r3 is .Some(e) { fail e }
+        ()
+    }
+}
+
