@@ -27,6 +27,9 @@ fn generate(
     p: pack.Pack,
     g: pack.Section,
     kv: KvCache,
+    kv1: KvCache,
+    w: RunW,
+    lctx: LoopDev,
     prompt: [u32],
     max_new: u64,
     temperature: f32,
@@ -40,7 +43,8 @@ fn generate(
     let out: Vec<u32> = Vec.with_capacity(max_new + prompt.len())
 
     let caps: Vec<f32> = Vec.with_capacity(0u64)
-    let logits = forward_at(dev, p, g, prompt, 0u64, mut trace, kv, mut spent, mut caps)?
+    let sink: Vec<f32> = Vec.with_capacity(0u64)
+    let logits = forward_looped_at(dev, p, g, prompt, 0u64, mut trace, kv, kv1, mut spent, w, lctx, mut sink)?
     let prefill_done = std.sys.Clock.now()
     let position = prompt.len()
 
@@ -50,7 +54,7 @@ fn generate(
         out.push(tok.to_u32())
         // one token of work, at the position it belongs to
         let one: [u32; 1] = [tok.to_u32()]
-        let next = forward_at(dev, p, g, one, position + t, mut trace, kv, mut spent, mut caps)?
+        let next = forward_looped_at(dev, p, g, one, position + t, mut trace, kv, kv1, mut spent, w, lctx, mut sink)?
         logits = next
         t = t + 1u64
     }
@@ -117,7 +121,7 @@ pub struct Answer {
 
 /// Everything a request can ask for, decided from the parsed head and body alone — no socket, so this is
 /// testable directly.
-pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, kv: KvCache, raw: [u8]) -> Answer
+pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, kv: KvCache, kv1: KvCache, w: RunW, lctx: LoopDev, raw: [u8]) -> Answer
     needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
     let .Some(h) = parse_head(raw) else {
@@ -127,7 +131,7 @@ pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, kv: KvCache, raw: [u8]) -
     let is_post = is_method(raw, h, text_bytes("post").view_of())
 
     if is_get && is_path(raw, h, text_bytes("/health").view_of()) {
-        return Answer { status: "200 OK", body: "{\"ok\":true,\"engine\":\"blood\",\"loop\":\"not applied\",\"tokenizer\":\"not applied\"}" }
+        return Answer { status: "200 OK", body: "{\"ok\":true,\"engine\":\"blood\",\"loop\":\"on\",\"tokenizer\":\"not applied\"}" }
     }
     if is_get && is_path(raw, h, text_bytes("/v1/models").view_of()) {
         return Answer {
@@ -149,7 +153,7 @@ pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, kv: KvCache, raw: [u8]) -
         let max_new = json_u64(body, text_bytes("max_tokens").view_of()) ?? 16u64
         let temperature = json_f64(body, text_bytes("temperature").view_of()) ?? 0.0f64
         let seed = json_u64(body, text_bytes("seed").view_of()) ?? 1u64
-        let done = generate(dev, p, g, kv, prompt.view_of(), max_new, temperature.to_f32(), seed)?
+        let done = generate(dev, p, g, kv, kv1, w, lctx, prompt.view_of(), max_new, temperature.to_f32(), seed)?
         return Answer { status: "200 OK", body: completion_json(done) }
     }
     Answer { status: "404 Not Found", body: "{\"error\":\"no such route\"}" }
@@ -161,7 +165,7 @@ pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, kv: KvCache, raw: [u8]) -
 /// not a default this code should take.
 pub fn serve(port: i32)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock, net.Sys }
-    fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError, net.Error } {
+    fails { std.sys.IoError, std.Malformed, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError, net.Error } {
     let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
     std.sys.Stdio.write_out("  opening ${path}\n")?
     let p = pack.open(path)?
@@ -173,6 +177,10 @@ pub fn serve(port: i32)
         let n = dev_load_all(mut dev, p, g)?
         std.sys.Stdio.write_out("  uploaded ${n} four-bit tensors\n")?
         let kv = kv_new(1u64)?
+        let kv1 = kv_new(1u64)?
+        let lctx = loop_dev(true)?
+        let gk = golden_open("tools/loop_ckpt")?
+        let w = loop_run_load(gk, lctx, 1.0f32)?
         let l = net.listen(port, false, 8)?
         std.sys.Stdio.write_out("  serving on 127.0.0.1:${port}\n")?
         let running = true
@@ -180,7 +188,7 @@ pub fn serve(port: i32)
             let c = net.accept(l)?
             net.set_timeout(c, 300000i32)?
             let raw = read_request(c)?
-            let a = answer(dev, p, g, kv, raw.view_of())?
+            let a = answer(dev, p, g, kv, kv1, w, lctx, raw.view_of())?
             let text = reply(a.status, a.body)
             net.write_all(c, text_bytes(text).view_of())?
             net.close(c)?

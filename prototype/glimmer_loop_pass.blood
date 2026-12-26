@@ -454,3 +454,50 @@ test "dump the pass-1 core stream for comparison" {
         std.sys.Stdio.write_out("  wrote ${sink.len()} floats (${CORE_LEN} steps) to /tmp/blood_core.f32\n")?
     }
 }
+
+/// Serving decodes a token at a time; a batch pass over the same six tokens must agree. This is the difference
+/// between "the loop is correct" and "the loop is correct when it is fed one token at a time", and the two
+/// disagree the moment a workspace or a cache advance depends on the batch.
+test "one token at a time lands where the batch lands" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let five: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
+        let six: [u32; 6] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32]
+        let one: [u32; 1] = [13796u32]
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, gguf) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let trace: Vec<f32> = Vec.with_capacity(0u64)
+        let spent: Vec<f32> = Vec.with_capacity(0u64)
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+
+        // the batch: all six tokens in one pass
+        let b0 = kv_new_sized(1u64, 6u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let b1 = kv_new_sized(1u64, 6u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let batch = forward_looped_at(dev, p, gguf, six, 0u64, mut trace, b0, b1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        kv_free(b0)
+        kv_free(b1)
+
+        // the served path: five, then one more at position 5
+        let i0 = kv_new_sized(1u64, 6u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let i1 = kv_new_sized(1u64, 6u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let _pre = forward_looped_at(dev, p, gguf, five, 0u64, mut trace, i0, i1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        let stepped = forward_looped_at(dev, p, gguf, one, 5u64, mut trace, i0, i1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        kv_free(i0)
+        kv_free(i1)
+        p.close()?
+
+        let worst: f32 = 0.0f32
+        for i in 0..batch.len() {
+            let d = (batch[i] - stepped[i]).abs()
+            if d > worst { worst = d }
+        }
+        std.sys.Stdio.write_out("  batch argmax ${argmax(batch)} vs stepped ${argmax(stepped)}, worst |d| ${worst}\n")?
+        assert argmax(batch) == argmax(stepped)
+        assert worst < 0.25f32
+    }
+}
