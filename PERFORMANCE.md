@@ -328,44 +328,6 @@ fill one 128-byte segment and nothing about the layout changed. The value pass n
 so its fix was only to stop walking one position at a time: each is an independent load and a serial walk
 leaves the warp waiting on one at a time.
 
-### 8.4 Prefill, and why 262144 cannot be filled at speed
-
-The same call, eight new positions handed to it at once instead of one, at 262144:
-
-| prefill, four lanes | |
-| --- | --- |
-| eight positions | 883 ms |
-| a position | **110.4 ms** |
-| so | 36.2 tokens a second |
-| filling 262144 this way | 8.0 hours worst case, 4.0 with the average position at half the span |
-
-At full context prefill and decode cost the same, because each new position crosses the same 17 full-span
-layers and attends nearly the whole span; the only thing the eight positions share is the launch, and that
-is 2.3 per cent of a step. The consequence matters more than the number: a 262144-position cache cannot be
-filled from empty at this rate. It has to be built while spans are short, or the 17 full-span layers have
-to cost less per position, and nothing done to decode touches this. This is the one part of the budget
-where the full-span layers rather than the 51 windowed ones decide what is affordable.
-
-### 8.3 The whole token step, measured rather than added up
-
-Every number so far is a layer. `forward_looped_res4` at 262144 with four lanes, one warm-up pass and
-then one timed pass, is the figure a served four-lane step would have:
-
-| | |
-| --- | --- |
-| one token step, four lanes at 262144 | **114.5 ms** |
-| so | 8.73 steps a second, **34.9 tokens a second across the four lanes** |
-
-Its own phase record splits the step: pass 0, all 34 layers, **49.6 ms**; the entry, 1.2 ms; the core's 16
-adapter-stepped layers, **31.2 ms**; the coda's 18, **28.3 ms**; the head, 1.6 ms. Those sum to 111.9 ms
-against 114.5 ms measured, so 2.6 ms -- 2.3 per cent -- is launch and host gaps, which is the room left in
-running the step as one queued stream rather than a wait a layer.
-
-The phases also say the per-layer arithmetic above is a guide and not a prediction: 49.6 ms for pass 0 is
-below the 55.4 ms that 8 full-span and 26 windowed layers add to, and the coda's 28.3 ms is below its 31.4,
-while the core's 31.2 ms is above its 26.7. What a layer costs depends on what the layer before it left in
-L2, and only a whole step measures the whole step.
-
 ### 8.1a What the attention kernel's occupancy actually is, and two things it refuses
 
 The wave query now prints the kernel's own attributes rather than leaving them to be inferred from `occ`:
@@ -414,25 +376,6 @@ shipped four is not a compromise made for registers.
 So the register ceiling stands at 50 with two blocks a multiprocessor, and every lever tried against it --
 three caps and a shape -- is measured and refused. What is left is not a knob: it is a different kernel,
 one that does not keep a query in registers at all.
-
-### 8.4a The next bottleneck, and it is prefill batching
-
-Eight positions cost 883 ms against 114.4 ms for one, so prefill is not sharing anything: each position
-walks all 68 layer calls on its own activation, and the 18.0 GB of weights is read again for each of them.
-That is the same waste the four-lane path removed in the decode direction, one axis over. Four sequences
-share one read of the weights; eight positions of one sequence share nothing.
-
-The mechanism is already there and pointed the wrong way. `gemv_nvfp4_k4m` reads the weights once and
-multiplies four activation vectors; `layer_res4` hands it the four lanes' residuals. A prefill position
-wants the same kernel with eight positions of the *same* lane, and the cache writes want those eight
-positions serialised the way `kv_put` already does per position. Until that exists, a 262144-position cache
-costs hours to build (§8.4) for a reason that has nothing to do with the span -- 8x the weight traffic, not
-8x the attention.
-
-So the ordering of what is left is: batch prefill positions through one weight read first, because it is
-worth up to 8x on the one path that now dominates wall-clock; then, if the attention kernel is to get a
-third block a multiprocessor, it needs a design that keeps no query in registers at all -- four shuffles
-over two positions and three caps over the shipped shape have all been measured and all lost.
 
 ### 8.2 Is a full-span layer reading at the card's rate, or still arithmetic?
 
@@ -484,6 +427,63 @@ Both figures are measured through the shipped path, not only through the sweep: 
 report **3.720 ms** and **0.983 ms** a layer, **113.4 ms** a token step at 262144 -- against 146.6 ms
 before the attention changes, 212.5 ms at the earlier 2048/256 and 993 ms at the single-lane knob of 16384.
 The window group alone was 36 ms of the 176.2 ms: 51 layers x 0.71 ms.
+
+### 8.3 The whole token step, measured rather than added up
+
+Every number so far is a layer. `forward_looped_res4` at 262144 with four lanes, one warm-up pass and
+then one timed pass, is the figure a served four-lane step would have:
+
+| | |
+| --- | --- |
+| one token step, four lanes at 262144 | **114.5 ms** |
+| so | 8.73 steps a second, **34.9 tokens a second across the four lanes** |
+
+Its own phase record splits the step: pass 0, all 34 layers, **49.6 ms**; the entry, 1.2 ms; the core's 16
+adapter-stepped layers, **31.2 ms**; the coda's 18, **28.3 ms**; the head, 1.6 ms. Those sum to 111.9 ms
+against 114.5 ms measured, so 2.6 ms -- 2.3 per cent -- is launch and host gaps, which is the room left in
+running the step as one queued stream rather than a wait a layer.
+
+The phases also say the per-layer arithmetic above is a guide and not a prediction: 49.6 ms for pass 0 is
+below the 55.4 ms that 8 full-span and 26 windowed layers add to, and the coda's 28.3 ms is below its 31.4,
+while the core's 31.2 ms is above its 26.7. What a layer costs depends on what the layer before it left in
+L2, and only a whole step measures the whole step.
+
+### 8.4 Prefill, and why 262144 cannot be filled at speed
+
+The same call, eight new positions handed to it at once instead of one, at 262144:
+
+| prefill, four lanes | |
+| --- | --- |
+| eight positions | 883 ms |
+| a position | **110.4 ms** |
+| so | 36.2 tokens a second |
+| filling 262144 this way | 8.0 hours worst case, 4.0 with the average position at half the span |
+
+At full context prefill and decode cost the same, because each new position crosses the same 17 full-span
+layers and attends nearly the whole span; the only thing the eight positions share is the launch, and that
+is 2.3 per cent of a step. The consequence matters more than the number: a 262144-position cache cannot be
+filled from empty at this rate. It has to be built while spans are short, or the 17 full-span layers have
+to cost less per position, and nothing done to decode touches this. This is the one part of the budget
+where the full-span layers rather than the 51 windowed ones decide what is affordable.
+
+### 8.4a The next bottleneck, and it is prefill batching
+
+Eight positions cost 883 ms against 114.4 ms for one, so prefill is not sharing anything: each position
+walks all 68 layer calls on its own activation, and the 18.0 GB of weights is read again for each of them.
+That is the same waste the four-lane path removed in the decode direction, one axis over. Four sequences
+share one read of the weights; eight positions of one sequence share nothing.
+
+The mechanism is already there and pointed the wrong way. `gemv_nvfp4_k4m` reads the weights once and
+multiplies four activation vectors; `layer_res4` hands it the four lanes' residuals. A prefill position
+wants the same kernel with eight positions of the *same* lane, and the cache writes want those eight
+positions serialised the way `kv_put` already does per position. Until that exists, a 262144-position cache
+costs hours to build (§8.4) for a reason that has nothing to do with the span -- 8x the weight traffic, not
+8x the attention.
+
+So the ordering of what is left is: batch prefill positions through one weight read first, because it is
+worth up to 8x on the one path that now dominates wall-clock; then, if the attention kernel is to get a
+third block a multiprocessor, it needs a design that keeps no query in registers at all -- four shuffles
+over two positions and three caps over the shipped shape have all been measured and all lost.
 
 ## 9. Credits: where the ideas came from
 
