@@ -68,6 +68,11 @@ pub struct KvScratch {
     pub part8: cuda.Buffer
     /// One position's keys and values, 512 floats, going up.
     pub kv: cuda.Buffer
+    /// 8.72: the pre-batch snapshot of a wrapped windowed ring: the eight slots a batch's
+    /// `kv_put_b8` overwrites, `8 * 512` bytes of cells and `8 * 16` bytes of scales, indexed by the
+    /// batch offset k. Only the wrapped-ring arm fills and reads these.
+    pub snap_cells: cuda.Buffer
+    pub snap_scales: cuda.Buffer
 }
 
 /// One lane's fifty-two layers, the scratch its attention passes use, and how many positions have
@@ -160,6 +165,8 @@ pub fn kv_new_ranged_split(
             part: cuda.Gpu.alloc(32u64 * gmax * 130u64 * 4u64)?,
             part8: cuda.Gpu.alloc(PREFILL_K * 32u64 * gmax * 130u64 * 4u64)?,
             kv: cuda.Gpu.alloc(512u64 * 4u64)?,
+            snap_cells: cuda.Gpu.alloc(PREFILL_K * 512u64)?,
+            snap_scales: cuda.Gpu.alloc(PREFILL_K * 16u64)?,
         }
         let layers: Vec<KvLayer> = Vec.with_capacity(N_LAYER)
         for l in 0..N_LAYER {
@@ -534,6 +541,21 @@ pub fn kv_batch_ok(c: KvCache, lane: u64, layer: u64, pos0: u64, n: u64) -> bool
     first == last
 }
 
+/// 8.72: whether the wrapped-ring batch arm (`kv_snap_dev8` + `kv_put_dev8` + `kv_attend_dev8_wrap`)
+/// can answer a windowed layer whose ring has wrapped: `kv_batch_ok` refused it only because
+/// `pos0 + n > cap`, and the group counts must still agree across the batch (the wrapped span is
+/// the whole ring, so they do on the usual tables, but the predicate checks rather than assumes).
+pub fn kv_batch_wrap_ok(c: KvCache, lane: u64, layer: u64, pos0: u64, n: u64) -> bool
+    fails { KvError } {
+    let l = kv_layer_at(c, lane, layer)?
+    if !l.windowed || pos0 + n <= l.cap {
+        return false
+    }
+    let first = kv_span_groups(l.groups, if pos0 + 1u64 < l.cap { pos0 + 1u64 } else { l.cap })
+    let last = kv_span_groups(l.groups, if pos0 + n < l.cap { pos0 + n } else { l.cap })
+    first == last
+}
+
 /// Attention over eight consecutive positions of one layer in one launch, the query and the answer
 /// both on the card: position `j` attends `npos0 + j` positions and its weighted values land in
 /// `o{j}`, `N_HEAD` heads of `HEAD_DIM`.
@@ -567,6 +589,56 @@ pub fn kv_attend_dev8(
     cuda.Gpu.kv_attn_batch_m(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
         c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
         npos0, PREFILL_K, l.cap, groups, l.windowed)?
+}
+
+/// 8.72: the wrapped-ring form of `kv_attend_dev8`: the same launch, with the pre-batch snapshot
+/// the windowed ring needs once it has wrapped. `snap_cells`/`snap_scales` hold the eight ring slots
+/// the batch's `kv_put_b8` overwrote, row k the slot of `npos0 - 1 + k` (filled by `kv_snap_dev8`
+/// before the write). A window position whose slot a later position of the same batch overwrote
+/// resolves to that snapshot row instead of the ring; the arithmetic is the batch_m kernel's own.
+pub fn kv_attend_dev8_wrap(
+    c: KvCache,
+    lane: u64,
+    layer: u64,
+    q0: cuda.Buffer,
+    q1: cuda.Buffer,
+    q2: cuda.Buffer,
+    q3: cuda.Buffer,
+    q4: cuda.Buffer,
+    q5: cuda.Buffer,
+    q6: cuda.Buffer,
+    q7: cuda.Buffer,
+    o0: cuda.Buffer,
+    o1: cuda.Buffer,
+    o2: cuda.Buffer,
+    o3: cuda.Buffer,
+    o4: cuda.Buffer,
+    o5: cuda.Buffer,
+    o6: cuda.Buffer,
+    o7: cuda.Buffer,
+    npos0: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l = kv_layer_at(c, lane, layer)?
+    // A wrapped ringed layer's eight positions all have span cap (all past the ring), so one group
+    // count serves all eight exactly as the unwrapped batch's does.
+    let span = if npos0 < l.cap { npos0 } else { l.cap }
+    let groups = kv_span_groups(l.groups, span)
+    let sc = c.lanes[lane].scratch
+    cuda.Gpu.kv_attn_batch_m_wrap(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
+        sc.part8, o0, o1, o2, o3, o4, o5, o6, o7,
+        npos0, PREFILL_K, l.cap, groups, l.windowed, sc.snap_cells, sc.snap_scales)?
+}
+
+/// 8.72: snapshot the eight ring slots a wrapped batch is about to overwrite (one launch).
+pub fn kv_snap_dev8(
+    c: KvCache,
+    lane: u64,
+    layer: u64,
+    pos0: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l = kv_layer_at(c, lane, layer)?
+    let sc = c.lanes[lane].scratch
+    cuda.Gpu.kv_snap_b8(l.cells, l.scales, sc.snap_cells, sc.snap_scales, pos0, l.cap)?
 }
 
 /// Attention over `npos` positions of one layer with the query and the answer both on the card: the weighted
