@@ -1,0 +1,41 @@
+synchronous copy calls in the prefill path (tree audit, lctx.card=true):
+  forward_prefill token-row uploads (cuda.Gpu.upload): 8  (source sites=24; 2x8 host branch)
+  layer_res8 rope-table uploads (cuda.Gpu.upload):     16
+  forward_prefill head logit downloads (download_at):   8  (source sites=9 incl. head_last)
+  TOTAL synchronous round trips a chunk:                32
+
+shim entry points that drain the stream:
+  bi_copy_h2d        cudaStreamSynchronize (blocking)
+  bi_copy_h2d_at     cudaStreamSynchronize (blocking)
+  bi_copy_d2h_at     cudaStreamSynchronize (blocking)
+
+async twin present in shim: bi_copy_h2d_at_async = yes
+  forward_prefill uses upload_at_async: no
+
+rope_table host build (glimmer_math.blood):
+  dim/2 = 64 entries; one inv_freq + cos + sin each, per call
+  16 calls a chunk x ~1.4 us (measured) = ~0.022 ms (negligible)
+
+price at the 8.63 measured 24 us a sync round trip (upper bound):
+  32 round trips = 0.77 ms
+  of the 85.21 ms four-lane chunk: 0.90%
+  of the 166.26 ms batched chunk:   0.46%
+
+cross-check (stored pre-8.64 trace, /tmp/prefill262k.sqlite if present):
+  sync events: 3804; short (<50us) sync->next-kernel stalls: 2309; mean 19.87 us
+  small H2D copies: 1608; avg bytes 18038; the 26 KB row copy itself ~2 us
+  26 KB row uploads: 888; overlapping a running kernel: 0
+  gap before: 87.4 us mean; gap after: 565.5 us mean (drain/refill)
+
+VERDICT: after 8.64 the chunk still makes 32 blocking host<->device copies
+         (8 token rows + 16 rope tables + 8 head logit downloads).
+         Bracket at the trace's short sync stall (~20 us) to 8.63's 24 us:
+           0.64 .. 0.77 ms = 0.75% .. 0.90% of the 85.2 ms four-lane chunk,
+           0.38% .. 0.46% of the 166.3 ms batched chunk.
+         The async twin (upload_at_async) already exists; the fix is a wiring,
+         not a new kernel -- an upload of the eight rows/rope tables on the
+         stream with no drain keeps the chunk pipelined, and is a prerequisite
+         for the roadmap's prefill-chunk CUDA graph (8.65).
+         NOTE: 8 token-row uploads can go async outright (the caller keeps the
+         host buffer alive); the 16 rope uploads need the table kept alive or
+         built on the card (the capture prerequisite 8.65 already named).
