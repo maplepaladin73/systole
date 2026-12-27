@@ -39,7 +39,9 @@ removed = (tot_b - tot_a) * 68   # 18 pass0 + 16 core + 18 coda layer calls a ch
 print("per chunk (68 layer calls): %d -> %d launches a chunk; removed %d"
       % (tot_b * 68, tot_a * 68, removed))
 print("8.66 priced 3,848 removed launches a chunk from the eager path's 5,478-kernel inventory.")
-print("at 1.603 us/launch (host submission, elementwise-launch-cost.log): %.2f ms (%.1f%% of 166.26 ms)"
-      % (removed * 1.603e-3, 100 * removed * 1.603e-3 / 166.26))
-print("at 267 ns/launch (trace ordinary gap, 8.66):                       %.2f ms (%.1f%% of 166.26 ms)"
-      % (removed * 0.267e-3, 100 * removed * 0.267e-3 / 166.26))
+print("at 1.603 us/launch (host submission, elementwise-launch-cost.log): %.2f ms (%.1f%% of 65.22 ms batched)"
+      % (removed * 1.603e-3, 100 * removed * 1.603e-3 / 65.22))
+print("at 267 ns/launch (trace ordinary gap, 8.66):                       %.2f ms (%.1f%% of 65.22 ms batched)"
+      % (removed * 0.267e-3, 100 * removed * 0.267e-3 / 65.22))
+print("baseline: 8.68 batched chunk at 262144, head_all=true, 65.22 ms (8.64: 64.88 ms);")
+print("the 166.26 ms 8.25 figure is the four-lane chunk, not this comparison.")

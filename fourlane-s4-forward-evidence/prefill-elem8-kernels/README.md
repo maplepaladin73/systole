@@ -34,13 +34,15 @@ against main finds the two `elem_add` clusters and all four `res_norm` clusters.
 
 ## Price (from 8.66's own brackets; the GPU number is the gate)
 
-| basis | removed launches | saving | share of 166.26 ms chunk |
+| basis | removed launches | saving | share of the 65.22 ms batched chunk (8.68) |
 |---|---|---|---|
-| 1.603 µs / launch (host submission) | 4,760 | 7.63 ms | 4.6 % |
-| 267 ns / launch (trace ordinary gap) | 4,760 | 1.27 ms | 0.8 % |
+| 1.603 µs / launch (host submission) | 4,760 | 7.63 ms | 11.7 % |
+| 267 ns / launch (trace ordinary gap) | 4,760 | 1.27 ms | 1.9 % |
 
 The GPU work is unchanged (same bytes, same arithmetic); the fusion removes launches, and its
-gate is the chunk time at 262144.
+gate is the chunk time at 262144.  Baseline: the 8-position batched chunk measured 64.88 ms
+(8.64) and 65.22 ms (8.68) with head_all=true; the 166.26 ms "8.25" figure elsewhere is the
+four-lane chunk and is not this comparison.
 
 ## Evidence files
 
