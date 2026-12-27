@@ -3191,6 +3191,32 @@ as the design study and 8.42's redirect named it -- permute the pack so the cons
 loads are wide -- at technique level; the permutation, the probe and the parity method
 are ours.
 
+### 8.61 The pack-swizzle shipped: permuted codes on the card, every kernel the inverse read, 43.67 -> 42.62 ms a step
+
+8.60 proved the lever parity-exact on the bench; this arc ships it whole. The device codes
+layout is now the swizzled one: every 8-byte group uploaded reordered [0,4,1,5,2,6,3,7]
+(`codes_swizzle` in glimmer_device.blood, called by `dev_upload` -- the pack on disk never
+changes), and every codes kernel takes the inverse read. A consumer wanting original byte
+k (dims 2k, 2k+1) reads buffer position 2*(k&3) + (k>>2): the two-word selects become
+`(k & 2)`, the byte-in-word shifts become `(k&1) ? ((k>>2)+2) : (k>>2)`, and the
+tensor-core GEMM reads its pair as one u16 -- the probe's exact patch. Fourteen consumer
+sites across gemv_nvfp4, l4, k4m, gemv_k4p_row, k8m, k4r, k4s, k4t, k8v, kt, probe, the
+r-rows kernel and the dq kernel, plus gemm_nvfp4_tma; the bench tests that upload codes by
+hand (zz_s3, zz_s6) go through `glimmer.codes_swizzle` too, so the device layout contract
+is one sentence: permuted, period.
+
+The verification is the full stack: zz_s3 4/4, zz_s6 3/3 (the load-bearing one -- the
+batched eight-position pass against eight single-lane passes, which is what caught the
+first attempt's raw uploads), zz_s7f 1/1, zz_s7h 1/1, and the engine's own 39 gates
+against the golden checkpoints -- all pass. The step at the 262K four-lane operating
+point measures 42.62 ms / 93.85 tokens a second, against 43.67 / 91.61 before the
+swizzle: +2.4% for one byte permutation, the projected millisecond and a half arrived,
+and the batched prefill shares the same consumer so it gains too.
+
+Provenance: the layout permutation is the Marlin weight-swizzle lineage (arXiv:2408.11743)
+at technique level, as 8.60 credited; the upload-side permutation point, the inverse-read
+forms and the device layout contract are ours.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,

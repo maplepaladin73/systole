@@ -52,6 +52,33 @@ priv fn dev_index(dev: Dev, offset: u64) -> Option<u64> {
     .None
 }
 
+/// The pack-swizzle (8.60): each 8-byte codes group reordered [0,4,1,5,2,6,3,7], in place.
+///
+/// The device layout contract: every codes buffer on the card is permuted this way, so the
+/// tensor-core GEMM's consumer reads its two code bytes as one u16 shared load (measured
+/// 243.7 us against 256.0 on the widest tensor, bit-identical), and every codes kernel takes
+/// the inverse read. The pack on disk never changes; `dev_upload` and any test that uploads
+/// codes by hand go through here.
+pub fn codes_swizzle(move codes: Vec<u8>) -> Vec<u8> {
+    let pz = 0u64
+    while pz + 8u64 <= codes.len() {
+        let b1 = codes[pz + 1u64]
+        let b2 = codes[pz + 2u64]
+        let b3 = codes[pz + 3u64]
+        let b4 = codes[pz + 4u64]
+        let b5 = codes[pz + 5u64]
+        let b6 = codes[pz + 6u64]
+        codes[pz + 1u64] = b4
+        codes[pz + 2u64] = b1
+        codes[pz + 3u64] = b5
+        codes[pz + 4u64] = b2
+        codes[pz + 5u64] = b6
+        codes[pz + 6u64] = b3
+        pz = pz + 8u64
+    }
+    codes
+}
+
 /// Uploads one tensor's codes and untiled scales, and remembers where they went.
 pub fn dev_upload(
     mut dev: Dev,
@@ -72,6 +99,9 @@ pub fn dev_upload(
     if codes.len() != codes_bytes {
         fail pack.ShapeError.SizeMismatch { have: codes.len(), need: codes_bytes }
     }
+    // The pack-swizzle (8.60): the device codes layout is permuted, and this is the
+    // one place an engine upload makes it. `codes_swizzle` is the layout's definition.
+    let codes = codes_swizzle(codes)
     // The scales are untiled once, here, rather than on every load: a row-major plane is what
     // `gemv_nvfp4` wants and the tile order is the pack's business, not the kernel's.
     let tiled = p.read_part(g, offset + codes_bytes, rows / BLOCK_ROWS * g_blocks * pack.TILE_BYTES)?

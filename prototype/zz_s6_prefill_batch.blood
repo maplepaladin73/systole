@@ -91,7 +91,7 @@ test "eight positions through one pass of the codes match eight single-lane pass
         ]
         let failed: Option<cuda.Error> = .None
         try {
-            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_codes, glimmer.codes_swizzle(codes))?
             cuda.Gpu.upload_bytes(dev_scales, scales)?
             for which in 0..8u64 {
                 let xv = zeros(cols)
@@ -197,7 +197,7 @@ test "eight positions through one pass agree when a row is wider than one warp g
         ]
         let failed: Option<cuda.Error> = .None
         try {
-            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_codes, glimmer.codes_swizzle(codes.clone()))?
             cuda.Gpu.upload_bytes(dev_scales, scales)?
             for which in 0..8u64 {
                 let xv = zeros(cols)
@@ -297,7 +297,7 @@ test "eight positions through one pass of a tensor larger than the cache" {
         let ns_t: u64 = 0u64
         let reps = 4u64
         try {
-            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_codes, glimmer.codes_swizzle(codes.clone()))?
             cuda.Gpu.upload_bytes(dev_scales, scales)?
             for which in 0..8u64 {
                 cuda.Gpu.upload_at(dev_x[which], 0u64, x1)?
