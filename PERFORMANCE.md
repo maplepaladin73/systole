@@ -3435,6 +3435,59 @@ claim is made. Evidence: `fourlane-s4-forward-evidence/prefill-elem8-fusion/`
 Provenance: the fusion shape is 8.35/8.36's own (FlashInfer's plan-and-run grid shape,
 Apache-2.0, already credited in section 9); the prefill gap is this engine's own.
 
+### 8.67 The chunk still makes 32 blocking host<->device copies: the sync that is left after 8.64 (CPU probe, no GPU run)
+
+8.64 took the 80 host-adapter round trips out of the prefill chunk, and 8.65/8.66 priced
+the launches that remain (5,478 a chunk). What neither counted is the **host-visible path
+still inside** one eight-position chunk after 8.64:
+
+| what | calls / chunk |
+|---|---|
+| `forward_prefill` token-row uploads (`cuda.Gpu.upload`) | 8 |
+| `layer_res8` rope-table uploads (`cuda.Gpu.upload`, `rope_pos` guard) | 16 |
+| `forward_prefill` head logit downloads (`download_at`, `head_all`) | 8 |
+| **total** | **32** |
+
+Each goes through a synchronous shim copy entry point (`bi_copy_h2d` / `bi_copy_h2d_at` /
+`bi_copy_d2h_at`), and each of those calls `cudaStreamSynchronize` after the copy — the
+drain/refill signature 8.63 measured for the old adapter. The async twin
+(`bi_copy_h2d_at_async` → `cuda.Gpu.upload_at_async`) already exists and `device_engine.blood`
+uses it; `forward_prefill` does not.
+
+The price, bracketed from stored measurements (the CPU probe does no GPU run):
+
+| quantity | value |
+|---|---|
+| short sync->next-kernel stall in the stored trace | 19.87 µs (2,309 events <50 µs) |
+| 8.63 measured sync round trip (includes a GEMV, upper bound) | 24 µs |
+| 32 blocking copies × 20–24 µs | **0.64 – 0.77 ms** |
+| share of the 85.2 ms four-lane chunk | **0.75 – 0.90 %** |
+| share of the 166.3 ms batched chunk | **0.38 – 0.46 %** |
+
+Cross-check from the stored trace (`/tmp/prefill262k.sqlite`, the same export 8.65/8.66
+read): 888 row-size (26 KB) H2D copies, **0 of them overlapping a running kernel**, mean
+gap 87 µs before and 565 µs after — they sit at drain points. The 26 KB copy itself is
+~2 µs, so the cost is the stream sync, not the bytes. `rope_table`'s host build is ~1.4 µs
+a call × 16 = ~0.022 ms, negligible.
+
+This is a wiring change, not a new kernel: the 8 token-row uploads can go async outright
+(the caller keeps the host buffer alive), and the 16 rope uploads need either the table
+kept alive or built on the card — the capture prerequisite 8.65 already named. Removing
+the 32 sync points is also what lets a prefill-chunk graph (roadmap item 2) be captured
+without a drain inside the region.
+
+Gates (CPU-only): `blood check` ok; `blood build blood_inference.main --release` ok
+(`LIBRARY_PATH=/tmp`). No engine code changed, so no GPU gate was run and no parity claim
+is made. Evidence: `fourlane-s4-forward-evidence/prefill-sync-uploads/` (probe script,
+`probe.log`, README with the GPU probe spec `zz_s7n_prefill_sync.blood`).
+
+Provenance: the sync-copy mechanics are this engine's own shim (bi_copy_h2d_at_async and
+the 8.63 measurement); the survey for this arc read vLLM's chunked-prefill scheduler,
+SGLang's overlap scheduling (`forward_stream`, launches ahead of the result), FlashInfer's
+plan/run split (allocation and compile at plan time, run() only launches) and llama.cpp's
+CUDA-graph capture (all Apache-2.0 / MIT, technique-level, no code copied); the credits
+table in section 9 records them.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
@@ -3494,6 +3547,8 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | the four decode lanes' attention as one launch pair wherever a lane's own launch leaves the wave underfilled, serial where it does not | the (batch, head, split) grid that FlashInfer's plan-and-run scheduling (Apache-2.0) and FlashDecoding's split-KV (FlashAttention, MIT) both use; the fill-vs-locality crossover -- batch under the wave, serial when a lane self-fills it -- is measured here (§8.27) |
 | one cached prompt's KV copied into a lane at admission, captured at the instant the chunk path finishes so the rings are exactly the cut | vLLM's automatic prefix caching and SGLang's RadixAttention (both Apache-2.0); the single-entry-not-a-tree shape and the ring-snapshot capture moment are what this engine's windowed rings make of it, and the bit-identity gate is ours (§8.29) |
 | byte-level BPE with a GPT-4o pretokenizer, loaded from the pack's own tables | the GPT-2 byte-level BPE that llama.cpp (`gpt2` vocab, MIT) and OpenAI's `tiktoken` (MIT) both implement; the pretokenizer pattern is the pack's, quoted in `tokenizer.json`, not reconstructed from memory |
+| stream-ordered uploads on the device stream with no host drain inside the chunk (the 32 remaining sync copies priced in §8.67) | the same async-copy discipline vLLM's CUDA-graph capture (piecewise capture) and SGLang's overlap scheduling (`forward_stream`, launches ahead of the result) both require; FlashInfer's plan/run split puts allocation and compile at plan time so run() only launches. The accounting on this rig is ours (§8.67) |
+| a chunk's launches overlapped with a step's weight read by keeping the two streams independent (the roadmap's chunk pipelining study) | SGLang's overlap scheduling across a `forward_stream` and vLLM's chunked-prefill token budget; surveyed for the prefill focus, not yet implemented for this engine |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.
