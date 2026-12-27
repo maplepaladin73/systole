@@ -1,0 +1,102 @@
+/// Stream capture on this rig: a captured graph must replay the launch chain bit-identically,
+/// and the win has to be measured, not assumed.
+///
+/// The decode step is a fixed schedule of kernels at fixed shapes, and 8.51 made the loop
+/// sync-free, so the schedule is a capture candidate: record the launches once, replay with one
+/// cuGraphLaunch. This probe is the rig check before any engine wiring: the same six-kernel
+/// elementwise chain the launch-count study used (zz_s7e), 200 iterations eager as the
+/// reference, the same 200 captured and replayed, results compared for bit equality, then both
+/// paths timed. Technique provenance: decode-graph capture as in SGLang (arXiv:2312.07104,
+/// Apache-2.0) and TRT-LLM piecewise capture (Apache-2.0), at technique level.
+namespace glimmer
+
+test "a captured graph replays the launch chain bit-identically" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        let width = FFN
+        let a = cuda.Gpu.alloc(width * 4u64)?
+        let b = cuda.Gpu.alloc(width * 4u64)?
+        let c = cuda.Gpu.alloc(width * 4u64)?
+        let seed: Vec<f32> = Vec.with_capacity(width)
+        for i in 0..width {
+            seed.push(((i % 13u64).to_f32() - 6.0f32) * 0.0625f32)
+        }
+        cuda.Gpu.upload(a, seed)?
+        cuda.Gpu.upload(b, seed)?
+        cuda.Gpu.upload(c, seed)?
+        cuda.Gpu.sync()?
+
+        // The chain: the per-layer elementwise sequence, shapes as issued at 8.53.
+        let iterations = 200u64
+
+        // Eager reference, executed.
+        for _ in 0..iterations {
+            cuda.Gpu.res_norm(a, b, c, 0u64, EMBED, RMS_EPS)?
+            cuda.Gpu.elem_add(b, a, EMBED)?
+            cuda.Gpu.res_gate(a, b, Q_ROWS, Q_ROWS)?
+            cuda.Gpu.res_copy(c, KV_ROWS, b, 0u64, KV_ROWS)?
+            cuda.Gpu.res_norm(b, a, c, EMBED, EMBED, RMS_EPS)?
+            cuda.Gpu.elem_silu(a, b, c, FFN)?
+            cuda.Gpu.elem_add(c, a, EMBED)?
+        }
+        cuda.Gpu.sync()?
+        let reference = blood_inference.zeros(width)
+        cuda.Gpu.download_at(mut reference.view_of_mut(), 0u64, a, 0u64, width)?
+
+        // Same chain, recorded: reset, capture, replay once, compare.
+        cuda.Gpu.upload(a, seed)?
+        cuda.Gpu.upload(b, seed)?
+        cuda.Gpu.upload(c, seed)?
+        cuda.Gpu.sync()?
+        cuda.Gpu.graph_begin()?
+        for _ in 0..iterations {
+            cuda.Gpu.res_norm(a, b, c, 0u64, EMBED, RMS_EPS)?
+            cuda.Gpu.elem_add(b, a, EMBED)?
+            cuda.Gpu.res_gate(a, b, Q_ROWS, Q_ROWS)?
+            cuda.Gpu.res_copy(c, KV_ROWS, b, 0u64, KV_ROWS)?
+            cuda.Gpu.res_norm(b, a, c, EMBED, EMBED, RMS_EPS)?
+            cuda.Gpu.elem_silu(a, b, c, FFN)?
+            cuda.Gpu.elem_add(c, a, EMBED)?
+        }
+        let g = cuda.Gpu.graph_end()?
+        cuda.Gpu.graph_replay(g)?
+        cuda.Gpu.sync()?
+        let replayed = blood_inference.zeros(width)
+        cuda.Gpu.download_at(mut replayed.view_of_mut(), 0u64, a, 0u64, width)?
+        let md = blood_inference.max_abs_diff(reference.view_of(), replayed.view_of())
+        assert md == 0.0f32
+
+        // Timing: 30 blocks of the eager chain against 30 replays of the captured one.
+        let rounds = 30u64
+        let t_e0 = std.sys.Clock.now()
+        for _ in 0..rounds {
+            for _ in 0..iterations {
+                cuda.Gpu.res_norm(a, b, c, 0u64, EMBED, RMS_EPS)?
+                cuda.Gpu.elem_add(b, a, EMBED)?
+                cuda.Gpu.res_gate(a, b, Q_ROWS, Q_ROWS)?
+                cuda.Gpu.res_copy(c, KV_ROWS, b, 0u64, KV_ROWS)?
+                cuda.Gpu.res_norm(b, a, c, EMBED, EMBED, RMS_EPS)?
+                cuda.Gpu.elem_silu(a, b, c, FFN)?
+                cuda.Gpu.elem_add(c, a, EMBED)?
+            }
+        }
+        cuda.Gpu.sync()?
+        let eager_ms = (std.sys.Clock.now() - t_e0).to_f32() / 1.0e6f32
+
+        let t_g0 = std.sys.Clock.now()
+        for _ in 0..rounds {
+            cuda.Gpu.graph_replay(g)?
+        }
+        cuda.Gpu.sync()?
+        let graph_ms = (std.sys.Clock.now() - t_g0).to_f32() / 1.0e6f32
+
+        let launches = iterations * 7u64
+        std.sys.Stdio.write_out("GRAPH_PARITY max_abs_diff=${md}\n")?
+        std.sys.Stdio.write_out("  eager ${rounds} blocks of ${launches} launches: ${eager_ms} ms\n")?
+        std.sys.Stdio.write_out("  replay ${rounds} graphs: ${graph_ms} ms, ${eager_ms / graph_ms} times\n")?
+
+        cuda.Gpu.graph_release(g)?
+        cuda.Gpu.release(a)?
+        cuda.Gpu.release(b)?
+        cuda.Gpu.release(c)?
+    }
+}

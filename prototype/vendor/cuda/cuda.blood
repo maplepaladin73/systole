@@ -40,6 +40,8 @@ pub enum Error {
     KernelLoadFailed { code: i32 },
     /// A kernel launch was rejected.
     KernelLaunchFailed { code: i32 },
+    /// A graph capture, instantiation or replay failed.
+    GraphCaptureFailed { code: i32 },
 }
 
 /// A live device allocation: the shim's handle and the byte size it was created with.
@@ -52,6 +54,13 @@ pub enum Error {
 pub struct Buffer {
     pub handle: u64,
     pub bytes: u64,
+}
+
+/// A captured, instantiated CUDA graph: the shim's handle for a recorded launch sequence.
+/// Copyable like `Buffer`; liveness is the shim's registry, so a stale handle is refused.
+@derive(Copy)
+pub struct Graph {
+    pub handle: i64,
 }
 
 /// What the driver reports about one device.
@@ -376,6 +385,15 @@ pub service Gpu {
     fn arch_targets_device() -> bool fails { Error }
     /// Blocks until the device queue is drained.
     fn sync() fails { Error }
+    /// Begins CUDA stream capture on the shim's stream: the launches that follow are recorded,
+    /// not executed, until `graph_end`.
+    fn graph_begin() fails { Error }
+    /// Ends capture and instantiates the recorded graph; returns its handle.
+    fn graph_end() -> Graph fails { Error }
+    /// Replays a captured graph on the shim's stream, ordered with the launches around it.
+    fn graph_replay(graph: Graph) fails { Error }
+    /// Destroys a captured graph; a handle that is not live is refused.
+    fn graph_release(graph: Graph) fails { Error }
     /// Destroys this layer's cuBLAS handle and stream; returns their status.
     fn shutdown() -> i32
 }
@@ -521,6 +539,37 @@ pub layer Live: Gpu needs { Sys } {
     fn sync() fails { Error } {
         let rc = Sys.bi_sync()
         fail_for(rc, Error.SyncFailed { code: rc })?
+    }
+
+    fn graph_begin() fails { Error } {
+        let rc = Sys.bi_graph_begin()
+        if rc != 0i32 {
+            fail Error.GraphCaptureFailed { code: rc }
+        }
+    }
+
+    fn graph_end() -> Graph fails { Error } {
+        let h = Sys.bi_graph_end()
+        if h < 0i64 {
+            fail Error.GraphCaptureFailed { code: h.to_i32() }
+        }
+        Graph { handle: h }
+    }
+
+    fn graph_replay(graph: Graph) fails { Error } {
+        let rc = Sys.bi_graph_replay(graph.handle)
+        if rc == SHIM_UNKNOWN_HANDLE {
+            fail Error.UnknownHandle { code: rc }
+        }
+        fail_for(rc, Error.GraphCaptureFailed { code: rc })?
+    }
+
+    fn graph_release(graph: Graph) fails { Error } {
+        let rc = Sys.bi_graph_release(graph.handle)
+        if rc == SHIM_UNKNOWN_HANDLE {
+            fail Error.UnknownHandle { code: rc }
+        }
+        fail_for(rc, Error.GraphCaptureFailed { code: rc })?
     }
 
     /// Returns 0 on success, or `-7` while any buffer is still live (the shim will not orphan it).

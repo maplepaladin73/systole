@@ -9031,3 +9031,140 @@ int32_t bi_gemv_nvfp4_probe(int64_t dst, int64_t codes, int64_t scales, int64_t 
     }
     return 0;
 }
+
+
+// --- stream-capture graphs (8.54) -------------------------------------------------------------------
+// The decode step is a fixed schedule of kernels at fixed shapes; only a few values change a
+// step at a time. Capturing the schedule once and replaying it replaces thousands of
+// cuLaunchKernel calls with one cuGraphLaunch. Stream capture, the decode-graph technique of
+// SGLang (arXiv:2312.07104) and TRT-LLM's piecewise capture, at technique level; no code read.
+
+#define BI_MAX_GRAPHS 16
+#define BI_ERR_CAPTURE (-12)
+
+typedef struct CUgraph_st * bi_graph_obj;
+typedef struct CUgraphExec_st * bi_graph_exec;
+
+typedef int (*bi_fn_gbegin)(bi_stream, int);
+typedef int (*bi_fn_gend)(bi_stream, bi_graph_obj *);
+typedef int (*bi_fn_ginst)(bi_graph_exec *, bi_graph_obj, unsigned long long);
+typedef int (*bi_fn_glaunch)(bi_graph_exec, bi_stream);
+typedef int (*bi_fn_gexecfree)(bi_graph_exec);
+typedef int (*bi_fn_gfree)(bi_graph_obj);
+
+static bi_graph_exec g_graph_execs[BI_MAX_GRAPHS];
+static int32_t g_graph_live[BI_MAX_GRAPHS];
+
+/// Begins capture on the shim's stream. The launches that follow are recorded, not executed,
+/// until `bi_graph_end`. Mode RELAXED so unrelated API traffic cannot invalidate the capture.
+int32_t bi_graph_begin(void) {
+    static bi_fn_gbegin fn = 0;
+    if (fn == 0) {
+        void * drv = bi_dlopen_first((const char * const[]) {"libcuda.so.1", "libcuda.so", 0});
+        if (drv == 0) {
+            return BI_ERR_CAPTURE;
+        }
+        fn = (bi_fn_gbegin) dlsym(drv, "cuStreamBeginCapture");
+        if (fn == 0) {
+            return BI_ERR_CAPTURE;
+        }
+    }
+    bi_stream s = stream();
+    if (s == 0) {
+        return BI_ERR_NO_STREAM;
+    }
+    return fn(s, 2);
+}
+
+/// Ends capture, instantiates the recorded graph and keeps the executable. Returns the graph's
+/// handle, or the negated driver/shim error. The template graph is destroyed either way.
+int64_t bi_graph_end(void) {
+    static bi_fn_gend end_fn = 0;
+    static bi_fn_ginst inst_fn = 0;
+    static bi_fn_gfree free_fn = 0;
+    static bi_fn_gexecfree execfree_fn = 0;
+    if (end_fn == 0 || inst_fn == 0 || free_fn == 0 || execfree_fn == 0) {
+        void * drv = bi_dlopen_first((const char * const[]) {"libcuda.so.1", "libcuda.so", 0});
+        if (drv == 0) {
+            return -(int64_t) BI_ERR_CAPTURE;
+        }
+        end_fn = (bi_fn_gend) dlsym(drv, "cuStreamEndCapture");
+        inst_fn = (bi_fn_ginst) dlsym(drv, "cuGraphInstantiateWithFlags");
+        free_fn = (bi_fn_gfree) dlsym(drv, "cuGraphDestroy");
+        execfree_fn = (bi_fn_gexecfree) dlsym(drv, "cuGraphExecDestroy");
+        if (end_fn == 0 || inst_fn == 0 || free_fn == 0 || execfree_fn == 0) {
+            return -(int64_t) BI_ERR_CAPTURE;
+        }
+    }
+    bi_stream s = stream();
+    if (s == 0) {
+        return -(int64_t) BI_ERR_NO_STREAM;
+    }
+    bi_graph_obj graph = 0;
+    int rc = end_fn(s, &graph);
+    if (rc != 0 || graph == 0) {
+        return -(int64_t) (rc != 0 ? rc : BI_ERR_CAPTURE);
+    }
+    bi_graph_exec exec = 0;
+    rc = inst_fn(&exec, graph, 0);
+    free_fn(graph);
+    if (rc != 0 || exec == 0) {
+        return -(int64_t) (rc != 0 ? rc : BI_ERR_CAPTURE);
+    }
+    for (int k = 0; k < BI_MAX_GRAPHS; ++k) {
+        if (!g_graph_live[k]) {
+            g_graph_execs[k] = exec;
+            g_graph_live[k] = 1;
+            return (int64_t) k;
+        }
+    }
+    execfree_fn(exec);
+    return -(int64_t) BI_ERR_REGISTRY_FULL;
+}
+
+/// Replays a captured graph on the shim's stream, ordered with the launches around it.
+int32_t bi_graph_replay(int64_t handle) {
+    static bi_fn_glaunch fn = 0;
+    if (handle < 0 || handle >= BI_MAX_GRAPHS || !g_graph_live[handle]) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (fn == 0) {
+        void * drv = bi_dlopen_first((const char * const[]) {"libcuda.so.1", "libcuda.so", 0});
+        if (drv == 0) {
+            return BI_ERR_CAPTURE;
+        }
+        fn = (bi_fn_glaunch) dlsym(drv, "cuGraphLaunch");
+        if (fn == 0) {
+            return BI_ERR_CAPTURE;
+        }
+    }
+    bi_stream s = stream();
+    if (s == 0) {
+        return BI_ERR_NO_STREAM;
+    }
+    return fn(g_graph_execs[handle], s);
+}
+
+/// Destroys a captured graph's executable; a handle that is not live is refused.
+int32_t bi_graph_release(int64_t handle) {
+    static bi_fn_gexecfree fn = 0;
+    if (handle < 0 || handle >= BI_MAX_GRAPHS || !g_graph_live[handle]) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (fn == 0) {
+        void * drv = bi_dlopen_first((const char * const[]) {"libcuda.so.1", "libcuda.so", 0});
+        if (drv == 0) {
+            return BI_ERR_CAPTURE;
+        }
+        fn = (bi_fn_gexecfree) dlsym(drv, "cuGraphExecDestroy");
+        if (fn == 0) {
+            return BI_ERR_CAPTURE;
+        }
+    }
+    int rc = fn(g_graph_execs[handle]);
+    if (rc == 0) {
+        g_graph_live[handle] = 0;
+        g_graph_execs[handle] = 0;
+    }
+    return rc;
+}
