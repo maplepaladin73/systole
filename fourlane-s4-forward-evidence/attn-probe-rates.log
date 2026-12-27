@@ -1,0 +1,39 @@
+query-v2 test scope=local release=true
+glimmer.s7g one attention call at a 2048-position window (depth 0, Direct) release
+  fail cases=1: s7g one attention call: the window, and the spans, one lane and four
+  geometry: KV_RING=2048 WINDOW=2048 group_global=1024 group_window=64 kv_heads=2 combine_blocks=32
+  card: wave_groups=170 block slots=340 (170 multiprocessors x 2 blocks a multiprocessor)
+  cache: cap 32768, layers 0..3 (0 windowed, 3 full span); cells_mb is the set's cell bytes, gbs is those over its us
+ATTN_CALL mode=serial kind=window npos=2048 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=1.048576 us=34.345 gbs=30.530674
+ATTN_CALL mode=serial kind=window npos=32768 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=1.048576 us=34.085 gbs=30.763563
+ATTN_CALL mode=serial kind=global npos=2048 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=1.048576 us=22.933 gbs=45.723454
+ATTN_CALL mode=serial kind=global npos=8192 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=4.194304 us=59.523 gbs=70.46526
+ATTN_CALL mode=serial kind=global npos=32768 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=16.777216 us=207.343 gbs=80.915276
+ATTN_CALL mode=serial kind=window npos=2048 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=4.194304 us=123.715 gbs=33.902958
+ATTN_CALL mode=serial kind=window npos=32768 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=4.194304 us=123.855 gbs=33.86463
+ATTN_CALL mode=serial kind=global npos=2048 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=4.194304 us=78.529 gbs=53.410896
+ATTN_CALL mode=serial kind=global npos=8192 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=16.777216 us=225.888 gbs=74.27227
+ATTN_CALL mode=serial kind=global npos=32768 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=67.108864 us=816.269 gbs=82.21416
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768
+blood failure: test glimmer.s7g one attention call at a 2048-position window returned error cuda.Error (tag 1), propagated by '?' or 'fail'
+
+s7g one attention call: the window, and the spans, one lane and four
+  geometry: KV_RING=2048 WINDOW=2048 group_global=1024 group_window=64 kv_heads=2 combine_blocks=32
+  card: wave_groups=170 block slots=340 (170 multiprocessors x 2 blocks a multiprocessor)
+  cache: cap 32768, layers 0..3 (0 windowed, 3 full span); cells_mb is the set's cell bytes, gbs is those over its us
+ATTN_CALL mode=serial kind=window npos=2048 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=1.048576 us=34.345 gbs=30.530674
+ATTN_CALL mode=serial kind=window npos=32768 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=1.048576 us=34.085 gbs=30.763563
+ATTN_CALL mode=serial kind=global npos=2048 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=1.048576 us=22.933 gbs=45.723454
+ATTN_CALL mode=serial kind=global npos=8192 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=4.194304 us=59.523 gbs=70.46526
+ATTN_CALL mode=serial kind=global npos=32768 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=16.777216 us=207.343 gbs=80.915276
+ATTN_CALL mode=serial kind=window npos=2048 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=4.194304 us=123.715 gbs=33.902958
+ATTN_CALL mode=serial kind=window npos=32768 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=4.194304 us=123.855 gbs=33.86463
+ATTN_CALL mode=serial kind=global npos=2048 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=4.194304 us=78.529 gbs=53.410896
+ATTN_CALL mode=serial kind=global npos=8192 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=16.777216 us=225.888 gbs=74.27227
+ATTN_CALL mode=serial kind=global npos=32768 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=67.108864 us=816.269 gbs=82.21416
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768
+blood failure: test glimmer.s7g one attention call at a 2048-position window returned error cuda.Error (tag 1), propagated by '?' or 'fail'
+
+  rerun: blood test 'glimmer.s7g one attention call at a 2048-position window' --engine native --release
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
