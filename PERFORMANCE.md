@@ -2614,6 +2614,46 @@ standard producer-consumer GEMM pipeline practice (CUTLASS SM100 pipelines, Apac
 technique level, as credited in 8.43/8.44); the race decomposition and the tid-0 gate
 design are ours.
 
+### 8.46 The post-8.45 cost map: the GEMM's structural end, and the attention slice sized as the next arc
+
+Two measurements close out the GEMM arc and pick the next one.
+
+**The GEMM's remaining 100 us, decomposed** (`gemm-barrier-sweep/` extended with
+`mk_floor7.py`, `bench_floor7.c`, `w_floor7.cu`): the z/m floor probes re-run against the
+shipped b7 structure, so the slices are honest for the kernel as it now runs:
+
+| variant | change | us | what it isolates |
+|---|---|---|---|
+| b7 (shipped 8.45) | -- | 256.0 | the whole kernel |
+| z7 | compute -> 2 dependent shared loads | 147.5 | the new floor: copy stream + gate + arrives + scale regs |
+| m7 | x/code loads -> constants, mma+mul kept | 202.8 | the mma+mul issue cost alone |
+
+So 256 = 147.5 (stream and gate -- of which the pure-tile probe still says ~115 is the
+TMA stream and ~32 the tid-0 gate/arrive path) + 55.3 (mma+mul) + 53.2 (the real shared
+loads: codes bytes, lut16 lookups, x uint4s). The three levers against those slices are
+all recorded dead ends or pack-format work: PRMT in-register dequant regressed (8.43 q),
+the x loads are already one uint4 a k-tile (8.44), deeper rings to loosen the gate are
+blocked by the 48 KB static-shared cap, and halving the codes/lut class requires the
+pack-swizzle (adjacent code bytes per lane, u16 loads) -- a pack-format change with its
+own parity pass. The weight-read slice now runs 814 GB/s of the 1.69 TB/s ceiling; the
+GEMM arc parks here at 256 us and the attention slice takes priority, because:
+
+**The attention slice is 25x off its floor.** The shipped fused full-span call at
+262136 positions, one lane, eight positions (`prefill-attn-fused-s7j.log`, the current
+fused kernel, parity-exact against the split path): 2934 us a call reading 134 MB of KV --
+**46 GB/s effective** against a 1.69 TB/s ceiling and a ~79 us memory floor. The batched
+call before fusion was 3886 us, so the fusion took 1.3x; the design study's tensor-core
+route (GQA head-packing into the mma M dimension, `mma.sync` m16n8k16 with int8-KV
+dot products and online softmax) projects ~300-500 us for this exact call shape at
+60-75% of bandwidth -- a 6-10x lever on the slice, and the slice is the better part of
+the step's non-weight time. The next arc is that kernel: probe harness first (the s7j
+bign bench is the instrument), parity against the split path, then ship behind the
+existing gates.
+
+Provenance: floor-probe method ours (as 8.43); the attention target and its tensor-core
+route are the design study's (DESIGN-STUDY.md section 4.1; FlashInfer GQA head-packing
+and FlashAttention online-softmax, Apache-2.0/MIT, technique level as credited there).
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
