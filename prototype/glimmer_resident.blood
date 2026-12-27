@@ -171,7 +171,7 @@ fn dev_matvec_into4(
     let .Some(i) = dev_index(dev, offset) else {
         fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
     }
-    cuda.Gpu.gemm_nvfp4_k4(y0, y1, y2, y3, dev.codes[i], dev.scales[i], x0, x1, x2, x3, rows, k, ts,
+    cuda.Gpu.gemm_nvfp4_k4t(y0, y1, y2, y3, dev.codes[i], dev.scales[i], x0, x1, x2, x3, rows, k, ts,
         16u64, 8u64)?
 }
 

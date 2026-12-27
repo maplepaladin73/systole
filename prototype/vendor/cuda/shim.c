@@ -3737,7 +3737,7 @@ static const char * BI_TMA_SRC =
     "    float * __restrict__ y2, float * __restrict__ y3,\n"
     "    float * __restrict__ y4, float * __restrict__ y5,\n"
     "    float * __restrict__ y6, float * __restrict__ y7,\n"
-    "    int rows, int cols, float ts) {\n"
+    "    int rows, int cols, float ts, int live) {\n"
     "  const int tid = threadIdx.x;\n"
     "  const int warp = tid >> 5;\n"
     "  const int lane = tid & 31;\n"
@@ -3897,7 +3897,7 @@ static const char * BI_TMA_SRC =
     "    const int o_pos = (tid >> 3) & 7;\n"
     "    const int o_row = tid & 7;\n"
     "    const int row = first + o_nt * 8 + o_row;\n"
-    "    if (row < rows) {\n"
+    "    if (row < rows && o_pos < live) {\n"
     "      const float v = (red[0][o_nt][o_pos][o_row] + red[1][o_nt][o_pos][o_row]\n"
     "                    + red[2][o_nt][o_pos][o_row] + red[3][o_nt][o_pos][o_row]) * ts;\n"
     "      float * yp = (o_pos == 0) ? y0 : (o_pos == 1) ? y1 : (o_pos == 2) ? y2 : (o_pos == 3) ? y3\n"
@@ -6020,9 +6020,10 @@ int32_t bi_gemm_nvfp4_tma(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }
+    int i_live = 8;
     void * args[] = {&tm, &xh_addr, &xl_addr, &scales_addr,
                      &ya0, &ya1, &ya2, &ya3, &ya4, &ya5, &ya6, &ya7,
-                     &i_rows, &i_cols, &ts};
+                     &i_rows, &i_cols, &ts, &i_live};
     unsigned blocks = (unsigned) ((rows + 63) / 64);
     rc = launch(g_kernel_gemm_tma, blocks, 1, 1, 1024, 1, 1, 0, (void *) stream(), args, 0);
     if (rc != 0) {
@@ -6101,6 +6102,111 @@ int32_t bi_gemm_nvfp4_k4(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t
                      &i_rows, &i_cols, &ts};
     unsigned blocks = (unsigned) ((rows + 63) / 64);
     int rc = launch(g_kernel_gemm_k4, blocks, 1, 1, 1024, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// The four decode lanes through the tensor-tile TMA GEMM of 8.31/8.32, with the buffers and
+// arguments of `bi_gemm_nvfp4_k4`: one codes tile a chunk on the bulk engine, the split
+// pre-pass feeding four live positions (the dead M rows carry lane 0's data, never written
+// out -- `live` masks the epilogue). The two shape knobs are accepted and ignored.
+int32_t bi_gemm_nvfp4_k4t(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t codes,
+                         int64_t scales, int64_t x0, int64_t x1, int64_t x2, int64_t x3,
+                         int64_t rows, int64_t cols, int64_t ts_bits, int64_t rows_per,
+                         int64_t warps_in) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_codes = resolve(codes);
+    bi_slot * s_scales = resolve(scales);
+    bi_slot * s_x0 = resolve(x0);
+    bi_slot * s_x1 = resolve(x1);
+    bi_slot * s_x2 = resolve(x2);
+    bi_slot * s_x3 = resolve(x3);
+    bi_slot * s_d0 = resolve(d0);
+    bi_slot * s_d1 = resolve(d1);
+    bi_slot * s_d2 = resolve(d2);
+    bi_slot * s_d3 = resolve(d3);
+    if (s_codes == 0 || s_scales == 0 || s_x0 == 0 || s_x1 == 0 || s_x2 == 0 || s_x3 == 0
+        || s_d0 == 0 || s_d1 == 0 || s_d2 == 0 || s_d3 == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (rows <= 0 || cols <= 0 || cols % 16 != 0 || rows > 2147483647LL || cols > 2147483647LL) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t groups = cols / 16;
+    if (s_codes->bytes < (bi_size_t) (rows * (cols / 2)) ||
+        s_scales->bytes < (bi_size_t) (rows * groups)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_x0->bytes < (bi_size_t) (cols * 4) || s_x1->bytes < (bi_size_t) (cols * 4) ||
+        s_x2->bytes < (bi_size_t) (cols * 4) || s_x3->bytes < (bi_size_t) (cols * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_d0->bytes < (bi_size_t) (rows * 4) || s_d1->bytes < (bi_size_t) (rows * 4) ||
+        s_d2->bytes < (bi_size_t) (rows * 4) || s_d3->bytes < (bi_size_t) (rows * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int64_t codes_addr = s_codes->address;
+    int64_t scales_addr = s_scales->address;
+    int64_t xa0 = s_x0->address;
+    int64_t xa1 = s_x1->address;
+    int64_t xa2 = s_x2->address;
+    int64_t xa3 = s_x3->address;
+    int64_t ya0 = s_d0->address;
+    int64_t ya1 = s_d1->address;
+    int64_t ya2 = s_d2->address;
+    int64_t ya3 = s_d3->address;
+    (void) rows_per;
+    (void) warps_in;
+    int i_rows = (int) rows;
+    int i_cols = (int) cols;
+    float ts;
+    memcpy(&ts, &ts_bits, sizeof(float));
+    int64_t tm = 0;
+    int32_t tm_rc = bi_tm_lookup(codes_addr, rows, cols, &tm);
+    if (tm_rc != 0) {
+        return tm_rc;
+    }
+    int64_t nchunk = ((cols / 16) + 15) / 16;
+    bi_size_t ws = (bi_size_t) nchunk * 8 * 256 * 2;
+    if (g_ws_bytes < ws) {
+        if (g_xh_ws != 0) {
+            cudaFree(g_xh_ws);
+        }
+        if (g_xl_ws != 0) {
+            cudaFree(g_xl_ws);
+        }
+        g_xh_ws = 0;
+        g_xl_ws = 0;
+        g_ws_bytes = 0;
+        if (cudaMalloc(&g_xh_ws, ws) != 0 || cudaMalloc(&g_xl_ws, ws) != 0) {
+            return BI_ERR_REGISTRY_FULL;
+        }
+        g_ws_bytes = ws;
+    }
+    int64_t xh_addr = (int64_t) (intptr_t) g_xh_ws;
+    int64_t xl_addr = (int64_t) (intptr_t) g_xl_ws;
+    int i_live = 4;
+    void * split_args[] = {&xa0, &xa1, &xa2, &xa3, &xa0, &xa0, &xa0, &xa0,
+                           &xh_addr, &xl_addr, &i_cols};
+    int rc = launch(g_kernel_x_split8, (unsigned) nchunk, 1, 1, 256, 1, 1, 0, (void *) stream(),
+                    split_args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    void * args[] = {&tm, &xh_addr, &xl_addr, &scales_addr,
+                     &ya0, &ya1, &ya2, &ya3, &ya0, &ya0, &ya0, &ya0,
+                     &i_rows, &i_cols, &ts, &i_live};
+    unsigned blocks = (unsigned) ((rows + 63) / 64);
+    rc = launch(g_kernel_gemm_tma, blocks, 1, 1, 1024, 1, 1, 0, (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }
