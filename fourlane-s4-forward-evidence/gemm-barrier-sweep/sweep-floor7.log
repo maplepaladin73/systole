@@ -1,0 +1,39 @@
+  bad pos=0 row=56 (blk 0 r56) got=27.6536 want=27.6548
+  bad pos=0 row=59 (blk 0 r59) got=-7.68812 want=-7.6892
+  bad pos=0 row=60 (blk 0 r60) got=-33.8019 want=-33.8029
+  bad pos=0 row=64 (blk 1 r0) got=19.5644 want=19.5658
+  bad pos=0 row=65 (blk 1 r1) got=53.2255 want=53.2271
+  bad pos=0 row=66 (blk 1 r2) got=70.9559 want=70.9587
+  bad pos=0 row=67 (blk 1 r3) got=-32.5599 want=-32.5613
+  bad pos=0 row=68 (blk 1 r4) got=-65.0665 want=-65.0682
+  bad pos=0 row=70 (blk 1 r6) got=-55.3664 want=-55.3678
+  bad pos=0 row=71 (blk 1 r7) got=27.8171 want=27.8182
+  bad pos=0 row=72 (blk 1 r8) got=-1.67448 want=-1.67337
+  bad pos=0 row=74 (blk 1 r10) got=7.8277 want=7.82905
+gemm_tma_b7 PARITY worst=0.0136108 mean=0.000600406 nbad=11493 | gemm us=256.0 GB/s=814 | split+gemm us=260.4 GB/s=801
+  bad pos=0 row=0 (blk 0 r0) got=25.2069 want=-1.02494
+  bad pos=0 row=1 (blk 0 r1) got=0 want=-0.350414
+  bad pos=0 row=2 (blk 0 r2) got=25.7283 want=0.0319522
+  bad pos=0 row=3 (blk 0 r3) got=0 want=1.68378
+  bad pos=0 row=4 (blk 0 r4) got=24.8008 want=0.772096
+  bad pos=0 row=5 (blk 0 r5) got=0 want=0.437104
+  bad pos=0 row=6 (blk 0 r6) got=25.6587 want=1.1989
+  bad pos=0 row=7 (blk 0 r7) got=0 want=-0.516504
+  bad pos=0 row=8 (blk 0 r8) got=25.6081 want=-1.00261
+  bad pos=0 row=9 (blk 0 r9) got=0 want=-1.78487
+  bad pos=0 row=10 (blk 0 r10) got=25.522 want=-2.46825
+  bad pos=0 row=11 (blk 0 r11) got=0 want=1.88694
+gemm_tma_z7 PARITY worst=659.578 mean=32.6704 nbad=65527 | gemm us=145.4 GB/s=1434 | split+gemm us=149.4 GB/s=1396
+  bad pos=0 row=0 (blk 0 r0) got=-0.000625 want=-1.02494
+  bad pos=0 row=1 (blk 0 r1) got=-0.000625 want=-0.350414
+  bad pos=0 row=2 (blk 0 r2) got=0 want=0.0319522
+  bad pos=0 row=3 (blk 0 r3) got=-0.000625 want=1.68378
+  bad pos=0 row=4 (blk 0 r4) got=-0.000625 want=0.772096
+  bad pos=0 row=5 (blk 0 r5) got=0 want=0.437104
+  bad pos=0 row=6 (blk 0 r6) got=-0.000625 want=1.1989
+  bad pos=0 row=7 (blk 0 r7) got=-0.000625 want=-0.516504
+  bad pos=0 row=8 (blk 0 r8) got=0 want=-1.00261
+  bad pos=0 row=9 (blk 0 r9) got=-0.000625 want=-1.78487
+  bad pos=0 row=10 (blk 0 r10) got=-0.000625 want=-2.46825
+  bad pos=0 row=11 (blk 0 r11) got=0 want=1.88694
+gemm_tma_m7 PARITY worst=634.384 mean=25.5759 nbad=65518 | gemm us=202.8 GB/s=1028 | split+gemm us=206.6 GB/s=1009
