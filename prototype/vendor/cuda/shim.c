@@ -2393,6 +2393,42 @@ static const char * BI_KERNEL_SRC =
     "  }\n"
     "}\n"
     "\n"
+    "// The four lanes through one launch: `blockIdx.z` is the lane, so each lane's reduction runs\n"
+    "// with the same single-block, 1024-thread mapping `res_norm` used and the arithmetic is\n"
+    "// bit-identical to four separate calls. `kv_attend_dev4` batches the attention the same way.\n"
+    "extern \"C\" __global__ void res_norm4(const float * __restrict__ s0, const float * __restrict__ s1,\n"
+    "                                      const float * __restrict__ s2, const float * __restrict__ s3,\n"
+    "                                      const float * __restrict__ w0, const float * __restrict__ w1,\n"
+    "                                      const float * __restrict__ w2, const float * __restrict__ w3,\n"
+    "                                      float * __restrict__ d0, float * __restrict__ d1,\n"
+    "                                      float * __restrict__ d2, float * __restrict__ d3,\n"
+    "                                      long long woff, int n, float eps) {\n"
+    "  __shared__ float red[32];\n"
+    "  __shared__ float total;\n"
+    "  const int stride = blockDim.x * gridDim.x;\n"
+    "  const int z = blockIdx.z;\n"
+    "  const float * src = (z == 0) ? s0 : (z == 1) ? s1 : (z == 2) ? s2 : s3;\n"
+    "  const float * w = (z == 0) ? w0 : (z == 1) ? w1 : (z == 2) ? w2 : w3;\n"
+    "  float * dst = (z == 0) ? d0 : (z == 1) ? d1 : (z == 2) ? d2 : d3;\n"
+    "  float sumsq = 0.0f;\n"
+    "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) sumsq += src[i] * src[i];\n"
+    "  for (int off = 16; off > 0; off >>= 1) sumsq += __shfl_down_sync(0xffffffffu, sumsq, off);\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  if (lane == 0) red[warp] = sumsq;\n"
+    "  __syncthreads();\n"
+    "  if (threadIdx.x == 0) {\n"
+    "    float t = 0.0f;\n"
+    "    for (int k = 0; k < (int) (blockDim.x >> 5); ++k) t += red[k];\n"
+    "    total = t;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const float inv = rsqrtf(total / (float) n + eps);\n"
+    "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
+    "    dst[i] = src[i] * inv * (w == 0 ? 1.0f : w[woff + i]);\n"
+    "  }\n"
+    "}\n"
+    "\n"
     "// One block a head: the first `nq` blocks norm, scale and rotate a query head, the next `nk` a key head.\n"
     "// `src` holds q | gate | k | v by rows, so the key heads start at `koff`. The rotation is rotate-half, the\n"
     "// convention `rope_rotate_tab` uses: `cos[i]` and `sin[i]` turn `(i, i + dim/2)`.\n"
@@ -2823,6 +2859,7 @@ static void * g_kernel_elem_norm = 0;
 static void * g_kernel_elem_silu = 0;
 static void * g_kernel_elem_add = 0;
 static void * g_kernel_res_norm = 0;
+static void * g_kernel_res_norm4 = 0;
 static void * g_kernel_res_qk = 0;
 static void * g_kernel_res_gate = 0;
 static void * g_kernel_res_copy = 0;
@@ -4082,6 +4119,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_elem_silu = 0;
     void * fn_elem_add = 0;
     void * fn_res_norm = 0;
+    void * fn_res_norm4 = 0;
     void * fn_res_qk = 0;
     void * fn_res_gate = 0;
     void * fn_res_copy = 0;
@@ -4122,7 +4160,8 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_gemv_nv4_k4t, mod, "gemv_nvfp4_k4t") != 0
         || cu_fn(&fn_elem_norm, mod, "elem_norm") != 0 || cu_fn(&fn_elem_silu, mod, "elem_silu") != 0
         || cu_fn(&fn_elem_add, mod, "elem_add") != 0
-        || cu_fn(&fn_res_norm, mod, "res_norm") != 0 || cu_fn(&fn_res_qk, mod, "res_qk") != 0
+        || cu_fn(&fn_res_norm, mod, "res_norm") != 0
+        || cu_fn(&fn_res_norm4, mod, "res_norm4") != 0 || cu_fn(&fn_res_qk, mod, "res_qk") != 0
         || cu_fn(&fn_res_gate, mod, "res_gate") != 0 || cu_fn(&fn_res_copy, mod, "res_copy") != 0
         || cu_fn(&fn_res_lora, mod, "res_lora") != 0
         || cu_fn(&fn_res_lora_a, mod, "res_lora_a") != 0
@@ -4170,6 +4209,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_elem_silu = fn_elem_silu;
     g_kernel_elem_add = fn_elem_add;
     g_kernel_res_norm = fn_res_norm;
+    g_kernel_res_norm4 = fn_res_norm4;
     g_kernel_res_qk = fn_res_qk;
     g_kernel_res_gate = fn_res_gate;
     g_kernel_res_copy = fn_res_copy;
@@ -6488,6 +6528,64 @@ int32_t bi_res_norm(int64_t dst, int64_t src, int64_t w, int64_t woff, int64_t n
     memcpy(&eps, &eps_bits, sizeof(float));
     void * args[] = {&src_addr, &w_addr, &dst_addr, &woff, &i_n, &eps};
     return bi_launch_elem(g_kernel_res_norm, 1u, 1024u, args);
+}
+
+// The four lanes' res_norm in one launch (blockIdx.z is the lane): the same single-block,
+// 1024-thread reduction per lane, so the outputs are bit-identical to four `bi_res_norm` calls.
+int32_t bi_res_norm4(int64_t d0, int64_t d1, int64_t d2, int64_t d3,
+                     int64_t s0, int64_t s1, int64_t s2, int64_t s3,
+                     int64_t w0, int64_t w1, int64_t w2, int64_t w3,
+                     int64_t woff, int64_t n, int64_t eps_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (n <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_slot * s_d0; bi_slot * s_d1; bi_slot * s_d2; bi_slot * s_d3;
+    bi_slot * s_s0; bi_slot * s_s1; bi_slot * s_s2; bi_slot * s_s3;
+    bi_slot * s_w0; bi_slot * s_w1; bi_slot * s_w2; bi_slot * s_w3;
+    int32_t rc = res_size(d0, &s_d0, n * 4);
+    if (rc != 0) return rc;
+    rc = res_size(d1, &s_d1, n * 4);
+    if (rc != 0) return rc;
+    rc = res_size(d2, &s_d2, n * 4);
+    if (rc != 0) return rc;
+    rc = res_size(d3, &s_d3, n * 4);
+    if (rc != 0) return rc;
+    rc = res_size(s0, &s_s0, n * 4);
+    if (rc != 0) return rc;
+    rc = res_size(s1, &s_s1, n * 4);
+    if (rc != 0) return rc;
+    rc = res_size(s2, &s_s2, n * 4);
+    if (rc != 0) return rc;
+    rc = res_size(s3, &s_s3, n * 4);
+    if (rc != 0) return rc;
+    if (w0 != 0) { rc = res_size(w0, &s_w0, (woff + n) * 4); if (rc != 0) return rc; } else s_w0 = 0;
+    if (w1 != 0) { rc = res_size(w1, &s_w1, (woff + n) * 4); if (rc != 0) return rc; } else s_w1 = 0;
+    if (w2 != 0) { rc = res_size(w2, &s_w2, (woff + n) * 4); if (rc != 0) return rc; } else s_w2 = 0;
+    if (w3 != 0) { rc = res_size(w3, &s_w3, (woff + n) * 4); if (rc != 0) return rc; } else s_w3 = 0;
+    int64_t sa0 = s_s0->address, sa1 = s_s1->address, sa2 = s_s2->address, sa3 = s_s3->address;
+    int64_t wa0 = s_w0 == 0 ? 0 : s_w0->address;
+    int64_t wa1 = s_w1 == 0 ? 0 : s_w1->address;
+    int64_t wa2 = s_w2 == 0 ? 0 : s_w2->address;
+    int64_t wa3 = s_w3 == 0 ? 0 : s_w3->address;
+    int64_t da0 = s_d0->address, da1 = s_d1->address, da2 = s_d2->address, da3 = s_d3->address;
+    int i_n = (int) n;
+    float eps;
+    memcpy(&eps, &eps_bits, sizeof(float));
+    void * args[] = {&sa0, &sa1, &sa2, &sa3, &wa0, &wa1, &wa2, &wa3,
+                     &da0, &da1, &da2, &da3, &woff, &i_n, &eps};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    rc = launch(g_kernel_res_norm4, 1, 1, 4, 1024, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
 }
 
 // One block a head: `nq` query heads then `nk` key heads, normed, the queries scaled, both rotated when

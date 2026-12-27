@@ -1258,10 +1258,8 @@ pub fn layer_res4(
     }
 
     // the attention norm, per lane, then q | gate | k | v in one product for all four
-    cuda.Gpu.res_norm(r0.normed, r0.resid, r0.norms, nb, EMBED, RMS_EPS)?
-    cuda.Gpu.res_norm(r1.normed, r1.resid, r1.norms, nb, EMBED, RMS_EPS)?
-    cuda.Gpu.res_norm(r2.normed, r2.resid, r2.norms, nb, EMBED, RMS_EPS)?
-    cuda.Gpu.res_norm(r3.normed, r3.resid, r3.norms, nb, EMBED, RMS_EPS)?
+    cuda.Gpu.res_norm4(r0.normed, r1.normed, r2.normed, r3.normed, r0.resid, r1.resid, r2.resid,
+        r3.resid, r0.norms, r1.norms, r2.norms, r3.norms, nb, EMBED, RMS_EPS)?
     let (kq, rq) = layer_shape(l, F_ATTN_QGKV)
     dev_matvec_into4(dev, layer_offset(l, F_ATTN_QGKV), kq, rq, layer_scale(l, F_ATTN_QGKV),
         r0.normed, r1.normed, r2.normed, r3.normed, r0.qg, r1.qg, r2.qg, r3.qg)?
@@ -1327,20 +1325,16 @@ pub fn layer_res4(
         lora_add(r2, w, step, 3u64, 0u64, r2.attn, r2.o)?
         lora_add(r3, w, step, 3u64, 0u64, r3.attn, r3.o)?
     }
-    cuda.Gpu.res_norm(r0.post, r0.o, r0.norms, nb + EMBED, EMBED, POST_EPS)?
-    cuda.Gpu.res_norm(r1.post, r1.o, r1.norms, nb + EMBED, EMBED, POST_EPS)?
-    cuda.Gpu.res_norm(r2.post, r2.o, r2.norms, nb + EMBED, EMBED, POST_EPS)?
-    cuda.Gpu.res_norm(r3.post, r3.o, r3.norms, nb + EMBED, EMBED, POST_EPS)?
+    cuda.Gpu.res_norm4(r0.post, r1.post, r2.post, r3.post, r0.o, r1.o, r2.o, r3.o, r0.norms,
+        r1.norms, r2.norms, r3.norms, nb + EMBED, EMBED, POST_EPS)?
     cuda.Gpu.elem_add(r0.resid, r0.post, EMBED)?
     cuda.Gpu.elem_add(r1.resid, r1.post, EMBED)?
     cuda.Gpu.elem_add(r2.resid, r2.post, EMBED)?
     cuda.Gpu.elem_add(r3.resid, r3.post, EMBED)?
 
     // the ffn: gate and up read the same normed activation once each for four lanes
-    cuda.Gpu.res_norm(r0.m, r0.resid, r0.norms, nb + 2u64 * EMBED, EMBED, RMS_EPS)?
-    cuda.Gpu.res_norm(r1.m, r1.resid, r1.norms, nb + 2u64 * EMBED, EMBED, RMS_EPS)?
-    cuda.Gpu.res_norm(r2.m, r2.resid, r2.norms, nb + 2u64 * EMBED, EMBED, RMS_EPS)?
-    cuda.Gpu.res_norm(r3.m, r3.resid, r3.norms, nb + 2u64 * EMBED, EMBED, RMS_EPS)?
+    cuda.Gpu.res_norm4(r0.m, r1.m, r2.m, r3.m, r0.resid, r1.resid, r2.resid, r3.resid, r0.norms,
+        r1.norms, r2.norms, r3.norms, nb + 2u64 * EMBED, EMBED, RMS_EPS)?
     let (kg, rg) = layer_shape(l, F_FFN_GATE)
     dev_matvec_into4(dev, layer_offset(l, F_FFN_GATE), kg, rg, layer_scale(l, F_FFN_GATE),
         r0.m, r1.m, r2.m, r3.m, r0.gu, r1.gu, r2.gu, r3.gu)?
@@ -1380,10 +1374,8 @@ pub fn layer_res4(
         lora_add(r2, w, step, 6u64, 0u64, r2.s, r2.mlp)?
         lora_add(r3, w, step, 6u64, 0u64, r3.s, r3.mlp)?
     }
-    cuda.Gpu.res_norm(r0.post, r0.mlp, r0.norms, nb + 3u64 * EMBED, EMBED, POST_EPS)?
-    cuda.Gpu.res_norm(r1.post, r1.mlp, r1.norms, nb + 3u64 * EMBED, EMBED, POST_EPS)?
-    cuda.Gpu.res_norm(r2.post, r2.mlp, r2.norms, nb + 3u64 * EMBED, EMBED, POST_EPS)?
-    cuda.Gpu.res_norm(r3.post, r3.mlp, r3.norms, nb + 3u64 * EMBED, EMBED, POST_EPS)?
+    cuda.Gpu.res_norm4(r0.post, r1.post, r2.post, r3.post, r0.mlp, r1.mlp, r2.mlp, r3.mlp,
+        r0.norms, r1.norms, r2.norms, r3.norms, nb + 3u64 * EMBED, EMBED, POST_EPS)?
     cuda.Gpu.elem_add(r0.resid, r0.post, EMBED)?
     cuda.Gpu.elem_add(r1.resid, r1.post, EMBED)?
     cuda.Gpu.elem_add(r2.resid, r2.post, EMBED)?

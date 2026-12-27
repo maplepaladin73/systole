@@ -1,0 +1,104 @@
+=== START zz_s2_attn_parity_long 1798348010 ===
+query-v2 test scope=local release=true
+glimmer.s2 attention split parity at long context (depth 0, Direct) release
+  pass cases=1
+LONG_GEOMETRY old_global_groups=16 old_window_groups=1 new_global_groups=170 new_window_groups=64 npos=4000
+LONG_PARITY_GLOBAL npos=4000 old_groups=16 new_groups=170 partition_max_abs_diff=2.6077032e-8 same_partition_max_abs_diff=0.0
+LONG_PARITY_WINDOW npos=2048 old_groups=1 new_groups=64 partition_max_abs_diff=1.0803342e-7 same_partition_max_abs_diff=0.0
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== END zz_s2_attn_parity_long rc=0 1798348015 ===
+=== START zz_s4_fourlane_lanes 1798348015 ===
+query-v2 test scope=local release=true
+glimmer.a four lane cache holds its lanes apart, and splits positions like one lane does (depth 0, Direct) release
+  pass cases=1
+  group=16384 global: cap=64 groups=1 windowed: cap=2048 groups=1 ring=2048
+  layers whose geometry differs between one lane and four: 0
+  lane readback, worst against the quantiser: 0.0
+  smallest disagreement between two lanes: 58.984253
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== END zz_s4_fourlane_lanes rc=0 1798348017 ===
+=== START zz_s7g_attn 1798348017 ===
+query-v2 test scope=local release=true
+glimmer.s7g one attention call at a 2048-position window (depth 0, Direct) release
+  pass cases=1
+s7g one attention call: the window, and the spans, one lane and four
+  geometry: KV_RING=2048 WINDOW=2048 group_global=1024 group_window=64 kv_heads=2 combine_blocks=32
+  card: wave_groups=170 block slots=340 (170 multiprocessors x 2 blocks a multiprocessor)
+  cache: cap 32768, layers 0..3 (0 windowed, 3 full span); cells_mb is the set's cell bytes, gbs is those over its us
+ATTN_CALL mode=serial kind=window npos=2048 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=1.048576 us=34.105 gbs=30.745522
+ATTN_CALL mode=serial kind=window npos=32768 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=1.048576 us=33.894 gbs=30.93692
+ATTN_CALL mode=serial kind=global npos=2048 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=1.048576 us=22.663 gbs=46.268192
+ATTN_CALL mode=serial kind=global npos=8192 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=4.194304 us=59.743 gbs=70.20578
+ATTN_CALL mode=serial kind=global npos=32768 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=16.777216 us=207.313 gbs=80.92699
+ATTN_CALL mode=serial kind=window npos=2048 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=4.194304 us=123.524 gbs=33.955376
+ATTN_CALL mode=serial kind=window npos=32768 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=4.194304 us=123.504 gbs=33.960876
+ATTN_CALL mode=serial kind=global npos=2048 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=4.194304 us=78.679 gbs=53.309067
+ATTN_CALL mode=serial kind=global npos=8192 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=16.777216 us=225.476 gbs=74.40799
+ATTN_CALL mode=serial kind=global npos=32768 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=67.108864 us=813.7 gbs=82.47372
+ATTN_CALL mode=batched kind=window npos=2048 lanes=4 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=4.194304 us=37.03 gbs=113.26773
+ATTN_PARITY kind=window npos=2048 lanes=4 batch_vs_serial_worst=0.0
+ATTN_CALL mode=batched kind=global npos=32768 lanes=4 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=67.108864 us=283.596 gbs=236.63544
+ATTN_GAIN window_npos=2048 serial_us=123.524 batched_us=37.03 x=3.335782
+ATTN_GAIN global_npos=32768 serial_us=815.032 batched_us=283.596 x=2.873919
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== END zz_s7g_attn rc=0 1798348019 ===
+=== START zz_s7j_bign 1798348019 ===
+query-v2 test scope=local release=true
+glimmer.s7j the batched full-span call at 262144, swept over groups (depth 0, Direct) release
+  pass cases=1
+s7j batched full-span at 262136, one lane, eight positions
+  cells one call reads: 134 MB; serial is eight single-position calls
+BIGN_BATCH groups=85 us=3954.714
+BIGN_BATCH groups=128 us=4032.893
+BIGN_BATCH groups=170 us=3889.321
+BIGN_BATCH groups=256 us=4071.956
+BIGN_BATCH groups=340 us=3903.136
+BIGN_BATCH groups=512 us=4423.902
+BIGN_BATCH groups=1024 us=4689.966
+BIGN_BATCH groups=2048 us=4997.748
+BIGN_FLASH groups=85 us=3015.386
+BIGN_FLASH groups=128 us=3145.322
+BIGN_FLASH groups=170 us=2926.338
+BIGN_FLASH groups=256 us=3032.199
+BIGN_FLASH groups=340 us=2926.789
+BIGN_FLASH groups=512 us=3019.955
+BIGN_FLASH groups=1024 us=3157.766
+BIGN_FLASH groups=2048 us=3449.047
+BIGN_SERIAL groups=170 us=4704.523
+BIGN_PARITY fused-vs-split worst=0.0
+s7j done
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== END zz_s7j_bign rc=0 1798348022 ===
+=== START zz_s8_prefix 1798348022 ===
+query-v2 test scope=local release=true
+glimmer.prefix pool: a reused prefix prefill is bit-identical, rings wrapping at the cut (depth 0, Direct) release
+  pass cases=1
+  arm A prefilled 2064 positions from empty
+  arm B prefilled 2048 from empty and 16 from the pool
+  logits worst over the vocabulary: 0.0
+  cells worst over every layer, rings wrapped: 0.0
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.prefix pool: the mechanics without the model (depth 0, Direct) release
+  pass cases=1
+  copy worst over 32 positions, every layer: 0.0
+  second stream copy worst: 0.0
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
+=== END zz_s8_prefix rc=0 1798348071 ===
+ALL GATES DONE 1798348071

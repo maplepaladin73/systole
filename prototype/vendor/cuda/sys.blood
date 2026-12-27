@@ -110,6 +110,13 @@ pub extern service Sys {
     /// `dst = src * inv_rms * w[woff ..]`, `w` handle 0 for a weightless norm.
     priv fn bi_res_norm(dst: i64, src: i64, w: i64, woff: i64, n: i64, eps_bits: i64) -> i32 = "bi_res_norm";
 
+    /// The four lanes' res_norm in one launch (PERFORMANCE.md 8.34): bit-identical to four
+    /// `bi_res_norm` calls, the lane selected by blockIdx.z.
+    priv fn bi_res_norm4(d0: i64, d1: i64, d2: i64, d3: i64,
+                         s0: i64, s1: i64, s2: i64, s3: i64,
+                         w0: i64, w1: i64, w2: i64, w3: i64,
+                         woff: i64, n: i64, eps_bits: i64) -> i32 = "bi_res_norm4";
+
     /// Per-head norm of the query and key rows, the queries scaled, both rotated when `rope` is set.
     priv fn bi_res_qk(q: i64, k: i64, src: i64, koff: i64, qscale_bits: i64, cos: i64, sin: i64,
                       dim: i64, nq: i64, nk: i64, rope: i64, eps_bits: i64) -> i32 = "bi_res_qk";

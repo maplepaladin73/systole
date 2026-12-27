@@ -2156,6 +2156,35 @@ kernels), which needs no step-state refactor and keeps lane arithmetic bit-ident
 construction. Provenance unchanged: the capture pattern is vLLM/SGLang's (Apache-2.0), the probe is
 ours.
 
+### 8.35 res_norm lane-batched: the four-duplicated norm families through one launch, 82.3 to 78.9 ms a step
+
+The first of 8.34's repriced families. `res_norm4` runs the four lanes' RMSNorm-plus-residual
+through one launch with `blockIdx.z` the lane; each lane keeps the exact single-block, 1024-thread
+mapping the scalar `res_norm` used, so the per-lane arithmetic is bit-identical by construction --
+the same batching `kv_attend_dev4` (8.6) already gives the attention, and the wrapper takes a
+per-lane weight buffer so the weightless step-start norm can ride the same kernel (a null handle
+skips the scale read; that family is still called eagerly once a step until the remaining families
+follow). All four families inside `layer_res4` fused -- the attention-input norm, the post-attention
+norm, the mlp-input norm and the post-mlp norm: 16 launches to 4 per layer call, 816 launches off
+the 68-iteration step, and 4-block launches where four 1-block ones ran back to back on a 170-SM
+card. The 8-lane prefill path (`layer_res8`) keeps its eager calls; it was not the target and its
+per-position rate did not move (9.362 vs 9.385 ms a position at 262144, within run variance).
+
+Measured at 262144, clean card, same day: the four-lane decode step **78856 us -- 50.73 tokens a
+second aggregate -- against 82344 us / 48.58 (8.33)**; span 8192 steps at 40.79 ms (98.06 tok/s)
+and 32768 at 45.57 ms (87.78 tok/s). The 3.5 ms saved is more than 8.34's launch-mechanism bound
+(~1 ms for 816 launches at 1.15 us each): the rest is the gap and tail time of four serialized
+tiny kernels that one 4-block launch does not pay. The lane batch stays bit-identical where the
+gates check it: four lanes 7/7 (16 of 16 argmax agreement, worst logit difference 0.2559 against
+logits reaching +/-18.37), s2 1/1, s4 1/1, s7g 1/1, s7j 1/1, s8 prefix 2/2, the server 19/19
+(`resnorm4-fusion-gates.log` and `resnorm4-resident-serve.log` in `fourlane-s4-forward-evidence/`).
+
+What remains of the family list 8.34 drew up: elem_add (x8), elem_silu (x4), res_qk, res_copy and
+res_gate (x4 each) in `layer_res4`, the once-a-step weightless and onorm norms, and the same
+treatment for `layer_res8` where the prefill path wants it. Provenance unchanged: batching
+lane-duplicated work into one grid is FlashInfer's plan-and-run shape (Apache-2.0) at elementwise
+scale, and the decision to spend the effort here rather than on graph capture is 8.34's own probe.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
