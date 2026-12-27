@@ -301,6 +301,20 @@ pub extern service Sys {
                           groups0: i64, groups1: i64, groups2: i64, groups3: i64,
                           cap: i64, windowed: i64) -> i32 = "bi_kv_attn_l4";
 
+    /// Attention over one layer of four lanes on the tensor cores, the decode shape of
+    /// `kv_attn_partial_m`: one position a lane, the dots in mma.sync with the split-precision
+    /// f16 fragments of 8.24's parity class. The partial table a lane needs is eight slots a
+    /// group (one a warp), so `part{j}` is `part8`-shaped, eight times `part`. The fold is
+    /// `kv_attn_combine_l4` launched with eight times each lane's group count.
+    priv fn bi_kv_attn_m4(cells0: i64, cells1: i64, cells2: i64, cells3: i64,
+                          scales0: i64, scales1: i64, scales2: i64, scales3: i64,
+                          q0: i64, q1: i64, q2: i64, q3: i64,
+                          part0: i64, part1: i64, part2: i64, part3: i64,
+                          o0: i64, o1: i64, o2: i64, o3: i64,
+                          npos0: i64, npos1: i64, npos2: i64, npos3: i64,
+                          groups0: i64, groups1: i64, groups2: i64, groups3: i64,
+                          cap: i64, windowed: i64) -> i32 = "bi_kv_attn_m4";
+
     /// Row-major `c = a * b` over windows of three allocations.
     priv fn bi_sgemm_at(m: i64, n: i64, k: i64, a: i64, a_elem: i64, b: i64, b_elem: i64, c: i64, c_elem: i64) -> i32 = "bi_sgemm_at";
 }

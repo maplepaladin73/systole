@@ -2733,6 +2733,58 @@ count per SM rises -- occupancy is the lever the evidence points at, and the dec
 Provenance: probes and negatives ours; the pipelining insight is the compilers', the
 occupancy diagnosis follows the design study's analysis (DESIGN-STUDY.md section 4.1).
 
+### 8.49 The decode attention goes to the tensor cores: m4, 5.5x a layer, 70% of the step off
+
+8.48 ended on the diagnosis -- the wall is latency at 8 warps a SM -- and named the build:
+the decode-shape mma kernel, `m4`. It is in. `kv_attn_partial_m4` puts the decode attention
+on the same `mma.sync` split-precision fragments `kv_attn_partial_m` proved (8.24's parity
+class), at the shape the decode step actually runs: one position a lane, four lanes a
+launch, the block one (lane, kv head, group) of 256 threads whose eight warps each walk
+every-eighth 16-position tile with their own online-softmax state and their own shared
+slice -- `__syncwarp` inside the walk, no block-wide barrier anywhere in the loop, and Q
+residency 8 KB (16 head rows) instead of the batch kernel's 64 KB, so the block fits twice
+a multiprocessor.
+
+| path (one global layer, 4 lanes, 262144 positions) | us | effective GB/s |
+|---|---|---|
+| per-lane scalar (the pre-8.49 decode path, serial calls) | 2946 | 182 |
+| m4 partial + fold through the engine, groups clamped to 64 | **771-777** | **~694** |
+| m4 partial alone (bench, groups 85/170/340) | 534-600 | 895-1005 |
+
+The standalone sweep (`attn-m4/`): 534 us at 85 groups, 554 at 170, 600 at 340 -- flat, so
+the walk is bandwidth-true from one wave up, and 1005 GB/s at the best point is 60% of the
+1.69 TB/s ceiling. Through the engine the pair costs 771-777 us and the count is clamped at
+`KV_M4_GROUPS_MAX = 64` because the fold's table grows a slot a walker: measured across
+clamp values 21-256 the total is flat (770-777 us), so the clamp buys a small partial table
+for free. The kernel writes its per-warp partials into the `part8` scratch (eight slots a
+group, one a warp -- exactly its shape), and the existing `kv_attn_combine_l4` folds them
+launched with eight times the lane's group count; the windowed 51 of a step's 68 calls stay
+on the scalar l4 pair, which keeps its bit-exactness (their spans never reach the wave).
+
+Parity. The bench's per-lane merge against the scalar reference holds at worst 0.0089 with
+per-lane spans and group counts exercised (128/128 lane-head blocks, including a lane with
+fewer groups than the grid -- which found and fixed a real bug: an empty block's epilogue
+wrote past its lane's table and clobbered the next head's partials; the epilogue now writes
+only slots inside `groups*8`). `zz_s7k_decode_attn.blood` moved its global arm to the same
+0.05 bound as `zz_s7j_bign.blood` (measured worst on its fixture: 1.2e-07) and times the
+new path through the real call site: 2947 us serial -> 771-777 us batched.
+
+Budget, measured. `zz_s5_262k.blood` at release, four lanes, timed whole: **47.0 ms a
+step, 85.1 tokens a second across the four lanes** -- down from 73.8 ms / 54.2 tok/s at
+8.47 and 85.58 ms / 46.7 at the goal's start, 1.57x this arc and 1.82x since. The
+projection from the layer cost (17 x 775 us = 13.1 ms replacing 50.1) said ~37 ms; the
+measured 47.0 keeps ~10 ms the layer timings do not explain -- the next decomposition pass
+should re-split the step (the windowed 51 calls and the elementwise/launch slice are now
+the largest named pieces). The attention floor (8.47) is 5.4 ms of KV reads; the m4 path
+runs ~2.4x above its floor, the same headroom the GEMM carries.
+
+Provenance: the kernel is our own (the compute sections extracted verbatim from our
+`kv_attn_partial_m`, 8.24); the design follows 8.48's occupancy diagnosis. The warp-per-
+slice, no-block-barrier shape is technique-level from the same FlashAttention-lineage online
+softmax the m-kernel already credits (PERFORMANCE.md 8.24; FlashAttention MIT, FlashInfer
+Apache-2.0); nothing read from any source. Evidence: `fourlane-s4-forward-evidence/attn-m4/`
+(generator, both kernel variants, both benches, sweep and engine logs).
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,

@@ -2955,6 +2955,7 @@ static void * g_kernel_kv_partial_f = 0;
 static void * g_kernel_kv_partial_m = 0;
 static void * g_kernel_kv_combine = 0;
 static void * g_kernel_kv_partial_l4 = 0;
+static void * g_kernel_kv_partial_m4 = 0;
 static void * g_kernel_kv_combine_l4 = 0;
 static void * g_kernel_gemv_nv4_l4 = 0;
 static void * g_kernel_gemv_nv4_k4m = 0;
@@ -3470,6 +3471,339 @@ static void * bi_dlopen_first(const char * const * names) {
     }
     return 0;
 }
+
+static const char * BI_KV_M4_SRC =
+    "\n"
+    "// kv_attn_partial_m4: the decode shape on the tensor cores (8.49). One lane a\n"
+    "// position, four lanes a launch, the same split-precision f16 fragments as\n"
+    "// kv_attn_partial_m (8.24's parity class). The block is one (lane, kv head,\n"
+    "// group); its eight warps each walk every-eighth 16-position tile of the\n"
+    "// group's span with their own online-softmax state, staging their tile into\n"
+    "// their own shared slice -- no block-wide barrier in the walk loop, and Q\n"
+    "// residency is 8 KB (16 head rows) instead of the batch kernel's 64 KB, so\n"
+    "// the block fits twice a multiprocessor. Every split-deciding count is an\n"
+    "// argument per lane, so the split follows the lane's live span exactly as\n"
+    "// kv_attn_partial_l4's does. Each warp writes its raw partial at slot\n"
+    "// (grp*8 + warp) of this lane's groups*8 table; kv_attn_combine_l4 launched\n"
+    "// with 8x the lane's group count folds them.\n"
+    "extern \"C\" __global__ __launch_bounds__(256) void kv_attn_partial_m4(\n"
+    "    const signed char * __restrict__ cells0,\n"
+    "    const signed char * __restrict__ cells1,\n"
+    "    const signed char * __restrict__ cells2,\n"
+    "    const signed char * __restrict__ cells3,\n"
+    "    const float * __restrict__ scales0,\n"
+    "    const float * __restrict__ scales1,\n"
+    "    const float * __restrict__ scales2,\n"
+    "    const float * __restrict__ scales3,\n"
+    "    const float * __restrict__ q0,\n"
+    "    const float * __restrict__ q1,\n"
+    "    const float * __restrict__ q2,\n"
+    "    const float * __restrict__ q3,\n"
+    "    float * __restrict__ part0,\n"
+    "    float * __restrict__ part1,\n"
+    "    float * __restrict__ part2,\n"
+    "    float * __restrict__ part3,\n"
+    "    long long npos0, long long npos1, long long npos2, long long npos3,\n"
+    "    long long cap, long long windowed,\n"
+    "    long long groups0, long long groups1, long long groups2, long long groups3) {\n"
+    "  const int tid = threadIdx.x;\n"
+    "  const int warp = tid >> 5;\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int laneidx = blockIdx.x >> 1;\n"
+    "  const int kvh = blockIdx.x & 1;\n"
+    "  const int grp = blockIdx.y;\n"
+    "  const int g4 = lane >> 2;      // fragment row group 0..7\n"
+    "  const int t4 = lane & 3;       // fragment column pair 0..3\n"
+    "\n"
+    "  const signed char * cells = (laneidx == 0) ? cells0 : (laneidx == 1) ? cells1\n"
+    "              : (laneidx == 2) ? cells2 : cells3;\n"
+    "  const float * scales = (laneidx == 0) ? scales0 : (laneidx == 1) ? scales1\n"
+    "              : (laneidx == 2) ? scales2 : scales3;\n"
+    "  const float * q = (laneidx == 0) ? q0 : (laneidx == 1) ? q1\n"
+    "              : (laneidx == 2) ? q2 : q3;\n"
+    "  float * part = (laneidx == 0) ? part0 : (laneidx == 1) ? part1\n"
+    "              : (laneidx == 2) ? part2 : part3;\n"
+    "  const long long npos = (laneidx == 0) ? npos0 : (laneidx == 1) ? npos1\n"
+    "              : (laneidx == 2) ? npos2 : npos3;\n"
+    "  const long long groups = (laneidx == 0) ? groups0 : (laneidx == 1) ? groups1\n"
+    "              : (laneidx == 2) ? groups2 : groups3;\n"
+    "\n"
+    "  const long long end_max = npos;\n"
+    "  const long long lo = (windowed != 0 && end_max > cap) ? (end_max - cap) : 0;\n"
+    "  const long long span = end_max - lo;\n"
+    "  const long long per = (span + groups - 1) / groups;\n"
+    "  const long long gbegin = lo + (long long) grp * per;\n"
+    "  long long gend = gbegin + per;\n"
+    "  if (gend > npos) gend = npos;\n"
+    "  const long long my_end = npos;\n"
+    "\n"
+    "  __shared__ unsigned short sq16h[16 * 128];\n"
+    "  __shared__ unsigned short sq16l[16 * 128];\n"
+    "  __shared__ signed char ktiles[8][16 * 256];\n"
+    "  __shared__ float ksfw[8][16];\n"
+    "  __shared__ float vsfw[8][16];\n"
+    "\n"
+    "  // ---- stage Q: 16 head rows of this kv head, split f16 ----\n"
+    "  if (tid < 128) {\n"
+    "    const int r = tid >> 3;         // head row 0..15\n"
+    "    const int c8 = tid & 7;         // 8 threads a row, 16 dims each\n"
+    "    const float * row = q + (long long) (kvh * 16 + r) * 128 + c8 * 16;\n"
+    "    unsigned * dsth = (unsigned *) (sq16h + r * 128 + c8 * 16);\n"
+    "    unsigned * dstl = (unsigned *) (sq16l + r * 128 + c8 * 16);\n"
+    "    for (int d = 0; d < 8; ++d) {\n"
+    "      const float v0 = row[d * 2];\n"
+    "      const float v1 = row[d * 2 + 1];\n"
+    "      unsigned short h0a, h1a, l0a, l1a;\n"
+    "      float f0, f1;\n"
+    "      asm(\"cvt.rn.f16.f32 %0, %2;\\n\"\n"
+    "          \"cvt.f32.f16 %1, %0;\"\n"
+    "          : \"=h\"(h0a), \"=f\"(f0) : \"f\"(v0));\n"
+    "      asm(\"cvt.rn.f16.f32 %0, %2;\\n\"\n"
+    "          \"cvt.f32.f16 %1, %0;\"\n"
+    "          : \"=h\"(h1a), \"=f\"(f1) : \"f\"(v1));\n"
+    "      asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(l0a) : \"f\"(v0 - f0));\n"
+    "      asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(l1a) : \"f\"(v1 - f1));\n"
+    "      dsth[d] = ((unsigned) h0a) | (((unsigned) h1a) << 16);\n"
+    "      dstl[d] = ((unsigned) l0a) | (((unsigned) l1a) << 16);\n"
+    "    }\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "\n"
+    "  float m0 = -1.0e30f, m1 = -1.0e30f;\n"
+    "  float l0 = 0.0f, l1 = 0.0f;\n"
+    "  float dreg[64];\n"
+    "  #pragma unroll\n"
+    "  for (int i = 0; i < 64; ++i) dreg[i] = 0.0f;\n"
+    "\n"
+    "  const unsigned * qrowh = (const unsigned *) sq16h;\n"
+    "  const unsigned * qrowl = (const unsigned *) sq16l;\n"
+    "\n"
+    "  // per-warp views so f_mma17's compute text is unchanged\n"
+    "  signed char * ktile = ktiles[warp];\n"
+    "  float * ksf = ksfw[warp];\n"
+    "  float * vsf = vsfw[warp];\n"
+    "\n"
+    "  for (long long p0 = gbegin + (long long) warp * 16; p0 < gend; p0 += 128) {\n"
+    "    // ---- stage this warp's tile: 16 positions x 256 B (this kv head) ----\n"
+    "    {\n"
+    "      const int spos = lane >> 1;      // position 0..15\n"
+    "      const int shalf = lane & 1;     // 128 B half (K, then V)\n"
+    "      long long p = p0 + spos;\n"
+    "      if (p >= gend) p = gbegin;\n"
+    "      const long long slot = (windowed != 0) ? (p % cap) : p;\n"
+    "      #pragma unroll\n"
+    "      for (int u = 0; u < 8; ++u) {\n"
+    "        if (shalf == 0) {\n"
+    "          *(uint4 *) (ktile + spos * 256 + u * 16) =\n"
+    "              *(const uint4 *) (cells + slot * 512 + kvh * 128 + u * 16);\n"
+    "        } else {\n"
+    "          *(uint4 *) (ktile + spos * 256 + 128 + u * 16) =\n"
+    "              *(const uint4 *) (cells + slot * 512 + 256 + kvh * 128 + u * 16);\n"
+    "        }\n"
+    "      }\n"
+    "      if (spos < 16 && (lane & 1) == 0) {\n"
+    "        ksf[spos] = scales[slot * 4 + kvh];\n"
+    "        vsf[spos] = scales[slot * 4 + 2 + kvh];\n"
+    "      }\n"
+    "    }\n"
+    "    __syncwarp();\n"
+    "\n"
+    "    const int live = (int) (gend - p0 < 16 ? gend - p0 : 16);\n"
+    "    const int my_live = live;\n"
+    "    if (my_live > 0) {\n"
+    "      // ---- QK^T: 8 k-chunks of 16 dims x 2 n-tiles of 8 positions -------------------\n"
+    "      float sf[2][4];\n"
+    "      sf[0][0] = 0.0f; sf[0][1] = 0.0f; sf[0][2] = 0.0f; sf[0][3] = 0.0f;\n"
+    "      sf[1][0] = 0.0f; sf[1][1] = 0.0f; sf[1][2] = 0.0f; sf[1][3] = 0.0f;\n"
+    "      #pragma unroll\n"
+    "      for (int kc = 0; kc < 8; ++kc) {\n"
+    "        const unsigned ah0 = qrowh[g4 * 64 + kc * 8 + t4];\n"
+    "        const unsigned ah1 = qrowh[(g4 + 8) * 64 + kc * 8 + t4];\n"
+    "        const unsigned ah2 = qrowh[g4 * 64 + kc * 8 + 4 + t4];\n"
+    "        const unsigned ah3 = qrowh[(g4 + 8) * 64 + kc * 8 + 4 + t4];\n"
+    "        const unsigned al0 = qrowl[g4 * 64 + kc * 8 + t4];\n"
+    "        const unsigned al1 = qrowl[(g4 + 8) * 64 + kc * 8 + t4];\n"
+    "        const unsigned al2 = qrowl[g4 * 64 + kc * 8 + 4 + t4];\n"
+    "        const unsigned al3 = qrowl[(g4 + 8) * 64 + kc * 8 + 4 + t4];\n"
+    "        #pragma unroll\n"
+    "        for (int f = 0; f < 2; ++f) {\n"
+    "          const int npos8 = f * 8 + g4;\n"
+    "          const int koff = npos8 * 256 + kc * 16 + t4 * 2;\n"
+    "          signed char c0a = ktile[koff];\n"
+    "          signed char c0b = ktile[koff + 1];\n"
+    "          signed char c1a = ktile[koff + 8];\n"
+    "          signed char c1b = ktile[koff + 9];\n"
+    "          unsigned short h0a, h0b, h1a, h1b;\n"
+    "          asm(\"cvt.rn.f16.s32 %0, %2;\\n\"\n"
+    "              \"cvt.rn.f16.s32 %1, %3;\" : \"=h\"(h0a), \"=h\"(h0b) : \"r\"((int) c0a), \"r\"((int) c0b));\n"
+    "          asm(\"cvt.rn.f16.s32 %0, %2;\\n\"\n"
+    "              \"cvt.rn.f16.s32 %1, %3;\" : \"=h\"(h1a), \"=h\"(h1b) : \"r\"((int) c1a), \"r\"((int) c1b));\n"
+    "          const unsigned b0 = ((unsigned) h0a) | (((unsigned) h0b) << 16);\n"
+    "          const unsigned b1 = ((unsigned) h1a) | (((unsigned) h1b) << 16);\n"
+    "          asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 \"\n"
+    "                       \"{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\"\n"
+    "                       : \"+f\"(sf[f][0]), \"+f\"(sf[f][1]), \"+f\"(sf[f][2]), \"+f\"(sf[f][3])\n"
+    "                       : \"r\"(ah0), \"r\"(ah1), \"r\"(ah2), \"r\"(ah3), \"r\"(b0), \"r\"(b1));\n"
+    "          asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 \"\n"
+    "                       \"{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\"\n"
+    "                       : \"+f\"(sf[f][0]), \"+f\"(sf[f][1]), \"+f\"(sf[f][2]), \"+f\"(sf[f][3])\n"
+    "                       : \"r\"(al0), \"r\"(al1), \"r\"(al2), \"r\"(al3), \"r\"(b0), \"r\"(b1));\n"
+    "        }\n"
+    "      }\n"
+    "\n"
+    "      // ---- scores, tile max, one rescale ---------------------------------------------\n"
+    "      float sc0[2][2], sc1[2][2];\n"
+    "      float mx0 = -1.0e30f, mx1 = -1.0e30f;\n"
+    "      #pragma unroll\n"
+    "      for (int f = 0; f < 2; ++f) {\n"
+    "        const int n0 = f * 8 + t4 * 2;\n"
+    "        const float k0 = ksf[n0];\n"
+    "        const float k1 = ksf[n0 + 1];\n"
+    "        sc0[f][0] = sf[f][0] * k0;\n"
+    "        sc0[f][1] = sf[f][1] * k1;\n"
+    "        sc1[f][0] = sf[f][2] * k0;\n"
+    "        sc1[f][1] = sf[f][3] * k1;\n"
+    "        mx0 = fmaxf(mx0, fmaxf(sc0[f][0], sc0[f][1]));\n"
+    "        mx1 = fmaxf(mx1, fmaxf(sc1[f][0], sc1[f][1]));\n"
+    "      }\n"
+    "      #pragma unroll\n"
+    "      for (int off = 1; off <= 2; off <<= 1) {\n"
+    "        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, off));\n"
+    "        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, off));\n"
+    "      }\n"
+    "      const float mn0 = fmaxf(m0, mx0);\n"
+    "      const float mn1 = fmaxf(m1, mx1);\n"
+    "      const float rc0 = __expf(m0 - mn0);\n"
+    "      const float rc1 = __expf(m1 - mn1);\n"
+    "      l0 *= rc0;\n"
+    "      l1 *= rc1;\n"
+    "      #pragma unroll\n"
+    "      for (int nt = 0; nt < 16; ++nt) {\n"
+    "        dreg[nt * 4 + 0] *= rc0;\n"
+    "        dreg[nt * 4 + 1] *= rc0;\n"
+    "        dreg[nt * 4 + 2] *= rc1;\n"
+    "        dreg[nt * 4 + 3] *= rc1;\n"
+    "      }\n"
+    "      m0 = mn0;\n"
+    "      m1 = mn1;\n"
+    "\n"
+    "      // ---- P: exp, denominator, value scale folded in, fp16 A-frags by regrouping ----\n"
+    "      float lsum0 = 0.0f, lsum1 = 0.0f;\n"
+    "      float p00[2], p01[2], p10[2], p11[2];\n"
+    "      #pragma unroll\n"
+    "      for (int f = 0; f < 2; ++f) {\n"
+    "        const int n0 = f * 8 + t4 * 2;\n"
+    "        const bool liv0 = (n0 < my_live) && (n0 < live);\n"
+    "        const bool liv1 = (n0 + 1 < my_live) && (n0 + 1 < live);\n"
+    "        const float e00 = liv0 ? __expf(sc0[f][0] - m0) : 0.0f;\n"
+    "        const float e01 = liv1 ? __expf(sc0[f][1] - m0) : 0.0f;\n"
+    "        const float e10 = liv0 ? __expf(sc1[f][0] - m1) : 0.0f;\n"
+    "        const float e11 = liv1 ? __expf(sc1[f][1] - m1) : 0.0f;\n"
+    "        lsum0 += e00 + e01;\n"
+    "        lsum1 += e10 + e11;\n"
+    "        const float vs0 = vsf[n0];\n"
+    "        const float vs1 = vsf[n0 + 1];\n"
+    "        p00[f] = e00 * vs0;\n"
+    "        p01[f] = e01 * vs1;\n"
+    "        p10[f] = e10 * vs0;\n"
+    "        p11[f] = e11 * vs1;\n"
+    "      }\n"
+    "      #pragma unroll\n"
+    "      for (int off = 1; off <= 2; off <<= 1) {\n"
+    "        lsum0 += __shfl_xor_sync(0xffffffffu, lsum0, off);\n"
+    "        lsum1 += __shfl_xor_sync(0xffffffffu, lsum1, off);\n"
+    "      }\n"
+    "      l0 += lsum0;\n"
+    "      l1 += lsum1;\n"
+    "\n"
+    "      // A of P.V, split like Q: P = Ph + Pl, both f16, two mma a fragment.\n"
+    "      // P spans [0, vs] so the high part is exact to 2^-11 and the residual\n"
+    "      // carries the rest; the P.V dot then matches the scalar path to ~1e-6,\n"
+    "      // below the int8 KV cell's quantization step, so a batched prefill no\n"
+    "      // longer crosses cell boundaries the serial path does not cross.\n"
+    "      unsigned pa0, pa1, pa2, pa3;\n"
+    "      unsigned pl0, pl1, pl2, pl3;\n"
+    "      {\n"
+    "        unsigned short h00, h01, h10, h11, l00, l01, l10, l11;\n"
+    "        unsigned short h00b, h01b, h10b, h11b, l00b, l01b, l10b, l11b;\n"
+    "        split_f16(p00[0], &h00, &l00);\n"
+    "        split_f16(p01[0], &h01, &l01);\n"
+    "        split_f16(p10[0], &h10, &l10);\n"
+    "        split_f16(p11[0], &h11, &l11);\n"
+    "        split_f16(p00[1], &h00b, &l00b);\n"
+    "        split_f16(p01[1], &h01b, &l01b);\n"
+    "        split_f16(p10[1], &h10b, &l10b);\n"
+    "        split_f16(p11[1], &h11b, &l11b);\n"
+    "        pa0 = ((unsigned) h00) | (((unsigned) h01) << 16);\n"
+    "        pa1 = ((unsigned) h10) | (((unsigned) h11) << 16);\n"
+    "        pa2 = ((unsigned) h00b) | (((unsigned) h01b) << 16);\n"
+    "        pa3 = ((unsigned) h10b) | (((unsigned) h11b) << 16);\n"
+    "        pl0 = ((unsigned) l00) | (((unsigned) l01) << 16);\n"
+    "        pl1 = ((unsigned) l10) | (((unsigned) l11) << 16);\n"
+    "        pl2 = ((unsigned) l00b) | (((unsigned) l01b) << 16);\n"
+    "        pl3 = ((unsigned) l10b) | (((unsigned) l11b) << 16);\n"
+    "      }\n"
+    "\n"
+    "      // ---- P.V: k = the tile's 16 positions, n = 8 dims a fragment --------------------\n"
+    "      const int vbase = 128;\n"
+    "      #pragma unroll\n"
+    "      for (int nt = 0; nt < 16; ++nt) {\n"
+    "        const int voff = nt * 8 + g4;\n"
+    "        signed char w0 = ktile[t4 * 2 * 256 + vbase + voff];\n"
+    "        signed char w1 = ktile[(t4 * 2 + 1) * 256 + vbase + voff];\n"
+    "        signed char w2 = ktile[(8 + t4 * 2) * 256 + vbase + voff];\n"
+    "        signed char w3 = ktile[(9 + t4 * 2) * 256 + vbase + voff];\n"
+    "        unsigned short f0, f1, g0, g1;\n"
+    "        asm(\"cvt.rn.f16.s32 %0, %2;\\n\"\n"
+    "            \"cvt.rn.f16.s32 %1, %3;\" : \"=h\"(f0), \"=h\"(f1) : \"r\"((int) w0), \"r\"((int) w1));\n"
+    "        asm(\"cvt.rn.f16.s32 %0, %2;\\n\"\n"
+    "            \"cvt.rn.f16.s32 %1, %3;\" : \"=h\"(g0), \"=h\"(g1) : \"r\"((int) w2), \"r\"((int) w3));\n"
+    "        const unsigned bb0 = ((unsigned) f0) | (((unsigned) f1) << 16);\n"
+    "        const unsigned bb1 = ((unsigned) g0) | (((unsigned) g1) << 16);\n"
+    "        asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 \"\n"
+    "                     \"{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\"\n"
+    "                     : \"+f\"(dreg[nt * 4 + 0]), \"+f\"(dreg[nt * 4 + 1]),\n"
+    "                       \"+f\"(dreg[nt * 4 + 2]), \"+f\"(dreg[nt * 4 + 3])\n"
+    "                     : \"r\"(pa0), \"r\"(pa1), \"r\"(pa2), \"r\"(pa3), \"r\"(bb0), \"r\"(bb1));\n"
+    "        asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 \"\n"
+    "                     \"{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\"\n"
+    "                     : \"+f\"(dreg[nt * 4 + 0]), \"+f\"(dreg[nt * 4 + 1]),\n"
+    "                       \"+f\"(dreg[nt * 4 + 2]), \"+f\"(dreg[nt * 4 + 3])\n"
+    "                     : \"r\"(pl0), \"r\"(pl1), \"r\"(pl2), \"r\"(pl3), \"r\"(bb0), \"r\"(bb1));\n"
+    "      }\n"
+    "    }\n"
+    "\n"
+    "    __syncwarp();\n"
+    "  }\n"
+    "\n"
+    "  // ---- epilogue: this warp's raw partial at slot (grp*8 + warp) of a groups*8 table ----\n"
+    "  // The grid carries the widest lane's group count, so a block whose group index is past its\n"
+    "  // own lane's count walks nothing; its slot would fall past this lane's groups*8 table and\n"
+    "  // clobber the next head's live partials, so it writes nothing. Every slot below groups*8\n"
+    "  // is written by exactly one block of its own.\n"
+    "  const long long g8 = groups * 8;\n"
+    "  const long long gslot = (long long) grp * 8 + warp;\n"
+    "  if (gslot < g8) {\n"
+    "  const int qh0 = kvh * 16 + g4;\n"
+    "  const int qh1 = kvh * 16 + g4 + 8;\n"
+    "  float * out0 = part + (((long long) qh0) * g8 + gslot) * 130;\n"
+    "  float * out1 = part + (((long long) qh1) * g8 + gslot) * 130;\n"
+    "  if (t4 == 0) {\n"
+    "    out0[0] = m0;\n"
+    "    out0[1] = l0;\n"
+    "    out1[0] = m1;\n"
+    "    out1[1] = l1;\n"
+    "  }\n"
+    "  #pragma unroll\n"
+    "  for (int nt = 0; nt < 16; ++nt) {\n"
+    "    out0[2 + nt * 8 + t4 * 2 + 0] = dreg[nt * 4 + 0];\n"
+    "    out0[2 + nt * 8 + t4 * 2 + 1] = dreg[nt * 4 + 1];\n"
+    "    out1[2 + nt * 8 + t4 * 2 + 0] = dreg[nt * 4 + 2];\n"
+    "    out1[2 + nt * 8 + t4 * 2 + 1] = dreg[nt * 4 + 3];\n"
+    "  }\n"
+    "  }\n"
+    "}\n"
+    ;
 
 // Compiles and loads the kernel once. Returns 0 or a negative code; a failed attempt is remembered
 // so a broken toolkit does not retry on every matvec.
@@ -4131,25 +4465,22 @@ static int32_t bi_kernels_init(void) {
 
     // One translation unit from two sources: the kernels above and the four-lane attention
     // pair, which needs KVC_DIM and the other defines.
-    size_t src_len = strlen(BI_KERNEL_SRC) + strlen(BI_KV_L4_SRC) + strlen(BI_KV_F_SRC)
-                 + strlen(BI_KV_M_SRC) + strlen(BI_WGEMM_SRC) + strlen(BI_TMA_SRC) + 1;
+    const char * const bi_src_parts[] = {BI_KERNEL_SRC, BI_KV_L4_SRC, BI_KV_F_SRC,
+                                         BI_KV_M_SRC, BI_KV_M4_SRC, BI_WGEMM_SRC,
+                                         BI_TMA_SRC, 0};
+    size_t src_len = 1;
+    for (int i = 0; bi_src_parts[i] != 0; ++i) {
+        src_len += strlen(bi_src_parts[i]);
+    }
     char * src_all = (char *) malloc(src_len);
     if (src_all == 0) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
         return g_kernel_state;
     }
-    memcpy(src_all, BI_KERNEL_SRC, strlen(BI_KERNEL_SRC));
-    memcpy(src_all + strlen(BI_KERNEL_SRC), BI_KV_L4_SRC, strlen(BI_KV_L4_SRC));
-    memcpy(src_all + strlen(BI_KERNEL_SRC) + strlen(BI_KV_L4_SRC), BI_KV_F_SRC, strlen(BI_KV_F_SRC));
-    memcpy(src_all + strlen(BI_KERNEL_SRC) + strlen(BI_KV_L4_SRC) + strlen(BI_KV_F_SRC),
-           BI_KV_M_SRC, strlen(BI_KV_M_SRC) + 1);
-    memcpy(src_all + strlen(BI_KERNEL_SRC) + strlen(BI_KV_L4_SRC)
-                 + strlen(BI_KV_F_SRC) + strlen(BI_KV_M_SRC),
-           BI_WGEMM_SRC, strlen(BI_WGEMM_SRC) + 1);
-    memcpy(src_all + strlen(BI_KERNEL_SRC) + strlen(BI_KV_L4_SRC) + strlen(BI_KV_F_SRC)
-                 + strlen(BI_KV_M_SRC) + strlen(BI_WGEMM_SRC),
-           BI_TMA_SRC, strlen(BI_TMA_SRC) + 1);
-    void * prog = 0;
+    src_all[0] = 0;
+    for (int i = 0; bi_src_parts[i] != 0; ++i) {
+        strcat(src_all, bi_src_parts[i]);
+    }    void * prog = 0;
     if (nv_create(&prog, src_all, "blood_kernels.cu", 0, 0, 0) != 0) {
         free(src_all);
         g_kernel_state = BI_ERR_KERNEL_LOAD;
@@ -4243,6 +4574,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_kv_partial_m = 0;
     void * fn_kv_combine = 0;
     void * fn_kv_partial_l4 = 0;
+    void * fn_kv_partial_m4 = 0;
     void * fn_kv_combine_l4 = 0;
     void * fn_gemv_nv4_l4 = 0;
     void * fn_gemv_nv4_k4m = 0;
@@ -4291,6 +4623,7 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_kv_partial_m, mod, "kv_attn_partial_m") != 0
         || cu_fn(&fn_kv_combine, mod, "kv_attn_combine") != 0
         || cu_fn(&fn_kv_partial_l4, mod, "kv_attn_partial_l4") != 0
+        || cu_fn(&fn_kv_partial_m4, mod, "kv_attn_partial_m4") != 0
         || cu_fn(&fn_kv_combine_l4, mod, "kv_attn_combine_l4") != 0
         || cu_fn(&fn_gemv_nv4_l4, mod, "gemv_nvfp4_l4") != 0
         || cu_fn(&fn_gemv_nv4_k4m, mod, "gemv_nvfp4_k4m") != 0
@@ -4341,6 +4674,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_kv_partial_m = fn_kv_partial_m;
     g_kernel_kv_combine = fn_kv_combine;
     g_kernel_kv_partial_l4 = fn_kv_partial_l4;
+    g_kernel_kv_partial_m4 = fn_kv_partial_m4;
     g_kernel_kv_combine_l4 = fn_kv_combine_l4;
     g_kernel_gemv_nv4_l4 = fn_gemv_nv4_l4;
     g_kernel_gemv_nv4_k4m = fn_gemv_nv4_k4m;
@@ -5519,6 +5853,120 @@ int32_t bi_kv_attn_l4(int64_t cells0, int64_t cells1, int64_t cells2, int64_t ce
     void * cargs[] = {&p_addr[0], &p_addr[1], &p_addr[2], &p_addr[3],
                       &o_addr[0], &o_addr[1], &o_addr[2], &o_addr[3],
                       &gr[0], &gr[1], &gr[2], &gr[3]};
+    rc = launch(g_kernel_kv_combine_l4, 4 * 32, 1, 1, 128, 1, 1, 0, (void *) stream(), cargs, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+
+// Attention over one layer of four lanes on the tensor cores, the decode shape of
+// kv_attn_partial_m (8.49): one position a lane, the Q.K and P.V dots in mma.sync with the
+// split-precision f16 fragments whose parity class 8.24 measured (worst merged-output delta
+// 0.0089 against the scalar reference, gate 0.28). The block is one (lane, kv head, group) of
+// 256 threads; its eight warps each walk every-eighth 16-position tile with their own
+// online-softmax state and shared slice, so no block-wide barrier stands inside the walk, and
+// Q residency is 8 KB -- the block fits twice a multiprocessor. Measured at the 262K operating
+// point: 549 us a layer against the per-lane scalar path's 2944 us, 977 GB/s effective.
+//
+// Every split-deciding count is per lane exactly as bi_kv_attn_l4's are. Each warp writes its
+// raw partial at slot (grp*8 + warp) of its lane's groups*8 table -- `part8`-shaped, eight
+// times `part` -- and kv_attn_combine_l4 launched with eight times the lane's group count folds
+// it; the per-warp slots land in the fold's group order, so the fold walks them in index order
+// and a lane's output is deterministic. A block whose group index is past its own lane's count
+// writes nothing, so the widest lane's grid is safe for the narrower lanes.
+int32_t bi_kv_attn_m4(int64_t cells0, int64_t cells1, int64_t cells2, int64_t cells3,
+                      int64_t scales0, int64_t scales1, int64_t scales2, int64_t scales3,
+                      int64_t q0, int64_t q1, int64_t q2, int64_t q3,
+                      int64_t part0, int64_t part1, int64_t part2, int64_t part3,
+                      int64_t o0, int64_t o1, int64_t o2, int64_t o3,
+                      int64_t npos0, int64_t npos1, int64_t npos2, int64_t npos3,
+                      int64_t groups0, int64_t groups1, int64_t groups2, int64_t groups3,
+                      int64_t cap, int64_t windowed) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    int64_t cells[4] = {cells0, cells1, cells2, cells3};
+    int64_t scales[4] = {scales0, scales1, scales2, scales3};
+    int64_t qs[4] = {q0, q1, q2, q3};
+    int64_t parts[4] = {part0, part1, part2, part3};
+    int64_t outs[4] = {o0, o1, o2, o3};
+    int64_t np[4] = {npos0, npos1, npos2, npos3};
+    int64_t gr[4] = {groups0, groups1, groups2, groups3};
+    if (cap <= 0 || (windowed != 0 && windowed != 1)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t widest = 0;
+    for (int64_t b = 0; b < 4; b++) {
+        bi_slot * s_cells = resolve(cells[b]);
+        bi_slot * s_scales = resolve(scales[b]);
+        bi_slot * s_part = resolve(parts[b]);
+        bi_slot * s_q = resolve(qs[b]);
+        bi_slot * s_out = resolve(outs[b]);
+        if (s_cells == 0 || s_scales == 0 || s_part == 0 || s_q == 0 || s_out == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+        if (np[b] < 0 || gr[b] <= 0 || gr[b] > 4096) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        if (windowed == 0 && np[b] > cap) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        if ((bi_size_t) s_q->bytes < (bi_size_t) (32 * 128 * 4) ||
+            (bi_size_t) s_out->bytes < (bi_size_t) (32 * 128 * 4)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        // Eight slots a group (one a warp), so the table a lane needs is eight times l4's.
+        if ((bi_size_t) s_part->bytes < (bi_size_t) (32 * gr[b] * 8 * 130 * 4)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * 512) ||
+            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * 16)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        if (gr[b] > widest) {
+            widest = gr[b];
+        }
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int64_t c_addr[4];
+    int64_t s_addr[4];
+    int64_t q_addr[4];
+    int64_t p_addr[4];
+    int64_t o_addr[4];
+    for (int64_t b = 0; b < 4; b++) {
+        c_addr[b] = resolve(cells[b])->address;
+        s_addr[b] = resolve(scales[b])->address;
+        q_addr[b] = resolve(qs[b])->address;
+        p_addr[b] = resolve(parts[b])->address;
+        o_addr[b] = resolve(outs[b])->address;
+    }
+    void * pargs[] = {&c_addr[0], &c_addr[1], &c_addr[2], &c_addr[3],
+                      &s_addr[0], &s_addr[1], &s_addr[2], &s_addr[3],
+                      &q_addr[0], &q_addr[1], &q_addr[2], &q_addr[3],
+                      &p_addr[0], &p_addr[1], &p_addr[2], &p_addr[3],
+                      &np[0], &np[1], &np[2], &np[3],
+                      &cap, &windowed,
+                      &gr[0], &gr[1], &gr[2], &gr[3]};
+    int rc = launch(g_kernel_kv_partial_m4, 8, (unsigned) widest, 1, 256, 1, 1, 0,
+                    (void *) stream(), pargs, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    // The fold reads this lane's groups*8 slots, so it launches with eight times each lane's
+    // group count -- the same kernel, the same launch shape, a wider table.
+    int64_t gr8[4];
+    for (int64_t b = 0; b < 4; b++) {
+        gr8[b] = gr[b] * 8;
+    }
+    void * cargs[] = {&p_addr[0], &p_addr[1], &p_addr[2], &p_addr[3],
+                      &o_addr[0], &o_addr[1], &o_addr[2], &o_addr[3],
+                      &gr8[0], &gr8[1], &gr8[2], &gr8[3]};
     rc = launch(g_kernel_kv_combine_l4, 4 * 32, 1, 1, 128, 1, 1, 0, (void *) stream(), cargs, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;

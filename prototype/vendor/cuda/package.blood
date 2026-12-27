@@ -41,6 +41,7 @@ Package {
             "bi_kv_attn_batch_f",
             "bi_kv_attn_batch_m",
             "bi_kv_attn_l4",
+            "bi_kv_attn_m4",
             "bi_gemv_nvfp4_l4",
             "bi_gemv_nvfp4_k4m",
             "bi_gemv_nvfp4_k4p",

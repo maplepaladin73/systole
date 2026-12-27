@@ -19,6 +19,14 @@ pub const KV_GROUP: u64 = 16_384
 /// 64 groups of 32 positions is the minimum of the measured curve.
 pub const KV_WINDOW_POSITIONS: u64 = 32
 
+/// The most position groups a tensor-core m4 attention call splits into. The m4 block is
+/// (lane, kv head, group) with eight warps a block, so `KV_M4_GROUPS_MAX` groups already put
+/// `8 * KV_M4_GROUPS_MAX` walkers on the card -- one full wave at two blocks a multiprocessor
+/// -- and the partial table the fold has to scan grows a slot a walker, so past the wave the
+/// extra groups cost fold time without buying walk time. The count is clamped, not replaced:
+/// a span still splits by its own `kv_span_groups` result, and the clamp only caps it.
+pub const KV_M4_GROUPS_MAX: u64 = 64
+
 /// The most positions a global layer holds: the finish line's context, 4 lanes of 262144.
 pub const KV_CONTEXT: u64 = 262_144
 
@@ -543,10 +551,24 @@ pub fn kv_attend_dev4(
     let widest = if widest > g2 { widest } else { g2 }
     let widest = if widest > g3 { widest } else { g3 }
     if widest >= fill {
-        kv_attend_dev(c, 0u64, layer, q0, o0, npos0)?
-        kv_attend_dev(c, 1u64, layer, q1, o1, npos1)?
-        kv_attend_dev(c, 2u64, layer, q2, o2, npos2)?
-        kv_attend_dev(c, 3u64, layer, q3, o3, npos3)?
+        // At or above the wave the scalar split has no batching to add, so the layer goes to
+        // the tensor cores instead: one m4 launch over all four lanes and the fold, through
+        // the part8 scratch (eight slots a group, one a warp -- exactly this table). The
+        // windowed layers never reach this branch (their spans stay under the wave), so the
+        // scalar l4 pair below keeps the rings.
+        let m0 = if g0 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g0 }
+        let m1 = if g1 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g1 }
+        let m2 = if g2 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g2 }
+        let m3 = if g3 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g3 }
+        cuda.Gpu.kv_attn_m4(l0.cells, l1.cells, l2.cells, l3.cells,
+            l0.scales, l1.scales, l2.scales, l3.scales,
+            q0, q1, q2, q3,
+            c.lanes[0u64].scratch.part8, c.lanes[1u64].scratch.part8,
+            c.lanes[2u64].scratch.part8, c.lanes[3u64].scratch.part8,
+            o0, o1, o2, o3,
+            npos0, npos1, npos2, npos3,
+            m0, m1, m2, m3,
+            l0.cap, l0.windowed)?
         return
     }
     cuda.Gpu.kv_attn_l4(l0.cells, l1.cells, l2.cells, l3.cells,

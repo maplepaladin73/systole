@@ -261,6 +261,18 @@ pub service Gpu {
                   npos0: u64, npos1: u64, npos2: u64, npos3: u64,
                   groups0: u64, groups1: u64, groups2: u64, groups3: u64,
                   cap: u64, windowed: bool) fails { Error }
+
+    /// The tensor-core four-lane decode attention: one launch over the layer instead of two,
+    /// the Q.K and P.V dots in mma.sync. `part{j}` is eight slots a group (one a warp), so a
+    /// `part8`-shaped buffer, eight times the `part` the scalar pair needs.
+    fn kv_attn_m4(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                  scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                  q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                  part0: Buffer, part1: Buffer, part2: Buffer, part3: Buffer,
+                  o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                  npos0: u64, npos1: u64, npos2: u64, npos3: u64,
+                  groups0: u64, groups1: u64, groups2: u64, groups3: u64,
+                  cap: u64, windowed: bool) fails { Error }
     /// Reads `bytes` of `src` once, discarding the result. Exists so a bandwidth number can be
     /// compared against what the card streams with no arithmetic at all.
     fn read_bench(dst: Buffer, src: Buffer, bytes: u64) fails { Error }
@@ -1647,6 +1659,87 @@ pub layer Live: Gpu needs { Sys } {
         }
         let flag = if windowed { 1i64 } else { 0i64 }
         let rc = Sys.bi_kv_attn_l4(
+            cells0.handle.to_i64(), cells1.handle.to_i64(), cells2.handle.to_i64(),
+            cells3.handle.to_i64(),
+            scales0.handle.to_i64(), scales1.handle.to_i64(), scales2.handle.to_i64(),
+            scales3.handle.to_i64(),
+            q0.handle.to_i64(), q1.handle.to_i64(), q2.handle.to_i64(), q3.handle.to_i64(),
+            part0.handle.to_i64(), part1.handle.to_i64(), part2.handle.to_i64(),
+            part3.handle.to_i64(),
+            o0.handle.to_i64(), o1.handle.to_i64(), o2.handle.to_i64(), o3.handle.to_i64(),
+            npos0.to_i64(), npos1.to_i64(), npos2.to_i64(), npos3.to_i64(),
+            groups0.to_i64(), groups1.to_i64(), groups2.to_i64(), groups3.to_i64(),
+            cap.to_i64(), flag)
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// The tensor-core four-lane decode attention (8.49): the Q.K and P.V dots in mma.sync with
+    /// the split-precision f16 fragments of 8.24's parity class, one (lane, kv head, group)
+    /// block of 256 threads whose eight warps each walk every-eighth tile with their own
+    /// online-softmax state. Measured 549 us a layer at the 262K four-lane operating point,
+    /// against the per-lane scalar path's 2944 us.
+    fn kv_attn_m4(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                  scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                  q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                  part0: Buffer, part1: Buffer, part2: Buffer, part3: Buffer,
+                  o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                  npos0: u64, npos1: u64, npos2: u64, npos3: u64,
+                  groups0: u64, groups1: u64, groups2: u64, groups3: u64,
+                  cap: u64, windowed: bool) fails { Error } {
+        let need = 32u64 * 128u64 * 4u64
+        let cs: Vec<Buffer> = Vec.with_capacity(4u64)
+        cs.push(cells0)
+        cs.push(cells1)
+        cs.push(cells2)
+        cs.push(cells3)
+        let ss: Vec<Buffer> = Vec.with_capacity(4u64)
+        ss.push(scales0)
+        ss.push(scales1)
+        ss.push(scales2)
+        ss.push(scales3)
+        let qs: Vec<Buffer> = Vec.with_capacity(4u64)
+        qs.push(q0)
+        qs.push(q1)
+        qs.push(q2)
+        qs.push(q3)
+        let ps: Vec<Buffer> = Vec.with_capacity(4u64)
+        ps.push(part0)
+        ps.push(part1)
+        ps.push(part2)
+        ps.push(part3)
+        let os: Vec<Buffer> = Vec.with_capacity(4u64)
+        os.push(o0)
+        os.push(o1)
+        os.push(o2)
+        os.push(o3)
+        let gr: Vec<u64> = Vec.with_capacity(4u64)
+        gr.push(groups0)
+        gr.push(groups1)
+        gr.push(groups2)
+        gr.push(groups3)
+        for i in 0..4u64 {
+            if qs[i].bytes < need {
+                fail Error.SizeMismatch { expected: need, actual: qs[i].bytes }
+            }
+            if os[i].bytes < need {
+                fail Error.SizeMismatch { expected: need, actual: os[i].bytes }
+            }
+            let part_need = 32u64 * gr[i] * 8u64 * 130u64 * 4u64
+            if ps[i].bytes < part_need {
+                fail Error.SizeMismatch { expected: part_need, actual: ps[i].bytes }
+            }
+            if cs[i].bytes < cap * 512u64 {
+                fail Error.SizeMismatch { expected: cap * 512u64, actual: cs[i].bytes }
+            }
+            if ss[i].bytes < cap * 16u64 {
+                fail Error.SizeMismatch { expected: cap * 16u64, actual: ss[i].bytes }
+            }
+        }
+        let flag = if windowed { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_attn_m4(
             cells0.handle.to_i64(), cells1.handle.to_i64(), cells2.handle.to_i64(),
             cells3.handle.to_i64(),
             scales0.handle.to_i64(), scales1.handle.to_i64(), scales2.handle.to_i64(),
