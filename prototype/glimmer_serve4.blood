@@ -1274,6 +1274,10 @@ pub fn serve4(port: i32)
         // The four-lane pair: a full-width stream and one that holds only the core's layers, split by the
         // group sizes measured for each layer kind. Four lanes of 262144 positions.
         let (kv0, kv1) = kv_new_four_lane(KV_CONTEXT)?
+        // The prompt-prefix pool: one cached prompt's KV, so a request that extends it starts
+        // prefill at the cut instead of from empty. Allocated once here so no request path
+        // ever allocates.
+        let pool = prefix_pool_new()?
         let full_bytes = kv_bytes(kv0)
         let core_bytes = kv_bytes(kv1)
         std.sys.Stdio.write_out("  kv bytes: full ${full_bytes}, core only ${core_bytes}\n")?
@@ -1424,6 +1428,16 @@ pub fn serve4(port: i32)
                         .Admit { prompt, want, temperature, seed, stream, top_k, top_p, stops, stop_ids, chat, presence, frequency } => {
                             let at = free_lane(slots.view_of())
                             slots[at] = slot_open_p(prompt.view_of(), want, temperature, seed, top_k, top_p, presence, frequency)
+                            // A prompt that extends the cached prefix takes the pool: its cells
+                            // land in the lane and prefill resumes at the cut, which is what the
+                            // seconds a shared system prompt costs come down to -- one device copy.
+                            let reuse = prefix_match(pool, prompt.view_of())
+                            if reuse >= PREFIX_MIN {
+                                prefix_take(pool, kv0, kv1, at)?
+                                slots[at].taken = reuse
+                                slots[at].pos = reuse
+                                std.sys.Stdio.write_out("  lane ${at}: ${reuse} of ${prompt.len()} tokens from the prefix pool\\n") catch { _ => () }
+                            }
                             // The counts are read before the lists are moved into the lane's own state,
                             // because the log line below says what was armed.
                             let n_stops = stops.len()
@@ -1467,11 +1481,45 @@ pub fn serve4(port: i32)
                 // chunk's extra time over a plain step, divided by the delay a decoding lane may see. It
                 // settles within a few steps and then follows the span as the context grows.
                 duty = if target_ms > 0u64 { duty_for(target_ms, step_ns, extra_ns) } else { base_duty }
+                // What each lane still had to prefill, so the step's end can tell a chunk path that
+                // just finished from one that is merely between chunks.
+                let rem_pre: [u64; 4] = [slot_remaining(slots[0u64]), slot_remaining(slots[1u64]),
+                    slot_remaining(slots[2u64]), slot_remaining(slots[3u64])]
                 let began = std.sys.Clock.now()
                 let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, duty, pick, pace,
                     mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
                 slots = stepped.slots
                 pace = stepped.pace
+                // The capture moment, per lane: a chunk path that just finished holds its rings as-of
+                // `taken` -- the one instant the pool can store -- and a prompt past the pool's cap is
+                // captured as it crosses the cap, for the same reason at the cut the cap names. Both
+                // before the tail positions and the decode steps advance the rings past it.
+                for i in 0..LANES4 {
+                    let rem_now = slot_remaining(slots[i])
+                    let cap_n = if slots[i].taken == PREFIX_CAP { PREFIX_CAP } else { 0u64 }
+                    let done_n = if rem_pre[i] >= PREFILL_K && rem_now < PREFILL_K && slots[i].state is .Prefill {
+                        slots[i].taken
+                    } else {
+                        0u64
+                    }
+                    let n = if cap_n > done_n { cap_n } else { done_n }
+                    if n >= PREFIX_MIN && n <= PREFIX_CAP && slots[i].state is .Prefill {
+                        // Re-capturing what the pool already holds is a copy for nothing: compared
+                        // token by token, because the hash is over the cut and the prompt is longer.
+                        let same = pool.len == n
+                        if same {
+                            for j in 0..n {
+                                if pool.tokens[j] != slots[i].prompt[j] {
+                                    same = false
+                                }
+                            }
+                        }
+                        if !same {
+                            pool = prefix_fill(move pool, kv0, kv1, i, slots[i].prompt.view_of(), n)?
+                            std.sys.Stdio.write_out("  prefix pool: captured ${n} tokens\\n") catch { _ => () }
+                        }
+                    }
+                }
                 let ended = std.sys.Clock.now()
                 last_step_ns = ended - began
                 // Two measurements, each from the step kind that produces it: a chunk-free step is the plain
