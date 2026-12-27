@@ -1,0 +1,57 @@
+loop_entry host part (rms+2 grms+2 gates(6656 tanh each)+combine): 51.8 us
+loop_mixer host part (grms+2 gates+combine): 44.5 us
+loop_gate (6656 tanh): 17.0 us
+
+per prefill chunk (8 positions, 4 mixers):
+  entry host part  x8 : 414.5 us
+  mixer host part x32 : 1425.6 us
+  total host-only part: 1840.1 us = 1.840 ms
+  plus the card path's round trips: 8 entries x 2 matvecs + 32 mixers x 2 matvecs
+    = 80 cuBLAS GEMV calls each preceded by upload_at + followed by download_at (2 syncs each)
+  loop_entry x 8 (entry matvec pair + gates): 1849.8 us a chunk
+  loop_mixer x 8 x 4 (four mixers, four matvec pairs each): 4677.4 us a chunk
+  total host arithmetic a chunk: 6581.2 us = 6.581 ms
+  against a measured prefill chunk at 262144 of 85.2 ms (8 positions, four lanes,
+  fourlane-s4-forward-evidence/prefill-262k-phases-current.log): 7.72% of the chunk;
+  against a batched chunk of 166.3 ms at 262144 (same log): 3.96% of the chunk
+  inside loop_entry: entry_a 148.7 us, entry_b 30.4 us (one position)
+  entry_b compute: 6656 rows x 32 k x 4 flops = 851968 flops at one position
+---
+loop_entry host part (rms+2 grms+2 gates(6656 tanh each)+combine): 51.8 us
+loop_mixer host part (grms+2 gates+combine): 44.2 us
+loop_gate (6656 tanh): 16.9 us
+
+per prefill chunk (8 positions, 4 mixers):
+  entry host part  x8 : 414.4 us
+  mixer host part x32 : 1413.0 us
+  total host-only part: 1827.4 us = 1.827 ms
+  plus the card path's round trips: 8 entries x 2 matvecs + 32 mixers x 2 matvecs
+    = 80 cuBLAS GEMV calls each preceded by upload_at + followed by download_at (2 syncs each)
+  loop_entry x 8 (entry matvec pair + gates): 1845.8 us a chunk
+  loop_mixer x 8 x 4 (four mixers, four matvec pairs each): 4670.4 us a chunk
+  total host arithmetic a chunk: 6568.4 us = 6.568 ms
+  against a measured prefill chunk at 262144 of 85.2 ms (8 positions, four lanes,
+  fourlane-s4-forward-evidence/prefill-262k-phases-current.log): 7.71% of the chunk;
+  against a batched chunk of 166.3 ms at 262144 (same log): 3.95% of the chunk
+  inside loop_entry: entry_a 148.5 us, entry_b 30.0 us (one position)
+  entry_b compute: 6656 rows x 32 k x 4 flops = 851968 flops at one position
+---
+loop_entry host part (rms+2 grms+2 gates(6656 tanh each)+combine): 51.1 us
+loop_mixer host part (grms+2 gates+combine): 44.3 us
+loop_gate (6656 tanh): 16.9 us
+
+per prefill chunk (8 positions, 4 mixers):
+  entry host part  x8 : 408.7 us
+  mixer host part x32 : 1417.7 us
+  total host-only part: 1826.4 us = 1.826 ms
+  plus the card path's round trips: 8 entries x 2 matvecs + 32 mixers x 2 matvecs
+    = 80 cuBLAS GEMV calls each preceded by upload_at + followed by download_at (2 syncs each)
+  loop_entry x 8 (entry matvec pair + gates): 1840.2 us a chunk
+  loop_mixer x 8 x 4 (four mixers, four matvec pairs each): 4691.2 us a chunk
+  total host arithmetic a chunk: 6583.4 us = 6.583 ms
+  against a measured prefill chunk at 262144 of 85.2 ms (8 positions, four lanes,
+  fourlane-s4-forward-evidence/prefill-262k-phases-current.log): 7.73% of the chunk;
+  against a batched chunk of 166.3 ms at 262144 (same log): 3.96% of the chunk
+  inside loop_entry: entry_a 148.6 us, entry_b 30.3 us (one position)
+  entry_b compute: 6656 rows x 32 k x 4 flops = 851968 flops at one position
+---
