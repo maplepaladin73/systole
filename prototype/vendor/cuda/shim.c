@@ -2801,6 +2801,7 @@ static void * g_kernel_gemv_nv4 = 0;
 static void * g_kernel_read = 0;
 static void * g_kernel_kv_put = 0;
 static void * g_kernel_kv_partial = 0;
+static void * g_kernel_kv_partial_f = 0;
 static void * g_kernel_kv_combine = 0;
 static void * g_kernel_kv_partial_l4 = 0;
 static void * g_kernel_kv_combine_l4 = 0;
@@ -2837,6 +2838,127 @@ static void * g_kernel_gemv_nv4_probe = 0;
 // Which `--gpu-architecture` the kernel was actually compiled for, so a caller can print it and see
 // at a glance whether the seed ran native or through JIT.
 static char g_kernel_arch[32] = {0};
+
+static const char * BI_KV_F_SRC =
+    "// The batched attention of `kv_attn_partial`, one fused walk instead of two: the key and the\n"
+    "// value of a position are loaded once and the running sums are rescaled online, the shape\n"
+    "// FlashAttention gave prefix-scan attention. No score is staged in shared memory, no cell is\n"
+    "// walked twice, and no `__syncwarp` separates the score pass from the value pass.\n"
+    "//\n"
+    "// Two positions a warp-iteration, sixteen lanes a position, eight dimensions a lane: the two\n"
+    "// half-warps keep independent running (max, denominator, sums) over their own positions and are\n"
+    "// folded at the end exactly as the group partials are by `kv_attn_combine`. The output layout is\n"
+    "// that kernel's, so the fold is unchanged.\n"
+    "extern \"C\" __global__ __launch_bounds__(512) void kv_attn_partial_f(\n"
+    "    const signed char * __restrict__ cells,\n"
+    "    const float * __restrict__ scales,\n"
+    "    const float * __restrict__ q0,\n"
+    "    const float * __restrict__ q1,\n"
+    "    const float * __restrict__ q2,\n"
+    "    const float * __restrict__ q3,\n"
+    "    const float * __restrict__ q4,\n"
+    "    const float * __restrict__ q5,\n"
+    "    const float * __restrict__ q6,\n"
+    "    const float * __restrict__ q7,\n"
+    "    float * __restrict__ part,\n"
+    "    long long npos, long long cap, long long groups,\n"
+    "    long long windowed, long long nbatch) {\n"
+    "  if (blockDim.x != 512) return;\n"
+    "  const int b = blockIdx.x;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int grp = blockIdx.y;\n"
+    "  const int kvh = blockIdx.z;\n"
+    "  const int qh = kvh * KVC_QPERKV + warp;\n"
+    "  const float * q = (b == 0) ? q0 : (b == 1) ? q1 : (b == 2) ? q2 : (b == 3) ? q3\n"
+    "                     : (b == 4) ? q4 : (b == 5) ? q5 : (b == 6) ? q6 : q7;\n"
+    "  npos += (long long) b;\n"
+    "  const long long lo = (windowed != 0 && npos > cap) ? (npos - cap) : 0;\n"
+    "  const long long span = npos - lo;\n"
+    "  const long long per = (span + groups - 1) / groups;\n"
+    "  const long long begin = lo + (long long) grp * per;\n"
+    "  long long end = begin + per;\n"
+    "  if (end > npos) end = npos;\n"
+    "\n"
+    "  const float * qrow = q + qh * KVC_DIM;\n"
+    "  const int pl = lane >> 4;\n"
+    "  const int sub = lane & 15;\n"
+    "  const int qoff = sub * 8;\n"
+    "  const float4 qa = *(const float4 *) (qrow + qoff + 0);\n"
+    "  const float4 qb = *(const float4 *) (qrow + qoff + 4);\n"
+    "  float m = -1.0e30f;\n"
+    "  float l = 0.0f;\n"
+    "  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;\n"
+    "  float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;\n"
+    "\n"
+    "  for (long long p0 = begin; p0 < end; p0 += 2) {\n"
+    "    long long p = p0 + pl;\n"
+    "    const bool live = (p < end);\n"
+    "    // A dead lane still reads a valid row so the warp stays whole; its weight is zero.\n"
+    "    if (!live) p = begin;\n"
+    "    const long long slot = (windowed != 0) ? (p % cap) : p;\n"
+    "    const signed char * krow = cells + slot * 512 + kvh * KVC_DIM + qoff;\n"
+    "    const char4 ka = *(const char4 *) (krow + 0);\n"
+    "    const char4 kb = *(const char4 *) (krow + 4);\n"
+    "    float dot = qa.x * (float) ka.x + qa.y * (float) ka.y + qa.z * (float) ka.z + qa.w * (float) ka.w\n"
+    "              + qb.x * (float) kb.x + qb.y * (float) kb.y + qb.z * (float) kb.z + qb.w * (float) kb.w;\n"
+    "    // Four shuffles stay inside the sixteen-lane half, so the two positions never mix.\n"
+    "    for (int off = 8; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);\n"
+    "    const float s = live ? (dot * scales[slot * 4 + kvh]) : -1.0e30f;\n"
+    "    const float mn = fmaxf(m, s);\n"
+    "    const float corr = __expf(m - mn);\n"
+    "    const float pw = live ? __expf(s - mn) : 0.0f;\n"
+    "    const signed char * vrow = cells + slot * 512 + 256 + kvh * KVC_DIM + qoff;\n"
+    "    const char4 va = *(const char4 *) (vrow + 0);\n"
+    "    const char4 vb = *(const char4 *) (vrow + 4);\n"
+    "    const float w = pw * scales[slot * 4 + 2 + kvh];\n"
+    "    l = l * corr + pw;\n"
+    "    a0 = a0 * corr + w * (float) va.x;\n"
+    "    a1 = a1 * corr + w * (float) va.y;\n"
+    "    a2 = a2 * corr + w * (float) va.z;\n"
+    "    a3 = a3 * corr + w * (float) va.w;\n"
+    "    a4 = a4 * corr + w * (float) vb.x;\n"
+    "    a5 = a5 * corr + w * (float) vb.y;\n"
+    "    a6 = a6 * corr + w * (float) vb.z;\n"
+    "    a7 = a7 * corr + w * (float) vb.w;\n"
+    "    m = mn;\n"
+    "  }\n"
+    "\n"
+    "  // Fold the two half-warps: two partial online-softmax states over disjoint positions, combined\n"
+    "  // the same way `kv_attn_combine` combines group partials. Every lane ends with the whole sum.\n"
+    "  const float mo = __shfl_xor_sync(0xffffffffu, m, 16);\n"
+    "  const float lf = __shfl_xor_sync(0xffffffffu, l, 16);\n"
+    "  const float mf = fmaxf(m, mo);\n"
+    "  const float c1 = __expf(m - mf);\n"
+    "  const float c2 = __expf(mo - mf);\n"
+    "  const float tf = l * c1 + lf * c2;\n"
+    "  a0 = a0 * c1 + __shfl_xor_sync(0xffffffffu, a0, 16) * c2;\n"
+    "  a1 = a1 * c1 + __shfl_xor_sync(0xffffffffu, a1, 16) * c2;\n"
+    "  a2 = a2 * c1 + __shfl_xor_sync(0xffffffffu, a2, 16) * c2;\n"
+    "  a3 = a3 * c1 + __shfl_xor_sync(0xffffffffu, a3, 16) * c2;\n"
+    "  a4 = a4 * c1 + __shfl_xor_sync(0xffffffffu, a4, 16) * c2;\n"
+    "  a5 = a5 * c1 + __shfl_xor_sync(0xffffffffu, a5, 16) * c2;\n"
+    "  a6 = a6 * c1 + __shfl_xor_sync(0xffffffffu, a6, 16) * c2;\n"
+    "  a7 = a7 * c1 + __shfl_xor_sync(0xffffffffu, a7, 16) * c2;\n"
+    "\n"
+    "  float * out = part + (((long long) b * 32 + qh) * groups + grp) * (KVC_DIM + 2);\n"
+    "  if (lane == 0) {\n"
+    "    out[0] = mf;\n"
+    "    out[1] = tf;\n"
+    "  }\n"
+    "  if (pl == 0) {\n"
+    "    out[2 + qoff + 0] = a0;\n"
+    "    out[2 + qoff + 1] = a1;\n"
+    "    out[2 + qoff + 2] = a2;\n"
+    "    out[2 + qoff + 3] = a3;\n"
+    "    out[2 + qoff + 4] = a4;\n"
+    "    out[2 + qoff + 5] = a5;\n"
+    "    out[2 + qoff + 6] = a6;\n"
+    "    out[2 + qoff + 7] = a7;\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    ;
 
 // `CUdevice_attribute` values, from cuda.h: 75 is compute capability major, 76 minor.
 #define BI_CU_ATTR_CC_MAJOR 75
@@ -2906,14 +3028,15 @@ static int32_t bi_kernels_init(void) {
 
     // One translation unit from two sources: the kernels above and the four-lane attention
     // pair, which needs KVC_DIM and the other defines.
-    size_t src_len = strlen(BI_KERNEL_SRC) + strlen(BI_KV_L4_SRC) + 1;
+    size_t src_len = strlen(BI_KERNEL_SRC) + strlen(BI_KV_L4_SRC) + strlen(BI_KV_F_SRC) + 1;
     char * src_all = (char *) malloc(src_len);
     if (src_all == 0) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
         return g_kernel_state;
     }
     memcpy(src_all, BI_KERNEL_SRC, strlen(BI_KERNEL_SRC));
-    memcpy(src_all + strlen(BI_KERNEL_SRC), BI_KV_L4_SRC, strlen(BI_KV_L4_SRC) + 1);
+    memcpy(src_all + strlen(BI_KERNEL_SRC), BI_KV_L4_SRC, strlen(BI_KV_L4_SRC));
+    memcpy(src_all + strlen(BI_KERNEL_SRC) + strlen(BI_KV_L4_SRC), BI_KV_F_SRC, strlen(BI_KV_F_SRC) + 1);
     void * prog = 0;
     if (nv_create(&prog, src_all, "blood_kernels.cu", 0, 0, 0) != 0) {
         free(src_all);
@@ -3004,6 +3127,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_read = 0;
     void * fn_kv_put = 0;
     void * fn_kv_partial = 0;
+    void * fn_kv_partial_f = 0;
     void * fn_kv_combine = 0;
     void * fn_kv_partial_l4 = 0;
     void * fn_kv_combine_l4 = 0;
@@ -3040,6 +3164,7 @@ static int32_t bi_kernels_init(void) {
     if (cu_fn(&fn, mod, "dequant_q8_0") != 0 || cu_fn(&fn_gemv, mod, "gemv_q8_0") != 0
         || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0 || cu_fn(&fn_read, mod, "read_bench") != 0
         || cu_fn(&fn_kv_put, mod, "kv_put") != 0 || cu_fn(&fn_kv_partial, mod, "kv_attn_partial") != 0
+        || cu_fn(&fn_kv_partial_f, mod, "kv_attn_partial_f") != 0
         || cu_fn(&fn_kv_combine, mod, "kv_attn_combine") != 0
         || cu_fn(&fn_kv_partial_l4, mod, "kv_attn_partial_l4") != 0
         || cu_fn(&fn_kv_combine_l4, mod, "kv_attn_combine_l4") != 0
@@ -3080,6 +3205,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_read = fn_read;
     g_kernel_kv_put = fn_kv_put;
     g_kernel_kv_partial = fn_kv_partial;
+    g_kernel_kv_partial_f = fn_kv_partial_f;
     g_kernel_kv_combine = fn_kv_combine;
     g_kernel_kv_partial_l4 = fn_kv_partial_l4;
     g_kernel_kv_combine_l4 = fn_kv_combine_l4;
@@ -3909,7 +4035,8 @@ int32_t bi_kv_put(int64_t cells, int64_t scales, int64_t kv, int64_t pos, int64_
 // on the card together and read that group's cells once between them instead of once each.
 static int32_t bi_kv_attn_launch(const int64_t * qs, const int64_t * outs, int64_t nbatch,
                                  int64_t cells, int64_t scales, int64_t part, int64_t npos,
-                                 int64_t cap, int64_t groups, int64_t windowed) {
+                                 int64_t cap, int64_t groups, int64_t windowed,
+                                 void * kpartial) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) {
         return ready;
@@ -3968,7 +4095,7 @@ static int32_t bi_kv_attn_launch(const int64_t * qs, const int64_t * outs, int64
                       &q_addr[0], &q_addr[1], &q_addr[2], &q_addr[3],
                       &q_addr[4], &q_addr[5], &q_addr[6], &q_addr[7],
                       &part_addr, &npos, &cap, &groups, &windowed, &nbatch};
-    int rc = launch(g_kernel_kv_partial, (unsigned) nbatch, (unsigned) groups, BI_KV_HEADS, 512,
+    int rc = launch(kpartial, (unsigned) nbatch, (unsigned) groups, BI_KV_HEADS, 512,
                     1, 1, 0, (void *) stream(), pargs, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
@@ -3994,7 +4121,8 @@ int32_t bi_kv_attn(int64_t cells, int64_t scales, int64_t q, int64_t part, int64
         qs[b] = q;
         outs[b] = out;
     }
-    return bi_kv_attn_launch(qs, outs, 1, cells, scales, part, npos, cap, groups, windowed);
+    return bi_kv_attn_launch(qs, outs, 1, cells, scales, part, npos, cap, groups, windowed,
+                               g_kernel_kv_partial);
 }
 
 // The same, over eight consecutive positions of one prefill batch: `npos` is the first position's
@@ -4008,7 +4136,24 @@ int32_t bi_kv_attn_batch(int64_t cells, int64_t scales,
                          int64_t windowed) {
     int64_t qs[BI_KV_BATCH] = {q0, q1, q2, q3, q4, q5, q6, q7};
     int64_t outs[BI_KV_BATCH] = {o0, o1, o2, o3, o4, o5, o6, o7};
-    return bi_kv_attn_launch(qs, outs, nbatch, cells, scales, part, npos, cap, groups, windowed);
+    return bi_kv_attn_launch(qs, outs, nbatch, cells, scales, part, npos, cap, groups, windowed,
+                             g_kernel_kv_partial);
+}
+
+// The same eight positions through the fused single-walk kernel: one walk loads a position's key and
+// value once and rescales the running sums online, where the split kernel walks every cell twice and
+// stages the scores in shared memory. Same arguments, same partial layout, same fold.
+int32_t bi_kv_attn_batch_f(int64_t cells, int64_t scales,
+                           int64_t q0, int64_t q1, int64_t q2, int64_t q3,
+                           int64_t q4, int64_t q5, int64_t q6, int64_t q7, int64_t part,
+                           int64_t o0, int64_t o1, int64_t o2, int64_t o3,
+                           int64_t o4, int64_t o5, int64_t o6, int64_t o7,
+                           int64_t npos, int64_t nbatch, int64_t cap, int64_t groups,
+                           int64_t windowed) {
+    int64_t qs[BI_KV_BATCH] = {q0, q1, q2, q3, q4, q5, q6, q7};
+    int64_t outs[BI_KV_BATCH] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    return bi_kv_attn_launch(qs, outs, nbatch, cells, scales, part, npos, cap, groups, windowed,
+                             g_kernel_kv_partial_f);
 }
 
 // Attention over one layer of four lanes in two launches, the partial and the fold, instead of the

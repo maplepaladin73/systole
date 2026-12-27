@@ -483,7 +483,7 @@ pub fn kv_attend_dev8(
     // first position's count serves all eight.
     let span = if npos0 < l.cap { npos0 } else { l.cap }
     let groups = kv_span_groups(l.groups, span)
-    cuda.Gpu.kv_attn_batch(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
+    cuda.Gpu.kv_attn_batch_f(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
         c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
         npos0, PREFILL_K, l.cap, groups, l.windowed)?
 }

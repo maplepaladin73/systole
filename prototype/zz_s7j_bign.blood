@@ -86,6 +86,44 @@ test "s7j the batched full-span call at 262144, swept over groups" {
             std.sys.Stdio.write_out("BIGN_BATCH groups=${g} us=${us}\n")?
         }
 
+        // The fused single-walk kernel over the same sweep: one walk a position instead of
+        // two, no score staged in shared memory.
+        for i in 0..8u64 {
+            let g = counts[i]
+            // warm
+            cuda.Gpu.kv_attn_batch_f(l.cells, l.scales,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.part8,
+                c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+                c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+                c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+                c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+                npos0, 8u64, l.cap, g, false)?
+            cuda.Gpu.sync()?
+            let reps: Vec<f32> = Vec.with_capacity(BIGN_REPS)
+            for _ in 0..BIGN_REPS {
+                let t0 = std.sys.Clock.now()
+                cuda.Gpu.kv_attn_batch_f(l.cells, l.scales,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.part8,
+                    c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+                    c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+                    c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+                    c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+                    npos0, 8u64, l.cap, g, false)?
+                cuda.Gpu.sync()?
+                reps.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+            }
+            let us = bign_median(reps)
+            std.sys.Stdio.write_out("BIGN_FLASH groups=${g} us=${us}\n")?
+        }
+
         // Eight serial single-position calls at the same span, at the wave count, for the ratio the
         // chunk's arithmetic needs.
         let reps: Vec<f32> = Vec.with_capacity(BIGN_REPS)
@@ -100,6 +138,40 @@ test "s7j the batched full-span call at 262144, swept over groups" {
             reps.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
         }
         std.sys.Stdio.write_out("BIGN_SERIAL groups=170 us=${bign_median(reps)}\n")?
+
+        // Parity: the fused walk against the split walk, one position at the wave count, the split
+        // kernel answer downloaded first so both land in the same scratch and neither overwrites
+        // the other.
+        cuda.Gpu.kv_attn(l.cells, l.scales, c.lanes[0u64].scratch.q,
+            c.lanes[0u64].scratch.part, c.lanes[0u64].scratch.out,
+            npos0, l.cap, 170u64, false)?
+        cuda.Gpu.sync()?
+        let va = blood_inference.zeros(32u64 * 128u64)
+        cuda.Gpu.download(c.lanes[0u64].scratch.out, mut va.view_of_mut())?
+        cuda.Gpu.kv_attn_batch_f(l.cells, l.scales,
+            c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+            c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+            c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+            c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+            c.lanes[0u64].scratch.part8,
+            c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+            c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+            c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+            c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+            npos0, 1u64, l.cap, 170u64, false)?
+        cuda.Gpu.sync()?
+        let vb = blood_inference.zeros(32u64 * 128u64)
+        cuda.Gpu.download(c.lanes[0u64].scratch.out, mut vb.view_of_mut())?
+        let worst: f32 = 0.0f32
+        for i in 0..va.len() {
+            let d = if va[i] > vb[i] { va[i] - vb[i] } else { vb[i] - va[i] }
+            if d > worst {
+                worst = d
+            }
+        }
+        std.sys.Stdio.write_out("BIGN_PARITY fused-vs-split worst=${worst}\n")?
+        assert worst < 0.05f32
+
         kv_free(c)
         std.sys.Stdio.write_out("s7j done\n")?
     }
