@@ -2562,6 +2562,58 @@ Provenance: the interleaved fragment-staging and wide-load pattern is standard G
 practice (CUTLASS SM100 pipelines, Apache-2.0, technique level, as recorded in 8.43);
 the harness fix and layout are ours.
 
+### 8.45 The barrier path falls: register scales and a tid-0 consumer gate replace the per-chunk __syncthreads
+
+The 8.43 map left ~70 us of the 270 us GEMM in the barrier/sync/scale path. This arc took it
+apart with three probes (`gemm-barrier-sweep/`, generators `mk_barrier*.py`, driver
+`bench_barrier7.c`, log `sweep-b7.log`), all parity-checked against the same reference:
+
+| variant | change | us | GB/s | parity |
+|---|---|---|---|---|
+| u (shipped 8.44) | per-chunk __syncthreads, staged shared scales | 270.3 | 771 | worst 0.0136108 |
+| b1 | no in-loop sync at all (racy floor probe) | 227.3 | 917 | racy by design |
+| b6f | all-thread mbarrier sync, prologue sync fixed | 292.9 | 712 | passes, SLOWER than syncthreads |
+| **b7** | **register scales + tid-0-only consumer gate** | **256.0** | **814** | **bit-identical, 3/3 runs** |
+
+Two lessons from the failures. First, the per-chunk `__syncthreads` was doing double duty:
+the obvious buffer-overwrite gate, and the not-obvious ordering of the *shared scale
+pipeline* -- the staged scale write for chunk c+1 races the scale read of chunk c-1 on the
+same slots, and a syncthreads-free variant that only fixes the buffers still fails parity
+(b5). Second, replacing a block rendezvous with an all-thread mbarrier wait is a *loss*
+(b6f: 292.9) -- 1024 arrivals plus a polling wait cost more than bar.sync.
+
+b7 removes the need for the rendezvous instead of replacing it. Each thread's four scale
+bytes a chunk live in registers (`scur[4]`/`snxt[4]`, prefetched two chunks ahead), so there
+is no shared scale slot to order at all -- the only remaining hazard is the copy
+overwriting a buffer in flight, and only tid 0 needs to care: every thread arrives
+`cbar[buf]` after its mma reads, and tid 0 waits that arrival phase before issuing the copy
+of chunk (c+1) into the buffer last consumed at (c-1). Every other thread waits on nothing
+but the data barriers. The prologue keeps one `__syncthreads` (after mbar init) and the
+epilogue keeps its reduction sync; the loop itself is sync-free.
+
+Shipped into `BI_TMA_SRC` (the 8.44 interleaved layout unchanged). Gates all green
+(`gates845-b7.log`: 37 cases, 0 failures -- s2, s4, s7j, s7g, s8, s7_lane, s9 3/3,
+resident 7/7, serve4 20/20).
+
+**Four lanes at 262144: 73.8 ms a step (54.17 tok/s aggregate), from 76.9 -- a 4% step
+gain**, confirmed twice (73846/73815 us, `zz_s5_262k -k timed whole`). Larger than the
+2 us-per-call sweep delta alone would predict: the register scales also remove the staged
+scale bytes from every chunk's shared traffic and the scale loads from the issue path.
+Cumulative from the goal's 85.58 ms start: **13.7% down, 46.74 -> 54.17 tok/s**. The
+weight-read slice now runs 814 GB/s effective against the 1.69 TB/s ceiling.
+
+The floor probes say what is left: b1's 227 us is the no-sync floor, so ~29 us of
+per-chunk cost remains in b7 (the tid-0 gate and the arrivals), and a deeper ring to
+loosen the gate further is blocked by the 48 KB static-shared cap (depth 3 of scode+sxhl
+alone would exceed it). The honest remaining GEMM headroom without a pack-format change is
+now ~30-50 us a call; the next structural lever is the codes-side load class (lut16
+lookups), then the pack swizzle.
+
+Provenance: the mbarrier consumer-arrival pattern and register-resident operand staging are
+standard producer-consumer GEMM pipeline practice (CUTLASS SM100 pipelines, Apache-2.0,
+technique level, as credited in 8.43/8.44); the race decomposition and the tid-0 gate
+design are ours.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
