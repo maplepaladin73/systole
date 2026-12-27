@@ -1,0 +1,35 @@
+8.69 prefill elementwise fusion (eight-position twins) -- gate record (CPU-only iteration)
+=========================================================================================
+
+Host state: port 8011 LISTENING (serving candidate) throughout; nvidia-smi ~25.7 GB used.
+The loop is CPU-only by policy; nothing below touched the card.
+
+CPU-only checks (no GPU):
+  blood check                                     -> ok: check
+  blood build blood_inference.main --release      -> ok: built blood_inference.main -> blood_inference
+  blood lint                                      -> no new warnings from the new kernels; the new
+                                                     test file has 6 empty_catch_swallow warnings
+                                                     (write_out catch arms), the same style as zz_s7n
+  gcc -fsyntax-only vendor/cuda/shim.c            -> rc=0
+  NVRTC compile of the embedded BI_KERNEL_SRC with --gpu-architecture=compute_120
+                                                   -> nvrtc rc=0; res_norm8, elem_add8, elem_silu8,
+                                                      res_gate8, res_copy8, res_qk8 all present in the
+                                                      translation unit and compile
+  CPU test files (no GPU):
+    glimmer_math          7/7 passed
+    glimmer_http          9/9 passed
+    glimmer_sample        4/4 passed
+    glimmer_serve4        20/20 passed (17 executed + 3 cached)
+    pack_engine           1/1 passed
+    zz_s7b_tokens         4/4 passed
+
+NOT yet run (needs a GPU window with 8011 stopped):
+  BLOOD_PACK=<pack> blood test zz_s7m_elem8.blood --release --show-output
+      arm 1: the six eight-position kernels vs eight single-position calls, per-position
+             bit-identical
+      arm 2: forward_prefill batched at 262144 (head_all) against the 8.25 166.26 ms chunk
+  zz_s6_prefill_parity   (eight positions batched vs eight single-position, argmax parity)
+  zz_s6_prefill_batch    (k8m kernel parity + rate)
+  zz_s5_262k             (prefill chunk time at 262144 -- the number 8.66/8.69 target)
+  full test suite
+  blood build blood_inference.main --release (re-run after any further edit)
