@@ -1901,6 +1901,41 @@ attention (the 68 serialized per-layer launches, roadmap item 2) over ~27 ms of 
 the tile kernel's current rate, so the attention batching and the 8.25 rate work are the two
 levers left.
 
+### 8.27 The four lanes' attention as one launch pair -- where the wave is underfilled
+
+`kv_attend_dev4` was built with `kv_attn_l4` (8.6's geometry, four lanes' partials and combine in
+two launches) but never wired: `layer_res4` still issued four per-lane calls a layer, 272 attention
+launches a step. The recorded reason it stayed dormant was wrong. The open item said the kernel
+`kv_attn_l4` "fails with a `cuda.Error`"; the failure was in the probe itself -- `zz_s7g_attn.blood`
+handed `cuda.Gpu.download` a destination built with `Vec.with_capacity`, whose length is zero, and
+`download` requires the destination length to match the buffer exactly. The kernel was never
+reached. With the destinations sized (`blood_inference.zeros`), s7g passes: the batch is
+**bit-identical to the four single-lane calls** (worst 0.0, as designed -- nothing inside a block
+moves), and the fill it buys is real:
+
+| s7g arm, four lanes | serial (4 launches) | batched (1 pair) | |
+|---|---|---|---|
+| window, 2048 ring | 123.6 us | **37.3 us** | 3.31x |
+| global, 32768 span | 814.7 us | **282.0 us** | 2.89x |
+
+The batch is not taken unconditionally: at 262144 positions a lane's own launch already fills the
+wave (1024 groups against the card's 170), and there the batch measured 2.9 ms a step *slower* --
+four lanes round-robining over 9.4 GB of cells lose DRAM locality that the serial form keeps. So
+`kv_attend_dev4` asks the card for its wave count (`kv_wave_groups()`) and batches only when the
+widest lane's group count is under it. `layer_res4` now calls it once a layer; the four per-lane
+launches are gone from every span the batch can help.
+
+Same-day A/B through the `four lanes` gate, committed tree against this one:
+
+| decode step | before | after |
+|---|---|---|
+| span 8192 | 51.99 ms | **47.42 ms** (84.4 tok/s, 1.10x) |
+| span 32768 | 56.03 ms | **52.30 ms** (76.5 tok/s, 1.07x) |
+| span 262144 | 89.25 ms | pending a full-card run -- a co-resident process held half the card |
+
+The sixteen-token gate is unchanged and green (16/16 argmax, worst 0.2559 against 0.28): the batch
+is a launch-geometry change, bit-identical by construction and by measurement.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
@@ -1955,6 +1990,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | the prefill attention's Q.K and P.V dots on tensor cores, with Q and P each split into a high f16 and a low f16 residual so the dot matches the scalar path's f32 | the GQA head-packing into mma M rows is FlashInfer's (Apache-2.0); the online-softmax tile walk is FlashAttention's (MIT); the two-term high+low precision split is the same decomposition CUTLASS's 3xTF32 GEMM (Apache-2.0) uses to run fp32 work on tensor cores, applied to f16 (§8.24) |
 | the prefill weight read decoded in registers and issued as mma f16 tiles, one read of the codes feeding eight positions | the in-register dequant-to-mma pipeline for small-batch weight-only GEMM is Marlin's (arXiv 2408.11743, in vLLM, Apache-2.0) and llama.cpp's MMQ (MIT); the byte->f16x2 shared table that sm_120's missing e2m1 cvt forces, and the finding itself, are ours (§8.25) |
 | the decode step's four lanes read the weights as one mma M extent, the four live rows of the same tile kernel the prefill path uses | the dead-lane-is-free observation at small M is Marlin's (arXiv 2408.11743, in vLLM Apache-2.0): a memory-bound kernel does not pay for padded rows, so one kernel serves M = 4 and M = 8 (§8.26) |
+| the four decode lanes' attention as one launch pair wherever a lane's own launch leaves the wave underfilled, serial where it does not | the (batch, head, split) grid that FlashInfer's plan-and-run scheduling (Apache-2.0) and FlashDecoding's split-KV (FlashAttention, MIT) both use; the fill-vs-locality crossover -- batch under the wave, serial when a lane self-fills it -- is measured here (§8.27) |
 | byte-level BPE with a GPT-4o pretokenizer, loaded from the pack's own tables | the GPT-2 byte-level BPE that llama.cpp (`gpt2` vocab, MIT) and OpenAI's `tiktoken` (MIT) both implement; the pretokenizer pattern is the pack's, quoted in `tokenizer.json`, not reconstructed from memory |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
@@ -2008,8 +2044,9 @@ blood test --release -k 'a body asks for frames only when' --show-output
 `a pipelined row loop` is section 8.13: the bit parity of `gemv_nvfp4_k4r` against k4m and the cold rate
 sweep over six shapes and four kernels. `the context sizes a user runs` is the step and chunk table at 8192,
 32768 and 262144 -- the number the k4r change moved. `s7g one attention call` is the attention decomposition
-probe; its four-lane arm (`kv_attn_l4`) currently fails with a `cuda.Error` and is the open item recorded in
-section 8.13 and in `SERVE-STREAMING-BRIEF.md`.
+probe; its four-lane arm is green since 8.27 fixed the probe's own download destinations (the recorded
+`kv_attn_l4` failure was the probe handing `download` a zero-length `Vec.with_capacity` destination, not
+the kernel).
 
 The last two are section 8.4b: the batched GEMV's parity and shape sweep, and the parity of eight
 positions prefilled in one call against eight single-position calls. The prefill benchmark is the
@@ -2091,5 +2128,6 @@ blood test zz_s6_prefill_parity.blood --release --show-output   # 8/8 argmax, wo
 blood test zz_s6_prefill_batch.blood --release --show-output    # 3/3
 blood test zz_s2_attn_split.blood --release --show-output       # 1/1
 blood test zz_s7j_bign.blood --release --show-output            # 1/1
-blood test glimmer_resident.blood -k "four lanes" --release --show-output  # 7/7; prefill 102.3 tok/s, decode 44.8 tok/s (8.25-8.26)
+blood test glimmer_resident.blood -k "four lanes" --release --show-output  # 7/7; prefill 102.3 tok/s, decode 44.8 tok/s (8.25-8.27)
+blood test zz_s7g_attn.blood --release --show-output  # 1/1; the lane batch bit-identical, 3.31x at the ring (8.27)
 ```

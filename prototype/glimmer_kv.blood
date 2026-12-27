@@ -501,6 +501,12 @@ pub fn kv_attend_dev8(
 /// buys is the fill: a windowed layer at a 2048-position ring is 2 x 32 = 64 blocks of 512 threads
 /// against 170 multiprocessors that hold two blocks each, so one lane's partial pass leaves 81% of
 /// the card idle and four of them leave it idle four times, one after another on one stream.
+///
+/// The batch is chosen by the fill, not taken unconditionally: at spans where a lane's own group
+/// count already fills a wave (262144 positions, 1024 groups against the card's 170), the serial
+/// form is kept, because there the batch only round-robins four lanes over 9.4 GB of cells and
+/// measured 2.9 ms a step slower. Under the wave the batch wins everywhere it can run -- 3.31x at
+/// the ring, 2.89x at a 32768 span (s7g) -- and bit-identically either way.
 pub fn kv_attend_dev4(
     c: KvCache,
     layer: u64,
@@ -525,6 +531,24 @@ pub fn kv_attend_dev4(
     let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
     let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
     let s3 = if npos3 < l3.cap { npos3 } else { l3.cap }
+    let g0 = kv_span_groups(l0.groups, s0)
+    let g1 = kv_span_groups(l1.groups, s1)
+    let g2 = kv_span_groups(l2.groups, s2)
+    let g3 = kv_span_groups(l3.groups, s3)
+    // The wave off the card: the largest group count that still fills one wave, so a lane at or
+    // above it needs no batching to fill the machine, and under it the batch is the fill.
+    let wave = cuda.Gpu.kv_wave_groups()?
+    let fill = if wave > 0i64 { wave.to_u64() } else { 170u64 }
+    let widest = if g0 > g1 { g0 } else { g1 }
+    let widest = if widest > g2 { widest } else { g2 }
+    let widest = if widest > g3 { widest } else { g3 }
+    if widest >= fill {
+        kv_attend_dev(c, 0u64, layer, q0, o0, npos0)?
+        kv_attend_dev(c, 1u64, layer, q1, o1, npos1)?
+        kv_attend_dev(c, 2u64, layer, q2, o2, npos2)?
+        kv_attend_dev(c, 3u64, layer, q3, o3, npos3)?
+        return
+    }
     cuda.Gpu.kv_attn_l4(l0.cells, l1.cells, l2.cells, l3.cells,
         l0.scales, l1.scales, l2.scales, l3.scales,
         q0, q1, q2, q3,
@@ -532,8 +556,7 @@ pub fn kv_attend_dev4(
         c.lanes[2u64].scratch.part, c.lanes[3u64].scratch.part,
         o0, o1, o2, o3,
         npos0, npos1, npos2, npos3,
-        kv_span_groups(l0.groups, s0), kv_span_groups(l1.groups, s1),
-        kv_span_groups(l2.groups, s2), kv_span_groups(l3.groups, s3),
+        g0, g1, g2, g3,
         l0.cap, l0.windowed)?
 }
 
