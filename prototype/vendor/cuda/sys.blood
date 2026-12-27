@@ -105,6 +105,31 @@ pub extern service Sys {
                          kv0: i64, kv1: i64, kv2: i64, kv3: i64,
                          p0: i64, p1: i64, p2: i64, p3: i64,
                          cap: i64) -> i32 = "bi_kv_put_l4"
+    /// Writes the four lanes' positions into a device table, 32 bytes of int64.
+    priv fn bi_kv_pos_put(table: i64, p0: i64, p1: i64, p2: i64, p3: i64) -> i32 = "bi_kv_pos_put"
+    /// `bi_kv_put_l4` with the positions read from the device table.
+    priv fn bi_kv_put_l4_pos(cells0: i64, cells1: i64, cells2: i64, cells3: i64,
+                             scales0: i64, scales1: i64, scales2: i64, scales3: i64,
+                             kv0: i64, kv1: i64, kv2: i64, kv3: i64,
+                             table: i64, cap: i64) -> i32 = "bi_kv_put_l4_pos"
+    /// `bi_kv_attn_l4` with the spans' positions read from the device table.
+    priv fn bi_kv_attn_l4_pos(cells0: i64, cells1: i64, cells2: i64, cells3: i64,
+                              scales0: i64, scales1: i64, scales2: i64, scales3: i64,
+                              q0: i64, q1: i64, q2: i64, q3: i64,
+                              part0: i64, part1: i64, part2: i64, part3: i64,
+                              o0: i64, o1: i64, o2: i64, o3: i64,
+                              table: i64,
+                              groups0: i64, groups1: i64, groups2: i64, groups3: i64,
+                              cap: i64, windowed: i64) -> i32 = "bi_kv_attn_l4_pos"
+    /// `bi_kv_attn_m4` with the spans' positions read from the device table.
+    priv fn bi_kv_attn_m4_pos(cells0: i64, cells1: i64, cells2: i64, cells3: i64,
+                              scales0: i64, scales1: i64, scales2: i64, scales3: i64,
+                              q0: i64, q1: i64, q2: i64, q3: i64,
+                              part0: i64, part1: i64, part2: i64, part3: i64,
+                              o0: i64, o1: i64, o2: i64, o3: i64,
+                              table: i64,
+                              groups0: i64, groups1: i64, groups2: i64, groups3: i64,
+                              cap: i64, windowed: i64) -> i32 = "bi_kv_attn_m4_pos"
 
     /// The four lanes' q/k/v LoRA a-half, one launch (8.53).
     priv fn bi_res_lora_a3_l4(h0: i64, h1: i64, h2: i64, h3: i64,

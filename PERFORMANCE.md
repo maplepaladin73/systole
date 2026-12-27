@@ -2951,6 +2951,39 @@ Provenance: decode-graph capture as SGLang does it (arXiv:2312.07104, Apache-2.0
 and TRT-LLM's piecewise capture (Apache-2.0), at technique level; the CUDA driver
 API is the vendor's own. No external code read.
 
+### 8.55 The positions move to device memory: the parameter change a captured graph needs
+
+A captured graph freezes kernel arguments, and the lane positions are the one value
+that moves a decode step at a time. The `_pos` forms of the three lane-batched KV
+kernels -- `kv_put_l4_pos`, `kv_attn_l4_pos`, `kv_attn_m4_pos` -- are the argument
+forms' own bodies reading their position out of a device table instead: generated
+from the shipped kernels by moving one source line, no arithmetic touched. A new
+`kv_pos_put` writes the four lanes' values into the table each step, ordered on the
+shim's stream ahead of whatever reads it -- launches or a graph replay, the ordering
+is the same.
+
+The table carries the span (`pos + 1`), the attention forms' own value; the put form
+derives its write position as the span minus one, so one table serves both. That
+semantic was the fixture's catch: the first wiring had the table carry the put
+position, the attention spans came out one position short, and the linear parity
+probe failed at 686 while the windowed one passed by the accident of equal span
+counts over zeroed pages. `zz_pos_probe.blood`, kept as a regression test, now holds
+both: put and attention, l4 and m4, linear and windowed, all bit-identical to the
+argument forms (max_abs_diff 0.0 in every comparison, distinct data per lane).
+
+No engine wiring yet -- the decode step still runs the argument forms, so the step
+measures 43.64 ms / 91.65 tokens a second, unchanged within noise, and all 37 gates
+pass. What this buys is the last prerequisite: the decode step's every launch is now
+expressible with static arguments plus a 32-byte device table, which is the shape a
+captured graph can replay. The group counts stay launch arguments because in the deep
+regime they are constants per layer -- the span table's terminal row -- so the
+capture takes them as they are, and the m4-or-l4 branch the host makes per layer is
+constant there too (global layers sit at the wave, windowed layers under it).
+
+Provenance: the device-side parameter move is the coordinated step the CUDA-graph
+technique requires, as SGLang's decode capture and TRT-LLM's piecewise capture
+(arXiv:2312.07104, Apache-2.0) do it; the kernels are the engine's own.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
