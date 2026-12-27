@@ -2268,6 +2268,56 @@ speculative decoding's first draft of this section feared. Its gate needs its ow
 a reference that shares the chunk boundaries, or a parity bound -- and that is a separate
 change from this one.
 
+### 8.38 Stage B probed and closed: the native NVFP4 mma executes on sm_120a, W4A4 numerics fail, and the mixed fp8 x fp4 kind does not exist
+
+The design study's probe-gated stage B -- feed the weight codes straight to a block-scaled NVFP4
+mma, zero dequant -- is answered by a standalone probe
+(`fourlane-s4-forward-evidence/nvfp4-mma-probe/`, run log `nvfp4-mma-probe-run.log`), and the
+answer closes the item:
+
+1. **The instruction exists and executes on this silicon.**
+   `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3`
+   compiles through the same NVRTC path the shim uses, in the operand form llama.cpp's ggml
+   `mma.cuh` (`mma_block_scaled_fp4`, MIT, the on-box checkout, read at technique level) uses:
+   d (4 f32), a (4 b32), b (2 b32), accumulate in place, then one scale register per side
+   followed by an index pair -- `a_scale, {0, 0}, b_scale, {0, 0}` -- each lane packing its four
+   k-group ue4m3 scales into one register's four bytes. Semantics measured on the card: the
+   scale product multiplies through per k-group (uniform 2.0 scales quadruple the tile,
+   1024 -> 4096, exactly the (e2m1 4.0 code)^2 x 64 k x 2 x 2 the arithmetic says), and one A
+   register covers half the k extent. The probe log's "expect" annotations are stale comments
+   from an early draft that mistook the packed nibble 6 for 1.0 -- it is e2m1 code for 4.0, so
+   the hardware's numbers are the correct ones.
+
+2. **It requires the 'a' arch.** NVRTC accepts the source for plain compute_120, but ptxas
+   refuses the instruction on sm_120 ("Instruction 'mma with block scale' not supported on
+   .target 'sm_120'") and accepts it on sm_120a; the driver (595.91.07) JIT-loads sm_120a PTX
+   fine, so an 'a' feature costs the shim only an arch attempt. Recorded for whenever an
+   'a'-family instruction is wanted.
+
+3. **W4A4 is numerically dead for this engine.** Host-measured on synthetic activations against
+   random e2m1 weights at K=4096: quantizing activations to nvfp4 blocks (per-16 absmax ->
+   ue4m3 scale -> e2m1 codes) costs **160% of the dot product** -- an order of magnitude past
+   the 0.28-logit gate, and consistent with llama.cpp shipping W4A8 rather than W4A4 on the
+   few-row path. The native mma requires both operands e2m1, so it cannot be used without W4A4.
+
+4. **W4A8 has no tensor-core path here.** e4m3 activations measure at 1.45% dot error (fine),
+   but the mixed kind `mxf8f6f4` refuses every e4m3 x e2m1 combination at m16n8k64 under the
+   required pair-index scale form ("Incorrect instruction type specified for mma with shape
+   '.m16n8k64'") -- brute-forced across scale_vec 2X and 4X, A-register counts 4 and 8, and both
+   type orders (`mixed-kind-bruteforce.log`). The mixed fp8 x fp4 block-scaled mma does not
+   exist on sm_120a in this toolkit (CUDA 12.9).
+
+Repricing: the weight path's current design -- the byte-table dequant feeding f16 mma with the
+hi/lo activation split -- stays. There is no native fp4 route to replace it on this silicon,
+and its numerics are the ones the gates already accept. What remains on the weight slice is
+scheduling (PDL, L2 read-ahead, per Basalt's playbook) and possibly an lop3-based dequant
+replacing the lut16 shared-memory lookups with in-register bit arithmetic -- instruction-count
+work inside the existing kernel, not a stage B.
+
+Provenance: the technique question is llama.cpp's Blackwell NVFP4 MMQ (MIT, PR #22196); the
+working operand form was verified against the on-box ggml checkout's `mma.cuh`, read at
+technique level; the instruction set is NVIDIA's. No code was copied.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
