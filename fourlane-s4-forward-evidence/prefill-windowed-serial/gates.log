@@ -1,0 +1,16 @@
+== blood check
+ok: check
+rc=0
+== blood build blood_inference.main --release
+ok: built blood_inference.main -> blood_inference
+rc=0
+== CPU test files
+glimmer_math.blood rc=0 ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0
+glimmer_http.blood rc=0 ok listed=0 picked=9 executed=9 passed=9 failed=0 skipped=0 refused=0
+glimmer_sample.blood rc=0 ok listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0
+glimmer_serve4.blood rc=0 ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0
+pack_engine.blood rc=0 ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+zz_s7b_tokens.blood rc=0 ok listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0
+== GPU gates NOT run (port 8011 occupied)
+25676 MiB
+LISTEN 0      8                                   127.0.0.1:8011       0.0.0.0:*   
