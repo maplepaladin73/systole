@@ -1,0 +1,9 @@
+no k16 (diagnostics only, skipped
+8 distinct q buffers in use
+BENCH groups=85 us=773.1
+BENCH groups=128 us=1021.8
+BENCH groups=170 us=790.2
+BENCH groups=256 us=1029.8
+BENCH groups=340 us=821.6
+   bad-block g histogram:
+MERGED-PARITY groups=170 blocks=256 worst=0.000427246@b=4 h=20 d=20 worst_m=2.47955e-05 worst_lrel=1.85016e-05 mean_df=5.3366e-05 nbad_v=0

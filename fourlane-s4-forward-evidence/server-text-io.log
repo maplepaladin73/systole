@@ -1,0 +1,43 @@
+### a request that names no prompt is a 400
+query-v2 test scope=workspace release=true
+glimmer.a request that names no prompt is a 400, not a hang (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+### a request that names both prompts is a 400
+query-v2 test scope=workspace release=true
+glimmer.a request that names both prompts is a 400, and it is refused before the tokenizer is consulted (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+### text without a tokenizer is a 501
+query-v2 test scope=workspace release=true
+glimmer.text without a tokenizer is a 501 that names the token path, not a crash (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+### a text value holding a tokens field name is one field
+query-v2 test scope=workspace release=true
+glimmer.a text value holding a tokens field name is one field, not two (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+### unicode escapes decode
+query-v2 test scope=workspace release=true
+glimmer.unicode escapes decode, because a Python client sends them escaped (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+### the text in a completion body is escaped
+query-v2 test scope=workspace release=true
+glimmer.the text in a completion body is escaped, so the body stays parseable (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== done ===

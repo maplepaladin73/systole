@@ -1,0 +1,12 @@
+=== m4 group clamp sweep through the engine (zz_s7k batched global, 262144 x 4 lanes)
+S7K_GROUP_GLOBAL=1024 (256 allocated groups, >= wave so the m4 branch runs);
+KV_M4_GROUPS_MAX swept in glimmer_kv.blood; total = partial + fold:
+
+clamp=256: us=771.1 gbs=696.2
+clamp=128: us=776.3 gbs=691.5
+clamp=64 : us=773.2 gbs=694.3
+clamp=43 : us=772.5 gbs=694.9
+clamp=32 : us=777.3 gbs=690.7
+clamp=21 : us=774.1 gbs=693.5
+
+Flat across the sweep: the fold is not the limiter at any count. Shipped at 64.

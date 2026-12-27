@@ -1,0 +1,25 @@
+=== START s9f 1798350553 ===
+query-v2 test scope=reaching release=true
+glimmer.a repeated-token lane drafts, verifies and lands where it started (depth 0, Direct) release
+  pass cases=1
+  eager: 16 iterations, 690.76294 ms; spec: 12 iterations, 685.80194 ms, 4 verifies, 4 from drafts, 1.0 a verify, eager agreement 8 of 8
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.a speculative schedule answers the same schedule with nothing speculated (depth 0, Direct) release
+  pass cases=1
+  eager: 15 iterations, 762.02954 ms
+  drafter off: 13 iterations, 1094.2129 ms, 9 verifies, 9 tokens
+  drafter on: 13 iterations, 1094.8123 ms, 9 verifies, 10 tokens from drafts
+  acceptance: 1.1111112 tokens a verify against drafts of up to 8; eager agreement 24 of 24
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.the n-gram drafter and the acceptance walk, without the model (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0
+=== END s9f rc=0 1798350578 ===

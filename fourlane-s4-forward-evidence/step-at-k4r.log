@@ -1,0 +1,27 @@
+query-v2 test scope=local release=true
+glimmer.four lanes at the context sizes a user runs (depth 0, Direct) release
+  pass cases=1
+four lanes, one schedule, the context sizes a user runs
+  geometry: KV_CONTEXT=262144 KV_RING=2048 KV_GROUP=16384 WINDOW=2048 PREFILL_K=8
+  caches: kv_new_four_lane(span), the shipped split (1024 / 64 groups)
+  step: four lanes writing one token each at position span-1, after a warm pass
+  chunk: eight positions ending at span-1 through forward_prefill, after a warm call
+  placed, not filled: the work a step or a chunk does depends on the positions attended, not on the cells
+    step phases: 37.472065 0.394638 22.910755 20.800426 1.56126 ms
+  span 8192: step 83.6743 ms, 47.8044 tokens a second across four lanes
+    chunk eight positions: 99.59329 ms, 12.449162 ms a position, 80.3267 tokens a second
+    a prompt of 8192 from empty, derived not measured: 101.98353 s at this per-position rate
+    phases: 44.055405 0.788354 29.313135 23.343435 0.718212 ms
+    step phases: 37.423992 0.394979 22.862284 20.762524 1.565859 ms
+  span 32768: step 83.540634 ms, 47.88089 tokens a second across four lanes
+    chunk eight positions: 104.839584 ms, 13.104948 ms a position, 76.30705 tokens a second
+    a prompt of 32768 from empty, derived not measured: 429.42294 s at this per-position rate
+    phases: 46.662437 0.793003 30.662504 24.978327 0.717019 ms
+    step phases: 48.936947 0.3955 28.638626 27.95466 1.536122 ms
+  span 262144: step 107.994736 ms, 37.03884 tokens a second across four lanes
+    chunk eight positions: 165.18332 ms, 20.647915 ms a position, 48.43104 tokens a second
+    a prompt of 262144 from empty, derived not measured: 5412.7266 s at this per-position rate
+    phases: 75.07601 0.797141 44.809013 42.752144 0.718602 ms
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

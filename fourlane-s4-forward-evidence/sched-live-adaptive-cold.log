@@ -1,0 +1,21 @@
+=== live duty A/B, arm adaptive (port 8477), long prompt 200 positions ===
+  s1: 64 frames, first 476 ms, mean gap 71.4 ms, worst 136.5 ms, done 4971 ms
+  s2: 63 frames, first 951 ms, mean gap 70.4 ms, worst 135.3 ms, done 5319 ms
+  s3: 64 frames, first 1213 ms, mean gap 72.8 ms, worst 135.3 ms, done 5799 ms
+  long: 4 frames, first 6090 ms, mean gap 34.7 ms, worst 52.0 ms, done 6194 ms
+
+  s1 gaps ms: [51.7, 52.05, 52.99, 136.47, 51.7, 130.47, 52.89, 51.97, 51.95, 52.06, 52.95, 130.75, 52.47, 53.02, 53.01, 134.0, 53.06, 53.0, 52.95, 134.17, 52.88, 53.59, 52.45, 134.59, 52.5, 52.98, 52.99, 134.02, 52.97, 53.04, 53.73, 134.57, 52.83, 52.87, 53.03, 134.29, 52.86, 53.03, 52.96, 134.22, 52.64, 53.44, 52.64, 134.25, 52.86, 52.95, 53.02, 134.27, 52.65, 53.06, 53.6, 135.29, 53.31, 53.0, 52.98, 134.59, 53.42, 53.04, 53.02, 134.74, 53.31, 53.15, 0.04]
+
+Server startup line: "schedule: a chunk only when a decoding lane's wait would pass 72 ms, least-recently-served
+first" -- BLOOD_SCHED_DUTY unset, so the rate is derived. Its own duty log:
+
+  schedule: duty 1 -- a chunk costs 217208299 ns over a plain 0 ns step
+  schedule: duty 4 -- a chunk costs 217208299 ns over a plain 49180991 ns step
+  schedule: duty 10 -- a chunk costs 217208299 ns over a plain 49170050 ns step
+  schedule: duty 4 -- a chunk costs 84428209 ns over a plain 49618479 ns step
+
+The first line is the rate before any measurement (nothing to protect yet), the second and third are the same
+cold first chunk of the process being charged in full (217 ms, against section 8.4b's first-call cost), and the
+fourth is the steady 84 ms. The cost of that cold reading was one interval at duty 10; the rule was changed to
+ignore a chunk that has no plain step to be measured against, and to smooth a quarter at a time, before the
+next run.

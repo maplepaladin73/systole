@@ -1,0 +1,15 @@
+query-v2 test scope=local release=true omitted=2 (use --all-reaching)
+glimmer.greedy, a seeded draw and the temperature limit behave as named (depth 0, Direct) release
+  pass cases=1
+  the winner took 785 of 1000 draws
+()
+
+glimmer.presence and frequency penalties move the draw before anything else samples it (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.top_k and top_p restrict what the sampler can draw (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0

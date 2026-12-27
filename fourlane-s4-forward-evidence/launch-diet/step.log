@@ -1,0 +1,13 @@
+  one token step, four lanes at 262144: 45299.668 us
+  so 22.075216 steps a second, 88.300865 tokens across the four lanes
+  phase 0: 19.687159 ms
+  phase 1: 0.154573 ms
+  phase 2: 12.890045 ms
+  phase 3: 10.961248 ms
+  phase 4: 1.069417 ms
+  step launches: 2095 (submit 0 ns, 0.0 ms)
+  batched phase 0: 29.893536 ms
+  batched phase 1: 0.803373 ms
+  batched phase 2: 22.859983 ms
+  batched phase 3: 16.243622 ms
+  batched phase 4: 0.724032 ms

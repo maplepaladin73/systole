@@ -1,0 +1,14 @@
+glimmer.one token step at 262144, four lanes, timed whole (depth 0, Direct) release
+  one token step, four lanes at 262144: 47074.19 us
+  phase 0: 19.767847 ms
+  phase 1: 0.414294 ms
+  phase 2: 14.313267 ms
+  phase 3: 10.997919 ms
+  phase 4: 1.059726 ms
+  step launches: 2294 (submit 2652610 ns, 2.65261 ms)
+  batched phase 0: 29.775711 ms
+  batched phase 1: 0.799754 ms
+  batched phase 2: 22.779991 ms
+  batched phase 3: 16.20995 ms
+  batched phase 4: 0.718912 ms
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

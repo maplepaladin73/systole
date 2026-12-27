@@ -1,0 +1,27 @@
+query-v2 test scope=local release=true
+glimmer.s7j the batched full-span call at 262144, swept over groups (depth 0, Direct) release
+  pass cases=1
+s7j batched full-span at 262136, one lane, eight positions
+  cells one call reads: 134 MB; serial is eight single-position calls
+BIGN_BATCH groups=85 us=3943.307
+BIGN_BATCH groups=128 us=4025.091
+BIGN_BATCH groups=170 us=3888.252
+BIGN_BATCH groups=256 us=4060.96
+BIGN_BATCH groups=340 us=3908.861
+BIGN_BATCH groups=512 us=4406.443
+BIGN_BATCH groups=1024 us=4674.431
+BIGN_BATCH groups=2048 us=4980.851
+BIGN_FLASH groups=85 us=2998.026
+BIGN_FLASH groups=128 us=3131.729
+BIGN_FLASH groups=170 us=2944.155
+BIGN_FLASH groups=256 us=3026.921
+BIGN_FLASH groups=340 us=2922.303
+BIGN_FLASH groups=512 us=3018.004
+BIGN_FLASH groups=1024 us=3153.511
+BIGN_FLASH groups=2048 us=3444.382
+BIGN_SERIAL groups=170 us=4702.493
+BIGN_PARITY fused-vs-split worst=0.0
+s7j done
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

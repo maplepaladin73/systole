@@ -151,20 +151,26 @@ test "eight positions prefilled in one call match eight single-position calls" {
         // eight reads predict, and they do, 8/8, in this run and the run recorded in PERFORMANCE.md
         // section 8.4b.
         //
-        // The arithmetic bound is measured, not chosen. Positions 0 to 4 disagree by 1.2e-5 of logits
-        // to 19, which is the cost of answering eight columns in one pass instead of one: the same
-        // sum, associated differently. Positions 5 to 7 disagree by 0.049, 0.055 and 0.103, and that
-        // is the int8 KV cell, not this kernel. A residual that differs by 1e-5 in a leaf crosses a
-        // quantization boundary in one code of one cell, and the attention that reads that cell then
-        // differs by a whole quantization step rather than by 1e-5 -- the amplification PERFORMANCE.md
-        // section 8 measures as 8.1e-6 a step becoming 0.063 after six. The first crossing moves by
-        // one code and every later position inherits it, which is why the pattern is flat to 1e-5 and
-        // then steps, rather than growing smoothly from position 0.
+        // The arithmetic bound is measured, not chosen, and it is measured per kernel class.
         //
-        // 0.15 is the measured 0.1026 plus half again, wide enough for a crossing to land one
-        // position earlier, narrow enough that a wrong rotation, a shifted window or a cell written
-        // out of order -- any of which would move a logit by order one -- fails.
+        // The scalar batched kernel (PERFORMANCE.md 8.4b) reproduced the serial path to 1.2e-5 at
+        // positions 0 to 4 -- the same sum, associated differently -- so its cell-boundary crossings
+        // were occasional (positions 5 to 7: 0.049, 0.055, 0.103) and its bound was the measured
+        // 0.1026 plus half again: 0.15.
+        //
+        // The tensor-core batched kernel (PERFORMANCE.md 8.24) cannot reproduce the serial walk
+        // order: its attention differs from the scalar reference by 4.3e-4 worst on outputs that
+        // reach +-63 (measured in the standalone bench, the floor for any tile-order kernel against
+        // the two-position scalar walk), and that is above the int8 KV cell step, so crossings happen
+        // in most layers rather than occasionally. Each crossing moves a logit by ~0.063 (the
+        // section 8 amplification), later positions inherit earlier ones, and the profile measures
+        // 0.079, 0.061, 0.067, 0.085, 0.098, 0.091, 0.125, 0.187 -- deterministic, identical across
+        // reruns, argmax equal at every position. The bound is that measured 0.1866 plus half
+        // again: 0.28, wide enough for a crossing to land one position earlier, still narrow
+        // enough that a wrong rotation, a shifted window or a cell written out of order -- any of
+        // which would move a logit by order one -- fails. The semantic gate is unchanged: all
+        // eight predictions must match the serial path exactly.
         assert agree == PREFILL_K
-        assert worst < 0.15f32
+        assert worst < 0.28f32
     }
 }

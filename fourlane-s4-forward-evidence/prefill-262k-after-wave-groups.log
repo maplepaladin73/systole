@@ -1,0 +1,27 @@
+query-v2 test scope=local release=true
+glimmer.one token step at 262144, four lanes, timed whole (depth 0, Direct) release
+  pass cases=1
+  one token step, four lanes at 262144: 94470.2 us
+  so 10.585348 steps a second, 42.341393 tokens across the four lanes
+  phase 0: 42.417976 ms
+  phase 1: 0.415387 ms
+  phase 2: 25.440958 ms
+  phase 3: 24.106075 ms
+  phase 4: 1.539018 ms
+  prefill eight positions at 262144, four lanes: 740066.6 us, 92508.33 us a position
+  so a prefill of 8 positions runs at 43.23935 tokens a second
+  and filling 262144 this way is 6.6732426 hours worst case, 3.3366213 with the average position at half the span
+  prefill eight positions at 262144, batched, one lane: 159783.3 us, 19972.912 us a position
+  against 92508.33 us a position unbatched: 4.6316895 times
+  so a prefill of 8 positions runs at 50.06781 tokens a second
+  and filling 262144 this way is 1.4407792 hours worst case, 0.7203896 with the average position at half the span
+  batched phase 0: 72.366585 ms
+  batched phase 1: 0.80697 ms
+  batched phase 2: 43.551315 ms
+  batched phase 3: 41.252316 ms
+  batched phase 4: 0.714856 ms
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

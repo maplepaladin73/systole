@@ -1,0 +1,20 @@
+  opening /home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt
+  uploaded 262 four-bit tensors
+  kv bytes: full 7366115328, core only 2266497024
+  tokenizer loaded: a request may name its prompt as text
+  serving four lanes on 127.0.0.1:8477
+  schedule: a chunk only when a decoding lane's wait would pass 72 ms, least-recently-served first
+  lane 0: 8192 tokens in, 8 wanted
+  schedule: duty 1 -- a chunk costs 0 ns over a plain 0 ns step
+  lane 1: 8192 tokens in, 8 wanted
+  lane 2: 8192 tokens in, 8 wanted
+  lane 3: 8192 tokens in, 8 wanted
+  lane 0: 8 tokens, 424358.890901 ms, 8.88479406500021 tok/s
+  lane 1: 8 tokens, 424203.789379 ms, 10.001826033378913 tok/s
+  lane 2: 8 tokens, 424055.957054 ms, 13.46664549261107 tok/s
+  lane 3: 8 tokens, 423980.212384 ms, 16.385246306401935 tok/s
+  lane 0: 32768 tokens in, 8 wanted
+  schedule: duty 5 -- a chunk costs 86281553 ns over a plain 52656313 ns step
+  lane 1: 32768 tokens in, 8 wanted
+  lane 2: 32768 tokens in, 8 wanted
+  lane 3: 32768 tokens in, 8 wanted

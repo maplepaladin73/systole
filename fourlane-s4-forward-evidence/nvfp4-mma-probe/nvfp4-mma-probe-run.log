@@ -1,0 +1,30 @@
+== nvfp4 stage-B probe, Sun Dec 27 05:58:15 AM UTC 2026
+== card + toolchain:
+NVIDIA GeForce RTX 5090, 595.91.07
+Build cuda_12.9.r12.9/compiler.36037853_0
+
+== compile through NVRTC (the engine shim path):
+compiled compute_120a -> probe120a.ptx (1889 bytes ptx)
+compiled compute_120 -> probe120.ptx (1888 bytes ptx)
+
+== ptxas verdicts:
+sm_120a: OK
+ptxas probe120.ptx, line 56; error   : Instruction 'mma with block scale' not supported on .target 'sm_120'
+ptxas probe120.ptx, line 56; error   : Feature '.kind::mxf4nvf4' not supported on .target 'sm_120'
+ptxas probe120.ptx, line 56; error   : Feature '.block_scale' not supported on .target 'sm_120'
+ptxas probe120.ptx, line 56; error   : Feature '.scale_vec::4X' not supported on .target 'sm_120'
+
+== run through the driver JIT:
+functions: probe_nv4=1 probe_nv8=0
+e4m3 bytes: 1.0 -> 0x38 (dec 1.000000), 2.0 -> 0x40 (dec 2.000000)
+T1 uniform scales 1.0: out[0]=1024.000 (expect 64.0)
+T2 uniform scales 2.0: out[0]=4096.000 (expect 128.0)
+T3 scale in byte 0 only: out[0]=1024.000 (32 => byte is one k-group's scale)
+T3 scale in byte 1 only: out[0]=1024.000 (32 => byte is one k-group's scale)
+T3 scale in byte 2 only: out[0]=1024.000 (32 => byte is one k-group's scale)
+T3 scale in byte 3 only: out[0]=1024.000 (32 => byte is one k-group's scale)
+T4 a0 only (a=[1,0,0,0]): out[0]=512.000 (16 => a0 covers one k-group of 16)
+T4b a2 only (a=[0,0,1,0]): out[0]=512.000
+NUMERICS K=4096: f32 dot -105.3272
+  W4A4 dot 63.2334  rel err 160.03518%  worst element err 1.0156
+  W4A8 dot -106.8529  rel err 1.44850%  worst element err 0.0177

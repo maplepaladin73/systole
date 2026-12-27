@@ -1,0 +1,6 @@
+prev                prev_solo        ser   pdl_pre0      gain0   pdl_full  correct
+spin     rep=2500            9.0      141.8      141.4        0.4      133.8      yes
+spin     rep=6000           20.4      153.2      152.7        0.5      135.6      yes
+spin     rep=12500          41.6      174.4      173.9        0.5      138.7      yes
+spin     rep=25000          82.4      215.3      214.7        0.5      162.4      yes
+wg solo: 133.9 us (1621 GB/s of 207.0 MB)

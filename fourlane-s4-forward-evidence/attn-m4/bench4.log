@@ -1,0 +1,9 @@
+=== attn_bench4: uniform bench variant of kv_attn_partial_m4 (17 params, single part buffer)
+Run before the engine variant replaced the kernel name in f7.ptx (the bench variant lives in
+/tmp/mk_mma19.py -> /tmp/f_mma19.cu; f7full.cu now carries the 26-param engine variant from
+mk_mma19e.py -> f_mma19e.cu, so this bench no longer launches against the current PTX).
+
+BENCH groups=85 us=534.1 gbs=1005.2
+BENCH groups=170 us=553.6 gbs=969.8
+BENCH groups=340 us=600.2 gbs=894.5
+M4-PARITY groups=170 blocks=128 worst=0.00893021 mean_df=0.000933852

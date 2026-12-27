@@ -1,0 +1,5 @@
+driver error 700 at launch
+8 distinct q buffers in use
+BENCH groups=85 us=1254.0
+BENCH groups=128 us=1282.9
+BENCH groups=170 us=1336.9

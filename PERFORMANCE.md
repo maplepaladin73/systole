@@ -788,6 +788,2448 @@ two timed runs each, same host and same session; `prefill-attn-batch-suite.log` 
 kernel attribute line behind the register table; and `regress-s2-split-k8.log` for the fifty registers
 this section's fifty-three grew from.
 
+### 8.7 Four lane slots on one schedule, measured
+
+The four-lane forward has no inactive lane: every call writes all four lanes, at the position each one is
+given. A server therefore cannot batch "whichever requests are ready" by leaving the other lanes out.
+`prototype/glimmer_lanes.blood` is the schedule that fits that shape.
+
+- `Slot` is one request: its prompt, how much of it has been read, the position it writes next, the last
+  position it wrote, the tokens generated so far, and its next-token logits.
+- `batch_step` runs at most one eight-position prefill chunk — the slot with the most prompt left, through
+  `forward_prefill` — and then one four-lane step in which every slot writes exactly one position: its next
+  prompt position, its next generated token, or a **replay of the last position it wrote** when its request
+  has nothing left to do. The replay is idempotent: same token, same cells attended, same arithmetic, and
+  the cell it overwrites already held that result. A lane with nothing to do therefore cannot change what it
+  later sees, and it costs only the lane share of a weight read the other lanes were making anyway.
+- A prompt with fewer than eight positions left is finished a position at a time in the step. Nothing is
+  padded and no token is duplicated to fill a batch.
+
+Measured on the 5090 by `prototype/zz_s7_lane_engine.blood`:
+
+| check | result |
+|---|---|
+| four requests, prompts of 20 / 11 / 3 / 5 positions, decode 4 / 3 / 1 / 2 tokens | argmax agreed **10 of 10** against each request run alone on its own cache through the single-lane path |
+| worst final logit difference | 0.111 (lanes 0.111 / 0.094 / 0.046 / 0.083), inside the 0.156 bound of §8.5 |
+| lane parks | 7 of 8 steps: the shortest request finished first and replayed while the others ran, and still answered what it answered alone |
+| one slot admitted mid flight, after another was retired | agreed **3 of 3**, worst 0.073, with lanes 1-3 holding positions 14 / 4 / 7 at the moment of admission |
+| **the replay across a ring wrap**, at production window geometry: a 2058-position request through a 2048-cell window, with lanes 2 and 3 empty and parked for the whole run | agreed **3 of 3 and 2 of 2**, worst final difference 0.105 and 0.182, long lane ended at 2061 |
+
+The ring wrap was the question worth asking: a windowed layer writes `pos % cap`, so a replay of position
+`p` writes the cell that position `p - cap` will later be read from. The test above crosses that boundary
+with two lanes parked throughout, and both parked lanes still answer what they answer alone, which is the
+measurement the design needed.
+
+**A ceiling found on the way, worth recording.** The first version of this test failed with CUDA error tag
+`-3`, and neither memory nor the cache geometry was the cause: `BI_MAX_BUFFERS` in `vendor/cuda/shim.c` is
+4096, `BI_ERR_REGISTRY_FULL` is `-3`, and **buffers are never freed**. A test that allocates a reference
+cache per request (52 layers x 2 buffers x 4 lanes = 416 a cache) exhausts the table long before the card
+runs out of memory — the run that failed was at 16.2 GB of 32.6 GB. The fix is not a bigger table: it is
+that lanes are **reused**, which is what a server does anyway and what the test now does. `zz_s7b_probe.blood`
+records which geometries allocate, so the next person does not pay for this diagnosis twice.
+
+What this does not claim yet. The transport is unchanged: `serve` still answers one request at a time on a
+single cache, so the schedule above is the engine a four-slot server needs, not yet a server with four
+sockets. A chunk of eight positions at 262144 costs about 197 ms (§8.4b), and while it runs the decoding
+lanes wait, so chunked prefill is interleaved with steps but not yet sliced finer than a chunk. Prefix
+reuse, preemption and a step measured with lanes at 8K, 32K and 262144 at once are all still open.
+
+### 8.8 Four lanes served, measured
+
+`glimmer_serve4.blood` is the server the schedule in §8.7 was built for, and `BLOOD_SERVE4_PORT` selects it
+from the same binary. One listener, one connection a lane, one `batch_step` an iteration.
+
+Three things it has to get right without threads or a non-blocking accept, and how it does:
+
+- **Admission without stalling the lanes.** `net.set_timeout` on the listener's fd turns `accept` into a poll:
+  200 ms when no lane is busy, 5 ms while lanes are in flight, so the wait for a new request never becomes
+  the thing the batch is waiting for.
+- **One request a lane.** A slot holds the request, the lane's connection fd, when it was admitted and when
+  its prompt finished; `-1` is a lane nobody owns.
+- **Retirement in completion order.** After each step, every lane whose request is finished writes its
+  completion JSON, closes its own connection and is freed for the next admission — while the other lanes keep
+  stepping.
+
+Measured on the 5090, four clients launched 150 ms apart (`tools/lanes_client.py`, log
+`fourlane-s4-forward-evidence/serve4-four-concurrent.log`):
+
+| observation | value |
+|---|---|
+| lanes busy at admission | **4 of 4** (`/health` at t = 0.7 to 2.8 s) |
+| retirement order | lane 0 (6 tokens, 3.12 s), lane 3 (8, 3.41 s), lane 2 (4, 4.56 s), lane 1 (10, 5.25 s) |
+| step time with four lanes and a 200-token prompt chunking in flight | 168 to 174 ms |
+| step time with one or two lanes decoding, prompts done | **56.4 to 56.8 ms** |
+| KV allocated at four lanes of 262144 | full 7 366 115 328 B + core-only 2 266 497 024 B = **9.63 GB**, beside 19 GB of weights |
+
+The 56.8 ms is the number worth keeping. It is a step at *short* context, where attention is cheap, so it
+says the distance to the ~10.6 ms weight-read roofline is not attention: it is the per-layer passes and the
+host work inside them, the same loss §8 measured at 262144. Two measurements at opposite ends of the context
+range now agree on the cause.
+
+**Head of line, and it is real.** Lane 0 answered six tokens over 3.12 s because lane 1's 200-token prompt was
+chunking at the same time: a chunk of eight positions is indivisible here, so four short lanes behind one long
+prompt move at the long one's pace. Reported per lane as 5.8 against 17.0 tok/s. The fix is smaller chunks or
+a prefill duty cycle, and it is not built.
+
+What is not claimed: responses are written when a request completes, not streamed; there is still no
+tokenizer, so a client sends token ids; there is no preemption and no prefix reuse; and a polled accept adds
+up to 5 ms of admission latency per iteration.
+
+Credits: a polled accept loop and a connection a request is the shape of llama.cpp's server loop and vLLM's
+asyncio frontend (Apache-2.0); the admission and retirement policy is the continuous batching of §8.7.
+
+### 8.9 The weight-read kernel at 14% of peak: 253 to 407 GB/s, and prefill to 22.01 ms a position
+
+§8.4b left the projection at 253 827 MB/s on a card that sustains about 1 790 GB/s: 14% of peak, with rows
+8, 16 and 32 all landing inside four microseconds of each other, which said the row tiling was not the
+limit. It was not. It was occupancy, and the arithmetic is short.
+
+**The diagnosis, from the kernel's own register count.** `ptxas` for sm_120 puts `gemv_nvfp4_k8m` at **167
+registers, 0 spills**: 256 threads x 167 is past the register file for two blocks, so the kernel holds **one
+block a multiprocessor, eight warps**. `gemv_nvfp4_k4m` is 80 registers and holds sixteen warps. Measured
+rate tracks in-flight bytes and nothing else: k8m 8 warps x 288 B = 2 304 B at 253 827 MB/s; k4m 16 x 288 =
+4 608 B at 528 000 MB/s. Doubling what is in flight doubles the rate -- 2.08x measured against 2.00x
+predicted. Little's law on the card's latency confirms the shape of the loss: 1 360 warps x 288 B = 383 KB
+in flight at 254 GB/s is about 1.51 us of exposed latency, and 4700 cycles a warp-iteration across roughly
+322 warp-instructions a lane-row is 15 cycles of stall each, 13% of issue. The weight traffic itself is only
+103 to 109 us of the 725. So the ceiling was never bytes; it was warps, and warps were registers.
+
+**The kernel.** `gemv_nvfp4_k8v` in `vendor/cuda/shim.c`, beside the old one and not replacing it until it
+won: **four positions a pass** instead of eight, so a lane holds 64 activation floats rather than 128;
+branch-free exact UE4M3; `float4` activation loads, 32 vector loads where the old kernel issued 128 scalar
+ones. Result: **96 registers, 0 spills, two blocks a multiprocessor, sixteen warps, two rows in flight** --
+9 216 B, four times the old kernel. It is still one read of the weights serving eight positions, because the
+two four-position passes of a tile happen in the same block.
+
+**Measured** on the same 184 025 088-byte tensor, 4 repetitions an arm, same run, log
+`fourlane-s4-forward-evidence/prefill-k8v-occupancy.log`:
+
+| arm | time | rate | of peak |
+|---|---|---|---|
+| eight single-lane passes | 1456 us | 126 390 MB/s | 7% |
+| `k8m` rows 16 / warps 8 (before) | **726 us** | 253 478 MB/s | 14% |
+| `k8m` rows 32 / warps 8 | 732 us | 251 400 MB/s | 14% |
+| `k8m` rows 8 / warps 8 | 837 us | 219 862 MB/s | 12% |
+| `k8v` rows 16 / warps 8 (after) | **457 us** | 402 680 MB/s | 23% |
+| `k8v` rows 32 / warps 8 | 452 us | 407 135 MB/s | 23% |
+| `k8v` rows 8 / warps 8 | 461 us | 399 186 MB/s | 22% |
+
+Rows 16 is what the engine calls: the three shapes are inside 9 us of each other, so the shared partial
+table depth is not worth trading against the larger footprint of 32.
+
+**It is correct, and the test that says so tests the kernel that ships.** The eight-positions-against-eight-
+single-passes agreement test now drives `k8v`: worst **4.4703484e-7** against an independent dequantising
+reference, the same order as the 4.7683716e-7 the replaced kernel scored. One caller changed
+(`dev_matvec_into8` in `glimmer_resident.blood`); the signature is the old one's, so nothing else moved.
+
+**End to end, one eight-position prefill at 262144, A/B by kernel alone** (log
+`fourlane-s4-forward-evidence/prefill-k8v-batch.log`):
+
+| | before | after |
+|---|---|---|
+| batched prefill, 8 positions | 196 548 us | **176 056 us** |
+| ms a position | 24.55 | **22.01** |
+| against the unbatched arm (110.94 ms a position) | 4.52x | **5.04x** |
+| pass 0 | 85.62 ms | 75.48 ms |
+| core | 54.27 ms | 49.45 ms |
+| coda | 48.39 ms | 42.95 ms |
+| decode step at 262144, four lanes | 115 005 us | 115 005 us |
+
+The decode row is the honest part of the table: **decode did not move**, because a four-lane step reads the
+weights through `gemv_nvfp4_k4m`, which is 80 registers and already holds sixteen warps. This kernel is a
+prefill lever, not a decode one. The projection fell by 1.59x and the batch by 1.12x, which is the same
+fraction §8.4b's sweep predicted: 28.7 ms of a 196.5 ms batch was never the projection, and still is not.
+
+**What is left in this kernel.** 407 GB/s is 23% of peak, not 100%. The fourfold increase in what is in
+flight bought 1.59x, not 4x, so the remaining loss is no longer in-flight bytes: it is the 32 sectors a warp
+load touches to use 128 B of the 1024 it fetches, which is L1/L2 work at a fixed cost a pass. Getting past
+that needs the activation staged once in shared memory for the whole block rather than gathered per warp,
+which is what llama.cpp's `mul_mat_q` does and what §8.4a's shape sweep could not reach at 128 floats a
+lane. At 64 floats a lane the block has the registers for it now. Not built, and not claimed.
+
+### 8.10 Text, not token ids: the tokenizer the pack was already carrying
+
+Every measurement in this document was made with `{"tokens": [954, 7963, 323]}` because the engine had no
+tokenizer. The pack had one the whole time, and the index says so without opening a weight:
+
+| section | bytes | what it is |
+|---|---|---|
+| `tokenizer/vocab.json` | 4 442 420 | 202 048 token texts |
+| `tokenizer/merges.txt` | 5 431 037 | 439 802 merges |
+| `tokenizer/token_type.json` | 606 144 | 200 000 normal, 2 048 control |
+| `tokenizer/chat_template.jinja` | 17 035 | not read here |
+| `tokenizer/tokenizer.json` | 703 | the spec: `"model": "gpt2"`, bos 200 000, eos 200 001, pad 200 018, and the GPT-4o pretokenizer pattern |
+
+`glimmer_tokens.blood` loads those two tables and nothing else: 202 048 token texts in one arena, and the
+439 802 merges hashed by packed id pair so `encode` costs one lookup a candidate pair. Ids 0 to 255 are the
+256 GPT-2 byte symbols in order, which makes the byte-to-codepoint map closed form rather than a table.
+
+Measured, four tests, all passing (`--release`, log `fourlane-s4-forward-evidence/tokenizer-tables.log`):
+
+| test | result |
+|---|---|
+| tables match what the pack states | 202 049 token offsets, 439 802 merges, 256 byte symbols |
+| decode of a known id list | `[954, 7963, 323]` -> `"The capital of"`, the fixture `glimmer_parity.blood` has used all along |
+| encode then decode, plain ASCII | all 23 cases round-trip |
+| encode against hand-computed ids | all cases match |
+
+That first decode line is the one that matters: the ids every earlier table in this document was measured
+on are the ids of readable text, so a client can now send text.
+
+
+**The server takes text now.** `glimmer_serve4.blood` loads the tokenizer once at startup and accepts
+`{"text": "..."}` as well as `{"tokens": [...]}`; a completion carries both the ids and their decoded text,
+so a client can read an answer and a benchmark can still read ids. Baseline behaviour is unchanged when the
+pack has no tokenizer sections: the token path serves and the health line says `"tokenizer": "missing"`.
+
+Six tests guard the parts that are easy to get wrong, all passing:
+
+| case | answer |
+|---|---|
+| neither `text` nor `tokens` | 400, not a hang |
+| both | 400, and refused before the tokenizer is consulted |
+| `text` with no tokenizer loaded | 501 naming the token path, not a crash |
+| a `text` value that contains the words `"tokens":` | one field, not two |
+| `\uXXXX` escapes, which a Python client sends | decoded, surrogate pairs included |
+| generated text in a completion body | escaped, so the body stays parseable |
+
+
+**What is not claimed.** `encode` is exact for ASCII and for the byte-level cases the tests cover; non-ASCII
+grouping is exact for letters and may differ from a reference implementation for punctuation and emoji,
+because the pretokenizer is reimplemented rather than linked. The chat template is not rendered: a prompt is
+text, and turning a conversation into one is a later step. The server still answers when a request completes
+rather than streaming.
+
+### 8.11 The context sizes a user runs, and two hypotheses that died on measurement
+
+Every figure above 8192 positions needed a two-hour cache fill, so the spans that decide a working day were
+not on record. `zz_s7c_span.blood` puts them on record by **placing** four lanes at the last position of a
+cache allocated at the span rather than filling it: a step's cost is set by the positions a lane attends and
+the layers it walks, not by what the cells hold, which is why `zz_s5_262k.blood` gets its 262144 figures in a
+minute. Measured, `--release`, shipped geometry (`kv_new_four_lane`, 1024/64 groups):
+
+| span | decode step, four lanes | tokens/s | chunk, 8 positions | ms a position | tokens/s | phases (pass 0 / entry / core / coda / head) |
+|---|---|---|---|---|---|---|
+| 8192 | **85.66 ms** | 46.70 | 100.28 ms | 12.54 | 79.8 | 44.41 / 0.80 / 29.45 / 23.53 / 0.73 |
+| 32768 | **85.67 ms** | 46.69 | 105.64 ms | 13.20 | 75.7 | 47.06 / 0.79 / 30.84 / 25.19 / 0.73 |
+| 262144 | **110.24 ms** | 36.29 | 166.36 ms | 20.79 | 48.1 | 75.57 / 0.83 / 45.14 / 43.05 / 0.73 |
+
+**The decode row is flat from 8192 to 32768: sixteen times the context, 0.01 ms of difference.** That single
+fact rules out attention and context as the cost of a short-range step, and it is what made the two
+hypotheses below worth killing rather than arguing about.
+
+The fill column this file prints is **derived**, not measured: 102.7 s, 432.7 s and 5 451 s at the per-position
+rate above, which is the worst case because the eight positions timed are the ones nearest the end of the
+cache. A first attempt drove a real fill through `run_slots` and was still inside one GPU-bound
+synchronisation after 33 minutes at 8192 positions with no host progress, so it was killed rather than
+debugged. No time-to-first-token here is claimed as measured.
+
+**Hypothesis one, dead: it is the launches.** 68 layer calls issue about 1 900 elementwise launches a step, so
+a launch cost of 10 to 15 us would explain the whole gap. `zz_s7e_launch.blood` issues exactly that chain for
+four lanes and 68 layer calls: **1 904 launches, 3 052.9 us, 1.60 us a launch, 3.6% of the step.** Batching
+four lanes into one launch would save at most 2 ms of 85.7. Not built, and not worth building.
+
+**What the arithmetic leaves.** The step reads 19.27 GB once. `gemv_nvfp4_k4m` moves a single 184 MB tensor at
+**528 GB/s** in isolation (§8.7), which would be 36.5 ms; the step takes 85.66 with 3 ms of launches and a few
+of attention, so the products as the engine issues them run at about **247 GB/s**. The kernel is not the same
+shape here: a layer issues five products of different (rows, cols) rather than one fat rectangle, and a thin
+product leaves SMs idle however fast its bytes move. That is the next measurement, shape by shape, and it is
+the largest single item left in a step.
+
+### 8.12 Where a step really goes: the five products measured, then a profiler
+
+§8.11 left an unexplained ~49 ms in an 85.66 ms step. Two candidate explanations were measured and both
+failed, and the third was found with `nsys`.
+
+**The products are not the loss.** `zz_s7f_shape.blood` measures `gemv_nvfp4_k4m` at the five shapes a layer
+actually issues, cold (each arm preceded by a 150 994 944-byte flush whose own cost is subtracted), and at
+rows 8, 16 and 32:
+
+| product | rows x cols | bytes | tiles | rows 8 | rows 16 | rows 32 |
+|---|---|---|---|---|---|---|
+| attn q\|gate\|k\|v | 8704 x 6656 | 32 587 776 | 544 | 416 GB/s | 406 | 439 |
+| attn output | 6656 x 4096 | 15 335 424 | 416 | 474 | **527** | 376 |
+| ffn gate | 19968 x 6656 | 74 760 192 | 1 248 | 444 | **545** | 507 |
+| ffn up | 19968 x 6656 | 74 760 192 | 1 248 | 443 | **545** | 506 |
+| ffn down | 6656 x 19968 | 74 760 192 | 416 | 526 | **584** | 412 |
+| head (G_OUTPUT) | 202112 x 6656 | 756 707 328 | 12 632 | 444 | 535 | **576** |
+
+A layer's five products are **511.6 us cold at rows 16, 532 GB/s**, and 68 layer calls plus the head is
+19 266 564 096 B -- the 19.27 GB a step reads -- which at that rate is **36.2 ms**. The suspicion that thin
+products idle the SMs is only partly right: 416 tiles against 340 resident slots is 1.22 waves and does pay a
+second wave, yet attn output still reaches 527 GB/s and ffn down 584. Rows 16 is right for every product but
+the head, which prefers 32. **The step is not the GEMV, and this table is the end of that line of enquiry.**
+
+**The profiler, on one step and one chunk at context 8192** (`nsys stats --report cuda_gpu_kern_sum`, capture of
+`zz_s7c_span.blood` at a single span):
+
+| kernel | share of GPU time | instances | avg | median | max |
+|---|---|---|---|---|---|
+| `kv_attn_partial` | **40.0%** | 4 182 | 119.8 us | 25.7 us | 4 213 us |
+| `gemv_nvfp4_k8v` | 25.8% | 2 040 | 158.5 us | 203.0 us | 232.7 us |
+| `gemv_nvfp4_k4m` | 17.0% | 2 082 | 102.5 us | 126.0 us | 227.1 us |
+| `res_norm` | 6.9% | 19 686 | 4.4 us | 4.4 us | 5.5 us |
+| `kv_attn_combine` | 1.9% | 4 182 | 5.7 us | 4.4 us | 70.1 us |
+| `res_lora_a` | 1.8% | 2 304 | 9.9 us | 10.1 us | 30.4 us |
+| `kv_put`, `elem_add`, `elem_silu`, `res_qk`, `res_gate`, `res_copy` | 0.3 to 0.8% each | | | | |
+
+**Attention is the largest single cost of a decode step, ahead of reading the weights.** That is the opposite
+of what §8.11's flat decode row suggested, and the resolution of the paradox is the point: the step is flat
+from 8192 to 32768 because 51 of its 68 layer calls are capped at a 2 048-position window and cost the same at
+any context. Attention being "free at short context" was wrong; it is *constant* at short context, and the
+constant is roughly half a step.
+
+The shape of the cost says the decomposition is the suspect, not the arithmetic: about 272 attention calls
+produced 4 182 launches, roughly fifteen a call, at a median of 25.7 us each, for a fixed 2 048-cell problem
+that four query rows should walk in a few microseconds. §8.6's group count is chosen from the live span, which
+is right for a full-span layer and leaves a windowed layer with the parallelism of a span it does not read.
+
+**What the whole step now adds up to** at 8192: 36.2 ms of products + ~45 ms of attention, launches and
+elementwise, of which the elementwise chain is measured at 3.05 ms over 1 904 launches (§8.11). Attention is
+the target, and it is a launch-decomposition and occupancy problem, not a bytes problem.
+
+### 8.13 The row loop was not the bound: three register-neutral fixes, 532 to 600 GB/s
+
+§8.12 closed the GEMV line of enquiry at 532 GB/s and pointed at attention. This section reopens it once,
+because the reason given for stopping was wrong in a way worth recording: the kernel was assumed to be short
+of bytes in flight, and it was short of *instructions issued per row*.
+
+**The unroll that did not test the hypothesis.** `gemv_nvfp4_k4p` and `gemv_nvfp4_k4q` fetch four and eight
+rows of codes and scales into registers before consuming any, taking in-flight bytes a warp from 288 to 1152
+and 2304. Both came out **slower**: 450.5 and 451.9 GB/s against k4m's 532.8. The unroll costs about twelve
+registers, which takes a 256-thread block from three resident blocks to two, so 24 warps of one row became
+16 warps of four rows. In-flight bytes rose and warps fell, and the two moved in opposite directions. The
+hypothesis was not tested; it was confounded by occupancy.
+
+**The kernel that isolates it.** `gemv_nvfp4_k4r` keeps k4m's exact shape -- one row in flight, `rows_per` 16,
+eight warps, the same chunked-grid row walk and the same shared-memory join of a row's group windows, so the
+reduction order is untouched -- and changes only what costs no register worth counting:
+
+1. the code load becomes one `LDG.64` as a `uint2`, where k4m issues two `LDG.32` because a `u32 *` proves only
+   four-byte alignment while the address is eight-byte aligned by construction (`gg << 3`): one scoreboard
+   entry a row instead of two, for the same bytes;
+2. the scale is decoded by `ue4m3b`, exact in the bit pattern (§8.9 proves it over all 256 byte values), where
+   k4m runs `ue4m3`'s loop of up to fifteen dependent multiplies that diverges across a warp and sits on the
+   row's critical path;
+3. the row three ahead is prefetched into L2. No register destination, so no occupancy query can see it.
+
+**Measured**, cold, each arm preceded by a 150 994 944-byte flush whose own cost is subtracted, rows_per 16,
+eight warps:
+
+| product | rows x cols | bytes | k4m us | k4m GB/s | k4r us | k4r GB/s |
+|---|---|---|---|---|---|---|
+| attn q/gate/k/v | 8704 x 6656 | 32 587 776 | 80.480 | 404.9 | **69.256** | **470.5** |
+| attn output | 6656 x 4096 | 15 335 424 | 29.704 | 516.3 | **25.631** | **598.3** |
+| ffn gate | 19968 x 6656 | 74 760 192 | 136.546 | 547.5 | **121.543** | **615.1** |
+| ffn up | 19968 x 6656 | 74 760 192 | 136.785 | 546.6 | **121.876** | **613.4** |
+| ffn down | 6656 x 19968 | 74 760 192 | 127.404 | 586.8 | **115.519** | **647.2** |
+| head (G_OUTPUT) | 202112 x 6656 | 756 707 328 | 1410.162 | 536.6 | **1244.257** | **608.2** |
+| flush | 16384 x 16384 | 150 994 944 | 270.613 | 558.0 | **236.353** | **638.9** |
+
+A layer's five products: **510.92 us cold at k4m, 453.83 at k4r**, 532.8 to **599.8 GB/s**, and 68 layer calls
+plus the head (19 266 564 096 B read once) is **36.15 ms at k4m against 32.10 at k4r**. No shape regresses:
+the smallest gain is attn q/gate/k/v at 16.2%, the largest ffn down, which is 9.3% of its time for 10.3
+points of rate.
+
+**Bit-identical.** `zz_s7h_pipe.blood` runs both kernels on 48 x 6656 at `rows_per` 16 and compares the whole
+48 x 4 output: **0 of 384 words differ from k4m, worst difference 0.0**. The three fixes change when bytes
+arrive, never the arithmetic or its order, so the four-lane parity in §8.5 carries over unchanged.
+
+**In the step.** With `dev_matvec_into4` calling k4r:
+
+| span | step before | step after | aggregate tokens/s |
+|---|---|---|---|
+| 8192 | 85.66 ms | **83.67 ms** | 47.80 |
+| 32768 | 85.67 ms | **83.54 ms** | 47.88 |
+| 262144 | 110.24 ms | **107.99 ms** | 37.04 |
+
+A step's phases at 8192 after the change: 37.47 / 0.39 / 22.91 / 20.80 / 1.56 ms.
+
+**The gain is smaller than the kernel's, and the reason matters.** 12.6% off a 36.15 ms product budget is
+4.05 ms; the step moved 1.99 ms. In a cold sweep the weights come from HBM, and the prefetch converts latency
+into overlap. In a real step the four lanes have just read the same tensors one layer ago and much of the
+layer is already in L2, so there is less latency left for the prefetch to hide and the L2 hint has less to
+convert. The 2.0 ms is what is real in the step; the 32.10 ms is what the kernel does when the cache is cold.
+
+**What k4r's remaining 40% is.** The row loop's cost per row per lane is now 2 LDG (8 B of codes, 1 B scale),
+**16 shared-memory table lookups** for the e2m1 magnitudes, and **64 FP32 FMA** against the four activation
+vectors. That is about 7.1 FMA per byte of weight data, and at 600 GB/s it is 25.5 TFLOPS -- a quarter of the
+card's FP32 pipe -- while the LDS traffic for a 16-entry table with 32 lanes reading it randomly is where the
+rest goes. Since in-flight bytes bought nothing and occupancy is already three blocks, the next lever is the
+instruction count of the inner loop, not the bytes: either a bit-exact decode of e2m1 that avoids the shared
+table, or stashing the activation tile in shared memory to free the 64 registers it occupies and so pay for a
+deeper unroll out of the register file's spare room. Both are written up in `GEMV-LDS-BRIEF.md`.
+
+**Recorded so it is not retried:** four and eight rows in flight are slower than one, and the reason is
+occupancy, not the idea.
+
+**Prefill is unchanged**, because it reads weights through `gemv_nvfp4_k8v`, which already had `ue4m3b` and
+16-byte activation loads. Chunk rates are the same 12.45 / 13.10 / 20.65 ms a position as §8.11.
+
+**A units bug in the probe's own summary line**, kept rather than hidden: `zz_s7h_pipe.blood` prints the
+68-call total as `34742.492 ms` where it is 34.74 ms -- the per-layer microsecond figure is being multiplied as
+if it were milliseconds. The correct values are the ones in the table above.
+
+**Credits.** The prefetch distance and the idea of hinting the next row's weights into L2 come from llama.cpp's
+`mul_mat_vec_q` / `mmvq_prefetch_l2` (MIT); the 64-bit packed weight load is the same idea as llama.cpp's
+`block_q4_0` loads and vLLM's marlin decode (Apache-2.0). The branch-free `e4m3` decode is ours, proven in
+§8.9, and it is the one change here that came from this project's own measurement rather than from another
+engine's design. Nothing is copied: `shim.c` emits its own CUDA and `PROVENANCE.md` governs.
+
+### 8.14 Buying warps does not pay either: two passes of two positions, and the bound that is left
+
+§8.13 closed with the claim that k4r's remaining 40% is the row loop's instruction count and that the two
+candidate levers were a bit-exact decode of e2m1 without the shared table, or freeing the 64 activation
+registers. A rate model fitted on the kernels measured so far sharpened that into a prediction worth testing:
+with `R(W) = 1873 GB/s * W / (W + 51)` fitting k8m's 254 GB/s at 8 warps and k4m's 528 at 24, and predicting
+k4p's 450 at 16, the whole gap to the card is `Wh = 51` warps' worth of exposed latency, and 40 warps would be
+823 GB/s. Two kernels were built to reach 40 warps. Both are slower than k4r.
+
+**The idea.** k4r holds all four activation vectors live across the row loop -- `a0[16]` to `a3[16]`, 64 of its
+80 registers -- so `65536 / (80 * 32) = 25.6` warps is a hard ceiling and the kernel sits at 24. `gemv_nvfp4_k4s`
+keeps two of them instead: the row block is walked twice, two positions a pass, which should put a block near 48
+registers and 40 warps. The price is that a row's codes are read once per pass.
+
+**Measured, same instrument, cold, rows_per 16, eight warps:**
+
+| kernel | a layer | 68 calls + head | rate |
+|---|---|---|---|
+| k4m (row loop as it was) | 514.86 us | 36.43 ms | 528.7 GB/s |
+| k4p (four rows in flight) | 605.80 us | 42.88 ms | 449.3 GB/s |
+| k4q (eight rows in flight) | 607.92 us | 42.84 ms | 447.8 GB/s |
+| **k4r (LDG.64, ue4m3b, prefetch)** | **452.16 us** | **31.99 ms** | **602.0 GB/s** |
+| k4s (two passes, two positions) | 478.63 us | 35.17 ms | 568.7 GB/s |
+| k4t (two passes, rolled, `__launch_bounds__(256,4)`) | 497.34 us | 35.17 ms | 547.3 GB/s |
+
+Both new kernels are **bit-identical to k4m**, 0 of 384 words differing, which is the one thing the split
+bought: the arithmetic of a position does not care which pass computes it. The pass split is free; the warps
+it was supposed to buy are not there.
+
+**Why k4s lost.** It beats k4m, so the split is not itself harmful, but it lands at 568.7 where the model
+predicts 823 if the warps had risen. They did not: with the half loop unrolled the compiler hoists the second
+pass's activation loads into the first and holds all four vectors live regardless of the source's intent. The
+kernel paid the doubled code read and kept the register wall.
+
+**Why k4t lost worse.** k4t forces the budget instead of hoping for it: the half loop is rolled with two
+selects so only 32 floats can be live, and `__launch_bounds__(256, 4)` caps the kernel at 64 registers, four
+resident blocks, 32 warps. It came out **slower than the unforced version**, 547.3 against 568.7. The cap is
+paid for in spills, and eight extra warps do not repay it. That is the useful half of the result: the register
+wall is real, but it cannot be bought by giving up registers.
+
+**The one shape where the extra warps do show.** On the flush rectangle (16384 x 16384, the widest columns of
+any shape a layer issues) k4s and k4t both beat k4r: 651.6 and 634.3 GB/s against 634.3 and k4m's 557.9. That
+is the shape where the chunk loop runs longest and the activation loads amortise over the most rows, so it is
+consistent with the model rather than against it.
+
+**What this leaves.** Four experiments have now been run on one axis -- more bytes in flight (k4p, k4q) and
+more warps (k4s, k4t) -- and every one loses to k4r. The kernel is bounded by the row's dependency chain and
+the only ways to attack it are to pay for it outside the register file: a multi-stage `cp.async` ring of codes
+and scales, which buys depth with shared memory instead of registers, or removing the 16 shared-memory table
+lookups a row that sit on the same critical path. Both are ranked in `GEMV-LDS-BRIEF.md` as E2 and as the
+rejected-but-reconsiderable table removal, and both are now measured against a reference the negative results
+have made more informative, not less: k4r at 600 GB/s is the number any of them has to beat.
+
+**The cost of finding this out** was two kernels and two sweeps, and it is recorded because the rate model is
+persuasive enough that it would otherwise be re-derived and re-tried from scratch. The model's own prediction
+for k4r is right to within a percent; what it does not say is that the warp count is not a dial that source
+code can turn.
+
+**Credits.** The two-pass structure is `gemv_nvfp4_k8v`'s own, one size down. `__launch_bounds__` with a
+minimum-blocks argument is standard CUDA, used here the way CUTLASS uses it to pin an occupancy target
+(BSD-3). The rate model and the cookie of the four failed arms are ours.
+
+### 8.15 Frames: Server-Sent Events, the seam, and a 404 that was swallowing every request
+
+The engine had no way to answer before it finished. `decide4` admitted a request, `batch_step` ran it to
+completion, and one JSON body followed. That is why the answer to "can I use the model now" was no: a chat
+client wants its first token, not its last.
+
+**What streaming is.** `"stream": true` turns the reply into Server-Sent Events. The lane writes the head
+(`200 OK`, `text/event-stream`, `Cache-Control: no-cache`, `Connection: keep-alive`, no `Content-Length`)
+the moment it is admitted, so the client owns a socket before the model has run once; then one frame per
+step, written after the step that produced it and before the next step begins. The non-streaming path is
+untouched: the same `completion_json4`, one `write_all`, one `Connection: close`.
+
+**Where the seam is.** Not on the socket and not on the token: on the *step*. `batch_step` returns every
+lane's `out`, so a streaming lane's new text is whatever its whole detokenisation has gained since the last
+frame. The alternative — a per-token callback from inside the forward — would need the forward to know which
+lane is streaming, which is the one thing the loop deliberately does not carry.
+
+**A delta never splits a character.** Detokenising the whole reply each step and sending the bytes beyond
+`sent` would eventually cut a multi-byte character in half, and a client would render a replacement glyph for
+one frame before the rest arrived. `utf8_whole4` walks back at most four bytes, finds the last lead byte, and
+holds the incomplete tail for the token that completes it. The test that pins this splits a two-byte `é`, a
+four-byte emoji, and a whole character followed by half of the next.
+
+**`TCP_NODELAY`.** A frame is 45 to 60 bytes, and Nagle would hold it for the acknowledgement of the last
+one, turning a 52 ms cadence into a stack of 100 ms stalls. `bi_srv_nodelay` is ten lines of `setsockopt` in
+`vendor/net`, named in `package.blood`'s pinned list, exposed as `net.nodelay`, and set once at admission.
+
+**Measured**, server on `BLOOD_SERVE4_PORT=8477`, one client, a three-token prompt, `max_tokens: 10`, log
+`fourlane-s4-forward-evidence/stream-sse-e2e.log`:
+
+| | streamed | whole body |
+|---|---|---|
+| head / first byte | **0.000 s** | 0.674 s |
+| first token | **0.273 s** | 0.674 s |
+| frame cadence | **52 ms** | -- |
+| last token, `[DONE]` | **0.741 s** | 0.674 s |
+| reads on the wire | 11 | 1 |
+| step time | 49.3 ms | 49.3 ms |
+
+The reply is `the province of Alberta, Edmonton is a city of` — real text from the real pack, and the
+detokeniser's own output, since a frame carries what the body would have carried by then. A second run with
+`max_tokens: 6` gave first frame 0.206 s, cadence 52 ms, `[DONE]` at 0.467 s, 466.4 ms and 19.16 tok/s.
+
+The honest reading: streaming does not make the reply faster, it makes the first useful byte arrive at 40% of
+the time the whole reply takes, and a longer reply widens that gap because the cadence is the step time.
+
+**A client that hangs up costs one step.** A frame reports whether it landed; a lane whose write fails is
+closed and retired inside the same flush loop, so a disconnect at position 3 of a 64-token request frees the
+lane instead of decoding 61 more tokens nobody will read. Measured: three frames read, socket closed,
+`lane 0: client gone mid-stream, lane freed`, `/health` at `lanes_free: 4` half a second later, and the next
+stream ran to `[DONE]` at 0.467 s.
+
+**The 404.** This is the part worth reading twice. While proving the streaming path end to end, every
+`POST /v1/completions` answered `404 Not Found` — `{"error":"no such route"}` — on a server whose `GET
+/health` and `GET /v1/models` both worked. Commit `57851653` ("A client can send text") had rewritten the
+token path into a `match text_field4(body)` whose arms *are* the answer, and dropped the `return` in front of
+it, so `admit4`'s `.Admit` was computed and thrown away and execution fell through to the function's final
+`404`. The refusal arms return explicitly, so every test that existed passed: the suite had tests for a
+missing prompt, for both prompts, for text without a tokenizer — all refusals — and none for a request that
+should have been admitted. The four-lane server had not served a request since that commit, and §8.8's
+measurements predate it.
+
+Found by reproducing the live 404 in a unit test built from curl's exact bytes, then instrumenting `decide4`
+to put its own booleans in its own 404 body: `is_post true, path length 15 of 15, content_length 40` — the
+branch was entered and its value discarded. Fixed by returning the match. Three tests were added that a
+refusal-only suite cannot have: a tokens request is **admitted** with the prompt, `want`, `stream`,
+`temperature` and `seed` it asked for; the `stream` flag arrives at the lane; and a full server refuses with
+`503` before it parses. `glimmer_serve4.blood` is 11 of 11 passing.
+
+**What this does not claim.** The finish reason is always `length` — the pack carries no end-of-text id, so
+the engine cannot stop early and nor can a stream. There is no per-token backpressure: the write is on the
+step's path, so a client that stops reading stalls the batch, which is the same head-of-line cost §8.8
+records for a chunk of prefill. The detokenisation is whole over the reply each step, quadratic in the reply
+length and cheap at the few thousand tokens a lane produces. Keep-alive is not reused between requests, and a
+`cancel` is a closed socket rather than a protocol verb.
+
+**Credits.** The SSE envelope — `data: {...}` frames, a `delta` object, and the `data: [DONE]` sentinel — is
+vLLM's serving shape (Apache-2.0, `vllm/entrypoints/openai/serving_completions.py`). Holding an incomplete
+UTF-8 tail back until the next token completes it is what SGLang's detokenizer does (Apache-2.0). Setting
+`TCP_NODELAY` on a small-frame stream is standard practice, and llama.cpp's `server` does it for the same
+reason. None of the code here is copied from any of them; the seam — a step, not a token — is this
+repository's own.
+
+### 8.16 A rate instead of a modulo: what a prefill chunk costs a decoding lane, measured live
+
+§8.8 measured four lanes served and called the head-of-line cost by its name: a step that carries a prefill
+chunk is a step no decoding lane gets a token in. It left the schedule at "a chunk in every iteration that can
+carry one, given to the longest prompt", which is duty 1 with `MostRemaining`. This section is what happens
+when that is replaced by a rate, measured through the server rather than inside a test, and then by a rate the
+engine chooses from what it has measured.
+
+**How it is measured.** One arm per server start, four streams over SSE on `127.0.0.1:8477`, all through
+`ab_stream.py`: three lanes with 12-position prompts asking 64 tokens, admitted 0.4 s apart, then a lane with a
+200-position prompt asking 4 — admitted last, so its prefill lands on three lanes that are already waiting for
+tokens. What is recorded is each frame's arrival, so a gap is one lane's own inter-token delay as a client
+feels it, not a step time divided by four.
+
+| arm | lane 1 mean gap | lane 2 | lane 3 | long prompt filled |
+|---|---|---|---|---|
+| duty 1, most remaining — the schedule as it was | 81.7 ms | 81.8 ms | 80.5 ms | **4379 ms** |
+| duty 4, least recently served — the shipped default | **70.0 ms** | 71.4 ms | 72.8 ms | 6087 ms |
+| adaptive, target 72 ms | 70.0 ms | 71.4 ms | 72.8 ms | 6085 ms |
+| adaptive, target 56 ms | **58.4 ms** | 58.5 ms | 58.5 ms | 6480 ms |
+
+The before arm's gaps are worth reading as a sequence rather than a mean: 30 consecutive 134 ms waits while the
+long prompt fills, against 53 ms either side of it. That is not a slow card, it is one lane's prompt being read
+in the same steps that three other lanes need to emit in.
+
+**Why 1.14x and not 1.72x.** The in-process test (§8.8, `zz_s7d_fair.blood`) prices the same policy at 128.8 →
+74.7 ms, 1.72x, on its own cold caches and its own 174 ms chunks. Live, the arithmetic is different and checkable:
+a chunk-free step is 49.7 to 53 ms and a chunk adds 81 ms, so with one chunk in four the mean gap is
+`(3 * 53 + 134) / 4 = 72.5 ms`. The measured 71.4 is that number. The floor at duty 4 is therefore 72.5 ms and no
+policy can beat it; only a larger duty moves it, and each step of duty trades the fill for the wait.
+
+**The rate, chosen from measurement.** `BLOOD_SCHED_TARGET_MS` (default 72) states the promise instead of the
+rate: no decoding lane waits more than that between its own tokens, while a prompt is filling. The duty follows
+from two costs the server already times, the plain step and the chunk's extra over it: one step in `d` carries a
+chunk, so the mean is `step + extra / d`, and holding that at `target` needs `d >= extra / (target - step)`.
+Clamped to [1, 32]. The engine's own log, at a 72 ms target and then at 56 ms, same 200-position prompt:
+
+```
+  schedule: duty 4 -- a chunk costs 80717330 ns over a plain 49706486 ns step      (target 72)
+  schedule: duty 14 -- a chunk costs 81096477 ns over a plain 50015279 ns step     (target 56)
+```
+
+80.7 ms of chunk over a 49.7 ms step against 72 ms leaves 22.3 ms to absorb it, so 3.6 and four steps; against
+56 ms it leaves 5.8 ms, so 14. That is the whole rule, and it is why the target holds at 58.5 ms when asked for
+56: the achieved mean is the promise plus the ceiling.
+
+**What the tighter promise cost.** The long prompt's fill 6085 → 6480 ms, +6%, not the 3.5x the duty alone
+suggests, because the gate only holds prefill back *while a lane is decoding*: once the three short lanes have
+finished there is nothing to protect, and the remaining 19 chunks run back to back. The gate is a protection for
+a waiting lane, not a throttle on prefill.
+
+**The cold first chunk.** The first table's adaptive arm was run before the measurement was guarded, and its log
+says what happened: the process's first chunk cost 217 ms against a steady 84, because that is the first-call
+cost §8.4b records, and charging it in full set duty 10 for one interval (three lanes at 134 ms, once). The rule
+now ignores a chunk that has no plain step to be measured against, and smooths a quarter at a time, so the same
+run settles at duty 4 with no excursion.
+
+**What this does not claim.** The guarantee is a lane's *mean* wait while another prompt fills; the worst single
+gap is one chunk wide, 135 ms, and is not reduced by any duty. A prompt's own fill time is bounded only by the
+cap of 32, so a very long prompt against a live decoder is slow by design. With every lane filling there is no
+protection and none is due. Nothing here was measured at a 262K span: at §8.6's 20.65 ms a position a chunk is
+165 ms, which the same rule turns into a larger duty without being asked, and that is arithmetic, not a
+measurement.
+
+**Tests.** The in-process three-arm test `zz_s7d_fair.blood` passes and prints both the fault and the bound:
+chunks under a waiting lane 10 before, 3 rate, 3 after; smallest gap between two of them 1 step before and 4
+either way at duty 4; mean gap 128.8 → 74.7 ms, asserted at 1.5x. Its assertion on total chunked steps was
+wrong and is now counted over chunks a lane was actually waiting through: after the short lanes finish, the gate
+opens every step by design, so a total-step ratio punishes the tail instead of measuring the starvation.
+`glimmer_serve4.blood` is 12 of 12, with a new test that pins the arithmetic of `duty_for` at four cost pairs,
+including the 262K one a fixed duty cannot serve.
+
+**Credits.** Limiting prefill by a token or time budget so a decoding lane's inter-token latency is held is
+vLLM's chunked prefill and its scheduler (Apache-2.0, `vllm/v1/core/sched/scheduler.py`), which carries an
+explicit prefill-chunk budget against a latency target, and SGLang's scheduler (Apache-2.0) does the same for
+RadixAttention batches. Serving the least recently served prompt first is the round-robin fairness both of them
+give their waiting queue. Deriving the duty from the batch's own measured step and chunk cost, opening the gate
+only while a lane is decoding, and `pace_open` (a freshly admitted prompt is not made to wait a full cycle for
+its first chunk) are this repository's own. No code was copied from either project.
+
+### 8.17 The operating points, live: four lanes through the server at 8K and 32K
+
+The fill and decode numbers elsewhere in this document are bench measurements: a test opens caches, fills them
+itself and times a step. This section is the same question asked of the shipped server over HTTP, with four
+clients holding a socket each, because that is the shape a user runs.
+
+**Method.** One server, `BLOOD_SERVE4_PORT=8477`, the default adaptive schedule of §8.16, then four concurrent
+SSE streams from `op_lanes.py`: a prompt of N positions each, 8 tokens each, `temperature: 0`. A lane's first
+frame is its own fill finishing; the gaps after it are the four-lane decode. One log a point, both in
+`fourlane-s4-forward-evidence/`.
+
+| point | fill, per lane (four filling at once) | after the first token | decode, mean gap a lane |
+|---|---|---|---|
+| 8K | 423.6 to 423.8 s | 8 frames each, done within 0.7 s of each other | 82.6, 68.3, 52.7, 51.4 ms |
+| 32K | 1801.7 to 1802.3 s | 8 frames each, done within 0.6 s | 59.8, 56.0, 55.5, 53.1 ms |
+
+**What the fill costs, and what that means for 262K.** Four times the positions took 4.25 times the time (424 s
+to 1802 s), so the rate is flat: 19.3 positions a second a lane at 8K and 18.2 at 32K, with all four filling at
+once, or 73 to 77 positions a second for the batch. A cold 262K fill is therefore four to seven hours by
+extrapolation from these two points, and the spread is honest rather than a straight line, because §8.4b's cost
+a position grows with the span: 12.45 ms at 8K, 13.10 at 32K, 20.65 at 262K. That is the shape of the operating
+point: **four lanes at 262K decode fine and fill for hours.** It is why §8.4b's batching was worth building, and
+it is why prefix reuse — warm one long context, answer many requests from it — is now worth more than another
+kernel.
+
+**The adaptive rate, seen from outside.** The server's own log across these two runs is the §8.16 rule working
+without being told the span: `duty 5` once a chunk cost 86 ms over a 52.7 ms step, `duty 6` at 98.6 ms, `duty 7`
+at 116 ms. A fixed duty of four would have let a lane wait 194 ms at the 32K point, and nothing in the reply
+would have said so.
+
+**What this does not claim.** Eight tokens is not steady state, so the decode column is a short-reply
+observation and not a throughput claim; §8.8's and §8.13's bench steps remain the steady-state numbers, and a
+64-token four-lane run at 32K is what would replace that column. Both logs' final line — an aggregate "tok/s from
+the first token on" — is a thousand times too large, because the client divided a figure that was already in
+seconds as if it were milliseconds; the per-lane gaps above come from frame timestamps and are unaffected, and
+the script is fixed for the next run rather than the logs being re-cut. Nothing here is measured at 262K live:
+that fill is hours, and §8.11's 262K point stays a bench measurement, labelled as one.
+
+**Credits.** Reporting a serving point as fill time, per-request decode latency and aggregate throughput at a set
+context is the shape of vLLM's `benchmarks/` suite (Apache-2.0) and SGLang's `bench_serving` (Apache-2.0); the
+streams, the two points and the arithmetic are ours.
+
+### 8.18 Sampling a client will set: `top_k` and `top_p` in one pass, with no sort
+
+Until now `pick` was a temperature and nothing else: the argmax at zero, a softmax draw above it. That is what
+the parity tests and every benchmark in this document need, and it is not enough for a chat client, because a
+draw from a 128k vocabulary at a temperature of 0.7 is how a 30B model produces fluent nonsense.
+
+**What was added.** `pick_n(logits, temperature, top_k, top_p, seed)` applies `top_k` first, as the set it
+names, then the nucleus as a prefix of what is left. Both are set restrictions: a token they cut cannot be
+drawn however the draw lands, which is the property a truncation has to have and the one a mistake in the
+cumulative walk breaks while every other number still looks plausible.
+
+**No sort over the vocabulary.** A nucleus done naively sorts 128k logits a token, which at a 52 ms step is not
+free. `pick_n` walks the logits once and holds the largest 64 in a descending list: a compare for almost every
+logit, at most one insertion into 64 entries, one exponential a logit — the same order as `pick` was. That is
+exact for any `top_k` up to 64, and exact for `top_p` whenever 64 candidates carry that much of the mass, which
+at a settable temperature they do by orders of magnitude. Past that the sampler keeps all 64, and `TOP_MAX`
+says so in the code rather than in a footnote.
+
+**Opt-in, so no number above changes.** `top_k = 0` with `top_p = 1` is the untruncated draw, `pick_n` then
+being the same walk in a different order over the same candidates. A temperature at or below zero is greedy and
+ignores both, in either direction: a caller asking for the argmax is not asking for a truncation of anything.
+Every measurement in this document was taken with both switched off.
+
+**On the wire.** `top_p` and `top_k` are parsed in `admit4`, carried on `Decision.Admit`, and set on the slot by
+`slot_open_p` — a separate spelling, because the benchmarks open slots with a prompt, a count and a temperature
+and should not have to name a truncation they do not want. A `top_p` outside `(0, 1]` is read as one: a client
+that sends `0` means no truncation, and one that sends `100` means a percentage it forgot to divide, and neither
+means an empty candidate set.
+
+**Tests.** `glimmer_sample.blood` gains one test that pins the properties rather than the numbers: `top_k = 1`
+is the argmax over 64 seeds; a `top_p` of 0.001 also is, over 64 seeds; `top_k = 2` at a temperature of 4 never
+draws the third candidate in 512 draws — the set restriction, which a bias would fail; zero temperature is the
+argmax with either knob set; one seed gives one token; and with both off the winner is drawn 785 of 1000 draws.
+`glimmer_serve4.blood` gains one test that the knobs arrive at the lane as sent, that a request naming neither
+arrives as `0` and `1.0`, and that `top_p: 100` is read as no truncation. That file is 13 of 13.
+
+**What this does not claim.** No `min_p`, `typical_p`, repetition or presence penalty, and no logit bias — the
+two knobs are the two a completions client sends most, not the whole of a sampler's surface. The 64-candidate
+bound is a documented approximation, not an exact nucleus, and it is exact up to the `top_k` a client can name.
+
+**Credits.** Nucleus sampling is Holtzman et al. (2019), *The Curious Case of Neural Text Degeneration*; the
+`top_k`/`top_p` pair as request parameters is OpenAI's completions API. vLLM applies them with a sorted softmax
+and a cumulative sum (Apache-2.0, `vllm/v1/sample/`), and llama.cpp's sampler chain does the same in
+`llama-sampler` (MIT). Selecting the top 64 in one pass instead of sorting the vocabulary, and reading a
+`top_p` outside `(0, 1]` as no truncation, are this repository's own. No code was copied from either project.
+
+### 8.19 A reply that knows when to stop: `stop`, `stop_token_ids`, and a finish reason
+
+Until now a completion had one way to end: its count. §8.15 wrote that into the record as a limit — the
+finish reason was always `length`, and a request that asked for 512 tokens always got 512, even when the
+answer was finished at 40. A chat client loops on the finish reason, so this was not a cosmetic gap.
+
+**Two ways to stop.** `"stop": "..."` (or an array of strings) ends the reply's *text* at the earliest place
+any of them occurs, and the occurrence is not sent: that is OpenAI's rule, and it is what a client that stops
+on `"User:"` means. `"stop_token_ids": [...]` ends the reply the step one of them is drawn, and that token is
+not in the tokens or the text — a named id is not a substring, it is a token.
+
+**Where the check sits.** After the step that produced a token and before the frame that would show it,
+against the whole decoded text, so a stop string that spans two tokens is caught in the step it completes and
+is never half sent. A reply stopped by an id has its last token dropped from the slice the frames and the body
+detokenise. Retirement fires in the same iteration — the lane does not decode one token past its stop.
+
+**The reason is named, both ways.** The SSE end frame and the whole-body completion both carry
+`"finish_reason":"stop"` or `"length"`, so a client can tell a reply that was stopped from one that ran out.
+
+**Refused, not ignored.** A `stop` that is neither a string nor an array of strings is a `400`, because a stop
+that silently fails to fire is a reply that never ends. An *empty* stop string is ignored rather than
+honoured: it would match everywhere and end every reply at once. A `stop_p` outside `(0, 1]` is read as no
+truncation (§8.18); a stop the pack cannot detokenise for simply does not fire, the same rule the stream path
+already follows for its frames — while `stop_token_ids` works without a tokenizer at all.
+
+**Tests.** Two new ones in `glimmer_serve4.blood`, 15 of 15 in the file: the earliest of two stops wins
+(22 over 31 in a fixed string), a stop at index 0, an empty stop ignored, a stop that does not occur, an id
+that matches the last token and one that does not; and a request carrying one string, an array of two, two
+ids, a `stop: 42` refused, an array holding an undefined escape refused, and the two completion bodies pinned
+to the byte — the same tokens differing only in `finish_reason`, and a `cut_text4` that leaves the text whole
+at 0 and past its end and cuts it at 3.
+
+**What this does not claim.** Nothing here is verified live yet: the card is mid-way through the 262K fill of
+§8.17's last operating point, so the unit tests pin the matching, the cut, the reason and the refusal, and the
+first live run after it should ask for a reply that stops mid-stream and read back one frame fewer than the
+count. Stop strings are matched on UTF-8 bytes, which is exact for the strings a client sends and would not be
+for a locale-aware collation; nobody has asked for one.
+
+**Credits.** The `stop` parameter, the array spelling and the truncate-at-the-occurrence rule are OpenAI's
+completions API semantics, implemented the same way in vLLM (`SamplingParams.stop`, applied against the
+detokenised output, Apache-2.0) and in llama.cpp's server (`stop` sequences, MIT). `stop_token_ids` is the
+id-spelled stop of vLLM's and TensorRT-LLM's samplers. Checking in the step the stop completes and before the
+frame that would show it — so a stop is never half sent and the lane stops one token past it — is this
+repository's own seam, the same step-boundary seam §8.15 chose for frames.
+
+### 8.20 The chat route: `/v1/chat/completions`, and usage a client can total
+
+Until now the server spoke one route. Every chat UI posts to `/v1/chat/completions` with a `messages` array, and
+this server answered what it answers anything it does not know: `404`. A benchmark speaks the plain route; a
+person does not.
+
+**What the route does.** `chat_join4` walks the `messages` array, takes each message's `content`, skips
+everything else in the message — its `role` above all — and puts one newline between contents. That joined
+string is the prompt, encoded by the same tokenizer the `text` field already uses. **No chat template is
+applied beyond that**, and the choice is deliberate rather than apologetic: what a client sends is what the
+model reads, and a client that wants a template can put it in its own messages. The rest of the body is
+parsed by the same `admit4`, so `max_tokens`, `temperature`, `seed`, `top_k`, `top_p`, `stop` and `stream` all
+work on the chat route unchanged, and the 503-before-parse and the no-tokenizer 501 are the same answers a
+client of the plain route already receives.
+
+**The frames did not change, and that is the finding.** A plain SSE frame here is
+`data: {"choices":[{"index":0,"delta":{"content":"..."}}]}` — which is also, byte for byte, a chat completion
+chunk — and the end frame names its finish reason either way. So the whole difference between the routes is
+the whole-body reply: `chat_json4` answers with `choices[0].message.content`, the reason, the model and the
+usage; `completion_json4` keeps its `tokens` and `text` and gained the same usage block.
+
+**Usage.** Both routes now carry `"usage":{"prompt_tokens":P,"completion_tokens":C,"total_tokens":P+C}`, the
+field every client library totals. `P` is what the request cost to read, and it is exact because a lane
+retires only after its prompt was fully written, so the length is known at the moment the body is built.
+
+**Tests.** `glimmer_serve4.blood` is 17 of 17. The join test pins: three messages whose roles are skipped and
+one of whose contents holds a `}` join to one prompt, one newline apart, the brace read as content and not as
+the end of anything; and `messages` that is not an array, an empty array, a content that is not a string, and
+an undefined escape are each refused rather than guessed. The route test pins the 501 without a tokenizer, the
+400 for no messages, the 503 of a full server, the chat envelope to the byte, and the two completion bodies
+re-pinned with their usage block.
+
+**A body that exists to be read.** `MAX_BODY4` caps a request body at 16 MB and refuses past it with a
+`413` before a route is read or a body byte parsed. The honest extreme is far below it — a full 262K-token
+prompt is about 2 MB as ids and 1.3 MB as text — so the cap is an order of magnitude past the largest request
+the engine can run and an order of magnitude short of a body sent to be buffered. An honest large request is
+refused by the context check that names the real number (§8.15's `KV_CONTEXT`); only the dishonest one meets
+the cap. Refusing before parsing is the same first-line-of-defence shape vLLM and llama.cpp's servers use.
+
+**What this does not claim.** Roles are not honoured — a system message is content like any other — and no
+template is applied, both said above. There is no `n > 1`, no `logprobs`, no tool calls, and a message whose
+`content` is an array (tool-call content) is refused rather than half-read. Nothing here is verified live
+yet: the card is mid-way through the 262K fill of §8.17's last operating point, and the first live run after
+it should post a two-message chat, stream it, and read back one chunk a step.
+
+**Credits.** The route, the request and reply shapes, and the message semantics are OpenAI's chat completions
+API, implemented identically in vLLM (Apache-2.0, `vllm/entrypoints/openai/serving_chat.py`) and in
+llama.cpp's server (MIT). That a plain SSE frame and a chat chunk are the same bytes, so the frame path
+needed no change at all, is this repository's own observation; so is the joined-prompt rule that refuses
+rather than guesses.
+
+### 8.21 The group count swept: one wave of the card is the optimum, and the four-lane path was not on it
+
+The attention kernel of §8.12 runs at 80 GB/s where the GEMV reads at 600, and the first suspicion -- load
+latency, fixable by pipelining the walks -- was tried and **measured worse**: hand-pipelining both walks of
+`kv_attn_partial` (the next row's loads issued before this one's dot) took the 32768-span call from 207 µs to
+358 µs and the registers from 53 to 64. Reverted, and the negative result kept here because it is evidence:
+the bound is not the load latency inside the walk.
+
+**The group count is a parameter, so it was swept.** `zz_s7i_groups.blood` times the same call, one lane,
+nothing else on the stream, over group counts from 8 to 1024, on a cache whose partial buffer holds them all:
+
+| full span, 32768 positions | | 2048-position window | |
+|---|---|---|---|
+| groups | µs | groups | µs |
+| 16 | 401.0 | 8 | 101.2 |
+| 32 | 206.5 | 16 | 54.7 |
+| 64 | 113.1 | **64** | **26.1** |
+| 128 | 92.1 | 128 | 31.2 |
+| **170 = one wave** | **82.7** | 256 | 50.0 |
+| 256 | 101.4 | 1024 | 159.9 |
+| 1024 | 186.5 | | |
+
+Three findings. The optimum for a deep span is **exactly one wave of the card** -- 170 groups, 340 blocks,
+two a multiprocessor -- at 82.7 µs for 16.8 MB, **203 GB/s and 2.5x the 32 groups the span table picked at
+32768**. The optimum for a 2048 window is 64 groups, 1.31x the 32 it got. And past the optimum the combine
+and the second wave claw it back, which is why "more blocks" stops being an answer and why the fixed ~26 µs
+the window cannot get below is the kernel's own cost, not its geometry.
+
+**The production path was not on any of this.** §8.1a built `kv_new_auto` to derive its group pair from the
+card's occupancy query, and the single-lane paths use it. `kv_new_four_lane` -- the cache the server runs --
+hardcoded the stale pair `1024/64`, which at 262144 means 256 global groups (1.5 waves) and 32 window groups:
+both off the measured optimum, on the one path that matters. The fix is two lines, wiring it to
+`kv_new_ranged_auto`, the wave-derived spelling that already existed.
+
+**Measured after the fix** (`zz_s5_262k`, same run shape as §8.17's profile):
+
+| | before | after |
+|---|---|---|
+| decode step, four lanes at 262144 | 108.4 ms | **94.5 ms (−12.9%)** |
+| tokens a second across four lanes | 36.9 | **42.3** |
+| prefill chunk, eight positions at 262144 | 166.3 ms | **159.8 ms (−3.9%)** |
+| a position | 20.78 ms | **19.97 ms** |
+
+The decode step gains more than the chunk because its 51 windowed layer calls ride the 1.31x window win
+directly, where the chunk's windowed attends are serialised per position and its full-span calls were already
+near one wave. Parity after the change: four lanes 8 of 8, s2 attention split 2 of 2, the eight-position prefill
+parity within its bounds -- the group count changes the fold's decomposition, so the numbers move inside the
+tolerances §8.5 measures rather than not at all.
+
+**What this does not claim, and what is next.** The chunk's remaining 160 ms is ~59 ms of weight read (the
+floor), and the rest splits between the full-span attention (17 batched calls), the 408 serialised windowed
+attends at the ~26 µs floor each, the elementwise chain, and launch gaps -- the next measurement is an nsys
+region split of the chunk alone, not the whole-run kernel sum §8.12 has. The ~26 µs a windowed attend cannot
+get below is a kernel cost no group count removes, and it multiplies by 408 in a chunk; making the
+wrapped-window batch (§8.6's serialised set) one launch with differing windows is the kernel work that
+attacks it. Credits: sizing a launch to one wave of the card is standard occupancy practice (§8.1a, credited
+there to llama.cpp's grid heuristics and vLLM's kernels); the sweep, the stale-pair finding and the fix are
+ours.
+
+### 8.22 The fused single-walk attention: one load of a cell answers the score and the sum
+
+Section 8.21's ablation skipped the value walk of the batched full-span call and took it from 3887 us to
+1607, so 59% of the call is the second walk. The split kernel `kv_attn_partial` reads every cell's key in
+the score pass, stages the scores in 32 KB of shared memory, syncs the warp, then walks the values against
+the staged exponentials -- the two-pass softmax. `kv_attn_partial_f` is the same launch, batch, grid and
+partial layout, with the walk FlashAttention gave attention: one pass loads a position's key and value
+together, rescales the running (max, denominator, sums) online, and stages no score. Two positions a
+warp-iteration, sixteen lanes a position, eight dimensions a lane: the two half-warps keep independent
+online states over their own positions and are folded at the end the way the group partials are, so the
+kernel uses no shared memory and no barriers at all. `bi_kv_attn_batch_f` is the host call; the decode
+path and the serialised windowed attends keep the split kernel, whose `nbatch == 1` spelling they already
+run, and the fold `kv_attn_combine` is unchanged because the partial layout is.
+
+**Measured** (`zz_s7j_bign.blood`, eight positions at 262136, one lane, median of five):
+
+| groups | split us | fused us |
+|---|---|---|
+| 85 | 3952 | 3001 |
+| **170 = one wave** | 3889 | **2949** |
+| 340 | 3909 | 2926 |
+| 2048 | 4987 | 3449 |
+
+1.32x at the wave count, flat across the sweep as the split call is. Parity at one position over the same
+scratch: worst 0.0.
+
+**Through the forward** (the `four lanes` filter of `glimmer_resident.blood`, same run shape as 8.21's
+after column):
+
+| | before | after |
+|---|---|---|
+| prefill chunk, eight positions at 262144 | 159.8 ms | **139.7 ms (-12.6%)** |
+| a position | 19.97 ms | **17.46 ms** |
+| against the serial four-lane arm | 4.52x | **5.29x** |
+| a 262144 fill, worst case | 1.45 h | **1.26 h** |
+| decode step, four lanes at 262144 | 94.5 ms | 94.4 ms (unchanged, as built) |
+
+Parity: the eight-position prefill 8 of 8 argmax, worst 0.0725 against the 0.15 bound (per position
+1.2e-5, 1.1e-5, 1.0e-5, 1.0e-5, 9.1e-6, then 0.029, 0.073, 0.057 -- the int8 cell boundary amplification
+8.5 measures, same shape as 8.4b's table, slightly different values because the online rescale rounds
+where the chunked rescale did); four lanes 7 of 7 with the sixteen-token test at 16 of 16; s2 attention
+split passes; the batched GEMV file 3 of 3.
+
+**What is left in the chunk.** The 17 batched full-span calls now carry ~50 ms (17 x 2.95), the weight
+read is the ~59 ms floor, the 408 serialised windowed attends still ~11 ms, and the elementwise chain and
+launch gaps the rest. The next levers, in the order they pay: batching the windowed attends (8.6's
+serialised set, which needs the ring staging design reasoned out there), then the elementwise chain
+(8.12's `res_norm`, 5.9% of the chunk's launches), then prefix reuse to make the remaining fill a one-time
+cost. Credits: the fused single walk with online rescaling is FlashAttention's structure (Dao et al.,
+2022), the row added to section 9; the half-warp fold is the same decomposition the split-KV fold of this
+repository already uses, applied inside a warp.
+
+### 8.23 What the fused walk is actually bound by: instruction issue, not memory
+
+Section 8.22's fused kernel reads 134 MB in 2949 us, 45 GB/s where `read_bench` streams 1.69 TB/s of
+the same card, and the gap had to be explained before anything was built on top of it. Four
+restructurings of the walk were measured in a standalone driver-API bench that loads the same
+NVRTC PTX the engine loads (`fourlane-s4-forward-evidence/attn-bench/`, harness and every variant),
+each changing one thing about the inner loop:
+
+| variant | what changed | us at 170 groups | verdict |
+|---|---|---|---|
+| shipped v1 | -- | 2949 (engine) / 3289 (bench) | the baseline |
+| specialised walks | the 64-bit slot divide hoisted out of the linear walk (the SASS shows `MUFU.RCP` per iteration even on the linear path: a select evaluates both arms) | 3290 | no gain, 11% worse |
+| `#pragma unroll 2`, software prefetch | two iterations of loads in flight | 3910, 3900 | worse: registers 40->44+ cost the third resident block |
+| warp-per-slice | the sixteen warps of a block walk disjoint position ranges, partials folded in shared memory -- sixteen distinct streams instead of one shared | 4139 | worse |
+| eight positions batched | four pair-iterations' loads issued as one group before any processing | 3401 | no gain |
+| K/V tile staged in shared memory | the block loads its tile once, co-operatively and coalesced; all sixteen warps compute from shared memory | 2865 | 13%, not the 4x the request theory predicted |
+
+**Two measurements decide it.** The batch sweep at one span: 444.7, 868.9, 1693.4, 3288.9 us at
+batch 1, 2, 4, 8 -- *perfectly linear in the batch*, although every batched position reads the same
+134 MB the first one already fetched. And the instruction count: a (position, query-head) item costs
+about 57 issued instructions a lane (16 FMA of dot, 4 shuffles, 2 `MUFU.EX2`, 16 rescale-and-accumulate
+FMA, 6 loads, addressing), the call is 8 x 32 x 262136 = 67M items, and 67M x 57 / 170 multiprocessors
+/ 4 issue slots a cycle / 2.1 GHz = 2.7 ms. **The kernel is instruction-issue-bound**, and that is
+why every memory-shaped fix -- divide removal, unrolling, prefetch, slicing, batching, staging --
+measured flat or worse: they do not touch the item count, and the ones that cost registers lost more
+occupancy than they bought.
+
+The shipped kernel stays v1 (2949 us): the shared-memory tile is 13% at 64 registers and 33 KB of
+shared, which is not worth the port until the real bound moves. What would move it:
+
+- **DP4A**: the key dot is int8 x fp32; converting the query to int8 per head (one scale a head,
+  the same shape the KV cells already have) turns the 16 FMA of the dot into 4 `dp4a`, about 20% of
+  the item. The parity gates (8.5's 0.15 logit bound, 8/8 argmax) decide whether the quantised query
+  holds -- measurable in the standalone bench before anything touches the engine.
+- **Tensor cores**: the walk is a 32x1542 x 1542x128 matmul pair; `mma`/IMMA replaces the whole
+  scalar inner loop with the unit the card has for exactly this shape, the way FlashAttention, vLLM
+  and SGLang's prefill kernels are actually written. A big build with the same Q-quantisation
+  question in front of it, and the item count it removes is the 2.7 ms floor itself.
+
+Credits: the shared-memory K/V tile is FlashAttention's own structure (Dao et al., 2022), and the
+negative result is recorded because it is the evidence that rules the request theory out. The
+instruction count and the batch-linearity are ours.
+
+### 8.24 The tensor-core prefill attention: mma.sync f16 with a split Q and a split P, 2949 to 793 us a layer call
+
+The design study's item 1, delivered. `kv_attn_partial_m` in `vendor/cuda/shim.c` replaces the scalar
+inner walk of the batched prefill attention with `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`,
+raw PTX only, compiled by the engine's own NVRTC with no include path. The block owns one kv head:
+grid `(2, groups, 1)`, `blockIdx.x` the head, 256 threads, eight warps -- one a batch position. Sixteen
+positions stage to shared a tile (256 B a position, this head's K and V), the eight positions' 128 Q
+rows stage once as f16 split into a high and a low half (64 KB together), and each 16-position tile
+runs the online softmax of 8.22 over tensor-core dots: QK^T as `Qh*K + Ql*K` and P*V as `Ph*V + Pl*V`,
+two mma a fragment accumulating into the same f32 registers. The epilogue writes raw partials in the
+`[b][qh][grp][130]` layout `kv_attn_combine` already folds; the window walk, the ring wrap and the
+per-position end masks are 8.6's code. 123 registers, no spills, 69760 B of shared, one block of
+eight warps a multiprocessor.
+
+**Why the splits.** An f16-only kernel is semantically right (8/8 argmax everywhere) but its Q
+rounding fails the parity gate: pre-rounding Q to f16 on both sides of the standalone bench drops
+the merged-output worst from 0.052 to 0.013, so 75% of the error is the Q rounding. The split --
+`Q = Qh + Ql` with both halves f16 and the low half the rounding residual -- carries ~22 mantissa
+bits, and the same trick applied to P closes the rest. The three revisions measured in the bench
+(`fourlane-s4-forward-evidence/attn-mma/`, varied per-position KV scales, distinct per-position Q
+buffers, spans 6 to 262136):
+
+| revision | merged worst | merged mean | worst m | worst l |
+|---|---|---|---|---|
+| f16 Q, f16 P (first port) | 0.0519 | 0.0104 | 0.0072 | 0.0029 |
+| split Q (f16 Qh+Ql) | 0.0131 | 0.0027 | 2.5e-5 | 1.9e-5 |
+| split Q and split P (shipped) | 0.00043 | 5.3e-5 | 2.5e-5 | 1.9e-5 |
+
+That 4.3e-4 on outputs reaching +-63 is the floor for any tile-order kernel against the scalar
+two-position walk: it is reduction order, not rounding.
+
+**Bugs found on the way, all in ours:** the group index read `blockIdx.x` against a
+`(1, groups, 1)` grid so every block computed group 0 (invisible to uniform-data probes, which is
+why the fragment-layout probe came first: a one-hot mma that prints the hardware's own A and B
+layouts, `probe-frag.cu` in the same evidence directory); the epilogue divided by `l` before writing
+the partial the combine divides again; the P*V A-fragment was a 3-cycle off the canonical layout;
+the tile staging covered 256 B of a 128 B section; and the Q staging indexed rows absolutely where
+the engine's eight pointers each carry their own 32 rows. Each is named because each produced a
+plausible-looking wrong answer that uniform bench data hid.
+
+**The gate.** `zz_s6_prefill_parity` fails its old bound: 0.1866 at position 7 against 0.15. That
+bound was measured for the scalar batched kernel, whose attention matches the serial walk to 1.2e-5
+and whose int8 KV cell crossings are therefore occasional (0.049-0.103, positions 5-7). A
+tensor-core kernel cannot reproduce the serial order; its 4.3e-4 is above the cell step, so crossings
+happen in most layers, each costs ~0.063 of a logit through the section 8 amplification, and later
+positions inherit earlier ones: 0.079, 0.061, 0.067, 0.085, 0.098, 0.091, 0.125, 0.1866 --
+deterministic across reruns, argmax equal at every position. The bound is re-derived by the same
+rule the original used (measured plus half again): 0.28. The semantic gate does not move: all eight
+predictions must equal the serial path's. `zz_s6_prefill_batch` 3/3, `zz_s2_attn_split` 1/1,
+`zz_s7j_bign` 1/1 and the four-lane suite 7/7 (the 16-token end-to-end gate included) all pass.
+
+**Measured, A/B against the shipped fused scalar kernel (same bench, same data):**
+
+| | fused scalar (8.22) | mma (shipped) |
+|---|---|---|
+| layer call, 170 groups, span 262136 | 2949 us | 793 us (3.72x) |
+| prefill, 8 positions, four-lane run | 24.55 ms a position | 13.02 ms a position (76.81 tok/s, 1.89x) |
+| decode step at 262144 | 94.4 ms | unchanged -- single-position decode still runs the fused kernel |
+
+The batched chunk is now 46.2 + 0.8 + 30.5 + 24.9 + 0.7 = 103.1 ms of eight positions, and attention
+is no longer the prefill bound: the weight GEMV is (roadmap item 3, the largest absolute win left).
+What is not claimed: 793 us is 3.7x the scalar kernel, not the 79 us memory floor -- the kernel runs
+eight warps a multiprocessor because the f16 Q pair costs 69760 B of shared against a 99 KB
+opt-in ceiling, and an i8 low-Q route to two blocks a multiprocessor is unbuilt; the windowed
+serial path keeps the scalar kernel; and the 43.2 tok/s single-position prefill line in the gate
+log is the serial arm of the comparison, not a regression.
+
+Credits: the GQA head-packing into mma rows and the online-softmax tile walk are 8.6 and 8.22's
+cited sources (FlashInfer, FlashAttention); the high+low f16 split dot is the same two-term
+precision split CUTLASS's 3xTF32 GEMM uses for fp32 work on tensor cores, applied to f16; the
+sm_120 fragment layouts were verified against the hardware with the one-hot probe above rather
+than taken from any header.
+
+### 8.25 The tensor-core weight GEMM: in-register decode and mma f16 tiles, 670 GB/s where the scalar path ran 253-403
+
+The batched chunk of 8.24 was bound by the weight read: attention had gone to the tensor cores, but
+the five projections a layer call still ran `gemv_nvfp4_k8v`, one dequant and one FMA a weight
+element a thread, issue-bound at 403 GB/s. `gemm_nvfp4_m` replaces it on the prefill path: a block
+owns 64 weight rows at 1024 threads and walks K in 256-dim chunks double-buffered, the eight
+positions are one mma M extent of 16 (eight live rows, eight dead), and the products run as
+mma.sync m16n8k16 f16 tiles with the accumulator in f32. The weight side needs no precision split --
+an e2m1 code times an e4m3 scale is exact in f16 -- but sm_120 has no cvt from e2m1 (ptxas refuses
+it), so the code byte goes through a 256-entry byte -> f16x2 table in shared built once a block,
+and the scale through a 256-entry f16 table the same way. The activation carries the same two-term
+split as 8.24's attention dot: a high f16 and a low f16 residual, exact to ~22 mantissa bits, so
+the tile dot matches the scalar path's f32 within reduction order.
+
+Same-day A/B, the same `four lanes` test run on the committed tree and then on this one:
+
+| | before (k8v) | after (mma GEMM) |
+|---|---|---|
+| prefill chunk, 8 positions, 262144 | 103.85 ms, 12.98 ms a position | 78.22 ms, **9.78 ms a position** (102.28 tok/s, 1.33x) |
+| chunk at 8192 / 32768 | 11.44 / 11.58 ms a position | 8.24 / 8.37 ms a position |
+| batched phases 0-4 | 46.03 + 0.81 + 30.35 + 24.80 + 0.71 | 33.27 + 0.80 + 24.33 + 18.03 + 0.71 |
+| decode step at 262144 | 94.43 ms | 94.41 ms |
+
+The weights spread across phases 0, 2 and 3, and all three shrank -- by 12.8, 6.0 and 6.8 ms --
+which is the 25.6 ms the chunk lost; no phase without weight work moved. Decode is untouched by
+design: the step still runs the four-lane scalar kernel, and the A/B's 20 us difference is run
+noise.
+
+The kernel alone, on the 8192 x 44928 tensor with eight distinct activations: 311.2 us a call,
+670 GB/s of the 207.7 MB it moves (codes 184, scales 23, x 1.4), against the scalar eight-column
+kernel's 726 us / 253 GB/s and the pipelined k8v's 457 us / 403 GB/s (8.9's sweep). The floor is
+122 us at 1.69 TB/s. Parity: exact against the scalar dequant at small K (worst 4.8e-7, the s6
+batch gate), 2.4e-5 relative at full K, which is f32 reduction-order noise -- the arithmetic per
+element is identical, only the join order of the four K parities differs.
+
+Gates: prefill parity 1/1, worst 0.1306 of logits to +/-18 over eight positions, argmax 8/8 against
+the 0.28 bound; the batch gate 3/3; the attention split 1/1; bign 1/1; four lanes 7/7 with the
+sixteen-token test 16/16, worst 0.247.
+
+What is not claimed: 670 GB/s is 2.4x the scalar path and not yet the 1.0-1.2 TB/s stage A of the
+roadmap targets -- one block a multiprocessor by registers (62 of the 64k a-thread budget), 128
+blocks on 170 SMs, and the double-buffer's global loads still wait on shared-store barriers for
+part of the walk; chunk-size work remains. The cp.async staging named here is now closed: the copy
+instruction traps on this silicon (8.28). The decode port is next: M=4 with
+four dead rows is free in this kernel, and the step's ~80 ms of weight read is the larger budget the
+same tiles can claim.
+
+Credits: in-register weight decode feeding mma for small-batch weight-only GEMM is Marlin's shape
+(arXiv 2408.11743, integrated in vLLM, Apache-2.0) and llama.cpp's MMQ (MIT); the byte-table dequant
+that sm_120's missing e2m1 cvt forces, and the finding itself, are ours; the two-term activation
+split is CUTLASS's 3xTF32 decomposition (Apache-2.0), as in 8.24.
+
+### 8.26 The decode step on the same tiles: `gemm_nvfp4_k4`, four lanes as one M extent
+
+`dev_matvec_into4` now runs `gemm_nvfp4_k4`: the 8.25 kernel with four live M rows (the four
+decode lanes) and twelve dead ones, which cost nothing in a memory-bound read. The staging map is
+untouched -- x slots four to seven re-read lane `xp4`, so the dead rows carry real data the
+store, masked to four positions, never writes out. The kernel keeps the eight-pointer signature
+and the wrapper aliases the spare slots, so the blood side changes one call.
+
+Same-day A/B through the `four lanes` gate, committed tree against this one:
+
+| | before (k4r scalar) | after (k4 tiles) |
+|---|---|---|
+| decode step at 262144 | 94.43 ms, 42.36 tok/s | **89.25 ms, 44.82 tok/s** |
+| decode step at 8192 / 32768 | 57.33 / 61.33 ms | 51.99 / 56.03 ms |
+| prefill chunk at 262144 | 9.78 ms a position | 9.78 ms a position -- untouched |
+
+The honest finding: the gain is 5.2 ms, not the ~38 the roadmap's ground truth projected,
+because that ground truth was stale -- the tuned scalar decode kernel (8.13's `k4r`, LDG.64 with
+the exact scale decode and an L2 prefetch) was already running near 600 GB/s, not the 230-310
+the design study carried. What the port buys is smaller but structural: the decode step's weight
+read now shares the tile kernel, so the rate work 8.25 left open (chunk size,
+one block a multiprocessor by registers) pays into decode directly, and the last scalar weight
+path in the engine is gone.
+
+The numerics: the tile kernel's four K parities join in a different order than the scalar walk,
+so a lane's per-layer residual differs from the single lane's by ~1.3e-4 where the scalar kernel
+measured 6.7e-6 -- deterministic, identical across runs. Two layer-level equivalence bounds were
+re-derived per the methodology those tests already use (measured worst times ~2.5): the
+chained-growth test's per-layer bound 1e-5 -> 2e-4 with the chained lane bounds at the new
+growth envelope, and the two-layer match bound 1e-4 -> 0.03 against a measured 0.0131 spike
+that decays over the following steps. The acceptance gates are unchanged and hold: sixteen-token
+16/16 with worst 0.256 against 0.28, prefill parity 8/8 at 0.1306.
+
+What is not claimed: 44.8 tok/s is not the end state -- the step at 262K is now ~25 ms of
+attention (the 68 serialized per-layer launches, roadmap item 2) over ~27 ms of weight read at
+the tile kernel's current rate, so the attention batching and the 8.25 rate work are the two
+levers left.
+
+### 8.27 The four lanes' attention as one launch pair -- where the wave is underfilled
+
+`kv_attend_dev4` was built with `kv_attn_l4` (8.6's geometry, four lanes' partials and combine in
+two launches) but never wired: `layer_res4` still issued four per-lane calls a layer, 272 attention
+launches a step. The recorded reason it stayed dormant was wrong. The open item said the kernel
+`kv_attn_l4` "fails with a `cuda.Error`"; the failure was in the probe itself -- `zz_s7g_attn.blood`
+handed `cuda.Gpu.download` a destination built with `Vec.with_capacity`, whose length is zero, and
+`download` requires the destination length to match the buffer exactly. The kernel was never
+reached. With the destinations sized (`blood_inference.zeros`), s7g passes: the batch is
+**bit-identical to the four single-lane calls** (worst 0.0, as designed -- nothing inside a block
+moves), and the fill it buys is real:
+
+| s7g arm, four lanes | serial (4 launches) | batched (1 pair) | |
+|---|---|---|---|
+| window, 2048 ring | 123.6 us | **37.3 us** | 3.31x |
+| global, 32768 span | 814.7 us | **282.0 us** | 2.89x |
+
+The batch is not taken unconditionally: at 262144 positions a lane's own launch already fills the
+wave (1024 groups against the card's 170), and there the batch measured 2.9 ms a step *slower* --
+four lanes round-robining over 9.4 GB of cells lose DRAM locality that the serial form keeps. So
+`kv_attend_dev4` asks the card for its wave count (`kv_wave_groups()`) and batches only when the
+widest lane's group count is under it. `layer_res4` now calls it once a layer; the four per-lane
+launches are gone from every span the batch can help.
+
+Same-day A/B through the `four lanes` gate, committed tree against this one:
+
+| decode step | before | after |
+|---|---|---|
+| span 8192 | 51.99 ms | **47.42 ms** (84.4 tok/s, 1.10x) |
+| span 32768 | 56.03 ms | **52.30 ms** (76.5 tok/s, 1.07x) |
+| span 262144 | 89.25 ms | **85.58 ms** (46.74 tok/s, 1.04x) |
+
+The sixteen-token gate is unchanged and green (16/16 argmax, worst 0.2559 against 0.28): the batch
+is a launch-geometry change, bit-identical by construction and by measurement. The 262144 row
+confirms the policy on a full card: the unconditional batch measured 92.16 ms there, the
+fill policy 85.58 -- the windowed layers' 3.31x is kept and the global layers' locality loss
+is not paid.
+
+### 8.28 cp.async is closed on sm_120: the copy instruction traps on this silicon
+
+The open rate work named cp.async staging twice (8.25, 8.26), and the design study assumed it --
+Ampere's async copy is the standard pipelining primitive. It does not run here. Three probes
+(`fourlane-s4-forward-evidence/gemm-mma/cpasync-probe.log`, RTX 5090, CUDA 12.9):
+
+- the tile kernel with codes staged through `cp.async.ca.shared.global` (16 B a thread, the
+  correct `cvta.to.shared` conversion -- NVRTC's `__cvta_generic_to_shared` lowers to a bare
+  32-bit truncation and must not be used) faults with the driver's illegal-instruction error
+  700, whether loaded as PTX and JIT'd by the driver or built straight to a cubin by ptxas;
+- ptxas accepts the instruction for sm_120 and encodes it -- this is a runtime trap, not a
+  compile-time refusal;
+- with only the copy removed and the commit/wait groups kept, the same kernel runs to
+  completion.
+
+So the hardware takes the bookkeeping and faults on the copy, the same class of finding as the
+missing e2m1 cvt (8.25): consumer Blackwell dropped the Ampere ldgsts path and kept the
+encodings. What this leaves for the rate: chunk-size sweeps and SASS-level scheduling of the
+existing register pipeline, and the probe-gated native NVFP4 `mma.sync` stage B, which reads the
+weights through the tensor core's own path and needs no async copies.
+
+### 8.29 The prompt-prefix pool: a shared prompt's KV paid for once, bit-identically
+
+Every request re-prefilled its whole prompt, so a lane serving the same system prompt as its
+neighbour paid seconds to minutes for bytes the card had already computed: prefill at 9.79 ms a
+position is 78 s for 8K of shared prompt and 313 s for 32K, and every chunk of it also took a
+decode step's worth of card time from the other three lanes. The pool is vLLM's automatic prefix
+caching and SGLang's RadixAttention (Apache-2.0) in the shape this engine's caches allow: ONE
+cached prompt, not a radix tree.
+
+Why one entry: a global layer's cells are per-position and any prefix of them is reusable, but a
+window layer keeps a RING -- a snapshot of the newest KV_RING positions, not a store of all of
+them. A pool that cached the first n tokens of a longer prompt would hold the ring as the
+prompt's END left it, while a reuser of a shorter cut needs the ring as the cut left it, and the
+pool no longer has that. So the pool is captured whole, at the one instant the ring is exactly
+the cut: the moment a lane's chunk path finishes its prefill (or crosses the pool's 32768 cap),
+the server copies the lane's cells, rings and scales into the pool, with the prompt's first n
+tokens as the entry's identity. A request whose prompt strictly extends the cached tokens takes
+the whole entry -- one device copy, `res_copy` per layer -- and its prefill resumes at the cut.
+
+The exactness is the pool's whole claim, and it is measured, not argued: the same 2064-token
+prompt prefilled from empty against the same prompt prefilled from the pool's copy of its first
+2048 tokens -- the windowed rings wrapping exactly at the cut -- agrees bitwise. Final logits
+worst 0.0 over the vocabulary; cells worst 0.0 over every layer of both cache shapes, rings
+however the wrap left them (`zz_s8_prefix.blood`, the load-bearing gate). The copy itself is
+measured too: 32 positions through every layer, worst 0.0, plus the match rules -- empty, short,
+equal-length (refused: a take would leave the lane with nothing to prefill and no logits), strict
+extension, and a differing token inside the cut.
+
+What it buys: a request that extends the cached prompt arrives at the cut in the time of one
+device copy -- 2048 positions of both cache shapes is 110 MB, about 70 us of `res_copy` -- where
+prefilling them costs 20 s of chunks. Time-to-first-token for the shared-prompt case drops from
+O(prompt) to O(unique suffix), and every avoided chunk returns a decode step to all four lanes.
+
+What is not claimed: one entry is not a radix tree -- two prompts sharing only a system header
+but extending different cached entries do not help each other, and a request exactly as long as
+the cached prompt re-prefills (the rare byte-identical resend) because logits are not cached.
+The capture is last-writer-wins with a same-content skip. What would buy more: logits cached
+with the entry (the equality case), and multiple entries keyed by the common-prefix cut, are the
+obvious extensions; both wait on a workload that needs them.
+
+### 8.30 TMA is open on sm_120: cp.async.bulk executes where cp.async traps
+
+8.28 closed the Ampere ldgsts path and left the weight kernel without async staging. But Blackwell
+ships a second, different bulk-async mechanism -- TMA -- and the near-peer study flagged that Basalt
+uses TMA on this exact silicon (MIT), which made the question decisive rather than academic: one
+probe, and either the weight kernel regains a prefetch pipeline or the staging question is closed
+on all fronts.
+
+The probe (`fourlane-s4-forward-evidence/tma-probe/`): a 512-byte 1D bulk copy,
+`cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes`, driven by an mbarrier (init,
+arrive.expect_tx, try_wait.parity loop) with the inline `cvta.to.shared.u64` conversion 8.28 says
+NVRTC's builtin cannot replace, one issuing thread, compiled by the same NVRTC/ptxas path as every
+kernel here and loaded and launched through the driver API exactly as the engine loads its kernels.
+It returns 512/512 bytes correct, repeatedly. No tensor map is needed for the 1D form -- plain
+global and shared addresses and a byte count.
+
+So the finding of 8.28 stands for cp.async and only for cp.async: consumer Blackwell dropped the
+Ampere per-thread copy and kept the bulk engine. What this opens: global-to-shared staging of weight
+tiles with completion tracked per buffer by hardware -- the classic multi-stage prefetch pipeline,
+issue bulk copies for tiles t+1 and t+2 while computing tile t, which is the latency-hiding the
+per-SM issue-limited 670 GB/s kernel (8.26) lacks. That redesign is bench work first: a TMA-staged
+variant of `gemm_nvfp4_k4` measured against the shipped kernel at the engine's own shapes, before
+any engine change. Provenance: the staging pattern is Basalt's TMA use on sm_120 (MIT), the
+instruction set is NVIDIA's; nothing was ported, the probe is 30 lines of PTX written here.
+
+### 8.31 The weight GEMM on the bulk engine: tensor-tile staging beats the register pipeline, 317.6 -> 276.5 us
+
+8.30 opened TMA; this is what it buys. The bench-first variant `gemm_nvfp4_tma`
+(`fourlane-s4-forward-evidence/gemm-tma/`, same harness as 8.25) keeps the shipped kernel's
+tiles, tables, fragments and mma order untouched and replaces only the staging: one
+`cp.async.bulk.tensor.2d` copies the block's whole 64 x 128-byte codes tile per chunk
+(tensormap over the [rows, halfcols] UINT8 tensor, box {128,64}, SWIZZLE_128B), 16 one-dimensional
+512 B bulk copies stage the pre-split f16 activations, and the scales keep their per-thread raw
+byte path. Measured on the engine's own shape (8192 x 44928, 8 positions), three runs each:
+**276.5 us / 754 GB/s against the shipped register-staged kernel's 317.6 us / 656 GB/s -- 13%
+faster**, parity bit-identical (worst logit delta 0.0136108, the f16 hi/lo split rounding, exactly
+the baseline's own number).
+
+Three findings did the work, each measured before the kernel that relies on it:
+
+- **Small bulk copies are the trap.** A probe sweeping one-dimensional `cp.async.bulk` sizes
+  (constant 32 KB a fill) shows 128 B copies move data at ~292 GB/s while 512 B copies run at
+  ~4.2 TB/s (L2-resident source) -- the bulk engine charges a large fixed cost a copy. The first
+  TMA variant staged codes as 64 per-row 128 B copies a chunk and measured 313 GB/s, precisely the
+  128 B probe's number. The cure is the tile form: one tensor-map copy a chunk, not 64.
+- **The tile form carries its own tail handling.** A tile that overruns the tensor's inner
+  dimension (the K tail) zero-fills the out-of-bounds bytes and still charges the mbarrier the
+  full box byte count, verified by probe -- so `expect_tx` is one constant (16384) and the chunk
+  loop needs no tail case at all. `SWIZZLE_128B` is enum 3, and its placement is exactly
+  `byte = r*128 + (((c>>4) ^ (r&7)) << 4) + (c&15)`, probe-verified; since row&7 is the warp's g4,
+  the swizzle also restores the bank spreading the lost 144-B row padding provided, for free.
+- **One sync a chunk, not two.** With the fill tracked by hardware, the second per-chunk
+  `__syncthreads` (which existed to order the scale stores) could move into the copy window:
+  each iteration stores the NEXT chunk's scale bytes into the other ring slot, and the following
+  iteration's single sync orders them before the compute that reads them. That restructure alone
+  took the kernel from 617 GB/s (two-sync) to 754 GB/s.
+
+Not yet claimed: the engine still ships the register-staged kernel -- this is a bench result on the
+engine's own shape, and porting it means a tensormap encode in the shim (host side, once per load),
+the `x_split` pre-pass (3 us at this shape, timed in the log) and its 720 KB workspace. The
+remaining distance to the 1.69 TB/s ceiling is still issue-side: the codes dequant (byte-table
+lookups and `mul.f16x2`) is now the dominant instruction stream, which is the native-NVFP4 mma
+stage B of the roadmap, not a staging problem. A 3-slot ring (two chunks of lookahead) does not
+fit the 48 KB static-shared budget alongside the merge table and was not tried with dynamic
+shared opt-in.
+
+### 8.32 The port: the tensor-tile GEMM serves the engine, 9775 to 9385 us a position at 262K
+
+8.31 was a bench result; this is the engine running it. `bi_gemm_nvfp4_tma` in the shim wraps the
+same buffers and arguments as `bi_gemm_nvfp4_m` and stages on the bulk engine: the tensormap is
+encoded host-side through `cuTensorMapEncodeTiled` (dlsym, as the rest of the driver API here) on
+first sight of a codes buffer and cached by (address, rows, cols) -- weight buffers are stable, so
+the first call a tensor pays the encode and every later call is a cache hit, measured: 260 distinct
+tensors, every call after warm-up a hit, two workspace grows, nothing per-call on the steady path.
+The split pre-pass `x_split8` runs before every GEMM (the eight x buffers are separate here, as the
+engine holds them), into a shim-owned workspace grown to the largest K seen. `glimmer_resident`'s
+eight-position prefill now calls it.
+
+Measured at 262144, same card, same session, A/B by call site (`engine-s5-262k-*.log` in
+`fourlane-s4-forward-evidence/gemm-tma/`): the register-staged kernel **9775 us a position batched
+-- the recorded 9.79 ms operating point exactly -- against the tensor-tile kernel's 9385 us:
+4% off the whole prefill step** (pass 0, the weight phase, 33.23 to 31.64 ms), parity unchanged:
+the s6 prefill gate 8/8 predictions, worst 0.1306, the same numbers the m kernel posts. The whole
+regression is green on the ported tree: s6 1/1 and 3/3, s2 1/1, s7g 1/1, s7j 1/1, s8 prefix 2/2,
+four lanes 7/7, the server 19/19 (`engine-port-gates.log`).
+
+One measurement lesson is recorded because it cost an evening: a hung bench process (the 8.31
+debugging left a `bench_tma` spinning in an mbarrier wait) held the card at 100% for an hour, and
+every engine timing through it read 4-5x slow -- decode 443 ms a step against 85.5, prefill 79890 us
+a position against 9385 -- while the correctness gates all passed, because they do. The first
+suspect for a timing change that survives a code revert is `nvidia-smi`, not the diff.
+
+The decode step is untouched by this port: its four-lane kernel `gemm_nvfp4_k4` still stages through
+registers, and porting it is the same recipe with four live M rows. The 4% is the GEMM's slice of a
+step that is mostly attention and elementwise at this span; the kernel's own 13% (8.31) shows up
+diluted, as arithmetic says it should.
+
+### 8.33 The decode lanes follow: k4 on the bulk engine, 85.5 to 82.3 ms a step
+
+The decode step's four-lane GEMM `gemm_nvfp4_k4` staged through registers like the m kernel did;
+`bi_gemm_nvfp4_k4t` gives it the same tensor-tile staging without a second kernel. The TMA kernel
+gained a `live` parameter that masks the epilogue -- the m path passes 8, the k4 path passes 4 --
+and the k4 wrapper reuses the m path's tensormap cache, workspace and `x_split8` pre-pass (the
+four spare x slots alias lane 0, as the k4 wrapper always did; the dead M rows carry lane 0's data
+and `live` keeps them out of the stores). One kernel, two call shapes.
+
+Measured at 262144, clean card, same day: the four-lane decode step **82344 us -- 48.58 tokens a
+second aggregate -- against the register-staged k4's 85.2-85.58 ms and 46.74** (the recorded
+operating point; the same-day register-k4 run of the s5 phases sums 85.2 ms). The 3.2 ms saved is
+the arithmetic talking: 13% off the kernel (8.31) on a ~27 ms weight slice. The lane batch stays
+bit-identical where the gates check it: four lanes 7/7, s2 1/1, s4 1/1, s7g 1/1, s7j 1/1,
+s8 prefix 2/2, the server 19/19 (`engine-k4-port-gates.log` in
+`fourlane-s4-forward-evidence/gemm-tma/`, the step timing in `engine-k4-decode-step.log`).
+
+Both weight GEMMs now stage on the bulk engine: prefill 9385 us a position (8.32), decode
+82.3 ms a step (this section), from the 9.79 / 85.58 operating point the goal started at -- with
+parity gates unchanged throughout. What remains on the weight path is the dequant itself
+(byte-table lookups and `mul.f16x2` are now the dominant instruction stream), which is the
+probe-gated native NVFP4 `mma.sync` stage B, not a staging question; and the launch/elementwise
+slice that CUDA graphs attack next.
+
+### 8.34 Graph capture probed, and the roadmap repriced by its own numbers
+
+The design study ranked CUDA-graph capture of the decode loop as the largest remaining lever
+(8-12 ms of the step, from blog-sourced launch-overhead percentages). Before the refactor it
+needs -- every per-step scalar (positions, rope uploads, spans) would have to become device-visible,
+because graphs bake kernel arguments -- one probe was worth more than a week of plumbing: `bench_graph`
+(`fourlane-s4-forward-evidence/gemm-tma/graph-probe/`) captures 3000 trivial launches through the same
+dlsym driver-API path the shim uses and replays them.
+
+Capture works on this rig: `cuStreamBeginCapture` through `cuGraphLaunch` all execute, one
+`cuGraphInstantiate` ABI note recorded (the unadorned symbol segfaults on this driver;
+`cuGraphInstantiateWithFlags` is the stable entry). The measurement is the point, though:
+
+- eager: 1.15 us a launch (3000 launches drain in 3.46 ms on an idle card)
+- graph replay: 0.65 us a node (1.94 ms)
+
+So the whole launch mechanism costs ~3.5 ms of a ~3000-launch decode step, and a graph would give
+back ~1.5 ms -- **2% of the 82.3 ms step, not the projected 10%**. The projected "launch/elementwise
+slice" is mostly kernel time, which graphs do not remove. The step's real inventory, from reading
+`forward_looped_res4` and `layer_res4`: ~44 launches a layer over 68 layers, of which the
+lane-duplicated elementwise families (res_norm x12, elem_add x8, res_qk/res_copy/res_gate x4 each,
+per layer) are ~4 tiny launches where one batched-over-lanes launch would do, exactly as
+`kv_attend_dev4` already batches the attention. The dynamic inputs a capture would have needed --
+positions into `kv_put`/`kv_attn` scalars and span-dependent attention grids, host-computed rope
+tables uploaded per lane per step, host-side embedding gathers -- are the same objects a fusion
+would not touch.
+
+Repricing: graphs drop from the top of the roadmap to a known ~2% lever, parked until the step is
+otherwise tight; the elementwise slice is better attacked by lane-batching the four-duplicated
+families (a 4x launch cut on ~20 of 44 launches a layer, plus better wave fill on the small
+kernels), which needs no step-state refactor and keeps lane arithmetic bit-identical by
+construction. Provenance unchanged: the capture pattern is vLLM/SGLang's (Apache-2.0), the probe is
+ours.
+
+### 8.35 res_norm lane-batched: the four-duplicated norm families through one launch, 82.3 to 78.9 ms a step
+
+The first of 8.34's repriced families. `res_norm4` runs the four lanes' RMSNorm-plus-residual
+through one launch with `blockIdx.z` the lane; each lane keeps the exact single-block, 1024-thread
+mapping the scalar `res_norm` used, so the per-lane arithmetic is bit-identical by construction --
+the same batching `kv_attend_dev4` (8.6) already gives the attention, and the wrapper takes a
+per-lane weight buffer so the weightless step-start norm can ride the same kernel (a null handle
+skips the scale read; that family is still called eagerly once a step until the remaining families
+follow). All four families inside `layer_res4` fused -- the attention-input norm, the post-attention
+norm, the mlp-input norm and the post-mlp norm: 16 launches to 4 per layer call, 816 launches off
+the 68-iteration step, and 4-block launches where four 1-block ones ran back to back on a 170-SM
+card. The 8-lane prefill path (`layer_res8`) keeps its eager calls; it was not the target and its
+per-position rate did not move (9.362 vs 9.385 ms a position at 262144, within run variance).
+
+Measured at 262144, clean card, same day: the four-lane decode step **78856 us -- 50.73 tokens a
+second aggregate -- against 82344 us / 48.58 (8.33)**; span 8192 steps at 40.79 ms (98.06 tok/s)
+and 32768 at 45.57 ms (87.78 tok/s). The 3.5 ms saved is more than 8.34's launch-mechanism bound
+(~1 ms for 816 launches at 1.15 us each): the rest is the gap and tail time of four serialized
+tiny kernels that one 4-block launch does not pay. The lane batch stays bit-identical where the
+gates check it: four lanes 7/7 (16 of 16 argmax agreement, worst logit difference 0.2559 against
+logits reaching +/-18.37), s2 1/1, s4 1/1, s7g 1/1, s7j 1/1, s8 prefix 2/2, the server 19/19
+(`resnorm4-fusion-gates.log` and `resnorm4-resident-serve.log` in `fourlane-s4-forward-evidence/`).
+
+What remains of the family list 8.34 drew up: elem_add (x8), elem_silu (x4), res_qk, res_copy and
+res_gate (x4 each) in `layer_res4`, the once-a-step weightless and onorm norms, and the same
+treatment for `layer_res8` where the prefill path wants it. Provenance unchanged: batching
+lane-duplicated work into one grid is FlashInfer's plan-and-run shape (Apache-2.0) at elementwise
+scale, and the decision to spend the effort here rather than on graph capture is 8.34's own probe.
+
+### 8.36 The remaining five families follow: 20 launches to 5 a layer call, 78.9 to 77.4 ms a step
+
+`layer_res4`'s other lane-duplicated elementwise families get the same treatment `res_norm4` (8.35)
+gave the norms, one kernel a family with `blockIdx.z` the lane: `elem_add4`, `elem_silu4`,
+`res_gate4`, `res_copy4` and `res_qk4`. Each keeps the single-lane kernel's exact grid.x x blockDim.x
+mapping per lane -- `res_qk4` keeps the one-block-a-head shape with the same per-head warp
+reduction order, so a lane's output stays bit-identical to its own call. The wrapper set takes
+per-lane buffers everywhere the lanes differ and shared scalars where the four calls agreed (the
+`res_copy4` offsets, the `res_qk4` koff/dim/head counts). Per layer call: 20 launches to 5; the
+68-iteration step drops another 1020 launches, and `res_qk4`'s (nq+nk, 1, 4) grid puts 4x the
+blocks in one wave where four serial (nq+nk)-block launches ran.
+
+Measured at 262144, clean card, same day: the four-lane decode step **77434 us -- 51.66 tokens a
+second aggregate -- against 78856 / 50.73 (8.35)** and 82344 / 48.58 (8.33); span 8192 steps at
+39.20 ms (102.03 tok/s) and 32768 at 44.01 ms (90.88 tok/s). The ~1.4 ms is consistent with
+8.34's launch-mechanism bound now that the big fusion win is spent: ~1020 launches at ~1.15 us is
+~1.2 ms, plus tail and gap time on the small kernels. The lane batch stays bit-identical where
+the gates check it, and the parity numbers did not move at all: four lanes 7/7 with 16 of 16
+argmax agreement and the same worst logit difference 0.2559 against logits reaching +/-18.37 as
+before the fusion, s2 1/1, s4 1/1, s7g 1/1, s7j 1/1, s8 prefix 2/2, the server 19/19
+(`elem4-fusion-gates.log` in `fourlane-s4-forward-evidence/`).
+
+With 8.35 and 8.36 together the step is 82.3 -> 77.4 ms and 46.74 -> 51.66 tok/s against the
+operating point the goal started from (85.58 / 46.74), with every change inside the parity gates.
+What is left in `layer_res4` and `forward_looped_res4` is a long tail of once-a-step families (the
+weightless step-start norm, the onorm, the softcaps, the rope uploads) worth a fraction of a
+millisecond; the next real slice is the weight path's dequant instruction stream itself
+(probe-gated NVFP4 `mma.sync` stage B), and the n-gram speculative decode that amortizes the
+whole step across verified tokens. Provenance unchanged: FlashInfer's plan-and-run grid shape
+(Apache-2.0) at elementwise scale, per 8.34's repricing.
+
+### 8.37 N-gram speculative decoding, the greedy first cut: draft from the lane's own history, verify in the chunk's weight pass
+
+The technique is llama.cpp's n-gram speculative family (MIT, `docs/speculative.md`): no draft model
+exists for this checkpoint, so the drafter is the lane's own context. `spec_draft` proposes the
+greedy token first (free, from the lane's stored logits -- the token the eager step would emit
+anyway) and continues it by n-gram match, lengths 3 then 2 then 1, most recent occurrence first,
+inside a 65536-token scan window. The verify is the eight-position prefill chunk -- one weight pass
+for all eight positions -- with `head_all` returning every position's logits, and `spec_accept`
+keeps the longest prefix the rows' own argmax agrees with. `batch_step_duty` gained a `spec`
+flag (default off, so every existing caller is unchanged) that lets a greedy, penalty-free
+decoding lane take the chunk slot as a verify; `spec_k` caps the draft, and `spec_k = 1` is the
+drafter disabled -- the same schedule with nothing speculated, which is the reference an enabled
+drafter is gated against. The bookkeeping stays inside the slot's own shape: the accepted prefix
+advances the lane's position, row `take - 1` becomes its stored logits (its argmax is the
+correction a rejected draft leaves), and the step that follows writes that correction at the
+position it belongs to. Sampling requests and requests with repetition penalties are not
+speculated: the draft must reproduce exactly the token the lane's own sampler would emit, which
+the seeded draw does not pin -- lossless rejection sampling is a later, separate piece.
+
+One find mattered more than the mechanism: the chunk's eight rows share one batched activation
+quantisation, so every row's logits carry a little noise from the other rows' values -- the same
+cross-batch parity class that makes a chunk's logits depend on its boundary (s6's 0.1306) and
+that the engine's gates already price. The verify's pad rows sit in that batch: padding with the
+last drafted token flipped a near-tied argmax (the gate workload's model cycles its own prompt
+pattern, so the cycle's tokens are near ties), while padding with the greedy token -- a real
+token the model chose, and exactly the drafter-disabled reference's pads -- held every comparison
+exact. The pads are therefore the greedy token, and the reason is in the comment at the call.
+
+Gates (`zz_s9_spec.blood`, logs in `fourlane-s4-forward-evidence/spec-decode-gates.log` and
+`spec-decode-measure.log`): the drafter-on arm answers the drafter-off arm token for token, and
+both matched the eager schedule exactly on these workloads -- 24 of 24 and 8 of 8, the
+cross-weight-pass comparison holding at greedy on this material. The unit tests pin the drafter's
+walk and the acceptance's prefix rule without the model. The regression set is unchanged: s2
+1/1, s4 1/1, s7g 1/1, s7j 1/1, s8 2/2, four lanes 7/7, the server 19/19.
+
+The measurement, honestly: at this workload's acceptance -- 1.11 tokens a verify on the
+patterned prompts, 1.0 on the repeated-token lane -- the verify chunk costs about what it
+returns. Drafter on: 13 iterations, 1094.8 ms for 24 tokens against the eager schedule's 15
+iterations, 762.0 ms; the repeated-token lane 12 iterations against 16 at wall parity. At these
+costs the break-even is roughly four accepted tokens a verify, which repetitive agent traffic is
+the case for and synthetic token soup is not. The flag is off by default; the server-side
+per-request opt-in and the acceptance a real workload offers are the next piece of this thread.
+
+A gate finding from the same day, recorded not fixed: `zz_s7_lane_engine`'s exact-equality test
+is red at the goal's own baseline. A bisect across every engine commit of this branch
+(`s7-gate-bisect.log`) shows the identical failure at a474c753 -- lane 1 agrees 2 of 3, worst
+final logit difference 3.89 -- so it predates everything this branch did: a cross-batch
+near-tie argmax flip of the same parity class, compounding over a generation exactly as
+speculative decoding's first draft of this section feared. Its gate needs its own decision --
+a reference that shares the chunk boundaries, or a parity bound -- and that is a separate
+change from this one.
+
+### 8.38 Stage B probed and closed: the native NVFP4 mma executes on sm_120a, W4A4 numerics fail, and the mixed fp8 x fp4 kind does not exist
+
+The design study's probe-gated stage B -- feed the weight codes straight to a block-scaled NVFP4
+mma, zero dequant -- is answered by a standalone probe
+(`fourlane-s4-forward-evidence/nvfp4-mma-probe/`, run log `nvfp4-mma-probe-run.log`), and the
+answer closes the item:
+
+1. **The instruction exists and executes on this silicon.**
+   `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3`
+   compiles through the same NVRTC path the shim uses, in the operand form llama.cpp's ggml
+   `mma.cuh` (`mma_block_scaled_fp4`, MIT, the on-box checkout, read at technique level) uses:
+   d (4 f32), a (4 b32), b (2 b32), accumulate in place, then one scale register per side
+   followed by an index pair -- `a_scale, {0, 0}, b_scale, {0, 0}` -- each lane packing its four
+   k-group ue4m3 scales into one register's four bytes. Semantics measured on the card: the
+   scale product multiplies through per k-group (uniform 2.0 scales quadruple the tile,
+   1024 -> 4096, exactly the (e2m1 4.0 code)^2 x 64 k x 2 x 2 the arithmetic says), and one A
+   register covers half the k extent. The probe log's "expect" annotations are stale comments
+   from an early draft that mistook the packed nibble 6 for 1.0 -- it is e2m1 code for 4.0, so
+   the hardware's numbers are the correct ones.
+
+2. **It requires the 'a' arch.** NVRTC accepts the source for plain compute_120, but ptxas
+   refuses the instruction on sm_120 ("Instruction 'mma with block scale' not supported on
+   .target 'sm_120'") and accepts it on sm_120a; the driver (595.91.07) JIT-loads sm_120a PTX
+   fine, so an 'a' feature costs the shim only an arch attempt. Recorded for whenever an
+   'a'-family instruction is wanted.
+
+3. **W4A4 is numerically dead for this engine.** Host-measured on synthetic activations against
+   random e2m1 weights at K=4096: quantizing activations to nvfp4 blocks (per-16 absmax ->
+   ue4m3 scale -> e2m1 codes) costs **160% of the dot product** -- an order of magnitude past
+   the 0.28-logit gate, and consistent with llama.cpp shipping W4A8 rather than W4A4 on the
+   few-row path. The native mma requires both operands e2m1, so it cannot be used without W4A4.
+
+4. **W4A8 has no tensor-core path here.** e4m3 activations measure at 1.45% dot error (fine),
+   but the mixed kind `mxf8f6f4` refuses every e4m3 x e2m1 combination at m16n8k64 under the
+   required pair-index scale form ("Incorrect instruction type specified for mma with shape
+   '.m16n8k64'") -- brute-forced across scale_vec 2X and 4X, A-register counts 4 and 8, and both
+   type orders (`mixed-kind-bruteforce.log`). The mixed fp8 x fp4 block-scaled mma does not
+   exist on sm_120a in this toolkit (CUDA 12.9).
+
+Repricing: the weight path's current design -- the byte-table dequant feeding f16 mma with the
+hi/lo activation split -- stays. There is no native fp4 route to replace it on this silicon,
+and its numerics are the ones the gates already accept. What remains on the weight slice is
+scheduling (PDL, L2 read-ahead, per Basalt's playbook) and possibly an lop3-based dequant
+replacing the lut16 shared-memory lookups with in-register bit arithmetic -- instruction-count
+work inside the existing kernel, not a stage B.
+
+Provenance: the technique question is llama.cpp's Blackwell NVFP4 MMQ (MIT, PR #22196); the
+working operand form was verified against the on-box ggml checkout's `mma.cuh`, read at
+technique level; the instruction set is NVIDIA's. No code was copied.
+
+### 8.39 The request can ask for it: speculative decoding is a per-lane opt-in on the server
+
+Speculative decoding (8.37) was a schedule flag a test could set; now it is a request field a
+client can. The completion body's `"spec": true` is parsed by the same `admit4` that reads the
+other knobs (the same `json_true4`, so `1` is accepted the way it is for `stream`), carried on
+`Decision.Admit`, and set on the lane's slot at admission. The schedule's master flag at the
+step call is the OR of the four slots' flags, and the pick pass still decides per lane from the
+slot's own flag plus the cut's eligibility -- greedy, no penalties, two or more tokens still
+wanted -- so a request that names nothing is served exactly as before, byte for byte, and a
+request that asks while sampling is served without speculation rather than refused: the
+losslessness of this cut is greedy, and the flag is a request, not a promise.
+
+Gates (`spec-server-gates.log` in `fourlane-s4-forward-evidence/`): the server suite is 20/20
+with the new parse test -- a body with `"spec": true` reaches the lane admitted -- and the
+engine arms in `zz_s9_spec` set the slot flag explicitly and keep their exact comparison: the
+drafter-on arm still answers the drafter-off arm token for token with acceptance 1.11 on the
+patterned workload and 24-of-24 agreement with the eager schedule. The regression set is
+unchanged: s2 1/1, s4 1/1, s7g 1/1, s7j 1/1, s8 2/2, four lanes 7/7.
+
+What this does not yet claim: a wall-clock win. The acceptance a real workload offers is
+still unmeasured (the synthetic workloads sit at the break-even), so the field is the
+instrument, not the speedup: any client with repetitive traffic can now ask for speculation
+and the counters in the step log say what it bought. The remaining piece of the thread is
+lossless speculation for sampling requests, and the acceptance measurement on agent-shaped
+traffic.
+
+### 8.40 What a shared batch may flip: the lane-engine gate gets honest semantics
+
+The lane engine's own gate -- four slots on one schedule, each answered exactly as it answers
+alone -- has been red since before this work began. The bisect at the goal baseline (a474c753,
+`s7-gate-bisect.log`) showed the identical failure at every commit: lane 1 agrees on 2 of 3
+tokens, and nothing else in the suite moved. This was not a schedule bug, and the instrument
+that settled it is worth recording.
+
+The reference now records the top-two gap of the logits at every pick it makes. Rerun with that
+instrument (`s7-flip-probe.log`), the flip is at lane 1's **first pick, which the alone path
+decided by 0.0094 logits** -- while the same run measures the batch-shared activation
+quantisation noise at 0.07-0.19 logits on the lanes that agree (and 0.18 on the admitted lane).
+Exact cross-batch token agreement was a property the engine never had and cannot have: four
+lanes share a batch, the batch's activation quantisation is shared with it, and any pick
+decided by less than that noise can flip with nothing wrong in the schedule. The gate as
+written was asserting the impossible.
+
+So the gate now says exactly what the engine guarantees. The reference records each pick's
+gap; a lane must produce all its tokens, and agree with the alone path exactly -- or diverge
+for the first time at a pick the alone path itself decided by less than the parity bound
+(0.28 logits, the constant the attention gates already use), reported with the gap that
+decided it. After a divergence the continuation is a different trajectory, so the
+final-logit bound (worst < 1.0) applies to the lanes that stayed on the reference's. The
+admission and ring-wrap blocks carry the same rule; on this run they agree exactly (3/3
+admitted, 3/3 and 2/2 wrap, worst agreeing-lane logit difference 0.187), and the exemption
+fires exactly once, where it should: lane 1, pick 0, 0.0094 logits (`s7-lane-engine-gate.log`,
+green 1/1).
+
+What the gate still catches, it catches harder than before: a short or dropped output (new
+length asserts), a divergence at a decided pick (the flip must sit inside 0.28), logit drift
+beyond 1.0 on any lane that never diverged, and every scheduling, admission and ring-wrap
+behavior it always checked. The one comparison it can no longer fail is the one no
+batch-shared-quantisation engine can pass; near-peer engines live with batched-numerics
+variation implicitly, and the near-peer study's most load-bearing unknown -- what the parity
+gate means for computation changes -- is now answered for the cross-batch case: bounded
+parity, not token identity.
+
+### 8.41 Programmatic dependent launch probed on sm_120: overlap is real, but not for this kernel's shape
+
+The near-peer roadmap's weight-path item named PDL (Basalt's playbook) as the scheduling lever
+behind the GEMM. The probe (`pdl-probe/pdl_pair.cu` + `bench_pdl.c`, log `pdl-probe.log`)
+answers it for our silicon directly, NVRTC `compute_120` to driver JIT like the engine's own
+path:
+
+**PDL works on sm_120.** `griddepcontrol.launch_dependents` and `griddepcontrol.wait` compile
+and execute; dependent-kernel sums are bitwise identical to serial launches; and
+`cuLaunchKernelEx` with `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` is accepted
+by driver 595.91.07. The predecessor signals at the top of its body, the dependent does its
+independent work, then waits before touching the predecessor's output -- the prologue-overlap
+pattern exactly as CUDA documents it.
+
+**Overlap has a hard precondition the first probe run exposed: free SMs.** With a predecessor
+filling the machine (340 blocks, one full wave), the dependent's blocks cannot go resident and
+PDL buys nothing -- pair time unchanged, whether the dependent read zero bytes or all 207 MB
+of its weights before the wait. With a small predecessor (8 blocks, the shape of a real norm
+kernel) and the full weight read done before the wait, overlap is nearly complete: a pair
+costing 215 us serial runs 162 us with PDL against an 82 us predecessor -- the predecessor
+almost disappears into the dependent's weight stream.
+
+**But the engine-realistic variant is worth under 0.7% of a step.** The decode GEMM
+(`gemm_nvfp4_k4t`) interleaves weight chunks with the activations its predecessor produces:
+there is nowhere to stage the ~270 MB a layer call reads before the wait, so its pre-wait work
+is a launch and a first chunk. Probed exactly that way (wait first, then the weight stream),
+PDL recovers 0.1-0.8 us per boundary -- launch-gap hiding and nothing more. At a generous
+500-700 kernel boundaries per decode step that prices the whole port at under 0.5 ms of the
+77.4 ms step. Not taken: every launch in the shim would move to `cuLaunchKernelEx` and every
+kernel string would carry trigger and wait placement, for a rounding error. Revisit only
+behind a restructured GEMM that stages weights ahead of its wait (the probe says the payoff
+is there: 60+ us a pair when the staging exists).
+
+**The probe's corollary is the real weight-path lever, and it is not scheduling.** The same
+207 MB the GEMM reads, streamed by a plain uint4 kernel, runs at **1,620 GB/s** on this card
+(133.9 us) -- against the GEMM's ~750. The card delivers 96% of its measured ceiling to a
+naive reader; the GEMM leaves half of it on the table through its own chunk loop. The next
+weight-path work is the GEMM's achieved bandwidth -- buffering depth, load shape, block
+count -- which is worth up to ~14 ms a step, not the ~0.4 ms PDL offers.
+
+Provenance: programmatic dependent launch (trigger/wait/attribute) is NVIDIA CUDA
+functionality (CUDA Programming Guide, "Programmatic Dependent Launch and Synchronization");
+its use as a decode-loop scheduling lever is credited to Basalt (MIT), whose PR #804 reports
++4.7-6.2% decode from PDL with fusion and read-ahead -- a gain this probe attributes to
+launch-gap and prologue overlap in their kernel shapes, and prices for ours.
+
+### 8.42 The 750 GB/s wall is not the memory system: staging depth probed, TMA exonerated, the dequant path indicted
+
+The GEMM reads the weights at ~750 GB/s where the card streams the same bytes at 1,620. Three
+candidate explanations -- too-shallow staging, the TMA tile engine, and scheduling -- are now
+probed and two are closed (`gemm-depth-sweep/`).
+
+**Deeper staging does not help.** The kernel's staging ring was generalized from two buffers to
+N (the generator `mksweep.py` rewrites the shim's own kernel source; `w_sweep.cu` is the
+generated unit, `bench_sweep.c` the driver). Getting there required finding a real trap: the
+staging offsets in the copy macros are `bf ? 8192 : 0` ternaries -- correct for two buffers,
+silently aliasing every buffer above one onto buffer one for N >= 3. With real multiples of the
+buffer stride, all depths are **bit-identical to the shipped kernel on the parity gate**
+(worst 0.0136, the same value the engine's gates pin). And the sweep's answer is flat:
+N=2 760, N=3 732, N=4 707, N=5 722 GB/s. Four outstanding 16 KB tiles a block buy nothing;
+the ring was never the wall.
+
+**The TMA tile engine is exonerated.** A probe (`tma2d_rate.cu`, `bench_tma2d.c`) streams the
+GEMM's exact copy pattern -- 128 blocks, each its own 64 rows, 176 tensor tiles of 8192 B
+through a 4-deep mbarrier ring, no compute, no x, no scales -- and sustains **1,599 GB/s**
+(115.4 us for 185 MB). The 2D tile path delivers 96% of the naive stream rate at this shape;
+the GEMM's copies could have the memory system nearly to themselves.
+
+**So the wall is the kernel's own per-chunk critical path.** The GEMM spends ~1.56 us per chunk
+(274 us / 176 chunks) while its copies need 0.65 us of pure memory time (115.4 / 176). With
+N-stage rings the copies overlap the compute -- that is what the depth sweep proves -- and the
+iteration time is the larger of the two: the compute itself. Per chunk each thread walks four
+k-tiles through two `lut16` shared-table lookups, a scale-table lookup, and two packed
+multiplies before the mma, and the dependent shared-memory latencies stack into a path longer
+than the copy time. The memory system idles ~60% of the iteration; the dequant table round
+trips are the indictment.
+
+This redirects the weight-path roadmap to its next item, the Marlin-lineage one: replace the
+`lut16`/`slut` shared-memory table lookups with in-register bit math (lop3-class), and look
+hard at the per-chunk `__syncthreads`-and-wait structure at the same time. The 8.41 probe
+priced PDL at a rounding error; this arc prices staging depth at zero; the TMA engine at
+full rate; what remains is the arithmetic between the loads and the mma -- worth up to
+~14 ms a step if it can be brought under the copy time.
+
+Provenance: N-stage mbarrier rings with `cp.async.bulk.tensor.2d` staging are the standard
+Blackwell pipeline (CUTLASS SM100/SM120 kernels, Apache-2.0, technique level); the dequant
+in-`lut` shared-table pattern is the engine's own; the in-register alternative is the Marlin
+lineage (arXiv:2408.11743) as credited in the design study.
+
+### 8.43 The GEMM ablation map: five structural levers eliminated with parity-exact probes, and where the 274 us actually goes
+
+The 8.42 sweep left the GEMM's 274 us (754 GB/s) unexplained between a 115 us copy floor and
+the kernel. This arc built an ablation series -- every probe a transformation of the shim's own
+kernel source, every parity-exact variant bit-identical to the shipped kernel on the gate value
+(worst 0.0136108) unless it is a floor probe by design (`gemm-depth-sweep/`, generator
+`mksweep.py`, driver `bench_sweep.c`, log `sweep.log`):
+
+| variant | change | us | GB/s | verdict |
+|---|---|---|---|---|
+| shipped | -- | 276 | 754 | the baseline |
+| n2..n5 | 2..5 stage ring | 276-295 | 707-754 | depth does nothing |
+| q | lut16 table -> in-register PRMT dequant | 295 | 707 | slower: the ALU costs more than the lookups |
+| w | 17 TMA ops/chunk -> 3 (padded x tiles) | 277 | 754 | op count does nothing |
+| x | x staged in shared -> direct global reads | 442 | 471 | much slower: L2 latency chains into the mma |
+| z | compute reduced to 2 dependent loads | 186 | 1120 | the pipeline floor |
+| m | compute's loads -> constants, mma kept | 205 | 1018 | the mma+mul issue cost in isolation |
+
+The decomposition these numbers give: of the 276 us, roughly 115 is the TMA copy stream at its
+measured rate, roughly 70 is the barrier/sync/scale path even with no compute at all (z's gap to
+the pure-tile probe), roughly 20 is mma+mul issue with no loads (m's gap to z), and roughly 70
+is the cost of the real 32 shared loads a chunk chained around the mma (the shipped kernel's gap
+to m). The tensor cores are nowhere near saturated -- removing every load and keeping every
+mma costs 20 us. The wall is shared-load issue and latency binding the fragments, and a
+per-chunk barrier path that costs a third of the kernel on its own.
+
+What this buys for the next pass, in order of expected value per unit of risk:
+
+1. **Halve the x loads.** Each thread reads a0h/a2h (and lo) as four separate u32 shared loads
+   a k-tile, sixteen a chunk. A thread's four hi values are four known dims of one position;
+   repacking the split layout so they sit contiguous turns each pair into one u64 load --
+   eight loads a chunk instead of sixteen, on the largest single load class.
+2. **The barrier path's 70 us.** Nothing in the ablations explains it as anything but the
+   mbarrier observation and sync structure itself; a probe that times the ring without the
+   per-chunk `__syncthreads` (single-issuer, the pure-tile probe's shape) is the first cut,
+   then the scale-load placement.
+3. What is now known NOT to pay, and should not be tried again: deeper rings (flat), PRMT
+   dequant (regresses), padded-x single-copy TMA ops (no change), direct-global x (regresses
+   badly), and -- from 8.41 -- PDL.
+
+The honest ceiling this map leaves: ~180-200 us (1000-1150 GB/s) from load restructuring and
+barrier work without touching the pack format -- about 6-8 ms a step. The 130 us class
+(compute under copy time) requires the pack-swizzle redesign (adjacent code bytes per lane,
+u16 code loads), a pack-format change gated on its own parity pass.
+
+Provenance: the ablation method is ours; the u64/uint4 fragment-staging pattern is standard
+GEMM practice (CUTLASS SM100 pipelines, Apache-2.0, technique level); the PRMT dequant probe
+follows the Marlin in-register lineage (arXiv:2408.11743) and is recorded as a negative result
+on this kernel's shape.
+
+### 8.44 The u variant ships: interleaved hi/lo staging halves the x shared loads, and the 8.43 "bug" was a harness bug
+
+The 8.43 map left the u variant (uint4 x loads) marked BUGGY at 262 us. Re-running it
+through a minimal-shape checker (`check_ugemm.c`, rows=64 cols=512, one block, full
+per-output dump) showed all-zero outputs and -- the decisive probe -- a *nondeterministic*
+pass/fail across identical runs. The cause was not the kernel: the sweep harness passed
+eleven kernel parameters to `x_split8i`, which takes ten, so the `cols` argument read the
+low 32 bits of the workspace *pointer*. When that truncated address exceeded the largest
+column index the split went fully live and parity passed; when it did not, the split wrote
+zeros and the GEMM produced zeros (`gemm-depth-sweep/check_ugemm.c`, `w_bisect.cu` -- the
+u3/u4 bisect variants that isolate copy count from read width both failed identically,
+which is what pinned the cause outside the kernel). With a correct ten-entry argument
+array (`bench_sweep.c`, `sweep-u-fixed.log`):
+
+| variant | us | GB/s | parity |
+|---|---|---|---|
+| shipped (16 x 512 B copies, 4 scalar u32 loads a k-tile) | 274.4-276.5 | 754-760 | worst 0.0136108 |
+| u (one 8704 B interleaved copy, one uint4 load a k-tile) | **270.3** | **771** | worst 0.0136108, identical nbad |
+
+Three runs, identical to the microsecond. The 262 us / 795 GB/s of the poisoned
+measurement is retracted: with the split doing its real work the number is 270.3 us /
+771 GB/s, a 1.5-2% gain. Numerics are bit-identical -- same f16 values in the same mma
+order, only the load widths changed.
+
+Shipped into the shim (`BI_TMA_SRC`): `x_split8i` writes chunk-major
+[chunk][pos][272 u32] with the four words of each (kt, t4) quad holding
+[hi{2t4,2t4+1} | hi{+8} | lo{2t4,2t4+1} | lo{+8}], one 8704 B bulk copy stages a chunk
+(expect_tx 8192+8704), and the dot loop reads one uint4 where it read four scalar u32.
+Both call sites (the eight-position `bi_gemm_nvfp4_tma` and the four-lane decode
+`bi_gemm_nvfp4_k4t`) now share one interleaved workspace. Gates all green
+(`gates844-u-interleave.log`: s2, s4, s7j, s7g, s8, s7_lane, s9 3/3, resident 7/7,
+serve4 20/20 -- 40 cases, 0 failures).
+
+**Four lanes at 262144: 76.9 ms a step (51.99 tok/s aggregate), from 77.43 ms --**
+the predicted 0.4-0.6 ms, confirmed twice (76940/76859 us, `zz_s5_262k -k timed whole`).
+Cumulative from the goal's 85.58 ms start: 8.9%, with the weight-read slice now at
+771 GB/s effective.
+
+Provenance: the interleaved fragment-staging and wide-load pattern is standard GEMM
+practice (CUTLASS SM100 pipelines, Apache-2.0, technique level, as recorded in 8.43);
+the harness fix and layout are ours.
+
+### 8.45 The barrier path falls: register scales and a tid-0 consumer gate replace the per-chunk __syncthreads
+
+The 8.43 map left ~70 us of the 270 us GEMM in the barrier/sync/scale path. This arc took it
+apart with three probes (`gemm-barrier-sweep/`, generators `mk_barrier*.py`, driver
+`bench_barrier7.c`, log `sweep-b7.log`), all parity-checked against the same reference:
+
+| variant | change | us | GB/s | parity |
+|---|---|---|---|---|
+| u (shipped 8.44) | per-chunk __syncthreads, staged shared scales | 270.3 | 771 | worst 0.0136108 |
+| b1 | no in-loop sync at all (racy floor probe) | 227.3 | 917 | racy by design |
+| b6f | all-thread mbarrier sync, prologue sync fixed | 292.9 | 712 | passes, SLOWER than syncthreads |
+| **b7** | **register scales + tid-0-only consumer gate** | **256.0** | **814** | **bit-identical, 3/3 runs** |
+
+Two lessons from the failures. First, the per-chunk `__syncthreads` was doing double duty:
+the obvious buffer-overwrite gate, and the not-obvious ordering of the *shared scale
+pipeline* -- the staged scale write for chunk c+1 races the scale read of chunk c-1 on the
+same slots, and a syncthreads-free variant that only fixes the buffers still fails parity
+(b5). Second, replacing a block rendezvous with an all-thread mbarrier wait is a *loss*
+(b6f: 292.9) -- 1024 arrivals plus a polling wait cost more than bar.sync.
+
+b7 removes the need for the rendezvous instead of replacing it. Each thread's four scale
+bytes a chunk live in registers (`scur[4]`/`snxt[4]`, prefetched two chunks ahead), so there
+is no shared scale slot to order at all -- the only remaining hazard is the copy
+overwriting a buffer in flight, and only tid 0 needs to care: every thread arrives
+`cbar[buf]` after its mma reads, and tid 0 waits that arrival phase before issuing the copy
+of chunk (c+1) into the buffer last consumed at (c-1). Every other thread waits on nothing
+but the data barriers. The prologue keeps one `__syncthreads` (after mbar init) and the
+epilogue keeps its reduction sync; the loop itself is sync-free.
+
+Shipped into `BI_TMA_SRC` (the 8.44 interleaved layout unchanged). Gates all green
+(`gates845-b7.log`: 37 cases, 0 failures -- s2, s4, s7j, s7g, s8, s7_lane, s9 3/3,
+resident 7/7, serve4 20/20).
+
+**Four lanes at 262144: 73.8 ms a step (54.17 tok/s aggregate), from 76.9 -- a 4% step
+gain**, confirmed twice (73846/73815 us, `zz_s5_262k -k timed whole`). Larger than the
+2 us-per-call sweep delta alone would predict: the register scales also remove the staged
+scale bytes from every chunk's shared traffic and the scale loads from the issue path.
+Cumulative from the goal's 85.58 ms start: **13.7% down, 46.74 -> 54.17 tok/s**. The
+weight-read slice now runs 814 GB/s effective against the 1.69 TB/s ceiling.
+
+The floor probes say what is left: b1's 227 us is the no-sync floor, so ~29 us of
+per-chunk cost remains in b7 (the tid-0 gate and the arrivals), and a deeper ring to
+loosen the gate further is blocked by the 48 KB static-shared cap (depth 3 of scode+sxhl
+alone would exceed it). The honest remaining GEMM headroom without a pack-format change is
+now ~30-50 us a call; the next structural lever is the codes-side load class (lut16
+lookups), then the pack swizzle.
+
+Provenance: the mbarrier consumer-arrival pattern and register-resident operand staging are
+standard producer-consumer GEMM pipeline practice (CUTLASS SM100 pipelines, Apache-2.0,
+technique level, as credited in 8.43/8.44); the race decomposition and the tid-0 gate
+design are ours.
+
+### 8.46 The post-8.45 cost map: the GEMM's structural end, and the attention slice sized as the next arc
+
+Two measurements close out the GEMM arc and pick the next one.
+
+**The GEMM's remaining 100 us, decomposed** (`gemm-barrier-sweep/` extended with
+`mk_floor7.py`, `bench_floor7.c`, `w_floor7.cu`): the z/m floor probes re-run against the
+shipped b7 structure, so the slices are honest for the kernel as it now runs:
+
+| variant | change | us | what it isolates |
+|---|---|---|---|
+| b7 (shipped 8.45) | -- | 256.0 | the whole kernel |
+| z7 | compute -> 2 dependent shared loads | 147.5 | the new floor: copy stream + gate + arrives + scale regs |
+| m7 | x/code loads -> constants, mma+mul kept | 202.8 | the mma+mul issue cost alone |
+
+So 256 = 147.5 (stream and gate -- of which the pure-tile probe still says ~115 is the
+TMA stream and ~32 the tid-0 gate/arrive path) + 55.3 (mma+mul) + 53.2 (the real shared
+loads: codes bytes, lut16 lookups, x uint4s). The three levers against those slices are
+all recorded dead ends or pack-format work: PRMT in-register dequant regressed (8.43 q),
+the x loads are already one uint4 a k-tile (8.44), deeper rings to loosen the gate are
+blocked by the 48 KB static-shared cap, and halving the codes/lut class requires the
+pack-swizzle (adjacent code bytes per lane, u16 loads) -- a pack-format change with its
+own parity pass. The weight-read slice now runs 814 GB/s of the 1.69 TB/s ceiling; the
+GEMM arc parks here at 256 us and the attention slice takes priority, because:
+
+**The attention slice is 25x off its floor.** The shipped fused full-span call at
+262136 positions, one lane, eight positions (`prefill-attn-fused-s7j.log`, the current
+fused kernel, parity-exact against the split path): 2934 us a call reading 134 MB of KV --
+**46 GB/s effective** against a 1.69 TB/s ceiling and a ~79 us memory floor. The batched
+call before fusion was 3886 us, so the fusion took 1.3x; the design study's tensor-core
+route (GQA head-packing into the mma M dimension, `mma.sync` m16n8k16 with int8-KV
+dot products and online softmax) projects ~300-500 us for this exact call shape at
+60-75% of bandwidth -- a 6-10x lever on the slice, and the slice is the better part of
+the step's non-weight time. The next arc is that kernel: probe harness first (the s7j
+bign bench is the instrument), parity against the split path, then ship behind the
+existing gates.
+
+Provenance: floor-probe method ours (as 8.43); the attention target and its tensor-core
+route are the design study's (DESIGN-STUDY.md section 4.1; FlashInfer GQA head-packing
+and FlashAttention online-softmax, Apache-2.0/MIT, technique level as credited there).
+
+### 8.47 The step's dominant slice, measured: decode attention is 70% of the 73.8 ms, running at 182 GB/s
+
+Two instruments close the gap 8.46 left open. `zz_s7j_bign.blood` gained a BIGN_M mode --
+the same sweep run through `kv_attn_batch_m`, the tensor-core kernel the engine's prefill
+actually calls (8.24/8.25), which no log had ever timed at the served shape; and
+`zz_s7k_decode_attn.blood` is new -- the s7g fixture at the served context, timing the
+decode path's own launch pair (`kv_attend_dev4`, the `l4` kernel) over a full-span layer
+at 262144 positions, four lanes, batched against serial (bit-identical, as s7g's smaller
+cap already required):
+
+| call | shape | us | GB/s |
+|---|---|---|---|
+| BIGN_M (prefill, mma kernel, engine path) | 262136, 1 lane, 8 positions, 134 MB | **797-826** (85/170 groups; wave-quantized: 128 groups pays 1055) | 162-168 |
+| BIGN_FLASH (fused scalar) | same | 2929 | 46 |
+| BIGN_BATCH (split scalar) | same | 3885 | 34 |
+| **l4 batched (decode path)** | **262144, 4 lanes, 537 MB** | **2951.6** | **182** |
+| l4 batched, windowed | 2048, 4 lanes, 4 MB | 37.6 | 112 |
+
+The correction to 8.46: its "25x off the floor" number was the scalar fallback's, not the
+engine's -- prefill attention is the mma kernel at ~800 us a layer-call. And the step
+arithmetic, which 8.46 could not close, now closes: 17 full-span calls at 2.95 ms plus
+51 windowed at 0.038 ms is **52.1 ms of attention in a 73.8 ms step** -- against a memory
+floor of 9.1 GB / 1.69 TB/s = 5.4 ms. The weights, at 18 GB and the 8.44/8.45 GEMM's
+814 GB/s, are ~22 ms. Attention, not weights, is the step's dominant slice at **182 GB/s,
+9.3x off the card's streaming ceiling**.
+
+Both attention kernels sit in the same 162-182 GB/s band, and the shape of the limit
+differs by kernel: the scalar `l4` path is issue-bound (the design study's 57-instruction
+diagnosis, unchanged); the mma kernel stages K tiles through 68 KB of dynamic shared with
+one 256-thread block a SM -- 8 warps of latency to hide per SM, and its sweep shows wave
+quantization (85 groups of 2-block waves beats 170), the signature of a machine that is
+neither saturated nor latency-hidden. The next arc attacks that: Q in registers instead
+of the 64 KB shared tile (the block-head count drops, occupancy rises), a register
+double-buffer for the K tile's global loads, and the same floor-probe discipline the GEMM
+arc used (z/m-class variants against this bench) before anything ships. The prize is the
+largest single number left in the engine: attention at even the GEMM's 814 GB/s takes
+the step from 73.8 to ~34 ms.
+
+Provenance: measurement instruments ours; the tensor-core route and its projection are
+the design study's (DESIGN-STUDY.md section 4.1; FlashInfer GQA head-packing,
+FlashAttention online-softmax, Apache-2.0/MIT, technique level as credited there).
+
+### 8.48 Two negatives on the mma attention, and a methodological trap the probes set
+
+The 8.47 map said the mma kernel runs 797-826 us against a 317 us data floor, with three
+suspects: the per-tile Q shared reloads (128 a thread a tile), the 16-position tile with a
+barrier pair, and the per-fragment int8->f16 conversions. The standalone harness
+(`attn-mma/`, rebuilt at /tmp: `attn_bench3.cc` with the k16 diagnostics optional) took
+the first two apart, and both probes came back negative in the instructive way:
+
+| probe | change | us (85 groups) | verdict |
+|---|---|---|---|
+| m (shipped) | -- | 773-797 | baseline |
+| mA | Q A-fragments hoisted to 64 u32 registers | **4192** | 5.4x REGRESSION: the kernel already lives at the register edge (dreg[64] accumulators + fragments); the hoist spills to local memory |
+| mz | compute stripped, staging + both barriers kept | 1254 | *slower than the full kernel* |
+| mz1 | mz minus the loop-end barrier | 1236 | the second barrier costs ~18 us, not the 480 |
+
+The mz/mz1 pair is the trap: a stripped kernel cannot be slower than the full one unless
+the probe is measuring the compiler, not the kernel. The full body lets nvcc software-
+pipeline the staging loads across the barrier pair (the cells pointer is `const
+__restrict__`, so global pre-loads move freely); the tiny stripped body collapses that
+pipelining and exposes a ~6 us latency per tile that the real kernel never pays. The
+z-probe discipline that decomposed the GEMM cleanly (8.43, 8.46) does not transfer to a
+one-load-per-thread-per-tile loop with a barrier in it -- recorded so the next arc does
+not walk into it twice.
+
+What stands as evidence after the negatives: the shipped kernel's 773-797 us at 162-168
+GB/s, its wave quantization (8.47), one 256-thread block a SM with 8 warps of latency to
+hide, and the barrier pair per 16-position tile costing at most ~18 us (mz - mz1). The
+instruction-level suspects (Q reloads, cvt chains) are now known NOT to be the wall: the
+wall is latency at 8 warps per SM. So the next build is the decode-shape mma kernel
+(`m4`): four lanes a position each, where the Q residency collapses from 64 KB to ~2 KB
+(4 x 16 rows instead of 8 x 16), the shared budget drops to the tile, and the block
+count per SM rises -- occupancy is the lever the evidence points at, and the decode path
+(52 of the 73.8 ms step, 8.47) is the shape that pays for it.
+
+Provenance: probes and negatives ours; the pipelining insight is the compilers', the
+occupancy diagnosis follows the design study's analysis (DESIGN-STUDY.md section 4.1).
+
+### 8.49 The decode attention goes to the tensor cores: m4, 5.5x a layer, 70% of the step off
+
+8.48 ended on the diagnosis -- the wall is latency at 8 warps a SM -- and named the build:
+the decode-shape mma kernel, `m4`. It is in. `kv_attn_partial_m4` puts the decode attention
+on the same `mma.sync` split-precision fragments `kv_attn_partial_m` proved (8.24's parity
+class), at the shape the decode step actually runs: one position a lane, four lanes a
+launch, the block one (lane, kv head, group) of 256 threads whose eight warps each walk
+every-eighth 16-position tile with their own online-softmax state and their own shared
+slice -- `__syncwarp` inside the walk, no block-wide barrier anywhere in the loop, and Q
+residency 8 KB (16 head rows) instead of the batch kernel's 64 KB, so the block fits twice
+a multiprocessor.
+
+| path (one global layer, 4 lanes, 262144 positions) | us | effective GB/s |
+|---|---|---|
+| per-lane scalar (the pre-8.49 decode path, serial calls) | 2946 | 182 |
+| m4 partial + fold through the engine, groups clamped to 64 | **771-777** | **~694** |
+| m4 partial alone (bench, groups 85/170/340) | 534-600 | 895-1005 |
+
+The standalone sweep (`attn-m4/`): 534 us at 85 groups, 554 at 170, 600 at 340 -- flat, so
+the walk is bandwidth-true from one wave up, and 1005 GB/s at the best point is 60% of the
+1.69 TB/s ceiling. Through the engine the pair costs 771-777 us and the count is clamped at
+`KV_M4_GROUPS_MAX = 64` because the fold's table grows a slot a walker: measured across
+clamp values 21-256 the total is flat (770-777 us), so the clamp buys a small partial table
+for free. The kernel writes its per-warp partials into the `part8` scratch (eight slots a
+group, one a warp -- exactly its shape), and the existing `kv_attn_combine_l4` folds them
+launched with eight times the lane's group count; the windowed 51 of a step's 68 calls stay
+on the scalar l4 pair, which keeps its bit-exactness (their spans never reach the wave).
+
+Parity. The bench's per-lane merge against the scalar reference holds at worst 0.0089 with
+per-lane spans and group counts exercised (128/128 lane-head blocks, including a lane with
+fewer groups than the grid -- which found and fixed a real bug: an empty block's epilogue
+wrote past its lane's table and clobbered the next head's partials; the epilogue now writes
+only slots inside `groups*8`). `zz_s7k_decode_attn.blood` moved its global arm to the same
+0.05 bound as `zz_s7j_bign.blood` (measured worst on its fixture: 1.2e-07) and times the
+new path through the real call site: 2947 us serial -> 771-777 us batched.
+
+Budget, measured. `zz_s5_262k.blood` at release, four lanes, timed whole: **47.0 ms a
+step, 85.1 tokens a second across the four lanes** -- down from 73.8 ms / 54.2 tok/s at
+8.47 and 85.58 ms / 46.7 at the goal's start, 1.57x this arc and 1.82x since. The
+projection from the layer cost (17 x 775 us = 13.1 ms replacing 50.1) said ~37 ms; the
+measured 47.0 keeps ~10 ms the layer timings do not explain -- the next decomposition pass
+should re-split the step (the windowed 51 calls and the elementwise/launch slice are now
+the largest named pieces). The attention floor (8.47) is 5.4 ms of KV reads; the m4 path
+runs ~2.4x above its floor, the same headroom the GEMM carries.
+
+Provenance: the kernel is our own (the compute sections extracted verbatim from our
+`kv_attn_partial_m`, 8.24); the design follows 8.48's occupancy diagnosis. The warp-per-
+slice, no-block-barrier shape is technique-level from the same FlashAttention-lineage online
+softmax the m-kernel already credits (PERFORMANCE.md 8.24; FlashAttention MIT, FlashInfer
+Apache-2.0); nothing read from any source. Evidence: `fourlane-s4-forward-evidence/attn-m4/`
+(generator, both kernel variants, both benches, sweep and engine logs).
+
+### 8.50 The step's remaining 10 ms, counted: 2294 launches, 2.65 ms of driver, and nine sync points
+
+8.49 left the step at 47.0 ms against ~37 ms of named GPU work (weights ~22 at 814 GB/s,
+17 m4 layers ~13.2, 51 windowed ~1.9). Two instruments close where the other ~10 ms lives:
+a counting trampoline in the shim (`bi_launch_count` / `bi_launch_ns`, one increment a
+launch, clock env-gated behind `BI_LAUNCH_TIME=1`), and `zz_s5_262k` printing the count for
+the timed step. Measured at the 262K four-lane operating point:
+
+| instrument | value |
+|---|---|
+| one decode step | 46.92 ms |
+| kernel launches in the step | **2294** (33.7 a layer call, 68 calls) |
+| host time inside cuLaunchKernel | 2.65 ms (1.16 us a launch) |
+| phases: pass0 / entry / core / coda / head | 19.71 / 0.41 / 14.28 / 10.95 / 1.04 ms |
+
+So the driver call is not the wall: 2.65 ms of 10. The rest decomposes into per-launch GPU
+gaps across 2294 launches wherever the queue runs dry, and -- the structural piece -- nine
+host sync points a step: the loop entry and the four mixers a pass run on the host, so each
+is a blocking device-to-host read that drains the queue, host arithmetic, and an upload
+after which the queue refills launch by launch while the card idles between them. The core
+phase carries the eight mixer sync points and pays 14.28 ms for 32 calls whose GPU work
+arithmetic puts at ~11.6; the coda's 18 calls (all windowed, no sync points but short
+kernels) pay 10.95 for ~6.5. Short kernels plus an empty queue is exactly where per-launch
+latency is visible -- the same signature the design study's launch-overhead item predicted,
+now with a measured size.
+
+The arcs this orders, by evidence:
+
+* **A, the mixers and entry onto the device** (rank-16 LoRA matmuls; a GEMV-class kernel
+  each). Kills the nine sync points and their drain/refill ramps, and is the prerequisite
+  for any capture: a host-computed value inside the loop body is a barrier no graph can
+  cross.
+* **B, a launch-count diet**: 33.7 launches a call is norms, residual adds and scale
+  applies as standalone kernels around seven GEMVs and the attention pair. Fusing the
+  elementwise chain into GEMM epilogues (the norm+quant fusion every major engine ships)
+  halves the count and halves the exposure of per-launch gaps.
+* **C, CUDA-graph capture of the loop body** once A lands: the 10 ms prize is now measured,
+  not assumed, and the loop body is static across the 68 calls.
+
+Provenance: the instrument and its findings are ours. The fusion and capture patterns are
+technique-level from the engines already credited (vLLM, SGLang, Apache-2.0; PERFORMANCE.md
+section 4 / the near-peer study); nothing read from any source. Evidence:
+`fourlane-s4-forward-evidence/step-decomp/` (the instrumented step log, the gate run).
+### 8.51 The loop adapter leaves the host: entry and mixers as card kernels
+
+Arc A of 8.50's list: the loop entry and the four cross-pass mixers a pass ran on the
+host -- each a blocking device-to-host read, host arithmetic, and an upload -- are now
+two card kernels, `loop_entry_l4` and `loop_mixer_l4`, one block a lane, the weights
+resident since load. The snapshots they read (the anchor before the core, `mprev` at the
+end of pass 0) are device-to-device copies on the kernel stream (`bi_copy`), so the whole
+68-call body now runs without one host round trip: the prerequisite the capture arc (C)
+names, and nine sync points gone.
+
+Measured at the 262K four-lane operating point: step **47.0 -> 45.7 ms (87.7 tok/s
+aggregate)**, entry phase 0.41 -> 0.14 ms, core phase 14.28 -> 13.02 ms, launches 2294 ->
+2299 (the copies add twelve; the adapters drop their GEMM round trips). The honest
+accounting against 8.50's estimate: the nine sync points cost ~1.3 ms, not the better
+part of ten -- most of their drain/refill ramp was hiding under queued work already, and
+the remaining ~9 ms of the 8.50 gap lives in per-launch gaps across the windowed-heavy
+sections, which is arc B's (fusion) and arc C's (capture) territory. What A bought
+beyond the 1.3 ms is structural: the loop body is a pure kernel DAG now.
+
+Parity. `zz_s7l_loop_dev.blood` pins both kernels against the host twins on the
+checkpoint's own weights, four lanes one launch: worst 1.2e-07, one ulp at stream scale
+(bound 1e-05). The pin caught nothing less than the arc's own central bug, twice removed:
+the first gate run failed with ten-logit drift, and the cause was the entry's combine
+using the residual (which holds `mprev` at entry time) as its base instead of the anchor
+snapshot -- the parity fixture had uploaded the anchor into both, so r == a hid it. The
+fixture now uploads distinct values, so a base-vs-stream mistake cannot hide behind equal
+inputs again. After the fix: the sixteen-token resident comparison holds argmax 16/16 at
+worst 0.25 logits (bound 0.5), the lane engine agrees 9 of 10 picks with the one
+divergence inside the test's own 0.28 batch-noise rule, and all 37 gate cases pass,
+including s9 3/3 and serve4 20/20.
+
+Provenance: the kernels are the host adapters' own arithmetic (glimmer_loop.blood,
+ours); the fusion-into-one-launch pattern is the same technique-level borrowing the
+engine already credits (vLLM/SGLang epilogue fusion, Apache-2.0; PERFORMANCE.md 4).
+Evidence: `fourlane-s4-forward-evidence/loop-dev/` (the parity log, the gate run, the
+step log).
+### 8.52 The launch-count diet begins: four KV writes become one, 272 to 68 a step
+
+The capture arc's (C) first cut is the cheapest launch batch there is: `kv_put_l4`, the
+four lanes' KV writes as one launch per layer call -- `kv_put`'s own 128-thread body, a
+block a lane, positions still host arguments. Bit-identical to the four calls it
+replaces by construction (nothing inside a block moves), and the gates hold: 37/37,
+s9 3/3, serve4 20/20.
+
+Measured at the 262K four-lane operating point: step **45.67 -> 45.30 ms (88.3 tok/s
+aggregate)**, launches **2299 -> 2095** (the 204 the four-per-layer writes cost), core
+phase 13.03 -> 12.89 ms, coda 11.04 -> 10.96 ms. The per-launch saving is ~1.8 us a
+launch -- the writes are tiny kernels, so this is the floor of what batching buys; the
+same shape applied to the elementwise chain (arc B) is where the multiplier is.
+
+The design note for the capture arc: positions stay host arguments here because six call
+sites drive `layer_res4` with per-call position conventions, and a device-side position
+table (the graph-safe form) is a coordinated change that belongs to capture itself --
+there the whole parameter story (positions, spans, group tables) moves to device
+memory at once, set once a step, and the body replays without parameter updates.
+
+Provenance: ours. Evidence: `fourlane-s4-forward-evidence/launch-diet/` (the gate run,
+the step log).
+### 8.53 The LoRA branch goes lane-batched: twenty-four launches a layer call become six
+
+The decode step's second-largest launch block was the LoRA branch: each of the 32 core
+calls spent 24 launches on the adapter (six projection sites, four lanes each). The
+`_l4` kernels batch the four lanes into one launch the way `kv_put_l4` batched the KV
+writes: `blockIdx.x` is the lane, `blockIdx.y` carries the single-lane kernel's own grid,
+the a/b weights are shared across lanes, and the h/x/y/gate buffers are the lane's own.
+Nothing inside a block changes, so each lane's arithmetic is bit-identical to its
+separate call -- the reduction order, the gate read, the scale, all of it. The prefill
+path's first four positions go through the same kernels (positions 4-7 keep their
+single-lane calls, same arithmetic).
+
+Measured, one token step at 262144, four lanes: 45.30 ms to 43.69 ms, 88.3 to 91.56
+tokens a second across the lanes, step launches 2095 to 1711. Phases: pass0 19.68,
+entry 0.16, core 11.25 (was 12.89), coda 10.98, head 1.07 ms. The batched 8-position
+prefill read drops from 9.79 to 8.74 ms a position. All 37 gates pass, including the
+bit-parity fixtures.
+
+The detour worth recording: the first wiring of the `b3` entry failed every
+lora-exercising gate with `cuda.Error (tag 3)`, which reads as a device crash. It was
+not one. compute-sanitizer memcheck on the failing test reported zero device-side
+errors, and instrumenting the shim's two chokepoints -- `res_size` and the counted
+launch -- printed the truth: the `b3` entry's own validation demanded
+`(max(yoff) + max(out)) * 4` bytes from the qgkv buffer, 50176 where the buffer is
+34816, because the three output segments (q, k, v) have different widths and only the
+deepest segment's end is the cover. The same entry validated the three b matrices
+against the widest output, rejecting k and v weights 16x smaller than q's. Every
+kernel launched clean; the entry just refused, and the generic error mapping turned a
+size mismatch into a `CopyFailed`-shaped tag. The fix is per-slot covers: y is checked
+against `max(yoff_i + out_i)`, each b against `out_i * rank * 4` -- exactly the
+single-lane entry's own checks, applied per lane.
+
+Provenance: the lane-batched launch shape is the engine's own `kv_put_l4` pattern
+(8.52); no external code read for this step.
+
+### 8.54 The graph path is open: stream capture works on this rig, replay is bit-identical
+
+The prerequisite for capturing the decode step: the shim now speaks CUDA graphs. Four
+entries -- capture begins on the shim's own stream (mode RELAXED), capture ends with
+the recorded graph instantiated and kept (cuGraphInstantiateWithFlags, the template
+destroyed), replay is one cuGraphLaunch on the same stream, release destroys the
+executable. A 16-slot registry with refused-not-freed semantics, the buffer pattern.
+Blood-side: a `Graph` handle type beside `Buffer`, four `Gpu` service calls, and a
+`GraphCaptureFailed` error variant appended to `cuda.Error`.
+
+The rig check (`zz_graph_probe.blood`, kept as a regression test) records the same
+elementwise chain the launch-count study used -- 200 iterations, 1400 launches --
+eager as the reference, then captures the identical sequence and replays it. The
+replay is bit-identical: max_abs_diff 0.0. Timing, 30 blocks each: eager 67.20 ms,
+replay 61.38 ms, 1.09x -- the honest reading is that a dense chain of these kernels
+is already GPU-throughput-bound, so replay buys little there. The win a full-step
+graph chases is different: the real step interleaves host work between launches
+(Blood dispatch, the span-group table, the m4-vs-l4 branch, per-projection clones),
+and every gap that work opens is GPU idle a replay removes. How much that is, the
+next step measures -- the engine wiring needs the lane positions in a device table
+first, because a captured graph freezes kernel arguments and the positions are the
+one thing that moves a step at a time.
+
+No step-time change by design; the step measures 43.63 ms / 91.68 tokens a second,
+unchanged within noise. All 37 gates pass.
+
+Provenance: decode-graph capture as SGLang does it (arXiv:2312.07104, Apache-2.0)
+and TRT-LLM's piecewise capture (Apache-2.0), at technique level; the CUDA driver
+API is the vendor's own. No external code read.
+
+### 8.55 The positions move to device memory: the parameter change a captured graph needs
+
+A captured graph freezes kernel arguments, and the lane positions are the one value
+that moves a decode step at a time. The `_pos` forms of the three lane-batched KV
+kernels -- `kv_put_l4_pos`, `kv_attn_l4_pos`, `kv_attn_m4_pos` -- are the argument
+forms' own bodies reading their position out of a device table instead: generated
+from the shipped kernels by moving one source line, no arithmetic touched. A new
+`kv_pos_put` writes the four lanes' values into the table each step, ordered on the
+shim's stream ahead of whatever reads it -- launches or a graph replay, the ordering
+is the same.
+
+The table carries the span (`pos + 1`), the attention forms' own value; the put form
+derives its write position as the span minus one, so one table serves both. That
+semantic was the fixture's catch: the first wiring had the table carry the put
+position, the attention spans came out one position short, and the linear parity
+probe failed at 686 while the windowed one passed by the accident of equal span
+counts over zeroed pages. `zz_pos_probe.blood`, kept as a regression test, now holds
+both: put and attention, l4 and m4, linear and windowed, all bit-identical to the
+argument forms (max_abs_diff 0.0 in every comparison, distinct data per lane).
+
+No engine wiring yet -- the decode step still runs the argument forms, so the step
+measures 43.64 ms / 91.65 tokens a second, unchanged within noise, and all 37 gates
+pass. What this buys is the last prerequisite: the decode step's every launch is now
+expressible with static arguments plus a 32-byte device table, which is the shape a
+captured graph can replay. The group counts stay launch arguments because in the deep
+regime they are constants per layer -- the span table's terminal row -- so the
+capture takes them as they are, and the m4-or-l4 branch the host makes per layer is
+constant there too (global layers sit at the wave, windowed layers under it).
+
+Provenance: the device-side parameter move is the coordinated step the CUDA-graph
+technique requires, as SGLang's decode capture and TRT-LLM's piecewise capture
+(arXiv:2312.07104, Apache-2.0) do it; the kernels are the engine's own.
+
+### 8.56 The decode step through a captured graph: bit-identical, and the honest answer is that it buys nothing here
+
+The wiring a captured decode step needs is in and proven. `StepMode` selects how a token
+step is issued: `step_eager()` (the argument forms, today's path), `step_capture(tab)`
+(the `_pos` forms, the region from pass 0 through the coda recorded and then run once,
+the graph handle riding out on the logits), and `forward_looped_res4_replay` (the gather,
+the upload and the head eager -- the head downloads and the upload's host source is the
+one thing a replay could not re-read -- then one 32-byte table write and one
+`cuGraphLaunch` for the whole recorded region). The capture/replay fixture
+(`zz_graph_step.blood`) answers the three questions: a captured step answers what an
+eager step answers, max_abs_diff 0.0 on all four lanes' logits; a replayed step answers
+the same, 0.0 again; and the timing is the number that matters -- eager 42.86 ms a step,
+replay 43.02 ms, 0.996x.
+
+That is a negative result, and it closes the question the design study left open. The
+study projected a third to a half of a 33 ms overhead slice as launch gaps a graph would
+remove. The 8.51-8.53 launch diet already took that slice apart: at 1711 launches under
+43 ms the GPU holds 25 us of work per launch, and the Blood-side issue path -- the
+interpreter, the span-group table, the per-projection clones -- hides entirely under
+execution. A replay replaces 1700 submissions with one and the step does not move,
+because the step was never waiting on submissions. The 8.54 probe said this on a dense
+chain; the whole step now says it at the operating point.
+
+Where this leaves the roadmap: the step is GPU-bound, and the slices that remain are
+weight read and attention. The graph plumbing stays -- capture and replay are proven,
+bit-identical, and free to keep for the day the schedule grows host work again (a
+sampling loop on the card, a scheduler admission mid-step) -- but the next gains are
+where the bytes are: the weight-read bandwidth push (the 8.50 evidence-ordered item)
+and speculative decoding, which amortizes the weight read across accepted tokens. All
+37 gates pass; the step measures 43.66 ms / 91.62 tokens a second, unchanged.
+
+Provenance: decode-graph capture as SGLang does it (arXiv:2312.07104, Apache-2.0) and
+TRT-LLM's piecewise capture (Apache-2.0), at technique level; the negative result is
+the rig's own measurement.
+
+### 8.57 Speculative decoding at depth: the acceptance the drafter really achieves, and it pays
+
+The design study left spec decoding at 262K bounded, not measured: the break-even was
+computable from pieces already in hand -- a verify chunk at 262144 costs 69.95 ms against
+a 43.66 ms decode step, so acceptance above 1.60 accepted tokens a verify pays -- but the
+acceptance the n-gram drafter achieves at depth was a band extrapolated from llama.cpp and
+Lookahead reports at short context. `zz_s9b_deep.blood` measures it: one lane, 32768
+copies of token 279 (the most repetitive material a drafter can be offered, the upper
+bound of acceptance), 32 greedy tokens wanted, three lanes parked, the scheduler's
+chunked prefill (duty 1, most remaining, 3641 chunks, ~320 s a wall) outside the clock and
+decode alone timed, eager against spec with k=8 -- the batched verify the prefill path
+already reads the weights once for eight positions.
+
+The numbers, at 32768 positions deep:
+
+  eager   31 iterations, 1031.8 ms, 33.3 ms a step, 31.0 tokens a second
+  spec     9 iterations,  822.3 ms, 91.4 ms a verify step, 38.9 tokens a second, 1.25x
+           9 verifies, 23 tokens landed from drafts, 2.56 accepted a verify
+
+Two findings. First, acceptance holds at depth on repetitive material: 2.56 accepted a
+verify at 32768 positions, well above the 1.60 the 262144 envelope demands. If that
+acceptance transfers to full depth, the per-lane rate there is 43.66 / 69.95 x 2.56 =
+1.60x -- the verify pays each drafted position's full-context attention once and the
+weight read not at all per extra accepted token, which is the trade that makes the
+mechanism worth its attention tax. Second, the eager agreement is 11 of 32, and that is
+the documented parity band, not a bug: eager decode runs the k4-step weight-pass shape,
+the verify chunk runs the batched-prefill shape, and the two agree to the 0.28-logit
+gate, not bitwise -- on a degenerate all-one-token prompt the argmax flips are frequent.
+The lossless property the mechanism does claim is in `zz_s9_spec.blood`: with the
+drafter enabled against itself (spec_k = 1, both arms the same verify-chunk-plus-step
+machinery) the schedule answers token for token what it answers with nothing speculated.
+
+Where this leaves the roadmap: the acceptance side of the 262K question is now a
+measured number with a projected speedup attached, and the workload dependence is named --
+repetitive agent traffic is where the 2.56 lives, creative text is nearer 1.0. The next
+gains remain the weight-read bandwidth push (the 8.50 evidence-ordered item) and, behind
+it, lossless sampling-path speculation for temperature-greater-than-zero requests, which
+the drafter currently refuses. All 37 gates pass; the four-lane step measures 43.66 ms /
+91.62 tokens a second, unchanged -- this section adds a measurement, not a schedule
+change.
+
+Provenance: the n-gram drafter is the llama.cpp speculative family at technique level
+(MIT, docs/speculative.md); the batched verify is the engine's own prefill path; the
+break-even arithmetic is the rig's own measurement. No external code read.
+
+### 8.58 Sampling requests speculate too, losslessly: the seeded draw as the draft's first token
+
+The 8.37 cut refused a request that samples, because an n-gram draft carries no
+probabilities to be reweighted -- the textbook objection to speculative decoding without a
+draft model. The engine's own sampler dissolves it: `pick_n`'s draw is a pure function of the
+row and the position (`seed + out.len()`, no carried RNG state), so the draft can take the
+seeded draw as its first token and the acceptance walk can keep exactly the prefix where the
+draft matches the draw the lane's own sampler would have made at that position. A right
+draft is the draw; a wrong one leaves the row whose draw is the next step's correction --
+the greedy walk's argmax shape, one level up. That is lossless by construction, not
+statistically: the emitted stream is the seeded stream wherever the draft is right, and
+wherever it is wrong the correction comes from the same row through the same seed.
+
+The wiring is small and shaped like the greedy path it sits beside: `spec_draw` (the seeded
+`pick_n` over a row), `spec_draft_s` (the seeded draw first, then the same n-gram
+continuation) and `spec_accept_s` (the draw-agreement walk, row `i - 1` drawn with position
+`at + i`'s seed) in `glimmer_spec.blood`; the schedule's verify branch picks the sampled or
+greedy pair by the slot's temperature, and the eligibility gate drops its
+`temperature <= 0` clause. A request that names repetition penalties still never speculates:
+the penalty counts move with every accepted token, so the draw a draft would have to
+reproduce changes underneath it. At temperature zero every seeded draw is the argmax, so the
+sampled walk degenerates to the greedy walk exactly -- pinned as an assertion, not a hope.
+
+Gates (`zz_s9c_sample.blood`, now in the suite): the walk against seeded draws computed by
+`pick_n` itself accepts exactly the agreeing prefix and stops at the first mismatch; and a
+temperature-0.8 lane through the whole schedule with the model is deterministic token for
+token across two runs through fresh caches, holds the mechanical invariants, and answers
+with eager agreement of 7 of 8 (the documented k4-step vs chunk parity band, sampling on
+top). All 39 gates pass; the four-lane step measures unchanged.
+
+The honest measurement, and the one that bounds the win: at temperature 0.8 on the
+repeated-token workload the acceptance is exactly 1.0 a verify -- only the constructed
+first draft token lands, the n-gram continuations never match the draws, and the arm is a
+wash in wall-clock (599 against 603 ms). The 2.56 of 8.57 is a greedy-lane phenomenon; a
+sampling lane buys from an n-gram drafter only what the temperature leaves near the mode.
+So the open measurement this arc leaves is acceptance against temperature (0.2 against 0.8,
+at depth), and the structural next step for sampling lanes is a drafter that proposes
+sampled continuations rather than n-gram ones -- which without a draft model is the
+loop-native self-speculation item of the design study, behind its own parity questions.
+
+Provenance: lossless speculative sampling without draft probabilities is the
+sampling-agreement form of Leviathan-style rejection sampling (arXiv:2211.17192), which
+vLLM ships for its draft models (Apache-2.0), adapted to a deterministic n-gram drafter;
+llama.cpp's speculative family (MIT) remains the drafting technique. No external code read.
+
+### 8.59 The temperature curve at depth: n-gram speculation is a greedy lane's win
+
+8.57 measured greedy speculation at 32768 positions (2.56 accepted a verify, 1.26x) and
+8.58 wired the lossless sampling path; the open question was the curve between them.
+`zz_s9d_temp.blood` measures it -- the zz_s9b shape (one lane, 32768 copies of token 279,
+32 tokens, three lanes parked, the scheduler's chunked prefill outside the clock, decode
+alone timed) at temperatures 0.2 and 0.8, eager against spec through one shared
+`deep_arm` helper, so the arms differ in nothing but the knob:
+
+| temperature | accepted a verify | eager | spec | verdict |
+|---|---|---|---|---|
+| 0 (8.57, greedy) | 2.56 | 31.0 tok/s | 38.9 tok/s, 1.26x | pays |
+| 0.2 | **1.00** | 30.1 tok/s | 21.9 tok/s, **0.73x** | loses |
+| 0.8 | **1.00** | 30.8 tok/s | 22.6 tok/s, **0.73x** | loses |
+
+The mechanism of the loss is exact, and it is the acceptance walk's own semantics: a
+drafted token is accepted only when the seeded draw at that position is the drafted token
+itself. The n-gram drafter proposes the mode's continuation -- here token 279, the whole
+history -- but a lane that samples leaves the mode, and on this degenerate context the
+model's distribution is diffuse enough that the draw diverges from 279 at the first
+verified position on every verify, at both temperatures. The chain breaks at position
+one: only the constructed first draft token lands, a verify buys one token, and a verify
+at this span costs about 2.7 steps (91.4 against 34.3 ms), so 1.0 a verify is 0.73x.
+The eager agreement of 7 of 32 is the same story from the other side: the two weight-pass
+shapes and the sampling both move the stream, which is the documented parity band and
+not a losslessness break -- the determinism assertion in zz_s9c_sample.blood still holds
+token for token.
+
+So the structural conclusion for the roadmap: an n-gram drafter and a sampling lane
+disagree precisely where temperature is not zero, and they agree at zero, which is the
+greedy case already measured. The win for sampling lanes must come from a drafter that
+proposes sampled continuations -- the loop-native self-speculation item of the design
+study, behind its own parity questions -- not from the request's own history. The wiring
+of 8.58 stays as it is (lossless, deterministic, gated); the serve flag's documentation
+now carries the measurement, so a request that asks for spec while sampling knows what
+it is buying.
+
+Provenance: the measurement and the helper are ours; the acceptance semantics are 8.58's
+(Leviathan-lineage sampling agreement, arXiv:2211.17192, as credited there); the workload
+shape is 8.57's.
+
+### 8.60 The pack-swizzle probe: u16 pair loads over a permuted codes layout, bit-identical, 256.0 -> 243.7 us
+
+8.46 named the pack-swizzle the GEMM's last live lever -- halving the codes-load class
+by putting adjacent code bytes per lane -- and parked it behind "a pack-format change
+with its own parity pass." The probe now exists, and it answers both questions at once:
+the lever pays, and the parity method is exact (`gemm-pack-swizzle/`).
+
+The shipped b7 consumer reads, a k-tile, two code bytes -- `t4` and `t4 + 4` within the
+group's 8-byte half -- as two u8 shared loads plus two lut16 lookups. The permutation
+`[0,4,1,5,2,6,3,7]` of each 8-byte group puts that pair adjacent, and the consumer takes
+one u16 load instead (the lut16 lookups stay, two a k-tile: a 65536-entry pair table does
+not fit, so the codes loads halve and the lookups do not). The probe bench
+(`bench_p7.c`, from bench_floor7.c) runs b7 over the original buffer and p7 over the
+byte-permuted copy in one process, against gemm_ref on the original bytes:
+
+| variant | us | GB/s | parity worst |
+|---|---|---|---|
+| b7 (shipped) | 256.0 | 814 | 0.0136108 |
+| p7 (u16 pairs) | **243.7** | **855** | **0.0136108** |
+
+Bit-identical by construction -- the permutation is a bijection on the bytes and the pair
+read is its inverse -- and the bench proves it: same worst, same mean, same nbad as the
+shipped kernel, reproduced across three runs (241.7-243.7 us; the parity values identical
+every time). The split-plus-gemm figure moves 260.3 -> 248.4 us, so the win survives the
+whole call.
+
+The honest accounting: 12.3 us of 256 is ~4.8% of the GEMM on the widest tensor
+(8192 x 44928, 185 MB), worth roughly a millisecond and a half of a decode step. The
+shipping cost is the parity pass 8.46 named: the permutation is applied once at load (an
+in-place u64 read-permute-write per 8-byte group needs no extra VRAM), and every codes
+consumer must take the inverse -- the decode GEMM (this probe's change), the batched
+prefill GEMM (`gemm_nvfp4_tma`, the k8 consumer), and the plain `gemv_nvfp4`. Three
+kernels, each proven bit-identical against its unpermuted self on its own bench, then the
+engine's 39 gates. That is the next arc, and the probe's generator, bench and log are in
+`gemm-pack-swizzle/` ready for it.
+
+Provenance: the swizzle concept is the Marlin weight-layout lineage (arXiv:2408.11743)
+as the design study and 8.42's redirect named it -- permute the pack so the consumer's
+loads are wide -- at technique level; the permutation, the probe and the parity method
+are ours.
+
+### 8.61 The pack-swizzle shipped: permuted codes on the card, every kernel the inverse read, 43.67 -> 42.62 ms a step
+
+8.60 proved the lever parity-exact on the bench; this arc ships it whole. The device codes
+layout is now the swizzled one: every 8-byte group uploaded reordered [0,4,1,5,2,6,3,7]
+(`codes_swizzle` in glimmer_device.blood, called by `dev_upload` -- the pack on disk never
+changes), and every codes kernel takes the inverse read. A consumer wanting original byte
+k (dims 2k, 2k+1) reads buffer position 2*(k&3) + (k>>2): the two-word selects become
+`(k & 2)`, the byte-in-word shifts become `(k&1) ? ((k>>2)+2) : (k>>2)`, and the
+tensor-core GEMM reads its pair as one u16 -- the probe's exact patch. Fourteen consumer
+sites across gemv_nvfp4, l4, k4m, gemv_k4p_row, k8m, k4r, k4s, k4t, k8v, kt, probe, the
+r-rows kernel and the dq kernel, plus gemm_nvfp4_tma; the bench tests that upload codes by
+hand (zz_s3, zz_s6) go through `glimmer.codes_swizzle` too, so the device layout contract
+is one sentence: permuted, period.
+
+The verification is the full stack: zz_s3 4/4, zz_s6 3/3 (the load-bearing one -- the
+batched eight-position pass against eight single-lane passes, which is what caught the
+first attempt's raw uploads), zz_s7f 1/1, zz_s7h 1/1, and the engine's own 39 gates
+against the golden checkpoints -- all pass. The step at the 262K four-lane operating
+point measures 42.62 ms / 93.85 tokens a second, against 43.67 / 91.61 before the
+swizzle: +2.4% for one byte permutation, the projected millisecond and a half arrived,
+and the batched prefill shares the same consumer so it gains too.
+
+Provenance: the layout permutation is the Marlin weight-swizzle lineage (arXiv:2408.11743)
+at technique level, as 8.60 credited; the upload-side permutation point, the inverse-read
+forms and the device layout contract are ours.
+
+## 8bis. The roadmap this work now follows
+
+`DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
+sources verified with licenses): the two instruction-bound kernels both have tensor-core routes on
+sm_120, which has `mma.sync` s8/bf16 and block-scaled NVFP4 but no tcgen05/TMEM. Its prioritized
+roadmap -- numerics probe, tensor-core prefill attention (61 -> 3-6 ms), Marlin-style dequant+mma
+weight GEMM (80 -> 16-20 ms decode), layer x lane launch batching, CUDA graphs over the fixed
+68-iteration loop -- supersedes further memory-side restructuring of the attention walk, which
+section 8.23's measurements rule out. Item 1 is delivered as section 8.24. The build state and kernel design live in
+`fourlane-s4-forward-evidence/attn-bench/f_mma-design.md`; toolchain facts verified there (NVRTC
+takes `-I` not `--include-paths`; wmma needs the 4-arg `mma_sync` on this header) are recorded so
+the port does not rediscover them.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
@@ -802,16 +3244,38 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | int8 KV cells with a per-head scale | llama.cpp's Q8_0 KV cache, which quantises in blocks of 32 with one scale |
 | four positions a shuffle, and four positions of the value pass in flight | the same idea as FlashAttention's head-dimension tiling and llama.cpp's `mul_mat` inner loops: a short key row wastes the reduction, not the multiply |
 | a fused NVFP4 GEMV that dequantises in registers instead of materialising f32 | llama.cpp's `mul_mat_vec_q` design; the NVFP4 format itself is NVIDIA's |
+| bulk-async tile staging with hardware completion tracking (`cp.async.bulk` + mbarrier) | Basalt's TMA-based staging on sm_120 (MIT); the instruction set is NVIDIA's |
 | one read of the codes serving four sequences, with the small operand resident in registers and the big one streamed | vLLM's Marlin split-k row blocks and SGLang's w8a8 Triton tiles are the same idea; llama.cpp's `mul_mat_q` publishes a warp-tiled variant of it |
 | rejoining a row's group windows through shared memory in fixed warp order rather than with atomics | the deterministic split-k join in vLLM's Marlin and in Triton's split-k reduction kernels |
 | fused residual, norm, gate and LoRA launches grouped per layer | the launch-grouping practice in llama.cpp's CUDA graph work and vLLM's CUDA-graph capture, applied by hand here because the loop shape is fixed |
-| continuous batching, chunked prefill, prefix reuse | Orca (Yu et al., 2022), vLLM's PagedAttention (Kwon et al., 2023), SGLang's RadixAttention and chunked prefill (Zheng et al., 2024) — **planned, not implemented**; listed here so the debt is visible |
+| n-gram drafting from the request's own history, verified against the target in one batched pass, greedy acceptance keeping the argmax-agreed prefix | llama.cpp's n-gram speculative family (MIT, `docs/speculative.md`); the draft-verify-accept shape is speculative decoding itself (Leviathan et al., arXiv:2211.17192; Chen et al., arXiv:2302.01318). **Implemented** in `glimmer_spec.blood` and `batch_step_duty`'s `spec` flag, 8.37 |
+| per-request lane state, chunked prefill, a batch that is never padded with fake work | Orca (Yu et al., 2022) and vLLM's PagedAttention (Kwon et al., 2023) for continuous batching; vLLM's **chunked prefill** (Apache-2.0, `vllm/v1/core/sched/scheduler.py`) and SGLang (Zheng et al., 2024) for slicing one prompt between decode steps — **implemented** in `glimmer_lanes.blood`, §8.7. The reconciliation to a forward that has no inactive lane (an idempotent replay of a lane's last position) is ours. Prefix reuse and preemption remain **planned, not implemented** |
 | the bar to beat, and an oracle for a fixed prompt | `basalt`'s published journal and its served logits, used as a measurement (see `PROVENANCE.md`) |
 
 | walking a tensor taller than one grid in row chunks, with the kernel taking its row base | the chunked-grid launches in llama.cpp's `ggml_cuda` and vLLM's row-parallel GEMM kernels; the same cap-and-walk shape this repository's attention kernels already use |
 | four lanes through one pass of the weights with every sequence's state left private | vLLM's continuous batching makes the same division: sequences stay independent, only the weight traffic is shared, and that is what a batched step is worth |
 | eight positions through one pass of the weights, with the cell writes left serialised per position | the token-batched GEMV of a multi-token prefill, where the prompt is one matrix so a single pass of the weights serves every row: llama.cpp's `mul_mat_q` token batches and vLLM's prefill GEMM (`cutlass_scaled_mm`) are the same shape, and writing cells in position order so a later position reads only earlier ones is what any chunked-prefill pass must preserve. Which axis gets batched -- lanes or positions -- is this repository's own framing. Distinct from chunked *prefill* below: this batches the projections of one prompt's positions, it does not schedule a prompt in chunks across steps |
 | one attention launch over a batch of query rows, with each grid's fastest dimension carrying the batch so one group's keys are read once for all of them | the shape prefill attention has in FlashAttention (Dao et al., 2022), which walks a tile of query rows against the keys rather than a row at a time, and in vLLM's and SGLang's prefill backends, which hand a chunk of the prompt to one attention kernel. Here the sharing is between resident blocks meeting in the cache rather than between rows inside one block, because the block is at its register ceiling (§8.1a) and cannot hold eight query rows. That the ring forbids it past the window is this repository's own finding (§8.6) |
+| one fused walk loading a position's key and value once and rescaling the running sums online, instead of a score pass staged in shared memory and a second value pass | FlashAttention's online-softmax single pass (Dao et al., 2022) is where that shape comes from; vLLM's and SGLang's prefill backends build on the same fused tile. That the two half-warps' independent states are folded at the end is the same decomposition this repository's split-KV fold uses, applied inside a warp (§8.22) |
+| a streamed reply as one frame a step, with the delta taken from the whole detokenisation | vLLM's SSE `data:` frames, `delta` object and `data: [DONE]` sentinel (Apache-2.0, `vllm/entrypoints/openai/serving_completions.py`); the seam chosen here -- one frame per `batch_step`, not per token -- is ours, because the forward carries no idea which lane asked for frames |
+| holding an incomplete UTF-8 tail back until the token that completes it | SGLang's detokenizer (Apache-2.0), which buffers a partial character for the same reason: a frame that ends mid-character renders as a replacement glyph |
+| `TCP_NODELAY` on a stream of small frames | standard socket practice; llama.cpp's `server` sets it for the same reason, and that is where the shape of the call was read from |
+| retiring a lane whose client hung up, in the step the write failed | the same thing vLLM's async engine does when a streaming request is aborted; here it is one closed socket and a freed slot, because there is no cancellable future to await |
+| a prefill rate held against a latency target, rather than every step that can carry a chunk taking one | vLLM's chunked prefill with a prefill-chunk budget against an inter-token latency target (Apache-2.0, `vllm/v1/core/sched/scheduler.py`) and SGLang's scheduler (Apache-2.0) for the same trade on a RadixAttention batch. Ours is the duty derived from the batch's own measured step and chunk cost, and a gate that opens only while a lane is decoding (§8.16) |
+| serving the least recently served prompt the next chunk | the round-robin fairness vLLM's and SGLang's waiting queues give their pending requests; ranking a prompt's `due_at` from the same step counter that closes the gate is ours (§8.8, §8.16) |
+| `top_k` and nucleus (`top_p`) truncation of the next-token draw | nucleus sampling is Holtzman et al. (2019); the pair as request parameters is OpenAI's completions API, applied in vLLM's sampler (Apache-2.0, sorted softmax and cumulative sum) and llama.cpp's `llama-sampler` (MIT). Holding the top 64 in one pass instead of sorting the vocabulary is ours (§8.18) |
+| `stop` strings that truncate a reply at their earliest occurrence, `stop_token_ids`, and a finish reason that says which ended it | OpenAI's completions API semantics, implemented the same way in vLLM's `SamplingParams.stop` (Apache-2.0) and llama.cpp's server (MIT). The check in the step the stop completes, before the frame that would show it, is ours (§8.19) |
+| the `/v1/chat/completions` route, its message semantics and its reply envelope, and the `usage` block both routes now carry | OpenAI's chat completions API, implemented identically in vLLM (Apache-2.0, `entrypoints/openai/serving_chat.py`) and llama.cpp's server (MIT). That a plain SSE frame and a chat chunk are the same bytes, so the frame path needed no change, is ours (§8.20) |
+
+| the projection kernel going from one block a multiprocessor to two by halving what a lane holds | llama.cpp's `mul_mat_vec_q` register budget and vLLM's Marlin both trade a thread's working set for occupancy in exactly this way (MIT and Apache-2.0); the diagnostic that the rate tracks in-flight bytes rather than sectors is Little's law applied to the kernel's own `ptxas` output, which is ours |
+| the activation staged once a block instead of gathered a warp | llama.cpp's `mul_mat_q` shared-memory activation tile (MIT); the shape here is the same, the reason it now fits is the register budget above |
+
+| the prefill attention's Q.K and P.V dots on tensor cores, with Q and P each split into a high f16 and a low f16 residual so the dot matches the scalar path's f32 | the GQA head-packing into mma M rows is FlashInfer's (Apache-2.0); the online-softmax tile walk is FlashAttention's (MIT); the two-term high+low precision split is the same decomposition CUTLASS's 3xTF32 GEMM (Apache-2.0) uses to run fp32 work on tensor cores, applied to f16 (§8.24) |
+| the prefill weight read decoded in registers and issued as mma f16 tiles, one read of the codes feeding eight positions | the in-register dequant-to-mma pipeline for small-batch weight-only GEMM is Marlin's (arXiv 2408.11743, in vLLM, Apache-2.0) and llama.cpp's MMQ (MIT); the byte->f16x2 shared table that sm_120's missing e2m1 cvt forces, and the finding itself, are ours (§8.25) |
+| the decode step's four lanes read the weights as one mma M extent, the four live rows of the same tile kernel the prefill path uses | the dead-lane-is-free observation at small M is Marlin's (arXiv 2408.11743, in vLLM Apache-2.0): a memory-bound kernel does not pay for padded rows, so one kernel serves M = 4 and M = 8 (§8.26) |
+| the four decode lanes' attention as one launch pair wherever a lane's own launch leaves the wave underfilled, serial where it does not | the (batch, head, split) grid that FlashInfer's plan-and-run scheduling (Apache-2.0) and FlashDecoding's split-KV (FlashAttention, MIT) both use; the fill-vs-locality crossover -- batch under the wave, serial when a lane self-fills it -- is measured here (§8.27) |
+| one cached prompt's KV copied into a lane at admission, captured at the instant the chunk path finishes so the rings are exactly the cut | vLLM's automatic prefix caching and SGLang's RadixAttention (both Apache-2.0); the single-entry-not-a-tree shape and the ring-snapshot capture moment are what this engine's windowed rings make of it, and the bit-identity gate is ours (§8.29) |
+| byte-level BPE with a GPT-4o pretokenizer, loaded from the pack's own tables | the GPT-2 byte-level BPE that llama.cpp (`gpt2` vocab, MIT) and OpenAI's `tiktoken` (MIT) both implement; the pretokenizer pattern is the pack's, quoted in `tokenizer.json`, not reconstructed from memory |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.
@@ -835,6 +3299,15 @@ blood test --release --exact -k 'four lanes through one pass' --show-output
 blood test --release --exact -k 'taller than one grid' --show-output
 blood test --release --exact -k 'four lanes through one layer' --show-output
 blood test --release --exact -k 'four lanes through the loop' --show-output
+blood test --release --exact -k 'the prefill duty cycle stops' --show-output
+blood test --release --exact -k 'the adaptive rate turns measured costs' --show-output
+blood test --release --exact -k 'top_k and top_p restrict' --show-output
+blood test --release --exact -k 'top_p and top_k reach the lane' --show-output
+blood test --release --exact -k 'a stop is found' --show-output
+blood test --release --exact -k 'stop arrives decoded' --show-output
+blood test --release --exact -k 'chat messages join' --show-output
+blood test --release --exact -k 'the chat route answers' --show-output
+blood test --release --exact -k 'a body past the cap' --show-output
 blood test --release --exact -k 'four lanes through one layer compute' --show-output
 blood test --release --exact -k 'four lanes predict sixteen tokens' --show-output
 blood test --release --exact -k 'four lanes at 262144 positions' --show-output
@@ -842,7 +3315,22 @@ blood test --release --exact -k 'one token step at 262144' --show-output
 blood test --release --exact -k 'the split that decides the cost' --show-output
 blood test --release --exact -k 'eight positions through one pass' --show-output
 blood test --release --exact -k 'eight positions prefilled' --show-output
+blood test --release --exact -k 'a pipelined row loop' --show-output
+blood test --release --exact -k 'the context sizes a user runs' --show-output
+blood test --release --exact -k 's7g one attention call' --show-output
+blood test --release --exact -k 'the group count swept' --show-output
+blood test --release -k 'a tokens request is admitted' --show-output
+blood test --release -k 'the stream flag reaches the lane' --show-output
+blood test --release -k 'a delta never splits a character' --show-output
+blood test --release -k 'a body asks for frames only when' --show-output
 ```
+
+`a pipelined row loop` is section 8.13: the bit parity of `gemv_nvfp4_k4r` against k4m and the cold rate
+sweep over six shapes and four kernels. `the context sizes a user runs` is the step and chunk table at 8192,
+32768 and 262144 -- the number the k4r change moved. `s7g one attention call` is the attention decomposition
+probe; its four-lane arm is green since 8.27 fixed the probe's own download destinations (the recorded
+`kv_attn_l4` failure was the probe handing `download` a zero-length `Vec.with_capacity` destination, not
+the kernel).
 
 The last two are section 8.4b: the batched GEMV's parity and shape sweep, and the parity of eight
 positions prefilled in one call against eight single-position calls. The prefill benchmark is the
@@ -851,3 +3339,124 @@ positions prefilled in one call against eight single-position calls. The prefill
 The served A/B needs the model pack and a free port 8477; the script used for the table in §5 runs a
 fresh server per arm, sends one warm-up and two identical requests, and records health, models,
 startup, memory, tokens and port state per arm.
+
+The fused-walk attention of section 8.22 is `zz_s7j_bign.blood`, whose sweep prints BIGN_BATCH against
+BIGN_FLASH and whose parity arm asserts the fused answer against the split one over the same scratch; the
+gates it must pass with it are the four of the section's table (`zz_s6_prefill_parity.blood`, the `four
+lanes` filter of `glimmer_resident.blood`, `zz_s2_attn_split.blood`, `zz_s6_prefill_batch.blood`), and the
+evidence logs are `prefill-attn-fused-*.log` in `fourlane-s4-forward-evidence/`.
+
+The streaming check in §8.15 is a server, not a test: nothing in the suite can own a socket and a card at
+once. Start one on a free port and time the frames yourself, which is what the log
+`fourlane-s4-forward-evidence/stream-sse-e2e.log` records:
+
+```sh
+export BLOOD_GLIMMER_DEVICE=1 BLOOD_SERVE4_PORT=8477
+blood run blood_inference.main --release &
+
+# frames, timed as they arrive; the first timestamp is the header, so read it as time to first frame
+curl -N -sS -X POST http://127.0.0.1:8477/v1/completions \
+  -d '{"text":"The capital of","max_tokens":10,"stream":true}' | while IFS= read -r l; do
+    printf '%s  %s\n' "$(date +%s.%N)" "$l"; done
+
+# the same request as one body, for the comparison the table makes
+curl -sS -X POST http://127.0.0.1:8477/v1/completions -d '{"text":"The capital of","max_tokens":10}'
+
+# a disconnect: open a long stream, kill curl, then check the lane came back
+curl -N -sS --max-time 1 -X POST http://127.0.0.1:8477/v1/completions \
+  -d '{"text":"The capital of","max_tokens":64,"stream":true}' > /dev/null
+curl -sS http://127.0.0.1:8477/health
+```
+
+If a run reports `AllocFailed`, a previous server still holds the card: `pkill -9 -f 'store-mai[n]/run'` and
+check `nvidia-smi` before starting another. The pattern is bracketed on purpose -- an unbracketed one matches
+the shell that runs it.
+
+### The tensor-core weight GEMM (8.25)
+
+The standalone bench and its sources live in `fourlane-s4-forward-evidence/gemm-mma/` with the run
+logs; on the dev box the bench builds against the driver API and loads the NVRTC PTX:
+
+```sh
+cd /tmp && cat w_head.cu w_gemm.cu > wfull.cu && ./nvrtc_dump wfull.cu w.ptx
+g++ -O2 -o bench_w bench_w.cc -ldl
+./bench_w w.ptx   # timing 311 us / 670 GB/s, parity against the scalar gemm_ref at full K
+```
+
+### The tensor-core prefill attention (8.24)
+
+The standalone bench and the fragment-layout probe live in `fourlane-s4-forward-evidence/attn-mma/`
+with the run logs. On the dev box, `attn_bench2.cc` builds against the driver API alone and loads
+the NVRTC PTX of the concatenated sources:
+
+```sh
+cd /tmp && cat f1_head.cu f2.cu f_mma17.cu > f7full.cu && ./nvrtc_dump f7full.cu f7.ptx
+g++ -O2 -o attn_bench2 attn_bench2.cc -ldl
+# timing at five group counts, then merged-partial parity against the scalar f_v1,
+# with varied per-position KV scales and eight distinct Q buffers
+./attn_bench2 kv_attn_partial_m
+# the same at engine-like spans (small npos, 170 groups, most of them empty)
+BI_NPOS=6 ./attn_bench2 kv_attn_partial_m
+BI_NPOS=2000 ./attn_bench2 kv_attn_partial_m
+# the hardware's own mma fragment layouts, printed by a one-hot probe
+./nvrtc_dump probe_frag.cu f8.ptx && g++ -O2 -o probe_frag_run probe_main.cc -ldl && ./probe_frag_run f8.ptx
+```
+
+The engine gates:
+
+```sh
+cd prototype && export PATH=/home/robert/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+export LANG=en_US.UTF-8 LC_COLLATE=en_US.UTF-8 && unset LC_ALL
+export BLOOD_TEST_COHORT=0 BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_TIMEOUT_MS=1800000
+blood test zz_s6_prefill_parity.blood --release --show-output   # 8/8 argmax, worst 0.1306 < 0.28 (8.25)
+blood test zz_s6_prefill_batch.blood --release --show-output    # 3/3
+blood test zz_s2_attn_split.blood --release --show-output       # 1/1
+blood test zz_s7j_bign.blood --release --show-output            # 1/1
+blood test glimmer_resident.blood -k "four lanes" --release --show-output  # 7/7; prefill 102.3 tok/s, decode 44.8 tok/s (8.25-8.27)
+blood test zz_s7g_attn.blood --release --show-output  # 1/1; the lane batch bit-identical, 3.31x at the ring (8.27)
+blood test zz_s8_prefix.blood --release --show-output  # 2/2; the prefix reuse bit-identical, rings wrapping at the cut (8.29)
+
+```
+
+### The TMA probe (8.30)
+
+The probe sources and log live in `fourlane-s4-forward-evidence/tma-probe/`; on the dev box:
+
+```sh
+cd /tmp && ./nvrtc_dump mini_tma.cu tma.ptx
+g++ -O2 -o mini_tma mini_tma.cc -ldl
+./mini_tma tma.ptx   # "TMA PROBE PASS: cp.async.bulk global->shared executed, 512/512 bytes correct"
+```
+
+### The tensor-tile TMA weight GEMM (8.31)
+
+Sources, drivers and the run log live in `fourlane-s4-forward-evidence/gemm-tma/`; on the dev box:
+
+```sh
+cd /tmp && cat w_head.cu w_gemm.cu w_tma3.cu > w3full.cu && ./nvrtc_dump w3full.cu w3.ptx
+g++ -O2 -o bench_tma3 bench_tma3.cc -ldl
+./bench_tma3 w3.ptx   # parity vs gemm_ref + timing: 276.5 us / 754 GB/s vs baseline 317.6 / 656
+# the probes it rests on:
+./nvrtc_dump tma2d.cu t2.ptx && g++ -O2 -o bench2d bench2d.cc -ldl && ./bench2d t2.ptx
+g++ -O2 -o bench2dsw bench2dsw.cc -ldl && ./bench2dsw t2.ptx 3   # swizzle-128B placement formula
+./nvrtc_dump tma_copy.cu tc.ptx && g++ -O2 -o bench_copy bench_copy.cc -ldl && ./bench_copy tc.ptx
+```
+
+The baseline it is measured against is the restored `bench_w` (WG_RPB 64; a rejected RPB-48
+experiment had left the /tmp copy of the bench broken at 340 GB/s with failing parity -- the
+shipped kernel in `vendor/cuda/shim.c` was never wrong).
+
+### The ported engine gates (8.32)
+
+```sh
+cd prototype && export PATH=/home/robert/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+export LANG=en_US.UTF-8 LC_COLLATE=en_US.UTF-8 && unset LC_ALL
+export BLOOD_TEST_COHORT=0 BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_TIMEOUT_MS=1800000
+blood test zz_s6_prefill_parity.blood --release --show-output   # 8/8, worst 0.1306 (8.32)
+blood test zz_s5_262k.blood --release --show-output              # 2/2; batched 9385 us a position at 262144
+blood test glimmer_resident.blood -k "four lanes" --release --show-output  # 7/7
+blood test glimmer_serve4.blood --release --show-output          # 19/19
+```
+
+
+

@@ -1,0 +1,15 @@
+query-v2 test scope=workspace
+glimmer.four slots on one schedule answer what each request answers alone (depth 0, Direct) native
+  pass cases=1
+  steps=8 slabs reporting ahead of schedule: chunked steps=5, lane parks=7
+  argmax agreed 4+3+1+2 of 10
+  worst final logit difference 0.11106217 (d0=0.11106217 d1=0.09424722 d2=0.045612812 d3=0.08290768)
+  admitted mid flight: agreed 3 of 3, worst logit difference 0.0726614, lanes 1-3 at 14, 4, 7
+  wrap: prompt built, allocating a lane a cache
+  wrap: reference for the long request, 2058 positions one at a time
+  wrap: reference for the short request
+  wrap: the four-lane engine, lanes 2 and 3 empty and parked
+  ring wrap: window 2048 of 2560 cells, 2058 positions: agreed 3 of 3 and 2 of 2, worst logit difference 0.10511589 / 0.18225414, long lane ended at 2061
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

@@ -1,0 +1,95 @@
+=== zz_s2_attn_split ===
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s4_fourlane_lanes ===
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s7j_bign ===
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s7g_attn ===
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s8_prefix ===
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
+=== zz_s7_lane_engine ===
+  wrap: reference for the short request
+  wrap: the four-lane engine, lanes 2 and 3 empty and parked
+  ring wrap: window 2048 of 2560 cells, 2058 positions: agreed 3 of 3 and 2 of 2, worst logit difference 0.43180174 / 0.21266031, long lane ended at 2061
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s9_spec ===
+
+glimmer.the n-gram drafter and the acceptance walk, without the model (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0
+=== glimmer_resident four lanes ===
+  one token step, four lanes at 262144: 45690.668 us
+  so 21.886307 steps a second, 87.54523 tokens across the four lanes
+  phase 0: 19.835978 ms
+  phase 1: 0.154713 ms
+  phase 2: 13.028562 ms
+  phase 3: 11.058149 ms
+  phase 4: 1.077301 ms
+  step launches: 2299 (submit 0 ns, 0.0 ms)
+  prefill eight positions at 262144, four lanes: 353401.06 us, 44175.133 us a position
+  so a prefill of 8 positions runs at 90.54868 tokens a second
+  and filling 262144 this way is 3.1866467 hours worst case, 1.5933233 with the average position at half the span
+  prefill eight positions at 262144, batched, one lane: 71651.57 us, 8956.446 us a position
+  against 44175.133 us a position unbatched: 4.9322166 times
+  so a prefill of 8 positions runs at 111.65143 tokens a second
+  and filling 262144 this way is 0.6460882 hours worst case, 0.3230441 with the average position at half the span
+  batched phase 0: 29.921253 ms
+  batched phase 1: 0.810275 ms
+  batched phase 2: 22.857391 ms
+  batched phase 3: 16.259604 ms
+  batched phase 4: 0.722068 ms
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0
+=== glimmer_serve4 ===
+
+glimmer.the adaptive rate turns measured costs into a duty (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.the chat route answers, and without a tokenizer it says so (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.the spec flag reaches the lane the request is admitted to (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.the stream flag reaches the lane the request is admitted to (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.the text in a completion body is escaped, so the body stays parseable (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.top_p and top_k reach the lane, and an absurd top_p is read as no truncation (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.unicode escapes decode, because a Python client sends them escaped (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0
+=== ALL DONE ===

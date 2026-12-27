@@ -1,0 +1,39 @@
+# SSE end to end, 2026-12-26T22:28:41Z
+# request: {"text":"The capital of","max_tokens":10,"stream":true} against BLOOD_SERVE4_PORT=8477
+# client: python3 raw socket, timestamps are seconds from the first send
+
+gpu used before: 22 MiB
+  opening /home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt
+  uploaded 262 four-bit tensors
+  kv bytes: full 7366115328, core only 2266497024
+  tokenizer loaded: a request may name its prompt as text
+  serving four lanes on 127.0.0.1:8477
+     0.000 s  HTTP/1.1 200 OK
+     0.000 s  Content-Type: text/event-stream
+     0.000 s  Cache-Control: no-cache
+     0.000 s  Connection: keep-alive
+     0.273 s  data: {"choices":[{"index":0,"delta":{"content":" the"}}]}
+     0.325 s  data: {"choices":[{"index":0,"delta":{"content":" province"}}]}
+     0.377 s  data: {"choices":[{"index":0,"delta":{"content":" of"}}]}
+     0.429 s  data: {"choices":[{"index":0,"delta":{"content":" Alberta"}}]}
+     0.481 s  data: {"choices":[{"index":0,"delta":{"content":","}}]}
+     0.534 s  data: {"choices":[{"index":0,"delta":{"content":" Edmonton"}}]}
+     0.585 s  data: {"choices":[{"index":0,"delta":{"content":" is"}}]}
+     0.637 s  data: {"choices":[{"index":0,"delta":{"content":" a"}}]}
+     0.689 s  data: {"choices":[{"index":0,"delta":{"content":" city"}}]}
+     0.741 s  data: {"choices":[{"index":0,"delta":{"content":" of"}}]}
+     0.741 s  data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+     0.741 s  data: [DONE]
+streamed: first byte 0.000 s, last byte 0.741 s, 11 reads
+  whole body: HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: 162
+Connection: close
+
+{"tokens":[290,39763,323,82063,24,119475,373,262,6996,323],"text":" the province of Alberta, Edmonton is a city of","ms":674.102169,"tok_per_s":19.17331219738977}
+whole body: first byte 0.674 s, last byte 0.674 s, 1 reads
+==== server tail
+  lane 0: 3 tokens in, 10 wanted
+  lane 0: 10 tokens, 740.929934 ms, 19.222429321044824 tok/s
+  lane 0: 3 tokens in, 10 wanted
+  lane 0: 10 tokens, 674.102169 ms, 19.17331219738977 tok/s

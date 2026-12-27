@@ -89,7 +89,7 @@ test "the transposed four-lane GEMV matches four single-lane passes" {
         let got_kd = zeros(rows)
         let failed: Option<cuda.Error> = .None
         try {
-            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_codes, glimmer.codes_swizzle(codes))?
             cuda.Gpu.upload_bytes(dev_scales, scales)?
             cuda.Gpu.upload_at(dev_x, 0u64, xa)?
             cuda.Gpu.upload_at(dev_xb, 0u64, xb)?
@@ -224,7 +224,7 @@ test "four lanes through one pass of a tensor larger than the cache" {
         let ns512: u64 = 0u64
         let reps = 4u64
         try {
-            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_codes, glimmer.codes_swizzle(codes.clone()))?
             cuda.Gpu.upload_bytes(dev_scales, scales)?
             cuda.Gpu.upload_at(dev_x, 0u64, x1)?
             cuda.Gpu.upload_at(dev_x2, 0u64, x2)?
@@ -375,7 +375,7 @@ test "the transposed four-lane GEMV agrees when a row is wider than one warp gro
         let k_b = zeros(rows)
         let failed: Option<cuda.Error> = .None
         try {
-            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_codes, glimmer.codes_swizzle(codes))?
             cuda.Gpu.upload_bytes(dev_scales, scales)?
             cuda.Gpu.upload_at(dev_xa, 0u64, xa)?
             cuda.Gpu.upload_at(dev_xb, 0u64, xb)?
@@ -487,7 +487,7 @@ test "the transposed four-lane GEMV walks a tensor taller than one grid" {
         let k_d = zeros(rows)
         let failed: Option<cuda.Error> = .None
         try {
-            cuda.Gpu.upload_bytes(dev_codes, codes)?
+            cuda.Gpu.upload_bytes(dev_codes, glimmer.codes_swizzle(codes))?
             cuda.Gpu.upload_bytes(dev_scales, scales)?
             cuda.Gpu.upload_at(dev_xa, 0u64, xa)?
             cuda.Gpu.upload_at(dev_xb, 0u64, xb)?
