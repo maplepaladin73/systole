@@ -3535,6 +3535,61 @@ measurement); the stream-ordered copy discipline is credited in section 9 from v
 CUDA-graph capture, SGLang's overlap scheduling (`forward_stream`), FlashInfer's plan/run split
 and llama.cpp's CUDA graphs (Apache-2.0 / MIT, technique-level, no code copied).
 
+### 8.69 The prefill elementwise fusion ships: six eight-position twins, 80 launches a layer call to 10 (CPU wiring; GPU gate pending)
+
+8.66 priced the six elementwise families `layer_res8` still issued once per position (80 launches
+a layer call) and left the kernels unbuilt. This iteration builds and wires them: six
+eight-position twins beside the `*4` decode twins in `vendor/cuda/shim.c`, with launchers
+(`bi_*8`), Blood wrappers (`cuda.blood`, `sys.blood`, `package.blood`) and the `layer_res8` call
+sites moved to them.
+
+| family | per-position calls (8.68) | eight-position twin (8.69) | grid (per position mapping kept) |
+|---|---|---|---|
+| `res_norm` | 32 | `res_norm8` x4 | `(1,1,8) x 1024` |
+| `elem_add` | 16 | `elem_add8` x2 | `(32,1,8) x 256` |
+| `elem_silu` | 8 | `elem_silu8` x1 | `(64,1,8) x 256` |
+| `res_qk` | 8 | `res_qk8` x1 | `(nq+nk,1,8) x 128` |
+| `res_gate` | 8 | `res_gate8` x1 | `(32,1,8) x 256` |
+| `res_copy` | 8 | `res_copy8` x1 | `(32,1,8) x 256` |
+| **total** | **80** | **10** | |
+
+Each position keeps its single-position kernel's exact `grid.x x blockDim.x` mapping and the body
+is that kernel's with `blockIdx.z` selecting the position's pointers, so a position's arithmetic is
+its own call's (the claim `*4` carries to eight; pinned by the parity arm of
+`zz_s7m_elem8.blood`). A chunk runs 68 layer calls (18 pass 0 + 16 core + 18 coda): **5,440 ->
+680 launches a chunk, 4,760 removed** (8.66 had priced 3,848; the re-audit against main counts
+the two `elem_add` clusters and all four `res_norm` clusters).
+
+Price, from 8.66's own brackets (kernel work and bytes touched are unchanged; what is removed is
+launches), against the 8.68 measured batched chunk at 262144 (head_all=true, 65.22 ms; 8.64
+measured 64.88 ms).  Note the 166.26 ms "8.25" figure quoted in earlier sections is the
+four-lane chunk, not the eight-position batched chunk -- the lead flagged this at 15:18 and the
+constant here is the batched one:
+
+| basis | removed launches | saving | share of the 65.22 ms batched chunk (8.68) |
+|---|---|---|---|
+| 1.603 us / launch (host submission) | 4,760 | 7.63 ms | 11.7 % |
+| 267 ns / launch (trace ordinary gap) | 4,760 | 1.27 ms | 1.9 % |
+
+What was verified CPU-only (the 5090 was serving on port 8011, ~25.7 GB used): `blood check` ok,
+`blood build blood_inference.main --release` ok (`LIBRARY_PATH=/tmp`), `gcc -fsyntax-only
+vendor/cuda/shim.c` ok, NVRTC compile of the embedded `BI_KERNEL_SRC` with
+`--gpu-architecture=compute_120` rc=0 with all six twins present, and the CPU-only test files
+green (`glimmer_math` 7/7, `glimmer_http` 9/9, `glimmer_sample` 4/4, `glimmer_serve4` 20/20,
+`pack_engine` 1/1, `zz_s7b_tokens` 4/4). Not claimed as measured: the GPU gate is
+`zz_s7m_elem8.blood` — parity of each eight-position kernel against eight single-position calls
+per position, and the batched chunk at 262144 against the 8.68 65.22 ms batched measurement (not the 166.26 ms
+four-lane figure) — plus
+`zz_s6_prefill_parity`, `zz_s6_prefill_batch`, `zz_s5_262k`, the full suite and the build with the
+pack set. Evidence: `fourlane-s4-forward-evidence/prefill-elem8-kernels/` (generator, launch
+census, `probe.log`, `gates.log`, README).
+
+Provenance: the fusion shape is 8.35/8.36's own (FlashInfer's plan-and-run grid shape at
+elementwise scale, Apache-2.0), now carried to the eight prefill positions; the design survey for
+this arc read vLLM's chunked-prefill scheduler and piecewise CUDA-graph capture, SGLang's overlap
+scheduling, FlashInfer's plan/run split and llama.cpp's CUDA graphs (Apache-2.0 / MIT,
+technique-level, no code copied). Section 9 records the credit.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
@@ -3587,6 +3642,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 
 | the projection kernel going from one block a multiprocessor to two by halving what a lane holds | llama.cpp's `mul_mat_vec_q` register budget and vLLM's Marlin both trade a thread's working set for occupancy in exactly this way (MIT and Apache-2.0); the diagnostic that the rate tracks in-flight bytes rather than sectors is Little's law applied to the kernel's own `ptxas` output, which is ours |
 | the activation staged once a block instead of gathered a warp | llama.cpp's `mul_mat_q` shared-memory activation tile (MIT); the shape here is the same, the reason it now fits is the register budget above |
+| the six per-position elementwise families of the eight-position prefill path fused to one launch each with `blockIdx.z` the position (80 launches a layer call -> 10) | 8.35/8.36's own four-lane `blockIdx.z` fusion, carried to the eight prefill positions at elementwise scale; the shape is FlashInfer's plan-and-run grid (Apache-2.0). The census and price are ours (§8.66, §8.69) |
 
 | the prefill attention's Q.K and P.V dots on tensor cores, with Q and P each split into a high f16 and a low f16 residual so the dot matches the scalar path's f32 | the GQA head-packing into mma M rows is FlashInfer's (Apache-2.0); the online-softmax tile walk is FlashAttention's (MIT); the two-term high+low precision split is the same decomposition CUTLASS's 3xTF32 GEMM (Apache-2.0) uses to run fp32 work on tensor cores, applied to f16 (§8.24) |
 | the prefill weight read decoded in registers and issued as mma f16 tiles, one read of the codes feeding eight positions | the in-register dequant-to-mma pipeline for small-batch weight-only GEMM is Marlin's (arXiv 2408.11743, in vLLM, Apache-2.0) and llama.cpp's MMQ (MIT); the byte->f16x2 shared table that sm_120's missing e2m1 cvt forces, and the finding itself, are ours (§8.25) |
