@@ -1932,10 +1932,13 @@ Same-day A/B through the `four lanes` gate, committed tree against this one:
 |---|---|---|
 | span 8192 | 51.99 ms | **47.42 ms** (84.4 tok/s, 1.10x) |
 | span 32768 | 56.03 ms | **52.30 ms** (76.5 tok/s, 1.07x) |
-| span 262144 | 89.25 ms | pending a full-card run -- a co-resident process held half the card |
+| span 262144 | 89.25 ms | **85.58 ms** (46.74 tok/s, 1.04x) |
 
 The sixteen-token gate is unchanged and green (16/16 argmax, worst 0.2559 against 0.28): the batch
-is a launch-geometry change, bit-identical by construction and by measurement.
+is a launch-geometry change, bit-identical by construction and by measurement. The 262144 row
+confirms the policy on a full card: the unconditional batch measured 92.16 ms there, the
+fill policy 85.58 -- the windowed layers' 3.31x is kept and the global layers' locality loss
+is not paid.
 
 ### 8.28 cp.async is closed on sm_120: the copy instruction traps on this silicon
 
