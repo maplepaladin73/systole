@@ -2067,6 +2067,37 @@ stage B of the roadmap, not a staging problem. A 3-slot ring (two chunks of look
 fit the 48 KB static-shared budget alongside the merge table and was not tried with dynamic
 shared opt-in.
 
+### 8.32 The port: the tensor-tile GEMM serves the engine, 9775 to 9385 us a position at 262K
+
+8.31 was a bench result; this is the engine running it. `bi_gemm_nvfp4_tma` in the shim wraps the
+same buffers and arguments as `bi_gemm_nvfp4_m` and stages on the bulk engine: the tensormap is
+encoded host-side through `cuTensorMapEncodeTiled` (dlsym, as the rest of the driver API here) on
+first sight of a codes buffer and cached by (address, rows, cols) -- weight buffers are stable, so
+the first call a tensor pays the encode and every later call is a cache hit, measured: 260 distinct
+tensors, every call after warm-up a hit, two workspace grows, nothing per-call on the steady path.
+The split pre-pass `x_split8` runs before every GEMM (the eight x buffers are separate here, as the
+engine holds them), into a shim-owned workspace grown to the largest K seen. `glimmer_resident`'s
+eight-position prefill now calls it.
+
+Measured at 262144, same card, same session, A/B by call site (`engine-s5-262k-*.log` in
+`fourlane-s4-forward-evidence/gemm-tma/`): the register-staged kernel **9775 us a position batched
+-- the recorded 9.79 ms operating point exactly -- against the tensor-tile kernel's 9385 us:
+4% off the whole prefill step** (pass 0, the weight phase, 33.23 to 31.64 ms), parity unchanged:
+the s6 prefill gate 8/8 predictions, worst 0.1306, the same numbers the m kernel posts. The whole
+regression is green on the ported tree: s6 1/1 and 3/3, s2 1/1, s7g 1/1, s7j 1/1, s8 prefix 2/2,
+four lanes 7/7, the server 19/19 (`engine-port-gates.log`).
+
+One measurement lesson is recorded because it cost an evening: a hung bench process (the 8.31
+debugging left a `bench_tma` spinning in an mbarrier wait) held the card at 100% for an hour, and
+every engine timing through it read 4-5x slow -- decode 443 ms a step against 85.5, prefill 79890 us
+a position against 9385 -- while the correctness gates all passed, because they do. The first
+suspect for a timing change that survives a code revert is `nvidia-smi`, not the diff.
+
+The decode step is untouched by this port: its four-lane kernel `gemm_nvfp4_k4` still stages through
+registers, and porting it is the same recipe with four live M rows. The 4% is the GEMM's slice of a
+step that is mostly attention and elementwise at this span; the kernel's own 13% (8.31) shows up
+diluted, as arithmetic says it should.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
@@ -2294,5 +2325,18 @@ g++ -O2 -o bench2dsw bench2dsw.cc -ldl && ./bench2dsw t2.ptx 3   # swizzle-128B 
 The baseline it is measured against is the restored `bench_w` (WG_RPB 64; a rejected RPB-48
 experiment had left the /tmp copy of the bench broken at 340 GB/s with failing parity -- the
 shipped kernel in `vendor/cuda/shim.c` was never wrong).
+
+### The ported engine gates (8.32)
+
+```sh
+cd prototype && export PATH=$HOME/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+export LANG=en_US.UTF-8 LC_COLLATE=en_US.UTF-8 && unset LC_ALL
+export BLOOD_TEST_COHORT=0 BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_TIMEOUT_MS=1800000
+blood test zz_s6_prefill_parity.blood --release --show-output   # 8/8, worst 0.1306 (8.32)
+blood test zz_s5_262k.blood --release --show-output              # 2/2; batched 9385 us a position at 262144
+blood test glimmer_resident.blood -k "four lanes" --release --show-output  # 7/7
+blood test glimmer_serve4.blood --release --show-output          # 19/19
+```
+
 
 

@@ -1,0 +1,51 @@
+query-v2 test scope=local release=true
+glimmer.four lanes at 262144 positions: memory, and the split that decides the cost (depth 0, Direct) release
+  pass cases=1
+  global group 2048 (128 groups, 256 blocks): 4087.429 us at 0.13545144 GB/s
+  window group 256 (8 groups, 16 blocks): 874.207 us at 0.0049477713 GB/s
+  global group 1024 (256 groups, 512 blocks): 3646.613 us at 0.15182531 GB/s
+  window group 256 (8 groups, 16 blocks): 874.218 us at 0.0049477085 GB/s
+  global group 512 (512 groups, 1024 blocks): 3772.021 us at 0.14677759 GB/s
+  window group 256 (8 groups, 16 blocks): 872.764 us at 0.0049559516 GB/s
+  global group 256 (1024 groups, 2048 blocks): 4009.591 us at 0.13808094 GB/s
+  window group 128 (16 groups, 32 blocks): 787.453 us at 0.005492869 GB/s
+  global group 128 (2048 groups, 4096 blocks): 5250.494 us at 0.10544687 GB/s
+  window group 64 (32 groups, 64 blocks): 746.695 us at 0.0057926946 GB/s
+  a token at 262144, tightest split: 127.33984 ms of layer calls (17 full-span + 51 windowed)
+  a token at 262144, group 2048/256: 114.07085 ms
+  shipped four-lane streams: 7366115328 + 2266497024 bytes
+  shipped: full-span 3040.293 us, windowed 748.529 us, 89.85996 ms a token step at 262144
+  span 262144: 3042.728 us, 176.44394 GB/s of cells for four lanes
+  span 131072: 1942.652 us, 138.1799 GB/s of cells for four lanes
+  span 65536: 1388.983 us, 96.63022 GB/s of cells for four lanes
+  span 32768: 1095.356 us, 61.266716 GB/s of cells for four lanes
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.one token step at 262144, four lanes, timed whole (depth 0, Direct) release
+  pass cases=1
+  one token step, four lanes at 262144: 85361.586 us
+  so 11.714871 steps a second, 46.859486 tokens across the four lanes
+  phase 0: 38.002384 ms
+  phase 1: 0.397804 ms
+  phase 2: 23.38488 ms
+  phase 3: 21.853699 ms
+  phase 4: 1.179146 ms
+  prefill eight positions at 262144, four lanes: 669833.8 us, 83729.23 us a position
+  so a prefill of 8 positions runs at 47.773045 tokens a second
+  and filling 262144 this way is 6.0399475 hours worst case, 3.0199738 with the average position at half the span
+  prefill eight positions at 262144, batched, one lane: 78200.83 us, 9775.104 us a position
+  against 83729.23 us a position unbatched: 8.565559 times
+  so a prefill of 8 positions runs at 102.300705 tokens a second
+  and filling 262144 this way is 0.7051434 hours worst case, 0.3525717 with the average position at half the span
+  batched phase 0: 33.229713 ms
+  batched phase 1: 0.803142 ms
+  batched phase 2: 24.332909 ms
+  batched phase 3: 18.01995 ms
+  batched phase 4: 0.728301 ms
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0

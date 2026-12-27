@@ -1,0 +1,27 @@
+=== zz_s6_prefill_parity ===
+  position 6: worst 0.11182785 of logits to 18.495443, argmax 26/26
+  position 7: worst 0.13055634 of logits to 17.95687, argmax 26/26
+  eight positions in one call: worst 0.13055634 over all eight, 8/8 predictions equal
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s6_prefill_batch ===
+ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0
+=== zz_s2_attn_split ===
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s7g_attn ===
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s7j_bign ===
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s8_prefix ===
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
+=== glimmer_resident four lanes ===
+  phase 2: 23.408308 ms
+  phase 3: 21.871256 ms
+  phase 4: 1.181419 ms
+  batched phase 0: 31.61408 ms
+  batched phase 1: 0.787833 ms
+  batched phase 2: 23.660769 ms
+  batched phase 3: 17.147505 ms
+  batched phase 4: 0.730124 ms
+ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0
+=== glimmer_serve4 (the server) ===
+ok listed=0 picked=19 executed=19 passed=19 failed=0 skipped=0 refused=0

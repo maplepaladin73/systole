@@ -2811,6 +2811,8 @@ static void * g_kernel_gemv_nv4_k4m = 0;
 static void * g_kernel_gemv_nv4_k8m = 0;
 static void * g_kernel_gemm_wm = 0;
 static void * g_kernel_gemm_k4 = 0;
+static void * g_kernel_gemm_tma = 0;
+static void * g_kernel_x_split8 = 0;
 static void * g_kernel_gemv_nv4_k8v = 0;
 static void * g_kernel_gemv_nv4_k4p = 0;
 static void * g_kernel_gemv_nv4_k4q = 0;
@@ -3696,6 +3698,216 @@ static const char * BI_WGEMM_SRC =
 
 ;
 
+static const char * BI_TMA_SRC =
+    "// The tensor-tile TMA staging of the weight GEMM (PERFORMANCE.md 8.31): the same tiles,\n"
+    "// tables, fragments and mma order as gemm_nvfp4_m, with the staging on the bulk engine -- one\n"
+    "// cp.async.bulk.tensor.2d a chunk for the codes tile (tensormap over the [rows, halfcols] UINT8\n"
+    "// tensor, box {128,64}, SWIZZLE_128B), 16 one-dimensional 512 B copies for the pre-split\n"
+    "// activations, scales per-thread raw bytes stored one chunk ahead, one __syncthreads a chunk.\n"
+    "#define WT_SCAROW 17            // raw u8 scale row, as WG_SCAROW\n"
+    "#define WT_XROW 264             // 528 B, 16-aligned, banks spread in u32 words\n"
+    "// The activation pre-split of the TMA-staged GEMM (8.31): the f32 -> f16 hi/lo halves of\n"
+    "// all eight positions, once per GEMM call, chunk-major [chunk][pos][256], with zeros past the\n"
+    "// live columns so the bulk copies of a tail chunk carry no garbage into the dot.\n"
+    "extern \"C\" __global__ void x_split8(const float * __restrict__ x0, const float * __restrict__ x1,\n"
+    "                                    const float * __restrict__ x2, const float * __restrict__ x3,\n"
+    "                                    const float * __restrict__ x4, const float * __restrict__ x5,\n"
+    "                                    const float * __restrict__ x6, const float * __restrict__ x7,\n"
+    "                                    u16 * __restrict__ xh, u16 * __restrict__ xl, int cols) {\n"
+    "  const int c = blockIdx.x;\n"
+    "  const int d = (c << 8) + threadIdx.x;\n"
+    "  const bool live = d < cols;\n"
+    "  const float * xp[8] = {x0, x1, x2, x3, x4, x5, x6, x7};\n"
+    "  for (int p = 0; p < 8; ++p) {\n"
+    "    const float v = live ? __ldg(xp[p] + d) : 0.0f;\n"
+    "    const unsigned short h = w_f16(v);\n"
+    "    float f;\n"
+    "    asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h));\n"
+    "    const long long i = (((long long) c << 3) + p) << 8 | threadIdx.x;\n"
+    "    xh[i] = h;\n"
+    "    xl[i] = w_f16(v - f);\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "extern \"C\" __global__ __launch_bounds__(1024) void gemm_nvfp4_tma(\n"
+    "    const unsigned long long * __restrict__ tm_codes,\n"
+    "    const u16 * __restrict__ xh, const u16 * __restrict__ xl,\n"
+    "    const u8 * __restrict__ scales,\n"
+    "    float * __restrict__ y0, float * __restrict__ y1,\n"
+    "    float * __restrict__ y2, float * __restrict__ y3,\n"
+    "    float * __restrict__ y4, float * __restrict__ y5,\n"
+    "    float * __restrict__ y6, float * __restrict__ y7,\n"
+    "    int rows, int cols, float ts) {\n"
+    "  const int tid = threadIdx.x;\n"
+    "  const int warp = tid >> 5;\n"
+    "  const int lane = tid & 31;\n"
+    "  const int g4 = lane >> 2;\n"
+    "  const int t4 = lane & 3;\n"
+    "  const int nt = warp & 7;\n"
+    "  const int kh = warp >> 3;\n"
+    "\n"
+    "  const int first = blockIdx.x * WG_RPB;\n"
+    "  const int groups = cols >> 4;\n"
+    "  const int nchunk = (groups + 15) >> 4;\n"
+    "\n"
+    "  __shared__ __align__(1024) u8 scode[2][WG_RPB * 128];\n"
+    "  __shared__ u8 sscale8[2][WG_RPB * WT_SCAROW];\n"
+    "  __shared__ u16 sxh[2][WG_POS * WT_XROW];\n"
+    "  __shared__ u16 sxl[2][WG_POS * WT_XROW];\n"
+    "  __shared__ u32 lut16[256];\n"
+    "  __shared__ u16 slut[256];\n"
+    "  __shared__ float red[4][8][8][8];\n"
+    "  __shared__ __align__(8) unsigned long long mbar[2];\n"
+    "\n"
+    "  if (tid < 256) {\n"
+    "    const int b = tid;\n"
+    "    const float lo = ((b & 8) ? -1.0f : 1.0f) * e2m1_magnitude(b & 7);\n"
+    "    const float hi = ((b & 128) ? -1.0f : 1.0f) * e2m1_magnitude((b >> 4) & 7);\n"
+    "    lut16[b] = ((u32) w_f16(lo)) | (((u32) w_f16(hi)) << 16);\n"
+    "    slut[b] = w_f16(ue4m3((u8) b));\n"
+    "  }\n"
+    "  unsigned long long sc_s, sxh_s, sxl_s, m_s;\n"
+    "  asm volatile(\"cvta.to.shared.u64 %0, %1;\" : \"=l\"(sc_s) : \"l\"((unsigned long long) &scode[0][0]));\n"
+    "  asm volatile(\"cvta.to.shared.u64 %0, %1;\" : \"=l\"(sxh_s) : \"l\"((unsigned long long) &sxh[0][0]));\n"
+    "  asm volatile(\"cvta.to.shared.u64 %0, %1;\" : \"=l\"(sxl_s) : \"l\"((unsigned long long) &sxl[0][0]));\n"
+    "  asm volatile(\"cvta.to.shared.u64 %0, %1;\" : \"=l\"(m_s) : \"l\"((unsigned long long) &mbar[0]));\n"
+    "\n"
+    "  const int s_sr = tid >> 4;\n"
+    "  const int s_sg = tid & 15;\n"
+    "  u32 sreg;\n"
+    "  #define WT_SLOAD(c) do { \\\n"
+    "    const int gb = (c) << 4; \\\n"
+    "    sreg = 0u; \\\n"
+    "    if ((first + s_sr) < rows && gb + s_sg < groups) \\\n"
+    "      sreg = (u32) scales[(long long)(first + s_sr) * groups + gb + s_sg]; \\\n"
+    "  } while (0)\n"
+    "\n"
+    "  // tid 0 opens the fill phase (constant tx: codes tile 8192 + x 16x512)\n"
+    "  #define WT_EXPECT(c) do { \\\n"
+    "    const int cc = (c); \\\n"
+    "    if (cc < nchunk && tid == 0) \\\n"
+    "      asm volatile(\"mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\" \\\n"
+    "                   :: \"l\"(m_s + ((cc & 1) << 3)), \"r\"(16384)); \\\n"
+    "  } while (0)\n"
+    "\n"
+    "  // tid 0: one tensor-tile copy of the whole codes chunk; tids 1..16: the\n"
+    "  // activation rows\n"
+    "  #define WT_COPIES(c) do { \\\n"
+    "    const int cc = (c); \\\n"
+    "    if (cc < nchunk && tid < 17) { \\\n"
+    "      const int bf = cc & 1; \\\n"
+    "      const unsigned long long md = m_s + (bf << 3); \\\n"
+    "      if (tid == 0) { \\\n"
+    "        asm volatile(\"cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes\" \\\n"
+    "                     \" [%0], [%1, {%3, %2}], [%4];\" \\\n"
+    "                     :: \"l\"(sc_s + (bf ? (unsigned long long)(WG_RPB * 128) : 0ULL)), \\\n"
+    "                        \"l\"((unsigned long long) tm_codes), \"r\"(first), \\\n"
+    "                        \"r\"(cc << 7), \"l\"(md) : \"memory\"); \\\n"
+    "      } else if (tid < 9) { \\\n"
+    "        const u16 * src = xh + (((long long) cc << 3) + (tid - 1)) * 256; \\\n"
+    "        asm volatile(\"cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\" \\\n"
+    "          :: \"l\"(sxh_s + (bf ? (unsigned long long)(WG_POS * WT_XROW * 2) : 0ULL) + (unsigned long long)(tid - 1) * (WT_XROW * 2)), \\\n"
+    "             \"l\"((unsigned long long) src), \"r\"(512), \"l\"(md) : \"memory\"); \\\n"
+    "      } else { \\\n"
+    "        const u16 * src = xl + (((long long) cc << 3) + (tid - 9)) * 256; \\\n"
+    "        asm volatile(\"cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\" \\\n"
+    "          :: \"l\"(sxl_s + (bf ? (unsigned long long)(WG_POS * WT_XROW * 2) : 0ULL) + (unsigned long long)(tid - 9) * (WT_XROW * 2)), \\\n"
+    "             \"l\"((unsigned long long) src), \"r\"(512), \"l\"(md) : \"memory\"); \\\n"
+    "      } \\\n"
+    "    } \\\n"
+    "  } while (0)\n"
+    "\n"
+    "  #define WT_WAIT(buf, ph) asm volatile( \\\n"
+    "    \"{\\n\\t.reg .pred P;\\n\" \\\n"
+    "    \"WTW:\\n\\t\" \\\n"
+    "    \"mbarrier.try_wait.parity.shared::cta.b64 P, [%0], %1;\\n\\t\" \\\n"
+    "    \"@!P bra WTW;\\n\\t\" \\\n"
+    "    \"}\\n\" :: \"l\"(m_s + ((buf) << 3)), \"r\"(ph))\n"
+    "\n"
+    "  if (tid == 0) {\n"
+    "    asm volatile(\"mbarrier.init.shared::cta.b64 [%0], 1;\" :: \"l\"(m_s));\n"
+    "    asm volatile(\"mbarrier.init.shared::cta.b64 [%0], 1;\" :: \"l\"(m_s + 8));\n"
+    "    WT_EXPECT(0);\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  WT_COPIES(0);\n"
+    "  WT_SLOAD(0);\n"
+    "  sscale8[0][s_sr * WT_SCAROW + s_sg] = (u8) sreg;\n"
+    "  WT_SLOAD(1);\n"
+    "\n"
+    "  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;\n"
+    "\n"
+    "  for (int c = 0; c < nchunk; ++c) {\n"
+    "    const int buf = c & 1;\n"
+    "    WT_WAIT(buf, (c >> 1) & 1);\n"
+    "    WT_EXPECT(c + 1);\n"
+    "    __syncthreads();\n"
+    "    WT_COPIES(c + 1);\n"
+    "    sscale8[buf ^ 1][s_sr * WT_SCAROW + s_sg] = (u8) sreg;\n"
+    "    WT_SLOAD(c + 2);\n"
+    "\n"
+    "    const int gbase = c << 4;\n"
+    "    const int r = (nt << 3) + g4;\n"
+    "    const int rbase = r * 128;\n"
+    "    u32 bb0[4]; u32 bb1[4]; u32 blive = 0u;\n"
+    "    #pragma unroll\n"
+    "    for (int j = 0; j < 4; ++j) {\n"
+    "      const int kt = kh + 4 * j;\n"
+    "      if (gbase + kt < groups) {\n"
+    "        const int sw = (((kt >> 1) ^ g4) << 4) + rbase;\n"
+    "        const int inu0 = ((kt & 1) ? 8 : 0) + t4;\n"
+    "        const int inu1 = ((kt & 1) ? 12 : 4) + t4;\n"
+    "        const u32 c0 = lut16[scode[buf][sw + inu0]];\n"
+    "        const u32 c1 = lut16[scode[buf][sw + inu1]];\n"
+    "        const u16 sc = slut[sscale8[buf][r * WT_SCAROW + kt]];\n"
+    "        const u32 sc2 = ((u32) sc) | (((u32) sc) << 16);\n"
+    "        asm(\"mul.f16x2 %0, %1, %2;\" : \"=r\"(bb0[j]) : \"r\"(c0), \"r\"(sc2));\n"
+    "        asm(\"mul.f16x2 %0, %1, %2;\" : \"=r\"(bb1[j]) : \"r\"(c1), \"r\"(sc2));\n"
+    "        blive |= (1u << j);\n"
+    "      }\n"
+    "    }\n"
+    "    const u32 * xhp = (const u32 *) (sxh[buf] + g4 * WT_XROW);\n"
+    "    const u32 * xlp = (const u32 *) (sxl[buf] + g4 * WT_XROW);\n"
+    "    #pragma unroll\n"
+    "    for (int j = 0; j < 4; ++j) {\n"
+    "      if (!(blive & (1u << j))) break;\n"
+    "      const int kt = kh + 4 * j;\n"
+    "      const int w2 = (kt << 3) + t4;\n"
+    "      const u32 a0h = xhp[w2];\n"
+    "      const u32 a2h = xhp[w2 + 4];\n"
+    "      const u32 a0l = xlp[w2];\n"
+    "      const u32 a2l = xlp[w2 + 4];\n"
+    "      const u32 z = 0u;\n"
+    "      asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 \"\n"
+    "                   \"{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\"\n"
+    "                   : \"+f\"(d0), \"+f\"(d1), \"+f\"(d2), \"+f\"(d3)\n"
+    "                   : \"r\"(a0h), \"r\"(z), \"r\"(a2h), \"r\"(z), \"r\"(bb0[j]), \"r\"(bb1[j]));\n"
+    "      asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 \"\n"
+    "                   \"{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\"\n"
+    "                   : \"+f\"(d0), \"+f\"(d1), \"+f\"(d2), \"+f\"(d3)\n"
+    "                   : \"r\"(a0l), \"r\"(z), \"r\"(a2l), \"r\"(z), \"r\"(bb0[j]), \"r\"(bb1[j]));\n"
+    "    }\n"
+    "  }\n"
+    "\n"
+    "  red[kh][nt][g4][t4 * 2] = d0;\n"
+    "  red[kh][nt][g4][t4 * 2 + 1] = d1;\n"
+    "  __syncthreads();\n"
+    "  if (tid < 512) {\n"
+    "    const int o_nt = tid >> 6;\n"
+    "    const int o_pos = (tid >> 3) & 7;\n"
+    "    const int o_row = tid & 7;\n"
+    "    const int row = first + o_nt * 8 + o_row;\n"
+    "    if (row < rows) {\n"
+    "      const float v = (red[0][o_nt][o_pos][o_row] + red[1][o_nt][o_pos][o_row]\n"
+    "                    + red[2][o_nt][o_pos][o_row] + red[3][o_nt][o_pos][o_row]) * ts;\n"
+    "      float * yp = (o_pos == 0) ? y0 : (o_pos == 1) ? y1 : (o_pos == 2) ? y2 : (o_pos == 3) ? y3\n"
+    "                : (o_pos == 4) ? y4 : (o_pos == 5) ? y5 : (o_pos == 6) ? y6 : y7;\n"
+    "      yp[row] = v;\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "\n";
+
 static int32_t bi_kernels_init(void) {
     if (g_kernel_state != 0) {
         return g_kernel_state < 0 ? g_kernel_state : 0;
@@ -3741,7 +3953,7 @@ static int32_t bi_kernels_init(void) {
     // One translation unit from two sources: the kernels above and the four-lane attention
     // pair, which needs KVC_DIM and the other defines.
     size_t src_len = strlen(BI_KERNEL_SRC) + strlen(BI_KV_L4_SRC) + strlen(BI_KV_F_SRC)
-                 + strlen(BI_KV_M_SRC) + strlen(BI_WGEMM_SRC) + 1;
+                 + strlen(BI_KV_M_SRC) + strlen(BI_WGEMM_SRC) + strlen(BI_TMA_SRC) + 1;
     char * src_all = (char *) malloc(src_len);
     if (src_all == 0) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
@@ -3755,6 +3967,9 @@ static int32_t bi_kernels_init(void) {
     memcpy(src_all + strlen(BI_KERNEL_SRC) + strlen(BI_KV_L4_SRC)
                  + strlen(BI_KV_F_SRC) + strlen(BI_KV_M_SRC),
            BI_WGEMM_SRC, strlen(BI_WGEMM_SRC) + 1);
+    memcpy(src_all + strlen(BI_KERNEL_SRC) + strlen(BI_KV_L4_SRC) + strlen(BI_KV_F_SRC)
+                 + strlen(BI_KV_M_SRC) + strlen(BI_WGEMM_SRC),
+           BI_TMA_SRC, strlen(BI_TMA_SRC) + 1);
     void * prog = 0;
     if (nv_create(&prog, src_all, "blood_kernels.cu", 0, 0, 0) != 0) {
         free(src_all);
@@ -3855,6 +4070,8 @@ static int32_t bi_kernels_init(void) {
     void * fn_gemv_nv4_k8m = 0;
     void * fn_gemm_wm = 0;
     void * fn_gemm_k4 = 0;
+    void * fn_gemm_tma = 0;
+    void * fn_x_split8 = 0;
     void * fn_gemv_nv4_k8v = 0;
     void * fn_gemv_nv4_k4p = 0;
     void * fn_gemv_nv4_k4q = 0;
@@ -3895,6 +4112,8 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_gemv_nv4_k8m, mod, "gemv_nvfp4_k8m") != 0
         || cu_fn(&fn_gemm_wm, mod, "gemm_nvfp4_m") != 0
         || cu_fn(&fn_gemm_k4, mod, "gemm_nvfp4_k4") != 0
+        || cu_fn(&fn_gemm_tma, mod, "gemm_nvfp4_tma") != 0
+        || cu_fn(&fn_x_split8, mod, "x_split8") != 0
         || cu_fn(&fn_gemv_nv4_k8v, mod, "gemv_nvfp4_k8v") != 0
         || cu_fn(&fn_gemv_nv4_k4p, mod, "gemv_nvfp4_k4p") != 0
         || cu_fn(&fn_gemv_nv4_k4q, mod, "gemv_nvfp4_k4q") != 0
@@ -3939,6 +4158,8 @@ static int32_t bi_kernels_init(void) {
     g_kernel_gemv_nv4_k8m = fn_gemv_nv4_k8m;
     g_kernel_gemm_wm = fn_gemm_wm;
     g_kernel_gemm_k4 = fn_gemm_k4;
+    g_kernel_gemm_tma = fn_gemm_tma;
+    g_kernel_x_split8 = fn_x_split8;
     g_kernel_gemv_nv4_k8v = fn_gemv_nv4_k8v;
     g_kernel_gemv_nv4_k4p = fn_gemv_nv4_k4p;
     g_kernel_gemv_nv4_k4q = fn_gemv_nv4_k4q;
@@ -5616,6 +5837,194 @@ int32_t bi_gemm_nvfp4_m(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t 
                      &i_rows, &i_cols, &ts};
     unsigned blocks = (unsigned) ((rows + 63) / 64);
     int rc = launch(g_kernel_gemm_wm, blocks, 1, 1, 1024, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// --- The tensor-tile TMA staging of PERFORMANCE.md 8.31: tensormap cache and split workspace ---
+#define BI_TM_MAX 512
+typedef int (* bi_fn_cutm)(void *, unsigned, unsigned, void *, const unsigned long long *,
+                           const unsigned long long *, const unsigned int *, const unsigned int *,
+                           unsigned, unsigned, unsigned, unsigned);
+static const char * const bi_tma_drv_names[] = {"libcuda.so.1", "libcuda.so", 0};
+static bi_fn_cutm g_cutm_encode = 0;
+static int64_t g_tm_key_addr[BI_TM_MAX];
+static int64_t g_tm_key_rows[BI_TM_MAX];
+static int64_t g_tm_key_cols[BI_TM_MAX];
+static int g_tm_count = 0;
+static unsigned char g_tm_host[BI_TM_MAX][128];
+static void * g_tm_dev = 0;
+static void * g_xh_ws = 0;
+static void * g_xl_ws = 0;
+static bi_size_t g_ws_bytes = 0;
+
+// Device address of the codes tensor's tensormap, encoded and uploaded on first sight. The map
+// binds the codes buffer's address, so the cache is keyed by (address, rows, cols); the weight
+// buffers are stable for the run, so only the first call per tensor pays the encode.
+static int32_t bi_tm_lookup(int64_t codes_addr, int64_t rows, int64_t cols, int64_t * tm_out) {
+    for (int i = 0; i < g_tm_count; ++i) {
+        if (g_tm_key_addr[i] == codes_addr && g_tm_key_rows[i] == rows
+            && g_tm_key_cols[i] == cols) {
+            *tm_out = (int64_t) (intptr_t) ((unsigned char *) g_tm_dev + (bi_size_t) i * 128);
+            return 0;
+        }
+    }
+    if (g_tm_count >= BI_TM_MAX) {
+        return BI_ERR_REGISTRY_FULL;
+    }
+    if (g_cutm_encode == 0) {
+        void * drv = bi_dlopen_first(bi_tma_drv_names);
+        g_cutm_encode = (bi_fn_cutm) dlsym(drv, "cuTensorMapEncodeTiled");
+        if (g_cutm_encode == 0) {
+            return BI_ERR_NO_NVRTC;
+        }
+    }
+    if (g_tm_dev == 0 && cudaMalloc(&g_tm_dev, (bi_size_t) BI_TM_MAX * 128) != 0) {
+        return BI_ERR_REGISTRY_FULL;
+    }
+    int i = g_tm_count;
+    unsigned long long dims[2] = { (unsigned long long) (cols / 2), (unsigned long long) rows };
+    unsigned long long strides[1] = { (unsigned long long) (cols / 2) };
+    unsigned int box[2] = { 128, 64 };
+    unsigned int estr[2] = { 1, 1 };
+    if (g_cutm_encode(g_tm_host[i], 0u, 2u, (void *) (intptr_t) codes_addr, dims, strides, box,
+                      estr, 0u, 3u, 2u, 0u) != 0) {
+        return BI_ERR_KERNEL_LOAD;
+    }
+    if (cudaMemcpyAsync((unsigned char *) g_tm_dev + (bi_size_t) i * 128, g_tm_host[i],
+                        128, 1, stream()) != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    g_tm_key_addr[i] = codes_addr;
+    g_tm_key_rows[i] = rows;
+    g_tm_key_cols[i] = cols;
+    g_tm_count = i + 1;
+    *tm_out = (int64_t) (intptr_t) ((unsigned char *) g_tm_dev + (bi_size_t) i * 128);
+    return 0;
+}
+
+// Eight positions through the tensor-tile TMA GEMM of 8.31: the buffers, arguments and
+// outputs of `bi_gemm_nvfp4_m`, with the staging on the bulk engine and the split pre-pass;
+// the tensormap is cached per codes buffer. The two shape knobs are accepted and ignored.
+int32_t bi_gemm_nvfp4_tma(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t d4, int64_t d5,
+                          int64_t d6, int64_t d7, int64_t codes, int64_t scales,
+                          int64_t x0, int64_t x1, int64_t x2, int64_t x3, int64_t x4, int64_t x5,
+                          int64_t x6, int64_t x7, int64_t rows, int64_t cols, int64_t ts_bits,
+                          int64_t rows_per, int64_t warps_in) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_codes = resolve(codes);
+    bi_slot * s_scales = resolve(scales);
+    bi_slot * s_d0 = resolve(d0);
+    bi_slot * s_d1 = resolve(d1);
+    bi_slot * s_d2 = resolve(d2);
+    bi_slot * s_d3 = resolve(d3);
+    bi_slot * s_d4 = resolve(d4);
+    bi_slot * s_d5 = resolve(d5);
+    bi_slot * s_d6 = resolve(d6);
+    bi_slot * s_d7 = resolve(d7);
+    bi_slot * s_x0 = resolve(x0);
+    bi_slot * s_x1 = resolve(x1);
+    bi_slot * s_x2 = resolve(x2);
+    bi_slot * s_x3 = resolve(x3);
+    bi_slot * s_x4 = resolve(x4);
+    bi_slot * s_x5 = resolve(x5);
+    bi_slot * s_x6 = resolve(x6);
+    bi_slot * s_x7 = resolve(x7);
+    if (s_codes == 0 || s_scales == 0 || s_d0 == 0 || s_d1 == 0 || s_d2 == 0 || s_d3 == 0
+        || s_d4 == 0 || s_d5 == 0 || s_d6 == 0 || s_d7 == 0
+        || s_x0 == 0 || s_x1 == 0 || s_x2 == 0 || s_x3 == 0
+        || s_x4 == 0 || s_x5 == 0 || s_x6 == 0 || s_x7 == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (rows <= 0 || cols <= 0 || cols % 16 != 0 || rows > 2147483647LL || cols > 2147483647LL) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t groups = cols / 16;
+    if (s_codes->bytes < (bi_size_t) (rows * (cols / 2)) ||
+        s_scales->bytes < (bi_size_t) (rows * groups)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_x0->bytes < (bi_size_t) (cols * 4) || s_x1->bytes < (bi_size_t) (cols * 4) ||
+        s_x2->bytes < (bi_size_t) (cols * 4) || s_x3->bytes < (bi_size_t) (cols * 4) ||
+        s_x4->bytes < (bi_size_t) (cols * 4) || s_x5->bytes < (bi_size_t) (cols * 4) ||
+        s_x6->bytes < (bi_size_t) (cols * 4) || s_x7->bytes < (bi_size_t) (cols * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_d0->bytes < (bi_size_t) (rows * 4) || s_d1->bytes < (bi_size_t) (rows * 4) ||
+        s_d2->bytes < (bi_size_t) (rows * 4) || s_d3->bytes < (bi_size_t) (rows * 4) ||
+        s_d4->bytes < (bi_size_t) (rows * 4) || s_d5->bytes < (bi_size_t) (rows * 4) ||
+        s_d6->bytes < (bi_size_t) (rows * 4) || s_d7->bytes < (bi_size_t) (rows * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int64_t codes_addr = s_codes->address;
+    int64_t scales_addr = s_scales->address;
+    int64_t xa0 = s_x0->address;
+    int64_t xa1 = s_x1->address;
+    int64_t xa2 = s_x2->address;
+    int64_t xa3 = s_x3->address;
+    int64_t xa4 = s_x4->address;
+    int64_t xa5 = s_x5->address;
+    int64_t xa6 = s_x6->address;
+    int64_t xa7 = s_x7->address;
+    int64_t ya0 = s_d0->address;
+    int64_t ya1 = s_d1->address;
+    int64_t ya2 = s_d2->address;
+    int64_t ya3 = s_d3->address;
+    int64_t ya4 = s_d4->address;
+    int64_t ya5 = s_d5->address;
+    int64_t ya6 = s_d6->address;
+    int64_t ya7 = s_d7->address;
+    (void) rows_per;
+    (void) warps_in;
+    int i_rows = (int) rows;
+    int i_cols = (int) cols;
+    float ts;
+    memcpy(&ts, &ts_bits, sizeof(float));
+    int64_t tm = 0;
+    int32_t tm_rc = bi_tm_lookup(codes_addr, rows, cols, &tm);
+    if (tm_rc != 0) {
+        return tm_rc;
+    }
+    int64_t nchunk = ((cols / 16) + 15) / 16;
+    bi_size_t ws = (bi_size_t) nchunk * 8 * 256 * 2;
+    if (g_ws_bytes < ws) {
+        if (g_xh_ws != 0) {
+            cudaFree(g_xh_ws);
+        }
+        if (g_xl_ws != 0) {
+            cudaFree(g_xl_ws);
+        }
+        g_xh_ws = 0;
+        g_xl_ws = 0;
+        g_ws_bytes = 0;
+        if (cudaMalloc(&g_xh_ws, ws) != 0 || cudaMalloc(&g_xl_ws, ws) != 0) {
+            return BI_ERR_REGISTRY_FULL;
+        }
+        g_ws_bytes = ws;
+    }
+    int64_t xh_addr = (int64_t) (intptr_t) g_xh_ws;
+    int64_t xl_addr = (int64_t) (intptr_t) g_xl_ws;
+    void * split_args[] = {&xa0, &xa1, &xa2, &xa3, &xa4, &xa5, &xa6, &xa7,
+                           &xh_addr, &xl_addr, &i_cols};
+    int rc = launch(g_kernel_x_split8, (unsigned) nchunk, 1, 1, 256, 1, 1, 0, (void *) stream(),
+                    split_args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    void * args[] = {&tm, &xh_addr, &xl_addr, &scales_addr,
+                     &ya0, &ya1, &ya2, &ya3, &ya4, &ya5, &ya6, &ya7,
+                     &i_rows, &i_cols, &ts};
+    unsigned blocks = (unsigned) ((rows + 63) / 64);
+    rc = launch(g_kernel_gemm_tma, blocks, 1, 1, 1024, 1, 1, 0, (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }
