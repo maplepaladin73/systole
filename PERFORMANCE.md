@@ -2696,6 +2696,43 @@ Provenance: measurement instruments ours; the tensor-core route and its projecti
 the design study's (DESIGN-STUDY.md section 4.1; FlashInfer GQA head-packing,
 FlashAttention online-softmax, Apache-2.0/MIT, technique level as credited there).
 
+### 8.48 Two negatives on the mma attention, and a methodological trap the probes set
+
+The 8.47 map said the mma kernel runs 797-826 us against a 317 us data floor, with three
+suspects: the per-tile Q shared reloads (128 a thread a tile), the 16-position tile with a
+barrier pair, and the per-fragment int8->f16 conversions. The standalone harness
+(`attn-mma/`, rebuilt at /tmp: `attn_bench3.cc` with the k16 diagnostics optional) took
+the first two apart, and both probes came back negative in the instructive way:
+
+| probe | change | us (85 groups) | verdict |
+|---|---|---|---|
+| m (shipped) | -- | 773-797 | baseline |
+| mA | Q A-fragments hoisted to 64 u32 registers | **4192** | 5.4x REGRESSION: the kernel already lives at the register edge (dreg[64] accumulators + fragments); the hoist spills to local memory |
+| mz | compute stripped, staging + both barriers kept | 1254 | *slower than the full kernel* |
+| mz1 | mz minus the loop-end barrier | 1236 | the second barrier costs ~18 us, not the 480 |
+
+The mz/mz1 pair is the trap: a stripped kernel cannot be slower than the full one unless
+the probe is measuring the compiler, not the kernel. The full body lets nvcc software-
+pipeline the staging loads across the barrier pair (the cells pointer is `const
+__restrict__`, so global pre-loads move freely); the tiny stripped body collapses that
+pipelining and exposes a ~6 us latency per tile that the real kernel never pays. The
+z-probe discipline that decomposed the GEMM cleanly (8.43, 8.46) does not transfer to a
+one-load-per-thread-per-tile loop with a barrier in it -- recorded so the next arc does
+not walk into it twice.
+
+What stands as evidence after the negatives: the shipped kernel's 773-797 us at 162-168
+GB/s, its wave quantization (8.47), one 256-thread block a SM with 8 warps of latency to
+hide, and the barrier pair per 16-position tile costing at most ~18 us (mz - mz1). The
+instruction-level suspects (Q reloads, cvt chains) are now known NOT to be the wall: the
+wall is latency at 8 warps per SM. So the next build is the decode-shape mma kernel
+(`m4`): four lanes a position each, where the Q residency collapses from 64 KB to ~2 KB
+(4 x 16 rows instead of 8 x 16), the shared budget drops to the tile, and the block
+count per SM rises -- occupancy is the lever the evidence points at, and the decode path
+(52 of the 73.8 ms step, 8.47) is the shape that pays for it.
+
+Provenance: probes and negatives ours; the pipelining insight is the compilers', the
+occupancy diagnosis follows the design study's analysis (DESIGN-STUDY.md section 4.1).
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
