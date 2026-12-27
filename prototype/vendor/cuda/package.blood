@@ -35,6 +35,7 @@ Package {
             "bi_copy_d2h_at",
             "bi_sgemm_at",
             "bi_copy_h2d_at_async",
+            "bi_copy_d2h_at_async",
             "bi_kernel_arch",
             "bi_compute_cap",
             "bi_kv_wave_groups",

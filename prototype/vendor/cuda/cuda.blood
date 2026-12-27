@@ -361,6 +361,9 @@ pub service Gpu {
     fn upload_at_async(buffer: Buffer, dst_elem: u64, x: [f32]) fails { Error }
     /// Downloads `elems` floats from `src` at `src_elem` into `dst` at `dst_elem`.
     fn download_at(mut dst: [f32], dst_elem: u64, src: Buffer, src_elem: u64, elems: u64) fails { Error }
+    /// Enqueues the download without waiting: `dst` must stay valid and a later wait (sync or a
+    /// blocking copy) must precede reading it.
+    fn download_at_async(mut dst: [f32], dst_elem: u64, src: Buffer, src_elem: u64, elems: u64) fails { Error }
     /// Row-major `c = a * b` over windows of three allocations, so one scratch serves many shapes.
     fn gemm_at(m: u64, n: u64, k: u64, a: Buffer, a_elem: u64, b: Buffer, b_elem: u64, c: Buffer, c_elem: u64) fails { Error }
     /// `0` when NVRTC produced the dequant kernel, else the negative failure code.
@@ -2285,6 +2288,17 @@ pub layer Live: Gpu needs { Sys } {
             fail Error.SizeMismatch { expected: src.bytes, actual: (src_elem + elems) * 4u64 }
         }
         let rc = Sys.bi_copy_d2h_at(mut dst, dst_elem.to_i64(), src.handle.to_i64(), src_elem.to_i64(), elems.to_i64())
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn download_at_async(mut dst: [f32], dst_elem: u64, src: Buffer, src_elem: u64, elems: u64) fails { Error } {
+        if (dst_elem + elems) > dst.len() {
+            fail Error.SizeMismatch { expected: dst_elem + elems, actual: dst.len() }
+        }
+        if (src_elem + elems) * 4u64 > src.bytes {
+            fail Error.SizeMismatch { expected: src.bytes, actual: (src_elem + elems) * 4u64 }
+        }
+        let rc = Sys.bi_copy_d2h_at_async(mut dst, dst_elem.to_i64(), src.handle.to_i64(), src_elem.to_i64(), elems.to_i64())
         fail_for(rc, Error.CopyFailed { code: rc })?
     }
 
