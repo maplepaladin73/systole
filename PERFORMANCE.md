@@ -2098,6 +2098,30 @@ registers, and porting it is the same recipe with four live M rows. The 4% is th
 step that is mostly attention and elementwise at this span; the kernel's own 13% (8.31) shows up
 diluted, as arithmetic says it should.
 
+### 8.33 The decode lanes follow: k4 on the bulk engine, 85.5 to 82.3 ms a step
+
+The decode step's four-lane GEMM `gemm_nvfp4_k4` staged through registers like the m kernel did;
+`bi_gemm_nvfp4_k4t` gives it the same tensor-tile staging without a second kernel. The TMA kernel
+gained a `live` parameter that masks the epilogue -- the m path passes 8, the k4 path passes 4 --
+and the k4 wrapper reuses the m path's tensormap cache, workspace and `x_split8` pre-pass (the
+four spare x slots alias lane 0, as the k4 wrapper always did; the dead M rows carry lane 0's data
+and `live` keeps them out of the stores). One kernel, two call shapes.
+
+Measured at 262144, clean card, same day: the four-lane decode step **82344 us -- 48.58 tokens a
+second aggregate -- against the register-staged k4's 85.2-85.58 ms and 46.74** (the recorded
+operating point; the same-day register-k4 run of the s5 phases sums 85.2 ms). The 3.2 ms saved is
+the arithmetic talking: 13% off the kernel (8.31) on a ~27 ms weight slice. The lane batch stays
+bit-identical where the gates check it: four lanes 7/7, s2 1/1, s4 1/1, s7g 1/1, s7j 1/1,
+s8 prefix 2/2, the server 19/19 (`engine-k4-port-gates.log` in
+`fourlane-s4-forward-evidence/gemm-tma/`, the step timing in `engine-k4-decode-step.log`).
+
+Both weight GEMMs now stage on the bulk engine: prefill 9385 us a position (8.32), decode
+82.3 ms a step (this section), from the 9.79 / 85.58 operating point the goal started at -- with
+parity gates unchanged throughout. What remains on the weight path is the dequant itself
+(byte-table lookups and `mul.f16x2` are now the dominant instruction stream), which is the
+probe-gated native NVFP4 `mma.sync` stage B, not a staging question; and the launch/elementwise
+slice that CUDA graphs attack next.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,

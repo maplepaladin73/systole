@@ -1,0 +1,24 @@
+0
+=== zz_s2_attn_split ===
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s4_fourlane_lanes ===
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s7g_attn ===
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s7j_bign ===
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s8_prefix ===
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
+=== glimmer_resident four lanes ===
+  phase 3: 21.059725 ms
+  phase 4: 1.093261 ms
+  and filling 262144 this way is 5.8386745 hours worst case, 2.9193373 with the average position at half the span
+  and filling 262144 this way is 0.67713714 hours worst case, 0.33856857 with the average position at half the span
+  batched phase 0: 31.651623 ms
+  batched phase 1: 0.79671 ms
+  batched phase 2: 23.674788 ms
+  batched phase 3: 17.165234 ms
+  batched phase 4: 0.722359 ms
+ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0
+=== glimmer_serve4 ===
+ok listed=0 picked=19 executed=19 passed=19 failed=0 skipped=0 refused=0
