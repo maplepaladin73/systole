@@ -2026,6 +2026,47 @@ variant of `gemm_nvfp4_k4` measured against the shipped kernel at the engine's o
 any engine change. Provenance: the staging pattern is Basalt's TMA use on sm_120 (MIT), the
 instruction set is NVIDIA's; nothing was ported, the probe is 30 lines of PTX written here.
 
+### 8.31 The weight GEMM on the bulk engine: tensor-tile staging beats the register pipeline, 317.6 -> 276.5 us
+
+8.30 opened TMA; this is what it buys. The bench-first variant `gemm_nvfp4_tma`
+(`fourlane-s4-forward-evidence/gemm-tma/`, same harness as 8.25) keeps the shipped kernel's
+tiles, tables, fragments and mma order untouched and replaces only the staging: one
+`cp.async.bulk.tensor.2d` copies the block's whole 64 x 128-byte codes tile per chunk
+(tensormap over the [rows, halfcols] UINT8 tensor, box {128,64}, SWIZZLE_128B), 16 one-dimensional
+512 B bulk copies stage the pre-split f16 activations, and the scales keep their per-thread raw
+byte path. Measured on the engine's own shape (8192 x 44928, 8 positions), three runs each:
+**276.5 us / 754 GB/s against the shipped register-staged kernel's 317.6 us / 656 GB/s -- 13%
+faster**, parity bit-identical (worst logit delta 0.0136108, the f16 hi/lo split rounding, exactly
+the baseline's own number).
+
+Three findings did the work, each measured before the kernel that relies on it:
+
+- **Small bulk copies are the trap.** A probe sweeping one-dimensional `cp.async.bulk` sizes
+  (constant 32 KB a fill) shows 128 B copies move data at ~292 GB/s while 512 B copies run at
+  ~4.2 TB/s (L2-resident source) -- the bulk engine charges a large fixed cost a copy. The first
+  TMA variant staged codes as 64 per-row 128 B copies a chunk and measured 313 GB/s, precisely the
+  128 B probe's number. The cure is the tile form: one tensor-map copy a chunk, not 64.
+- **The tile form carries its own tail handling.** A tile that overruns the tensor's inner
+  dimension (the K tail) zero-fills the out-of-bounds bytes and still charges the mbarrier the
+  full box byte count, verified by probe -- so `expect_tx` is one constant (16384) and the chunk
+  loop needs no tail case at all. `SWIZZLE_128B` is enum 3, and its placement is exactly
+  `byte = r*128 + (((c>>4) ^ (r&7)) << 4) + (c&15)`, probe-verified; since row&7 is the warp's g4,
+  the swizzle also restores the bank spreading the lost 144-B row padding provided, for free.
+- **One sync a chunk, not two.** With the fill tracked by hardware, the second per-chunk
+  `__syncthreads` (which existed to order the scale stores) could move into the copy window:
+  each iteration stores the NEXT chunk's scale bytes into the other ring slot, and the following
+  iteration's single sync orders them before the compute that reads them. That restructure alone
+  took the kernel from 617 GB/s (two-sync) to 754 GB/s.
+
+Not yet claimed: the engine still ships the register-staged kernel -- this is a bench result on the
+engine's own shape, and porting it means a tensormap encode in the shim (host side, once per load),
+the `x_split` pre-pass (3 us at this shape, timed in the log) and its 720 KB workspace. The
+remaining distance to the 1.69 TB/s ceiling is still issue-side: the codes dequant (byte-table
+lookups and `mul.f16x2`) is now the dominant instruction stream, which is the native-NVFP4 mma
+stage B of the roadmap, not a staging problem. A 3-slot ring (two chunks of lookahead) does not
+fit the 48 KB static-shared budget alongside the merge table and was not tried with dynamic
+shared opt-in.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
@@ -2235,4 +2276,23 @@ cd /tmp && ./nvrtc_dump mini_tma.cu tma.ptx
 g++ -O2 -o mini_tma mini_tma.cc -ldl
 ./mini_tma tma.ptx   # "TMA PROBE PASS: cp.async.bulk global->shared executed, 512/512 bytes correct"
 ```
+
+### The tensor-tile TMA weight GEMM (8.31)
+
+Sources, drivers and the run log live in `fourlane-s4-forward-evidence/gemm-tma/`; on the dev box:
+
+```sh
+cd /tmp && cat w_head.cu w_gemm.cu w_tma3.cu > w3full.cu && ./nvrtc_dump w3full.cu w3.ptx
+g++ -O2 -o bench_tma3 bench_tma3.cc -ldl
+./bench_tma3 w3.ptx   # parity vs gemm_ref + timing: 276.5 us / 754 GB/s vs baseline 317.6 / 656
+# the probes it rests on:
+./nvrtc_dump tma2d.cu t2.ptx && g++ -O2 -o bench2d bench2d.cc -ldl && ./bench2d t2.ptx
+g++ -O2 -o bench2dsw bench2dsw.cc -ldl && ./bench2dsw t2.ptx 3   # swizzle-128B placement formula
+./nvrtc_dump tma_copy.cu tc.ptx && g++ -O2 -o bench_copy bench_copy.cc -ldl && ./bench_copy tc.ptx
+```
+
+The baseline it is measured against is the restored `bench_w` (WG_RPB 64; a rejected RPB-48
+experiment had left the /tmp copy of the bench broken at 340 GB/s with failing parity -- the
+shipped kernel in `vendor/cuda/shim.c` was never wrong).
+
 
