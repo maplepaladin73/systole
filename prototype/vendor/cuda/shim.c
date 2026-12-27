@@ -1046,6 +1046,51 @@ static const char * BI_KERNEL_SRC =
     "// One block a (position group, KV head). Warp `w` owns query head `kvh * 16 + w`, keeps its own\n"
     "// running state, and writes one partial: the running max, the denominator, and the 128 sums of\n"
     "// value cells weighted by their exponentials.\n"
+    "// The four lanes' KV writes as one launch (8.52): the same 128-thread body as `kv_put`, a\n"
+    "// block a lane, positions still host arguments. Bit-identical to the four separate calls\n"
+    "// because nothing inside a block moves: the lane selects its cells, scales and kv buffer,\n"
+    "// and the arithmetic is `kv_put`'s own.\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void kv_put_l4(\n"
+    "    signed char * __restrict__ cells0, signed char * __restrict__ cells1,\n"
+    "    signed char * __restrict__ cells2, signed char * __restrict__ cells3,\n"
+    "    float * __restrict__ scales0, float * __restrict__ scales1,\n"
+    "    float * __restrict__ scales2, float * __restrict__ scales3,\n"
+    "    const float * __restrict__ kv0, const float * __restrict__ kv1,\n"
+    "    const float * __restrict__ kv2, const float * __restrict__ kv3,\n"
+    "    long long p0, long long p1, long long p2, long long p3, long long cap) {\n"
+    "  if (blockDim.x != 128) return;\n"
+    "  const int lane = blockIdx.x;\n"
+    "  signed char * cells = (lane == 0) ? cells0 : (lane == 1) ? cells1\n"
+    "                : (lane == 2) ? cells2 : cells3;\n"
+    "  float * scales = (lane == 0) ? scales0 : (lane == 1) ? scales1\n"
+    "              : (lane == 2) ? scales2 : scales3;\n"
+    "  const float * kv = (lane == 0) ? kv0 : (lane == 1) ? kv1\n"
+    "              : (lane == 2) ? kv2 : kv3;\n"
+    "  const long long pos = (lane == 0) ? p0 : (lane == 1) ? p1\n"
+    "              : (lane == 2) ? p2 : p3;\n"
+    "  __shared__ float tile[512];\n"
+    "  __shared__ float red[4];\n"
+    "  const int t = threadIdx.x;\n"
+    "  const long long slot = pos % cap;\n"
+    "  for (int i = t; i < 512; i += blockDim.x) tile[i] = kv[i];\n"
+    "  __syncthreads();\n"
+    "  for (int g = 0; g < 4; ++g) {\n"
+    "    const float v = tile[g * KVC_DIM + t];\n"
+    "    float m = fabsf(v);\n"
+    "    for (int off = 16; off > 0; off >>= 1) m = kv_nan_max(m, __shfl_xor_sync(0xffffffffu, m, off));\n"
+    "    if ((t & 31) == 0) red[t >> 5] = m;\n"
+    "    __syncthreads();\n"
+    "    m = kv_nan_max(kv_nan_max(red[0], red[1]), kv_nan_max(red[2], red[3]));\n"
+    "    const float s = m / 127.0f;\n"
+    "    if (t == 0) scales[slot * 4 + g] = s;\n"
+    "    float q = (m > 0.0f) ? (v * 127.0f / m) : 0.0f;\n"
+    "    q = (q >= 0.0f) ? floorf(q + 0.5f) : ceilf(q - 0.5f);\n"
+    "    q = fminf(fmaxf(q, -127.0f), 127.0f);\n"
+    "    cells[slot * 512 + g * KVC_DIM + t] = (signed char)(int) q;\n"
+    "    __syncthreads();\n"
+    "  }\n"
+    "}\n"
+    "\n"
     "extern \"C\" __global__ __launch_bounds__(512) void kv_attn_partial(\n"
     "    const signed char * __restrict__ cells,\n"
     "                                           const float * __restrict__ scales,\n"
@@ -2952,6 +2997,7 @@ static void * g_kernel_gemv = 0;
 static void * g_kernel_gemv_nv4 = 0;
 static void * g_kernel_read = 0;
 static void * g_kernel_kv_put = 0;
+static void * g_kernel_kv_put_l4 = 0;
 static void * g_kernel_kv_partial = 0;
 static void * g_kernel_kv_partial_f = 0;
 static void * g_kernel_kv_partial_m = 0;
@@ -4764,6 +4810,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_gemv_nv4 = 0;
     void * fn_read = 0;
     void * fn_kv_put = 0;
+    void * fn_kv_put_l4 = 0;
     void * fn_kv_partial = 0;
     void * fn_kv_partial_f = 0;
     void * fn_kv_partial_m = 0;
@@ -4815,7 +4862,8 @@ static int32_t bi_kernels_init(void) {
     void * fn_gemv_nv4_r8 = 0;
     if (cu_fn(&fn, mod, "dequant_q8_0") != 0 || cu_fn(&fn_gemv, mod, "gemv_q8_0") != 0
         || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0 || cu_fn(&fn_read, mod, "read_bench") != 0
-        || cu_fn(&fn_kv_put, mod, "kv_put") != 0 || cu_fn(&fn_kv_partial, mod, "kv_attn_partial") != 0
+        || cu_fn(&fn_kv_put, mod, "kv_put") != 0
+        || cu_fn(&fn_kv_put_l4, mod, "kv_put_l4") != 0 || cu_fn(&fn_kv_partial, mod, "kv_attn_partial") != 0
         || cu_fn(&fn_kv_partial_f, mod, "kv_attn_partial_f") != 0
         || cu_fn(&fn_kv_partial_m, mod, "kv_attn_partial_m") != 0
         || cu_fn(&fn_kv_combine, mod, "kv_attn_combine") != 0
@@ -4868,6 +4916,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_gemv_nv4 = fn_gemv_nv4;
     g_kernel_read = fn_read;
     g_kernel_kv_put = fn_kv_put;
+    g_kernel_kv_put_l4 = fn_kv_put_l4;
     g_kernel_kv_partial = fn_kv_partial;
     g_kernel_kv_partial_f = fn_kv_partial_f;
     g_kernel_kv_partial_m = fn_kv_partial_m;
@@ -5765,6 +5814,66 @@ int32_t bi_kv_put(int64_t cells, int64_t scales, int64_t kv, int64_t pos, int64_
     int64_t kv_addr = s_kv->address;
     void * args[] = {&cells_addr, &scales_addr, &kv_addr, &pos, &cap};
     int rc = launch(g_kernel_kv_put, 1, 1, 1, 128, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+
+// The four lanes' KV writes as one launch (8.52): `kv_put`'s body a block a lane. The
+// checks are the four calls' own, unchanged, so a refusal names the same condition it
+// always did.
+int32_t bi_kv_put_l4(int64_t cells0, int64_t cells1, int64_t cells2, int64_t cells3,
+                     int64_t scales0, int64_t scales1, int64_t scales2, int64_t scales3,
+                     int64_t kv0, int64_t kv1, int64_t kv2, int64_t kv3,
+                     int64_t p0, int64_t p1, int64_t p2, int64_t p3, int64_t cap) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    int64_t cells[4] = {cells0, cells1, cells2, cells3};
+    int64_t scales[4] = {scales0, scales1, scales2, scales3};
+    int64_t kvs[4] = {kv0, kv1, kv2, kv3};
+    int64_t ps[4] = {p0, p1, p2, p3};
+    if (cap <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    for (int b = 0; b < 4; b++) {
+        bi_slot * s_cells = resolve(cells[b]);
+        bi_slot * s_scales = resolve(scales[b]);
+        bi_slot * s_kv = resolve(kvs[b]);
+        if (s_cells == 0 || s_scales == 0 || s_kv == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+        if (ps[b] < 0) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        if ((bi_size_t) s_kv->bytes < (bi_size_t) (512 * 4)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * 512) ||
+            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * 16)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int64_t c_addr[4];
+    int64_t s_addr[4];
+    int64_t k_addr[4];
+    for (int b = 0; b < 4; b++) {
+        c_addr[b] = resolve(cells[b])->address;
+        s_addr[b] = resolve(scales[b])->address;
+        k_addr[b] = resolve(kvs[b])->address;
+    }
+    void * pargs[] = {&c_addr[0], &c_addr[1], &c_addr[2], &c_addr[3],
+                      &s_addr[0], &s_addr[1], &s_addr[2], &s_addr[3],
+                      &k_addr[0], &k_addr[1], &k_addr[2], &k_addr[3],
+                      &ps[0], &ps[1], &ps[2], &ps[3], &cap};
+    int rc = launch(g_kernel_kv_put_l4, 4, 1, 1, 128, 1, 1, 0, (void *) stream(), pargs, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }

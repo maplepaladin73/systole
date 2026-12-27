@@ -1299,10 +1299,9 @@ pub fn layer_res4(
         r2.sin, r3.sin, HEAD_DIM, N_HEAD, N_HEAD_KV, rope, RMS_EPS)?
     cuda.Gpu.res_copy4(r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf, KV_ROWS, r0.qg, r1.qg, r2.qg, r3.qg,
         2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
-    kv_put_dev(k0, 0u64, l, pos0, r0.kvbuf)?
-    kv_put_dev(k1, 1u64, l, pos1, r1.kvbuf)?
-    kv_put_dev(k2, 2u64, l, pos2, r2.kvbuf)?
-    kv_put_dev(k3, 3u64, l, pos3, r3.kvbuf)?
+    // The four lanes' writes as one launch (8.52): 68 launches a step instead of 272,
+    // bit-identical to the four calls it replaces.
+    kv_put_dev4(k0, l, pos0, pos1, pos2, pos3, r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf)?
     // The four lanes' attention through `kv_attend_dev4`, which batches the four launches into one
     // pair wherever a lane's own launch would leave the wave underfilled -- the windowed ring runs
     // 3.31x that way, bit-identically (s7g) -- and keeps the serial form at spans whose group count

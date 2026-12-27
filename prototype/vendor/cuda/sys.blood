@@ -91,6 +91,13 @@ pub extern service Sys {
     /// A device-to-device copy, ordered on the kernel stream.
     priv fn bi_copy(dst: i64, src: i64, bytes: i64) -> i32 = "bi_copy"
 
+    /// The four lanes' KV writes as one launch (8.52).
+    priv fn bi_kv_put_l4(cells0: i64, cells1: i64, cells2: i64, cells3: i64,
+                         scales0: i64, scales1: i64, scales2: i64, scales3: i64,
+                         kv0: i64, kv1: i64, kv2: i64, kv3: i64,
+                         p0: i64, p1: i64, p2: i64, p3: i64,
+                         cap: i64) -> i32 = "bi_kv_put_l4"
+
     /// Host nanoseconds inside cuLaunchKernel since the last read (BI_LAUNCH_TIME=1; resets).
     priv fn bi_launch_ns() -> i64 = "bi_launch_ns"
 
