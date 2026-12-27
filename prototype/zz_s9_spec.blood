@@ -1,0 +1,353 @@
+/// Speculative decoding gates (8.37).
+///
+/// Three layers, each pinning one way the feature could be wrong:
+///
+///   * the drafter and the acceptance walk without the model: an n-gram draft continues the
+///     history it is given, stops when the history offers nothing, and acceptance keeps
+///     exactly the prefix the verify logits' argmax agrees with;
+///   * the schedule with an enabled drafter against the same schedule with the drafter
+///     disabled (`spec_k = 1`): token for token, every lane answers what it answers with
+///     nothing speculated. Both arms run the same verify-chunk-plus-step machinery, so this is
+///     the exact losslessness property available here -- the acceptance, the position
+///     bookkeeping, the logits handoff and the park replays are all in the comparison. Against
+///     the eager k4-step schedule the two weight-pass shapes agree only to the parity gates
+///     (0.28 logits, argmax flips possible), so that comparison is reported, not asserted;
+///   * a repeated-token lane, where the drafter has real material: the verify chunks accept
+///     multi-token prefixes, and the mechanical invariants (length, final position) hold while
+///     acceptance and wall-clock are the measurement.
+namespace glimmer
+
+/// A logits row of `n` values with its maximum at `at`, everything else zero.
+priv fn spec_logits(n: u64, at: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        if i == at {
+            v.push(1.0f32)
+        } else {
+            v.push(0.0f32)
+        }
+    }
+    v
+}
+
+/// A verify matrix of `want.len()` rows by 8, row `r` carrying its argmax at `want[r]`.
+priv fn spec_rows(want: [u64]) -> Vec<f32> {
+    let vocab = 8u64
+    let v: Vec<f32> = Vec.with_capacity(want.len() * vocab)
+    for r in 0..want.len() {
+        for i in 0..vocab {
+            if i == want[r] {
+                v.push(1.0f32)
+            } else {
+                v.push(0.0f32)
+            }
+        }
+    }
+    v
+}
+
+test "the n-gram drafter and the acceptance walk, without the model" {
+    // A repeating history, and a greedy token that continues the repetition: the drafter must
+    // walk the cycle (the most recent (10,11,12) match, then (10,11), and so on) out to the
+    // draft cap.
+    let ctx: Vec<u32> = Vec.with_capacity(11u64)
+    for t in [10u32, 11u32, 12u32, 13u32, 10u32, 11u32, 12u32, 13u32, 10u32, 11u32, 12u32] {
+        ctx.push(t)
+    }
+    let draft = spec_draft(ctx.view_of(), spec_logits(16u64, 10u64).view_of(), 8u64)
+    assert draft.len() == 8u64
+    assert draft[0u64] == 10u32
+    assert draft[1u64] == 11u32
+    assert draft[2u64] == 12u32
+    assert draft[3u64] == 13u32
+    assert draft[4u64] == 10u32
+    assert draft[5u64] == 11u32
+    assert draft[6u64] == 12u32
+    assert draft[7u64] == 13u32
+
+    // A greedy token the history has never seen: nothing matches at any length, so the draft is
+    // the greedy token alone -- one position that verifies but cannot beat a step.
+    let lone: Vec<u32> = Vec.with_capacity(3u64)
+    for t in [5u32, 5u32, 7u32] {
+        lone.push(t)
+    }
+    let short = spec_draft(lone.view_of(), spec_logits(16u64, 9u64).view_of(), 8u64)
+    assert short.len() == 1u64
+    assert short[0u64] == 9u32
+
+    // Acceptance: draft [2,5,1] against rows predicting 5 then 1 keeps all three; the same
+    // draft against a row that predicts 7 keeps only the greedy token; a short matrix refuses.
+    let all: Vec<u32> = Vec.with_capacity(3u64)
+    for t in [2u32, 5u32, 1u32] {
+        all.push(t)
+    }
+    assert spec_accept(all.view_of(), spec_rows([5u64, 1u64, 0u64]).view_of(), 8u64) == 3u64
+    assert spec_accept(all.view_of(), spec_rows([7u64, 1u64, 0u64]).view_of(), 8u64) == 1u64
+    let two: Vec<f32> = Vec.with_capacity(16u64)
+    for i in 0..16u64 {
+        two.push(0.0f32)
+    }
+    assert spec_accept(all.view_of(), two.view_of(), 8u64) == 0u64
+    let one: Vec<u32> = Vec.with_capacity(1u64)
+    one.push(4u32)
+    assert spec_accept(one.view_of(), spec_rows([0u64]).view_of(), 8u64) == 1u64
+}
+
+test "a speculative schedule answers the same schedule with nothing speculated" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        // Four prompts with repetition inside them, six greedy tokens each: the repetition
+        // gives the drafter material, the want is short enough that exact greedy agreement is a
+        // gate the engine's own parity already respects.
+        let p0: [u32; 16] = [5u32, 6u32, 7u32, 8u32, 5u32, 6u32, 7u32, 8u32, 5u32, 6u32, 7u32,
+            8u32, 2912u32, 523u32, 1897u32, 5310u32]
+        let p1: [u32; 13] = [11u32, 12u32, 13u32, 11u32, 12u32, 13u32, 11u32, 12u32, 13u32,
+            279u32, 6212u32, 411u32, 1584u32]
+        let p2: [u32; 9] = [21u32, 22u32, 21u32, 22u32, 21u32, 22u32, 3194u32, 279u32, 1851u32]
+        let p3: [u32; 11] = [31u32, 32u32, 33u32, 34u32, 31u32, 32u32, 33u32, 34u32, 994u32,
+            323u32, 11698u32]
+        let want = 6u64
+
+        // The eager arm: the schedule as it ships, speculation off.
+        let kv0a = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1a = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let eager: Vec<Slot> = Vec.with_capacity(4u64)
+        eager.push(slot_open(p0, want, 0.0f32, 1u64))
+        eager.push(slot_open(p1, want, 0.0f32, 1u64))
+        eager.push(slot_open(p2, want, 0.0f32, 1u64))
+        eager.push(slot_open(p3, want, 0.0f32, 1u64))
+        let pace_a = pace_new()
+        let iters_a = 0u64
+        let t_a = std.sys.Clock.now()
+        while !all_done(eager.view_of()) && iters_a < 400u64 {
+            let stepped = batch_step_duty(dev, p, g, kv0a, kv1a, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
+            eager = stepped.slots
+            pace_a = stepped.pace
+            iters_a = iters_a + 1u64
+        }
+        let ms_a = (std.sys.Clock.now() - t_a).to_f32() / 1.0e6f32
+
+        // The drafter-disabled arm: verify chunks that propose the greedy token alone. This is
+        // the reference the enabled drafter must match exactly -- same machinery, nothing
+        // speculated.
+        let kv0c = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1c = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let plain: Vec<Slot> = Vec.with_capacity(4u64)
+        plain.push(slot_open(p0, want, 0.0f32, 1u64))
+        plain.push(slot_open(p1, want, 0.0f32, 1u64))
+        plain.push(slot_open(p2, want, 0.0f32, 1u64))
+        plain.push(slot_open(p3, want, 0.0f32, 1u64))
+        let pace_c = pace_new()
+        let iters_c = 0u64
+        let t_c = std.sys.Clock.now()
+        while !all_done(plain.view_of()) && iters_c < 400u64 {
+            let stepped = batch_step_duty(dev, p, g, kv0c, kv1c, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_c, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move plain, true, 1u64) catch { failure => { p.close()?; fail failure } }
+            plain = stepped.slots
+            pace_c = stepped.pace
+            iters_c = iters_c + 1u64
+        }
+        let ms_c = (std.sys.Clock.now() - t_c).to_f32() / 1.0e6f32
+
+        // The speculative arm: the n-gram drafter at full width.
+        let kv0b = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1b = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let spec: Vec<Slot> = Vec.with_capacity(4u64)
+        spec.push(slot_open(p0, want, 0.0f32, 1u64))
+        spec.push(slot_open(p1, want, 0.0f32, 1u64))
+        spec.push(slot_open(p2, want, 0.0f32, 1u64))
+        spec.push(slot_open(p3, want, 0.0f32, 1u64))
+        let pace_b = pace_new()
+        let iters_b = 0u64
+        let t_b = std.sys.Clock.now()
+        while !all_done(spec.view_of()) && iters_b < 400u64 {
+            let stepped = batch_step_duty(dev, p, g, kv0b, kv1b, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move spec, true, 8u64) catch { failure => { p.close()?; fail failure } }
+            spec = stepped.slots
+            pace_b = stepped.pace
+            iters_b = iters_b + 1u64
+        }
+        let ms_b = (std.sys.Clock.now() - t_b).to_f32() / 1.0e6f32
+
+        // The eager comparison is parity, not exactness: the verify chunk is the m-shaped
+        // weight pass and the eager step the k4-shaped one, and the two agree to the gates
+        // (0.28 logits) with argmax flips possible, so it is reported where the two arms
+        // first differ. The load-bearing gate is the drafter-disabled arm: exact, token for
+        // token, because both arms run the identical verify-plus-step machinery and the drafter
+        // only changes what is proposed, never what is accepted without the rows' agreement.
+        let agree = 0u64
+        for i in 0..4u64 {
+            for j in 0..want {
+                if spec[i].out[j] == eager[i].out[j] {
+                    agree = agree + 1u64
+                }
+            }
+        }
+        std.sys.Stdio.write_out("  eager: ${iters_a} iterations, ${ms_a} ms\n") catch { _ => () }
+        std.sys.Stdio.write_out("  drafter off: ${iters_c} iterations, ${ms_c} ms, ${pace_c.spec_runs} verifies, ${pace_c.spec_toks} tokens\n") catch { _ => () }
+        std.sys.Stdio.write_out("  drafter on: ${iters_b} iterations, ${ms_b} ms, ${pace_b.spec_runs} verifies, ${pace_b.spec_toks} tokens from drafts\n") catch { _ => () }
+        if pace_b.spec_runs > 0u64 {
+            let per = pace_b.spec_toks.to_f32() / pace_b.spec_runs.to_f32()
+            std.sys.Stdio.write_out("  acceptance: ${per} tokens a verify against drafts of up to 8; eager agreement ${agree} of ${want * 4u64}\n") catch { _ => () }
+        }
+        for i in 0..4u64 {
+            assert spec[i].out.len() == want
+            assert plain[i].out.len() == want
+            for j in 0..want {
+                assert spec[i].out[j] == plain[i].out[j]
+            }
+        }
+        assert iters_a > 0u64
+        assert iters_c > 0u64
+        assert iters_b > 0u64
+
+        p.close()?
+    }
+}
+
+test "a repeated-token lane drafts, verifies and lands where it started" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        // One lane, a prompt of one token sixteen times, eight greedy tokens wanted: the most
+        // repetition a drafter can be offered. The three empty lanes park through every
+        // iteration, which the schedule already supports.
+        let pr: [u32; 16] = [0u32; 16]
+        for i in 0..16u64 {
+            pr[i] = 279u32
+        }
+        let want = 8u64
+
+        let kv0a = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1a = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let eager: Vec<Slot> = Vec.with_capacity(4u64)
+        eager.push(slot_open(pr, want, 0.0f32, 1u64))
+        eager.push(slot_empty())
+        eager.push(slot_empty())
+        eager.push(slot_empty())
+        let pace_a = pace_new()
+        let iters_a = 0u64
+        let t_a = std.sys.Clock.now()
+        while !all_done(eager.view_of()) && iters_a < 400u64 {
+            let stepped = batch_step_duty(dev, p, g, kv0a, kv1a, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
+            eager = stepped.slots
+            pace_a = stepped.pace
+            iters_a = iters_a + 1u64
+        }
+        let ms_a = (std.sys.Clock.now() - t_a).to_f32() / 1.0e6f32
+
+        let kv0b = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1b = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let spec: Vec<Slot> = Vec.with_capacity(4u64)
+        spec.push(slot_open(pr, want, 0.0f32, 1u64))
+        spec.push(slot_empty())
+        spec.push(slot_empty())
+        spec.push(slot_empty())
+        let pace_b = pace_new()
+        let iters_b = 0u64
+        let t_b = std.sys.Clock.now()
+        while !all_done(spec.view_of()) && iters_b < 400u64 {
+            let stepped = batch_step_duty(dev, p, g, kv0b, kv1b, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move spec, true, 8u64) catch { failure => { p.close()?; fail failure } }
+            spec = stepped.slots
+            pace_b = stepped.pace
+            iters_b = iters_b + 1u64
+        }
+        let ms_b = (std.sys.Clock.now() - t_b).to_f32() / 1.0e6f32
+
+        let agree = 0u64
+        for j in 0..want {
+            if spec[0u64].out[j] == eager[0u64].out[j] {
+                agree = agree + 1u64
+            }
+        }
+        let per = if pace_b.spec_runs > 0u64 {
+            pace_b.spec_toks.to_f32() / pace_b.spec_runs.to_f32()
+        } else {
+            0.0f32
+        }
+        std.sys.Stdio.write_out("  eager: ${iters_a} iterations, ${ms_a} ms; spec: ${iters_b} iterations, ${ms_b} ms, ${pace_b.spec_runs} verifies, ${pace_b.spec_toks} from drafts, ${per} a verify, eager agreement ${agree} of ${want}\n") catch { _ => () }
+
+        // Mechanical invariants: the lane generated exactly what was asked and its position
+        // is the prompt plus the reply, which is the whole claim the acceptance bookkeeping
+        // makes. The eager token agreement is parity-level and reported, not gated.
+        assert spec[0u64].out.len() == want
+        assert spec[0u64].pos == 16u64 + want
+        assert pace_b.spec_runs > 0u64
+        assert pace_b.spec_toks >= pace_b.spec_runs
+
+        p.close()?
+    }
+}

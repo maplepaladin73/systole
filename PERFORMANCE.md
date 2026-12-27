@@ -2216,6 +2216,58 @@ millisecond; the next real slice is the weight path's dequant instruction stream
 whole step across verified tokens. Provenance unchanged: FlashInfer's plan-and-run grid shape
 (Apache-2.0) at elementwise scale, per 8.34's repricing.
 
+### 8.37 N-gram speculative decoding, the greedy first cut: draft from the lane's own history, verify in the chunk's weight pass
+
+The technique is llama.cpp's n-gram speculative family (MIT, `docs/speculative.md`): no draft model
+exists for this checkpoint, so the drafter is the lane's own context. `spec_draft` proposes the
+greedy token first (free, from the lane's stored logits -- the token the eager step would emit
+anyway) and continues it by n-gram match, lengths 3 then 2 then 1, most recent occurrence first,
+inside a 65536-token scan window. The verify is the eight-position prefill chunk -- one weight pass
+for all eight positions -- with `head_all` returning every position's logits, and `spec_accept`
+keeps the longest prefix the rows' own argmax agrees with. `batch_step_duty` gained a `spec`
+flag (default off, so every existing caller is unchanged) that lets a greedy, penalty-free
+decoding lane take the chunk slot as a verify; `spec_k` caps the draft, and `spec_k = 1` is the
+drafter disabled -- the same schedule with nothing speculated, which is the reference an enabled
+drafter is gated against. The bookkeeping stays inside the slot's own shape: the accepted prefix
+advances the lane's position, row `take - 1` becomes its stored logits (its argmax is the
+correction a rejected draft leaves), and the step that follows writes that correction at the
+position it belongs to. Sampling requests and requests with repetition penalties are not
+speculated: the draft must reproduce exactly the token the lane's own sampler would emit, which
+the seeded draw does not pin -- lossless rejection sampling is a later, separate piece.
+
+One find mattered more than the mechanism: the chunk's eight rows share one batched activation
+quantisation, so every row's logits carry a little noise from the other rows' values -- the same
+cross-batch parity class that makes a chunk's logits depend on its boundary (s6's 0.1306) and
+that the engine's gates already price. The verify's pad rows sit in that batch: padding with the
+last drafted token flipped a near-tied argmax (the gate workload's model cycles its own prompt
+pattern, so the cycle's tokens are near ties), while padding with the greedy token -- a real
+token the model chose, and exactly the drafter-disabled reference's pads -- held every comparison
+exact. The pads are therefore the greedy token, and the reason is in the comment at the call.
+
+Gates (`zz_s9_spec.blood`, logs in `fourlane-s4-forward-evidence/spec-decode-gates.log` and
+`spec-decode-measure.log`): the drafter-on arm answers the drafter-off arm token for token, and
+both matched the eager schedule exactly on these workloads -- 24 of 24 and 8 of 8, the
+cross-weight-pass comparison holding at greedy on this material. The unit tests pin the drafter's
+walk and the acceptance's prefix rule without the model. The regression set is unchanged: s2
+1/1, s4 1/1, s7g 1/1, s7j 1/1, s8 2/2, four lanes 7/7, the server 19/19.
+
+The measurement, honestly: at this workload's acceptance -- 1.11 tokens a verify on the
+patterned prompts, 1.0 on the repeated-token lane -- the verify chunk costs about what it
+returns. Drafter on: 13 iterations, 1094.8 ms for 24 tokens against the eager schedule's 15
+iterations, 762.0 ms; the repeated-token lane 12 iterations against 16 at wall parity. At these
+costs the break-even is roughly four accepted tokens a verify, which repetitive agent traffic is
+the case for and synthetic token soup is not. The flag is off by default; the server-side
+per-request opt-in and the acceptance a real workload offers are the next piece of this thread.
+
+A gate finding from the same day, recorded not fixed: `zz_s7_lane_engine`'s exact-equality test
+is red at the goal's own baseline. A bisect across every engine commit of this branch
+(`s7-gate-bisect.log`) shows the identical failure at a474c753 -- lane 1 agrees 2 of 3, worst
+final logit difference 3.89 -- so it predates everything this branch did: a cross-batch
+near-tie argmax flip of the same parity class, compounding over a generation exactly as
+speculative decoding's first draft of this section feared. Its gate needs its own decision --
+a reference that shares the chunk boundaries, or a parity bound -- and that is a separate
+change from this one.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
@@ -2247,6 +2299,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | one read of the codes serving four sequences, with the small operand resident in registers and the big one streamed | vLLM's Marlin split-k row blocks and SGLang's w8a8 Triton tiles are the same idea; llama.cpp's `mul_mat_q` publishes a warp-tiled variant of it |
 | rejoining a row's group windows through shared memory in fixed warp order rather than with atomics | the deterministic split-k join in vLLM's Marlin and in Triton's split-k reduction kernels |
 | fused residual, norm, gate and LoRA launches grouped per layer | the launch-grouping practice in llama.cpp's CUDA graph work and vLLM's CUDA-graph capture, applied by hand here because the loop shape is fixed |
+| n-gram drafting from the request's own history, verified against the target in one batched pass, greedy acceptance keeping the argmax-agreed prefix | llama.cpp's n-gram speculative family (MIT, `docs/speculative.md`); the draft-verify-accept shape is speculative decoding itself (Leviathan et al., arXiv:2211.17192; Chen et al., arXiv:2302.01318). **Implemented** in `glimmer_spec.blood` and `batch_step_duty`'s `spec` flag, 8.37 |
 | per-request lane state, chunked prefill, a batch that is never padded with fake work | Orca (Yu et al., 2022) and vLLM's PagedAttention (Kwon et al., 2023) for continuous batching; vLLM's **chunked prefill** (Apache-2.0, `vllm/v1/core/sched/scheduler.py`) and SGLang (Zheng et al., 2024) for slicing one prompt between decode steps — **implemented** in `glimmer_lanes.blood`, §8.7. The reconciliation to a forward that has no inactive lane (an idempotent replay of a lane's last position) is ours. Prefix reuse and preemption remain **planned, not implemented** |
 | the bar to beat, and an oracle for a fixed prompt | `basalt`'s published journal and its served logits, used as a measurement (see `PROVENANCE.md`) |
 
