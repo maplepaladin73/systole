@@ -54,6 +54,11 @@ pub struct Res {
     pub rope_pos: u64
     pub rope_set: bool
     pub ready: bool
+    /// Host-side rope tables for the position currently on the card. An async upload's source must stay
+    /// valid until the stream consumes it, so the table cannot be a block-local `RopeTab` (8.64 left it
+    /// that way while the copy was synchronous). Filled by `rope_upload`, read only to keep alive.
+    pub rope_cos_h: [f32; 64]
+    pub rope_sin_h: [f32; 64]
 }
 
 pub fn res_new() -> Res needs { cuda.Gpu } fails { cuda.Error } {
@@ -83,6 +88,8 @@ resid: cuda.Gpu.alloc(EMBED * 4u64)?,
         rope_pos: 0u64,
         rope_set: false,
         ready: true,
+        rope_cos_h: [0.0f32; 64],
+        rope_sin_h: [0.0f32; 64],
     }
 }
 
@@ -229,6 +236,22 @@ fn lora_add_l4(
         p.b_dev, p.rank, p.out, yoff, LOOP_LORA_SCALE)?
 }
 
+/// Refresh a position's rotation table **on the stream** (8.68): compute the cos/sin pair into the
+/// `Res`'s host keepalive buffers and enqueue the two uploads without draining.
+///
+/// The table has to outlive the copy. `rope_table` returns a block-local `RopeTab` whose `Vec`s are
+/// freed where the block ends, which was harmless while `cuda.Gpu.upload` synchronized; an async copy
+/// reads the source later, so the table lives in the `Res` until the next refresh.
+fn rope_upload(mut r: Res, pos: u64) -> () needs { cuda.Gpu, libm.Math } fails { cuda.Error } {
+    let tab = rope_table(HEAD_DIM, ROPE_BASE, pos)
+    for i in 0..HEAD_DIM / 2u64 {
+        r.rope_cos_h[i] = tab.cos[i]
+        r.rope_sin_h[i] = tab.sin[i]
+    }
+    cuda.Gpu.upload_at_async(r.cos, 0u64, r.rope_cos_h[0u64..HEAD_DIM / 2u64])?
+    cuda.Gpu.upload_at_async(r.sin, 0u64, r.rope_sin_h[0u64..HEAD_DIM / 2u64])?
+}
+
 /// One layer, start to finish, on the card. The body is `forward_at`'s and `core_layer`'s arithmetic in the
 /// same order, because the gates that read the value of the loop are comparisons against those two paths.
 pub fn layer_res(
@@ -248,9 +271,7 @@ pub fn layer_res(
 
     // The rotation table for this position, only when the card's copy is for a different token.
     if !r.rope_set || r.rope_pos != pos {
-        let tab = rope_table(HEAD_DIM, ROPE_BASE, pos)
-        cuda.Gpu.upload(r.cos, tab.cos.view_of())?
-        cuda.Gpu.upload(r.sin, tab.sin.view_of())?
+        rope_upload(mut r, pos)?
         r.rope_pos = pos
         r.rope_set = true
     }
@@ -1266,30 +1287,22 @@ pub fn layer_res4(
 
     // The rotation table for this position, per lane, only when that lane's card copy is for another token.
     if !r0.rope_set || r0.rope_pos != pos0 {
-        let tab = rope_table(HEAD_DIM, ROPE_BASE, pos0)
-        cuda.Gpu.upload(r0.cos, tab.cos.view_of())?
-        cuda.Gpu.upload(r0.sin, tab.sin.view_of())?
+        rope_upload(mut r0, pos0)?
         r0.rope_pos = pos0
         r0.rope_set = true
     }
     if !r1.rope_set || r1.rope_pos != pos1 {
-        let tab = rope_table(HEAD_DIM, ROPE_BASE, pos1)
-        cuda.Gpu.upload(r1.cos, tab.cos.view_of())?
-        cuda.Gpu.upload(r1.sin, tab.sin.view_of())?
+        rope_upload(mut r1, pos1)?
         r1.rope_pos = pos1
         r1.rope_set = true
     }
     if !r2.rope_set || r2.rope_pos != pos2 {
-        let tab = rope_table(HEAD_DIM, ROPE_BASE, pos2)
-        cuda.Gpu.upload(r2.cos, tab.cos.view_of())?
-        cuda.Gpu.upload(r2.sin, tab.sin.view_of())?
+        rope_upload(mut r2, pos2)?
         r2.rope_pos = pos2
         r2.rope_set = true
     }
     if !r3.rope_set || r3.rope_pos != pos3 {
-        let tab = rope_table(HEAD_DIM, ROPE_BASE, pos3)
-        cuda.Gpu.upload(r3.cos, tab.cos.view_of())?
-        cuda.Gpu.upload(r3.sin, tab.sin.view_of())?
+        rope_upload(mut r3, pos3)?
         r3.rope_pos = pos3
         r3.rope_set = true
     }
@@ -2646,58 +2659,42 @@ pub fn layer_res8(
     // A rotation table a position, only when that position's card copy is for another token. Eight
     // tables is eight uploads a batch, not a layer: a position keeps its place across all 68 calls.
     if !r0.rope_set || r0.rope_pos != pos0 {
-        let tab0 = rope_table(HEAD_DIM, ROPE_BASE, pos0)
-        cuda.Gpu.upload(r0.cos, tab0.cos.view_of())?
-        cuda.Gpu.upload(r0.sin, tab0.sin.view_of())?
+        rope_upload(mut r0, pos0)?
         r0.rope_pos = pos0
         r0.rope_set = true
     }
     if !r1.rope_set || r1.rope_pos != pos0 + 1u64 {
-        let tab1 = rope_table(HEAD_DIM, ROPE_BASE, pos0 + 1u64)
-        cuda.Gpu.upload(r1.cos, tab1.cos.view_of())?
-        cuda.Gpu.upload(r1.sin, tab1.sin.view_of())?
+        rope_upload(mut r1, pos0 + 1u64)?
         r1.rope_pos = pos0 + 1u64
         r1.rope_set = true
     }
     if !r2.rope_set || r2.rope_pos != pos0 + 2u64 {
-        let tab2 = rope_table(HEAD_DIM, ROPE_BASE, pos0 + 2u64)
-        cuda.Gpu.upload(r2.cos, tab2.cos.view_of())?
-        cuda.Gpu.upload(r2.sin, tab2.sin.view_of())?
+        rope_upload(mut r2, pos0 + 2u64)?
         r2.rope_pos = pos0 + 2u64
         r2.rope_set = true
     }
     if !r3.rope_set || r3.rope_pos != pos0 + 3u64 {
-        let tab3 = rope_table(HEAD_DIM, ROPE_BASE, pos0 + 3u64)
-        cuda.Gpu.upload(r3.cos, tab3.cos.view_of())?
-        cuda.Gpu.upload(r3.sin, tab3.sin.view_of())?
+        rope_upload(mut r3, pos0 + 3u64)?
         r3.rope_pos = pos0 + 3u64
         r3.rope_set = true
     }
     if !r4.rope_set || r4.rope_pos != pos0 + 4u64 {
-        let tab4 = rope_table(HEAD_DIM, ROPE_BASE, pos0 + 4u64)
-        cuda.Gpu.upload(r4.cos, tab4.cos.view_of())?
-        cuda.Gpu.upload(r4.sin, tab4.sin.view_of())?
+        rope_upload(mut r4, pos0 + 4u64)?
         r4.rope_pos = pos0 + 4u64
         r4.rope_set = true
     }
     if !r5.rope_set || r5.rope_pos != pos0 + 5u64 {
-        let tab5 = rope_table(HEAD_DIM, ROPE_BASE, pos0 + 5u64)
-        cuda.Gpu.upload(r5.cos, tab5.cos.view_of())?
-        cuda.Gpu.upload(r5.sin, tab5.sin.view_of())?
+        rope_upload(mut r5, pos0 + 5u64)?
         r5.rope_pos = pos0 + 5u64
         r5.rope_set = true
     }
     if !r6.rope_set || r6.rope_pos != pos0 + 6u64 {
-        let tab6 = rope_table(HEAD_DIM, ROPE_BASE, pos0 + 6u64)
-        cuda.Gpu.upload(r6.cos, tab6.cos.view_of())?
-        cuda.Gpu.upload(r6.sin, tab6.sin.view_of())?
+        rope_upload(mut r6, pos0 + 6u64)?
         r6.rope_pos = pos0 + 6u64
         r6.rope_set = true
     }
     if !r7.rope_set || r7.rope_pos != pos0 + 7u64 {
-        let tab7 = rope_table(HEAD_DIM, ROPE_BASE, pos0 + 7u64)
-        cuda.Gpu.upload(r7.cos, tab7.cos.view_of())?
-        cuda.Gpu.upload(r7.sin, tab7.sin.view_of())?
+        rope_upload(mut r7, pos0 + 7u64)?
         r7.rope_pos = pos0 + 7u64
         r7.rope_set = true
     }
@@ -3019,14 +3016,16 @@ pub fn forward_prefill(
         tokens[6u64].to_u64(), global_scale(G_TOKEN_EMBD))?
     let row7 = row_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS,
         tokens[7u64].to_u64(), global_scale(G_TOKEN_EMBD))?
-    cuda.Gpu.upload(r0.resid, row0.view_of())?
-    cuda.Gpu.upload(r1.resid, row1.view_of())?
-    cuda.Gpu.upload(r2.resid, row2.view_of())?
-    cuda.Gpu.upload(r3.resid, row3.view_of())?
-    cuda.Gpu.upload(r4.resid, row4.view_of())?
-    cuda.Gpu.upload(r5.resid, row5.view_of())?
-    cuda.Gpu.upload(r6.resid, row6.view_of())?
-    cuda.Gpu.upload(r7.resid, row7.view_of())?
+    // Enqueued on the stream, no drain (8.68): the eight row Vecs stay alive until this function
+    // returns, and every consumer is a later launch or copy on the same stream.
+    cuda.Gpu.upload_at_async(r0.resid, 0u64, row0.view_of())?
+    cuda.Gpu.upload_at_async(r1.resid, 0u64, row1.view_of())?
+    cuda.Gpu.upload_at_async(r2.resid, 0u64, row2.view_of())?
+    cuda.Gpu.upload_at_async(r3.resid, 0u64, row3.view_of())?
+    cuda.Gpu.upload_at_async(r4.resid, 0u64, row4.view_of())?
+    cuda.Gpu.upload_at_async(r5.resid, 0u64, row5.view_of())?
+    cuda.Gpu.upload_at_async(r6.resid, 0u64, row6.view_of())?
+    cuda.Gpu.upload_at_async(r7.resid, 0u64, row7.view_of())?
     cuda.Gpu.res_norm(r0.resid, r0.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64,
         EMBED, RMS_EPS)?
     cuda.Gpu.res_norm(r1.resid, r1.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64,
@@ -3246,22 +3245,25 @@ pub fn forward_prefill(
         cuda.Gpu.res_softcap(r5.logit, r5.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
         cuda.Gpu.res_softcap(r6.logit, r6.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
         cuda.Gpu.res_softcap(r7.logit, r7.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
-        cuda.Gpu.download_at(mut out.view_of_mut(), 0u64 * VOCAB_ROWS, r0.logit, 0u64,
+        // Eight rows queued on the stream, one wait (8.68): the host `out` is this function's own
+        // Vec, alive until it returns, and the caller reads it after the wait.
+        cuda.Gpu.download_at_async(mut out.view_of_mut(), 0u64 * VOCAB_ROWS, r0.logit, 0u64,
             VOCAB_ROWS)?
-        cuda.Gpu.download_at(mut out.view_of_mut(), 1u64 * VOCAB_ROWS, r1.logit, 0u64,
+        cuda.Gpu.download_at_async(mut out.view_of_mut(), 1u64 * VOCAB_ROWS, r1.logit, 0u64,
             VOCAB_ROWS)?
-        cuda.Gpu.download_at(mut out.view_of_mut(), 2u64 * VOCAB_ROWS, r2.logit, 0u64,
+        cuda.Gpu.download_at_async(mut out.view_of_mut(), 2u64 * VOCAB_ROWS, r2.logit, 0u64,
             VOCAB_ROWS)?
-        cuda.Gpu.download_at(mut out.view_of_mut(), 3u64 * VOCAB_ROWS, r3.logit, 0u64,
+        cuda.Gpu.download_at_async(mut out.view_of_mut(), 3u64 * VOCAB_ROWS, r3.logit, 0u64,
             VOCAB_ROWS)?
-        cuda.Gpu.download_at(mut out.view_of_mut(), 4u64 * VOCAB_ROWS, r4.logit, 0u64,
+        cuda.Gpu.download_at_async(mut out.view_of_mut(), 4u64 * VOCAB_ROWS, r4.logit, 0u64,
             VOCAB_ROWS)?
-        cuda.Gpu.download_at(mut out.view_of_mut(), 5u64 * VOCAB_ROWS, r5.logit, 0u64,
+        cuda.Gpu.download_at_async(mut out.view_of_mut(), 5u64 * VOCAB_ROWS, r5.logit, 0u64,
             VOCAB_ROWS)?
-        cuda.Gpu.download_at(mut out.view_of_mut(), 6u64 * VOCAB_ROWS, r6.logit, 0u64,
+        cuda.Gpu.download_at_async(mut out.view_of_mut(), 6u64 * VOCAB_ROWS, r6.logit, 0u64,
             VOCAB_ROWS)?
-        cuda.Gpu.download_at(mut out.view_of_mut(), 7u64 * VOCAB_ROWS, r7.logit, 0u64,
+        cuda.Gpu.download_at_async(mut out.view_of_mut(), 7u64 * VOCAB_ROWS, r7.logit, 0u64,
             VOCAB_ROWS)?
+        cuda.Gpu.sync()?
     } else {
         cuda.Gpu.res_norm(r7.m, r7.resid, r7.onorm, 0u64, EMBED, RMS_EPS)?
         dev_matvec_into(dev, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT), r7.m,
