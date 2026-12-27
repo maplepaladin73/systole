@@ -2921,6 +2921,36 @@ single-lane entry's own checks, applied per lane.
 Provenance: the lane-batched launch shape is the engine's own `kv_put_l4` pattern
 (8.52); no external code read for this step.
 
+### 8.54 The graph path is open: stream capture works on this rig, replay is bit-identical
+
+The prerequisite for capturing the decode step: the shim now speaks CUDA graphs. Four
+entries -- capture begins on the shim's own stream (mode RELAXED), capture ends with
+the recorded graph instantiated and kept (cuGraphInstantiateWithFlags, the template
+destroyed), replay is one cuGraphLaunch on the same stream, release destroys the
+executable. A 16-slot registry with refused-not-freed semantics, the buffer pattern.
+Blood-side: a `Graph` handle type beside `Buffer`, four `Gpu` service calls, and a
+`GraphCaptureFailed` error variant appended to `cuda.Error`.
+
+The rig check (`zz_graph_probe.blood`, kept as a regression test) records the same
+elementwise chain the launch-count study used -- 200 iterations, 1400 launches --
+eager as the reference, then captures the identical sequence and replays it. The
+replay is bit-identical: max_abs_diff 0.0. Timing, 30 blocks each: eager 67.20 ms,
+replay 61.38 ms, 1.09x -- the honest reading is that a dense chain of these kernels
+is already GPU-throughput-bound, so replay buys little there. The win a full-step
+graph chases is different: the real step interleaves host work between launches
+(Blood dispatch, the span-group table, the m4-vs-l4 branch, per-projection clones),
+and every gap that work opens is GPU idle a replay removes. How much that is, the
+next step measures -- the engine wiring needs the lane positions in a device table
+first, because a captured graph freezes kernel arguments and the positions are the
+one thing that moves a step at a time.
+
+No step-time change by design; the step measures 43.63 ms / 91.68 tokens a second,
+unchanged within noise. All 37 gates pass.
+
+Provenance: decode-graph capture as SGLang does it (arXiv:2312.07104, Apache-2.0)
+and TRT-LLM's piecewise capture (Apache-2.0), at technique level; the CUDA driver
+API is the vendor's own. No external code read.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,

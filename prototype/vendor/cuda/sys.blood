@@ -42,6 +42,14 @@ pub extern service Sys {
     priv fn bi_free(handle: i64) -> i32 = "bi_free";
     /// Blocks until the shim's stream is drained.
     priv fn bi_sync() -> i32 = "bi_sync";
+    /// Begins CUDA stream capture on the shim's stream; launches that follow are recorded.
+    priv fn bi_graph_begin() -> i32 = "bi_graph_begin";
+    /// Ends capture and instantiates the graph; returns its handle, or the negated error.
+    priv fn bi_graph_end() -> i64 = "bi_graph_end";
+    /// Replays a captured graph on the shim's stream.
+    priv fn bi_graph_replay(handle: i64) -> i32 = "bi_graph_replay";
+    /// Destroys a captured graph; a handle that is not live is refused.
+    priv fn bi_graph_release(handle: i64) -> i32 = "bi_graph_release";
     /// Host-to-device copy of `elems` f32 values; the count must match the allocation exactly.
     priv fn bi_copy_h2d(dst: i64, @ptr src: [f32], elems: i64) -> i32 = "bi_copy_h2d";
     /// Device-to-host copy of `elems` f32 values; returns only once the host buffer is valid.
