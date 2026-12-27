@@ -1,6 +1,7 @@
+import os
 import ctypes, sys
 
-P = "/home/robert/.openclaw/workspace/research/blood-inference-engine/prototype/vendor/cuda/shim.c"
+P = os.path.expanduser("~/.openclaw/workspace/research/blood-inference-engine/prototype/vendor/cuda/shim.c")
 lines = open(P).read().split("\n")
 start = None
 for i, l in enumerate(lines):

@@ -14,7 +14,7 @@ namespace glimmer
 
 test "speculative decoding at a deep context: eager against spec over 32768 positions of one token" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }

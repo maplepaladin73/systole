@@ -1,4 +1,4 @@
-  opening /home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt
+  opening ~/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt
   uploaded 262 four-bit tensors
   kv bytes: full 7366115328, core only 2266497024
   serving four lanes on 127.0.0.1:8099

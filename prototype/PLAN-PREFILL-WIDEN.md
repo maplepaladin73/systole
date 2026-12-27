@@ -310,7 +310,7 @@ rates in the tree actually imply. **One printed number decides which branch we a
 
 **The decisive number (already instrumented, one command):**
 
-    cd /home/robert/.openclaw/workspace/research/blood-inference-engine/prototype
+    cd ~/.openclaw/workspace/research/blood-inference-engine/prototype
     blood test zz_s6_prefill_batch -k "larger than the cache" --release --show-output
 
 Read the line `k8 rows 16 / warps 8: N us, M MB/s` (and the `rows 8` and `rows 32` lines).

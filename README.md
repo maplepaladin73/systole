@@ -34,7 +34,7 @@ twelve measured, gated, provenance-recorded increments (PERFORMANCE.md
 ## Run it
 
 ```sh
-export PATH=/home/robert/.blood/bin:$PATH
+export PATH=~/.blood/bin:$PATH
 export LIBRARY_PATH=/tmp:${LIBRARY_PATH:-}
 cd prototype
 BLOOD_GLIMMER_DEVICE=1 BLOOD_SERVE4_PORT=8477 blood run blood_inference.main --release

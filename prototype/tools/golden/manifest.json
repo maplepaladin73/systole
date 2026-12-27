@@ -2,7 +2,7 @@
   "dtype": "float32-little-endian",
   "byte_order": "little",
   "source_npz": "loop_golden.npz",
-  "source_ckpt": "/home/robert/loop-glimmer/train/stageB/ckpt_900.safetensors",
+  "source_ckpt": "~/loop-glimmer/train/stageB/ckpt_900.safetensors",
   "seed": 20261226,
   "arrays": [
     {"name": "A", "file": "A.f32", "kind": "vector", "shape": [6656], "strides": [1], "elems": 6656},

@@ -4,9 +4,10 @@
 # byte-permuted copy (each 8-byte group reordered to [0,4,1,5,2,6,3,7], the
 # inverse of the consumer's u16 pair read). Parity for both against gemm_ref
 # on the original buffer: p7's y must be bit-identical to b7's.
+import os
 import io
 
-EVD = "/home/robert/.openclaw/workspace/research/blood-inference-engine/fourlane-s4-forward-evidence/gemm-barrier-sweep/"
+EVD = os.path.expanduser("~'/.openclaw/workspace/research/blood-inference-engine/fourlane-s4-forward-evidence/gemm-barrier-sweep/")'
 src = io.open(EVD + "bench_floor7.c", encoding="utf-8").read()
 
 

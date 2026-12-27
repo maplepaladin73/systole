@@ -17,7 +17,7 @@
 /// readers, and only the model answering sensibly settles it -- which is what the parent measures.
 namespace glimmer
 
-priv const PACK: str = "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+priv const PACK: str = "Amuse-Glummer-30B-v1-NVFP4.basalt"
 
 /// Element-wise equality for id lists, since a `Vec` and an array are different types.
 priv fn same_ids(got: [u32], want: [u32]) -> bool {

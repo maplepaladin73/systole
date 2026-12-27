@@ -739,7 +739,7 @@ pub const GOLDEN_GREEDY_COUNT: u64 = 9u64
 test "the CPU forward pass reproduces llama.cpp-omni's top-20 and greedy continuation" {
     provide { std.sys.Host } {
     provide { blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live } {
-        let path = "/home/robert/models/lfm3-omni/LFM3-Omni-2B-Q8_0.gguf"
+        let path = "LFM3-Omni-2B-Q8_0.gguf"
         let buf = std.sys.Fs.read(path)?
         let info = gguf.inspect(buf, buf.len())
         let model = load_model(buf, info)?
