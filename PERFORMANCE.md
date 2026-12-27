@@ -3150,6 +3150,47 @@ Provenance: the measurement and the helper are ours; the acceptance semantics ar
 (Leviathan-lineage sampling agreement, arXiv:2211.17192, as credited there); the workload
 shape is 8.57's.
 
+### 8.60 The pack-swizzle probe: u16 pair loads over a permuted codes layout, bit-identical, 256.0 -> 243.7 us
+
+8.46 named the pack-swizzle the GEMM's last live lever -- halving the codes-load class
+by putting adjacent code bytes per lane -- and parked it behind "a pack-format change
+with its own parity pass." The probe now exists, and it answers both questions at once:
+the lever pays, and the parity method is exact (`gemm-pack-swizzle/`).
+
+The shipped b7 consumer reads, a k-tile, two code bytes -- `t4` and `t4 + 4` within the
+group's 8-byte half -- as two u8 shared loads plus two lut16 lookups. The permutation
+`[0,4,1,5,2,6,3,7]` of each 8-byte group puts that pair adjacent, and the consumer takes
+one u16 load instead (the lut16 lookups stay, two a k-tile: a 65536-entry pair table does
+not fit, so the codes loads halve and the lookups do not). The probe bench
+(`bench_p7.c`, from bench_floor7.c) runs b7 over the original buffer and p7 over the
+byte-permuted copy in one process, against gemm_ref on the original bytes:
+
+| variant | us | GB/s | parity worst |
+|---|---|---|---|
+| b7 (shipped) | 256.0 | 814 | 0.0136108 |
+| p7 (u16 pairs) | **243.7** | **855** | **0.0136108** |
+
+Bit-identical by construction -- the permutation is a bijection on the bytes and the pair
+read is its inverse -- and the bench proves it: same worst, same mean, same nbad as the
+shipped kernel, reproduced across three runs (241.7-243.7 us; the parity values identical
+every time). The split-plus-gemm figure moves 260.3 -> 248.4 us, so the win survives the
+whole call.
+
+The honest accounting: 12.3 us of 256 is ~4.8% of the GEMM on the widest tensor
+(8192 x 44928, 185 MB), worth roughly a millisecond and a half of a decode step. The
+shipping cost is the parity pass 8.46 named: the permutation is applied once at load (an
+in-place u64 read-permute-write per 8-byte group needs no extra VRAM), and every codes
+consumer must take the inverse -- the decode GEMM (this probe's change), the batched
+prefill GEMM (`gemm_nvfp4_tma`, the k8 consumer), and the plain `gemv_nvfp4`. Three
+kernels, each proven bit-identical against its unpermuted self on its own bench, then the
+engine's 39 gates. That is the next arc, and the probe's generator, bench and log are in
+`gemm-pack-swizzle/` ready for it.
+
+Provenance: the swizzle concept is the Marlin weight-layout lineage (arXiv:2408.11743)
+as the design study and 8.42's redirect named it -- permute the pack so the consumer's
+loads are wide -- at technique level; the permutation, the probe and the parity method
+are ours.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
