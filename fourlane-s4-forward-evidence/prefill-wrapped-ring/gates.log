@@ -1,0 +1,45 @@
+== gcc -fsyntax-only vendor/cuda/shim.c
+ok
+== blood check
+ok: check
+== blood build blood_inference.main --release
+ok: built blood_inference.main -> blood_inference
+== nvrtc
+  kv_put_b8          present
+  kv_snap_b8         present
+  kv_attn_partial_m  present
+  kv_attn_combine    present
+  kv_attn_partial    present
+  res_norm8          present
+  elem_add8          present
+  res_gate8          present
+nvrtcCompileProgram rc=0
+== cpu tests
+glimmer_math       ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0
+glimmer_http       ok listed=0 picked=9 executed=9 passed=9 failed=0 skipped=0 refused=0
+glimmer_sample     ok listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0
+glimmer_serve4     ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0
+pack_engine        ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+zz_s7b_tokens      ok listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0
+== probes
+snapshot-resolved read == serial read for 12 chunks x 8 positions: PASS
+kernel-emulated wrapped read == serial read for 12 chunks x 8 positions: PASS
+wrapped chunk: stale (snapshot-resolved) window entries per chunk: 7 at most a position (7 slot ring hole), 112 total over 4 chunks
+snapshot bytes: 7 cells x 512 B + 7 scales x 16 B = 3584 + 112 = 3696 B a layer call
+batch (kv_batch_ok): 2 launches a layer call  {'kv_put_dev': 0, 'kv_attend_dev': 0, 'kv_put_dev8': 1, 'kv_attend_dev8': 1, 'kv_attend_dev8_wrap': 0, 'kv_snap_dev8': 0}
+wrapped (kv_batch_wrap_ok, 8.72): 3 launches a layer call  {'kv_put_dev': 0, 'kv_attend_dev': 0, 'kv_put_dev8': 1, 'kv_attend_dev8': 0, 'kv_attend_dev8_wrap': 1, 'kv_snap_dev8': 1}
+interleaved (else): 16 launches a layer call  {'kv_put_dev': 8, 'kv_attend_dev': 8, 'kv_put_dev8': 0, 'kv_attend_dev8': 0, 'kv_attend_dev8_wrap': 0, 'kv_snap_dev8': 0}
+
+layers: 52 total, 39 windowed
+forward_prefill schedule: 68 layer calls a chunk (pass0 34, core 16, coda 18): 51 windowed, 17 global
+launches a chunk (pos past the 2048 ring): before 850, after 187, removed 663
+  = 17 global x 2 + 51 windowed x (16 -> 3)
+  (if the wrapped arm cost the unwrapped 2: 136, removed 714; the snapshot adds 51 launches)
+
+price against the 8.70 batched chunk, 262144, head_all=true (53.32 ms):
+  8.69 calibration                     1.64 ms  ( 3.1% of chunk)
+    (fully batched 714:   1.76 ms,  3.3%)
+  1.603 us/launch host submission      1.06 ms  ( 2.0% of chunk)
+    (fully batched 714:   1.14 ms,  2.1%)
+  267 ns/launch ordinary gap           0.18 ms  ( 0.3% of chunk)
+    (fully batched 714:   0.19 ms,  0.4%)

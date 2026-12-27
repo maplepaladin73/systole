@@ -1,0 +1,15 @@
+GPU gates NOT run yet: port 8011 served on the 5090 (~25.7 GB used) during this iteration.
+Run when the card is free:
+
+  BLOOD_PACK=~/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt \
+    blood test zz_s7p_wrapbatch.blood --release --show-output
+  BLOOD_PACK=... blood test zz_s7m_elem8.blood --release --show-output
+  BLOOD_PACK=... blood test zz_s7n_prefill_sync.blood --release --show-output
+  BLOOD_PACK=... blood test zz_s6_prefill_parity.blood --release --show-output
+  BLOOD_PACK=... blood test zz_s6_prefill_batch.blood --release --show-output
+  BLOOD_PACK=... blood test zz_s5_262k.blood --release --show-output
+  BLOOD_PACK=... blood build blood_inference.main --release
+  full blood test suite --release
+
+Expected: zz_s7p parity arm prints worst |d| 0.0 for every position at three chunk starts and
+the chunk at 262144 < 53320 * 1.05 us (8.70: 53320 us).

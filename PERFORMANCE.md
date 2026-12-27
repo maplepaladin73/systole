@@ -3648,7 +3648,7 @@ the batched KV write follows the same plan-and-run launch-batching technique sec
 to vLLM's CUDA-graph capture and FlashInfer's plan/run split (Apache-2.0, technique-level, no
 code copied).
 
-### 8.71 The ring-wrap interleaved arm is the one per-position attention shape left: 650 launches a chunk priced at 1.35 ms (CPU probe, no GPU run)
+### 8.71 The ring-wrap interleaved arm is the one per-position attention shape left: 850 launches a chunk priced at 1.76 ms (CPU probe, no GPU run)
 
 8.69 fused the six elementwise families of `layer_res8` to eight-position twins, and 8.70 fused
 the eight KV writes to one `kv_put_b8`. What remains per-position in a chunk is `layer_res8`'s
@@ -3658,21 +3658,21 @@ interleaved attention arm: `kv_put_dev8` + `kv_attend_dev8` (2 launches a layer 
 wrapped (`pos0 + 8 > cap`): position 0's window is then the whole ring, and the seven positions
 written after it land in the slots its seven oldest keys occupy, so the write and the read must
 stay interleaved position by position (8.6 measures it as a different computation, not a
-rounding). In a 262144 fill every chunk after the first 256 has all 39 windowed layers serial.
+rounding). In a 262144 fill every chunk after the first 256 has all 51 windowed layer calls of the 68-call schedule serial. (Correction: the first draft of 8.71 counted 52 layer calls — 39 windowed + 13 global — instead of `forward_prefill`'s real 68: pass 0 walks `0..CORE_END` (34: 26 windowed, 8 global), the core walks `CORE_START..CORE_END` again (16: 12 windowed, 4 global), the coda walks `CORE_END..N_LAYER` (18: 13 windowed, 5 global). The corrected figures are in the table above.)
 
 | | batched arm | interleaved arm |
 |---|---|---|
 | launches a layer call (windowed) | 2 | 16 |
-| launches a chunk (52 layer calls) | 104 | **650** |
-| removable if the arm batched | — | **546** |
+| launches a chunk (68 layer calls: pass0 34, core 16, coda 18; 51 windowed + 17 global) | 136 | **850** |
+| removable if the arm batched | — | **714** |
 
 Price, against the 8.70 measured batched chunk at 262144 (head_all=true, 53.32 ms):
 
 | basis | removed launches | saving | share of the 53.32 ms chunk |
 |---|---|---|---|
-| 8.69 measured calibration (4,760 removed -> 11.76 ms) | 546 | 1.35 ms | 2.5 % |
-| 1.603 us / launch (host submission, 8.65) | 546 | 0.88 ms | 1.6 % |
-| 267 ns / launch (trace ordinary gap, 8.65) | 546 | 0.15 ms | 0.3 % |
+| 8.69 measured calibration (4,760 removed -> 11.76 ms) | 714 | 1.76 ms | 3.3 % |
+| 1.603 us / launch (host submission, 8.65) | 714 | 1.14 ms | 2.1 % |
+| 267 ns / launch (trace ordinary gap, 8.65) | 714 | 0.19 ms | 0.4 % |
 
 The attention side is the other half: the stored pre-8.69 trace puts the serial windowed
 `kv_attn_partial` arm at 24 launches/chunk x ~27.8 us = **0.67 ms/chunk** of GPU work beside
@@ -3702,6 +3702,85 @@ cycle (8.16); SGLang's overlap scheduling does not transfer while the four lanes
 weight read (the decode step is batched as `forward_looped_res4`); FlashInfer's plan/run split
 is why the group count rides as a launch argument; llama.cpp's CUDA graphs are the decode-graph
 negative (8.56).
+
+### 8.72 The wrapped-ring batch arm: snapshot + fused write + batch_m attention, 187 launches a chunk (built, CPU gates green, GPU gate requested)
+
+The arm 8.71 priced is built. `layer_res8` takes a third arm for a windowed layer whose
+2048-slot ring has wrapped:
+
+```
+if kv_batch_ok(...)             { kv_put_dev8; kv_attend_dev8 }                    // 2 launches
+else if kv_batch_wrap_ok(...)   { kv_snap_dev8; kv_put_dev8; kv_attend_dev8_wrap }  // 3 launches
+else                            { 8 x kv_put_dev; 8 x kv_attend_dev }               // 16 launches
+```
+
+- `kv_snap_b8` (shim.c): one block per batch offset k, 128 threads, copies the ring slot of
+  position `pos0 + k` (512 B cells, 4 f32 scales) into snapshot row k before the batch's
+  `kv_put_b8` overwrites it; 8 x 512 B + 8 x 16 B scratch per lane (`KvScratch.snap_cells`,
+  `snap_scales`, same pattern as `part8`).
+- `kv_attn_partial_m` gains two optional arguments (`snap_cells`, `snap_scales`). When the layer
+  is windowed and a window position's slot was overwritten by a *later* batch position
+  (`k = (slot - (npos - 1)) % cap`, `k < nbatch`, `k > pb`), the staging loads that slot's bytes
+  from snapshot row k instead of the ring; the arithmetic after staging is unchanged.
+  `snap_cells == 0` is the shipped path.
+- `kv_batch_wrap_ok` (glimmer_kv.blood): windowed && `pos0 + n > cap` plus the group-count
+  agreement `kv_batch_ok` already checks. `kv_attend_dev8_wrap` is the wrapped form of
+  `kv_attend_dev8`.
+
+Two fixes to `kv_attn_partial_m` were needed because the batch kernel had never been called
+through a wrapped window (`kv_batch_ok` refused it): the group's lower bound was
+`lo = end_max - cap` (the *last* warp's window start) instead of `max(0, npos - cap)` (the first
+warp's), and a warp's window lower bound had no mask (`my_lo = max(0, my_end - cap)`, now
+`n0 >= my_lo_off` in the live test). Both are 0 whenever the batch does not reach the ring, so
+the unwrapped path is bit-identical.
+
+`forward_prefill`'s schedule is **68 layer calls a chunk**: pass 0 walks `0..CORE_END` (34:
+26 windowed, 8 global), the core walks `CORE_START..CORE_END` again with the mixers (16: 12
+windowed, 4 global), the coda walks `CORE_END..N_LAYER` (18: 13 windowed, 5 global) -> **51
+windowed + 17 global**.
+
+| arm | launches a layer call | launches a chunk at depth (17 global + 51 windowed) |
+|---|---|---|
+| batch (`kv_batch_ok`) | 2 | 34 |
+| wrapped (`kv_batch_wrap_ok`, 8.72) | 3 | 51 x 3 = 153 |
+| interleaved | 16 | 51 x 16 = 816 |
+| **chunk total** | | **850 -> 187, 663 removed** |
+
+(If the wrapped arm cost the unwrapped 2, the chunk would be 136 launches and remove 714; the
+snapshot's own launch adds 51, so 663 is the 8.72 figure.)
+
+Price against the 8.70 measured batched chunk at 262144 (head_all=true, 53.32 ms):
+
+| basis | removed launches | saving | share of the 53.32 ms chunk |
+|---|---|---|---|
+| 8.69 measured calibration (4,760 removed -> 11.76 ms) | 663 | 1.64 ms | 3.1 % |
+| 1.603 us / launch (host submission, 8.65) | 663 | 1.06 ms | 2.0 % |
+| 267 ns / launch (trace ordinary gap, 8.65) | 663 | 0.18 ms | 0.3 % |
+
+(The fully batched 714 bracket: 1.76 ms / 3.3 %, 1.14 ms / 2.1 %, 0.19 ms / 0.4 %.)
+
+The lead's alternative design (a) — ring cap = window + 7 (2056) so the batch's writes cannot
+clobber a key the batch reads, no snapshot — was evaluated and not chosen: the kernels derive the
+window from `cap` (`lo = npos > cap ? npos - cap : 0`, `kv_span_groups(..., min(npos, cap))`,
+the mask `my_end <= cap`), so a 2056 ring would attend 2056 positions unless every kernel gains a
+separate window constant, and `kv_bytes`, the capacity checks, the windowed group table and the
+tests that assume `cap_window == KV_RING` would all need the ring size separated from the window
+size. The snapshot design keeps every ring geometry at 2048 and every unwrapped window
+bit-identical, adds one launch a wrapped layer call and two per-lane scratch buffers.
+
+What was verified CPU-only (the 5090 was serving on port 8011, ~25.7 GB used): `gcc -fsyntax-only`
+on shim.c ok, `blood check` ok, `blood build blood_inference.main --release` ok
+(`LIBRARY_PATH=/tmp`), NVRTC compile of the embedded kernel unit (`sm_120`) ok with `kv_snap_b8`
+and `kv_attn_partial_m` present, CPU test files green (`glimmer_math` 7/7, `glimmer_http` 9/9,
+`glimmer_sample` 4/4, `glimmer_serve4` 20/20, `pack_engine` 1/1, `zz_s7b_tokens` 4/4), and the
+probes pass: `probe_snapshot.py` (serial vs snapshot-resolved reads and a literal emulation of
+the kernel's index formula and bounds, 12 chunk starts) and `probe_launch_count.py` (the census
+above). Evidence: `fourlane-s4-forward-evidence/prefill-wrapped-ring/` (README, probes, logs,
+`nvrtc_check.py`).
+
+GPU gate to run when the card is free: `zz_s7p_wrapbatch.blood` — bit-identical parity of the
+wrapped arm against the interleaved arm on a 32-slot window ring at a straddling and a
+fully-wrapped start, then the batched chunk at 262144 against the 8.70 53.32 ms.
 
 ## 8bis. The roadmap this work now follows
 
@@ -3767,7 +3846,8 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | a chunk's launches overlapped with a step's weight read by keeping the two streams independent (the roadmap's chunk pipelining study) | SGLang's overlap scheduling across a `forward_stream` and vLLM's chunked-prefill token budget; surveyed for the prefill focus, not yet implemented for this engine |
 
 | one launch of N blocks, blockIdx selecting the lane/position, in place of N single-block launches (the `*_l4` lane twins, the `*_8` eight-position twins, `kv_put_b8` §8.70) | the same batching-of-tiny-launches idea as vLLM's piecewise CUDA-graph capture (`cudagraph_utils.py`) and FlashInfer's plan/run split, where fixed-shape batched launches stand in for per-item ones (Apache-2.0); the per-block exact-mapping invariance is ours (§8.6, §8.35, §8.52, §8.69) |
-| the ring-wrap serial windowed arm priced at 546 removable launches a chunk (§8.71) | the correctness boundary is the engine's own (§8.6: the wrapped ring makes the batch a different computation, so write and read stay interleaved a position at a time); the snapshot-and-resolve shape follows the same block-per-position exact-mapping invariance as `kv_put_b8` (§8.70) and the tensored `kv_attn_batch_m` geometry (§8.25). The survey of TileLang (Apache-2.0, sm_120 NVFP4 tiled block-scaled GEMM), vLLM token-budget chunked prefill, SGLang overlap scheduling, FlashInfer plan/run and llama.cpp CUDA graphs found no new mechanism for this slice (§8.71) |
+| the ring-wrap serial windowed arm priced at 714 removable launches a chunk (§8.71; corrected from 546 by the schedule census) | the correctness boundary is the engine's own (§8.6: the wrapped ring makes the batch a different computation, so write and read stay interleaved a position at a time); the snapshot-and-resolve shape follows the same block-per-position exact-mapping invariance as `kv_put_b8` (§8.70) and the tensored `kv_attn_batch_m` geometry (§8.25). The survey of TileLang (Apache-2.0, sm_120 NVFP4 tiled block-scaled GEMM), vLLM token-budget chunked prefill, SGLang overlap scheduling, FlashInfer plan/run and llama.cpp CUDA graphs found no new mechanism for this slice (§8.71) |
+| the wrapped-ring batch arm: pre-batch snapshot of the eight overwritten ring slots, fused `kv_put_b8`, wrapped `kv_attn_batch_m` resolving a clobbered window slot to its snapshot row (§8.72) | the block-per-position exact-mapping invariance of `kv_put_b8` (§8.70) and `kv_attn_batch_m` (§8.25) applied across the ring-wrap correctness boundary (§8.6), plus the batch-of-tiny-launches shape of vLLM's piecewise capture / FlashInfer's plan-and-run already credited above; the snapshot index and the per-warp window bounds are the engine's own (the batch_m kernel had never been called through a wrapped window) |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.
@@ -3782,6 +3862,7 @@ export BLOOD_GLIMMER_DEVICE=1
 unset BLOOD_PACK BLOOD_SHIM_FAIL_ALLOC BLOOD_SHIM_FAIL_FREE BLOOD_SHIM_FAIL_COPY
 
 cd prototype
+blood test --release --exact -k 's7p the wrapped-ring batch arm is bit-identical' --show-output
 blood test --release --exact -k 's2 attention split geometry and parity' --show-output
 blood test --release --exact -k 's2 attention split parity at long context' --show-output
 blood test --release --exact -k 's2 short-context attention policy sweep' --show-output

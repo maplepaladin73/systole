@@ -3684,6 +3684,7 @@ static void * g_kernel_kv_partial_l4 = 0;
 static void * g_kernel_kv_partial_m4 = 0;
 static void * g_kernel_kv_put_l4_pos = 0;
 static void * g_kernel_kv_put_b8 = 0;
+static void * g_kernel_kv_snap_b8 = 0;
 static void * g_kernel_kv_partial_l4_pos = 0;
 static void * g_kernel_kv_partial_m4_pos = 0;
 static void * g_kernel_loop_mixer_l4 = 0;
@@ -3916,7 +3917,15 @@ static const char * BI_KV_M_SRC =
     "    const float * __restrict__ q7,\n"
     "    float * __restrict__ part,\n"
     "    long long npos, long long cap, long long groups,\n"
-    "    long long windowed, long long nbatch) {\n"
+    "    long long windowed, long long nbatch,\n"
+    "    const signed char * __restrict__ snap_cells,\n"
+    "    const float * __restrict__ snap_scales) {\n"
+    "  // 8.72: an optional pre-batch snapshot, used only when a windowed ring has wrapped.\n"
+    "  // The batch wrote all `nbatch` cells before any position attends, so a read of a\n"
+    "  // window position whose slot the batch overwrote must resolve to the content that\n"
+    "  // existed when this warp's position wrote: the snapshot row of the later batch\n"
+    "  // position that owns the slot (index k = (slot - (npos - 1)) mod cap, when k < nbatch).\n"
+    "  // `snap_cells == 0` is the shipped path and touches nothing extra.\n"
     "  const int tid = threadIdx.x;\n"
     "  const int warp = tid >> 5;\n"
     "  const int lane = tid & 31;\n"
@@ -3925,9 +3934,12 @@ static const char * BI_KV_M_SRC =
     "  const int g4 = lane >> 2;      // fragment row group 0..7\n"
     "  const int t4 = lane & 3;       // fragment column pair 0..3\n"
     "\n"
-    "  // the widest batch position bounds the group; rows mask their own earlier ends\n"
+    "  // the widest batch position bounds the group; rows mask their own ends\n"
+    "  // 8.72: the lowest window start over the batch is max(0, npos - cap), not end_max - cap: the\n"
+    "  // first position of a batch that straddles the ring still reads the oldest cells (its own\n"
+    "  // `my_lo` masks the rest of the tile below), and the widest end minus cap would skip them.\n"
     "  const long long end_max = npos + 7;\n"
-    "  const long long lo = (windowed != 0 && end_max > cap) ? (end_max - cap) : 0;\n"
+    "  const long long lo = (windowed != 0 && npos > cap) ? (npos - cap) : 0;\n"
     "  const long long span = end_max - lo;\n"
     "  const long long per = (span + groups - 1) / groups;\n"
     "  const long long begin = lo + (long long) grp * per;\n"
@@ -3937,6 +3949,9 @@ static const char * BI_KV_M_SRC =
     "  // warp = batch position; its tile rows are qh = kvh*16 + (tile row)\n"
     "  const int pb = warp;\n"
     "  const long long my_end = npos + pb;\n"
+    "  // 8.72: this warp's own lower window bound (a wrapped windowed layer's newest cap positions).\n"
+    "  // The shipped path (windowed == 0 or my_end <= cap) leaves it at 0 and changes nothing.\n"
+    "  const long long my_lo = (windowed != 0 && my_end > cap) ? (my_end - cap) : 0;\n"
     "\n"
     "  // dynamic shared: [0, 32768) f16 Q high, [32768, 65536) f16 Q low,\n"
     "  // [65536, 69632) the int8 tile (16 x 256), then the scale slabs\n"
@@ -3992,23 +4007,39 @@ static const char * BI_KV_M_SRC =
     "      long long p = p0 + ppos;\n"
     "      if (p >= end) p = begin;\n"
     "      const long long slot = (windowed != 0) ? (p % cap) : p;\n"
+    "      // 8.72: resolve a slot the batch overwrote to the snapshot row of its later\n"
+    "      // position.  k is the batch index that owns `slot` (when it is in the batch);\n"
+    "      // a warp whose own position is pb must not see a write by k > pb, so it reads\n"
+    "      // the snapshot taken before the batch wrote.  The shipped path (snap_cells ==\n"
+    "      // 0) never enters the branch.\n"
+    "      const signed char * cptr = cells + slot * 512;\n"
+    "      const float * sptr = scales + slot * 4;\n"
+    "      if (snap_cells != 0 && windowed != 0) {\n"
+    "        // npos is the first position's count (pos0 + 1), so the batch starts at npos - 1.\n"
+    "        const long long k = (slot - ((npos - 1) % cap) + cap) % cap;\n"
+    "        if (k < nbatch && k > pb) {\n"
+    "          cptr = snap_cells + k * 512;\n"
+    "          sptr = snap_scales + k * 4;\n"
+    "        }\n"
+    "      }\n"
     "      // each kv head's K and V are 128 B a position: threads 0..7 stage K, 8..15 stage V\n"
     "      if (sub < 8) {\n"
     "        *(uint4 *) (ktile + ppos * 256 + sub * 16) =\n"
-    "            *(const uint4 *) (cells + slot * 512 + kvh * 128 + sub * 16);\n"
+    "            *(const uint4 *) (cptr + kvh * 128 + sub * 16);\n"
     "      } else {\n"
     "        *(uint4 *) (ktile + ppos * 256 + 128 + (sub - 8) * 16) =\n"
-    "            *(const uint4 *) (cells + slot * 512 + 256 + kvh * 128 + (sub - 8) * 16);\n"
+    "            *(const uint4 *) (cptr + 256 + kvh * 128 + (sub - 8) * 16);\n"
     "      }\n"
     "      if (sub == 0) {\n"
-    "        ksf[ppos] = scales[slot * 4 + kvh];\n"
-    "        vsf[ppos] = scales[slot * 4 + 2 + kvh];\n"
+    "        ksf[ppos] = sptr[kvh];\n"
+    "        vsf[ppos] = sptr[2 + kvh];\n"
     "      }\n"
     "    }\n"
     "    __syncthreads();\n"
     "\n"
     "    const int live = (int) (end - p0 < 16 ? end - p0 : 16);\n"
     "    const int my_live = (int) (my_end - p0 < 16 ? my_end - p0 : 16);\n"
+    "    const int my_lo_off = (int) (p0 < my_lo ? my_lo - p0 : 0);\n"
     "    if (my_live > 0) {\n"
     "      // ---- QK^T: 8 k-chunks of 16 dims x 2 n-tiles of 8 positions -------------------\n"
     "      float sf[2][4];\n"
@@ -4092,8 +4123,8 @@ static const char * BI_KV_M_SRC =
     "      #pragma unroll\n"
     "      for (int f = 0; f < 2; ++f) {\n"
     "        const int n0 = f * 8 + t4 * 2;\n"
-    "        const bool liv0 = (n0 < my_live) && (n0 < live);\n"
-    "        const bool liv1 = (n0 + 1 < my_live) && (n0 + 1 < live);\n"
+    "        const bool liv0 = (n0 >= my_lo_off) && (n0 < my_live) && (n0 < live);\n"
+    "        const bool liv1 = (n0 + 1 >= my_lo_off) && (n0 + 1 < my_live) && (n0 + 1 < live);\n"
     "        const float e00 = liv0 ? __expf(sc0[f][0] - m0) : 0.0f;\n"
     "        const float e01 = liv1 ? __expf(sc0[f][1] - m0) : 0.0f;\n"
     "        const float e10 = liv0 ? __expf(sc1[f][0] - m1) : 0.0f;\n"
@@ -4191,6 +4222,26 @@ static const char * BI_KV_M_SRC =
     "    out0[2 + nt * 8 + t4 * 2 + 1] = dreg[nt * 4 + 1];\n"
     "    out1[2 + nt * 8 + t4 * 2 + 0] = dreg[nt * 4 + 2];\n"
     "    out1[2 + nt * 8 + t4 * 2 + 1] = dreg[nt * 4 + 3];\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// 8.72: the pre-batch snapshot for a wrapped windowed ring.  One block a batch offset k, 128\n"
+    "// threads: copy this batch position's ring slot (512 B of cells, 4 scales) into snapshot row k.\n"
+    "// The batch's kv_put_b8 then overwrites the ring; the wrapped attention reads row k wherever a\n"
+    "// window position's slot was overwritten by a later position of the same batch.\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void kv_snap_b8(\n"
+    "    const signed char * __restrict__ cells, const float * __restrict__ scales,\n"
+    "    signed char * __restrict__ snap_cells, float * __restrict__ snap_scales,\n"
+    "    long long pos0, long long cap) {\n"
+    "  const int k = blockIdx.x;\n"
+    "  const int t = threadIdx.x;\n"
+    "  const long long slot = (pos0 + k) % cap;\n"
+    "  snap_cells[k * 512 + t * 4 + 0] = cells[slot * 512 + t * 4 + 0];\n"
+    "  snap_cells[k * 512 + t * 4 + 1] = cells[slot * 512 + t * 4 + 1];\n"
+    "  snap_cells[k * 512 + t * 4 + 2] = cells[slot * 512 + t * 4 + 2];\n"
+    "  snap_cells[k * 512 + t * 4 + 3] = cells[slot * 512 + t * 4 + 3];\n"
+    "  if (t < 4) {\n"
+    "    snap_scales[k * 4 + t] = scales[slot * 4 + t];\n"
     "  }\n"
     "}\n"
     "\n"
@@ -6012,6 +6063,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_kv_partial_m4 = 0;
     void * fn_kv_put_l4_pos = 0;
     void * fn_kv_put_b8 = 0;
+    void * fn_kv_snap_b8 = 0;
     void * fn_kv_partial_l4_pos = 0;
     void * fn_kv_partial_m4_pos = 0;
     void * fn_loop_mixer_l4 = 0;
@@ -6082,6 +6134,7 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_kv_partial_m4, mod, "kv_attn_partial_m4") != 0
         || cu_fn(&fn_kv_put_l4_pos, mod, "kv_put_l4_pos") != 0
         || cu_fn(&fn_kv_put_b8, mod, "kv_put_b8") != 0
+        || cu_fn(&fn_kv_snap_b8, mod, "kv_snap_b8") != 0
         || cu_fn(&fn_kv_partial_l4_pos, mod, "kv_attn_partial_l4_pos") != 0
         || cu_fn(&fn_kv_partial_m4_pos, mod, "kv_attn_partial_m4_pos") != 0
         || cu_fn(&fn_loop_mixer_l4, mod, "loop_mixer_l4") != 0
@@ -6154,6 +6207,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_kv_partial_m4 = fn_kv_partial_m4;
     g_kernel_kv_put_l4_pos = fn_kv_put_l4_pos;
     g_kernel_kv_put_b8 = fn_kv_put_b8;
+    g_kernel_kv_snap_b8 = fn_kv_snap_b8;
     g_kernel_kv_partial_l4_pos = fn_kv_partial_l4_pos;
     g_kernel_kv_partial_m4_pos = fn_kv_partial_m4_pos;
     g_kernel_loop_mixer_l4 = fn_loop_mixer_l4;
@@ -7272,7 +7326,8 @@ int32_t bi_kv_attn_batch(int64_t cells, int64_t scales,
 // layout and the fold are the split kernel's, so `kv_attn_combine` is unchanged.
 static int32_t bi_kv_attn_launch_m(const int64_t * qs, const int64_t * outs, int64_t nbatch,
                                    int64_t cells, int64_t scales, int64_t part, int64_t npos,
-                                   int64_t cap, int64_t groups, int64_t windowed) {
+                                   int64_t cap, int64_t groups, int64_t windowed,
+                                   int64_t snap_cells, int64_t snap_scales) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) {
         return ready;
@@ -7318,6 +7373,23 @@ static int32_t bi_kv_attn_launch_m(const int64_t * qs, const int64_t * outs, int
     int64_t cells_addr = s_cells->address;
     int64_t scales_addr = s_scales->address;
     int64_t part_addr = s_part->address;
+    // 8.72: the optional pre-batch snapshot (8 cells x 512 B + 8 scales x 16 B).  Zero means
+    // "no snapshot" and the kernel takes the shipped path.
+    int64_t snap_c_addr = 0;
+    int64_t snap_s_addr = 0;
+    if (snap_cells != 0 || snap_scales != 0) {
+        bi_slot * s_sc = resolve(snap_cells);
+        bi_slot * s_ss = resolve(snap_scales);
+        if (s_sc == 0 || s_ss == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+        if ((bi_size_t) s_sc->bytes < (bi_size_t) (BI_KV_BATCH * 512) ||
+            (bi_size_t) s_ss->bytes < (bi_size_t) (BI_KV_BATCH * 4 * 4)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        snap_c_addr = s_sc->address;
+        snap_s_addr = s_ss->address;
+    }
     int64_t q_addr[BI_KV_BATCH];
     int64_t out_addr[BI_KV_BATCH];
     for (int64_t b = 0; b < BI_KV_BATCH; b++) {
@@ -7341,7 +7413,8 @@ static int32_t bi_kv_attn_launch_m(const int64_t * qs, const int64_t * outs, int
     void * pargs[] = {&cells_addr, &scales_addr,
                       &q_addr[0], &q_addr[1], &q_addr[2], &q_addr[3],
                       &q_addr[4], &q_addr[5], &q_addr[6], &q_addr[7],
-                      &part_addr, &npos, &cap, &groups, &windowed, &nbatch};
+                      &part_addr, &npos, &cap, &groups, &windowed, &nbatch,
+                      &snap_c_addr, &snap_s_addr};
     int rc = launch(g_kernel_kv_partial_m, 2, (unsigned) groups, 1, 256, 1, 1, BI_KV_M_SMEM,
                     (void *) stream(), pargs, 0);
     if (rc != 0) {
@@ -7369,7 +7442,26 @@ int32_t bi_kv_attn_batch_m(int64_t cells, int64_t scales,
                            int64_t windowed) {
     int64_t qs[BI_KV_BATCH] = {q0, q1, q2, q3, q4, q5, q6, q7};
     int64_t outs[BI_KV_BATCH] = {o0, o1, o2, o3, o4, o5, o6, o7};
-    return bi_kv_attn_launch_m(qs, outs, nbatch, cells, scales, part, npos, cap, groups, windowed);
+    return bi_kv_attn_launch_m(qs, outs, nbatch, cells, scales, part, npos, cap, groups, windowed,
+                               0, 0);
+}
+
+// 8.72: the wrapped-ring eight-position attention.  Same as `bi_kv_attn_batch_m`, with the
+// pre-batch snapshot the wrapped ring needs: the caller ran `bi_kv_snap_b8` before the batch's
+// `kv_put_b8`, so `snap_cells`/`snap_scales` hold the batch's eight slots as they were before the
+// writes, indexed by the batch offset k (0..nbatch-1).  The kernel resolves a window position whose
+// slot a *later* batch write overwrote to that snapshot row.
+int32_t bi_kv_attn_batch_m_wrap(int64_t cells, int64_t scales,
+                                int64_t q0, int64_t q1, int64_t q2, int64_t q3,
+                                int64_t q4, int64_t q5, int64_t q6, int64_t q7, int64_t part,
+                                int64_t o0, int64_t o1, int64_t o2, int64_t o3,
+                                int64_t o4, int64_t o5, int64_t o6, int64_t o7,
+                                int64_t npos, int64_t nbatch, int64_t cap, int64_t groups,
+                                int64_t windowed, int64_t snap_cells, int64_t snap_scales) {
+    int64_t qs[BI_KV_BATCH] = {q0, q1, q2, q3, q4, q5, q6, q7};
+    int64_t outs[BI_KV_BATCH] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    return bi_kv_attn_launch_m(qs, outs, nbatch, cells, scales, part, npos, cap, groups, windowed,
+                               snap_cells, snap_scales);
 }
 
 // The same eight positions through the fused single-walk kernel: one walk loads a position's key and
@@ -10842,6 +10934,48 @@ int32_t bi_kv_put_b8(int64_t cells0, int64_t cells1, int64_t cells2, int64_t cel
                       &ps[0], &ps[1], &ps[2], &ps[3],
                       &ps[4], &ps[5], &ps[6], &ps[7], &cap};
     int rc = launch(g_kernel_kv_put_b8, 8, 1, 1, 128, 1, 1, 0, (void *) stream(), pargs, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// 8.72: snapshot the eight ring slots a wrapped batch is about to overwrite.  `pos0` is the batch's
+// first position; `snap_cells`/`snap_scales` hold row k = the slot of pos0 + k, before the write.
+int32_t bi_kv_snap_b8(int64_t cells, int64_t scales, int64_t snap_cells, int64_t snap_scales,
+                      int64_t pos0, int64_t cap) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_cells = resolve(cells);
+    bi_slot * s_scales = resolve(scales);
+    bi_slot * s_sc = resolve(snap_cells);
+    bi_slot * s_ss = resolve(snap_scales);
+    if (s_cells == 0 || s_scales == 0 || s_sc == 0 || s_ss == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (cap <= 0 || pos0 < 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * 512) ||
+        (bi_size_t) s_scales->bytes < (bi_size_t) (cap * 16)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if ((bi_size_t) s_sc->bytes < (bi_size_t) (8 * 512) ||
+        (bi_size_t) s_ss->bytes < (bi_size_t) (8 * 16)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int64_t cells_addr = s_cells->address;
+    int64_t scales_addr = s_scales->address;
+    int64_t snap_c_addr = s_sc->address;
+    int64_t snap_s_addr = s_ss->address;
+    void * pargs[] = {&cells_addr, &scales_addr, &snap_c_addr, &snap_s_addr, &pos0, &cap};
+    int rc = launch(g_kernel_kv_snap_b8, 8, 1, 1, 128, 1, 1, 0, (void *) stream(), pargs, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }
