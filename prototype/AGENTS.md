@@ -8,3 +8,7 @@ build. Speculative decoding lives in `glimmer_draft.blood` (renamed from `glimme
 Run `blood build blood_inference.main --release` before trusting a server start: the gates alone do
 not prove the binary builds.
 
+
+This repository is PUBLIC. Never write a username, machine/host name, IP address, home directory
+or local model-pack path into code, docs, evidence logs, commit messages, PR bodies or PR comments.
+Say "the serving host", "the 5090", "~" instead.
