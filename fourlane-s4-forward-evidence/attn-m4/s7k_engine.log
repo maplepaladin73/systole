@@ -1,0 +1,5 @@
+ATTN_CALL mode=batched kind=window npos=2048 lanes=4 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=4.194304 us=38.022 gbs=110.31255
+ATTN_CALL mode=serial kind=global npos=262144 lanes=4 calls=4 launches=8 blocks=2176 part_blocks=512 groups=256 cells_mb=536.8709 us=2957.034 gbs=181.55724
+ATTN_CALL mode=batched kind=global npos=262144 lanes=4 calls=1 launches=2 blocks=544 part_blocks=512 groups=256 cells_mb=536.8709 us=775.229 gbs=692.532
+M4_VS_SERIAL worst=1.2293458e-7
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

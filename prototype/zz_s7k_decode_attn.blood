@@ -7,9 +7,12 @@
 /// one full-span layer at 262144 positions, four lanes, batched against serial, plus the
 /// 2048-position window beside it for the 51 windowed calls of a step.
 ///
-/// The arithmetic is untouched -- both arms fold the same partials in the same order, so the
-/// batched output must equal the serial one bit for bit, exactly as s7g asserts at the smaller
-/// cap. The fixture is the s7g one with `ATTN_CAP` at the served context: one global layer and
+/// The windowed arm is untouched arithmetic -- both arms fold the same partials in the same
+/// order, so its batched output equals the serial one bit for bit, as s7g asserts at the
+/// smaller cap. The global arm went to the tensor cores (8.49, `kv_attn_m4`): the Q.K and P.V
+/// dots run in mma.sync with the split-precision f16 fragments of 8.24's parity class, so the
+/// batched output is that class against the serial scalar -- asserted under the same 0.05
+/// bound as `zz_s7j_bign.blood` (measured worst on this fixture: 1.2e-07). The fixture is the s7g one with `ATTN_CAP` at the served context: one global layer and
 /// one windowed layer in a 4-layer range, so the cache costs ~540 MB rather than 7.3 GB.
 namespace glimmer
 
@@ -144,7 +147,8 @@ test "s7k the decode step's attention at 262144, four lanes" {
                 }
             }
         }
-        assert worst_g == 0.0f32
+        std.sys.Stdio.write_out("M4_VS_SERIAL worst=${worst_g}\n")?
+        assert worst_g < 0.05f32
         std.sys.Stdio.write_out(
             "ATTN_PARITY kind=global npos=${S7K_CAP} lanes=4 batch_vs_serial_worst=${worst_g}\n")?
         // What a decode step's attention would cost at these rates: 17 full-span, 51 windowed.
