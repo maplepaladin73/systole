@@ -28,6 +28,7 @@
 // non-negative `cudaError_t`/`cublasStatus_t` passthrough. Callers can tell the spaces apart.
 #include <stdint.h>
 #include <stdlib.h>
+#include <time.h>
 #include <stdio.h>
 #include <dlfcn.h>
 #include <string.h>
@@ -5474,16 +5475,66 @@ int32_t bi_arch_targets_device(void) {
 
 // `cuLaunchKernel`, resolved once. Every kernel entry point needs it, and each of the older ones
 // resolves its own; new code shares this one.
+// Every kernel this shim launches goes through here, so the count and the host time of
+// submission are measurable without touching a call site. The counter is one increment a
+// launch; the clock is env-gated (BI_LAUNCH_TIME=1) because a clock_gettime pair a launch
+// is not free and the gates time real work.
+static bi_fn_culaunch g_launch_raw = 0;
+static unsigned long long g_launch_count = 0;
+static unsigned long long g_launch_ns = 0;
+static int g_launch_timed = -1;
+
+static int bi_launch_counted(void * f, unsigned gx, unsigned gy, unsigned gz,
+                             unsigned bx, unsigned by, unsigned bz,
+                             unsigned smem, void * st, void ** args, void ** extra) {
+    if (g_launch_timed < 0) {
+        const char * e = getenv("BI_LAUNCH_TIME");
+        g_launch_timed = (e != 0 && e[0] == '1') ? 1 : 0;
+    }
+    struct timespec ts0;
+    struct timespec ts1;
+    if (g_launch_timed) {
+        clock_gettime(CLOCK_MONOTONIC, &ts0);
+    }
+    int rc = g_launch_raw(f, gx, gy, gz, bx, by, bz, smem, st, args, extra);
+    if (g_launch_timed) {
+        clock_gettime(CLOCK_MONOTONIC, &ts1);
+        g_launch_ns += (unsigned long long) (ts1.tv_sec - ts0.tv_sec) * 1000000000ull
+                     + (unsigned long long) (ts1.tv_nsec - ts0.tv_nsec);
+    }
+    g_launch_count++;
+    return rc;
+}
+
+/// Count of kernel launches since the last read; the counter resets on read.
+int64_t bi_launch_count(void) {
+    int64_t c = (int64_t) g_launch_count;
+    g_launch_count = 0;
+    return c;
+}
+
+/// Host nanoseconds spent inside cuLaunchKernel since the last read (zero unless
+/// BI_LAUNCH_TIME=1); the counter resets on read.
+int64_t bi_launch_ns(void) {
+    int64_t n = (int64_t) g_launch_ns;
+    g_launch_ns = 0;
+    return n;
+}
+
 static bi_fn_culaunch bi_launch(void) {
-    static bi_fn_culaunch launch = 0;
-    if (launch != 0) {
-        return launch;
+    if (g_launch_raw != 0) {
+        return bi_launch_counted;
     }
     void * drv = bi_dlopen_first((const char * const[]) {"libcuda.so.1", "libcuda.so", 0});
     if (drv == 0) {
         return 0;
     }
-    return (bi_fn_culaunch) dlsym(drv, "cuLaunchKernel");
+    bi_fn_culaunch raw = (bi_fn_culaunch) dlsym(drv, "cuLaunchKernel");
+    if (raw == 0) {
+        return 0;
+    }
+    g_launch_raw = raw;
+    return bi_launch_counted;
 }
 
 // Stores one position: `kv` holds two keys of 128 values then two values, `pos` is the absolute

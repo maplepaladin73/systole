@@ -225,6 +225,8 @@ test "one token step at 262144, four lanes, timed whole" {
             mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
 
+        let _lc0 = cuda.Gpu.launch_count() catch { _ => 0u64 }
+        let _ln0 = cuda.Gpu.launch_ns() catch { _ => 0u64 }
         let t_start = std.sys.Clock.now()
         let _got = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
             at, at, at, at, s0, s1, w, lctx, true,
@@ -236,6 +238,9 @@ test "one token step at 262144, four lanes, timed whole" {
         for i in 0..ph.len() {
             std.sys.Stdio.write_out("  phase ${i}: ${ph[i]} ms\n") catch { _ => () }
         }
+        let lc = cuda.Gpu.launch_count() catch { _ => 0u64 }
+        let ln = cuda.Gpu.launch_ns() catch { _ => 0u64 }
+        std.sys.Stdio.write_out("  step launches: ${lc} (submit ${ln} ns, ${(ln.to_f32() + lc.to_f32() * 0.0f32) / 1.0e6f32} ms)\n") catch { _ => () }
 
         // Prefill, the other half of the benchmark: eight new positions handed to the same call, so each
         // of the 68 layer calls attends a span that grows by one. At full context that is the price of
