@@ -117,6 +117,19 @@ pub extern service Sys {
                          w0: i64, w1: i64, w2: i64, w3: i64,
                          woff: i64, n: i64, eps_bits: i64) -> i32 = "bi_res_norm4";
 
+    priv fn bi_elem_add4(x0: i64, x1: i64, x2: i64, x3: i64, y0: i64, y1: i64, y2: i64, y3: i64,
+                         n: i64) -> i32 = "bi_elem_add4";
+    priv fn bi_elem_silu4(d0: i64, d1: i64, d2: i64, d3: i64, g0: i64, g1: i64, g2: i64, g3: i64,
+                          u0: i64, u1: i64, u2: i64, u3: i64, n: i64) -> i32 = "bi_elem_silu4";
+    priv fn bi_res_gate4(o0: i64, o1: i64, o2: i64, o3: i64, s0: i64, s1: i64, s2: i64, s3: i64,
+                         goff: i64, n: i64) -> i32 = "bi_res_gate4";
+    priv fn bi_res_copy4(dst0: i64, dst1: i64, dst2: i64, dst3: i64, doff: i64, src0: i64, src1: i64,
+                         src2: i64, src3: i64, soff: i64, n: i64) -> i32 = "bi_res_copy4";
+    priv fn bi_res_qk4(q0: i64, q1: i64, q2: i64, q3: i64, k0: i64, k1: i64, k2: i64, k3: i64,
+                       src0: i64, src1: i64, src2: i64, src3: i64, koff: i64, qscale_bits: i64,
+                       cos0: i64, cos1: i64, cos2: i64, cos3: i64, sin0: i64, sin1: i64, sin2: i64,
+                       sin3: i64, dim: i64, nq: i64, nk: i64, rope: i64, eps_bits: i64) -> i32 = "bi_res_qk4";
+
     /// Per-head norm of the query and key rows, the queries scaled, both rotated when `rope` is set.
     priv fn bi_res_qk(q: i64, k: i64, src: i64, koff: i64, qscale_bits: i64, cos: i64, sin: i64,
                       dim: i64, nq: i64, nk: i64, rope: i64, eps_bits: i64) -> i32 = "bi_res_qk";

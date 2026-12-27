@@ -2185,6 +2185,37 @@ treatment for `layer_res8` where the prefill path wants it. Provenance unchanged
 lane-duplicated work into one grid is FlashInfer's plan-and-run shape (Apache-2.0) at elementwise
 scale, and the decision to spend the effort here rather than on graph capture is 8.34's own probe.
 
+### 8.36 The remaining five families follow: 20 launches to 5 a layer call, 78.9 to 77.4 ms a step
+
+`layer_res4`'s other lane-duplicated elementwise families get the same treatment `res_norm4` (8.35)
+gave the norms, one kernel a family with `blockIdx.z` the lane: `elem_add4`, `elem_silu4`,
+`res_gate4`, `res_copy4` and `res_qk4`. Each keeps the single-lane kernel's exact grid.x x blockDim.x
+mapping per lane -- `res_qk4` keeps the one-block-a-head shape with the same per-head warp
+reduction order, so a lane's output stays bit-identical to its own call. The wrapper set takes
+per-lane buffers everywhere the lanes differ and shared scalars where the four calls agreed (the
+`res_copy4` offsets, the `res_qk4` koff/dim/head counts). Per layer call: 20 launches to 5; the
+68-iteration step drops another 1020 launches, and `res_qk4`'s (nq+nk, 1, 4) grid puts 4x the
+blocks in one wave where four serial (nq+nk)-block launches ran.
+
+Measured at 262144, clean card, same day: the four-lane decode step **77434 us -- 51.66 tokens a
+second aggregate -- against 78856 / 50.73 (8.35)** and 82344 / 48.58 (8.33); span 8192 steps at
+39.20 ms (102.03 tok/s) and 32768 at 44.01 ms (90.88 tok/s). The ~1.4 ms is consistent with
+8.34's launch-mechanism bound now that the big fusion win is spent: ~1020 launches at ~1.15 us is
+~1.2 ms, plus tail and gap time on the small kernels. The lane batch stays bit-identical where
+the gates check it, and the parity numbers did not move at all: four lanes 7/7 with 16 of 16
+argmax agreement and the same worst logit difference 0.2559 against logits reaching +/-18.37 as
+before the fusion, s2 1/1, s4 1/1, s7g 1/1, s7j 1/1, s8 prefix 2/2, the server 19/19
+(`elem4-fusion-gates.log` in `fourlane-s4-forward-evidence/`).
+
+With 8.35 and 8.36 together the step is 82.3 -> 77.4 ms and 46.74 -> 51.66 tok/s against the
+operating point the goal started from (85.58 / 46.74), with every change inside the parity gates.
+What is left in `layer_res4` and `forward_looped_res4` is a long tail of once-a-step families (the
+weightless step-start norm, the onorm, the softcaps, the rope uploads) worth a fraction of a
+millisecond; the next real slice is the weight path's dequant instruction stream itself
+(probe-gated NVFP4 `mma.sync` stage B), and the n-gram speculative decode that amortizes the
+whole step across verified tokens. Provenance unchanged: FlashInfer's plan-and-run grid shape
+(Apache-2.0) at elementwise scale, per 8.34's repricing.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
