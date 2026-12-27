@@ -125,7 +125,7 @@ pub struct Slot {
     /// request asked for the thing that needs it.
     pub counts: Vec<u32>
     /// Whether this request opted into speculative decoding (8.37). The schedule speculates only
-    /// for a lane that asked and is greedy without penalties, so the flag is a request, not a
+    /// for a lane that asked and is without penalties, so the flag is a request, not a
     /// promise, and a request that names nothing is served exactly as before.
     pub spec: bool
     /// Next-token logits for the position last written, which is what the next decode token is picked from.
@@ -421,12 +421,16 @@ pub fn batch_step(
 /// `r0..r3` carry the four lanes of the step; `r0..r7` carry the eight positions of a chunk, so the same
 /// eight buffers serve both phases and no lane owns a buffer.
 ///
-/// With `spec` set, a greedy decoding lane can take the chunk slot as a speculative verify (8.37): the
+/// With `spec` set, a decoding lane can take the chunk slot as a speculative verify (8.37): the
 /// lane's own history drafts up to `spec_k` tokens, one weight pass verifies them, the agreed
 /// prefix is kept. A prompt chunk always keeps priority over a verify. `spec_k = 1` is the
-/// drafter disabled: every verify proposes the greedy token alone, which is the same schedule
+/// drafter disabled: every verify proposes the first token alone, which is the same schedule
 /// with nothing speculated -- the reference an enabled drafter is compared against. A lane
-/// must also have asked: the slot's `spec` flag, which the server sets from the request.
+/// must also have asked: the slot's `spec` flag, which the server sets from the request. A
+/// greedy lane keeps the prefix the argmax agrees with; a lane that samples keeps the prefix
+/// its seeded draws agree with (8.58), which is the same property one level up: the emitted
+/// stream is the stream the lane's own sampler produces. A request that names repetition
+/// penalties never speculates, at any temperature.
 pub fn batch_step_duty(
     dev: Dev,
     p: pack.Pack,
@@ -492,12 +496,14 @@ pub fn batch_step_duty(
     // Speculative verify chunks (8.37): with `spec` on, a greedy decoding lane is chunk-shaped work too --
     // a verify is the same eight-position weight pass a prompt chunk is, and the duty gate prices it
     // identically. A prompt chunk always keeps priority: a waiting prompt is time to first token.
-    // Greedy only, and never for a request that names penalties: the draft must reproduce exactly the
-    // token the lane's own sampler would emit, which the seeded draw of a sampling request does not pin.
+    // Never for a request that names penalties: the counts move with every accepted token, so
+    // the draw a draft would have to reproduce changes underneath it. Temperature is not a bar
+    // (8.58): the seeded draw is a function of the row and the position, so the draft and the
+    // acceptance walk can reproduce it exactly, which is what makes speculation lossless.
     if spec && pick_at == 4u64 {
         for i in 0..4u64 {
             if slots[i].state is .Decode && slots[i].want - slots[i].out.len() >= 2u64
-                && slots[i].temperature <= 0.0f32 && slots[i].counts.len() == 0u64
+                && slots[i].counts.len() == 0u64
                 && slots[i].spec && slots[i].logits.len() == VOCAB_ROWS {
                 let due = pace.due_at[i]
                 if pick_by is .LeastRecent {
@@ -566,10 +572,18 @@ pub fn batch_step_duty(
                 ctx.push(slots[chunk_at].out[j])
             }
             let k = if spec_k > 0u64 { spec_k } else { 1u64 }
-            let draft = spec_draft(ctx.view_of(), slots[chunk_at].logits.view_of(), k)
+            let m = slots[chunk_at].out.len()
+            let smp = slots[chunk_at].temperature > 0.0f32
+            let draft = if smp {
+                spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
+                    slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
+                    slots[chunk_at].seed, m)
+            } else {
+                spec_draft(ctx.view_of(), slots[chunk_at].logits.view_of(), k)
+            }
             let tokens: Vec<u32> = Vec.with_capacity(PREFILL_K)
             for j in 0..PREFILL_K {
-                // Pad with the greedy token. The pad positions are beyond the span and their
+                // Pad with the first drafted token. The pad positions are beyond the span and their
                 // cells are never read, but the chunk's rows share one batched activation
                 // quantisation (the same cross-batch parity class as any chunk boundary), so
                 // the pad rows perturb every row's logits slightly: the pads are a real token
@@ -582,7 +596,13 @@ pub fn batch_step_duty(
             let got = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                 mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, kv0, kv1, w, lctx,
                 false, true, mut phases, chunk_at)?
-            let acc = spec_accept(draft.view_of(), got.view_of(), VOCAB_ROWS)
+            let acc = if smp {
+                spec_accept_s(draft.view_of(), got.view_of(), VOCAB_ROWS,
+                    slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
+                    slots[chunk_at].seed, m)
+            } else {
+                spec_accept(draft.view_of(), got.view_of(), VOCAB_ROWS)
+            }
             let room = slots[chunk_at].want - slots[chunk_at].out.len()
             let take = if acc < room { acc } else { room }
             for j in 0..take {
