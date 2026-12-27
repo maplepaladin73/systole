@@ -1,0 +1,122 @@
+/// N-gram speculative decoding, the greedy first cut (PERFORMANCE.md 8.37).
+///
+/// The technique is llama.cpp's n-gram speculative family (MIT, `docs/speculative.md`): draft
+/// continuation tokens from the request's own history, verify every drafted token in one
+/// batched forward, and keep the longest prefix the model's own argmax agrees with. The batched
+/// forward here is the eight-position prefill chunk, which reads the weights once for all eight
+/// positions -- the same weight pass a prompt chunk is -- so a verify costs about a step and
+/// can replace one. No draft model exists for this checkpoint, so the drafter is the lane's own
+/// context: the first drafted token is the greedy token the eager step would emit anyway (it
+/// comes free from the lane's stored logits), and the rest are an n-gram continuation of it.
+///
+/// Greedy only in this cut. Lossless rejection sampling against the seeded temperature draw is
+/// a later piece, so the schedule does not speculate for a request that samples (a temperature
+/// above zero) or names repetition penalties: the draft would have to reproduce `pick_n`'s
+/// exact draw per position, which is a different mechanism, not a faster one.
+namespace glimmer
+
+/// The sentinel `spec_next` returns when no continuation was found. Token ids are u32, so
+/// anything at or above 2^32 can only mean "none".
+pub const SPEC_NO: u64 = 4294967296u64
+
+/// How far back the drafter scans for an n-gram match, in tokens. A 262K context scanned whole
+/// per drafted token would cost more than the step it is trying to shorten, and the matches a
+/// repetitive workload offers are its recent ones, so the scan is bounded: history older than
+/// this window is simply not speculated from.
+pub const SPEC_SCAN: u64 = 65536u64
+
+/// The token at combined position `k`, where the combined sequence is the lane's context
+/// followed by the draft built so far.
+priv fn spec_at(ctx: [u32], draft: [u32], k: u64) -> u32 {
+    if k < ctx.len() {
+        ctx[k]
+    } else {
+        draft[k - ctx.len()]
+    }
+}
+
+/// The next drafted token: the most recent n-gram match for the tail of (context ++ draft),
+/// trying match lengths 3, 2 and 1 in that order, most recent occurrence first -- the shape
+/// llama.cpp's `ngram` drafter uses, at the smallest match lengths that pay. The match itself
+/// sits wholly in the context and the token that followed it is the draft. Returns SPEC_NO
+/// when nothing matches inside the scan window.
+priv fn spec_next(ctx: [u32], draft: [u32]) -> u64 {
+    let n = ctx.len()
+    let d = draft.len()
+    let l = if n + d > 3u64 { 3u64 } else { n + d - 1u64 }
+    while l >= 1u64 {
+        if l < n {
+            let stop = if n - l > SPEC_SCAN { n - l - SPEC_SCAN } else { 0u64 }
+            let i = n - l - 1u64
+            while i >= stop {
+                let hit = true
+                for j in 0..l {
+                    if ctx[i + j] != spec_at(ctx, draft, n + d - l + j) {
+                        hit = false
+                    }
+                }
+                if hit {
+                    return ctx[i + l].to_u64()
+                }
+                if i == 0u64 {
+                    break
+                }
+                i = i - 1u64
+            }
+        }
+        l = l - 1u64
+    }
+    SPEC_NO
+}
+
+/// The draft for a lane's next positions: the greedy token first (the token the eager step
+/// would emit, taken from the lane's stored next-position logits), then up to `max_k - 1`
+/// n-gram continuations from the lane's own history. Stops early when the history offers no
+/// match; a one-token draft verifies but cannot beat the step it replaces, which is the
+/// drafter's honest floor.
+pub fn spec_draft(ctx: [u32], logits: [f32], max_k: u64) -> Vec<u32> {
+    let draft: Vec<u32> = Vec.with_capacity(max_k)
+    draft.push(argmax(logits).to_u32())
+    while draft.len() < max_k {
+        let nxt = spec_next(ctx, draft.view_of())
+        if nxt == SPEC_NO {
+            break
+        }
+        draft.push(nxt.to_u32())
+    }
+    draft
+}
+
+/// How many drafted tokens the verify pass agrees with, greedy. `draft[0]` is accepted by
+/// construction -- it is the argmax the lane's stored logits already chose -- and `draft[i]`
+/// is accepted when the logits row that predicts it carries it as its own argmax. `rows` is
+/// the verify pass's per-position logits with `row i` predicting position `i + 1`; only the
+/// first `draft.len()` rows are read. The row at `accept - 1` is the lane's new stored logits:
+/// its argmax is the correction token a mismatched draft leaves for the next step.
+///
+/// The argmax walk is the engine's own convention (the first maximum wins ties, as `argmax`
+/// and the head path's `argmax_from` do), so acceptance decides exactly what a greedy step
+/// would have emitted.
+pub fn spec_accept(draft: [u32], rows: [f32], vocab: u64) -> u64 {
+    let k = draft.len()
+    if k == 0u64 || rows.len() < k * vocab {
+        return 0u64
+    }
+    let acc = 1u64
+    while acc < k {
+        let base = (acc - 1u64) * vocab
+        let best = 0u64
+        let top = rows[base]
+        for i in 1..vocab {
+            if rows[base + i] > top {
+                top = rows[base + i]
+                best = i
+            }
+        }
+        if best != draft[acc].to_u64() {
+            break
+        }
+        acc = acc + 1u64
+    }
+    acc
+}

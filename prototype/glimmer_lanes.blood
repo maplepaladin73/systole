@@ -149,6 +149,10 @@ pub struct Pace {
     /// Per lane: the first step at which that lane may be served a chunk again, which is also its queue
     /// position, because every lane's is its last service plus the same `duty`.
     pub due_at: Vec<u64>
+    /// Speculative verify chunks run so far, and the tokens they emitted (8.37). The acceptance a
+    /// workload offers is `spec_toks` against `spec_runs` and the draft length.
+    pub spec_runs: u64
+    pub spec_toks: u64
 }
 
 /// A fresh schedule: step 0, no chunk yet, every lane due at once.
@@ -157,7 +161,7 @@ pub fn pace_new() -> Pace {
     for i in 0..4u64 {
         due.push(0u64)
     }
-    Pace { step: 0u64, last_chunk: 0u64, due_at: due }
+    Pace { step: 0u64, last_chunk: 0u64, due_at: due, spec_runs: 0u64, spec_toks: 0u64 }
 }
 
 /// Records a request arriving on `lane`: it is stamped with the last completed step, so it joins the back
@@ -410,6 +414,12 @@ pub fn batch_step(
 ///
 /// `r0..r3` carry the four lanes of the step; `r0..r7` carry the eight positions of a chunk, so the same
 /// eight buffers serve both phases and no lane owns a buffer.
+///
+/// With `spec` set, a greedy decoding lane can take the chunk slot as a speculative verify (8.37): the
+/// lane's own history drafts up to `spec_k` tokens, one weight pass verifies them, the agreed
+/// prefix is kept. A prompt chunk always keeps priority over a verify. `spec_k = 1` is the
+/// drafter disabled: every verify proposes the greedy token alone, which is the same schedule
+/// with nothing speculated -- the reference an enabled drafter is compared against.
 pub fn batch_step_duty(
     dev: Dev,
     p: pack.Pack,
@@ -430,6 +440,8 @@ pub fn batch_step_duty(
     mut r6: Res,
     mut r7: Res,
     move slots: Vec<Slot>,
+    spec: bool = false,
+    spec_k: u64 = 8u64,
 ) -> StepOut
     needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -470,6 +482,33 @@ pub fn batch_step_duty(
         }
     }
 
+    // Speculative verify chunks (8.37): with `spec` on, a greedy decoding lane is chunk-shaped work too --
+    // a verify is the same eight-position weight pass a prompt chunk is, and the duty gate prices it
+    // identically. A prompt chunk always keeps priority: a waiting prompt is time to first token.
+    // Greedy only, and never for a request that names penalties: the draft must reproduce exactly the
+    // token the lane's own sampler would emit, which the seeded draw of a sampling request does not pin.
+    if spec && pick_at == 4u64 {
+        for i in 0..4u64 {
+            if slots[i].state is .Decode && slots[i].want - slots[i].out.len() >= 2u64
+                && slots[i].temperature <= 0.0f32 && slots[i].counts.len() == 0u64
+                && slots[i].logits.len() == VOCAB_ROWS {
+                let due = pace.due_at[i]
+                if pick_by is .LeastRecent {
+                    if pick_at == 4u64 || due < least_due {
+                        least_due = due
+                        pick_at = i
+                    }
+                } else {
+                    let rem = slots[i].want - slots[i].out.len()
+                    if pick_at == 4u64 || rem > most_rem {
+                        most_rem = rem
+                        pick_at = i
+                    }
+                }
+            }
+        }
+    }
+
     // The gate. With no lane decoding nothing is waiting on a token, so prefill runs every step -- the
     // single-request case, and the case §8.9's fill numbers were measured in: it must not change. With a
     // lane decoding, a chunk costs about three of its steps, so one chunk every `duty` steps is the rate and
@@ -484,26 +523,79 @@ pub fn batch_step_duty(
     let chunk_at = if allowed { pick_at } else { 4u64 }
     let chunked = chunk_at < 4u64
     if chunked {
-        let start = slots[chunk_at].taken
-        let pos = slots[chunk_at].pos
-        let plen = slots[chunk_at].prompt.len()
-        let tokens: Vec<u32> = Vec.with_capacity(PREFILL_K)
-        for j in 0..PREFILL_K {
-            tokens.push(slots[chunk_at].prompt[start + j])
-        }
-        let phases: Vec<f32> = Vec.with_capacity(0u64)
-        // head_all = false: the step that follows picks the next token from the last position's logits.
-        let got = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev,
-            p, g, tokens.view_of(), pos, kv0, kv1, w, lctx, false, false, mut phases, chunk_at)?
-        let last = tokens[PREFILL_K - 1u64]
-        let after = start + PREFILL_K
-        slots[chunk_at].taken = after
-        slots[chunk_at].pos = pos + PREFILL_K
-        slots[chunk_at].park_tok = last
-        slots[chunk_at].park_pos = after - 1u64
-        slots[chunk_at].logits = got
-        if after == plen {
-            slots[chunk_at].state = SlotState.Decode
+        if slots[chunk_at].state is .Prefill {
+            let start = slots[chunk_at].taken
+            let pos = slots[chunk_at].pos
+            let plen = slots[chunk_at].prompt.len()
+            let tokens: Vec<u32> = Vec.with_capacity(PREFILL_K)
+            for j in 0..PREFILL_K {
+                tokens.push(slots[chunk_at].prompt[start + j])
+            }
+            let phases: Vec<f32> = Vec.with_capacity(0u64)
+            // head_all = false: the step that follows picks the next token from the last position's logits.
+            let got = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev,
+                p, g, tokens.view_of(), pos, kv0, kv1, w, lctx, false, false, mut phases, chunk_at)?
+            let last = tokens[PREFILL_K - 1u64]
+            let after = start + PREFILL_K
+            slots[chunk_at].taken = after
+            slots[chunk_at].pos = pos + PREFILL_K
+            slots[chunk_at].park_tok = last
+            slots[chunk_at].park_pos = after - 1u64
+            slots[chunk_at].logits = got
+            if after == plen {
+                slots[chunk_at].state = SlotState.Decode
+            }
+        } else {
+            // A speculative verify (8.37): the lane's history drafted up to `PREFILL_K` tokens, all
+            // eight positions are verified in one weight pass, and the agreed prefix is kept. The stale
+            // cells a rejected tail leaves behind sit beyond the lane's span -- attention never reads
+            // past the position it computes -- and are overwritten as decoding continues.
+            let ctx: Vec<u32> = Vec.with_capacity(slots[chunk_at].prompt.len()
+                + slots[chunk_at].out.len())
+            for j in 0..slots[chunk_at].prompt.len() {
+                ctx.push(slots[chunk_at].prompt[j])
+            }
+            for j in 0..slots[chunk_at].out.len() {
+                ctx.push(slots[chunk_at].out[j])
+            }
+            let k = if spec_k > 0u64 { spec_k } else { 1u64 }
+            let draft = spec_draft(ctx.view_of(), slots[chunk_at].logits.view_of(), k)
+            let tokens: Vec<u32> = Vec.with_capacity(PREFILL_K)
+            for j in 0..PREFILL_K {
+                // Pad with the greedy token. The pad positions are beyond the span and their
+                // cells are never read, but the chunk's rows share one batched activation
+                // quantisation (the same cross-batch parity class as any chunk boundary), so
+                // the pad rows perturb every row's logits slightly: the pads are a real token
+                // the model itself chose, which keeps the noise the same class a real chunk's
+                // is and matches the drafter-disabled reference's pads exactly.
+                tokens.push(draft[0u64])
+            }
+            let phases: Vec<f32> = Vec.with_capacity(0u64)
+            // head_all = true: acceptance needs every position's logits, not only the last.
+            let got = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
+                mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, kv0, kv1, w, lctx,
+                false, true, mut phases, chunk_at)?
+            let acc = spec_accept(draft.view_of(), got.view_of(), VOCAB_ROWS)
+            let room = slots[chunk_at].want - slots[chunk_at].out.len()
+            let take = if acc < room { acc } else { room }
+            for j in 0..take {
+                slots[chunk_at].out.push(draft[j])
+            }
+            // The lane's stored logits become the row of the last position it emitted: the row's
+            // argmax is the correction a rejected draft leaves, and the step that follows writes it
+            // at the position it belongs to, exactly as a prompt chunk hands the last position's
+            // logits to the step.
+            let keep = take - 1u64
+            let row: Vec<f32> = Vec.with_capacity(VOCAB_ROWS)
+            for j in 0..VOCAB_ROWS {
+                row.push(got[keep * VOCAB_ROWS + j])
+            }
+            slots[chunk_at].park_tok = draft[take - 1u64]
+            slots[chunk_at].park_pos = slots[chunk_at].pos + keep
+            slots[chunk_at].logits = row
+            slots[chunk_at].pos = slots[chunk_at].pos + take
+            pace.spec_runs = pace.spec_runs + 1u64
+            pace.spec_toks = pace.spec_toks + take
         }
         // The two stamps the next iterations read: this is when the schedule last spent a chunk, and this
         // is where the served lane goes in the queue -- behind every lane served before it, because every
