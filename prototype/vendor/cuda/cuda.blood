@@ -112,6 +112,11 @@ pub service Gpu {
     /// `dst = src * (1/sqrt(mean(src^2) + eps)) * w[woff ..]`. A zero-handle `w` is a weightless norm.
     /// `src` and `dst` may be the same buffer.
     fn res_norm(dst: Buffer, src: Buffer, w: Buffer, woff: u64, n: u64, eps: f32) fails { Error }
+    /// The four lanes' res_norm in one launch (PERFORMANCE.md 8.35): bit-identical to four
+    /// `res_norm` calls, the lane selected by the kernel's blockIdx.z.
+    fn res_norm4(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, s0: Buffer, s1: Buffer,
+        s2: Buffer, s3: Buffer, w0: Buffer, w1: Buffer, w2: Buffer, w3: Buffer, woff: u64, n: u64,
+        eps: f32) fails { Error }
 
     /// The queries and keys normed per head, in place in their own buffers: `nq` heads out of `src` from
     /// the start, then `nk` heads from element `koff`. The queries are scaled by `qscale`, the keys are
@@ -808,6 +813,42 @@ pub layer Live: Gpu needs { Sys } {
             fail Error.KernelLoadFailed { code: rc }
         }
         fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// The four lanes' res_norm in one launch (PERFORMANCE.md 8.35): bit-identical to four
+    /// `res_norm` calls, the lane selected by the kernel's blockIdx.z.
+    fn res_norm4(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, s0: Buffer, s1: Buffer,
+        s2: Buffer, s3: Buffer, w0: Buffer, w1: Buffer, w2: Buffer, w3: Buffer, woff: u64, n: u64,
+        eps: f32) fails { Error } {
+        if d0.bytes < n * 4u64 || d1.bytes < n * 4u64 || d2.bytes < n * 4u64 || d3.bytes < n * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4u64, actual: d0.bytes }
+        }
+        if s0.bytes < n * 4u64 || s1.bytes < n * 4u64 || s2.bytes < n * 4u64 || s3.bytes < n * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4u64, actual: s0.bytes }
+        }
+        if w0.handle.to_i64() != 0i64 && w0.bytes < (woff + n) * 4u64 {
+            fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w0.bytes }
+        }
+        if w1.handle.to_i64() != 0i64 && w1.bytes < (woff + n) * 4u64 {
+            fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w1.bytes }
+        }
+        if w2.handle.to_i64() != 0i64 && w2.bytes < (woff + n) * 4u64 {
+            fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w2.bytes }
+        }
+        if w3.handle.to_i64() != 0i64 && w3.bytes < (woff + n) * 4u64 {
+            fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w3.bytes }
+        }
+        let rc = Sys.bi_res_norm4(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), s0.handle.to_i64(), s1.handle.to_i64(), s2.handle.to_i64(),
+            s3.handle.to_i64(), w0.handle.to_i64(), w1.handle.to_i64(), w2.handle.to_i64(),
+            w3.handle.to_i64(), woff.to_i64(), n.to_i64(), eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
     }
 
     /// Four lanes through one pass of the codes: `d{j}[r] = dequant(row r) * x{j} * ts`.
