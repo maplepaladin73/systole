@@ -1,0 +1,28 @@
+NVIDIA GeForce RTX 5090, 595.91.07
+init ok
+stream ok
+eager start
+capture start
+ending
+graph ok
+exec ok
+CAPTURE PROBE PASS: 3000 trivial launches, eager 3.451 ms, graph replay 2.399 ms, replay again 1.933 ms
+  launch overhead: eager 1.15 us a launch, graph 0.64 us a launch, saved 1.5 ms a 3000-launch step
+init ok
+stream ok
+eager start
+capture start
+ending
+graph ok
+exec ok
+CAPTURE PROBE PASS: 3000 trivial launches, eager 3.454 ms, graph replay 2.235 ms, replay again 1.934 ms
+  launch overhead: eager 1.15 us a launch, graph 0.64 us a launch, saved 1.5 ms a 3000-launch step
+init ok
+stream ok
+eager start
+capture start
+ending
+graph ok
+exec ok
+CAPTURE PROBE PASS: 3000 trivial launches, eager 3.425 ms, graph replay 2.264 ms, replay again 1.934 ms
+  launch overhead: eager 1.14 us a launch, graph 0.64 us a launch, saved 1.5 ms a 3000-launch step
