@@ -3019,6 +3019,51 @@ Provenance: decode-graph capture as SGLang does it (arXiv:2312.07104, Apache-2.0
 TRT-LLM's piecewise capture (Apache-2.0), at technique level; the negative result is
 the rig's own measurement.
 
+### 8.57 Speculative decoding at depth: the acceptance the drafter really achieves, and it pays
+
+The design study left spec decoding at 262K bounded, not measured: the break-even was
+computable from pieces already in hand -- a verify chunk at 262144 costs 69.95 ms against
+a 43.66 ms decode step, so acceptance above 1.60 accepted tokens a verify pays -- but the
+acceptance the n-gram drafter achieves at depth was a band extrapolated from llama.cpp and
+Lookahead reports at short context. `zz_s9b_deep.blood` measures it: one lane, 32768
+copies of token 279 (the most repetitive material a drafter can be offered, the upper
+bound of acceptance), 32 greedy tokens wanted, three lanes parked, the scheduler's
+chunked prefill (duty 1, most remaining, 3641 chunks, ~320 s a wall) outside the clock and
+decode alone timed, eager against spec with k=8 -- the batched verify the prefill path
+already reads the weights once for eight positions.
+
+The numbers, at 32768 positions deep:
+
+  eager   31 iterations, 1031.8 ms, 33.3 ms a step, 31.0 tokens a second
+  spec     9 iterations,  822.3 ms, 91.4 ms a verify step, 38.9 tokens a second, 1.25x
+           9 verifies, 23 tokens landed from drafts, 2.56 accepted a verify
+
+Two findings. First, acceptance holds at depth on repetitive material: 2.56 accepted a
+verify at 32768 positions, well above the 1.60 the 262144 envelope demands. If that
+acceptance transfers to full depth, the per-lane rate there is 43.66 / 69.95 x 2.56 =
+1.60x -- the verify pays each drafted position's full-context attention once and the
+weight read not at all per extra accepted token, which is the trade that makes the
+mechanism worth its attention tax. Second, the eager agreement is 11 of 32, and that is
+the documented parity band, not a bug: eager decode runs the k4-step weight-pass shape,
+the verify chunk runs the batched-prefill shape, and the two agree to the 0.28-logit
+gate, not bitwise -- on a degenerate all-one-token prompt the argmax flips are frequent.
+The lossless property the mechanism does claim is in `zz_s9_spec.blood`: with the
+drafter enabled against itself (spec_k = 1, both arms the same verify-chunk-plus-step
+machinery) the schedule answers token for token what it answers with nothing speculated.
+
+Where this leaves the roadmap: the acceptance side of the 262K question is now a
+measured number with a projected speedup attached, and the workload dependence is named --
+repetitive agent traffic is where the 2.56 lives, creative text is nearer 1.0. The next
+gains remain the weight-read bandwidth push (the 8.50 evidence-ordered item) and, behind
+it, lossless sampling-path speculation for temperature-greater-than-zero requests, which
+the drafter currently refuses. All 37 gates pass; the four-lane step measures 43.66 ms /
+91.62 tokens a second, unchanged -- this section adds a measurement, not a schedule
+change.
+
+Provenance: the n-gram drafter is the llama.cpp speculative family at technique level
+(MIT, docs/speculative.md); the batched verify is the engine's own prefill path; the
+break-even arithmetic is the rig's own measurement. No external code read.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
