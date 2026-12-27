@@ -3390,6 +3390,51 @@ Provenance: the finding and the accounting are this engine's own; the capture
 technique and its negative-on-decode result are 8.54-8.56's (SGLang arXiv:2312.07104
 and TRT-LLM piecewise capture, Apache-2.0, credited in section 9).
 
+### 8.66 The prefill path never got the 8.35/8.36 elementwise fusion: 80 launches a layer call price at ~3.7-6.4% of the chunk (CPU probe, no GPU run)
+
+8.35/8.36 fused the four-lane decode path's duplicated elementwise families --
+`res_norm`, `elem_add`, `elem_silu`, `res_gate`, `res_copy`, `res_qk` -- into one
+launch each (`blockIdx.z` the lane, the `*4` twins), 82.3 -> 77.4 ms a step, and 8.35
+said the eight-position prefill path `layer_res8` "keeps its eager calls; it was not
+the target". This CPU probe (5090 serving on 8011, 25.7 GB used; nothing on the card
+touched) prices catching prefill up.
+
+`layer_res8` (after 8.64) still issues those six families a position at a time:
+32 `res_norm`, 16 `elem_add`, 8 each of `elem_silu`, `res_qk`, `res_gate`, `res_copy`
+= **80 launches a layer call**. Fusing each family to one eight-position launch
+(`blockIdx.z = position`, the same body the `*4` twins already run) takes the arms
+**94 -> 20** and **127 -> 53** launches a layer call, and the 68 layer calls
+**5,416 -> 1,568 launches** (-3,848; the chunk 5,478 -> ~1,630 with `forward_prefill`'s
+own 37 and the head).
+
+What the stored prefill trace (`/tmp/prefill262k.sqlite`, the same 2.316 s / 96,954-kernel
+export 8.65 read) says: the six families are 59,946 launches and **150.37 ms of the
+2,193 ms kernel time (6.9%)**; in the trace's steady phase A (0.1-1.9 s, 74,639 kernels
+over 1,800 ms) GPU idle is **59.31 ms (3.30%)**, and only **20.14 ms** of it follows a
+fused family (12.19 ms of sub-5 us ordinary gaps + 7.95 ms of the pre-8.64 host-adapter
+spikes); 39.17 ms follows kernels this fusion leaves alone. The ordinary per-launch gap
+in phase A is **267 ns**, so fusing 45,600 -> 5,700 launches removes **10.67 ms**:
+**6.4% of the 166.3 ms batched chunk** (12.5% of the 85.2 ms four-lane chunk). The
+stored host-submission figure (1.603 us/launch, `elementwise-launch-cost.log`) cross-checks
+3,848 launches at **6.17 ms (3.7%)**; the two bracket the saving. The trace predates 8.64,
+so its spikes are the host adapter's memcpy+sync pairs 8.64 removed; the sub-5 us gap is
+the launch-count term and is what this prices. The 3.30% idle is the ceiling -- a fusion
+cannot recover what it no longer sits between.
+
+The GPU work (bytes touched, one pass a position) is unchanged. Bench-first: a GPU probe
+(`zz_s7m_elem8.blood`) builds the six eight-position twins beside the `*4` kernels (one
+more `blockIdx.z` case, aliases `r0..r7`), pins parity bit-identical against the eight
+single-position calls, and times a chunk at 262144 before/after. Not claimed as measured
+until that runs with 8011 stopped.
+
+Gates (CPU-only): `blood check` ok; `blood build blood_inference.main --release` ok
+(`LIBRARY_PATH=/tmp`). No engine code changed, so no GPU gate was run and no parity
+claim is made. Evidence: `fourlane-s4-forward-evidence/prefill-elem8-fusion/`
+(probe script, `probe.log`, README with the GPU probe spec).
+
+Provenance: the fusion shape is 8.35/8.36's own (FlashInfer's plan-and-run grid shape,
+Apache-2.0, already credited in section 9); the prefill gap is this engine's own.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
