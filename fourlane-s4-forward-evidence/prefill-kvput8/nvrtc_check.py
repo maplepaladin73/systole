@@ -7,10 +7,11 @@ and compiles the translation unit with NVRTC for compute_120.  No GPU is
 touched: nvrtcCompileProgram is a compiler call.
 """
 import ctypes
+import os
 import re
 import sys
 
-SHIM = "/home/robert/systole/prototype/vendor/cuda/shim.c"
+SHIM = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "prototype", "vendor", "cuda", "shim.c"))
 PARTS = ["BI_KERNEL_SRC", "BI_LORA_L4_SRC", "BI_KV_L4_SRC", "BI_KV_F_SRC",
          "BI_KV_M_SRC", "BI_KV_M4_SRC", "BI_LOOP_SRC", "BI_WGEMM_SRC", "BI_TMA_SRC"]
 
