@@ -52,8 +52,8 @@ test "s7m the eight-position elementwise kernels are bit-identical to eight sing
             w8.push(b_w)
             da8.push(b_a)
             db8.push(b_b)
-            // single-position reference into da8[i]
-            cuda.Gpu.res_norm(b_a, b_s, b_w, 0u64, n, RMS_EPS)?
+            // single-position reference into db8[i] (da8 is the batch's output)
+            cuda.Gpu.res_norm(b_b, b_s, b_w, 0u64, n, RMS_EPS)?
         }
         cuda.Gpu.res_norm8(da8[0u64], da8[1u64], da8[2u64], da8[3u64], da8[4u64], da8[5u64],
             da8[6u64], da8[7u64], s8[0u64], s8[1u64], s8[2u64], s8[3u64], s8[4u64], s8[5u64],
@@ -62,8 +62,8 @@ test "s7m the eight-position elementwise kernels are bit-identical to eight sing
         cuda.Gpu.sync()?
         let ref0 = blood_inference.zeros(n)
         let got0 = blood_inference.zeros(n)
-        cuda.Gpu.download(da8[0u64], mut ref0.view_of_mut())?
-        cuda.Gpu.download(db8[0u64], mut got0.view_of_mut())?
+        cuda.Gpu.download(db8[0u64], mut ref0.view_of_mut())?
+        cuda.Gpu.download(da8[0u64], mut got0.view_of_mut())?
         std.sys.Stdio.write_out("  res_norm8 vs eight calls: worst ${s7m_worst(got0, ref0, n)}\n") catch { _ => () }
         assert s7m_worst(got0, ref0, n) == 0.0f32
 
