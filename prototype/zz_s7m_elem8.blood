@@ -11,7 +11,9 @@
 ///   1. parity: for each of the six kernels, eight distinct inputs through the eight-position
 ///      kernel against the eight single-position calls -- bit-identical (the *4 twins' own claim,
 ///      carried to eight);
-///   2. rate: `forward_prefill` batched at 262144 against the 8.25 166.26 ms chunk.
+///   2. rate: `forward_prefill` batched at 262144 against the 8.68 measured 65.22 ms
+///      (the 8-position batched chunk, head_all=true; 8.64 measured 64.88 ms).  The
+///      166.26 ms "8.25" figure elsewhere in this repo is the four-lane chunk, not this one.
 namespace glimmer
 
 /// The largest absolute difference between two buffers of `n` f32, read back to the host.
@@ -329,9 +331,10 @@ test "s7m the fused prefill chunk at 262144 costs what 8.66 priced" {
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
         let usb = (std.sys.Clock.now() - t0).to_f32() / 1.0e3f32
         std.sys.Stdio.write_out("  elem8 batched chunk at 262144 (head_all): ${usb} us, ${usb / 8.0f32} us a position\n") catch { _ => () }
-        std.sys.Stdio.write_out("  against the 8.25 chunk: 166256.55 us (8.66 priced ~6-10 ms off)\n") catch { _ => () }
-        // 8.66 priced 3.7-6.4% off the launch count; fail only if it is worse than the 8.25 band.
-        assert usb < 166256.55f32 * 1.02f32
+        std.sys.Stdio.write_out("  against the 8.68 batched chunk: 65220 us (8.64: 64880 us; not the four-lane 166256.55)\n") catch { _ => () }
+        // 8.66 priced the 4,760 removed launches at 1.27-7.63 ms; fail only if the chunk is
+        // worse than the 8.68 batched measurement (65.22 ms) outside the run-to-run band.
+        assert usb < 65220.0f32 * 1.05f32
 
         res_free(ra)
         res_free(rb)

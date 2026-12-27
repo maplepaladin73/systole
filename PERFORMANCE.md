@@ -3561,12 +3561,15 @@ its own call's (the claim `*4` carries to eight; pinned by the parity arm of
 the two `elem_add` clusters and all four `res_norm` clusters).
 
 Price, from 8.66's own brackets (kernel work and bytes touched are unchanged; what is removed is
-launches):
+launches), against the 8.68 measured batched chunk at 262144 (head_all=true, 65.22 ms; 8.64
+measured 64.88 ms).  Note the 166.26 ms "8.25" figure quoted in earlier sections is the
+four-lane chunk, not the eight-position batched chunk -- the lead flagged this at 15:18 and the
+constant here is the batched one:
 
-| basis | removed launches | saving | share of the 166.26 ms batched chunk |
+| basis | removed launches | saving | share of the 65.22 ms batched chunk (8.68) |
 |---|---|---|---|
-| 1.603 us / launch (host submission) | 4,760 | 7.63 ms | 4.6 % |
-| 267 ns / launch (trace ordinary gap) | 4,760 | 1.27 ms | 0.8 % |
+| 1.603 us / launch (host submission) | 4,760 | 7.63 ms | 11.7 % |
+| 267 ns / launch (trace ordinary gap) | 4,760 | 1.27 ms | 1.9 % |
 
 What was verified CPU-only (the 5090 was serving on port 8011, ~25.7 GB used): `blood check` ok,
 `blood build blood_inference.main --release` ok (`LIBRARY_PATH=/tmp`), `gcc -fsyntax-only
@@ -3575,7 +3578,8 @@ vendor/cuda/shim.c` ok, NVRTC compile of the embedded `BI_KERNEL_SRC` with
 green (`glimmer_math` 7/7, `glimmer_http` 9/9, `glimmer_sample` 4/4, `glimmer_serve4` 20/20,
 `pack_engine` 1/1, `zz_s7b_tokens` 4/4). Not claimed as measured: the GPU gate is
 `zz_s7m_elem8.blood` — parity of each eight-position kernel against eight single-position calls
-per position, and the batched chunk at 262144 against the 8.25 166.26 ms — plus
+per position, and the batched chunk at 262144 against the 8.68 65.22 ms batched measurement (not the 166.26 ms
+four-lane figure) — plus
 `zz_s6_prefill_parity`, `zz_s6_prefill_batch`, `zz_s5_262k`, the full suite and the build with the
 pack set. Evidence: `fourlane-s4-forward-evidence/prefill-elem8-kernels/` (generator, launch
 census, `probe.log`, `gates.log`, README).
