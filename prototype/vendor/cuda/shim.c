@@ -9448,9 +9448,9 @@ int32_t bi_elem_silu8(int64_t d0, int64_t d1, int64_t d2, int64_t d3,
         ua[i] = s->address;
     }
     int i_n = (int) n;
-    void * args[] = {&da[0], &da[1], &da[2], &da[3], &da[4], &da[5], &da[6], &da[7],
-                     &ga[0], &ga[1], &ga[2], &ga[3], &ga[4], &ga[5], &ga[6], &ga[7],
-                     &ua[0], &ua[1], &ua[2], &ua[3], &ua[4], &ua[5], &ua[6], &ua[7], &i_n};
+    void * args[] = {&ga[0], &ga[1], &ga[2], &ga[3], &ga[4], &ga[5], &ga[6], &ga[7],
+                     &ua[0], &ua[1], &ua[2], &ua[3], &ua[4], &ua[5], &ua[6], &ua[7],
+                     &da[0], &da[1], &da[2], &da[3], &da[4], &da[5], &da[6], &da[7], &i_n};
     bi_fn_culaunch launch = bi_launch();
     if (launch == 0) {
         return BI_ERR_NO_NVRTC;
