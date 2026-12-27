@@ -3217,6 +3217,21 @@ Provenance: the layout permutation is the Marlin weight-swizzle lineage (arXiv:2
 at technique level, as 8.60 credited; the upload-side permutation point, the inverse-read
 forms and the device layout contract are ours.
 
+### 8.62 The build was broken by a file name: glimmer_spec.blood -> glimmer_draft.blood
+
+`blood check` and `blood test` were green at 8.37 through 8.61, yet `blood build
+blood_inference.main --release` failed at head with `[load] rejected unbound_name: spec_draft_s
+(glimmer_lanes.blood)` and the same for `spec_draft` before 8.58. Cause: Blood treats files named
+`*_spec.blood` (and `*_tests.blood`, `tests.blood`) as test batches that builds skip -- the guide's
+packages topic says so -- and the speculative-decoding module was called `glimmer_spec.blood`
+since 8.37. check/test saw its definitions, build never loaded the file. The fix is a rename to
+`glimmer_draft.blood` (the namespace `glimmer` and every caller stay untouched); it is the
+blood-lang issue #318 (`blood check` passes but `blood build` fails when non-test code uses a
+`*_spec.blood` file), confirmed still open on 0.0.21 and 0.0.25.
+
+Lesson recorded in `prototype/AGENTS.md`: gates passing is not a build passing. Every server
+candidate must run `blood build blood_inference.main --release` before it is seated on 8011.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
