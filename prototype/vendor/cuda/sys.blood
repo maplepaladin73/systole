@@ -68,6 +68,12 @@ pub extern service Sys {
     /// negative shim error code. Queried from the driver's SM count and the kernel's occupancy.
     priv fn bi_kv_wave_groups() -> i64 = "bi_kv_wave_groups";
 
+    /// Kernel launches since the last read (resets on read).
+    priv fn bi_launch_count() -> i64 = "bi_launch_count"
+
+    /// Host nanoseconds inside cuLaunchKernel since the last read (BI_LAUNCH_TIME=1; resets).
+    priv fn bi_launch_ns() -> i64 = "bi_launch_ns"
+
     /// 1 when the architecture the kernel was compiled for matches device 0's compute capability.
     priv fn bi_arch_targets_device() -> i32 = "bi_arch_targets_device";
 

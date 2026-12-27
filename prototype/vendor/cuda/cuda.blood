@@ -297,6 +297,13 @@ pub service Gpu {
     /// One block is launched per (group, KV head); the value comes from the driver's SM count and
     /// the kernel's own occupancy, so it is a property of the card and not a hardware constant here.
     fn kv_wave_groups() -> i64 fails { Error }
+
+    /// Kernel launches since the last read. Reading resets the counter.
+    fn launch_count() -> u64 fails { Error }
+
+    /// Host nanoseconds spent submitting kernels since the last read, when BI_LAUNCH_TIME=1
+    /// is set for the process. Reading resets the counter.
+    fn launch_ns() -> u64 fails { Error }
     /// Whether the architecture the kernel was compiled for matches the device it is running on.
     fn arch_targets_device() -> bool fails { Error }
     /// Blocks until the device queue is drained.
@@ -1973,6 +1980,14 @@ pub layer Live: Gpu needs { Sys } {
         groups
     }
 
+    fn launch_count() -> u64 fails { Error } {
+        // A monotonically growing counter cannot be negative; no error branch is needed.
+        Sys.bi_launch_count().to_u64()
+    }
+
+    fn launch_ns() -> u64 fails { Error } {
+        Sys.bi_launch_ns().to_u64()
+    }
     fn kernel_arch() -> str fails { Error } {
         let raw: Vec<u8> = Vec.with_capacity(64u64)
         for _ in 0..64u64 { raw.push(0u8) }

@@ -2785,6 +2785,49 @@ softmax the m-kernel already credits (PERFORMANCE.md 8.24; FlashAttention MIT, F
 Apache-2.0); nothing read from any source. Evidence: `fourlane-s4-forward-evidence/attn-m4/`
 (generator, both kernel variants, both benches, sweep and engine logs).
 
+### 8.50 The step's remaining 10 ms, counted: 2294 launches, 2.65 ms of driver, and nine sync points
+
+8.49 left the step at 47.0 ms against ~37 ms of named GPU work (weights ~22 at 814 GB/s,
+17 m4 layers ~13.2, 51 windowed ~1.9). Two instruments close where the other ~10 ms lives:
+a counting trampoline in the shim (`bi_launch_count` / `bi_launch_ns`, one increment a
+launch, clock env-gated behind `BI_LAUNCH_TIME=1`), and `zz_s5_262k` printing the count for
+the timed step. Measured at the 262K four-lane operating point:
+
+| instrument | value |
+|---|---|
+| one decode step | 46.92 ms |
+| kernel launches in the step | **2294** (33.7 a layer call, 68 calls) |
+| host time inside cuLaunchKernel | 2.65 ms (1.16 us a launch) |
+| phases: pass0 / entry / core / coda / head | 19.71 / 0.41 / 14.28 / 10.95 / 1.04 ms |
+
+So the driver call is not the wall: 2.65 ms of 10. The rest decomposes into per-launch GPU
+gaps across 2294 launches wherever the queue runs dry, and -- the structural piece -- nine
+host sync points a step: the loop entry and the four mixers a pass run on the host, so each
+is a blocking device-to-host read that drains the queue, host arithmetic, and an upload
+after which the queue refills launch by launch while the card idles between them. The core
+phase carries the eight mixer sync points and pays 14.28 ms for 32 calls whose GPU work
+arithmetic puts at ~11.6; the coda's 18 calls (all windowed, no sync points but short
+kernels) pay 10.95 for ~6.5. Short kernels plus an empty queue is exactly where per-launch
+latency is visible -- the same signature the design study's launch-overhead item predicted,
+now with a measured size.
+
+The arcs this orders, by evidence:
+
+* **A, the mixers and entry onto the device** (rank-16 LoRA matmuls; a GEMV-class kernel
+  each). Kills the nine sync points and their drain/refill ramps, and is the prerequisite
+  for any capture: a host-computed value inside the loop body is a barrier no graph can
+  cross.
+* **B, a launch-count diet**: 33.7 launches a call is norms, residual adds and scale
+  applies as standalone kernels around seven GEMVs and the attention pair. Fusing the
+  elementwise chain into GEMM epilogues (the norm+quant fusion every major engine ships)
+  halves the count and halves the exposure of per-launch gaps.
+* **C, CUDA-graph capture of the loop body** once A lands: the 10 ms prize is now measured,
+  not assumed, and the loop body is static across the 68 calls.
+
+Provenance: the instrument and its findings are ours. The fusion and capture patterns are
+technique-level from the engines already credited (vLLM, SGLang, Apache-2.0; PERFORMANCE.md
+section 4 / the near-peer study); nothing read from any source. Evidence:
+`fourlane-s4-forward-evidence/step-decomp/` (the instrumented step log, the gate run).
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
