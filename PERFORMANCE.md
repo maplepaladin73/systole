@@ -3109,6 +3109,47 @@ sampling-agreement form of Leviathan-style rejection sampling (arXiv:2211.17192)
 vLLM ships for its draft models (Apache-2.0), adapted to a deterministic n-gram drafter;
 llama.cpp's speculative family (MIT) remains the drafting technique. No external code read.
 
+### 8.59 The temperature curve at depth: n-gram speculation is a greedy lane's win
+
+8.57 measured greedy speculation at 32768 positions (2.56 accepted a verify, 1.26x) and
+8.58 wired the lossless sampling path; the open question was the curve between them.
+`zz_s9d_temp.blood` measures it -- the zz_s9b shape (one lane, 32768 copies of token 279,
+32 tokens, three lanes parked, the scheduler's chunked prefill outside the clock, decode
+alone timed) at temperatures 0.2 and 0.8, eager against spec through one shared
+`deep_arm` helper, so the arms differ in nothing but the knob:
+
+| temperature | accepted a verify | eager | spec | verdict |
+|---|---|---|---|---|
+| 0 (8.57, greedy) | 2.56 | 31.0 tok/s | 38.9 tok/s, 1.26x | pays |
+| 0.2 | **1.00** | 30.1 tok/s | 21.9 tok/s, **0.73x** | loses |
+| 0.8 | **1.00** | 30.8 tok/s | 22.6 tok/s, **0.73x** | loses |
+
+The mechanism of the loss is exact, and it is the acceptance walk's own semantics: a
+drafted token is accepted only when the seeded draw at that position is the drafted token
+itself. The n-gram drafter proposes the mode's continuation -- here token 279, the whole
+history -- but a lane that samples leaves the mode, and on this degenerate context the
+model's distribution is diffuse enough that the draw diverges from 279 at the first
+verified position on every verify, at both temperatures. The chain breaks at position
+one: only the constructed first draft token lands, a verify buys one token, and a verify
+at this span costs about 2.7 steps (91.4 against 34.3 ms), so 1.0 a verify is 0.73x.
+The eager agreement of 7 of 32 is the same story from the other side: the two weight-pass
+shapes and the sampling both move the stream, which is the documented parity band and
+not a losslessness break -- the determinism assertion in zz_s9c_sample.blood still holds
+token for token.
+
+So the structural conclusion for the roadmap: an n-gram drafter and a sampling lane
+disagree precisely where temperature is not zero, and they agree at zero, which is the
+greedy case already measured. The win for sampling lanes must come from a drafter that
+proposes sampled continuations -- the loop-native self-speculation item of the design
+study, behind its own parity questions -- not from the request's own history. The wiring
+of 8.58 stays as it is (lossless, deterministic, gated); the serve flag's documentation
+now carries the measurement, so a request that asks for spec while sampling knows what
+it is buying.
+
+Provenance: the measurement and the helper are ours; the acceptance semantics are 8.58's
+(Leviathan-lineage sampling agreement, arXiv:2211.17192, as credited there); the workload
+shape is 8.57's.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
