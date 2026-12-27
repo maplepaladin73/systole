@@ -1812,6 +1812,57 @@ precision split CUTLASS's 3xTF32 GEMM uses for fp32 work on tensor cores, applie
 sm_120 fragment layouts were verified against the hardware with the one-hot probe above rather
 than taken from any header.
 
+### 8.25 The tensor-core weight GEMM: in-register decode and mma f16 tiles, 670 GB/s where the scalar path ran 253-403
+
+The batched chunk of 8.24 was bound by the weight read: attention had gone to the tensor cores, but
+the five projections a layer call still ran `gemv_nvfp4_k8v`, one dequant and one FMA a weight
+element a thread, issue-bound at 403 GB/s. `gemm_nvfp4_m` replaces it on the prefill path: a block
+owns 64 weight rows at 1024 threads and walks K in 256-dim chunks double-buffered, the eight
+positions are one mma M extent of 16 (eight live rows, eight dead), and the products run as
+mma.sync m16n8k16 f16 tiles with the accumulator in f32. The weight side needs no precision split --
+an e2m1 code times an e4m3 scale is exact in f16 -- but sm_120 has no cvt from e2m1 (ptxas refuses
+it), so the code byte goes through a 256-entry byte -> f16x2 table in shared built once a block,
+and the scale through a 256-entry f16 table the same way. The activation carries the same two-term
+split as 8.24's attention dot: a high f16 and a low f16 residual, exact to ~22 mantissa bits, so
+the tile dot matches the scalar path's f32 within reduction order.
+
+Same-day A/B, the same `four lanes` test run on the committed tree and then on this one:
+
+| | before (k8v) | after (mma GEMM) |
+|---|---|---|
+| prefill chunk, 8 positions, 262144 | 103.85 ms, 12.98 ms a position | 78.22 ms, **9.78 ms a position** (102.28 tok/s, 1.33x) |
+| chunk at 8192 / 32768 | 11.44 / 11.58 ms a position | 8.24 / 8.37 ms a position |
+| batched phases 0-4 | 46.03 + 0.81 + 30.35 + 24.80 + 0.71 | 33.27 + 0.80 + 24.33 + 18.03 + 0.71 |
+| decode step at 262144 | 94.43 ms | 94.41 ms |
+
+The weights spread across phases 0, 2 and 3, and all three shrank -- by 12.8, 6.0 and 6.8 ms --
+which is the 25.6 ms the chunk lost; no phase without weight work moved. Decode is untouched by
+design: the step still runs the four-lane scalar kernel, and the A/B's 20 us difference is run
+noise.
+
+The kernel alone, on the 8192 x 44928 tensor with eight distinct activations: 311.2 us a call,
+670 GB/s of the 207.7 MB it moves (codes 184, scales 23, x 1.4), against the scalar eight-column
+kernel's 726 us / 253 GB/s and the pipelined k8v's 457 us / 403 GB/s (8.9's sweep). The floor is
+122 us at 1.69 TB/s. Parity: exact against the scalar dequant at small K (worst 4.8e-7, the s6
+batch gate), 2.4e-5 relative at full K, which is f32 reduction-order noise -- the arithmetic per
+element is identical, only the join order of the four K parities differs.
+
+Gates: prefill parity 1/1, worst 0.1306 of logits to +/-18 over eight positions, argmax 8/8 against
+the 0.28 bound; the batch gate 3/3; the attention split 1/1; bign 1/1; four lanes 7/7 with the
+sixteen-token test 16/16, worst 0.247.
+
+What is not claimed: 670 GB/s is 2.4x the scalar path and not yet the 1.0-1.2 TB/s stage A of the
+roadmap targets -- one block a multiprocessor by registers (62 of the 64k a-thread budget), 128
+blocks on 170 SMs, and the double-buffer's global loads still wait on shared-store barriers for
+part of the walk; cp.async staging and chunk-size work remain. The decode port is next: M=4 with
+four dead rows is free in this kernel, and the step's ~80 ms of weight read is the larger budget the
+same tiles can claim.
+
+Credits: in-register weight decode feeding mma for small-batch weight-only GEMM is Marlin's shape
+(arXiv 2408.11743, integrated in vLLM, Apache-2.0) and llama.cpp's MMQ (MIT); the byte-table dequant
+that sm_120's missing e2m1 cvt forces, and the finding itself, are ours; the two-term activation
+split is CUTLASS's 3xTF32 decomposition (Apache-2.0), as in 8.24.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
@@ -1864,6 +1915,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | the activation staged once a block instead of gathered a warp | llama.cpp's `mul_mat_q` shared-memory activation tile (MIT); the shape here is the same, the reason it now fits is the register budget above |
 
 | the prefill attention's Q.K and P.V dots on tensor cores, with Q and P each split into a high f16 and a low f16 residual so the dot matches the scalar path's f32 | the GQA head-packing into mma M rows is FlashInfer's (Apache-2.0); the online-softmax tile walk is FlashAttention's (MIT); the two-term high+low precision split is the same decomposition CUTLASS's 3xTF32 GEMM (Apache-2.0) uses to run fp32 work on tensor cores, applied to f16 (§8.24) |
+| the prefill weight read decoded in registers and issued as mma f16 tiles, one read of the codes feeding eight positions | the in-register dequant-to-mma pipeline for small-batch weight-only GEMM is Marlin's (arXiv 2408.11743, in vLLM, Apache-2.0) and llama.cpp's MMQ (MIT); the byte->f16x2 shared table that sm_120's missing e2m1 cvt forces, and the finding itself, are ours (§8.25) |
 | byte-level BPE with a GPT-4o pretokenizer, loaded from the pack's own tables | the GPT-2 byte-level BPE that llama.cpp (`gpt2` vocab, MIT) and OpenAI's `tiktoken` (MIT) both implement; the pretokenizer pattern is the pack's, quoted in `tokenizer.json`, not reconstructed from memory |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
@@ -1960,6 +2012,17 @@ If a run reports `AllocFailed`, a previous server still holds the card: `pkill -
 check `nvidia-smi` before starting another. The pattern is bracketed on purpose -- an unbracketed one matches
 the shell that runs it.
 
+### The tensor-core weight GEMM (8.25)
+
+The standalone bench and its sources live in `fourlane-s4-forward-evidence/gemm-mma/` with the run
+logs; on the dev box the bench builds against the driver API and loads the NVRTC PTX:
+
+```sh
+cd /tmp && cat w_head.cu w_gemm.cu > wfull.cu && ./nvrtc_dump wfull.cu w.ptx
+g++ -O2 -o bench_w bench_w.cc -ldl
+./bench_w w.ptx   # timing 311 us / 670 GB/s, parity against the scalar gemm_ref at full K
+```
+
 ### The tensor-core prefill attention (8.24)
 
 The standalone bench and the fragment-layout probe live in `fourlane-s4-forward-evidence/attn-mma/`
@@ -1985,9 +2048,9 @@ The engine gates:
 cd prototype && export PATH=$HOME/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
 export LANG=en_US.UTF-8 LC_COLLATE=en_US.UTF-8 && unset LC_ALL
 export BLOOD_TEST_COHORT=0 BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_TIMEOUT_MS=1800000
-blood test zz_s6_prefill_parity.blood --release --show-output   # 8/8 argmax, worst 0.1866 < 0.28
+blood test zz_s6_prefill_parity.blood --release --show-output   # 8/8 argmax, worst 0.1306 < 0.28 (8.25)
 blood test zz_s6_prefill_batch.blood --release --show-output    # 3/3
 blood test zz_s2_attn_split.blood --release --show-output       # 1/1
 blood test zz_s7j_bign.blood --release --show-output            # 1/1
-blood test glimmer_resident.blood -k "four lanes" --release --show-output  # 7/7; prefill 76.8 tok/s
+blood test glimmer_resident.blood -k "four lanes" --release --show-output  # 7/7; prefill 102.3 tok/s (8.25)
 ```
