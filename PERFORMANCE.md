@@ -1961,6 +1961,46 @@ encodings. What this leaves for the rate: chunk-size sweeps and SASS-level sched
 existing register pipeline, and the probe-gated native NVFP4 `mma.sync` stage B, which reads the
 weights through the tensor core's own path and needs no async copies.
 
+### 8.29 The prompt-prefix pool: a shared prompt's KV paid for once, bit-identically
+
+Every request re-prefilled its whole prompt, so a lane serving the same system prompt as its
+neighbour paid seconds to minutes for bytes the card had already computed: prefill at 9.79 ms a
+position is 78 s for 8K of shared prompt and 313 s for 32K, and every chunk of it also took a
+decode step's worth of card time from the other three lanes. The pool is vLLM's automatic prefix
+caching and SGLang's RadixAttention (Apache-2.0) in the shape this engine's caches allow: ONE
+cached prompt, not a radix tree.
+
+Why one entry: a global layer's cells are per-position and any prefix of them is reusable, but a
+window layer keeps a RING -- a snapshot of the newest KV_RING positions, not a store of all of
+them. A pool that cached the first n tokens of a longer prompt would hold the ring as the
+prompt's END left it, while a reuser of a shorter cut needs the ring as the cut left it, and the
+pool no longer has that. So the pool is captured whole, at the one instant the ring is exactly
+the cut: the moment a lane's chunk path finishes its prefill (or crosses the pool's 32768 cap),
+the server copies the lane's cells, rings and scales into the pool, with the prompt's first n
+tokens as the entry's identity. A request whose prompt strictly extends the cached tokens takes
+the whole entry -- one device copy, `res_copy` per layer -- and its prefill resumes at the cut.
+
+The exactness is the pool's whole claim, and it is measured, not argued: the same 2064-token
+prompt prefilled from empty against the same prompt prefilled from the pool's copy of its first
+2048 tokens -- the windowed rings wrapping exactly at the cut -- agrees bitwise. Final logits
+worst 0.0 over the vocabulary; cells worst 0.0 over every layer of both cache shapes, rings
+however the wrap left them (`zz_s8_prefix.blood`, the load-bearing gate). The copy itself is
+measured too: 32 positions through every layer, worst 0.0, plus the match rules -- empty, short,
+equal-length (refused: a take would leave the lane with nothing to prefill and no logits), strict
+extension, and a differing token inside the cut.
+
+What it buys: a request that extends the cached prompt arrives at the cut in the time of one
+device copy -- 2048 positions of both cache shapes is 110 MB, about 70 us of `res_copy` -- where
+prefilling them costs 20 s of chunks. Time-to-first-token for the shared-prompt case drops from
+O(prompt) to O(unique suffix), and every avoided chunk returns a decode step to all four lanes.
+
+What is not claimed: one entry is not a radix tree -- two prompts sharing only a system header
+but extending different cached entries do not help each other, and a request exactly as long as
+the cached prompt re-prefills (the rare byte-identical resend) because logits are not cached.
+The capture is last-writer-wins with a same-content skip. What would buy more: logits cached
+with the entry (the equality case), and multiple entries keyed by the common-prefix cut, are the
+obvious extensions; both wait on a workload that needs them.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
@@ -2016,6 +2056,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | the prefill weight read decoded in registers and issued as mma f16 tiles, one read of the codes feeding eight positions | the in-register dequant-to-mma pipeline for small-batch weight-only GEMM is Marlin's (arXiv 2408.11743, in vLLM, Apache-2.0) and llama.cpp's MMQ (MIT); the byte->f16x2 shared table that sm_120's missing e2m1 cvt forces, and the finding itself, are ours (§8.25) |
 | the decode step's four lanes read the weights as one mma M extent, the four live rows of the same tile kernel the prefill path uses | the dead-lane-is-free observation at small M is Marlin's (arXiv 2408.11743, in vLLM Apache-2.0): a memory-bound kernel does not pay for padded rows, so one kernel serves M = 4 and M = 8 (§8.26) |
 | the four decode lanes' attention as one launch pair wherever a lane's own launch leaves the wave underfilled, serial where it does not | the (batch, head, split) grid that FlashInfer's plan-and-run scheduling (Apache-2.0) and FlashDecoding's split-KV (FlashAttention, MIT) both use; the fill-vs-locality crossover -- batch under the wave, serial when a lane self-fills it -- is measured here (§8.27) |
+| one cached prompt's KV copied into a lane at admission, captured at the instant the chunk path finishes so the rings are exactly the cut | vLLM's automatic prefix caching and SGLang's RadixAttention (both Apache-2.0); the single-entry-not-a-tree shape and the ring-snapshot capture moment are what this engine's windowed rings make of it, and the bit-identity gate is ours (§8.29) |
 | byte-level BPE with a GPT-4o pretokenizer, loaded from the pack's own tables | the GPT-2 byte-level BPE that llama.cpp (`gpt2` vocab, MIT) and OpenAI's `tiktoken` (MIT) both implement; the pretokenizer pattern is the pack's, quoted in `tokenizer.json`, not reconstructed from memory |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
@@ -2155,4 +2196,5 @@ blood test zz_s2_attn_split.blood --release --show-output       # 1/1
 blood test zz_s7j_bign.blood --release --show-output            # 1/1
 blood test glimmer_resident.blood -k "four lanes" --release --show-output  # 7/7; prefill 102.3 tok/s, decode 44.8 tok/s (8.25-8.27)
 blood test zz_s7g_attn.blood --release --show-output  # 1/1; the lane batch bit-identical, 3.31x at the ring (8.27)
+blood test zz_s8_prefix.blood --release --show-output  # 2/2; the prefix reuse bit-identical, rings wrapping at the cut (8.29)
 ```

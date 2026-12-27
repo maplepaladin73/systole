@@ -1,0 +1,78 @@
+query-v2 test scope=local release=true
+glimmer.a body asks for frames only when it says stream is true (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a body past the cap is refused before it is parsed (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a delta never splits a character, so a client never renders a replacement glyph (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a full server refuses a well-formed request before it parses one (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a request that names both prompts is a 400, and it is refused before the tokenizer is consulted (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a request that names no prompt is a 400, not a hang (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a stop is found at its earliest place, or not at all (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a text value holding a tokens field name is one field, not two (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a tokens request is admitted, not answered 404 (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.chat messages join into one prompt, and nothing else in them is read (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.presence and frequency penalties reach the lane, clamped to the range the API defines (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.stop arrives decoded, as a string or an array, and a bad one is refused (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.text without a tokenizer is a 501 that names the token path, not a crash (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.the adaptive rate turns measured costs into a duty (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.the chat route answers, and without a tokenizer it says so (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.the stream flag reaches the lane the request is admitted to (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.the text in a completion body is escaped, so the body stays parseable (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.top_p and top_k reach the lane, and an absurd top_p is read as no truncation (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.unicode escapes decode, because a Python client sends them escaped (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=19 executed=19 passed=19 failed=0 skipped=0 refused=0
