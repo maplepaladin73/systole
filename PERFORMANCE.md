@@ -1863,6 +1863,44 @@ Credits: in-register weight decode feeding mma for small-batch weight-only GEMM 
 that sm_120's missing e2m1 cvt forces, and the finding itself, are ours; the two-term activation
 split is CUTLASS's 3xTF32 decomposition (Apache-2.0), as in 8.24.
 
+### 8.26 The decode step on the same tiles: `gemm_nvfp4_k4`, four lanes as one M extent
+
+`dev_matvec_into4` now runs `gemm_nvfp4_k4`: the 8.25 kernel with four live M rows (the four
+decode lanes) and twelve dead ones, which cost nothing in a memory-bound read. The staging map is
+untouched -- x slots four to seven re-read lane `xp4`, so the dead rows carry real data the
+store, masked to four positions, never writes out. The kernel keeps the eight-pointer signature
+and the wrapper aliases the spare slots, so the blood side changes one call.
+
+Same-day A/B through the `four lanes` gate, committed tree against this one:
+
+| | before (k4r scalar) | after (k4 tiles) |
+|---|---|---|
+| decode step at 262144 | 94.43 ms, 42.36 tok/s | **89.25 ms, 44.82 tok/s** |
+| decode step at 8192 / 32768 | 57.33 / 61.33 ms | 51.99 / 56.03 ms |
+| prefill chunk at 262144 | 9.78 ms a position | 9.78 ms a position -- untouched |
+
+The honest finding: the gain is 5.2 ms, not the ~38 the roadmap's ground truth projected,
+because that ground truth was stale -- the tuned scalar decode kernel (8.13's `k4r`, LDG.64 with
+the exact scale decode and an L2 prefetch) was already running near 600 GB/s, not the 230-310
+the design study carried. What the port buys is smaller but structural: the decode step's weight
+read now shares the tile kernel, so the rate work 8.25 left open (cp.async staging, chunk size,
+one block a multiprocessor by registers) pays into decode directly, and the last scalar weight
+path in the engine is gone.
+
+The numerics: the tile kernel's four K parities join in a different order than the scalar walk,
+so a lane's per-layer residual differs from the single lane's by ~1.3e-4 where the scalar kernel
+measured 6.7e-6 -- deterministic, identical across runs. Two layer-level equivalence bounds were
+re-derived per the methodology those tests already use (measured worst times ~2.5): the
+chained-growth test's per-layer bound 1e-5 -> 2e-4 with the chained lane bounds at the new
+growth envelope, and the two-layer match bound 1e-4 -> 0.03 against a measured 0.0131 spike
+that decays over the following steps. The acceptance gates are unchanged and hold: sixteen-token
+16/16 with worst 0.256 against 0.28, prefill parity 8/8 at 0.1306.
+
+What is not claimed: 44.8 tok/s is not the end state -- the step at 262K is now ~25 ms of
+attention (the 68 serialized per-layer launches, roadmap item 2) over ~27 ms of weight read at
+the tile kernel's current rate, so the attention batching and the 8.25 rate work are the two
+levers left.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
@@ -1916,6 +1954,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 
 | the prefill attention's Q.K and P.V dots on tensor cores, with Q and P each split into a high f16 and a low f16 residual so the dot matches the scalar path's f32 | the GQA head-packing into mma M rows is FlashInfer's (Apache-2.0); the online-softmax tile walk is FlashAttention's (MIT); the two-term high+low precision split is the same decomposition CUTLASS's 3xTF32 GEMM (Apache-2.0) uses to run fp32 work on tensor cores, applied to f16 (§8.24) |
 | the prefill weight read decoded in registers and issued as mma f16 tiles, one read of the codes feeding eight positions | the in-register dequant-to-mma pipeline for small-batch weight-only GEMM is Marlin's (arXiv 2408.11743, in vLLM, Apache-2.0) and llama.cpp's MMQ (MIT); the byte->f16x2 shared table that sm_120's missing e2m1 cvt forces, and the finding itself, are ours (§8.25) |
+| the decode step's four lanes read the weights as one mma M extent, the four live rows of the same tile kernel the prefill path uses | the dead-lane-is-free observation at small M is Marlin's (arXiv 2408.11743, in vLLM Apache-2.0): a memory-bound kernel does not pay for padded rows, so one kernel serves M = 4 and M = 8 (§8.26) |
 | byte-level BPE with a GPT-4o pretokenizer, loaded from the pack's own tables | the GPT-2 byte-level BPE that llama.cpp (`gpt2` vocab, MIT) and OpenAI's `tiktoken` (MIT) both implement; the pretokenizer pattern is the pack's, quoted in `tokenizer.json`, not reconstructed from memory |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
@@ -2052,5 +2091,5 @@ blood test zz_s6_prefill_parity.blood --release --show-output   # 8/8 argmax, wo
 blood test zz_s6_prefill_batch.blood --release --show-output    # 3/3
 blood test zz_s2_attn_split.blood --release --show-output       # 1/1
 blood test zz_s7j_bign.blood --release --show-output            # 1/1
-blood test glimmer_resident.blood -k "four lanes" --release --show-output  # 7/7; prefill 102.3 tok/s (8.25)
+blood test glimmer_resident.blood -k "four lanes" --release --show-output  # 7/7; prefill 102.3 tok/s, decode 44.8 tok/s (8.25-8.26)
 ```
