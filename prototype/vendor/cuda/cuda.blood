@@ -313,6 +313,16 @@ pub service Gpu {
                   scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
                   kv0: Buffer, kv1: Buffer, kv2: Buffer, kv3: Buffer,
                   p0: u64, p1: u64, p2: u64, p3: u64, cap: u64) fails { Error }
+    /// The eight prefill positions' KV writes as one launch (8.70): kv_put body a block a
+    /// position, bit-identical to the eight separate calls.
+    fn kv_put_b8(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                 cells4: Buffer, cells5: Buffer, cells6: Buffer, cells7: Buffer,
+                 scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                 scales4: Buffer, scales5: Buffer, scales6: Buffer, scales7: Buffer,
+                 kv0: Buffer, kv1: Buffer, kv2: Buffer, kv3: Buffer,
+                 kv4: Buffer, kv5: Buffer, kv6: Buffer, kv7: Buffer,
+                 p0: u64, p1: u64, p2: u64, p3: u64,
+                 p4: u64, p5: u64, p6: u64, p7: u64, cap: u64) fails { Error }
     /// Writes the four lanes' positions into a device table, 32 bytes of int64, ordered on the
     /// shim's stream ahead of the launches (and replays) that read it.
     fn kv_pos_put(table: Buffer, p0: u64, p1: u64, p2: u64, p3: u64) fails { Error }
@@ -1825,6 +1835,29 @@ pub layer Live: Gpu needs { Sys } {
             scales0.handle.to_i64(), scales1.handle.to_i64(), scales2.handle.to_i64(), scales3.handle.to_i64(),
             kv0.handle.to_i64(), kv1.handle.to_i64(), kv2.handle.to_i64(), kv3.handle.to_i64(),
             p0.to_i64(), p1.to_i64(), p2.to_i64(), p3.to_i64(), cap.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn kv_put_b8(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                 cells4: Buffer, cells5: Buffer, cells6: Buffer, cells7: Buffer,
+                 scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                 scales4: Buffer, scales5: Buffer, scales6: Buffer, scales7: Buffer,
+                 kv0: Buffer, kv1: Buffer, kv2: Buffer, kv3: Buffer,
+                 kv4: Buffer, kv5: Buffer, kv6: Buffer, kv7: Buffer,
+                 p0: u64, p1: u64, p2: u64, p3: u64,
+                 p4: u64, p5: u64, p6: u64, p7: u64, cap: u64) fails { Error } {
+        let rc = Sys.bi_kv_put_b8(
+            cells0.handle.to_i64(), cells1.handle.to_i64(), cells2.handle.to_i64(), cells3.handle.to_i64(),
+            cells4.handle.to_i64(), cells5.handle.to_i64(), cells6.handle.to_i64(), cells7.handle.to_i64(),
+            scales0.handle.to_i64(), scales1.handle.to_i64(), scales2.handle.to_i64(), scales3.handle.to_i64(),
+            scales4.handle.to_i64(), scales5.handle.to_i64(), scales6.handle.to_i64(), scales7.handle.to_i64(),
+            kv0.handle.to_i64(), kv1.handle.to_i64(), kv2.handle.to_i64(), kv3.handle.to_i64(),
+            kv4.handle.to_i64(), kv5.handle.to_i64(), kv6.handle.to_i64(), kv7.handle.to_i64(),
+            p0.to_i64(), p1.to_i64(), p2.to_i64(), p3.to_i64(),
+            p4.to_i64(), p5.to_i64(), p6.to_i64(), p7.to_i64(), cap.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }

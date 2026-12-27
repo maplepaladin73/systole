@@ -1135,6 +1135,64 @@ static const char * BI_KERNEL_SRC =
     "  }\n"
     "}\n"
     "\n"
+    "// The eight prefill positions' KV writes as one launch (8.70): `kv_put`'s own 128-thread\n"
+    "// body a block, blockIdx.x the position. Bit-identical to the eight separate `kv_put`\n"
+    "// calls because nothing inside a block moves: the block selects its cell, scale and kv\n"
+    "// buffer, and the arithmetic is `kv_put`'s own (its off-by-one ties included). The\n"
+    "// positions are host arguments p0..p7, as in `kv_put_l4`, so the launch is a fixed\n"
+    "// grid of eight blocks and nothing depends on the span.\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void kv_put_b8(\n"
+    "    signed char * __restrict__ cells0, signed char * __restrict__ cells1,\n"
+    "    signed char * __restrict__ cells2, signed char * __restrict__ cells3,\n"
+    "    signed char * __restrict__ cells4, signed char * __restrict__ cells5,\n"
+    "    signed char * __restrict__ cells6, signed char * __restrict__ cells7,\n"
+    "    float * __restrict__ scales0, float * __restrict__ scales1,\n"
+    "    float * __restrict__ scales2, float * __restrict__ scales3,\n"
+    "    float * __restrict__ scales4, float * __restrict__ scales5,\n"
+    "    float * __restrict__ scales6, float * __restrict__ scales7,\n"
+    "    const float * __restrict__ kv0, const float * __restrict__ kv1,\n"
+    "    const float * __restrict__ kv2, const float * __restrict__ kv3,\n"
+    "    const float * __restrict__ kv4, const float * __restrict__ kv5,\n"
+    "    const float * __restrict__ kv6, const float * __restrict__ kv7,\n"
+    "    long long p0, long long p1, long long p2, long long p3,\n"
+    "    long long p4, long long p5, long long p6, long long p7, long long cap) {\n"
+    "  if (blockDim.x != 128) return;\n"
+    "  const int b = blockIdx.x;\n"
+    "  signed char * cells = (b == 0) ? cells0 : (b == 1) ? cells1 : (b == 2) ? cells2\n"
+    "                : (b == 3) ? cells3 : (b == 4) ? cells4 : (b == 5) ? cells5\n"
+    "                : (b == 6) ? cells6 : cells7;\n"
+    "  float * scales = (b == 0) ? scales0 : (b == 1) ? scales1 : (b == 2) ? scales2\n"
+    "              : (b == 3) ? scales3 : (b == 4) ? scales4 : (b == 5) ? scales5\n"
+    "              : (b == 6) ? scales6 : scales7;\n"
+    "  const float * kv = (b == 0) ? kv0 : (b == 1) ? kv1 : (b == 2) ? kv2\n"
+    "              : (b == 3) ? kv3 : (b == 4) ? kv4 : (b == 5) ? kv5\n"
+    "              : (b == 6) ? kv6 : kv7;\n"
+    "  const long long pos = (b == 0) ? p0 : (b == 1) ? p1 : (b == 2) ? p2\n"
+    "              : (b == 3) ? p3 : (b == 4) ? p4 : (b == 5) ? p5\n"
+    "              : (b == 6) ? p6 : p7;\n"
+    "  __shared__ float tile[512];\n"
+    "  __shared__ float red[4];\n"
+    "  const int t = threadIdx.x;\n"
+    "  const long long slot = pos % cap;\n"
+    "  for (int i = t; i < 512; i += blockDim.x) tile[i] = kv[i];\n"
+    "  __syncthreads();\n"
+    "  for (int g = 0; g < 4; ++g) {\n"
+    "    const float v = tile[g * KVC_DIM + t];\n"
+    "    float m = fabsf(v);\n"
+    "    for (int off = 16; off > 0; off >>= 1) m = kv_nan_max(m, __shfl_xor_sync(0xffffffffu, m, off));\n"
+    "    if ((t & 31) == 0) red[t >> 5] = m;\n"
+    "    __syncthreads();\n"
+    "    m = kv_nan_max(kv_nan_max(red[0], red[1]), kv_nan_max(red[2], red[3]));\n"
+    "    const float s = m / 127.0f;\n"
+    "    if (t == 0) scales[slot * 4 + g] = s;\n"
+    "    float q = (m > 0.0f) ? (v * 127.0f / m) : 0.0f;\n"
+    "    q = (q >= 0.0f) ? floorf(q + 0.5f) : ceilf(q - 0.5f);\n"
+    "    q = fminf(fmaxf(q, -127.0f), 127.0f);\n"
+    "    cells[slot * 512 + g * KVC_DIM + t] = (signed char)(int) q;\n"
+    "    __syncthreads();\n"
+    "  }\n"
+    "}\n"
+    "\n"
     "extern \"C\" __global__ __launch_bounds__(512) void kv_attn_partial(\n"
     "    const signed char * __restrict__ cells,\n"
     "                                           const float * __restrict__ scales,\n"
@@ -3625,6 +3683,7 @@ static void * g_kernel_kv_combine = 0;
 static void * g_kernel_kv_partial_l4 = 0;
 static void * g_kernel_kv_partial_m4 = 0;
 static void * g_kernel_kv_put_l4_pos = 0;
+static void * g_kernel_kv_put_b8 = 0;
 static void * g_kernel_kv_partial_l4_pos = 0;
 static void * g_kernel_kv_partial_m4_pos = 0;
 static void * g_kernel_loop_mixer_l4 = 0;
@@ -5952,6 +6011,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_kv_partial_l4 = 0;
     void * fn_kv_partial_m4 = 0;
     void * fn_kv_put_l4_pos = 0;
+    void * fn_kv_put_b8 = 0;
     void * fn_kv_partial_l4_pos = 0;
     void * fn_kv_partial_m4_pos = 0;
     void * fn_loop_mixer_l4 = 0;
@@ -6021,6 +6081,7 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_kv_partial_l4, mod, "kv_attn_partial_l4") != 0
         || cu_fn(&fn_kv_partial_m4, mod, "kv_attn_partial_m4") != 0
         || cu_fn(&fn_kv_put_l4_pos, mod, "kv_put_l4_pos") != 0
+        || cu_fn(&fn_kv_put_b8, mod, "kv_put_b8") != 0
         || cu_fn(&fn_kv_partial_l4_pos, mod, "kv_attn_partial_l4_pos") != 0
         || cu_fn(&fn_kv_partial_m4_pos, mod, "kv_attn_partial_m4_pos") != 0
         || cu_fn(&fn_loop_mixer_l4, mod, "loop_mixer_l4") != 0
@@ -6092,6 +6153,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_kv_partial_l4 = fn_kv_partial_l4;
     g_kernel_kv_partial_m4 = fn_kv_partial_m4;
     g_kernel_kv_put_l4_pos = fn_kv_put_l4_pos;
+    g_kernel_kv_put_b8 = fn_kv_put_b8;
     g_kernel_kv_partial_l4_pos = fn_kv_partial_l4_pos;
     g_kernel_kv_partial_m4_pos = fn_kv_partial_m4_pos;
     g_kernel_loop_mixer_l4 = fn_loop_mixer_l4;
@@ -10712,6 +10774,74 @@ int32_t bi_kv_put_l4_pos(int64_t cells0, int64_t cells1, int64_t cells2, int64_t
                       &k_addr[0], &k_addr[1], &k_addr[2], &k_addr[3],
                       &tab_addr, &cap};
     int rc = launch(g_kernel_kv_put_l4_pos, 4, 1, 1, 128, 1, 1, 0, (void *) stream(), pargs, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// The eight prefill positions' KV writes as one launch (8.70): `kv_put`'s body a block,
+// blockIdx.x the position. Same checks as the eight `bi_kv_put` calls it replaces, so a
+// refusal names the same condition; bit-identical to them because no block's arithmetic
+// or mapping changed (the positions are host arguments p0..p7, the cap is one value).
+int32_t bi_kv_put_b8(int64_t cells0, int64_t cells1, int64_t cells2, int64_t cells3,
+                     int64_t cells4, int64_t cells5, int64_t cells6, int64_t cells7,
+                     int64_t scales0, int64_t scales1, int64_t scales2, int64_t scales3,
+                     int64_t scales4, int64_t scales5, int64_t scales6, int64_t scales7,
+                     int64_t kv0, int64_t kv1, int64_t kv2, int64_t kv3,
+                     int64_t kv4, int64_t kv5, int64_t kv6, int64_t kv7,
+                     int64_t p0, int64_t p1, int64_t p2, int64_t p3,
+                     int64_t p4, int64_t p5, int64_t p6, int64_t p7, int64_t cap) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    int64_t cells[8] = {cells0, cells1, cells2, cells3, cells4, cells5, cells6, cells7};
+    int64_t scales[8] = {scales0, scales1, scales2, scales3, scales4, scales5, scales6, scales7};
+    int64_t kvs[8] = {kv0, kv1, kv2, kv3, kv4, kv5, kv6, kv7};
+    int64_t ps[8] = {p0, p1, p2, p3, p4, p5, p6, p7};
+    if (cap <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    for (int b = 0; b < 8; b++) {
+        bi_slot * s_cells = resolve(cells[b]);
+        bi_slot * s_scales = resolve(scales[b]);
+        bi_slot * s_kv = resolve(kvs[b]);
+        if (s_cells == 0 || s_scales == 0 || s_kv == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+        if (ps[b] < 0) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        if ((bi_size_t) s_kv->bytes < (bi_size_t) (512 * 4)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * 512) ||
+            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * 16)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int64_t c_addr[8];
+    int64_t s_addr[8];
+    int64_t k_addr[8];
+    for (int b = 0; b < 8; b++) {
+        c_addr[b] = resolve(cells[b])->address;
+        s_addr[b] = resolve(scales[b])->address;
+        k_addr[b] = resolve(kvs[b])->address;
+    }
+    void * pargs[] = {&c_addr[0], &c_addr[1], &c_addr[2], &c_addr[3],
+                      &c_addr[4], &c_addr[5], &c_addr[6], &c_addr[7],
+                      &s_addr[0], &s_addr[1], &s_addr[2], &s_addr[3],
+                      &s_addr[4], &s_addr[5], &s_addr[6], &s_addr[7],
+                      &k_addr[0], &k_addr[1], &k_addr[2], &k_addr[3],
+                      &k_addr[4], &k_addr[5], &k_addr[6], &k_addr[7],
+                      &ps[0], &ps[1], &ps[2], &ps[3],
+                      &ps[4], &ps[5], &ps[6], &ps[7], &cap};
+    int rc = launch(g_kernel_kv_put_b8, 8, 1, 1, 128, 1, 1, 0, (void *) stream(), pargs, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }

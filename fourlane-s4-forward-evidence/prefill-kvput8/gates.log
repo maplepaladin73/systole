@@ -1,0 +1,45 @@
+8.70 prefill KV-write fusion (kv_put_b8: eight positions one launch) -- gate record (CPU-only iteration)
+========================================================================================================
+
+Host state: port 8011 LISTENING (serving candidate) throughout; nvidia-smi ~25.7 GB used.
+The loop is CPU-only by policy; nothing below touched the card.
+
+CPU-only checks (no GPU):
+  blood check                                     -> ok: check
+  blood build blood_inference.main --release      -> ok: built blood_inference.main -> blood_inference
+  blood lint                                      -> new test file zz_s7o_kvput8.blood has 3
+                                                     empty_catch_swallow warnings (write_out catch arms),
+                                                     the same style as zz_s7m/zz_s7n; no warnings from
+                                                     the new kernel/launcher/wrapper code
+  gcc -fsyntax-only vendor/cuda/shim.c            -> rc=0
+  NVRTC compile of the embedded kernel source with --gpu-architecture=sm_120 --std=c++17
+                                                   -> nvrtc rc=0; kv_put_b8 present in the translation
+                                                      unit alongside kv_put_l4_pos, kv_put_l4,
+                                                      gemm_nvfp4_tma, kv_attn_partial, kv_attn_combine,
+                                                      the 8.69 elementwise twins
+  CPU test files (no GPU):
+    glimmer_math          7/7 passed
+    glimmer_http          9/9 passed
+    glimmer_sample        4/4 passed
+    glimmer_serve4        20/20 passed
+    pack_engine           1/1 passed
+    zz_s7b_tokens         4/4 passed
+
+NOT yet run (needs a GPU window with 8011 stopped):
+  BLOOD_PACK=<pack> blood test zz_s7o_kvput8.blood --release --show-output
+      arm 1: kv_put_dev8 vs eight kv_put_dev calls -- window cells/scales and linear
+             cells/scales bit-identical (worst == 0.0), positions 28..35 on the 32-ring
+             (wraps) and 4..11 on the linear layer
+      arm 2: forward_prefill batched at 262144 (head_all) against the 8.69 53.46 ms
+             batched chunk (gate: usb < 53460 * 1.05)
+  zz_s7m_elem8           (the 8.69 eight-position elementwise parity arm; still pending)
+  zz_s7n_prefill_sync    (the 8.68 async-copy parity arm; still pending)
+  zz_s6_prefill_parity   (eight positions batched vs eight single-position, argmax parity)
+  zz_s6_prefill_batch    (k8m kernel parity + rate)
+  zz_s5_262k             (prefill chunk time at 262144 -- the number 8.66/8.69/8.70 target)
+  full test suite
+  blood build blood_inference.main --release (re-run after any further edit)
+
+Reproduce (CPU only):
+  python3 fourlane-s4-forward-evidence/prefill-kvput8/probe_launch_count.py
+  python3 fourlane-s4-forward-evidence/prefill-kvput8/nvrtc_check.py

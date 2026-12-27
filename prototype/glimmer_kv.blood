@@ -453,6 +453,43 @@ pub fn kv_put_dev4(
         both0, both1, both2, both3, pos0, pos1, pos2, pos3, l0.cap)?
 }
 
+/// The eight prefill positions' KV writes as one launch (8.70): `kv_put`'s own body a block a
+/// position, bit-identical to the eight `kv_put_dev` calls it replaces. The checks are those
+/// calls' own (one lane, one layer, the same cap), so a refusal names the same condition.
+pub fn kv_put_dev8(
+    c: KvCache,
+    lane: u64,
+    layer: u64,
+    pos0: u64,
+    both0: cuda.Buffer,
+    both1: cuda.Buffer,
+    both2: cuda.Buffer,
+    both3: cuda.Buffer,
+    both4: cuda.Buffer,
+    both5: cuda.Buffer,
+    both6: cuda.Buffer,
+    both7: cuda.Buffer,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l = kv_layer_at(c, lane, layer)?
+    if !l.windowed && pos0 + 7u64 >= l.cap {
+        // Name the first position that is past a linear layer's capacity, as the eight calls did.
+        let p = if pos0 >= l.cap { pos0 }
+            else if pos0 + 1u64 >= l.cap { pos0 + 1u64 }
+            else if pos0 + 2u64 >= l.cap { pos0 + 2u64 }
+            else if pos0 + 3u64 >= l.cap { pos0 + 3u64 }
+            else if pos0 + 4u64 >= l.cap { pos0 + 4u64 }
+            else if pos0 + 5u64 >= l.cap { pos0 + 5u64 }
+            else if pos0 + 6u64 >= l.cap { pos0 + 6u64 }
+            else { pos0 + 7u64 }
+        fail KvError.PastCapacity { pos: p, cap: l.cap }
+    }
+    cuda.Gpu.kv_put_b8(l.cells, l.cells, l.cells, l.cells, l.cells, l.cells, l.cells, l.cells,
+        l.scales, l.scales, l.scales, l.scales, l.scales, l.scales, l.scales, l.scales,
+        both0, both1, both2, both3, both4, both5, both6, both7,
+        pos0, pos0 + 1u64, pos0 + 2u64, pos0 + 3u64,
+        pos0 + 4u64, pos0 + 5u64, pos0 + 6u64, pos0 + 7u64, l.cap)?
+}
+
 /// The group count one pass at `span` live positions uses.
 ///
 /// The cache is built for the deepest pass it will ever serve, so its own count is the right one at
