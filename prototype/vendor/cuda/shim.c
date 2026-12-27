@@ -3919,10 +3919,28 @@ int64_t bi_kv_wave_groups(void) {
             shm = -1;
         }
     }
+    // The same three numbers for the fused single-walk kernel, on the same line: its rate at the
+    // full span (PERFORMANCE.md 8.22) is a latency question, and the answer starts with how many
+    // blocks of it the card actually holds.
+    int f_regs = -1;
+    int f_shm = -1;
+    int f_occ = -1;
+    if (cu_fattr != 0 && cu_occ != 0) {
+        if (cu_fattr(&f_regs, BI_CU_FUNC_NUM_REGS, g_kernel_kv_partial_f) != 0) {
+            f_regs = -1;
+        }
+        if (cu_fattr(&f_shm, BI_CU_FUNC_SHARED_BYTES, g_kernel_kv_partial_f) != 0) {
+            f_shm = -1;
+        }
+        if (cu_occ(&f_occ, g_kernel_kv_partial_f, 512, 0) != 0 || f_occ < 1) {
+            f_occ = -1;
+        }
+    }
     // One line, once, so a recorded run says how `wave=170` came about: eighty-five
     // multiprocessors at two blocks each is a different card from one hundred seventy at one.
-    fprintf(stderr, "systole: kv wave groups=%lld sms=%d occ=%d heads=%d regs=%d shared=%d\n",
-            (long long) groups, sms, occ, (int) BI_KV_HEADS, regs, shm);
+    fprintf(stderr, "systole: kv wave groups=%lld sms=%d occ=%d heads=%d regs=%d shared=%d "
+                    "fused: occ=%d regs=%d shared=%d\n",
+            (long long) groups, sms, occ, (int) BI_KV_HEADS, regs, shm, f_occ, f_regs, f_shm);
     cached = groups;
     return cached;
 }

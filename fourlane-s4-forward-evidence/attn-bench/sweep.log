@@ -1,0 +1,36 @@
+== ptxas
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, used 1 barriers, 33792 bytes smem
+--
+    16 bytes stack frame, 12 bytes spill stores, 12 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 16 bytes cumulative stack size, 8320 bytes smem
+--
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 53 registers, used 0 barriers
+--
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 44 registers, used 0 barriers
+--
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 60 registers, used 0 barriers
+--
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 53 registers, used 0 barriers
+== f_v1 batch sweep at 170 groups
+BENCH groups=170 us=441.1
+BENCH groups=170 us=870.2
+BENCH groups=170 us=1700.3
+BENCH groups=170 us=3280.5
+== variants at batch 8
+BENCH groups=170 us=3249.6
+BENCH groups=170 us=3914.6
+BENCH groups=170 us=3899.3
+BENCH groups=170 us=4152.8
+no kernel
+== f_tile sweep
+BENCH groups=85 us=2866.9
+BENCH groups=128 us=3093.3
+BENCH groups=170 us=2870.7
+BENCH groups=256 us=2981.6
+BENCH groups=340 us=2887.2
+BENCH groups=170 us=3385.0
