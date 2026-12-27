@@ -1,0 +1,12 @@
+layer_res8 elementwise launches per layer call (8.68 main -> 8.69 branch):
+  res_norm   single-position calls=32  eight-position calls=4
+  elem_add   single-position calls=16  eight-position calls=2
+  elem_silu  single-position calls=8   eight-position calls=1
+  res_qk     single-position calls=8   eight-position calls=1
+  res_gate   single-position calls=8   eight-position calls=1
+  res_copy   single-position calls=8   eight-position calls=1
+  all six    total single-position calls=80 -> eight-position calls=10 (removed a layer call: 70)
+per chunk (68 layer calls): 5440 -> 680 launches a chunk; removed 4760
+8.66 priced 3,848 removed launches a chunk from the eager path's 5,478-kernel inventory.
+at 1.603 us/launch (host submission, elementwise-launch-cost.log): 7.63 ms (4.6% of 166.26 ms)
+at 267 ns/launch (trace ordinary gap, 8.66):                       1.27 ms (0.8% of 166.26 ms)

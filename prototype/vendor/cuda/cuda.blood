@@ -143,6 +143,35 @@ pub service Gpu {
         cos0: Buffer, cos1: Buffer, cos2: Buffer, cos3: Buffer, sin0: Buffer, sin1: Buffer,
         sin2: Buffer, sin3: Buffer, dim: u64, nq: u64, nk: u64, rope: bool, eps: f32) fails { Error }
 
+    /// The eight-position prefill twins (PERFORMANCE.md 8.69): `blockIdx.z` is the position and
+    /// every position keeps its single-position kernel's exact mapping, so each is bit-identical
+    /// to its own call. One launch stands in for eight per-position calls in `layer_res8`.
+    fn res_norm8(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, d4: Buffer, d5: Buffer, d6: Buffer,
+        d7: Buffer, s0: Buffer, s1: Buffer, s2: Buffer, s3: Buffer, s4: Buffer, s5: Buffer,
+        s6: Buffer, s7: Buffer, w0: Buffer, w1: Buffer, w2: Buffer, w3: Buffer, w4: Buffer,
+        w5: Buffer, w6: Buffer, w7: Buffer, woff: u64, n: u64, eps: f32) fails { Error }
+    fn elem_add8(x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, x4: Buffer, x5: Buffer, x6: Buffer,
+        x7: Buffer, y0: Buffer, y1: Buffer, y2: Buffer, y3: Buffer, y4: Buffer, y5: Buffer,
+        y6: Buffer, y7: Buffer, n: u64) fails { Error }
+    fn elem_silu8(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, d4: Buffer, d5: Buffer, d6: Buffer,
+        d7: Buffer, g0: Buffer, g1: Buffer, g2: Buffer, g3: Buffer, g4: Buffer, g5: Buffer,
+        g6: Buffer, g7: Buffer, u0: Buffer, u1: Buffer, u2: Buffer, u3: Buffer, u4: Buffer,
+        u5: Buffer, u6: Buffer, u7: Buffer, n: u64) fails { Error }
+    fn res_gate8(o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer, o4: Buffer, o5: Buffer, o6: Buffer,
+        o7: Buffer, s0: Buffer, s1: Buffer, s2: Buffer, s3: Buffer, s4: Buffer, s5: Buffer,
+        s6: Buffer, s7: Buffer, goff: u64, n: u64) fails { Error }
+    fn res_copy8(dst0: Buffer, dst1: Buffer, dst2: Buffer, dst3: Buffer, dst4: Buffer, dst5: Buffer,
+        dst6: Buffer, dst7: Buffer, doff: u64, src0: Buffer, src1: Buffer, src2: Buffer,
+        src3: Buffer, src4: Buffer, src5: Buffer, src6: Buffer, src7: Buffer, soff: u64, n: u64)
+        fails { Error }
+    fn res_qk8(q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer, q4: Buffer, q5: Buffer, q6: Buffer,
+        q7: Buffer, k0: Buffer, k1: Buffer, k2: Buffer, k3: Buffer, k4: Buffer, k5: Buffer,
+        k6: Buffer, k7: Buffer, src0: Buffer, src1: Buffer, src2: Buffer, src3: Buffer, src4: Buffer,
+        src5: Buffer, src6: Buffer, src7: Buffer, koff: u64, qscale: f32, cos0: Buffer, cos1: Buffer,
+        cos2: Buffer, cos3: Buffer, cos4: Buffer, cos5: Buffer, cos6: Buffer, cos7: Buffer,
+        sin0: Buffer, sin1: Buffer, sin2: Buffer, sin3: Buffer, sin4: Buffer, sin5: Buffer,
+        sin6: Buffer, sin7: Buffer, dim: u64, nq: u64, nk: u64, rope: bool, eps: f32) fails { Error }
+
     /// The queries and keys normed per head, in place in their own buffers: `nq` heads out of `src` from
     /// the start, then `nk` heads from element `koff`. The queries are scaled by `qscale`, the keys are
     /// not, and both are rotated with the `dim/2`-long table when `rope` is set.
@@ -874,6 +903,121 @@ pub layer Live: Gpu needs { Sys } {
         }
         fail_for(rc, Error.CopyFailed { code: rc })?
     }
+    fn res_norm8(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, d4: Buffer, d5: Buffer, d6: Buffer,
+        d7: Buffer, s0: Buffer, s1: Buffer, s2: Buffer, s3: Buffer, s4: Buffer, s5: Buffer,
+        s6: Buffer, s7: Buffer, w0: Buffer, w1: Buffer, w2: Buffer, w3: Buffer, w4: Buffer,
+        w5: Buffer, w6: Buffer, w7: Buffer, woff: u64, n: u64, eps: f32) fails { Error } {
+        if d0.bytes < n * 4u64 || d1.bytes < n * 4u64 || d2.bytes < n * 4u64 || d3.bytes < n * 4u64 || d4.bytes < n * 4u64 || d5.bytes < n * 4u64 || d6.bytes < n * 4u64 || d7.bytes < n * 4u64 { fail Error.SizeMismatch { expected: n * 4u64, actual: d0.bytes } }
+        if s0.bytes < n * 4u64 || s1.bytes < n * 4u64 || s2.bytes < n * 4u64 || s3.bytes < n * 4u64 || s4.bytes < n * 4u64 || s5.bytes < n * 4u64 || s6.bytes < n * 4u64 || s7.bytes < n * 4u64 { fail Error.SizeMismatch { expected: n * 4u64, actual: s0.bytes } }
+        if w0.handle.to_i64() != 0i64 && w0.bytes < (woff + n) * 4u64 { fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w0.bytes } }
+        if w1.handle.to_i64() != 0i64 && w1.bytes < (woff + n) * 4u64 { fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w1.bytes } }
+        if w2.handle.to_i64() != 0i64 && w2.bytes < (woff + n) * 4u64 { fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w2.bytes } }
+        if w3.handle.to_i64() != 0i64 && w3.bytes < (woff + n) * 4u64 { fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w3.bytes } }
+        if w4.handle.to_i64() != 0i64 && w4.bytes < (woff + n) * 4u64 { fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w4.bytes } }
+        if w5.handle.to_i64() != 0i64 && w5.bytes < (woff + n) * 4u64 { fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w5.bytes } }
+        if w6.handle.to_i64() != 0i64 && w6.bytes < (woff + n) * 4u64 { fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w6.bytes } }
+        if w7.handle.to_i64() != 0i64 && w7.bytes < (woff + n) * 4u64 { fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w7.bytes } }
+        let rc = Sys.bi_res_norm8(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(), d3.handle.to_i64(), d4.handle.to_i64(), d5.handle.to_i64(), d6.handle.to_i64(), d7.handle.to_i64(), s0.handle.to_i64(), s1.handle.to_i64(), s2.handle.to_i64(), s3.handle.to_i64(), s4.handle.to_i64(), s5.handle.to_i64(), s6.handle.to_i64(), s7.handle.to_i64(), w0.handle.to_i64(), w1.handle.to_i64(), w2.handle.to_i64(), w3.handle.to_i64(), w4.handle.to_i64(), w5.handle.to_i64(), w6.handle.to_i64(), w7.handle.to_i64(), woff.to_i64(), n.to_i64(), eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn elem_add8(x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, x4: Buffer, x5: Buffer, x6: Buffer,
+        x7: Buffer, y0: Buffer, y1: Buffer, y2: Buffer, y3: Buffer, y4: Buffer, y5: Buffer,
+        y6: Buffer, y7: Buffer, n: u64) fails { Error } {
+        if x0.bytes < n * 4u64 || x1.bytes < n * 4u64 || x2.bytes < n * 4u64 || x3.bytes < n * 4u64 || x4.bytes < n * 4u64 || x5.bytes < n * 4u64 || x6.bytes < n * 4u64 || x7.bytes < n * 4u64
+            || y0.bytes < n * 4u64 || y1.bytes < n * 4u64 || y2.bytes < n * 4u64 || y3.bytes < n * 4u64 || y4.bytes < n * 4u64 || y5.bytes < n * 4u64 || y6.bytes < n * 4u64 || y7.bytes < n * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4u64, actual: x0.bytes }
+        }
+        let rc = Sys.bi_elem_add8(x0.handle.to_i64(), x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), x4.handle.to_i64(), x5.handle.to_i64(), x6.handle.to_i64(), x7.handle.to_i64(), y0.handle.to_i64(), y1.handle.to_i64(), y2.handle.to_i64(), y3.handle.to_i64(), y4.handle.to_i64(), y5.handle.to_i64(), y6.handle.to_i64(), y7.handle.to_i64(), n.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn elem_silu8(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, d4: Buffer, d5: Buffer, d6: Buffer,
+        d7: Buffer, g0: Buffer, g1: Buffer, g2: Buffer, g3: Buffer, g4: Buffer, g5: Buffer,
+        g6: Buffer, g7: Buffer, u0: Buffer, u1: Buffer, u2: Buffer, u3: Buffer, u4: Buffer,
+        u5: Buffer, u6: Buffer, u7: Buffer, n: u64) fails { Error } {
+        if d0.bytes < n * 4u64 || d1.bytes < n * 4u64 || d2.bytes < n * 4u64 || d3.bytes < n * 4u64 || d4.bytes < n * 4u64 || d5.bytes < n * 4u64 || d6.bytes < n * 4u64 || d7.bytes < n * 4u64 || g0.bytes < n * 4u64 || g1.bytes < n * 4u64 || g2.bytes < n * 4u64 || g3.bytes < n * 4u64 || g4.bytes < n * 4u64 || g5.bytes < n * 4u64 || g6.bytes < n * 4u64 || g7.bytes < n * 4u64 || u0.bytes < n * 4u64 || u1.bytes < n * 4u64 || u2.bytes < n * 4u64 || u3.bytes < n * 4u64 || u4.bytes < n * 4u64 || u5.bytes < n * 4u64 || u6.bytes < n * 4u64 || u7.bytes < n * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4u64, actual: d0.bytes }
+        }
+        let rc = Sys.bi_elem_silu8(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(), d3.handle.to_i64(), d4.handle.to_i64(), d5.handle.to_i64(), d6.handle.to_i64(), d7.handle.to_i64(), g0.handle.to_i64(), g1.handle.to_i64(), g2.handle.to_i64(), g3.handle.to_i64(), g4.handle.to_i64(), g5.handle.to_i64(), g6.handle.to_i64(), g7.handle.to_i64(), u0.handle.to_i64(), u1.handle.to_i64(), u2.handle.to_i64(), u3.handle.to_i64(), u4.handle.to_i64(), u5.handle.to_i64(), u6.handle.to_i64(), u7.handle.to_i64(), n.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn res_gate8(o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer, o4: Buffer, o5: Buffer, o6: Buffer,
+        o7: Buffer, s0: Buffer, s1: Buffer, s2: Buffer, s3: Buffer, s4: Buffer, s5: Buffer,
+        s6: Buffer, s7: Buffer, goff: u64, n: u64) fails { Error } {
+        if o0.bytes < n * 4u64 || o1.bytes < n * 4u64 || o2.bytes < n * 4u64 || o3.bytes < n * 4u64 || o4.bytes < n * 4u64 || o5.bytes < n * 4u64 || o6.bytes < n * 4u64 || o7.bytes < n * 4u64 || s0.bytes < (goff + n) * 4u64 || s1.bytes < (goff + n) * 4u64 || s2.bytes < (goff + n) * 4u64 || s3.bytes < (goff + n) * 4u64 || s4.bytes < (goff + n) * 4u64 || s5.bytes < (goff + n) * 4u64 || s6.bytes < (goff + n) * 4u64 || s7.bytes < (goff + n) * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4u64, actual: o0.bytes }
+        }
+        let rc = Sys.bi_res_gate8(o0.handle.to_i64(), o1.handle.to_i64(), o2.handle.to_i64(), o3.handle.to_i64(), o4.handle.to_i64(), o5.handle.to_i64(), o6.handle.to_i64(), o7.handle.to_i64(), s0.handle.to_i64(), s1.handle.to_i64(), s2.handle.to_i64(), s3.handle.to_i64(), s4.handle.to_i64(), s5.handle.to_i64(), s6.handle.to_i64(), s7.handle.to_i64(), goff.to_i64(), n.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn res_copy8(dst0: Buffer, dst1: Buffer, dst2: Buffer, dst3: Buffer, dst4: Buffer, dst5: Buffer,
+        dst6: Buffer, dst7: Buffer, doff: u64, src0: Buffer, src1: Buffer, src2: Buffer,
+        src3: Buffer, src4: Buffer, src5: Buffer, src6: Buffer, src7: Buffer, soff: u64, n: u64)
+        fails { Error } {
+        if dst0.bytes < (doff + n) * 4u64 || dst1.bytes < (doff + n) * 4u64 || dst2.bytes < (doff + n) * 4u64 || dst3.bytes < (doff + n) * 4u64 || dst4.bytes < (doff + n) * 4u64 || dst5.bytes < (doff + n) * 4u64 || dst6.bytes < (doff + n) * 4u64 || dst7.bytes < (doff + n) * 4u64 || src0.bytes < (soff + n) * 4u64 || src1.bytes < (soff + n) * 4u64 || src2.bytes < (soff + n) * 4u64 || src3.bytes < (soff + n) * 4u64 || src4.bytes < (soff + n) * 4u64 || src5.bytes < (soff + n) * 4u64 || src6.bytes < (soff + n) * 4u64 || src7.bytes < (soff + n) * 4u64 {
+            fail Error.SizeMismatch { expected: (doff + n) * 4u64, actual: dst0.bytes }
+        }
+        let rc = Sys.bi_res_copy8(dst0.handle.to_i64(), dst1.handle.to_i64(), dst2.handle.to_i64(), dst3.handle.to_i64(), dst4.handle.to_i64(), dst5.handle.to_i64(), dst6.handle.to_i64(), dst7.handle.to_i64(), doff.to_i64(), src0.handle.to_i64(), src1.handle.to_i64(), src2.handle.to_i64(), src3.handle.to_i64(), src4.handle.to_i64(), src5.handle.to_i64(), src6.handle.to_i64(), src7.handle.to_i64(), soff.to_i64(), n.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn res_qk8(q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer, q4: Buffer, q5: Buffer, q6: Buffer,
+        q7: Buffer, k0: Buffer, k1: Buffer, k2: Buffer, k3: Buffer, k4: Buffer, k5: Buffer,
+        k6: Buffer, k7: Buffer, src0: Buffer, src1: Buffer, src2: Buffer, src3: Buffer, src4: Buffer,
+        src5: Buffer, src6: Buffer, src7: Buffer, koff: u64, qscale: f32, cos0: Buffer, cos1: Buffer,
+        cos2: Buffer, cos3: Buffer, cos4: Buffer, cos5: Buffer, cos6: Buffer, cos7: Buffer,
+        sin0: Buffer, sin1: Buffer, sin2: Buffer, sin3: Buffer, sin4: Buffer, sin5: Buffer,
+        sin6: Buffer, sin7: Buffer, dim: u64, nq: u64, nk: u64, rope: bool, eps: f32) fails { Error } {
+        if dim % 2u64 != 0u64 || nq == 0u64 {
+            fail Error.SizeMismatch { expected: dim, actual: nq }
+        }
+        if q0.bytes < nq * dim * 4u64 || q1.bytes < nq * dim * 4u64 || q2.bytes < nq * dim * 4u64 || q3.bytes < nq * dim * 4u64 || q4.bytes < nq * dim * 4u64 || q5.bytes < nq * dim * 4u64 || q6.bytes < nq * dim * 4u64 || q7.bytes < nq * dim * 4u64 || k0.bytes < nk * dim * 4u64 || k1.bytes < nk * dim * 4u64 || k2.bytes < nk * dim * 4u64 || k3.bytes < nk * dim * 4u64 || k4.bytes < nk * dim * 4u64 || k5.bytes < nk * dim * 4u64 || k6.bytes < nk * dim * 4u64 || k7.bytes < nk * dim * 4u64 || src0.bytes < (koff + nk * dim) * 4u64 || src1.bytes < (koff + nk * dim) * 4u64 || src2.bytes < (koff + nk * dim) * 4u64 || src3.bytes < (koff + nk * dim) * 4u64 || src4.bytes < (koff + nk * dim) * 4u64 || src5.bytes < (koff + nk * dim) * 4u64 || src6.bytes < (koff + nk * dim) * 4u64 || src7.bytes < (koff + nk * dim) * 4u64 || cos0.bytes < dim * 2u64 || cos1.bytes < dim * 2u64 || cos2.bytes < dim * 2u64 || cos3.bytes < dim * 2u64 || cos4.bytes < dim * 2u64 || cos5.bytes < dim * 2u64 || cos6.bytes < dim * 2u64 || cos7.bytes < dim * 2u64 || sin0.bytes < dim * 2u64 || sin1.bytes < dim * 2u64 || sin2.bytes < dim * 2u64 || sin3.bytes < dim * 2u64 || sin4.bytes < dim * 2u64 || sin5.bytes < dim * 2u64 || sin6.bytes < dim * 2u64 || sin7.bytes < dim * 2u64 {
+            fail Error.SizeMismatch { expected: nq * dim * 4u64, actual: q0.bytes }
+        }
+        let r = if rope { 1i64 } else { 0i64 }
+        let rc = Sys.bi_res_qk8(q0.handle.to_i64(), q1.handle.to_i64(), q2.handle.to_i64(), q3.handle.to_i64(), q4.handle.to_i64(), q5.handle.to_i64(), q6.handle.to_i64(), q7.handle.to_i64(), k0.handle.to_i64(), k1.handle.to_i64(), k2.handle.to_i64(), k3.handle.to_i64(), k4.handle.to_i64(), k5.handle.to_i64(), k6.handle.to_i64(), k7.handle.to_i64(), src0.handle.to_i64(), src1.handle.to_i64(), src2.handle.to_i64(), src3.handle.to_i64(), src4.handle.to_i64(), src5.handle.to_i64(), src6.handle.to_i64(), src7.handle.to_i64(), koff.to_i64(), qscale.to_bits().to_i64(), cos0.handle.to_i64(), cos1.handle.to_i64(), cos2.handle.to_i64(), cos3.handle.to_i64(), cos4.handle.to_i64(), cos5.handle.to_i64(), cos6.handle.to_i64(), cos7.handle.to_i64(), sin0.handle.to_i64(), sin1.handle.to_i64(), sin2.handle.to_i64(), sin3.handle.to_i64(), sin4.handle.to_i64(), sin5.handle.to_i64(), sin6.handle.to_i64(), sin7.handle.to_i64(), dim.to_i64(), nq.to_i64(), nk.to_i64(), r, eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
     fn res_qk(q: Buffer, k: Buffer, src: Buffer, koff: u64, qscale: f32, cos: Buffer, sin: Buffer,
               dim: u64, nq: u64, nk: u64, rope: bool, eps: f32) fails { Error } {
         if dim % 2u64 != 0u64 || nq == 0u64 {
