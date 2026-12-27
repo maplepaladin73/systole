@@ -1,0 +1,8 @@
+# cp.async probe on sm_120, RTX 5090, CUDA 12.9 — Sat Dec 26 09:18:04 PM EST 2026
+# variant 1: unconditional src-size cp.async.ca (correct cvta.to.shared) — driver JIT of PTX
+sync -> 700
+# variant 2: same kernel as a ptxas-built cubin, no driver JIT
+sync -> 700
+# variant 3: the cp.async copy removed, commit/wait groups kept
+PARITY n=65536 worst=634.424 mean=25.4693 mean_abs_y=25.26 max_abs_y=634.4 rel_mean=1.01 rel_worst=1 nbad(>1e-3)=65519
+BENCH gemm_nvfp4_m us=541.7 GB/s=385 of 207.7 MB (codes 184 + scales 23 + x 1.4)

@@ -1854,7 +1854,8 @@ sixteen-token test 16/16, worst 0.247.
 What is not claimed: 670 GB/s is 2.4x the scalar path and not yet the 1.0-1.2 TB/s stage A of the
 roadmap targets -- one block a multiprocessor by registers (62 of the 64k a-thread budget), 128
 blocks on 170 SMs, and the double-buffer's global loads still wait on shared-store barriers for
-part of the walk; cp.async staging and chunk-size work remain. The decode port is next: M=4 with
+part of the walk; chunk-size work remains. The cp.async staging named here is now closed: the copy
+instruction traps on this silicon (8.28). The decode port is next: M=4 with
 four dead rows is free in this kernel, and the step's ~80 ms of weight read is the larger budget the
 same tiles can claim.
 
@@ -1883,7 +1884,7 @@ The honest finding: the gain is 5.2 ms, not the ~38 the roadmap's ground truth p
 because that ground truth was stale -- the tuned scalar decode kernel (8.13's `k4r`, LDG.64 with
 the exact scale decode and an L2 prefetch) was already running near 600 GB/s, not the 230-310
 the design study carried. What the port buys is smaller but structural: the decode step's weight
-read now shares the tile kernel, so the rate work 8.25 left open (cp.async staging, chunk size,
+read now shares the tile kernel, so the rate work 8.25 left open (chunk size,
 one block a multiprocessor by registers) pays into decode directly, and the last scalar weight
 path in the engine is gone.
 
@@ -1935,6 +1936,27 @@ Same-day A/B through the `four lanes` gate, committed tree against this one:
 
 The sixteen-token gate is unchanged and green (16/16 argmax, worst 0.2559 against 0.28): the batch
 is a launch-geometry change, bit-identical by construction and by measurement.
+
+### 8.28 cp.async is closed on sm_120: the copy instruction traps on this silicon
+
+The open rate work named cp.async staging twice (8.25, 8.26), and the design study assumed it --
+Ampere's async copy is the standard pipelining primitive. It does not run here. Three probes
+(`fourlane-s4-forward-evidence/gemm-mma/cpasync-probe.log`, RTX 5090, CUDA 12.9):
+
+- the tile kernel with codes staged through `cp.async.ca.shared.global` (16 B a thread, the
+  correct `cvta.to.shared` conversion -- NVRTC's `__cvta_generic_to_shared` lowers to a bare
+  32-bit truncation and must not be used) faults with the driver's illegal-instruction error
+  700, whether loaded as PTX and JIT'd by the driver or built straight to a cubin by ptxas;
+- ptxas accepts the instruction for sm_120 and encodes it -- this is a runtime trap, not a
+  compile-time refusal;
+- with only the copy removed and the commit/wait groups kept, the same kernel runs to
+  completion.
+
+So the hardware takes the bookkeeping and faults on the copy, the same class of finding as the
+missing e2m1 cvt (8.25): consumer Blackwell dropped the Ampere ldgsts path and kept the
+encodings. What this leaves for the rate: chunk-size sweeps and SASS-level scheduling of the
+existing register pipeline, and the probe-gated native NVFP4 `mma.sync` stage B, which reads the
+weights through the tensor core's own path and needs no async copies.
 
 ## 8bis. The roadmap this work now follows
 
