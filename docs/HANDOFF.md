@@ -173,7 +173,7 @@ Knowledge page: "Blood Inference Engine" (type project) — id
 
 ## 4. Environment — the host (the host these files live on)
 
-- User `$USER`, 32 cores, ~89 GB RAM. **RTX 5090 (32 GB)**, driver 595.91.07.
+- 32 cores, ~89 GB RAM. **RTX 5090 (32 GB)**, driver 595.91.07.
 - **CUDA 12.9 toolkit present**: `/usr/local/cuda` (libcudart.so.12, libcublas.so.12, nvcc at `~/bin/nvcc`).
 - Clang 18.1.8 (`clang-18`; plain `clang` not on PATH — Blood's compiler locates it itself).
 - Blood: `~/.blood/bin/blood` (v0.0.21). Put it on PATH for every shell.
