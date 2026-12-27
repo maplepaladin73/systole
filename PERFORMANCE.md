@@ -2470,6 +2470,56 @@ Blackwell pipeline (CUTLASS SM100/SM120 kernels, Apache-2.0, technique level); t
 in-`lut` shared-table pattern is the engine's own; the in-register alternative is the Marlin
 lineage (arXiv:2408.11743) as credited in the design study.
 
+### 8.43 The GEMM ablation map: five structural levers eliminated with parity-exact probes, and where the 274 us actually goes
+
+The 8.42 sweep left the GEMM's 274 us (754 GB/s) unexplained between a 115 us copy floor and
+the kernel. This arc built an ablation series -- every probe a transformation of the shim's own
+kernel source, every parity-exact variant bit-identical to the shipped kernel on the gate value
+(worst 0.0136108) unless it is a floor probe by design (`gemm-depth-sweep/`, generator
+`mksweep.py`, driver `bench_sweep.c`, log `sweep.log`):
+
+| variant | change | us | GB/s | verdict |
+|---|---|---|---|---|
+| shipped | -- | 276 | 754 | the baseline |
+| n2..n5 | 2..5 stage ring | 276-295 | 707-754 | depth does nothing |
+| q | lut16 table -> in-register PRMT dequant | 295 | 707 | slower: the ALU costs more than the lookups |
+| w | 17 TMA ops/chunk -> 3 (padded x tiles) | 277 | 754 | op count does nothing |
+| x | x staged in shared -> direct global reads | 442 | 471 | much slower: L2 latency chains into the mma |
+| z | compute reduced to 2 dependent loads | 186 | 1120 | the pipeline floor |
+| m | compute's loads -> constants, mma kept | 205 | 1018 | the mma+mul issue cost in isolation |
+
+The decomposition these numbers give: of the 276 us, roughly 115 is the TMA copy stream at its
+measured rate, roughly 70 is the barrier/sync/scale path even with no compute at all (z's gap to
+the pure-tile probe), roughly 20 is mma+mul issue with no loads (m's gap to z), and roughly 70
+is the cost of the real 32 shared loads a chunk chained around the mma (the shipped kernel's gap
+to m). The tensor cores are nowhere near saturated -- removing every load and keeping every
+mma costs 20 us. The wall is shared-load issue and latency binding the fragments, and a
+per-chunk barrier path that costs a third of the kernel on its own.
+
+What this buys for the next pass, in order of expected value per unit of risk:
+
+1. **Halve the x loads.** Each thread reads a0h/a2h (and lo) as four separate u32 shared loads
+   a k-tile, sixteen a chunk. A thread's four hi values are four known dims of one position;
+   repacking the split layout so they sit contiguous turns each pair into one u64 load --
+   eight loads a chunk instead of sixteen, on the largest single load class.
+2. **The barrier path's 70 us.** Nothing in the ablations explains it as anything but the
+   mbarrier observation and sync structure itself; a probe that times the ring without the
+   per-chunk `__syncthreads` (single-issuer, the pure-tile probe's shape) is the first cut,
+   then the scale-load placement.
+3. What is now known NOT to pay, and should not be tried again: deeper rings (flat), PRMT
+   dequant (regresses), padded-x single-copy TMA ops (no change), direct-global x (regresses
+   badly), and -- from 8.41 -- PDL.
+
+The honest ceiling this map leaves: ~180-200 us (1000-1150 GB/s) from load restructuring and
+barrier work without touching the pack format -- about 6-8 ms a step. The 130 us class
+(compute under copy time) requires the pack-swizzle redesign (adjacent code bytes per lane,
+u16 code loads), a pack-format change gated on its own parity pass.
+
+Provenance: the ablation method is ours; the u64/uint4 fragment-staging pattern is standard
+GEMM practice (CUTLASS SM100 pipelines, Apache-2.0, technique level); the PRMT dequant probe
+follows the Marlin in-register lineage (arXiv:2408.11743) and is recorded as a negative result
+on this kernel's shape.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,

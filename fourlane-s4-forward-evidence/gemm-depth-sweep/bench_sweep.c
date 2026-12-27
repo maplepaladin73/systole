@@ -90,6 +90,8 @@ int main(int argc, char** argv) {
     void* mod; CHECK(cu_load(&mod, ptx), "load");
     void *fn_split, *fn_ref;
     CHECK(cu_fn(&fn_split, mod, "x_split8"), "split");
+    void* fn_split_p;
+    CHECK(cu_fn(&fn_split_p, mod, "x_split8p"), "splitp");
     CHECK(cu_fn(&fn_ref, mod, "gemm_ref"), "ref");
 
     const int rows = (argc > 2 ? atoi(argv[2]) : 8192);
@@ -105,7 +107,7 @@ int main(int argc, char** argv) {
     CHECK(cu_alloc(&x, x_bytes), "alloc x");
     CHECK(cu_alloc(&y, (unsigned long long) npos * rows * 4), "alloc y");
     CHECK(cu_alloc(&yr, (unsigned long long) npos * rows * 4), "alloc yr");
-    const unsigned long long split_bytes = (unsigned long long) nchunk * 8 * 256 * 2;
+    const unsigned long long split_bytes = (unsigned long long) nchunk * 8 * 264 * 2;
     CHECK(cu_alloc(&xh, split_bytes), "alloc xh");
     CHECK(cu_alloc(&xl, split_bytes), "alloc xl");
     CHECK(cu_alloc(&tm_dev, 1024), "alloc tm");
@@ -145,12 +147,13 @@ int main(int argc, char** argv) {
     const double total_bytes = code_bytes + scale_bytes + x_bytes;
     const unsigned gblocks = (unsigned) ((rows + 63) / 64);
 
-    const char* names[6] = {"gemm_nvfp4_tma", "gemm_tma_n2", "gemm_tma_n3", "gemm_tma_n4", "gemm_tma_n5", 0};
-    for (int v = 0; v < 5; ++v) {
+    const char* names[10] = {"gemm_nvfp4_tma", "gemm_tma_z", "gemm_tma_m", "gemm_tma_w", "gemm_tma_q", "gemm_tma_x", "gemm_tma_n2", "gemm_tma_n3", "gemm_tma_n4", 0};
+    for (int v = 0; v < 9; ++v) {
         const char* name = names[v];
         void* fn;
         if (cu_fn(&fn, mod, name) != 0) { fprintf(stderr, "no %s\n", name); return 1; }
-        CHECK(cu_launch(fn_split, (unsigned) nchunk, 1, 1, 256, 1, 1, 0, 0, asp, 0), "split");
+        void* fs = (strcmp(name, "gemm_tma_w") == 0) ? fn_split_p : fn_split;
+        CHECK(cu_launch(fs, (unsigned) nchunk, 1, 1, 256, 1, 1, 0, 0, asp, 0), "split");
         int lrc = cu_launch(fn, gblocks, 1, 1, 1024, 1, 1, 0, 0, am, 0);
         if (lrc != 0) { printf("%s launch -> %d (shared over limit?)\n", name, lrc); continue; }
         CHECK(cu_launch(fn_ref, (unsigned) ((rows + 47) / 48), (unsigned) npos, 1, 64, 1, 1, 0, 0, ar, 0), "ref");
@@ -179,7 +182,7 @@ int main(int argc, char** argv) {
             void *e0 = 0, *e1 = 0, *e2 = 0;
             cu_ecreate(&e0, 0); cu_ecreate(&e1, 0); cu_ecreate(&e2, 0);
             cu_erecord(e0, 0);
-            cu_launch(fn_split, (unsigned) nchunk, 1, 1, 256, 1, 1, 0, 0, asp, 0);
+            cu_launch(fs, (unsigned) nchunk, 1, 1, 256, 1, 1, 0, 0, asp, 0);
             cu_erecord(e1, 0);
             cu_launch(fn, gblocks, 1, 1, 1024, 1, 1, 0, 0, am, 0);
             cu_erecord(e2, 0);
