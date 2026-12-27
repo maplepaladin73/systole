@@ -2001,6 +2001,31 @@ The capture is last-writer-wins with a same-content skip. What would buy more: l
 with the entry (the equality case), and multiple entries keyed by the common-prefix cut, are the
 obvious extensions; both wait on a workload that needs them.
 
+### 8.30 TMA is open on sm_120: cp.async.bulk executes where cp.async traps
+
+8.28 closed the Ampere ldgsts path and left the weight kernel without async staging. But Blackwell
+ships a second, different bulk-async mechanism -- TMA -- and the near-peer study flagged that Basalt
+uses TMA on this exact silicon (MIT), which made the question decisive rather than academic: one
+probe, and either the weight kernel regains a prefetch pipeline or the staging question is closed
+on all fronts.
+
+The probe (`fourlane-s4-forward-evidence/tma-probe/`): a 512-byte 1D bulk copy,
+`cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes`, driven by an mbarrier (init,
+arrive.expect_tx, try_wait.parity loop) with the inline `cvta.to.shared.u64` conversion 8.28 says
+NVRTC's builtin cannot replace, one issuing thread, compiled by the same NVRTC/ptxas path as every
+kernel here and loaded and launched through the driver API exactly as the engine loads its kernels.
+It returns 512/512 bytes correct, repeatedly. No tensor map is needed for the 1D form -- plain
+global and shared addresses and a byte count.
+
+So the finding of 8.28 stands for cp.async and only for cp.async: consumer Blackwell dropped the
+Ampere per-thread copy and kept the bulk engine. What this opens: global-to-shared staging of weight
+tiles with completion tracked per buffer by hardware -- the classic multi-stage prefetch pipeline,
+issue bulk copies for tiles t+1 and t+2 while computing tile t, which is the latency-hiding the
+per-SM issue-limited 670 GB/s kernel (8.26) lacks. That redesign is bench work first: a TMA-staged
+variant of `gemm_nvfp4_k4` measured against the shipped kernel at the engine's own shapes, before
+any engine change. Provenance: the staging pattern is Basalt's TMA use on sm_120 (MIT), the
+instruction set is NVIDIA's; nothing was ported, the probe is 30 lines of PTX written here.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
@@ -2028,6 +2053,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | int8 KV cells with a per-head scale | llama.cpp's Q8_0 KV cache, which quantises in blocks of 32 with one scale |
 | four positions a shuffle, and four positions of the value pass in flight | the same idea as FlashAttention's head-dimension tiling and llama.cpp's `mul_mat` inner loops: a short key row wastes the reduction, not the multiply |
 | a fused NVFP4 GEMV that dequantises in registers instead of materialising f32 | llama.cpp's `mul_mat_vec_q` design; the NVFP4 format itself is NVIDIA's |
+| bulk-async tile staging with hardware completion tracking (`cp.async.bulk` + mbarrier) | Basalt's TMA-based staging on sm_120 (MIT); the instruction set is NVIDIA's |
 | one read of the codes serving four sequences, with the small operand resident in registers and the big one streamed | vLLM's Marlin split-k row blocks and SGLang's w8a8 Triton tiles are the same idea; llama.cpp's `mul_mat_q` publishes a warp-tiled variant of it |
 | rejoining a row's group windows through shared memory in fixed warp order rather than with atomics | the deterministic split-k join in vLLM's Marlin and in Triton's split-k reduction kernels |
 | fused residual, norm, gate and LoRA launches grouped per layer | the launch-grouping practice in llama.cpp's CUDA graph work and vLLM's CUDA-graph capture, applied by hand here because the loop shape is fixed |
@@ -2197,4 +2223,16 @@ blood test zz_s7j_bign.blood --release --show-output            # 1/1
 blood test glimmer_resident.blood -k "four lanes" --release --show-output  # 7/7; prefill 102.3 tok/s, decode 44.8 tok/s (8.25-8.27)
 blood test zz_s7g_attn.blood --release --show-output  # 1/1; the lane batch bit-identical, 3.31x at the ring (8.27)
 blood test zz_s8_prefix.blood --release --show-output  # 2/2; the prefix reuse bit-identical, rings wrapping at the cut (8.29)
+
 ```
+
+### The TMA probe (8.30)
+
+The probe sources and log live in `fourlane-s4-forward-evidence/tma-probe/`; on the dev box:
+
+```sh
+cd /tmp && ./nvrtc_dump mini_tma.cu tma.ptx
+g++ -O2 -o mini_tma mini_tma.cc -ldl
+./mini_tma tma.ptx   # "TMA PROBE PASS: cp.async.bulk global->shared executed, 512/512 bytes correct"
+```
+
