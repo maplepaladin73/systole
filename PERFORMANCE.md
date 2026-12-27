@@ -2122,6 +2122,40 @@ parity gates unchanged throughout. What remains on the weight path is the dequan
 probe-gated native NVFP4 `mma.sync` stage B, not a staging question; and the launch/elementwise
 slice that CUDA graphs attack next.
 
+### 8.34 Graph capture probed, and the roadmap repriced by its own numbers
+
+The design study ranked CUDA-graph capture of the decode loop as the largest remaining lever
+(8-12 ms of the step, from blog-sourced launch-overhead percentages). Before the refactor it
+needs -- every per-step scalar (positions, rope uploads, spans) would have to become device-visible,
+because graphs bake kernel arguments -- one probe was worth more than a week of plumbing: `bench_graph`
+(`fourlane-s4-forward-evidence/gemm-tma/graph-probe/`) captures 3000 trivial launches through the same
+dlsym driver-API path the shim uses and replays them.
+
+Capture works on this rig: `cuStreamBeginCapture` through `cuGraphLaunch` all execute, one
+`cuGraphInstantiate` ABI note recorded (the unadorned symbol segfaults on this driver;
+`cuGraphInstantiateWithFlags` is the stable entry). The measurement is the point, though:
+
+- eager: 1.15 us a launch (3000 launches drain in 3.46 ms on an idle card)
+- graph replay: 0.65 us a node (1.94 ms)
+
+So the whole launch mechanism costs ~3.5 ms of a ~3000-launch decode step, and a graph would give
+back ~1.5 ms -- **2% of the 82.3 ms step, not the projected 10%**. The projected "launch/elementwise
+slice" is mostly kernel time, which graphs do not remove. The step's real inventory, from reading
+`forward_looped_res4` and `layer_res4`: ~44 launches a layer over 68 layers, of which the
+lane-duplicated elementwise families (res_norm x12, elem_add x8, res_qk/res_copy/res_gate x4 each,
+per layer) are ~4 tiny launches where one batched-over-lanes launch would do, exactly as
+`kv_attend_dev4` already batches the attention. The dynamic inputs a capture would have needed --
+positions into `kv_put`/`kv_attn` scalars and span-dependent attention grids, host-computed rope
+tables uploaded per lane per step, host-side embedding gathers -- are the same objects a fusion
+would not touch.
+
+Repricing: graphs drop from the top of the roadmap to a known ~2% lever, parked until the step is
+otherwise tight; the elementwise slice is better attacked by lane-batching the four-duplicated
+families (a 4x launch cut on ~20 of 44 launches a layer, plus better wave fill on the small
+kernels), which needs no step-state refactor and keeps lane arithmetic bit-identical by
+construction. Provenance unchanged: the capture pattern is vLLM/SGLang's (Apache-2.0), the probe is
+ours.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
