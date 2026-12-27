@@ -2886,6 +2886,41 @@ memory at once, set once a step, and the body replays without parameter updates.
 
 Provenance: ours. Evidence: `fourlane-s4-forward-evidence/launch-diet/` (the gate run,
 the step log).
+### 8.53 The LoRA branch goes lane-batched: twenty-four launches a layer call become six
+
+The decode step's second-largest launch block was the LoRA branch: each of the 32 core
+calls spent 24 launches on the adapter (six projection sites, four lanes each). The
+`_l4` kernels batch the four lanes into one launch the way `kv_put_l4` batched the KV
+writes: `blockIdx.x` is the lane, `blockIdx.y` carries the single-lane kernel's own grid,
+the a/b weights are shared across lanes, and the h/x/y/gate buffers are the lane's own.
+Nothing inside a block changes, so each lane's arithmetic is bit-identical to its
+separate call -- the reduction order, the gate read, the scale, all of it. The prefill
+path's first four positions go through the same kernels (positions 4-7 keep their
+single-lane calls, same arithmetic).
+
+Measured, one token step at 262144, four lanes: 45.30 ms to 43.69 ms, 88.3 to 91.56
+tokens a second across the lanes, step launches 2095 to 1711. Phases: pass0 19.68,
+entry 0.16, core 11.25 (was 12.89), coda 10.98, head 1.07 ms. The batched 8-position
+prefill read drops from 9.79 to 8.74 ms a position. All 37 gates pass, including the
+bit-parity fixtures.
+
+The detour worth recording: the first wiring of the `b3` entry failed every
+lora-exercising gate with `cuda.Error (tag 3)`, which reads as a device crash. It was
+not one. compute-sanitizer memcheck on the failing test reported zero device-side
+errors, and instrumenting the shim's two chokepoints -- `res_size` and the counted
+launch -- printed the truth: the `b3` entry's own validation demanded
+`(max(yoff) + max(out)) * 4` bytes from the qgkv buffer, 50176 where the buffer is
+34816, because the three output segments (q, k, v) have different widths and only the
+deepest segment's end is the cover. The same entry validated the three b matrices
+against the widest output, rejecting k and v weights 16x smaller than q's. Every
+kernel launched clean; the entry just refused, and the generic error mapping turned a
+size mismatch into a `CopyFailed`-shaped tag. The fix is per-slot covers: y is checked
+against `max(yoff_i + out_i)`, each b against `out_i * rank * 4` -- exactly the
+single-lane entry's own checks, applied per lane.
+
+Provenance: the lane-batched launch shape is the engine's own `kv_put_l4` pattern
+(8.52); no external code read for this step.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,

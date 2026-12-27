@@ -2816,6 +2816,183 @@ static const char * BI_KERNEL_SRC =
 
 // The four-lane attention pair, a separate source so the kernels above stay byte-unchanged.
 // NVRTC compiles the two as one translation unit, so these see KVC_DIM and the rest.
+static const char * BI_LORA_L4_SRC =
+    "// --- the LoRA pair's four-lane forms (8.53) -------------------------------------------------------\n"
+    "// The same kernels as the a3/b3/a2/b2/a/b group above, one block a lane: blockIdx.x is the\n"
+    "// lane, blockIdx.y is the launch grid the single-lane kernel used. The weights (a, b) are\n"
+    "// shared across lanes; the h, x, y and gate buffers are the lane's own. Nothing inside a\n"
+    "// block moves, so each lane's result is bit-identical to its separate call.\n"
+    "extern \"C\" __global__ void res_lora_a3_l4(\n"
+    "    float * __restrict__ h0, float * __restrict__ h1,\n"
+    "    float * __restrict__ h2, float * __restrict__ h3,\n"
+    "    const float * __restrict__ x0, const float * __restrict__ x1,\n"
+    "    const float * __restrict__ x2, const float * __restrict__ x3,\n"
+    "    const float * __restrict__ a0, const float * __restrict__ a1,\n"
+    "    const float * __restrict__ a2, const float * __restrict__ gate0,\n"
+    "    const float * __restrict__ gate1, const float * __restrict__ gate2,\n"
+    "    const float * __restrict__ gate3, long long goff, int k, int rank) {\n"
+    "  __shared__ float red[32];\n"
+    "  const int lane = blockIdx.x;\n"
+    "  float * h = (lane == 0) ? h0 : (lane == 1) ? h1 : (lane == 2) ? h2 : h3;\n"
+    "  const float * x = (lane == 0) ? x0 : (lane == 1) ? x1 : (lane == 2) ? x2 : x3;\n"
+    "  const float * gate = (lane == 0) ? gate0 : (lane == 1) ? gate1 : (lane == 2) ? gate2 : gate3;\n"
+    "  const int slot = blockIdx.y / rank;\n"
+    "  const int i = blockIdx.y - slot * rank;\n"
+    "  const float * a = slot == 0 ? a0 : (slot == 1 ? a1 : a2);\n"
+    "  const float * row = a + (long long) i * k;\n"
+    "  const int tl = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  float acc = 0.0f;\n"
+    "  for (int c = threadIdx.x; c < k; c += blockDim.x) acc += row[c] * x[c];\n"
+    "  for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);\n"
+    "  if (tl == 0) red[warp] = acc;\n"
+    "  __syncthreads();\n"
+    "  if (threadIdx.x == 0) {\n"
+    "    float t = 0.0f;\n"
+    "    for (int w = 0; w < (int) (blockDim.x >> 5); ++w) t += red[w];\n"
+    "    const int j = slot * rank + i;\n"
+    "    h[j] = t * gate[goff + j];\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "extern \"C\" __global__ void res_lora_b3_l4(\n"
+    "    float * __restrict__ y0, float * __restrict__ y1,\n"
+    "    float * __restrict__ y2, float * __restrict__ y3,\n"
+    "    const float * __restrict__ h0, const float * __restrict__ h1,\n"
+    "    const float * __restrict__ h2, const float * __restrict__ h3,\n"
+    "    const float * __restrict__ b0, const float * __restrict__ b1,\n"
+    "    const float * __restrict__ b2, int rank, int out0, int out1,\n"
+    "    int out2, long long yoff0, long long yoff1, long long yoff2,\n"
+    "    int per, float scale) {\n"
+    "  const int lane = blockIdx.x;\n"
+    "  float * y = (lane == 0) ? y0 : (lane == 1) ? y1 : (lane == 2) ? y2 : y3;\n"
+    "  const float * h = (lane == 0) ? h0 : (lane == 1) ? h1 : (lane == 2) ? h2 : h3;\n"
+    "  const int slot = blockIdx.y / per;\n"
+    "  const int blk = blockIdx.y - slot * per;\n"
+    "  const int out = slot == 0 ? out0 : (slot == 1 ? out1 : out2);\n"
+    "  const float * b = slot == 0 ? b0 : (slot == 1 ? b1 : b2);\n"
+    "  const long long yoff = slot == 0 ? yoff0 : (slot == 1 ? yoff1 : yoff2);\n"
+    "  const float * hs = h + slot * rank;\n"
+    "  const int stride = blockDim.x * per;\n"
+    "  for (int r = blk * blockDim.x + threadIdx.x; r < out; r += stride) {\n"
+    "    const float * brow = b + (long long) r * rank;\n"
+    "    float s = 0.0f;\n"
+    "    for (int i = 0; i < rank; ++i) s += brow[i] * hs[i];\n"
+    "    y[yoff + r] += scale * s;\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "extern \"C\" __global__ void res_lora_a2_l4(\n"
+    "    float * __restrict__ h0, float * __restrict__ h1,\n"
+    "    float * __restrict__ h2, float * __restrict__ h3,\n"
+    "    const float * __restrict__ x0, const float * __restrict__ x1,\n"
+    "    const float * __restrict__ x2, const float * __restrict__ x3,\n"
+    "    const float * __restrict__ a0, const float * __restrict__ a1,\n"
+    "    const float * __restrict__ gate0, const float * __restrict__ gate1,\n"
+    "    const float * __restrict__ gate2, const float * __restrict__ gate3,\n"
+    "    long long goff, int k, int rank) {\n"
+    "  __shared__ float red[32];\n"
+    "  const int lane = blockIdx.x;\n"
+    "  float * h = (lane == 0) ? h0 : (lane == 1) ? h1 : (lane == 2) ? h2 : h3;\n"
+    "  const float * x = (lane == 0) ? x0 : (lane == 1) ? x1 : (lane == 2) ? x2 : x3;\n"
+    "  const float * gate = (lane == 0) ? gate0 : (lane == 1) ? gate1 : (lane == 2) ? gate2 : gate3;\n"
+    "  const int slot = blockIdx.y / rank;\n"
+    "  const int i = blockIdx.y - slot * rank;\n"
+    "  const float * a = slot == 0 ? a0 : a1;\n"
+    "  const float * row = a + (long long) i * k;\n"
+    "  const int tl = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  float acc = 0.0f;\n"
+    "  for (int c = threadIdx.x; c < k; c += blockDim.x) acc += row[c] * x[c];\n"
+    "  for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);\n"
+    "  if (tl == 0) red[warp] = acc;\n"
+    "  __syncthreads();\n"
+    "  if (threadIdx.x == 0) {\n"
+    "    float t = 0.0f;\n"
+    "    for (int w = 0; w < (int) (blockDim.x >> 5); ++w) t += red[w];\n"
+    "    const int j = slot * rank + i;\n"
+    "    h[j] = t * gate[goff + j];\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "extern \"C\" __global__ void res_lora_b2_l4(\n"
+    "    float * __restrict__ y00, float * __restrict__ y01,\n"
+    "    float * __restrict__ y10, float * __restrict__ y11,\n"
+    "    float * __restrict__ y20, float * __restrict__ y21,\n"
+    "    float * __restrict__ y30, float * __restrict__ y31,\n"
+    "    const float * __restrict__ h0, const float * __restrict__ h1,\n"
+    "    const float * __restrict__ h2, const float * __restrict__ h3,\n"
+    "    const float * __restrict__ b0, const float * __restrict__ b1,\n"
+    "    int rank, int out, int per, long long yoff, float scale) {\n"
+    "  const int lane = blockIdx.x;\n"
+    "  const int slot = blockIdx.y / per;\n"
+    "  const int blk = blockIdx.y - slot * per;\n"
+    "  float * y = (lane == 0) ? (slot == 0 ? y00 : y01)\n"
+    "            : (lane == 1) ? (slot == 0 ? y10 : y11)\n"
+    "            : (lane == 2) ? (slot == 0 ? y20 : y21)\n"
+    "            : (slot == 0 ? y30 : y31);\n"
+    "  const float * h = (lane == 0) ? h0 : (lane == 1) ? h1 : (lane == 2) ? h2 : h3;\n"
+    "  const float * b = slot == 0 ? b0 : b1;\n"
+    "  const float * hs = h + slot * rank;\n"
+    "  const int stride = blockDim.x * per;\n"
+    "  for (int r = blk * blockDim.x + threadIdx.x; r < out; r += stride) {\n"
+    "    const float * brow = b + (long long) r * rank;\n"
+    "    float s = 0.0f;\n"
+    "    for (int i = 0; i < rank; ++i) s += brow[i] * hs[i];\n"
+    "    y[yoff + r] += scale * s;\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "extern \"C\" __global__ void res_lora_a_l4(\n"
+    "    float * __restrict__ h0, float * __restrict__ h1,\n"
+    "    float * __restrict__ h2, float * __restrict__ h3,\n"
+    "    const float * __restrict__ x0, const float * __restrict__ x1,\n"
+    "    const float * __restrict__ x2, const float * __restrict__ x3,\n"
+    "    const float * __restrict__ a, const float * __restrict__ gate0,\n"
+    "    const float * __restrict__ gate1, const float * __restrict__ gate2,\n"
+    "    const float * __restrict__ gate3, long long goff, int k, int rank) {\n"
+    "  __shared__ float red[32];\n"
+    "  const int lane = blockIdx.x;\n"
+    "  float * h = (lane == 0) ? h0 : (lane == 1) ? h1 : (lane == 2) ? h2 : h3;\n"
+    "  const float * x = (lane == 0) ? x0 : (lane == 1) ? x1 : (lane == 2) ? x2 : x3;\n"
+    "  const float * gate = (lane == 0) ? gate0 : (lane == 1) ? gate1 : (lane == 2) ? gate2 : gate3;\n"
+    "  const int i = blockIdx.y;\n"
+    "  if (i >= rank) return;\n"
+    "  const float * row = a + (long long) i * k;\n"
+    "  const int tl = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  float acc = 0.0f;\n"
+    "  for (int c = threadIdx.x; c < k; c += blockDim.x) acc += row[c] * x[c];\n"
+    "  for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);\n"
+    "  if (tl == 0) red[warp] = acc;\n"
+    "  __syncthreads();\n"
+    "  if (threadIdx.x == 0) {\n"
+    "    float t = 0.0f;\n"
+    "    for (int w = 0; w < (int) (blockDim.x >> 5); ++w) t += red[w];\n"
+    "    h[i] = t * gate[goff + i];\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "extern \"C\" __global__ void res_lora_b_l4(\n"
+    "    float * __restrict__ y0, float * __restrict__ y1,\n"
+    "    float * __restrict__ y2, float * __restrict__ y3,\n"
+    "    const float * __restrict__ h0, const float * __restrict__ h1,\n"
+    "    const float * __restrict__ h2, const float * __restrict__ h3,\n"
+    "    const float * __restrict__ b, int rank, int out, long long yoff, float scale) {\n"
+    "  const int lane = blockIdx.x;\n"
+    "  float * y = (lane == 0) ? y0 : (lane == 1) ? y1 : (lane == 2) ? y2 : y3;\n"
+    "  const float * h = (lane == 0) ? h0 : (lane == 1) ? h1 : (lane == 2) ? h2 : h3;\n"
+    "  const int blk = blockIdx.y;\n"
+    "  const int stride = blockDim.x * gridDim.y;\n"
+    "  for (int r = blk * blockDim.x + threadIdx.x; r < out; r += stride) {\n"
+    "    const float * brow = b + (long long) r * rank;\n"
+    "    float s = 0.0f;\n"
+    "    for (int i = 0; i < rank; ++i) s += brow[i] * h[i];\n"
+    "    y[yoff + r] += scale * s;\n"
+    "  }\n"
+    "}\n"
+    ;
+
 static const char * BI_KV_L4_SRC =
     "// Four lanes through one pair of launches. `kv_attn_partial` already reads `blockIdx.x` as a batch\n"
     "// index; this kernel reads it as the lane instead. The cells, the scales, the query, the partial\n"
@@ -3039,6 +3216,12 @@ static void * g_kernel_gemv_nv4_r2 = 0;
 static void * g_kernel_gemv_nv4_r4 = 0;
 static void * g_kernel_gemv_nv4_r8 = 0;
 static void * g_kernel_res_lora_a3 = 0;
+static void * g_kernel_res_lora_a3_l4 = 0;
+static void * g_kernel_res_lora_b3_l4 = 0;
+static void * g_kernel_res_lora_a2_l4 = 0;
+static void * g_kernel_res_lora_b2_l4 = 0;
+static void * g_kernel_res_lora_a_l4 = 0;
+static void * g_kernel_res_lora_b_l4 = 0;
 static void * g_kernel_res_lora_b3 = 0;
 static void * g_kernel_res_lora_a2 = 0;
 static void * g_kernel_res_lora_b2 = 0;
@@ -4706,8 +4889,8 @@ static int32_t bi_kernels_init(void) {
 
     // One translation unit from two sources: the kernels above and the four-lane attention
     // pair, which needs KVC_DIM and the other defines.
-    const char * const bi_src_parts[] = {BI_KERNEL_SRC, BI_KV_L4_SRC, BI_KV_F_SRC,
-                                         BI_KV_M_SRC, BI_KV_M4_SRC, BI_LOOP_SRC,
+    const char * const bi_src_parts[] = {BI_KERNEL_SRC, BI_LORA_L4_SRC, BI_KV_L4_SRC,
+                                         BI_KV_F_SRC, BI_KV_M_SRC, BI_KV_M4_SRC, BI_LOOP_SRC,
                                          BI_WGEMM_SRC, BI_TMA_SRC, 0};
     size_t src_len = 1;
     for (int i = 0; bi_src_parts[i] != 0; ++i) {
@@ -4850,6 +5033,12 @@ static int32_t bi_kernels_init(void) {
     void * fn_res_lora_a = 0;
     void * fn_res_lora_b = 0;
     void * fn_res_lora_a3 = 0;
+    void * fn_res_lora_a3_l4 = 0;
+    void * fn_res_lora_b3_l4 = 0;
+    void * fn_res_lora_a2_l4 = 0;
+    void * fn_res_lora_b2_l4 = 0;
+    void * fn_res_lora_a_l4 = 0;
+    void * fn_res_lora_b_l4 = 0;
     void * fn_res_lora_b3 = 0;
     void * fn_res_lora_a2 = 0;
     void * fn_res_lora_b2 = 0;
@@ -4897,6 +5086,12 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_res_lora_a, mod, "res_lora_a") != 0
         || cu_fn(&fn_res_lora_b, mod, "res_lora_b") != 0
         || cu_fn(&fn_res_lora_a3, mod, "res_lora_a3") != 0
+        || cu_fn(&fn_res_lora_a3_l4, mod, "res_lora_a3_l4") != 0
+        || cu_fn(&fn_res_lora_b3_l4, mod, "res_lora_b3_l4") != 0
+        || cu_fn(&fn_res_lora_a2_l4, mod, "res_lora_a2_l4") != 0
+        || cu_fn(&fn_res_lora_b2_l4, mod, "res_lora_b2_l4") != 0
+        || cu_fn(&fn_res_lora_a_l4, mod, "res_lora_a_l4") != 0
+        || cu_fn(&fn_res_lora_b_l4, mod, "res_lora_b_l4") != 0
         || cu_fn(&fn_res_lora_b3, mod, "res_lora_b3") != 0
         || cu_fn(&fn_res_lora_a2, mod, "res_lora_a2") != 0
         || cu_fn(&fn_res_lora_b2, mod, "res_lora_b2") != 0
@@ -4956,6 +5151,12 @@ static int32_t bi_kernels_init(void) {
     g_kernel_res_lora_a = fn_res_lora_a;
     g_kernel_res_lora_b = fn_res_lora_b;
     g_kernel_res_lora_a3 = fn_res_lora_a3;
+    g_kernel_res_lora_a3_l4 = fn_res_lora_a3_l4;
+    g_kernel_res_lora_b3_l4 = fn_res_lora_b3_l4;
+    g_kernel_res_lora_a2_l4 = fn_res_lora_a2_l4;
+    g_kernel_res_lora_b2_l4 = fn_res_lora_b2_l4;
+    g_kernel_res_lora_a_l4 = fn_res_lora_a_l4;
+    g_kernel_res_lora_b_l4 = fn_res_lora_b_l4;
     g_kernel_res_lora_b3 = fn_res_lora_b3;
     g_kernel_res_lora_a2 = fn_res_lora_a2;
     g_kernel_res_lora_b2 = fn_res_lora_b2;
@@ -8397,6 +8598,290 @@ int32_t bi_res_lora_b(int64_t y, int64_t h, int64_t b, int64_t rank, int64_t out
     unsigned blocks = (unsigned) ((out + 255) / 256);
     if (blocks > MAX_GRID) blocks = MAX_GRID;
     return bi_launch_elem(g_kernel_res_lora_b, blocks, 256u, args);
+}
+
+
+// --- the LoRA pair's four-lane entries (8.53) ------------------------------------------------------
+// The four lanes' calls to the group above, one launch each: the lane is blockIdx.x and
+// blockIdx.y carries the single-lane kernel's own grid. The size checks are the separate
+// calls' own, applied to every lane's buffers; the shared weight matrices are checked once.
+static int32_t lora_launch2(void * fn, unsigned gy, void ** args) {
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int rc = launch(fn, 4, gy, 1, 256, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// Resolves `n` lane handles with a `bytes` minimum, writing their addresses; 0 on success.
+static int32_t lora_addrs(const int64_t * handles, int64_t * addrs, int n, int64_t bytes) {
+    for (int b = 0; b < n; b++) {
+        bi_slot * t;
+        int32_t rc = res_size(handles[b], &t, bytes);
+        if (rc != 0) {
+            return rc;
+        }
+        addrs[b] = t->address;
+    }
+    return 0;
+}
+
+int32_t bi_res_lora_a3_l4(int64_t h0, int64_t h1, int64_t h2, int64_t h3,
+                           int64_t x0, int64_t x1, int64_t x2, int64_t x3,
+                           int64_t a0, int64_t a1, int64_t a2,
+                           int64_t gate0, int64_t gate1, int64_t gate2, int64_t gate3,
+                           int64_t goff, int64_t k, int64_t rank) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (k <= 0 || rank <= 0 || rank > 32) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t hs[4] = {h0, h1, h2, h3};
+    int64_t xs[4] = {x0, x1, x2, x3};
+    int64_t gs[4] = {gate0, gate1, gate2, gate3};
+    int64_t ha[4];
+    int64_t xa[4];
+    int64_t ga[4];
+    int64_t wa[3];
+    int64_t ws[3] = {a0, a1, a2};
+    int32_t rc = lora_addrs(hs, ha, 4, 3 * rank * 4);
+    if (rc != 0) return rc;
+    rc = lora_addrs(xs, xa, 4, k * 4);
+    if (rc != 0) return rc;
+    rc = lora_addrs(gs, ga, 4, (goff + 3 * rank) * 4);
+    if (rc != 0) return rc;
+    rc = lora_addrs(ws, wa, 3, rank * k * 4);
+    if (rc != 0) return rc;
+    int i_k = (int) k;
+    int i_rank = (int) rank;
+    void * args[] = {&ha[0], &ha[1], &ha[2], &ha[3],
+                      &xa[0], &xa[1], &xa[2], &xa[3],
+                      &wa[0], &wa[1], &wa[2],
+                      &ga[0], &ga[1], &ga[2], &ga[3],
+                      &goff, &i_k, &i_rank};
+    return lora_launch2(g_kernel_res_lora_a3_l4, (unsigned) (3 * rank), args);
+}
+
+int32_t bi_res_lora_b3_l4(int64_t y0, int64_t y1, int64_t y2, int64_t y3,
+                           int64_t h0, int64_t h1, int64_t h2, int64_t h3,
+                           int64_t b0, int64_t b1, int64_t b2, int64_t rank,
+                           int64_t out0, int64_t out1, int64_t out2,
+                           int64_t yoff0, int64_t yoff1, int64_t yoff2,
+                           int64_t scale_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (rank <= 0 || rank > 32 || out0 <= 0 || out1 <= 0 || out2 <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t widest = out0 > out1 ? out0 : out1;
+    if (out2 > widest) {
+        widest = out2;
+    }
+    int64_t hmin = rank * 4 * 3;
+    int64_t ys[4] = {y0, y1, y2, y3};
+    int64_t hs[4] = {h0, h1, h2, h3};
+    int64_t ws[3] = {b0, b1, b2};
+    int64_t ya[4];
+    int64_t ha[4];
+    int64_t wa[3];
+    // Each slot writes its own segment, so the cover is the deepest slot's end, not the widest
+    // output past the deepest offset. The three weight matrices are per-slot sizes too: k and v
+    // are far narrower than q, and the single-lane entry checks each with its own rows.
+    int64_t yneed = yoff0 + out0;
+    if (yoff1 + out1 > yneed) {
+        yneed = yoff1 + out1;
+    }
+    if (yoff2 + out2 > yneed) {
+        yneed = yoff2 + out2;
+    }
+    int32_t rc = lora_addrs(ys, ya, 4, yneed * 4);
+    if (rc != 0) return rc;
+    rc = lora_addrs(hs, ha, 4, hmin);
+    if (rc != 0) return rc;
+    bi_slot * t;
+    rc = res_size(ws[0], &t, out0 * rank * 4);
+    if (rc != 0) return rc;
+    wa[0] = t->address;
+    rc = res_size(ws[1], &t, out1 * rank * 4);
+    if (rc != 0) return rc;
+    wa[1] = t->address;
+    rc = res_size(ws[2], &t, out2 * rank * 4);
+    if (rc != 0) return rc;
+    wa[2] = t->address;
+    int64_t per = (widest + 255) / 256;
+    if (per > (int64_t) MAX_GRID) {
+        per = (int64_t) MAX_GRID;
+    }
+    int i_rank = (int) rank;
+    int i_out0 = (int) out0;
+    int i_out1 = (int) out1;
+    int i_out2 = (int) out2;
+    int i_per = (int) per;
+    float scale;
+    memcpy(&scale, &scale_bits, sizeof(float));
+    void * args[] = {&ya[0], &ya[1], &ya[2], &ya[3],
+                      &ha[0], &ha[1], &ha[2], &ha[3],
+                      &wa[0], &wa[1], &wa[2], &i_rank, &i_out0, &i_out1,
+                      &i_out2, &yoff0, &yoff1, &yoff2, &i_per, &scale};
+    return lora_launch2(g_kernel_res_lora_b3_l4, (unsigned) (3 * per), args);
+}
+
+int32_t bi_res_lora_a2_l4(int64_t h0, int64_t h1, int64_t h2, int64_t h3,
+                           int64_t x0, int64_t x1, int64_t x2, int64_t x3,
+                           int64_t a0, int64_t a1,
+                           int64_t gate0, int64_t gate1, int64_t gate2, int64_t gate3,
+                           int64_t goff, int64_t k, int64_t rank) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (k <= 0 || rank <= 0 || rank > 32) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t hs[4] = {h0, h1, h2, h3};
+    int64_t xs[4] = {x0, x1, x2, x3};
+    int64_t gs[4] = {gate0, gate1, gate2, gate3};
+    int64_t ws[2] = {a0, a1};
+    int64_t ha[4];
+    int64_t xa[4];
+    int64_t ga[4];
+    int64_t wa[2];
+    int32_t rc = lora_addrs(hs, ha, 4, 2 * rank * 4);
+    if (rc != 0) return rc;
+    rc = lora_addrs(xs, xa, 4, k * 4);
+    if (rc != 0) return rc;
+    rc = lora_addrs(gs, ga, 4, (goff + 2 * rank) * 4);
+    if (rc != 0) return rc;
+    rc = lora_addrs(ws, wa, 2, rank * k * 4);
+    if (rc != 0) return rc;
+    int i_k = (int) k;
+    int i_rank = (int) rank;
+    void * args[] = {&ha[0], &ha[1], &ha[2], &ha[3],
+                      &xa[0], &xa[1], &xa[2], &xa[3],
+                      &wa[0], &wa[1],
+                      &ga[0], &ga[1], &ga[2], &ga[3],
+                      &goff, &i_k, &i_rank};
+    return lora_launch2(g_kernel_res_lora_a2_l4, (unsigned) (2 * rank), args);
+}
+
+int32_t bi_res_lora_b2_l4(int64_t y00, int64_t y01, int64_t y10, int64_t y11,
+                           int64_t y20, int64_t y21, int64_t y30, int64_t y31,
+                           int64_t h0, int64_t h1, int64_t h2, int64_t h3,
+                           int64_t b0, int64_t b1, int64_t rank, int64_t out,
+                           int64_t yoff, int64_t scale_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (rank <= 0 || rank > 32 || out <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t ys[8] = {y00, y01, y10, y11, y20, y21, y30, y31};
+    int64_t hs[4] = {h0, h1, h2, h3};
+    int64_t ws[2] = {b0, b1};
+    int64_t ya[8];
+    int64_t ha[4];
+    int64_t wa[2];
+    int32_t rc = lora_addrs(ys, ya, 8, (yoff + out) * 4);
+    if (rc != 0) return rc;
+    rc = lora_addrs(hs, ha, 4, 2 * rank * 4);
+    if (rc != 0) return rc;
+    rc = lora_addrs(ws, wa, 2, out * rank * 4);
+    if (rc != 0) return rc;
+    int64_t per = (out + 255) / 256;
+    if (per > (int64_t) MAX_GRID) {
+        per = (int64_t) MAX_GRID;
+    }
+    int i_rank = (int) rank;
+    int i_out = (int) out;
+    int i_per = (int) per;
+    float scale;
+    memcpy(&scale, &scale_bits, sizeof(float));
+    void * args[] = {&ya[0], &ya[1], &ya[2], &ya[3], &ya[4], &ya[5], &ya[6], &ya[7],
+                      &ha[0], &ha[1], &ha[2], &ha[3],
+                      &wa[0], &wa[1], &i_rank, &i_out, &i_per, &yoff, &scale};
+    return lora_launch2(g_kernel_res_lora_b2_l4, (unsigned) (2 * per), args);
+}
+
+int32_t bi_res_lora_a_l4(int64_t h0, int64_t h1, int64_t h2, int64_t h3,
+                          int64_t x0, int64_t x1, int64_t x2, int64_t x3,
+                          int64_t a, int64_t gate0, int64_t gate1, int64_t gate2, int64_t gate3,
+                          int64_t goff, int64_t k, int64_t rank) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (k <= 0 || rank <= 0 || rank > 32) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t hs[4] = {h0, h1, h2, h3};
+    int64_t xs[4] = {x0, x1, x2, x3};
+    int64_t gs[4] = {gate0, gate1, gate2, gate3};
+    int64_t ha[4];
+    int64_t xa[4];
+    int64_t ga[4];
+    int64_t wa;
+    int64_t ws[1] = {a};
+    int32_t rc = lora_addrs(hs, ha, 4, rank * 4);
+    if (rc != 0) return rc;
+    rc = lora_addrs(xs, xa, 4, k * 4);
+    if (rc != 0) return rc;
+    rc = lora_addrs(gs, ga, 4, (goff + rank) * 4);
+    if (rc != 0) return rc;
+    rc = lora_addrs(ws, &wa, 1, rank * k * 4);
+    if (rc != 0) return rc;
+    int i_k = (int) k;
+    int i_rank = (int) rank;
+    void * args[] = {&ha[0], &ha[1], &ha[2], &ha[3],
+                      &xa[0], &xa[1], &xa[2], &xa[3],
+                      &wa, &ga[0], &ga[1], &ga[2], &ga[3],
+                      &goff, &i_k, &i_rank};
+    return lora_launch2(g_kernel_res_lora_a_l4, (unsigned) rank, args);
+}
+
+int32_t bi_res_lora_b_l4(int64_t y0, int64_t y1, int64_t y2, int64_t y3,
+                          int64_t h0, int64_t h1, int64_t h2, int64_t h3,
+                          int64_t b, int64_t rank, int64_t out, int64_t yoff,
+                          int64_t scale_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (rank <= 0 || rank > 32 || out <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t ys[4] = {y0, y1, y2, y3};
+    int64_t hs[4] = {h0, h1, h2, h3};
+    int64_t ws[1] = {b};
+    int64_t ya[4];
+    int64_t ha[4];
+    int64_t wa;
+    int32_t rc = lora_addrs(ys, ya, 4, (yoff + out) * 4);
+    if (rc != 0) return rc;
+    rc = lora_addrs(hs, ha, 4, rank * 4);
+    if (rc != 0) return rc;
+    rc = lora_addrs(ws, &wa, 1, out * rank * 4);
+    if (rc != 0) return rc;
+    int64_t per = (out + 255) / 256;
+    if (per > (int64_t) MAX_GRID) {
+        per = (int64_t) MAX_GRID;
+    }
+    int i_rank = (int) rank;
+    int i_out = (int) out;
+    float scale;
+    memcpy(&scale, &scale_bits, sizeof(float));
+    void * args[] = {&ya[0], &ya[1], &ya[2], &ya[3],
+                      &ha[0], &ha[1], &ha[2], &ha[3],
+                      &wa, &i_rank, &i_out, &yoff, &scale};
+    return lora_launch2(g_kernel_res_lora_b_l4, (unsigned) per, args);
 }
 
 int32_t bi_res_softcap(int64_t dst, int64_t src, int64_t n, int64_t mult_bits, int64_t cap_bits) {

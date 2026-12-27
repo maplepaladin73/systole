@@ -200,6 +200,35 @@ fn lora_add(
     cuda.Gpu.res_lora_b(y, r.rank_h, p.b_dev, p.rank, p.out, yoff, LOOP_LORA_SCALE)?
 }
 
+/// `lora_add` for the four lanes at once (8.53): two launches instead of eight, the
+/// lane-batched a and b halves. The weights and the gate offset are the projection's own,
+/// shared across the lanes.
+fn lora_add_l4(
+    r0: Res,
+    r1: Res,
+    r2: Res,
+    r3: Res,
+    w: RunW,
+    step: u64,
+    slot: u64,
+    yoff: u64,
+    x0: cuda.Buffer,
+    x1: cuda.Buffer,
+    x2: cuda.Buffer,
+    x3: cuda.Buffer,
+    y0: cuda.Buffer,
+    y1: cuda.Buffer,
+    y2: cuda.Buffer,
+    y3: cuda.Buffer,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    let p = run_proj(w, step, slot)
+    let gbase = (step * N_TARGET + slot) * LOOP_RANK
+    cuda.Gpu.res_lora_a_l4(r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h, x0, x1, x2, x3,
+        p.a_dev, r0.gates, r1.gates, r2.gates, r3.gates, gbase, p.k, p.rank)?
+    cuda.Gpu.res_lora_b_l4(y0, y1, y2, y3, r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h,
+        p.b_dev, p.rank, p.out, yoff, LOOP_LORA_SCALE)?
+}
+
 /// One layer, start to finish, on the card. The body is `forward_at`'s and `core_layer`'s arithmetic in the
 /// same order, because the gates that read the value of the loop are comparisons against those two paths.
 pub fn layer_res(
@@ -1274,22 +1303,12 @@ pub fn layer_res4(
         let pq = run_proj(w, step, 0u64)
         let pk = run_proj(w, step, 1u64)
         let pv = run_proj(w, step, 2u64)
-        cuda.Gpu.res_lora_a3(r0.rank_h, r0.normed, pq.a_dev, pk.a_dev, pv.a_dev, r0.gates,
-            step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
-        cuda.Gpu.res_lora_a3(r1.rank_h, r1.normed, pq.a_dev, pk.a_dev, pv.a_dev, r1.gates,
-            step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
-        cuda.Gpu.res_lora_a3(r2.rank_h, r2.normed, pq.a_dev, pk.a_dev, pv.a_dev, r2.gates,
-            step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
-        cuda.Gpu.res_lora_a3(r3.rank_h, r3.normed, pq.a_dev, pk.a_dev, pv.a_dev, r3.gates,
-            step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
-        cuda.Gpu.res_lora_b3(r0.qg, r0.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank, pq.out, pk.out,
-            pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b3(r1.qg, r1.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank, pq.out, pk.out,
-            pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b3(r2.qg, r2.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank, pq.out, pk.out,
-            pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b3(r3.qg, r3.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank, pq.out, pk.out,
-            pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
+        cuda.Gpu.res_lora_a3_l4(r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h,
+            r0.normed, r1.normed, r2.normed, r3.normed, pq.a_dev, pk.a_dev, pv.a_dev,
+            r0.gates, r1.gates, r2.gates, r3.gates, step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
+        cuda.Gpu.res_lora_b3_l4(r0.qg, r1.qg, r2.qg, r3.qg,
+            r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank,
+            pq.out, pk.out, pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
     }
 
     // the queries and keys normed a head at a time, the queries scaled, both rotated on a window layer,
@@ -1317,10 +1336,8 @@ pub fn layer_res4(
     dev_matvec_into4(dev, layer_offset(l, F_ATTN_OUTPUT), ko, ro, layer_scale(l, F_ATTN_OUTPUT),
         r0.attn, r1.attn, r2.attn, r3.attn, r0.o, r1.o, r2.o, r3.o)?
     if lora {
-        lora_add(r0, w, step, 3u64, 0u64, r0.attn, r0.o)?
-        lora_add(r1, w, step, 3u64, 0u64, r1.attn, r1.o)?
-        lora_add(r2, w, step, 3u64, 0u64, r2.attn, r2.o)?
-        lora_add(r3, w, step, 3u64, 0u64, r3.attn, r3.o)?
+        lora_add_l4(r0, r1, r2, r3, w, step, 3u64, 0u64, r0.attn, r1.attn, r2.attn, r3.attn,
+            r0.o, r1.o, r2.o, r3.o)?
     }
     cuda.Gpu.res_norm4(r0.post, r1.post, r2.post, r3.post, r0.o, r1.o, r2.o, r3.o, r0.norms,
         r1.norms, r2.norms, r3.norms, nb + EMBED, EMBED, POST_EPS)?
@@ -1339,21 +1356,12 @@ pub fn layer_res4(
     if lora {
         let pg = run_proj(w, step, 4u64)
         let pu = run_proj(w, step, 5u64)
-        cuda.Gpu.res_lora_a2(r0.rank_h, r0.m, pg.a_dev, pu.a_dev, r0.gates,
+        cuda.Gpu.res_lora_a2_l4(r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h,
+            r0.m, r1.m, r2.m, r3.m, pg.a_dev, pu.a_dev,
+            r0.gates, r1.gates, r2.gates, r3.gates,
             (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_a2(r1.rank_h, r1.m, pg.a_dev, pu.a_dev, r1.gates,
-            (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_a2(r2.rank_h, r2.m, pg.a_dev, pu.a_dev, r2.gates,
-            (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_a2(r3.rank_h, r3.m, pg.a_dev, pu.a_dev, r3.gates,
-            (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_b2(r0.gu, r0.uu, r0.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
-            LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b2(r1.gu, r1.uu, r1.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
-            LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b2(r2.gu, r2.uu, r2.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
-            LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b2(r3.gu, r3.uu, r3.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
+        cuda.Gpu.res_lora_b2_l4(r0.gu, r0.uu, r1.gu, r1.uu, r2.gu, r2.uu, r3.gu, r3.uu,
+            r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
             LOOP_LORA_SCALE)?
     }
     cuda.Gpu.elem_silu4(r0.s, r1.s, r2.s, r3.s, r0.gu, r1.gu, r2.gu, r3.gu, r0.uu, r1.uu, r2.uu,
@@ -1362,10 +1370,8 @@ pub fn layer_res4(
     dev_matvec_into4(dev, layer_offset(l, F_FFN_DOWN), kd, rd, layer_scale(l, F_FFN_DOWN),
         r0.s, r1.s, r2.s, r3.s, r0.mlp, r1.mlp, r2.mlp, r3.mlp)?
     if lora {
-        lora_add(r0, w, step, 6u64, 0u64, r0.s, r0.mlp)?
-        lora_add(r1, w, step, 6u64, 0u64, r1.s, r1.mlp)?
-        lora_add(r2, w, step, 6u64, 0u64, r2.s, r2.mlp)?
-        lora_add(r3, w, step, 6u64, 0u64, r3.s, r3.mlp)?
+        lora_add_l4(r0, r1, r2, r3, w, step, 6u64, 0u64, r0.s, r1.s, r2.s, r3.s,
+            r0.mlp, r1.mlp, r2.mlp, r3.mlp)?
     }
     cuda.Gpu.res_norm4(r0.post, r1.post, r2.post, r3.post, r0.mlp, r1.mlp, r2.mlp, r3.mlp,
         r0.norms, r1.norms, r2.norms, r3.norms, nb + 3u64 * EMBED, EMBED, POST_EPS)?
@@ -2559,14 +2565,9 @@ pub fn layer_res8(
         let pq = run_proj(w, step, 0u64)
         let pk = run_proj(w, step, 1u64)
         let pv = run_proj(w, step, 2u64)
-        cuda.Gpu.res_lora_a3(r0.rank_h, r0.normed, pq.a_dev, pk.a_dev, pv.a_dev, r0.gates,
-            step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
-        cuda.Gpu.res_lora_a3(r1.rank_h, r1.normed, pq.a_dev, pk.a_dev, pv.a_dev, r1.gates,
-            step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
-        cuda.Gpu.res_lora_a3(r2.rank_h, r2.normed, pq.a_dev, pk.a_dev, pv.a_dev, r2.gates,
-            step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
-        cuda.Gpu.res_lora_a3(r3.rank_h, r3.normed, pq.a_dev, pk.a_dev, pv.a_dev, r3.gates,
-            step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
+        cuda.Gpu.res_lora_a3_l4(r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h,
+            r0.normed, r1.normed, r2.normed, r3.normed, pq.a_dev, pk.a_dev, pv.a_dev,
+            r0.gates, r1.gates, r2.gates, r3.gates, step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
         cuda.Gpu.res_lora_a3(r4.rank_h, r4.normed, pq.a_dev, pk.a_dev, pv.a_dev, r4.gates,
             step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
         cuda.Gpu.res_lora_a3(r5.rank_h, r5.normed, pq.a_dev, pk.a_dev, pv.a_dev, r5.gates,
@@ -2672,10 +2673,8 @@ pub fn layer_res8(
         r0.attn, r1.attn, r2.attn, r3.attn, r4.attn, r5.attn, r6.attn, r7.attn,
         r0.o, r1.o, r2.o, r3.o, r4.o, r5.o, r6.o, r7.o)?
     if lora {
-        lora_add(r0, w, step, 3u64, 0u64, r0.attn, r0.o)?
-        lora_add(r1, w, step, 3u64, 0u64, r1.attn, r1.o)?
-        lora_add(r2, w, step, 3u64, 0u64, r2.attn, r2.o)?
-        lora_add(r3, w, step, 3u64, 0u64, r3.attn, r3.o)?
+        lora_add_l4(r0, r1, r2, r3, w, step, 3u64, 0u64, r0.attn, r1.attn, r2.attn, r3.attn,
+            r0.o, r1.o, r2.o, r3.o)?
         lora_add(r4, w, step, 3u64, 0u64, r4.attn, r4.o)?
         lora_add(r5, w, step, 3u64, 0u64, r5.attn, r5.o)?
         lora_add(r6, w, step, 3u64, 0u64, r6.attn, r6.o)?
@@ -2718,13 +2717,9 @@ pub fn layer_res8(
     if lora {
         let pg = run_proj(w, step, 4u64)
         let pu = run_proj(w, step, 5u64)
-        cuda.Gpu.res_lora_a2(r0.rank_h, r0.m, pg.a_dev, pu.a_dev, r0.gates,
-            (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_a2(r1.rank_h, r1.m, pg.a_dev, pu.a_dev, r1.gates,
-            (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_a2(r2.rank_h, r2.m, pg.a_dev, pu.a_dev, r2.gates,
-            (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_a2(r3.rank_h, r3.m, pg.a_dev, pu.a_dev, r3.gates,
+        cuda.Gpu.res_lora_a2_l4(r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h,
+            r0.m, r1.m, r2.m, r3.m, pg.a_dev, pu.a_dev,
+            r0.gates, r1.gates, r2.gates, r3.gates,
             (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
         cuda.Gpu.res_lora_a2(r4.rank_h, r4.m, pg.a_dev, pu.a_dev, r4.gates,
             (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
@@ -2734,13 +2729,8 @@ pub fn layer_res8(
             (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
         cuda.Gpu.res_lora_a2(r7.rank_h, r7.m, pg.a_dev, pu.a_dev, r7.gates,
             (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_b2(r0.gu, r0.uu, r0.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
-            LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b2(r1.gu, r1.uu, r1.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
-            LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b2(r2.gu, r2.uu, r2.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
-            LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b2(r3.gu, r3.uu, r3.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
+        cuda.Gpu.res_lora_b2_l4(r0.gu, r0.uu, r1.gu, r1.uu, r2.gu, r2.uu, r3.gu, r3.uu,
+            r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
             LOOP_LORA_SCALE)?
         cuda.Gpu.res_lora_b2(r4.gu, r4.uu, r4.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
             LOOP_LORA_SCALE)?
@@ -2764,10 +2754,8 @@ pub fn layer_res8(
         r0.s, r1.s, r2.s, r3.s, r4.s, r5.s, r6.s, r7.s,
         r0.mlp, r1.mlp, r2.mlp, r3.mlp, r4.mlp, r5.mlp, r6.mlp, r7.mlp)?
     if lora {
-        lora_add(r0, w, step, 6u64, 0u64, r0.s, r0.mlp)?
-        lora_add(r1, w, step, 6u64, 0u64, r1.s, r1.mlp)?
-        lora_add(r2, w, step, 6u64, 0u64, r2.s, r2.mlp)?
-        lora_add(r3, w, step, 6u64, 0u64, r3.s, r3.mlp)?
+        lora_add_l4(r0, r1, r2, r3, w, step, 6u64, 0u64, r0.s, r1.s, r2.s, r3.s,
+            r0.mlp, r1.mlp, r2.mlp, r3.mlp)?
         lora_add(r4, w, step, 6u64, 0u64, r4.s, r4.mlp)?
         lora_add(r5, w, step, 6u64, 0u64, r5.s, r5.mlp)?
         lora_add(r6, w, step, 6u64, 0u64, r6.s, r6.mlp)?
