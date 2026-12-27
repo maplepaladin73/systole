@@ -1739,6 +1739,19 @@ Credits: the shared-memory K/V tile is FlashAttention's own structure (Dao et al
 negative result is recorded because it is the evidence that rules the request theory out. The
 instruction count and the batch-linearity are ours.
 
+## 8bis. The roadmap this work now follows
+
+`DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
+sources verified with licenses): the two instruction-bound kernels both have tensor-core routes on
+sm_120, which has `mma.sync` s8/bf16 and block-scaled NVFP4 but no tcgen05/TMEM. Its prioritized
+roadmap -- numerics probe, tensor-core prefill attention (61 -> 3-6 ms), Marlin-style dequant+mma
+weight GEMM (80 -> 16-20 ms decode), layer x lane launch batching, CUDA graphs over the fixed
+68-iteration loop -- supersedes further memory-side restructuring of the attention walk, which
+section 8.23's measurements rule out. The build state and kernel design live in
+`fourlane-s4-forward-evidence/attn-bench/f_mma-design.md`; toolchain facts verified there (NVRTC
+takes `-I` not `--include-paths`; wmma needs the 4-arg `mma_sync` on this header) are recorded so
+the port does not rediscover them.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
