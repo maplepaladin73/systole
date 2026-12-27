@@ -2344,6 +2344,43 @@ and the counters in the step log say what it bought. The remaining piece of the 
 lossless speculation for sampling requests, and the acceptance measurement on agent-shaped
 traffic.
 
+### 8.40 What a shared batch may flip: the lane-engine gate gets honest semantics
+
+The lane engine's own gate -- four slots on one schedule, each answered exactly as it answers
+alone -- has been red since before this work began. The bisect at the goal baseline (a474c753,
+`s7-gate-bisect.log`) showed the identical failure at every commit: lane 1 agrees on 2 of 3
+tokens, and nothing else in the suite moved. This was not a schedule bug, and the instrument
+that settled it is worth recording.
+
+The reference now records the top-two gap of the logits at every pick it makes. Rerun with that
+instrument (`s7-flip-probe.log`), the flip is at lane 1's **first pick, which the alone path
+decided by 0.0094 logits** -- while the same run measures the batch-shared activation
+quantisation noise at 0.07-0.19 logits on the lanes that agree (and 0.18 on the admitted lane).
+Exact cross-batch token agreement was a property the engine never had and cannot have: four
+lanes share a batch, the batch's activation quantisation is shared with it, and any pick
+decided by less than that noise can flip with nothing wrong in the schedule. The gate as
+written was asserting the impossible.
+
+So the gate now says exactly what the engine guarantees. The reference records each pick's
+gap; a lane must produce all its tokens, and agree with the alone path exactly -- or diverge
+for the first time at a pick the alone path itself decided by less than the parity bound
+(0.28 logits, the constant the attention gates already use), reported with the gap that
+decided it. After a divergence the continuation is a different trajectory, so the
+final-logit bound (worst < 1.0) applies to the lanes that stayed on the reference's. The
+admission and ring-wrap blocks carry the same rule; on this run they agree exactly (3/3
+admitted, 3/3 and 2/2 wrap, worst agreeing-lane logit difference 0.187), and the exemption
+fires exactly once, where it should: lane 1, pick 0, 0.0094 logits (`s7-lane-engine-gate.log`,
+green 1/1).
+
+What the gate still catches, it catches harder than before: a short or dropped output (new
+length asserts), a divergence at a decided pick (the flip must sit inside 0.28), logit drift
+beyond 1.0 on any lane that never diverged, and every scheduling, admission and ring-wrap
+behavior it always checked. The one comparison it can no longer fail is the one no
+batch-shared-quantisation engine can pass; near-peer engines live with batched-numerics
+variation implicitly, and the near-peer study's most load-bearing unknown -- what the parity
+gate means for computation changes -- is now answered for the cross-batch case: bounded
+parity, not token identity.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
