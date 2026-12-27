@@ -1585,6 +1585,65 @@ llama.cpp's server (MIT). That a plain SSE frame and a chat chunk are the same b
 needed no change at all, is this repository's own observation; so is the joined-prompt rule that refuses
 rather than guesses.
 
+### 8.21 The group count swept: one wave of the card is the optimum, and the four-lane path was not on it
+
+The attention kernel of §8.12 runs at 80 GB/s where the GEMV reads at 600, and the first suspicion -- load
+latency, fixable by pipelining the walks -- was tried and **measured worse**: hand-pipelining both walks of
+`kv_attn_partial` (the next row's loads issued before this one's dot) took the 32768-span call from 207 µs to
+358 µs and the registers from 53 to 64. Reverted, and the negative result kept here because it is evidence:
+the bound is not the load latency inside the walk.
+
+**The group count is a parameter, so it was swept.** `zz_s7i_groups.blood` times the same call, one lane,
+nothing else on the stream, over group counts from 8 to 1024, on a cache whose partial buffer holds them all:
+
+| full span, 32768 positions | | 2048-position window | |
+|---|---|---|---|
+| groups | µs | groups | µs |
+| 16 | 401.0 | 8 | 101.2 |
+| 32 | 206.5 | 16 | 54.7 |
+| 64 | 113.1 | **64** | **26.1** |
+| 128 | 92.1 | 128 | 31.2 |
+| **170 = one wave** | **82.7** | 256 | 50.0 |
+| 256 | 101.4 | 1024 | 159.9 |
+| 1024 | 186.5 | | |
+
+Three findings. The optimum for a deep span is **exactly one wave of the card** -- 170 groups, 340 blocks,
+two a multiprocessor -- at 82.7 µs for 16.8 MB, **203 GB/s and 2.5x the 32 groups the span table picked at
+32768**. The optimum for a 2048 window is 64 groups, 1.31x the 32 it got. And past the optimum the combine
+and the second wave claw it back, which is why "more blocks" stops being an answer and why the fixed ~26 µs
+the window cannot get below is the kernel's own cost, not its geometry.
+
+**The production path was not on any of this.** §8.1a built `kv_new_auto` to derive its group pair from the
+card's occupancy query, and the single-lane paths use it. `kv_new_four_lane` -- the cache the server runs --
+hardcoded the stale pair `1024/64`, which at 262144 means 256 global groups (1.5 waves) and 32 window groups:
+both off the measured optimum, on the one path that matters. The fix is two lines, wiring it to
+`kv_new_ranged_auto`, the wave-derived spelling that already existed.
+
+**Measured after the fix** (`zz_s5_262k`, same run shape as §8.17's profile):
+
+| | before | after |
+|---|---|---|
+| decode step, four lanes at 262144 | 108.4 ms | **94.5 ms (−12.9%)** |
+| tokens a second across four lanes | 36.9 | **42.3** |
+| prefill chunk, eight positions at 262144 | 166.3 ms | **159.8 ms (−3.9%)** |
+| a position | 20.78 ms | **19.97 ms** |
+
+The decode step gains more than the chunk because its 51 windowed layer calls ride the 1.31x window win
+directly, where the chunk's windowed attends are serialised per position and its full-span calls were already
+near one wave. Parity after the change: four lanes 8 of 8, s2 attention split 2 of 2, the eight-position prefill
+parity within its bounds -- the group count changes the fold's decomposition, so the numbers move inside the
+tolerances §8.5 measures rather than not at all.
+
+**What this does not claim, and what is next.** The chunk's remaining 160 ms is ~59 ms of weight read (the
+floor), and the rest splits between the full-span attention (17 batched calls), the 408 serialised windowed
+attends at the ~26 µs floor each, the elementwise chain, and launch gaps -- the next measurement is an nsys
+region split of the chunk alone, not the whole-run kernel sum §8.12 has. The ~26 µs a windowed attend cannot
+get below is a kernel cost no group count removes, and it multiplies by 408 in a chunk; making the
+wrapped-window batch (§8.6's serialised set) one launch with differing windows is the kernel work that
+attacks it. Credits: sizing a launch to one wave of the card is standard occupancy practice (§8.1a, credited
+there to llama.cpp's grid heuristics and vLLM's kernels); the sweep, the stale-pair finding and the fix are
+ours.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
@@ -1665,6 +1724,7 @@ blood test --release --exact -k 'eight positions prefilled' --show-output
 blood test --release --exact -k 'a pipelined row loop' --show-output
 blood test --release --exact -k 'the context sizes a user runs' --show-output
 blood test --release --exact -k 's7g one attention call' --show-output
+blood test --release --exact -k 'the group count swept' --show-output
 blood test --release -k 'a tokens request is admitted' --show-output
 blood test --release -k 'the stream flag reaches the lane' --show-output
 blood test --release -k 'a delta never splits a character' --show-output
