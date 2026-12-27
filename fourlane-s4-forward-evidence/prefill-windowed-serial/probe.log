@@ -1,0 +1,18 @@
+layers: 52 total, 39 windowed, 13 global
+  pass 0: 18 layer calls, 14 windowed, 4 global
+  core: 16 layer calls, 12 windowed, 4 global
+  coda: 18 layer calls, 13 windowed, 5 global
+
+launches a chunk (pos past the 2048 ring): 650
+  global 13 x 2 + windowed 39 x 16 = 650
+if windowed could batch: 104 -> removed 546 launches a chunk
+
+price against the 8.70 batched chunk, 262144, head_all=true (53.32 ms):
+  8.69 calibration                     1.35 ms  ( 2.5% of chunk)
+  1.603 us/launch host submission      0.88 ms  ( 1.6% of chunk)
+  267 ns/launch ordinary gap           0.15 ms  ( 0.3% of chunk)
+
+attention side (stored pre-8.69 trace, per chunk):
+  serial windowed kv_attn_partial: 24 launches, ~27.8 us each = ~0.67 ms
+  full-span batched kv_attn_partial: 4.17 ms
+  -> the ring-wrap serial arm is the one remaining per-position attention shape

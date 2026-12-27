@@ -1,0 +1,17 @@
+batch (kv_batch_ok): 2 launches a layer call  {'kv_put_dev': 0, 'kv_attend_dev': 0, 'kv_put_dev8': 1, 'kv_attend_dev8': 1, 'kv_attend_dev8_wrap': 0, 'kv_snap_dev8': 0}
+wrapped (kv_batch_wrap_ok, 8.72): 3 launches a layer call  {'kv_put_dev': 0, 'kv_attend_dev': 0, 'kv_put_dev8': 1, 'kv_attend_dev8': 0, 'kv_attend_dev8_wrap': 1, 'kv_snap_dev8': 1}
+interleaved (else): 16 launches a layer call  {'kv_put_dev': 8, 'kv_attend_dev': 8, 'kv_put_dev8': 0, 'kv_attend_dev8': 0, 'kv_attend_dev8_wrap': 0, 'kv_snap_dev8': 0}
+
+layers: 52 total, 39 windowed
+forward_prefill schedule: 68 layer calls a chunk (pass0 34, core 16, coda 18): 51 windowed, 17 global
+launches a chunk (pos past the 2048 ring): before 850, after 187, removed 663
+  = 17 global x 2 + 51 windowed x (16 -> 3)
+  (if the wrapped arm cost the unwrapped 2: 136, removed 714; the snapshot adds 51 launches)
+
+price against the 8.70 batched chunk, 262144, head_all=true (53.32 ms):
+  8.69 calibration                     1.64 ms  ( 3.1% of chunk)
+    (fully batched 714:   1.76 ms,  3.3%)
+  1.603 us/launch host submission      1.06 ms  ( 2.0% of chunk)
+    (fully batched 714:   1.14 ms,  2.1%)
+  267 ns/launch ordinary gap           0.18 ms  ( 0.3% of chunk)
+    (fully batched 714:   0.19 ms,  0.4%)
