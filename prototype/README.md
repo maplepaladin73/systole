@@ -27,7 +27,7 @@ RoPE base.
 
 ## Model
 
-`$HOME/models/lfm3-omni/LFM3-Omni-2B-Q8_0.gguf` — 1,846,240,768 bytes, arch `lfm3`,
+`~/models/lfm3-omni/LFM3-Omni-2B-Q8_0.gguf` — 1,846,240,768 bytes, arch `lfm3`,
 24 blocks, embedding 2048, FFN 7680, 16 query / 4 KV heads of width 128, vocab 128000,
 RMS eps 1e-5, RoPE base 1e6 (1e4 on sliding-window blocks).
 
@@ -42,7 +42,7 @@ Three independent checks, all passing:
    The comparison is written to fail on garbage: it returns `+Inf` for NaN or a length
    mismatch, and that was verified by replacing `bi_sgemm` with a NaN-poisoning stub in a
    scratch copy and watching the test fail.
-3. **Cross-check against `llama.cpp`** (`$HOME/llama.cpp-omni`, the fork that
+3. **Cross-check against `llama.cpp`** (`~/llama.cpp-omni`, the fork that
    implements arch `lfm3`), same GGUF, CPU, greedy:
    - tokenization identical: `"The capital of France is"` → `[597, 5205, 302, 3980, 355]`
    - top-20 next-token **sets identical**, logit gaps agreeing within 0.05–0.2 nats
@@ -52,7 +52,7 @@ Three independent checks, all passing:
 4. **Cross-check against an independent numpy implementation** of the same graph
    (`tools/ref_lfm3.py`, written from the `llama.cpp` source rather than from `engine.blood`):
    logits agree to ~1e-4. Run it with
-   `python3 tools/ref_lfm3.py $HOME/models/lfm3-omni/LFM3-Omni-2B-Q8_0.gguf`, optionally
+   `python3 tools/ref_lfm3.py ~/models/lfm3-omni/LFM3-Omni-2B-Q8_0.gguf`, optionally
    appending `", "-joined token ids to compare another prompt.
 
 The first cross-check caught a real bug: LFM3 is `LLAMA_ROPE_TYPE_NEOX`, so pair `i`
@@ -86,7 +86,7 @@ single-token chat-style, not batched; ~0.15 s/token at this stage, dominated by 
 ## Build & run
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
+export PATH="~/.blood/bin:$PATH"
 export LIBRARY_PATH="/tmp:$LIBRARY_PATH"   # symlinks to openblas, libcudart and libcublas
 
 BLOOD_TEST_COHORT=0 blood test   # 28 tests, ~11 s; cohorting must be off (see Step 4a notes)

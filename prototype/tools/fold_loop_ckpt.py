@@ -1,3 +1,4 @@
+import os
 """Fold the loop checkpoint's gates into something a plain GEMV can consume.
 
 The reader folds at load (src/model/loop/schedule.cpp:108 `fold_lora_b`, :119 `fold_gate`):
@@ -12,7 +13,7 @@ import numpy as np
 H = 6656
 ALPHA, RANK = 32.0, 16
 EPS = 1e-6
-CK = "$HOME/loop-glimmer/train/stageB/ckpt_900.safetensors"
+CK = os.path.expanduser("~/loop-glimmer/train/stageB/ckpt_900.safetensors")
 
 def load(path):
     with open(path, "rb") as f:

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import os
 """The looped forward pass in numpy, as an oracle for the Blood port.
 
 Two passes over the same weights:
@@ -248,7 +249,7 @@ def forward_looped(model, lora, tokens, amp=1.0, report=None, keep_residual=None
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("pack")
-    ap.add_argument("--ckpt", default="$HOME/loop-glimmer/train/stageB/ckpt_900.safetensors")
+    ap.add_argument("--ckpt", default=os.path.expanduser("~/loop-glimmer/train/stageB/ckpt_900.safetensors"))
     ap.add_argument("--tokens", type=int, nargs="+", default=[954, 7963, 323, 11698, 373])
     ap.add_argument("--amp", type=float, default=1.0)
     ap.add_argument("--out", metavar="FILE", help="write the logits as raw f32")

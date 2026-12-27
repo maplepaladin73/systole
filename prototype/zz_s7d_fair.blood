@@ -345,7 +345,7 @@ priv fn run_arm(
 
 test "the prefill duty cycle stops one long prompt starving the other lanes" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         // The descriptor is linear: from here every exit path closes it, so each call below carries the
         // same failure arm instead of `?`.

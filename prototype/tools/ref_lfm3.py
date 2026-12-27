@@ -1,10 +1,11 @@
+import os
 """Independent numpy reference of the LFM3-Omni-2B graph.
 
 Mirrors `llama.cpp` `src/models/lfm3.cpp` (causal decode path) and is written from the source,
 not from `engine.blood`, so agreement between the two is evidence about the graph and not just
 about shared code. Used to cross-check the Blood engine's logits for the same token ids.
 
-    python3 tools/ref_lfm3.py $HOME/models/lfm3-omni/LFM3-Omni-2B-Q8_0.gguf
+    python3 tools/ref_lfm3.py ~/models/lfm3-omni/LFM3-Omni-2B-Q8_0.gguf
 
 Needs numpy and ~8 GB of RAM. Prints the top-20 next-token candidates and a greedy
 continuation for the hardcoded prompt below.

@@ -8,7 +8,7 @@ Hardcoded architecture shapes. SOTA optimizations. Target: >60 tok/s decode on t
 
 ## Verified (2026-12-23)
 
-- **Blood 0.0.21 installed** on host (`~/.blood/bin/blood`)
+- **Blood 0.0.21 installed** on the host (`~/.blood/bin/blood`)
 - **Hello world runs** — `blood new hello && blood test && blood run`
 - **FFI works end-to-end** — all 6 `blas.cblas.Live` tests pass with `LIBRARY_PATH=/tmp` (symlinked `libopenblas.so.0`)
 - **The same FFI mechanism** binds `libcudart`/`libcublas` for GPU (step 3)
@@ -26,7 +26,7 @@ Hardcoded architecture shapes. SOTA optimizations. Target: >60 tok/s decode on t
 ## Roadmap
 
 ### Step 1 — Install & verify ✅ (2026-12-23)
-- Blood 0.0.21 on host
+- Blood 0.0.21 on the host
 - `blas.cblas.Live` 6/6 FFI tests pass
 
 ### Step 2 — CPU-only prototype
@@ -71,7 +71,7 @@ Hardcoded architecture shapes. SOTA optimizations. Target: >60 tok/s decode on t
 
 ## Environment
 
-- host (Linux x86-64, Clang 18, glibc 2.27+)
+- the host (Linux x86-64, Clang 18, glibc 2.27+)
 - OpenBLAS: `/usr/lib/x86_64-linux-gnu/libopenblas.so.0` (symlinked to `/tmp/libopenblas.so` for linker)
-- Blood 0.0.21 at `$HOME/.blood/bin/blood`
+- Blood 0.0.21 at `~/.blood/bin/blood`
 - Blood repo cloned at `/tmp/blood-repo`
