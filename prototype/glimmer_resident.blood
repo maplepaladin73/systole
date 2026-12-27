@@ -1287,18 +1287,11 @@ pub fn layer_res4(
 
     // the queries and keys normed a head at a time, the queries scaled, both rotated on a window layer,
     // and the values copied beside the keys: same as the one-lane layer, once per lane
-    cuda.Gpu.res_qk(r0.q, r0.kvbuf, r0.qg, 2u64 * Q_ROWS, q_scale, r0.cos, r0.sin, HEAD_DIM, N_HEAD,
-        N_HEAD_KV, rope, RMS_EPS)?
-    cuda.Gpu.res_qk(r1.q, r1.kvbuf, r1.qg, 2u64 * Q_ROWS, q_scale, r1.cos, r1.sin, HEAD_DIM, N_HEAD,
-        N_HEAD_KV, rope, RMS_EPS)?
-    cuda.Gpu.res_qk(r2.q, r2.kvbuf, r2.qg, 2u64 * Q_ROWS, q_scale, r2.cos, r2.sin, HEAD_DIM, N_HEAD,
-        N_HEAD_KV, rope, RMS_EPS)?
-    cuda.Gpu.res_qk(r3.q, r3.kvbuf, r3.qg, 2u64 * Q_ROWS, q_scale, r3.cos, r3.sin, HEAD_DIM, N_HEAD,
-        N_HEAD_KV, rope, RMS_EPS)?
-    cuda.Gpu.res_copy(r0.kvbuf, KV_ROWS, r0.qg, 2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
-    cuda.Gpu.res_copy(r1.kvbuf, KV_ROWS, r1.qg, 2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
-    cuda.Gpu.res_copy(r2.kvbuf, KV_ROWS, r2.qg, 2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
-    cuda.Gpu.res_copy(r3.kvbuf, KV_ROWS, r3.qg, 2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
+    cuda.Gpu.res_qk4(r0.q, r1.q, r2.q, r3.q, r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf, r0.qg, r1.qg,
+        r2.qg, r3.qg, 2u64 * Q_ROWS, q_scale, r0.cos, r1.cos, r2.cos, r3.cos, r0.sin, r1.sin,
+        r2.sin, r3.sin, HEAD_DIM, N_HEAD, N_HEAD_KV, rope, RMS_EPS)?
+    cuda.Gpu.res_copy4(r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf, KV_ROWS, r0.qg, r1.qg, r2.qg, r3.qg,
+        2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
     kv_put_dev(k0, 0u64, l, pos0, r0.kvbuf)?
     kv_put_dev(k1, 1u64, l, pos1, r1.kvbuf)?
     kv_put_dev(k2, 2u64, l, pos2, r2.kvbuf)?
@@ -1312,10 +1305,8 @@ pub fn layer_res4(
         pos0 + 1u64, pos1 + 1u64, pos2 + 1u64, pos3 + 1u64)?
 
     // the per-channel gate on the attention output, then the output projection for all four
-    cuda.Gpu.res_gate(r0.attn, r0.qg, Q_ROWS, Q_ROWS)?
-    cuda.Gpu.res_gate(r1.attn, r1.qg, Q_ROWS, Q_ROWS)?
-    cuda.Gpu.res_gate(r2.attn, r2.qg, Q_ROWS, Q_ROWS)?
-    cuda.Gpu.res_gate(r3.attn, r3.qg, Q_ROWS, Q_ROWS)?
+    cuda.Gpu.res_gate4(r0.attn, r1.attn, r2.attn, r3.attn, r0.qg, r1.qg, r2.qg, r3.qg, Q_ROWS,
+        Q_ROWS)?
     let (ko, ro) = layer_shape(l, F_ATTN_OUTPUT)
     dev_matvec_into4(dev, layer_offset(l, F_ATTN_OUTPUT), ko, ro, layer_scale(l, F_ATTN_OUTPUT),
         r0.attn, r1.attn, r2.attn, r3.attn, r0.o, r1.o, r2.o, r3.o)?
@@ -1327,10 +1318,8 @@ pub fn layer_res4(
     }
     cuda.Gpu.res_norm4(r0.post, r1.post, r2.post, r3.post, r0.o, r1.o, r2.o, r3.o, r0.norms,
         r1.norms, r2.norms, r3.norms, nb + EMBED, EMBED, POST_EPS)?
-    cuda.Gpu.elem_add(r0.resid, r0.post, EMBED)?
-    cuda.Gpu.elem_add(r1.resid, r1.post, EMBED)?
-    cuda.Gpu.elem_add(r2.resid, r2.post, EMBED)?
-    cuda.Gpu.elem_add(r3.resid, r3.post, EMBED)?
+    cuda.Gpu.elem_add4(r0.resid, r1.resid, r2.resid, r3.resid, r0.post, r1.post, r2.post, r3.post,
+        EMBED)?
 
     // the ffn: gate and up read the same normed activation once each for four lanes
     cuda.Gpu.res_norm4(r0.m, r1.m, r2.m, r3.m, r0.resid, r1.resid, r2.resid, r3.resid, r0.norms,
@@ -1361,10 +1350,8 @@ pub fn layer_res4(
         cuda.Gpu.res_lora_b2(r3.gu, r3.uu, r3.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
             LOOP_LORA_SCALE)?
     }
-    cuda.Gpu.elem_silu(r0.s, r0.gu, r0.uu, FFN)?
-    cuda.Gpu.elem_silu(r1.s, r1.gu, r1.uu, FFN)?
-    cuda.Gpu.elem_silu(r2.s, r2.gu, r2.uu, FFN)?
-    cuda.Gpu.elem_silu(r3.s, r3.gu, r3.uu, FFN)?
+    cuda.Gpu.elem_silu4(r0.s, r1.s, r2.s, r3.s, r0.gu, r1.gu, r2.gu, r3.gu, r0.uu, r1.uu, r2.uu,
+        r3.uu, FFN)?
     let (kd, rd) = layer_shape(l, F_FFN_DOWN)
     dev_matvec_into4(dev, layer_offset(l, F_FFN_DOWN), kd, rd, layer_scale(l, F_FFN_DOWN),
         r0.s, r1.s, r2.s, r3.s, r0.mlp, r1.mlp, r2.mlp, r3.mlp)?
@@ -1376,10 +1363,8 @@ pub fn layer_res4(
     }
     cuda.Gpu.res_norm4(r0.post, r1.post, r2.post, r3.post, r0.mlp, r1.mlp, r2.mlp, r3.mlp,
         r0.norms, r1.norms, r2.norms, r3.norms, nb + 3u64 * EMBED, EMBED, POST_EPS)?
-    cuda.Gpu.elem_add(r0.resid, r0.post, EMBED)?
-    cuda.Gpu.elem_add(r1.resid, r1.post, EMBED)?
-    cuda.Gpu.elem_add(r2.resid, r2.post, EMBED)?
-    cuda.Gpu.elem_add(r3.resid, r3.post, EMBED)?
+    cuda.Gpu.elem_add4(r0.resid, r1.resid, r2.resid, r3.resid, r0.post, r1.post, r2.post, r3.post,
+        EMBED)?
 }
 
 // ------------------------------------------------------------------------------------------------
