@@ -1,0 +1,156 @@
+/// The decode step's attention, measured at the shape the step actually runs.
+///
+/// `zz_s7g_attn.blood` times the call at cap 32768 so its fixture stays small, which leaves the
+/// number a decode step at 262144 actually pays unmeasured: the group count `kv_span_groups`
+/// picks at that span, and the rate the four-lane launch pair (`kv_attend_dev4`, the `l4` path)
+/// sustains over 537 MB of cells, are both unknown at 8x the s7g span. This file is that row:
+/// one full-span layer at 262144 positions, four lanes, batched against serial, plus the
+/// 2048-position window beside it for the 51 windowed calls of a step.
+///
+/// The arithmetic is untouched -- both arms fold the same partials in the same order, so the
+/// batched output must equal the serial one bit for bit, exactly as s7g asserts at the smaller
+/// cap. The fixture is the s7g one with `ATTN_CAP` at the served context: one global layer and
+/// one windowed layer in a 4-layer range, so the cache costs ~540 MB rather than 7.3 GB.
+namespace glimmer
+
+/// The served context: the span every full-span layer of a decode step attends.
+priv const S7K_CAP: u64 = 262144u64
+priv const S7K_GROUP_GLOBAL: u64 = 1024u64
+priv const S7K_GROUP_WINDOW: u64 = 64u64
+priv const S7K_KV_HEADS: u64 = 2u64
+priv const S7K_COMBINE_BLOCKS: u64 = 32u64
+priv const S7K_REPS: u64 = 5u64
+priv const S7K_LAYER_WINDOW: u64 = 0u64
+priv const S7K_LAYER_GLOBAL: u64 = 3u64
+
+pub struct S7kCost {
+    pub us: f32
+    pub launches: u64
+    pub blocks: u64
+    pub part_blocks: u64
+    pub groups: u64
+    pub cells_bytes: u64
+    pub calls: u64
+}
+
+priv fn s7k_median(v: Vec<f32>) -> f32 {
+    let pick: f32 = v[0u64]
+    for i in 0..v.len() {
+        let lo: u64 = 0u64
+        let hi: u64 = 0u64
+        for j in 0..v.len() {
+            if v[j] < v[i] {
+                lo = lo + 1u64
+            }
+            if v[j] > v[i] {
+                hi = hi + 1u64
+            }
+        }
+        if lo < 3u64 && hi < 3u64 {
+            pick = v[i]
+        }
+    }
+    pick
+}
+
+priv fn s7k_once(c: KvCache, lanes: u64, layer: u64, npos: u64, batched: bool)
+    -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if batched {
+        kv_attend_dev4(c, layer,
+            c.lanes[0u64].scratch.q, c.lanes[1u64].scratch.q,
+            c.lanes[2u64].scratch.q, c.lanes[3u64].scratch.q,
+            c.lanes[0u64].scratch.out, c.lanes[1u64].scratch.out,
+            c.lanes[2u64].scratch.out, c.lanes[3u64].scratch.out,
+            npos, npos, npos, npos)?
+    } else {
+        for lane in 0..lanes {
+            kv_attend_dev(c, lane, layer, c.lanes[lane].scratch.q, c.lanes[lane].scratch.out, npos)?
+        }
+    }
+}
+
+priv fn s7k_cost(c: KvCache, lanes: u64, layer: u64, npos: u64, batched: bool)
+    -> S7kCost needs { std.sys.Clock, cuda.Gpu } fails { cuda.Error, KvError } {
+    let l = kv_layer_at(c, 0u64, layer)?
+    let span = if npos < l.cap { npos } else { l.cap }
+    let groups = kv_span_groups(l.groups, span)
+    let calls = if batched { 1u64 } else { lanes }
+    let part_blocks = groups * S7K_KV_HEADS
+    let launches = calls * 2u64
+    let blocks = calls * (part_blocks + S7K_COMBINE_BLOCKS)
+    let cells_bytes = span * 512u64 * lanes
+    s7k_once(c, lanes, layer, npos, batched)?
+    cuda.Gpu.sync()?
+    let reps: Vec<f32> = Vec.with_capacity(S7K_REPS)
+    for _ in 0..S7K_REPS {
+        let t0 = std.sys.Clock.now()
+        s7k_once(c, lanes, layer, npos, batched)?
+        cuda.Gpu.sync()?
+        reps.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+    }
+    S7kCost { us: s7k_median(reps), launches: launches, blocks: blocks,
+               part_blocks: part_blocks, groups: groups, cells_bytes: cells_bytes, calls: calls }
+}
+
+priv fn s7k_line(mode: str, kind: str, npos: u64, lanes: u64, cost: S7kCost)
+    -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let mb = cost.cells_bytes.to_f32() / 1000000.0f32
+    let gbs = if cost.us > 0.0f32 { cost.cells_bytes.to_f32() / cost.us / 1000.0f32 } else { 0.0f32 }
+    std.sys.Stdio.write_out(
+        "ATTN_CALL mode=${mode} kind=${kind} npos=${npos} lanes=${lanes} calls=${cost.calls} launches=${cost.launches} blocks=${cost.blocks} part_blocks=${cost.part_blocks} groups=${cost.groups} cells_mb=${mb} us=${cost.us} gbs=${gbs}\n")?
+}
+
+test "s7k the decode step's attention at 262144, four lanes" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let lanes = 4u64
+        let c = kv_new_ranged_split(lanes, S7K_CAP, KV_RING, S7K_GROUP_GLOBAL,
+            S7K_GROUP_WINDOW, 0u64, 4u64)?
+        let q = blood_inference.pattern(32u64 * 128u64, 11u64)
+        for lane in 0..lanes {
+            cuda.Gpu.upload(c.lanes[lane].scratch.q, q.view_of())?
+            let kw = blood_inference.pattern(KV_ROWS, 3u64)
+            let vw = blood_inference.pattern(KV_ROWS, 5u64)
+            kv_write(c, lane, S7K_LAYER_WINDOW, WINDOW - 1u64, kw.view_of(), vw.view_of())?
+            kv_write(c, lane, S7K_LAYER_GLOBAL, S7K_CAP - 1u64, kw.view_of(), vw.view_of())?
+        }
+
+        // The windowed 51 of a step's 68 calls: batched over four lanes.
+        let cwb = s7k_cost(c, lanes, S7K_LAYER_WINDOW, WINDOW, true)?
+        s7k_line("batched", "window", WINDOW, lanes, cwb)?
+
+        // The full-span 17: serial first (four single-lane calls), then the one launch pair.
+        let cgs = s7k_cost(c, lanes, S7K_LAYER_GLOBAL, S7K_CAP, false)?
+        s7k_line("serial", "global", S7K_CAP, lanes, cgs)?
+        s7k_once(c, lanes, S7K_LAYER_GLOBAL, S7K_CAP, false)?
+        cuda.Gpu.sync()?
+        let serial_g: Vec<f32> = Vec.with_capacity(32u64 * 128u64 * 4u64)
+        for lane in 0..4u64 {
+            let got: Vec<f32> = blood_inference.zeros(32u64 * 128u64)
+            cuda.Gpu.download(c.lanes[lane].scratch.out, mut got.view_of_mut())?
+            for i in 0..32u64 * 128u64 {
+                serial_g.push(got[i])
+            }
+        }
+        let cgb = s7k_cost(c, lanes, S7K_LAYER_GLOBAL, S7K_CAP, true)?
+        s7k_line("batched", "global", S7K_CAP, lanes, cgb)?
+        let worst_g: f32 = 0.0f32
+        for lane in 0..4u64 {
+            let got: Vec<f32> = blood_inference.zeros(32u64 * 128u64)
+            cuda.Gpu.download(c.lanes[lane].scratch.out, mut got.view_of_mut())?
+            for i in 0..32u64 * 128u64 {
+                let d = got[i] - serial_g[lane * 32u64 * 128u64 + i]
+                if d.abs() > worst_g {
+                    worst_g = d.abs()
+                }
+            }
+        }
+        assert worst_g == 0.0f32
+        std.sys.Stdio.write_out(
+            "ATTN_PARITY kind=global npos=${S7K_CAP} lanes=4 batch_vs_serial_worst=${worst_g}\n")?
+        // What a decode step's attention would cost at these rates: 17 full-span, 51 windowed.
+        let step_ms = (cgb.us * 17.0f32 + cwb.us * 51.0f32) / 1000.0f32
+        std.sys.Stdio.write_out(
+            "ATTN_STEP batched_global_us=${cgb.us} batched_window_us=${cwb.us} step_17g_51w_ms=${step_ms}\n")?
+        kv_free(c)
+    }
+}

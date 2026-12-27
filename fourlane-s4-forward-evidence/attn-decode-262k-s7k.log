@@ -1,0 +1,6 @@
+  pass cases=1
+ATTN_CALL mode=batched kind=window npos=2048 lanes=4 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=4.194304 us=37.482 gbs=111.90182
+ATTN_CALL mode=serial kind=global npos=262144 lanes=4 calls=4 launches=8 blocks=2176 part_blocks=512 groups=256 cells_mb=536.8709 us=2950.2 gbs=181.97781
+ATTN_CALL mode=batched kind=global npos=262144 lanes=4 calls=1 launches=2 blocks=544 part_blocks=512 groups=256 cells_mb=536.8709 us=2944.008 gbs=182.36055
+ATTN_PARITY kind=global npos=262144 lanes=4 batch_vs_serial_worst=0.0
+ATTN_STEP batched_global_us=2944.008 batched_window_us=37.482 step_17g_51w_ms=51.95972

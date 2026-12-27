@@ -124,6 +124,44 @@ test "s7j the batched full-span call at 262144, swept over groups" {
             std.sys.Stdio.write_out("BIGN_FLASH groups=${g} us=${us}\n")?
         }
 
+        // The tensor-core m kernel over the same sweep -- the path the engine's prefill
+        // actually calls (8.24/8.25): split-precision f16 Q, one kv head a block.
+        for i in 0..8u64 {
+            let g = counts[i]
+            // warm
+            cuda.Gpu.kv_attn_batch_m(l.cells, l.scales,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.part8,
+                c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+                c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+                c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+                c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+                npos0, 8u64, l.cap, g, false)?
+            cuda.Gpu.sync()?
+            let reps: Vec<f32> = Vec.with_capacity(BIGN_REPS)
+            for _ in 0..BIGN_REPS {
+                let t0 = std.sys.Clock.now()
+                cuda.Gpu.kv_attn_batch_m(l.cells, l.scales,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.part8,
+                    c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+                    c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+                    c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+                    c.lanes[0u64].scratch.out, c.lanes[0u64].scratch.out,
+                    npos0, 8u64, l.cap, g, false)?
+                cuda.Gpu.sync()?
+                reps.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+            }
+            let us = bign_median(reps)
+            std.sys.Stdio.write_out("BIGN_M groups=${g} us=${us}\n")?
+        }
+
         // Eight serial single-position calls at the same span, at the wave count, for the ratio the
         // chunk's arithmetic needs.
         let reps: Vec<f32> = Vec.with_capacity(BIGN_REPS)

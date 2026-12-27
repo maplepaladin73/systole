@@ -2654,6 +2654,48 @@ Provenance: floor-probe method ours (as 8.43); the attention target and its tens
 route are the design study's (DESIGN-STUDY.md section 4.1; FlashInfer GQA head-packing
 and FlashAttention online-softmax, Apache-2.0/MIT, technique level as credited there).
 
+### 8.47 The step's dominant slice, measured: decode attention is 70% of the 73.8 ms, running at 182 GB/s
+
+Two instruments close the gap 8.46 left open. `zz_s7j_bign.blood` gained a BIGN_M mode --
+the same sweep run through `kv_attn_batch_m`, the tensor-core kernel the engine's prefill
+actually calls (8.24/8.25), which no log had ever timed at the served shape; and
+`zz_s7k_decode_attn.blood` is new -- the s7g fixture at the served context, timing the
+decode path's own launch pair (`kv_attend_dev4`, the `l4` kernel) over a full-span layer
+at 262144 positions, four lanes, batched against serial (bit-identical, as s7g's smaller
+cap already required):
+
+| call | shape | us | GB/s |
+|---|---|---|---|
+| BIGN_M (prefill, mma kernel, engine path) | 262136, 1 lane, 8 positions, 134 MB | **797-826** (85/170 groups; wave-quantized: 128 groups pays 1055) | 162-168 |
+| BIGN_FLASH (fused scalar) | same | 2929 | 46 |
+| BIGN_BATCH (split scalar) | same | 3885 | 34 |
+| **l4 batched (decode path)** | **262144, 4 lanes, 537 MB** | **2951.6** | **182** |
+| l4 batched, windowed | 2048, 4 lanes, 4 MB | 37.6 | 112 |
+
+The correction to 8.46: its "25x off the floor" number was the scalar fallback's, not the
+engine's -- prefill attention is the mma kernel at ~800 us a layer-call. And the step
+arithmetic, which 8.46 could not close, now closes: 17 full-span calls at 2.95 ms plus
+51 windowed at 0.038 ms is **52.1 ms of attention in a 73.8 ms step** -- against a memory
+floor of 9.1 GB / 1.69 TB/s = 5.4 ms. The weights, at 18 GB and the 8.44/8.45 GEMM's
+814 GB/s, are ~22 ms. Attention, not weights, is the step's dominant slice at **182 GB/s,
+9.3x off the card's streaming ceiling**.
+
+Both attention kernels sit in the same 162-182 GB/s band, and the shape of the limit
+differs by kernel: the scalar `l4` path is issue-bound (the design study's 57-instruction
+diagnosis, unchanged); the mma kernel stages K tiles through 68 KB of dynamic shared with
+one 256-thread block a SM -- 8 warps of latency to hide per SM, and its sweep shows wave
+quantization (85 groups of 2-block waves beats 170), the signature of a machine that is
+neither saturated nor latency-hidden. The next arc attacks that: Q in registers instead
+of the 64 KB shared tile (the block-head count drops, occupancy rises), a register
+double-buffer for the K tile's global loads, and the same floor-probe discipline the GEMM
+arc used (z/m-class variants against this bench) before anything ships. The prize is the
+largest single number left in the engine: attention at even the GEMM's 814 GB/s takes
+the step from 73.8 to ~34 ms.
+
+Provenance: measurement instruments ours; the tensor-core route and its projection are
+the design study's (DESIGN-STUDY.md section 4.1; FlashInfer GQA head-packing,
+FlashAttention online-softmax, Apache-2.0/MIT, technique level as credited there).
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
