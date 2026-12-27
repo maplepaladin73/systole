@@ -2520,6 +2520,48 @@ GEMM practice (CUTLASS SM100 pipelines, Apache-2.0, technique level); the PRMT d
 follows the Marlin in-register lineage (arXiv:2408.11743) and is recorded as a negative result
 on this kernel's shape.
 
+### 8.44 The u variant ships: interleaved hi/lo staging halves the x shared loads, and the 8.43 "bug" was a harness bug
+
+The 8.43 map left the u variant (uint4 x loads) marked BUGGY at 262 us. Re-running it
+through a minimal-shape checker (`check_ugemm.c`, rows=64 cols=512, one block, full
+per-output dump) showed all-zero outputs and -- the decisive probe -- a *nondeterministic*
+pass/fail across identical runs. The cause was not the kernel: the sweep harness passed
+eleven kernel parameters to `x_split8i`, which takes ten, so the `cols` argument read the
+low 32 bits of the workspace *pointer*. When that truncated address exceeded the largest
+column index the split went fully live and parity passed; when it did not, the split wrote
+zeros and the GEMM produced zeros (`gemm-depth-sweep/check_ugemm.c`, `w_bisect.cu` -- the
+u3/u4 bisect variants that isolate copy count from read width both failed identically,
+which is what pinned the cause outside the kernel). With a correct ten-entry argument
+array (`bench_sweep.c`, `sweep-u-fixed.log`):
+
+| variant | us | GB/s | parity |
+|---|---|---|---|
+| shipped (16 x 512 B copies, 4 scalar u32 loads a k-tile) | 274.4-276.5 | 754-760 | worst 0.0136108 |
+| u (one 8704 B interleaved copy, one uint4 load a k-tile) | **270.3** | **771** | worst 0.0136108, identical nbad |
+
+Three runs, identical to the microsecond. The 262 us / 795 GB/s of the poisoned
+measurement is retracted: with the split doing its real work the number is 270.3 us /
+771 GB/s, a 1.5-2% gain. Numerics are bit-identical -- same f16 values in the same mma
+order, only the load widths changed.
+
+Shipped into the shim (`BI_TMA_SRC`): `x_split8i` writes chunk-major
+[chunk][pos][272 u32] with the four words of each (kt, t4) quad holding
+[hi{2t4,2t4+1} | hi{+8} | lo{2t4,2t4+1} | lo{+8}], one 8704 B bulk copy stages a chunk
+(expect_tx 8192+8704), and the dot loop reads one uint4 where it read four scalar u32.
+Both call sites (the eight-position `bi_gemm_nvfp4_tma` and the four-lane decode
+`bi_gemm_nvfp4_k4t`) now share one interleaved workspace. Gates all green
+(`gates844-u-interleave.log`: s2, s4, s7j, s7g, s8, s7_lane, s9 3/3, resident 7/7,
+serve4 20/20 -- 40 cases, 0 failures).
+
+**Four lanes at 262144: 76.9 ms a step (51.99 tok/s aggregate), from 77.43 ms --**
+the predicted 0.4-0.6 ms, confirmed twice (76940/76859 us, `zz_s5_262k -k timed whole`).
+Cumulative from the goal's 85.58 ms start: 8.9%, with the weight-read slice now at
+771 GB/s effective.
+
+Provenance: the interleaved fragment-staging and wide-load pattern is standard GEMM
+practice (CUTLASS SM100 pipelines, Apache-2.0, technique level, as recorded in 8.43);
+the harness fix and layout are ours.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
