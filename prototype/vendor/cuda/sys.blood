@@ -96,6 +96,27 @@ pub extern service Sys {
                              gm_b: i64, gm_p: i64, gm_r: i64,
                              h: i64, rank: i64, amp: i64, eps: i64) -> i32 = "bi_loop_entry_l4"
 
+    /// The prefill adapter (8.64): the mixer and the entry for eight positions, one launch.
+    priv fn bi_loop_mixer_l8(r0: i64, r1: i64, r2: i64, r3: i64,
+                             r4: i64, r5: i64, r6: i64, r7: i64,
+                             m0: i64, m1: i64, m2: i64, m3: i64,
+                             m4: i64, m5: i64, m6: i64, m7: i64,
+                             norm: i64, mix_a: i64, mix_b: i64,
+                             gamma: i64, gamma_p: i64, gamma_r: i64,
+                             dkap: i64, dkap_p: i64, dkap_r: i64,
+                             h: i64, rank: i64, amp: i64, eps: i64) -> i32 = "bi_loop_mixer_l8"
+
+    priv fn bi_loop_entry_l8(r0: i64, r1: i64, r2: i64, r3: i64,
+                             r4: i64, r5: i64, r6: i64, r7: i64,
+                             a0: i64, a1: i64, a2: i64, a3: i64,
+                             a4: i64, a5: i64, a6: i64, a7: i64,
+                             m0: i64, m1: i64, m2: i64, m3: i64,
+                             m4: i64, m5: i64, m6: i64, m7: i64,
+                             norm_s: i64, norm_a: i64, entry_a: i64, entry_b: i64,
+                             gs_b: i64, gs_p: i64, gs_r: i64,
+                             gm_b: i64, gm_p: i64, gm_r: i64,
+                             h: i64, rank: i64, amp: i64, eps: i64) -> i32 = "bi_loop_entry_l8"
+
     /// A device-to-device copy, ordered on the kernel stream.
     priv fn bi_copy(dst: i64, src: i64, bytes: i64) -> i32 = "bi_copy"
 

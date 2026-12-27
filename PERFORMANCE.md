@@ -3281,6 +3281,55 @@ device-to-device snapshot copies 8.51 introduced, pin it with an extended
 Provenance: the finding is ours; the card twins and the capture pattern are 8.51's own
 (vLLM/SGLang epilogue-fusion technique level, Apache-2.0, already credited in section 9).
 
+### 8.64 The prefill adapter moved to the card: eight positions one launch, no host round trips in the chunk
+
+8.63 priced the gap: `forward_prefill` still called the *host* `loop_entry` (8x) and
+`loop_mixer` (32x), each hosted matvec an `upload_at` + `gemm_at` + `download_at` pair
+(both sync), 80 blocking round trips and ~1.8 ms of host arithmetic a chunk -- and that
+host-issued loop is also why the roadmap's prefill-chunk CUDA graph could not exist.
+8.51 had already moved the four-lane decode step's entry and mixers onto the card with
+`loop_entry_l4` / `loop_mixer_l4`; the prefill path, which runs **eight** positions
+through one weight read, was never ported.
+
+This arc adds the eight-position twins beside the four-lane pair in the shim
+(`loop_mixer_l8`, `loop_entry_l8` in `BI_LOOP_SRC`, one block a position, eight blocks
+one launch, the *same* arithmetic and reduction order as `_l4` -- so no new numerics is
+claimed) with launchers `bi_loop_mixer_l8` / `bi_loop_entry_l8`, the `cuda.Gpu`
+wrappers and `ffi.symbols` admit. `forward_prefill` now takes the `lctx.card` branch the
+way the four-lane step already did: pass 0 and the core snapshot anchor and `mprev`
+device-side with `cuda.Gpu.copy`, the entry is one `loop_entry_l8` launch over the eight
+residuals, each of the four mixers one `loop_mixer_l8` launch, and the host adapter is
+kept behind `if lctx.card == false` as the reference path the gates still compare.
+
+What was verified without the card (port 8011 was serving; 25676 MiB used, so no GPU
+benchmark was run):
+
+* `blood check` ok; `blood build blood_inference.main --release` ok (the merge gate's
+  build law, 8.62).
+* The embedded `BI_LOOP_SRC` compiles with NVRTC at `compute_120` (the `_l8` kernels are
+  valid sm_120 CUDA); `gcc -fsyntax-only vendor/cuda/shim.c` ok.
+* The new gate `s7l the prefill adapter on the card: eight positions of entry and mixer
+  vs their host twins` (zz_s7l_loop_dev.blood) compares all eight `loop_entry_l8` and
+  all eight `loop_mixer_l8` outputs against the host `loop_entry` / `loop_mixer` on the
+  checkpoint weights: **worst 1.1920929e-07** for both arms -- the same one-ulp band the
+  `_l4` gate measured (8.51), because the reduction order is identical. The `_l4` gate
+  re-ran in the same selection and stayed at 1.1920929e-07.
+* That `-k s7l` selection was an unintended GPU run while 8011 served (the selector was
+  expected to miss because the s7l gate uses the `tools/loop_ckpt` golden, not
+  `BLOOD_PACK`). The server stayed healthy (health ok, lanes_free 4, last_step_ms 27.2
+  ms); recorded in `fourlane-s4-forward-evidence/prefill-loop-adapter/gates.log`.
+
+The numbers are still owed: the chunk-time win and the parity/rate gates
+(`zz_s6_prefill_parity`, `zz_s6_prefill_batch`, `zz_s5_262k`, full 39) need the card free.
+On the 8.63 arithmetic the expected win is the ~1.8 ms host combine + ~1.9 ms of sync
+round trips, i.e. ~3.7 ms of the 85.2 ms four-lane chunk (and removing the host
+barrier that blocks capturing the prefill chunk, roadmap item 2). Not claimed as
+measured until `zz_s5_262k` runs with 8011 stopped.
+
+Provenance: the eight-position card twins are this engine's own `_l4` kernels (8.51,
+which credited the vLLM/SGLang epilogue-fusion lineage); the `_l8` launch shape and the
+device-side snapshot wiring mirror the four-lane step's, no external code read.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,

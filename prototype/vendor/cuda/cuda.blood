@@ -404,6 +404,30 @@ pub service Gpu {
                      gm_b: Buffer, gm_p: Buffer, gm_r: Buffer,
                      h: u64, rank: u64, amp: f32, eps: f32) fails { Error }
 
+    /// The prefill adapter (8.64): the mixer over eight positions, one block a position,
+    /// `r{j}` updated in place against the `m{j}` `mprev` snapshot.
+    fn loop_mixer_l8(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
+                     r4: Buffer, r5: Buffer, r6: Buffer, r7: Buffer,
+                     m0: Buffer, m1: Buffer, m2: Buffer, m3: Buffer,
+                     m4: Buffer, m5: Buffer, m6: Buffer, m7: Buffer,
+                     norm: Buffer, mix_a: Buffer, mix_b: Buffer,
+                     gamma: Buffer, gamma_p: Buffer, gamma_r: Buffer,
+                     dkap: Buffer, dkap_p: Buffer, dkap_r: Buffer,
+                     h: u64, rank: u64, amp: f32, eps: f32) fails { Error }
+
+    /// The prefill adapter (8.64): the workspace entry over eight positions, one block a
+    /// position, `r{j}` overwritten with the entered stream from the anchor `a{j}`.
+    fn loop_entry_l8(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
+                     r4: Buffer, r5: Buffer, r6: Buffer, r7: Buffer,
+                     a0: Buffer, a1: Buffer, a2: Buffer, a3: Buffer,
+                     a4: Buffer, a5: Buffer, a6: Buffer, a7: Buffer,
+                     m0: Buffer, m1: Buffer, m2: Buffer, m3: Buffer,
+                     m4: Buffer, m5: Buffer, m6: Buffer, m7: Buffer,
+                     norm_s: Buffer, norm_a: Buffer, entry_a: Buffer, entry_b: Buffer,
+                     gs_b: Buffer, gs_p: Buffer, gs_r: Buffer,
+                     gm_b: Buffer, gm_p: Buffer, gm_r: Buffer,
+                     h: u64, rank: u64, amp: f32, eps: f32) fails { Error }
+
     /// A device-to-device copy on the kernel stream: the snapshots the entry and the
     /// mixers read, taken without a host round trip.
     fn copy(dst: Buffer, src: Buffer, bytes: u64) fails { Error }
@@ -2344,6 +2368,57 @@ pub layer Live: Gpu needs { Sys } {
             r0.handle.to_i64(), r1.handle.to_i64(), r2.handle.to_i64(), r3.handle.to_i64(),
             a0.handle.to_i64(), a1.handle.to_i64(), a2.handle.to_i64(), a3.handle.to_i64(),
             m0.handle.to_i64(), m1.handle.to_i64(), m2.handle.to_i64(), m3.handle.to_i64(),
+            norm_s.handle.to_i64(), norm_a.handle.to_i64(),
+            entry_a.handle.to_i64(), entry_b.handle.to_i64(),
+            gs_b.handle.to_i64(), gs_p.handle.to_i64(), gs_r.handle.to_i64(),
+            gm_b.handle.to_i64(), gm_p.handle.to_i64(), gm_r.handle.to_i64(),
+            h.to_i64(), rank.to_i64(), amp.to_bits().to_i64(), eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn loop_mixer_l8(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
+                     r4: Buffer, r5: Buffer, r6: Buffer, r7: Buffer,
+                     m0: Buffer, m1: Buffer, m2: Buffer, m3: Buffer,
+                     m4: Buffer, m5: Buffer, m6: Buffer, m7: Buffer,
+                     norm: Buffer, mix_a: Buffer, mix_b: Buffer,
+                     gamma: Buffer, gamma_p: Buffer, gamma_r: Buffer,
+                     dkap: Buffer, dkap_p: Buffer, dkap_r: Buffer,
+                     h: u64, rank: u64, amp: f32, eps: f32) fails { Error } {
+        let rc = Sys.bi_loop_mixer_l8(
+            r0.handle.to_i64(), r1.handle.to_i64(), r2.handle.to_i64(), r3.handle.to_i64(),
+            r4.handle.to_i64(), r5.handle.to_i64(), r6.handle.to_i64(), r7.handle.to_i64(),
+            m0.handle.to_i64(), m1.handle.to_i64(), m2.handle.to_i64(), m3.handle.to_i64(),
+            m4.handle.to_i64(), m5.handle.to_i64(), m6.handle.to_i64(), m7.handle.to_i64(),
+            norm.handle.to_i64(), mix_a.handle.to_i64(), mix_b.handle.to_i64(),
+            gamma.handle.to_i64(), gamma_p.handle.to_i64(), gamma_r.handle.to_i64(),
+            dkap.handle.to_i64(), dkap_p.handle.to_i64(), dkap_r.handle.to_i64(),
+            h.to_i64(), rank.to_i64(), amp.to_bits().to_i64(), eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn loop_entry_l8(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
+                     r4: Buffer, r5: Buffer, r6: Buffer, r7: Buffer,
+                     a0: Buffer, a1: Buffer, a2: Buffer, a3: Buffer,
+                     a4: Buffer, a5: Buffer, a6: Buffer, a7: Buffer,
+                     m0: Buffer, m1: Buffer, m2: Buffer, m3: Buffer,
+                     m4: Buffer, m5: Buffer, m6: Buffer, m7: Buffer,
+                     norm_s: Buffer, norm_a: Buffer, entry_a: Buffer, entry_b: Buffer,
+                     gs_b: Buffer, gs_p: Buffer, gs_r: Buffer,
+                     gm_b: Buffer, gm_p: Buffer, gm_r: Buffer,
+                     h: u64, rank: u64, amp: f32, eps: f32) fails { Error } {
+        let rc = Sys.bi_loop_entry_l8(
+            r0.handle.to_i64(), r1.handle.to_i64(), r2.handle.to_i64(), r3.handle.to_i64(),
+            r4.handle.to_i64(), r5.handle.to_i64(), r6.handle.to_i64(), r7.handle.to_i64(),
+            a0.handle.to_i64(), a1.handle.to_i64(), a2.handle.to_i64(), a3.handle.to_i64(),
+            a4.handle.to_i64(), a5.handle.to_i64(), a6.handle.to_i64(), a7.handle.to_i64(),
+            m0.handle.to_i64(), m1.handle.to_i64(), m2.handle.to_i64(), m3.handle.to_i64(),
+            m4.handle.to_i64(), m5.handle.to_i64(), m6.handle.to_i64(), m7.handle.to_i64(),
             norm_s.handle.to_i64(), norm_a.handle.to_i64(),
             entry_a.handle.to_i64(), entry_b.handle.to_i64(),
             gs_b.handle.to_i64(), gs_p.handle.to_i64(), gs_r.handle.to_i64(),
