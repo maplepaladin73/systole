@@ -2381,6 +2381,52 @@ variation implicitly, and the near-peer study's most load-bearing unknown -- wha
 gate means for computation changes -- is now answered for the cross-batch case: bounded
 parity, not token identity.
 
+### 8.41 Programmatic dependent launch probed on sm_120: overlap is real, but not for this kernel's shape
+
+The near-peer roadmap's weight-path item named PDL (Basalt's playbook) as the scheduling lever
+behind the GEMM. The probe (`pdl-probe/pdl_pair.cu` + `bench_pdl.c`, log `pdl-probe.log`)
+answers it for our silicon directly, NVRTC `compute_120` to driver JIT like the engine's own
+path:
+
+**PDL works on sm_120.** `griddepcontrol.launch_dependents` and `griddepcontrol.wait` compile
+and execute; dependent-kernel sums are bitwise identical to serial launches; and
+`cuLaunchKernelEx` with `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` is accepted
+by driver 595.91.07. The predecessor signals at the top of its body, the dependent does its
+independent work, then waits before touching the predecessor's output -- the prologue-overlap
+pattern exactly as CUDA documents it.
+
+**Overlap has a hard precondition the first probe run exposed: free SMs.** With a predecessor
+filling the machine (340 blocks, one full wave), the dependent's blocks cannot go resident and
+PDL buys nothing -- pair time unchanged, whether the dependent read zero bytes or all 207 MB
+of its weights before the wait. With a small predecessor (8 blocks, the shape of a real norm
+kernel) and the full weight read done before the wait, overlap is nearly complete: a pair
+costing 215 us serial runs 162 us with PDL against an 82 us predecessor -- the predecessor
+almost disappears into the dependent's weight stream.
+
+**But the engine-realistic variant is worth under 0.7% of a step.** The decode GEMM
+(`gemm_nvfp4_k4t`) interleaves weight chunks with the activations its predecessor produces:
+there is nowhere to stage the ~270 MB a layer call reads before the wait, so its pre-wait work
+is a launch and a first chunk. Probed exactly that way (wait first, then the weight stream),
+PDL recovers 0.1-0.8 us per boundary -- launch-gap hiding and nothing more. At a generous
+500-700 kernel boundaries per decode step that prices the whole port at under 0.5 ms of the
+77.4 ms step. Not taken: every launch in the shim would move to `cuLaunchKernelEx` and every
+kernel string would carry trigger and wait placement, for a rounding error. Revisit only
+behind a restructured GEMM that stages weights ahead of its wait (the probe says the payoff
+is there: 60+ us a pair when the staging exists).
+
+**The probe's corollary is the real weight-path lever, and it is not scheduling.** The same
+207 MB the GEMM reads, streamed by a plain uint4 kernel, runs at **1,620 GB/s** on this card
+(133.9 us) -- against the GEMM's ~750. The card delivers 96% of its measured ceiling to a
+naive reader; the GEMM leaves half of it on the table through its own chunk loop. The next
+weight-path work is the GEMM's achieved bandwidth -- buffering depth, load shape, block
+count -- which is worth up to ~14 ms a step, not the ~0.4 ms PDL offers.
+
+Provenance: programmatic dependent launch (trigger/wait/attribute) is NVIDIA CUDA
+functionality (CUDA Programming Guide, "Programmatic Dependent Launch and Synchronization");
+its use as a decode-loop scheduling lever is credited to Basalt (MIT), whose PR #804 reports
++4.7-6.2% decode from PDL with fusion and read-ahead -- a gain this probe attributes to
+launch-gap and prologue overlap in their kernel shapes, and prices for ours.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
