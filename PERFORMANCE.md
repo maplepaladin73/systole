@@ -3064,6 +3064,51 @@ Provenance: the n-gram drafter is the llama.cpp speculative family at technique 
 (MIT, docs/speculative.md); the batched verify is the engine's own prefill path; the
 break-even arithmetic is the rig's own measurement. No external code read.
 
+### 8.58 Sampling requests speculate too, losslessly: the seeded draw as the draft's first token
+
+The 8.37 cut refused a request that samples, because an n-gram draft carries no
+probabilities to be reweighted -- the textbook objection to speculative decoding without a
+draft model. The engine's own sampler dissolves it: `pick_n`'s draw is a pure function of the
+row and the position (`seed + out.len()`, no carried RNG state), so the draft can take the
+seeded draw as its first token and the acceptance walk can keep exactly the prefix where the
+draft matches the draw the lane's own sampler would have made at that position. A right
+draft is the draw; a wrong one leaves the row whose draw is the next step's correction --
+the greedy walk's argmax shape, one level up. That is lossless by construction, not
+statistically: the emitted stream is the seeded stream wherever the draft is right, and
+wherever it is wrong the correction comes from the same row through the same seed.
+
+The wiring is small and shaped like the greedy path it sits beside: `spec_draw` (the seeded
+`pick_n` over a row), `spec_draft_s` (the seeded draw first, then the same n-gram
+continuation) and `spec_accept_s` (the draw-agreement walk, row `i - 1` drawn with position
+`at + i`'s seed) in `glimmer_spec.blood`; the schedule's verify branch picks the sampled or
+greedy pair by the slot's temperature, and the eligibility gate drops its
+`temperature <= 0` clause. A request that names repetition penalties still never speculates:
+the penalty counts move with every accepted token, so the draw a draft would have to
+reproduce changes underneath it. At temperature zero every seeded draw is the argmax, so the
+sampled walk degenerates to the greedy walk exactly -- pinned as an assertion, not a hope.
+
+Gates (`zz_s9c_sample.blood`, now in the suite): the walk against seeded draws computed by
+`pick_n` itself accepts exactly the agreeing prefix and stops at the first mismatch; and a
+temperature-0.8 lane through the whole schedule with the model is deterministic token for
+token across two runs through fresh caches, holds the mechanical invariants, and answers
+with eager agreement of 7 of 8 (the documented k4-step vs chunk parity band, sampling on
+top). All 39 gates pass; the four-lane step measures unchanged.
+
+The honest measurement, and the one that bounds the win: at temperature 0.8 on the
+repeated-token workload the acceptance is exactly 1.0 a verify -- only the constructed
+first draft token lands, the n-gram continuations never match the draws, and the arm is a
+wash in wall-clock (599 against 603 ms). The 2.56 of 8.57 is a greedy-lane phenomenon; a
+sampling lane buys from an n-gram drafter only what the temperature leaves near the mode.
+So the open measurement this arc leaves is acceptance against temperature (0.2 against 0.8,
+at depth), and the structural next step for sampling lanes is a drafter that proposes
+sampled continuations rather than n-gram ones -- which without a draft model is the
+loop-native self-speculation item of the design study, behind its own parity questions.
+
+Provenance: lossless speculative sampling without draft probabilities is the
+sampling-agreement form of Leviathan-style rejection sampling (arXiv:2211.17192), which
+vLLM ships for its draft models (Apache-2.0), adapted to a deterministic n-gram drafter;
+llama.cpp's speculative family (MIT) remains the drafting technique. No external code read.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,

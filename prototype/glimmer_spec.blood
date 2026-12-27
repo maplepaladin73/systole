@@ -9,10 +9,13 @@
 /// context: the first drafted token is the greedy token the eager step would emit anyway (it
 /// comes free from the lane's stored logits), and the rest are an n-gram continuation of it.
 ///
-/// Greedy only in this cut. Lossless rejection sampling against the seeded temperature draw is
-/// a later piece, so the schedule does not speculate for a request that samples (a temperature
-/// above zero) or names repetition penalties: the draft would have to reproduce `pick_n`'s
-/// exact draw per position, which is a different mechanism, not a faster one.
+/// Sampling requests speculate too, and losslessly (8.58): the draft's first token is the lane's
+/// own seeded draw, and acceptance keeps exactly the prefix where the draft matches what
+/// `pick_n` draws from the verify row at that position with that position's seed. The emitted
+/// stream is the seeded stream -- a right draft is the draw, and a wrong one leaves the row
+/// whose draw is the next step's correction, exactly as the greedy walk leaves its argmax row.
+/// A request that names repetition penalties still does not speculate: the penalty counts move
+/// with every accepted token, so the draw a draft would have to reproduce changes underneath it.
 namespace glimmer
 
 /// The sentinel `spec_next` returns when no continuation was found. Token ids are u32, so
@@ -114,6 +117,79 @@ pub fn spec_accept(draft: [u32], rows: [f32], vocab: u64) -> u64 {
             }
         }
         if best != draft[acc].to_u64() {
+            break
+        }
+        acc = acc + 1u64
+    }
+    acc
+}
+
+/// The seeded draw for one position of a sampling lane: `pick_n` over the row with no
+/// penalties (the schedule never speculates a penalised request) and the seed the eager
+/// schedule gives that position, which is `seed + out.len()` when `at` is how many tokens
+/// the lane has already emitted. This is the exact token the step path emits there, which
+/// is what makes the acceptance below lossless rather than approximate.
+priv fn spec_draw(logits: [f32], temperature: f32, top_k: u64, top_p: f32, seed: u64, at: u64) -> u64
+    needs { libm.Math } {
+    let none: Vec<u32> = Vec.with_capacity(0u64)
+    pick_n(logits, temperature, top_k, top_p, 0.0f32, 0.0f32, none.view_of(), seed + at)
+}
+
+/// The draft for a lane that samples: the seeded draw first -- the token the eager step
+/// would emit, taken from the lane's stored next-position logits with the position's own
+/// seed -- then the same n-gram continuation the greedy drafter uses. At a temperature at
+/// or below zero the seeded draw is the argmax, so this degenerates to `spec_draft` exactly.
+pub fn spec_draft_s(
+    ctx: [u32],
+    logits: [f32],
+    max_k: u64,
+    temperature: f32,
+    top_k: u64,
+    top_p: f32,
+    seed: u64,
+    at: u64,
+) -> Vec<u32> needs { libm.Math } {
+    let draft: Vec<u32> = Vec.with_capacity(max_k)
+    draft.push(spec_draw(logits, temperature, top_k, top_p, seed, at).to_u32())
+    while draft.len() < max_k {
+        let nxt = spec_next(ctx, draft.view_of())
+        if nxt == SPEC_NO {
+            break
+        }
+        draft.push(nxt.to_u32())
+    }
+    draft
+}
+
+/// How many drafted tokens the verify pass agrees with, for a request that samples. The
+/// greedy walk keeps the prefix whose argmax the draft matches; this walk keeps the prefix
+/// whose seeded draw the draft matches: `draft[i]` is accepted when `pick_n` over row
+/// `i - 1`, drawn with position `at + i`'s seed, is `draft[i]` itself. The emitted stream
+/// is then exactly the stream the eager schedule's seeded draws produce, which is what
+/// makes this lossless rather than approximate. `draft[0]` is accepted by construction,
+/// as in the greedy walk: the drafter took it from the stored row with the same seed the
+/// step would have used. At a temperature at or below zero every draw is the argmax, so
+/// this degenerates to `spec_accept` exactly.
+pub fn spec_accept_s(
+    draft: [u32],
+    rows: [f32],
+    vocab: u64,
+    temperature: f32,
+    top_k: u64,
+    top_p: f32,
+    seed: u64,
+    at: u64,
+) -> u64 needs { libm.Math } {
+    let k = draft.len()
+    if k == 0u64 || rows.len() < k * vocab {
+        return 0u64
+    }
+    let acc = 1u64
+    while acc < k {
+        let base = (acc - 1u64) * vocab
+        let row = rows[base..base + vocab]
+        let want = spec_draw(row, temperature, top_k, top_p, seed, at + acc)
+        if want != draft[acc].to_u64() {
             break
         }
         acc = acc + 1u64

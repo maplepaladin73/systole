@@ -1,0 +1,268 @@
+/// Lossless sampling-path speculation gates (8.58).
+///
+/// The greedy drafter (8.37, zz_s9_spec.blood) refuses a request that samples, because an
+/// n-gram draft has no probabilities to be reweighted. The sampled path here needs none:
+/// the eager schedule's draw is `pick_n` over the row with the position's own seed
+/// (`seed + out.len()`), a pure function of the row and the position, so the draft can take
+/// the seeded draw as its first token and the acceptance walk can keep exactly the prefix
+/// where the draft matches the draw the lane's own sampler would have made at that
+/// position. A right draft is the draw; a wrong one leaves the row whose draw is the next
+/// step's correction -- the same shape the greedy walk gives its argmax, one level up.
+///
+/// Two layers, each pinning one way the feature could be wrong:
+///
+///   * the drafter and the walk without the model: against seeded draws computed by
+///     `pick_n` itself (the primitive the schedule uses), the walk keeps exactly the
+///     prefix that agrees and stops exactly at the first mismatch, the drafter's first
+///     token is the seeded draw, and at a temperature of zero the walk is `spec_accept`;
+///   * a repeated-token lane that samples, through the whole schedule with the model:
+///     the mechanical invariants (length, final position, bookkeeping) hold, the run is
+///     deterministic token for token, and acceptance and wall-clock are the measurement.
+///     Agreement with the eager arm is reported, not gated: eager decodes through the
+///     k4-step shape and the verify through the chunk shape, the documented parity band.
+namespace glimmer
+
+test "the sampled drafter and acceptance walk, without the model" {
+    provide { std.sys.Host, libm.Sys, libm.Live } {
+    let vocab = 16u64
+    let temp = 1.0f32
+    let seed = 7u64
+    let at = 4u64
+    let none: Vec<u32> = Vec.with_capacity(0u64)
+
+    // The lane's stored next-position logits: peaked at token 3, so the distribution is
+    // real but concentrated. The seeded draw is whatever `pick_n` says it is -- the test
+    // never predicts a draw, it takes the schedule's own primitive as ground truth.
+    let stored: Vec<f32> = Vec.with_capacity(vocab)
+    for i in 0..vocab {
+        stored.push(if i == 3u64 { 8.0f32 } else { 0.0f32 })
+    }
+    let t0 = pick_n(stored.view_of(), temp, 0u64, 1.0f32, 0.0f32, 0.0f32, none.view_of(), seed + at)
+
+    // The drafter: a history with no n-gram match offers nothing past the seeded draw, and
+    // the first drafted token is the draw itself.
+    let lone: Vec<u32> = Vec.with_capacity(3u64)
+    for t in [5u32, 5u32, 7u32] {
+        lone.push(t)
+    }
+    let short = spec_draft_s(lone.view_of(), stored.view_of(), 8u64, temp, 0u64, 1.0f32, seed, at)
+    assert short.len() == 1u64
+    assert short[0u64] == t0.to_u32()
+
+    // Four verify rows, row r peaked at (r + 2) mod 16 with a second bump at (r + 9) mod 16:
+    // every row carries a two-token distribution, so the draws move with the position and
+    // the seed, which is what the walk has to reproduce.
+    let k = 4u64
+    let rows: Vec<f32> = Vec.with_capacity(k * vocab)
+    for r in 0..k {
+        for i in 0..vocab {
+            let pk = (r + 2u64) % vocab
+            let snd = (r + 9u64) % vocab
+            rows.push(if i == pk { 8.0f32 } else { if i == snd { 4.0f32 } else { 0.0f32 } })
+        }
+    }
+
+    // Ground truth: the draw the lane's own sampler would make at each drafted position,
+    // `pick_n` over row i - 1 with position (at + i)'s seed -- exactly the calls the walk
+    // makes internally, so the comparison below is the walk against its own definition.
+    let draws: Vec<u64> = Vec.with_capacity(k)
+    draws.push(t0)
+    for i in 1..k {
+        let base = (i - 1u64) * vocab
+        let d = pick_n(rows.view_of()[base..base + vocab], temp, 0u64, 1.0f32, 0.0f32,
+            0.0f32, none.view_of(), seed + at + i)
+        draws.push(d)
+    }
+
+    // A draft that agrees for three positions and diverges at the fourth: the walk keeps
+    // exactly the three, stopping at the first position whose draw the draft misses.
+    let x = if draws[3u64] == 0u64 { 1u32 } else { 0u32 }
+    let most: Vec<u32> = Vec.with_capacity(k)
+    most.push(draws[0u64].to_u32())
+    most.push(draws[1u64].to_u32())
+    most.push(draws[2u64].to_u32())
+    most.push(x)
+    assert spec_accept_s(most.view_of(), rows.view_of(), vocab, temp, 0u64, 1.0f32, seed, at) == 3u64
+
+    // A draft that agrees everywhere keeps all four.
+    let all: Vec<u32> = Vec.with_capacity(k)
+    all.push(draws[0u64].to_u32())
+    all.push(draws[1u64].to_u32())
+    all.push(draws[2u64].to_u32())
+    all.push(draws[3u64].to_u32())
+    assert spec_accept_s(all.view_of(), rows.view_of(), vocab, temp, 0u64, 1.0f32, seed, at) == 4u64
+
+    // A short verify matrix refuses rather than reading past its end, and an empty draft
+    // accepts nothing -- the same edges the greedy walk pins.
+    let two: Vec<f32> = Vec.with_capacity(2u64 * vocab)
+    for _i in 0..2u64 * vocab {
+        two.push(0.0f32)
+    }
+    assert spec_accept_s(all.view_of(), two.view_of(), vocab, temp, 0u64, 1.0f32, seed, at) == 0u64
+    let empty: Vec<u32> = Vec.with_capacity(0u64)
+    assert spec_accept_s(empty.view_of(), rows.view_of(), vocab, temp, 0u64, 1.0f32, seed, at) == 0u64
+
+    // At a temperature of zero every seeded draw is the argmax, so the sampled walk is the
+    // greedy walk: same draft, same rows, one answer.
+    let grow: Vec<f32> = Vec.with_capacity(3u64 * vocab)
+    for r in 0..3u64 {
+        for i in 0..vocab {
+            grow.push(if i == r + 5u64 { 1.0f32 } else { 0.0f32 })
+        }
+    }
+    let gdr: Vec<u32> = Vec.with_capacity(3u64)
+    gdr.push(5u32)
+    gdr.push(6u32)
+    gdr.push(7u32)
+    assert spec_accept_s(gdr.view_of(), grow.view_of(), vocab, 0.0f32, 0u64, 1.0f32, seed, at)
+        == spec_accept(gdr.view_of(), grow.view_of(), vocab)
+    }
+}
+
+test "a sampling lane speculates through the whole schedule and stays deterministic" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        // One lane, a prompt of one token sixteen times, eight tokens wanted at a
+        // temperature a user would actually set: the repeated-token workload the greedy
+        // measurement used, now sampling. The three empty lanes park through every
+        // iteration, which the schedule already supports.
+        let pr: [u32; 16] = [0u32; 16]
+        for i in 0..16u64 {
+            pr[i] = 279u32
+        }
+        let want = 8u64
+        let temp = 0.8f32
+        let seed = 7u64
+
+        // The eager arm: the same request with no drafter, pure steps at the same seed.
+        let kv0a = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1a = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let eager: Vec<Slot> = Vec.with_capacity(4u64)
+        eager.push(slot_open(pr, want, temp, seed))
+        eager.push(slot_empty())
+        eager.push(slot_empty())
+        eager.push(slot_empty())
+        let pace_a = pace_new()
+        let iters_a = 0u64
+        let t_a = std.sys.Clock.now()
+        while !all_done(eager.view_of()) && iters_a < 400u64 {
+            let stepped = batch_step_duty(dev, p, g, kv0a, kv1a, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
+            eager = stepped.slots
+            pace_a = stepped.pace
+            iters_a = iters_a + 1u64
+        }
+        let ms_a = (std.sys.Clock.now() - t_a).to_f32() / 1.0e6f32
+
+        // The spec arm: fresh caches, the same request, the lane flagged.
+        let kv0b = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1b = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let spec: Vec<Slot> = Vec.with_capacity(4u64)
+        spec.push(slot_open(pr, want, temp, seed))
+        spec.push(slot_empty())
+        spec.push(slot_empty())
+        spec.push(slot_empty())
+        spec[0u64].spec = true
+        let pace_b = pace_new()
+        let iters_b = 0u64
+        let t_b = std.sys.Clock.now()
+        while !all_done(spec.view_of()) && iters_b < 400u64 {
+            let stepped = batch_step_duty(dev, p, g, kv0b, kv1b, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move spec, true, 8u64) catch { failure => { p.close()?; fail failure } }
+            spec = stepped.slots
+            pace_b = stepped.pace
+            iters_b = iters_b + 1u64
+        }
+        let ms_b = (std.sys.Clock.now() - t_b).to_f32() / 1.0e6f32
+
+        // Determinism: the same request through fresh caches again, token for token. The
+        // seeded draws are functions of the rows and the positions, the kernels replay
+        // bit-identical, so two runs must answer identically -- the property that makes
+        // the losslessness claim checkable rather than statistical.
+        let kv0c = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1c = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let again: Vec<Slot> = Vec.with_capacity(4u64)
+        again.push(slot_open(pr, want, temp, seed))
+        again.push(slot_empty())
+        again.push(slot_empty())
+        again.push(slot_empty())
+        again[0u64].spec = true
+        let pace_c = pace_new()
+        let iters_c = 0u64
+        while !all_done(again.view_of()) && iters_c < 400u64 {
+            let stepped = batch_step_duty(dev, p, g, kv0c, kv1c, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_c, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move again, true, 8u64) catch { failure => { p.close()?; fail failure } }
+            again = stepped.slots
+            pace_c = stepped.pace
+            iters_c = iters_c + 1u64
+        }
+        let same = again[0u64].out.len() == spec[0u64].out.len()
+        let j = 0u64
+        while same && j < again[0u64].out.len() {
+            if again[0u64].out[j] != spec[0u64].out[j] {
+                same = false
+            }
+            j = j + 1u64
+        }
+        assert same
+
+        let agree = 0u64
+        for j in 0..want {
+            if spec[0u64].out[j] == eager[0u64].out[j] {
+                agree = agree + 1u64
+            }
+        }
+        let per = if pace_b.spec_runs > 0u64 {
+            pace_b.spec_toks.to_f32() / pace_b.spec_runs.to_f32()
+        } else {
+            0.0f32
+        }
+        std.sys.Stdio.write_out("  eager: ${iters_a} iterations, ${ms_a} ms; spec: ${iters_b} iterations, ${ms_b} ms, ${pace_b.spec_runs} verifies, ${pace_b.spec_toks} from drafts, ${per} accepted a verify, eager agreement ${agree} of ${want}\n") catch { _ => () }
+
+        // Mechanical invariants, the same claim the greedy test makes for a lane that
+        // samples: exactly what was asked, the position is the prompt plus the reply, and
+        // the bookkeeping counted at least one accepted draft for every verify.
+        assert spec[0u64].out.len() == want
+        assert spec[0u64].pos == 16u64 + want
+        assert pace_b.spec_runs > 0u64
+        assert pace_b.spec_toks >= pace_b.spec_runs
+
+        p.close()?
+    }
+}
