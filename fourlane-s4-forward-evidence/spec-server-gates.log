@@ -1,0 +1,393 @@
+=== START zz_s9_spec 1798351229 ===
+query-v2 test scope=reaching release=true
+glimmer.a repeated-token lane drafts, verifies and lands where it started (depth 0, Direct) release
+  pass cases=1
+  eager: 16 iterations, 690.3541 ms; spec: 12 iterations, 683.67334 ms, 4 verifies, 4 from drafts, 1.0 a verify, eager agreement 8 of 8
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.a speculative schedule answers the same schedule with nothing speculated (depth 0, Direct) release
+  pass cases=1
+  eager: 15 iterations, 761.3719 ms
+  drafter off: 13 iterations, 1091.4806 ms, 9 verifies, 9 tokens
+  drafter on: 13 iterations, 1093.0769 ms, 9 verifies, 10 tokens from drafts
+  acceptance: 1.1111112 tokens a verify against drafts of up to 8; eager agreement 24 of 24
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.the n-gram drafter and the acceptance walk, without the model (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0
+=== END zz_s9_spec rc=0 1798351255 ===
+=== START zz_s2_attn_parity_long 1798351255 ===
+query-v2 test scope=local release=true
+glimmer.s2 attention split parity at long context (depth 0, Direct) release
+  pass cases=1
+LONG_GEOMETRY old_global_groups=16 old_window_groups=1 new_global_groups=170 new_window_groups=64 npos=4000
+LONG_PARITY_GLOBAL npos=4000 old_groups=16 new_groups=170 partition_max_abs_diff=2.6077032e-8 same_partition_max_abs_diff=0.0
+LONG_PARITY_WINDOW npos=2048 old_groups=1 new_groups=64 partition_max_abs_diff=1.0803342e-7 same_partition_max_abs_diff=0.0
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== END zz_s2_attn_parity_long rc=0 1798351255 ===
+=== START zz_s4_fourlane_lanes 1798351255 ===
+query-v2 test scope=local release=true
+glimmer.a four lane cache holds its lanes apart, and splits positions like one lane does (depth 0, Direct) release
+  pass cases=1
+  group=16384 global: cap=64 groups=1 windowed: cap=2048 groups=1 ring=2048
+  layers whose geometry differs between one lane and four: 0
+  lane readback, worst against the quantiser: 0.0
+  smallest disagreement between two lanes: 58.984253
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== END zz_s4_fourlane_lanes rc=0 1798351257 ===
+=== START zz_s7g_attn 1798351257 ===
+query-v2 test scope=local release=true
+glimmer.s7g one attention call at a 2048-position window (depth 0, Direct) release
+  pass cases=1
+s7g one attention call: the window, and the spans, one lane and four
+  geometry: KV_RING=2048 WINDOW=2048 group_global=1024 group_window=64 kv_heads=2 combine_blocks=32
+  card: wave_groups=170 block slots=340 (170 multiprocessors x 2 blocks a multiprocessor)
+  cache: cap 32768, layers 0..3 (0 windowed, 3 full span); cells_mb is the set's cell bytes, gbs is those over its us
+ATTN_CALL mode=serial kind=window npos=2048 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=1.048576 us=34.154 gbs=30.701412
+ATTN_CALL mode=serial kind=window npos=32768 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=1.048576 us=33.985 gbs=30.854082
+ATTN_CALL mode=serial kind=global npos=2048 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=1.048576 us=22.813 gbs=45.96397
+ATTN_CALL mode=serial kind=global npos=8192 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=4.194304 us=59.513 gbs=70.477104
+ATTN_CALL mode=serial kind=global npos=32768 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=16.777216 us=207.403 gbs=80.89187
+ATTN_CALL mode=serial kind=window npos=2048 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=4.194304 us=123.464 gbs=33.971878
+ATTN_CALL mode=serial kind=window npos=32768 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=4.194304 us=123.724 gbs=33.90049
+ATTN_CALL mode=serial kind=global npos=2048 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=4.194304 us=78.509 gbs=53.424496
+ATTN_CALL mode=serial kind=global npos=8192 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=16.777216 us=225.638 gbs=74.35457
+ATTN_CALL mode=serial kind=global npos=32768 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=67.108864 us=814.894 gbs=82.352875
+ATTN_CALL mode=batched kind=window npos=2048 lanes=4 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=4.194304 us=37.481 gbs=111.90481
+ATTN_PARITY kind=window npos=2048 lanes=4 batch_vs_serial_worst=0.0
+ATTN_CALL mode=batched kind=global npos=32768 lanes=4 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=67.108864 us=282.615 gbs=237.45685
+ATTN_GAIN window_npos=2048 serial_us=123.464 batched_us=37.481 x=3.2940423
+ATTN_GAIN global_npos=32768 serial_us=816.337 batched_us=282.615 x=2.8885126
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== END zz_s7g_attn rc=0 1798351260 ===
+=== START zz_s7j_bign 1798351260 ===
+query-v2 test scope=local release=true
+glimmer.s7j the batched full-span call at 262144, swept over groups (depth 0, Direct) release
+  pass cases=1
+s7j batched full-span at 262136, one lane, eight positions
+  cells one call reads: 134 MB; serial is eight single-position calls
+BIGN_BATCH groups=85 us=3951.808
+BIGN_BATCH groups=128 us=4027.963
+BIGN_BATCH groups=170 us=3893.608
+BIGN_BATCH groups=256 us=4074.811
+BIGN_BATCH groups=340 us=3902.786
+BIGN_BATCH groups=512 us=4413.434
+BIGN_BATCH groups=1024 us=4681.07
+BIGN_BATCH groups=2048 us=4992.25
+BIGN_FLASH groups=85 us=3008.009
+BIGN_FLASH groups=128 us=3172.842
+BIGN_FLASH groups=170 us=2953.867
+BIGN_FLASH groups=256 us=3035.262
+BIGN_FLASH groups=340 us=2926.726
+BIGN_FLASH groups=512 us=3020.143
+BIGN_FLASH groups=1024 us=3157.764
+BIGN_FLASH groups=2048 us=3450.398
+BIGN_SERIAL groups=170 us=4701.61
+BIGN_PARITY fused-vs-split worst=0.0
+s7j done
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== END zz_s7j_bign rc=0 1798351262 ===
+=== START zz_s8_prefix 1798351262 ===
+query-v2 test scope=local release=true
+glimmer.prefix pool: a reused prefix prefill is bit-identical, rings wrapping at the cut (depth 0, Direct) release
+  pass cases=1
+  arm A prefilled 2064 positions from empty
+  arm B prefilled 2048 from empty and 16 from the pool
+  logits worst over the vocabulary: 0.0
+  cells worst over every layer, rings wrapped: 0.0
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.prefix pool: the mechanics without the model (depth 0, Direct) release
+  pass cases=1
+  copy worst over 32 positions, every layer: 0.0
+  second stream copy worst: 0.0
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
+=== END zz_s8_prefix rc=0 1798351310 ===
+=== START serve4 1798351310 ===
+query-v2 test scope=local release=true
+glimmer.a body asks for frames only when it says stream is true (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a body past the cap is refused before it is parsed (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a delta never splits a character, so a client never renders a replacement glyph (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a full server refuses a well-formed request before it parses one (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a request that names both prompts is a 400, and it is refused before the tokenizer is consulted (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a request that names no prompt is a 400, not a hang (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a stop is found at its earliest place, or not at all (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a text value holding a tokens field name is one field, not two (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a tokens request is admitted, not answered 404 (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.chat messages join into one prompt, and nothing else in them is read (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.presence and frequency penalties reach the lane, clamped to the range the API defines (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.stop arrives decoded, as a string or an array, and a bad one is refused (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.text without a tokenizer is a 501 that names the token path, not a crash (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.the adaptive rate turns measured costs into a duty (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.the chat route answers, and without a tokenizer it says so (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.the spec flag reaches the lane the request is admitted to (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.the stream flag reaches the lane the request is admitted to (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.the text in a completion body is escaped, so the body stays parseable (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.top_p and top_k reach the lane, and an absurd top_p is read as no truncation (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.unicode escapes decode, because a Python client sends them escaped (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0
+=== END serve4 rc=0 1798351317 ===
+=== START resident4 1798351317 ===
+query-v2 test scope=local release=true
+glimmer.four lanes predict sixteen tokens on a context each lane wrote (depth 0, Direct) release
+  pass cases=1
+  step 1: |d| 0.12911081 0.20971012 0.16481304 0.11294782, argmax 16838/16838 121567/121567 36296/36296 843/843
+  step 2: |d| 0.18960333 0.19379234 0.15941668 0.11231017, argmax 24757/24757 129486/129486 44215/44215 148944/148944
+  step 3: |d| 0.1646967 0.19644213 0.12989655 0.14921182, argmax 32676/32676 137405/137405 52134/52134 156863/156863
+  step 4: |d| 0.23593235 0.14269817 0.15877247 0.13003755, argmax 40595/40595 145324/145324 60053/60053 164782/164782
+  step 5: |d| 0.18213034 0.18208075 0.1611383 0.13217354, argmax 48514/48514 153243/153243 67972/67972 172701/172701
+  step 6: |d| 0.17344761 0.18465996 0.18984413 0.12605476, argmax 56433/56433 161162/161162 75891/75891 180620/180620
+  step 7: |d| 0.20817423 0.17908335 0.120538354 0.115321934, argmax 64352/64352 169081/169081 83810/83810 188539/188539
+  step 8: |d| 0.14677691 0.23634982 0.12342775 0.10710108, argmax 72271/72271 177000/177000 91729/91729 6458/6458
+  step 9: |d| 0.16655016 0.19049597 0.16529703 0.18126546, argmax 80190/80190 184919/184919 99648/99648 14377/14377
+  step 10: |d| 0.12097347 0.20286298 0.1306293 0.22195056, argmax 8919/8919 113648/113648 28377/28377 133106/133106
+  step 11: |d| 0.14982677 0.20065248 0.13441467 0.14062977, argmax 4084/4084 110/110 24/24 290/290
+  step 12: |d| 0.23140907 0.2558899 0.16053343 0.11403799, argmax 6857/6857 121567/121567 220/220 26/26
+  step 13: |d| 0.16833329 0.20978403 0.13361621 0.15440035, argmax 16838/16838 26/26 850/850 336/336
+  step 14: |d| 0.15563536 0.23000857 0.16083431 0.12617302, argmax 3326/3326 330/330 26/26 13699/13699
+  step 15: |d| 0.16803789 0.24248362 0.14824301 0.16861999, argmax 8919/8919 121567/121567 26/26 1858/1858
+  step 16: |d| 0.11679268 0.13855076 0.11193848 0.15389776, argmax 730/730 29206/29206 95/95 61891/61891
+  steps where all four argmax agreed: 16 of 16
+  worst logit difference 0.23593235 0.2558899 0.18984413 0.22195056, logits reach +/-18.37018
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.four lanes through one layer compute what four single lanes compute (depth 0, Direct) release
+  pass cases=1
+  layer 0: residual 4.386902e-5 7.271767e-5 0.0001320839 0.00010347366, reach +/-14.03627
+  layer 17: residual 2.670288e-5 3.528595e-5 3.7670135e-5 3.361702e-5, reach +/-20.985352
+  layer 18: residual 2.7656555e-5 3.0517578e-5 4.2915344e-5 2.9325485e-5, reach +/-41.308025
+  layer 19: residual 3.5762787e-5 3.838539e-5 4.6670437e-5 4.7504902e-5, reach +/-34.561527
+  layer 20: residual 3.671646e-5 6.318092e-5 4.386902e-5 3.325939e-5, reach +/-30.705004
+  layer 33: residual 3.2424927e-5 3.349781e-5 3.59416e-5 4.196167e-5, reach +/-24.02895
+  worst over the six layers: 0.0001320839
+  layer 0: 4.386902e-5 7.271767e-5 0.0001320839 0.00010347366
+  layer 1: 0.0001449585 5.7458878e-5 0.00011920929 9.250641e-5
+  layer 2: 0.00024032593 5.8174133e-5 0.000113487244 0.00020599365
+  layer 3: 0.000289917 0.00013637543 0.00015640259 0.00022470951
+  layer 4: 0.000579834 0.001625061 0.00033831596 0.0003157854
+  layer 5: 0.00064086914 0.0025939941 0.0002812147 0.00028467178
+  layer 6: 0.00079345703 0.0033874512 0.0051883757 0.00028967857
+  layer 7: 0.0007324219 0.0037231445 0.012768745 0.0002632141
+  layer 8: 0.0010375977 0.0040283203 0.03366089 0.00043964386
+  layer 9: 0.0012817383 0.003967285 0.12880135 0.00042533875
+  layer 10: 0.0012817383 0.003967285 0.12564754 0.005970478
+  layer 11: 0.0012817383 0.003967285 0.1109314 0.0065746307
+  layer 12: 0.0012817383 0.00390625 0.09023285 0.013542175
+  layer 13: 0.0012817383 0.0038452148 0.07176304 0.017166138
+  layer 14: 0.0012817383 0.0037841797 0.07014084 0.017062485
+  layer 15: 0.0012207031 0.0036621094 0.08728409 0.028112054
+  layer 16: 0.0012207031 0.0036010742 0.104034424 0.026696205
+  layer 17: 0.0012817383 0.0037231445 0.098653525 0.03994751
+  layer 18: 0.0012817383 0.0037231445 0.13669586 0.05873108
+  layer 19: 0.0014038086 0.0037231445 0.15601635 0.060005188
+  layer 20: 0.0014648438 0.00390625 0.26789665 0.089530945
+  layer 21: 0.0014648438 0.0039367676 0.26080132 0.17993927
+  layer 22: 0.0014648438 0.0040283203 0.2447772 0.11413574
+  layer 23: 0.0014648438 0.004058838 0.38283443 0.17255783
+  layer 24: 0.0013427734 0.0040893555 0.57325745 0.23223495
+  layer 25: 0.0012207031 0.0039978027 0.45666087 0.1764803
+  layer 26: 0.0012207031 0.0040283203 0.55067873 0.17769814
+  layer 27: 0.001159668 0.003967285 0.6928139 0.35062408
+  layer 28: 0.0010375977 0.0037841797 0.8045082 0.31920242
+  layer 29: 0.0010375977 0.0038146973 0.6699047 0.3312292
+  layer 30: 0.0010986328 0.0038757324 0.940506 0.36580086
+  layer 31: 0.0010986328 0.0038757324 1.2206907 0.48344326
+  layer 32: 0.0010375977 0.003967285 1.0492334 0.5996747
+  layer 33: 0.0010375977 0.0040283203 1.1842504 0.77825165
+  after pass 0: 0.0010375977 0.0040283203 1.1842504 0.77825165
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.four lanes through one layer match four single-lane layers (depth 0, Direct) release
+  pass cases=1
+  layer 18 t0 of 6.713597: 3.4332275e-5 5.888939e-5 8.058548e-5 4.3153763e-5
+  layer 18 t1 of 20.273321: 4.7683716e-5 6.389618e-5 4.005432e-5 4.1007996e-5
+  layer 18 t2 of 26.702345: 3.838539e-5 5.340576e-5 5.054474e-5 3.7908554e-5
+  layer 18 t3 of 33.505943: 3.4689903e-5 2.670288e-5 4.720688e-5 6.0081482e-5
+  layer 18 t4 of 41.290585: 2.69413e-5 2.5749207e-5 5.1498413e-5 4.1007996e-5
+  layer 18 t5 of 48.319595: 3.1471252e-5 3.0517578e-5 4.5776367e-5 3.4332275e-5
+  layer 19 t0 of 20.33162: 3.33786e-5 3.349781e-5 3.33786e-5 0.013073921
+  layer 19 t1 of 22.036797: 4.6491623e-5 4.2915344e-5 3.194809e-5 0.0034923553
+  layer 19 t2 of 36.822968: 4.196167e-5 5.2928925e-5 3.194809e-5 0.0005092621
+  layer 19 t3 of 52.953793: 4.673004e-5 7.104874e-5 4.196167e-5 0.00059211254
+  layer 19 t4 of 69.19286: 7.1525574e-5 8.773804e-5 4.386902e-5 0.0015335083
+  layer 19 t5 of 86.90357: 7.247925e-5 4.5776367e-5 4.9591064e-5 0.0020093918
+  worst of the four lanes: 0.013073921
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.four lanes through the loop predict what four single lanes predict (depth 0, Direct) release
+  pass cases=1
+  logits: 0.06419517 0.122280836 0.0932523 0.13670492
+  argmax: 13796/13796 24/24 323/323 323/323
+  logits reach +/-17.995138
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.four lanes at 262144 positions: memory, and the split that decides the cost (depth 1, TransitiveDef) release
+  pass cases=1
+  global group 2048 (128 groups, 256 blocks): 3965.885 us at 0.13960268 GB/s
+  window group 256 (8 groups, 16 blocks): 757.305 us at 0.0057115373 GB/s
+  global group 1024 (256 groups, 512 blocks): 3539.106 us at 0.15643728 GB/s
+  window group 256 (8 groups, 16 blocks): 756.043 us at 0.0057210713 GB/s
+  global group 512 (512 groups, 1024 blocks): 3660.606 us at 0.15124494 GB/s
+  window group 256 (8 groups, 16 blocks): 757.345 us at 0.005711236 GB/s
+  global group 256 (1024 groups, 2048 blocks): 3909.658 us at 0.14161038 GB/s
+  window group 128 (16 groups, 32 blocks): 670.47 us at 0.00645126 GB/s
+  global group 128 (2048 groups, 4096 blocks): 5145.741 us at 0.10759346 GB/s
+  window group 64 (32 groups, 64 blocks): 631.426 us at 0.0068501704 GB/s
+  a token at 262144, tightest split: 119.68033 ms of layer calls (17 full-span + 51 windowed)
+  a token at 262144, group 2048/256: 106.0426 ms
+  shipped four-lane streams: 7366115328 + 2266497024 bytes
+  shipped: full-span 2930.443 us, windowed 631.907 us, 82.04479 ms a token step at 262144
+  span 262144: 2935.342 us, 182.89893 GB/s of cells for four lanes
+  span 131072: 1830.137 us, 146.67506 GB/s of cells for four lanes
+  span 65536: 1273.213 us, 105.41656 GB/s of cells for four lanes
+  span 32768: 980.518 us, 68.44225 GB/s of cells for four lanes
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.four lanes at the context sizes a user runs (depth 1, TransitiveDef) release
+  pass cases=1
+four lanes, one schedule, the context sizes a user runs
+  geometry: KV_CONTEXT=262144 KV_RING=2048 KV_GROUP=16384 WINDOW=2048 PREFILL_K=8
+  caches: kv_new_four_lane(span), the shipped split (1024 / 64 groups)
+  step: four lanes writing one token each at position span-1, after a warm pass
+  chunk: eight positions ending at span-1 through forward_prefill, after a warm call
+  placed, not filled: the work a step or a chunk does depends on the positions attended, not on the cells
+    step phases: 16.12253 0.415337 12.587722 8.55989 1.084194 ms
+  span 8192: step 39.299194 ms, 101.78326 tokens a second across four lanes
+    chunk eight positions: 62.53368 ms, 7.81671 ms a position, 127.93106 tokens a second
+    a prompt of 8192 from empty, derived not measured: 64.034485 s at this per-position rate
+    phases: 25.629244 0.804084 20.635832 13.408837 0.714063 ms
+    step phases: 18.356133 0.422541 13.703746 9.95375 1.078202 ms
+  span 32768: step 44.016735 ms, 90.87453 tokens a second across four lanes
+    chunk eight positions: 63.621265 ms, 7.952658 ms a position, 125.74412 tokens a second
+    a prompt of 32768 from empty, derived not measured: 260.5927 s at this per-position rate
+    phases: 26.261892 0.800627 20.985495 13.812342 0.727529 ms
+    step phases: 34.017406 0.415878 21.507784 19.763187 1.093342 ms
+  span 262144: step 77.335526 ms, 51.72267 tokens a second across four lanes
+    chunk eight positions: 74.90104 ms, 9.36263 ms a position, 106.807594 tokens a second
+    a prompt of 262144 from empty, derived not measured: 2454.3572 s at this per-position rate
+    phases: 31.572384 0.806378 23.645756 17.123276 0.719373 ms
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.one token step at 262144, four lanes, timed whole (depth 1, TransitiveDef) release
+  pass cases=1
+  one token step, four lanes at 262144: 77153.77 us
+  so 12.961129 steps a second, 51.844517 tokens across the four lanes
+  phase 0: 33.975574 ms
+  phase 1: 0.396001 ms
+  phase 2: 21.456396 ms
+  phase 3: 19.719496 ms
+  phase 4: 1.084615 ms
+  prefill eight positions at 262144, four lanes: 607359.3 us, 75919.914 us a position
+  so a prefill of 8 positions runs at 52.6871 tokens a second
+  and filling 262144 this way is 5.4766097 hours worst case, 2.7383049 with the average position at half the span
+  prefill eight positions at 262144, batched, one lane: 75018.414 us, 9377.302 us a position
+  against 75919.914 us a position unbatched: 8.096136 times
+  so a prefill of 8 positions runs at 106.64049 tokens a second
+  and filling 262144 this way is 0.6764473 hours worst case, 0.33822364 with the average position at half the span
+  batched phase 0: 31.619614 ms
+  batched phase 1: 0.795898 ms
+  batched phase 2: 23.657848 ms
+  batched phase 3: 17.158152 ms
+  batched phase 4: 0.722779 ms
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0
+=== END resident4 rc=0 1798351413 ===
+ALL DONE

@@ -172,6 +172,9 @@ test "a speculative schedule answers the same schedule with nothing speculated" 
         plain.push(slot_open(p1, want, 0.0f32, 1u64))
         plain.push(slot_open(p2, want, 0.0f32, 1u64))
         plain.push(slot_open(p3, want, 0.0f32, 1u64))
+        for i in 0..4u64 {
+            plain[i].spec = true
+        }
         let pace_c = pace_new()
         let iters_c = 0u64
         let t_c = std.sys.Clock.now()
@@ -193,6 +196,9 @@ test "a speculative schedule answers the same schedule with nothing speculated" 
         spec.push(slot_open(p1, want, 0.0f32, 1u64))
         spec.push(slot_open(p2, want, 0.0f32, 1u64))
         spec.push(slot_open(p3, want, 0.0f32, 1u64))
+        for i in 0..4u64 {
+            spec[i].spec = true
+        }
         let pace_b = pace_new()
         let iters_b = 0u64
         let t_b = std.sys.Clock.now()
@@ -314,6 +320,7 @@ test "a repeated-token lane drafts, verifies and lands where it started" {
         spec.push(slot_empty())
         spec.push(slot_empty())
         spec.push(slot_empty())
+        spec[0u64].spec = true
         let pace_b = pace_new()
         let iters_b = 0u64
         let t_b = std.sys.Clock.now()

@@ -2318,6 +2318,32 @@ Provenance: the technique question is llama.cpp's Blackwell NVFP4 MMQ (MIT, PR #
 working operand form was verified against the on-box ggml checkout's `mma.cuh`, read at
 technique level; the instruction set is NVIDIA's. No code was copied.
 
+### 8.39 The request can ask for it: speculative decoding is a per-lane opt-in on the server
+
+Speculative decoding (8.37) was a schedule flag a test could set; now it is a request field a
+client can. The completion body's `"spec": true` is parsed by the same `admit4` that reads the
+other knobs (the same `json_true4`, so `1` is accepted the way it is for `stream`), carried on
+`Decision.Admit`, and set on the lane's slot at admission. The schedule's master flag at the
+step call is the OR of the four slots' flags, and the pick pass still decides per lane from the
+slot's own flag plus the cut's eligibility -- greedy, no penalties, two or more tokens still
+wanted -- so a request that names nothing is served exactly as before, byte for byte, and a
+request that asks while sampling is served without speculation rather than refused: the
+losslessness of this cut is greedy, and the flag is a request, not a promise.
+
+Gates (`spec-server-gates.log` in `fourlane-s4-forward-evidence/`): the server suite is 20/20
+with the new parse test -- a body with `"spec": true` reaches the lane admitted -- and the
+engine arms in `zz_s9_spec` set the slot flag explicitly and keep their exact comparison: the
+drafter-on arm still answers the drafter-off arm token for token with acceptance 1.11 on the
+patterned workload and 24-of-24 agreement with the eager schedule. The regression set is
+unchanged: s2 1/1, s4 1/1, s7g 1/1, s7j 1/1, s8 2/2, four lanes 7/7.
+
+What this does not yet claim: a wall-clock win. The acceptance a real workload offers is
+still unmeasured (the synthetic workloads sit at the break-even), so the field is the
+instrument, not the speedup: any client with repetitive traffic can now ask for speculation
+and the counters in the step log say what it bought. The remaining piece of the thread is
+lossless speculation for sampling requests, and the acceptance measurement on agent-shaped
+traffic.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
