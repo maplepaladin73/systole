@@ -98,6 +98,47 @@ pub extern service Sys {
                          p0: i64, p1: i64, p2: i64, p3: i64,
                          cap: i64) -> i32 = "bi_kv_put_l4"
 
+    /// The four lanes' q/k/v LoRA a-half, one launch (8.53).
+    priv fn bi_res_lora_a3_l4(h0: i64, h1: i64, h2: i64, h3: i64,
+                               x0: i64, x1: i64, x2: i64, x3: i64,
+                               a0: i64, a1: i64, a2: i64,
+                               gate0: i64, gate1: i64, gate2: i64, gate3: i64,
+                               goff: i64, k: i64, rank: i64) -> i32 = "bi_res_lora_a3_l4"
+
+    /// The four lanes' q/k/v LoRA b-half, one launch (8.53).
+    priv fn bi_res_lora_b3_l4(y0: i64, y1: i64, y2: i64, y3: i64,
+                               h0: i64, h1: i64, h2: i64, h3: i64,
+                               b0: i64, b1: i64, b2: i64, rank: i64,
+                               out0: i64, out1: i64, out2: i64,
+                               yoff0: i64, yoff1: i64, yoff2: i64,
+                               scale: i64) -> i32 = "bi_res_lora_b3_l4"
+
+    /// The four lanes' gate/up LoRA a-half, one launch (8.53).
+    priv fn bi_res_lora_a2_l4(h0: i64, h1: i64, h2: i64, h3: i64,
+                               x0: i64, x1: i64, x2: i64, x3: i64,
+                               a0: i64, a1: i64,
+                               gate0: i64, gate1: i64, gate2: i64, gate3: i64,
+                               goff: i64, k: i64, rank: i64) -> i32 = "bi_res_lora_a2_l4"
+
+    /// The four lanes' gate/up LoRA b-half, one launch (8.53).
+    priv fn bi_res_lora_b2_l4(y00: i64, y01: i64, y10: i64, y11: i64,
+                               y20: i64, y21: i64, y30: i64, y31: i64,
+                               h0: i64, h1: i64, h2: i64, h3: i64,
+                               b0: i64, b1: i64, rank: i64, out: i64,
+                               yoff: i64, scale: i64) -> i32 = "bi_res_lora_b2_l4"
+
+    /// The four lanes' single-projection LoRA a-half, one launch (8.53).
+    priv fn bi_res_lora_a_l4(h0: i64, h1: i64, h2: i64, h3: i64,
+                              x0: i64, x1: i64, x2: i64, x3: i64,
+                              a: i64, gate0: i64, gate1: i64, gate2: i64, gate3: i64,
+                              goff: i64, k: i64, rank: i64) -> i32 = "bi_res_lora_a_l4"
+
+    /// The four lanes' single-projection LoRA b-half, one launch (8.53).
+    priv fn bi_res_lora_b_l4(y0: i64, y1: i64, y2: i64, y3: i64,
+                              h0: i64, h1: i64, h2: i64, h3: i64,
+                              b: i64, rank: i64, out: i64, yoff: i64,
+                              scale: i64) -> i32 = "bi_res_lora_b_l4"
+
     /// Host nanoseconds inside cuLaunchKernel since the last read (BI_LAUNCH_TIME=1; resets).
     priv fn bi_launch_ns() -> i64 = "bi_launch_ns"
 
