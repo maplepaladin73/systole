@@ -2749,14 +2749,10 @@ pub fn layer_res8(
     // the write and the read stay interleaved, a position at a time, and `kv_batch_ok` is what
     // decides. section 8.6 of PERFORMANCE.md measures both and says why the ring forbids the other.
     if kv_batch_ok(kv, lane, l, pos0, PREFILL_K)? {
-        kv_put_dev(kv, lane, l, pos0, r0.kvbuf)?
-        kv_put_dev(kv, lane, l, pos0 + 1u64, r1.kvbuf)?
-        kv_put_dev(kv, lane, l, pos0 + 2u64, r2.kvbuf)?
-        kv_put_dev(kv, lane, l, pos0 + 3u64, r3.kvbuf)?
-        kv_put_dev(kv, lane, l, pos0 + 4u64, r4.kvbuf)?
-        kv_put_dev(kv, lane, l, pos0 + 5u64, r5.kvbuf)?
-        kv_put_dev(kv, lane, l, pos0 + 6u64, r6.kvbuf)?
-        kv_put_dev(kv, lane, l, pos0 + 7u64, r7.kvbuf)?
+        // The eight writes in one launch (8.70), then one attention launch over their queries.
+        kv_put_dev8(kv, lane, l, pos0,
+            r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf,
+            r4.kvbuf, r5.kvbuf, r6.kvbuf, r7.kvbuf)?
         kv_attend_dev8(kv, lane, l, r0.q, r1.q, r2.q, r3.q, r4.q, r5.q, r6.q, r7.q,
             r0.attn, r1.attn, r2.attn, r3.attn, r4.attn, r5.attn, r6.attn, r7.attn,
             pos0 + 1u64)?

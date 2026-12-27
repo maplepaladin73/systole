@@ -55,6 +55,7 @@ Package {
             "bi_loop_entry_l8",
             "bi_copy",
             "bi_kv_put_l4",
+            "bi_kv_put_b8",
             "bi_kv_pos_put",
             "bi_kv_put_l4_pos",
             "bi_kv_attn_l4_pos",

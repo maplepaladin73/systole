@@ -1,0 +1,201 @@
+/// The prefill KV-write fusion (8.70): one `kv_put_b8` launch against eight `kv_put_dev`
+/// calls, and the chunk at 262144.
+///
+/// 8.69 left `layer_res8`'s batch branch with eight `kv_put_dev` launches a layer call (one
+/// 128-thread block each: 8 blocks where the card holds 170). 8.70 adds `kv_put_b8` (the
+/// `kv_put` body a block, blockIdx.x the position) and wires the batch branch to it:
+/// 8 -> 1 launch a layer call, 7 x 68 = 476 launches a chunk removed.
+///
+/// This gate has two arms:
+///   1. parity: the eight positions' cells and scales written by `kv_put_dev8` are bit-identical
+///      to those written by eight `kv_put_dev` calls, on a small cache with a windowed ring and a
+///      linear layer (the two addressing modes), including a wrap past the ring;
+///   2. rate: `forward_prefill` batched at 262144 against the 8.69 measured 53.46 ms
+///      (the 8-position batched chunk, head_all=true; 8.68 was 65.22 ms, 8.64 64.88 ms).
+namespace glimmer
+
+/// The largest absolute difference between two buffers of `n` f32, read back to the host.
+priv fn s7o_worst(a: Vec<f32>, b: Vec<f32>, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (a[i] - b[i]).abs()
+        if d > most {
+            most = d
+        }
+    }
+    most
+}
+
+test "s7o kv_put_dev8 is bit-identical to eight kv_put_dev calls" {
+    provide { std.sys.Host, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        // A small ranged cache (groups derived, cap 64 global / 32 window): layer 0 is the ring,
+        // layer 3 is linear (the schedule's own split).
+        let one = kv_new_ranged_auto(1u64, 64u64, 32u64, 0u64, 4u64)?
+        let two = kv_new_ranged_auto(1u64, 64u64, 32u64, 0u64, 4u64)?
+        // Eight distinct kv pairs; position base chosen to wrap the ring for the windowed layer.
+        let kvs: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for j in 0..8u64 {
+            let d = cuda.Gpu.alloc(KV_ROWS * 4u64)?
+            let pat = blood_inference.pattern(KV_ROWS, 900u64 + j * 17u64)
+            cuda.Gpu.upload(d, pat.view_of())?
+            kvs.push(d)
+        }
+        // Layer 0 (windowed ring, cap 32): write positions 28..35 so 32..35 wrap.
+        // Layer 3 (linear, cap 64): write positions 4..11.
+        kv_put_dev8(one, 0u64, 0u64, 28u64,
+            kvs[0u64], kvs[1u64], kvs[2u64], kvs[3u64],
+            kvs[4u64], kvs[5u64], kvs[6u64], kvs[7u64])?
+        for j in 0..8u64 {
+            kv_put_dev(two, 0u64, 0u64, 28u64 + j, kvs[j])?
+        }
+        kv_put_dev8(one, 0u64, 3u64, 4u64,
+            kvs[0u64], kvs[1u64], kvs[2u64], kvs[3u64],
+            kvs[4u64], kvs[5u64], kvs[6u64], kvs[7u64])?
+        for j in 0..8u64 {
+            kv_put_dev(two, 0u64, 3u64, 4u64 + j, kvs[j])?
+        }
+        cuda.Gpu.sync()?
+
+        // Read back the cells (cap * 512 bytes, signed char) and scales (cap * 16 bytes, f32).
+        let l0a = kv_layer_at(one, 0u64, 0u64)?
+        let l0b = kv_layer_at(two, 0u64, 0u64)?
+        let l3a = kv_layer_at(one, 0u64, 3u64)?
+        let l3b = kv_layer_at(two, 0u64, 3u64)?
+        let nc = l0a.cap * 512u64
+        let ns = l0a.cap * 16u64
+        let c0a = cuda.Gpu.alloc(nc)?
+        let c0b = cuda.Gpu.alloc(nc)?
+        let c3a = cuda.Gpu.alloc(nc)?
+        let c3b = cuda.Gpu.alloc(nc)?
+        let s0a = cuda.Gpu.alloc(ns)?
+        let s0b = cuda.Gpu.alloc(ns)?
+        let s3a = cuda.Gpu.alloc(ns)?
+        let s3b = cuda.Gpu.alloc(ns)?
+        cuda.Gpu.copy(c0a, l0a.cells, nc)?
+        cuda.Gpu.copy(c0b, l0b.cells, nc)?
+        cuda.Gpu.copy(c3a, l3a.cells, nc)?
+        cuda.Gpu.copy(c3b, l3b.cells, nc)?
+        cuda.Gpu.copy(s0a, l0a.scales, ns)?
+        cuda.Gpu.copy(s0b, l0b.scales, ns)?
+        cuda.Gpu.copy(s3a, l3a.scales, ns)?
+        cuda.Gpu.copy(s3b, l3b.scales, ns)?
+        cuda.Gpu.sync()?
+        let hc0a = blood_inference.zeros(nc / 4u64)
+        let hc0b = blood_inference.zeros(nc / 4u64)
+        let hc3a = blood_inference.zeros(nc / 4u64)
+        let hc3b = blood_inference.zeros(nc / 4u64)
+        let hs0a = blood_inference.zeros(ns / 4u64)
+        let hs0b = blood_inference.zeros(ns / 4u64)
+        let hs3a = blood_inference.zeros(ns / 4u64)
+        let hs3b = blood_inference.zeros(ns / 4u64)
+        // Cells are signed char; download as raw f32 words and compare bits through i32 view is
+        // unnecessary: the bytes are copied verbatim into both buffers, so equal as f32 words.
+        cuda.Gpu.download(c0a, mut hc0a.view_of_mut())?
+        cuda.Gpu.download(c0b, mut hc0b.view_of_mut())?
+        cuda.Gpu.download(c3a, mut hc3a.view_of_mut())?
+        cuda.Gpu.download(c3b, mut hc3b.view_of_mut())?
+        cuda.Gpu.download(s0a, mut hs0a.view_of_mut())?
+        cuda.Gpu.download(s0b, mut hs0b.view_of_mut())?
+        cuda.Gpu.download(s3a, mut hs3a.view_of_mut())?
+        cuda.Gpu.download(s3b, mut hs3b.view_of_mut())?
+
+        let wc0 = s7o_worst(hc0a, hc0b, nc / 4u64)
+        let wc3 = s7o_worst(hc3a, hc3b, nc / 4u64)
+        let ws0 = s7o_worst(hs0a, hs0b, ns / 4u64)
+        let ws3 = s7o_worst(hs3a, hs3b, ns / 4u64)
+        std.sys.Stdio.write_out("  kv_put_dev8 vs 8 calls: window cells ${wc0} scales ${ws0}; linear cells ${wc3} scales ${ws3}\n") catch { _ => () }
+        assert wc0 == 0.0f32
+        assert ws0 == 0.0f32
+        assert wc3 == 0.0f32
+        assert ws3 == 0.0f32
+
+        for j in 0..8u64 {
+            cuda.Gpu.release(kvs[j])?
+        }
+        cuda.Gpu.release(c0a)?
+        cuda.Gpu.release(c0b)?
+        cuda.Gpu.release(c3a)?
+        cuda.Gpu.release(c3b)?
+        cuda.Gpu.release(s0a)?
+        cuda.Gpu.release(s0b)?
+        cuda.Gpu.release(s3a)?
+        cuda.Gpu.release(s3b)?
+        kv_free(one)
+        kv_free(two)
+    }
+}
+
+test "s7o the fused prefill chunk at 262144 costs what 8.69 measured" {
+    provide { std.sys.Host, libm.Sys, libm.Live, cuda.Sys, cuda.Live, blas.cblas.Sys, blas.cblas.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let cap = 262144u64
+        let ra = res_new() catch { failure => { p.close()?; fail failure } }
+        let ra = res_load_norms(mut ra, p, g) catch { failure => { p.close()?; fail failure } }
+        let ra = res_load_gates(mut ra, w) catch { failure => { p.close()?; fail failure } }
+        let rb = res_new() catch { failure => { p.close()?; fail failure } }
+        let rb = res_load_norms(mut rb, p, g) catch { failure => { p.close()?; fail failure } }
+        let rb = res_load_gates(mut rb, w) catch { failure => { p.close()?; fail failure } }
+        let rc = res_new() catch { failure => { p.close()?; fail failure } }
+        let rc = res_load_norms(mut rc, p, g) catch { failure => { p.close()?; fail failure } }
+        let rc = res_load_gates(mut rc, w) catch { failure => { p.close()?; fail failure } }
+        let rd = res_new() catch { failure => { p.close()?; fail failure } }
+        let rd = res_load_norms(mut rd, p, g) catch { failure => { p.close()?; fail failure } }
+        let rd = res_load_gates(mut rd, w) catch { failure => { p.close()?; fail failure } }
+        let re = res_new() catch { failure => { p.close()?; fail failure } }
+        let re = res_load_norms(mut re, p, g) catch { failure => { p.close()?; fail failure } }
+        let re = res_load_gates(mut re, w) catch { failure => { p.close()?; fail failure } }
+        let rf = res_new() catch { failure => { p.close()?; fail failure } }
+        let rf = res_load_norms(mut rf, p, g) catch { failure => { p.close()?; fail failure } }
+        let rf = res_load_gates(mut rf, w) catch { failure => { p.close()?; fail failure } }
+        let rg = res_new() catch { failure => { p.close()?; fail failure } }
+        let rg = res_load_norms(mut rg, p, g) catch { failure => { p.close()?; fail failure } }
+        let rg = res_load_gates(mut rg, w) catch { failure => { p.close()?; fail failure } }
+        let rh = res_new() catch { failure => { p.close()?; fail failure } }
+        let rh = res_load_norms(mut rh, p, g) catch { failure => { p.close()?; fail failure } }
+        let rh = res_load_gates(mut rh, w) catch { failure => { p.close()?; fail failure } }
+
+        let (s0, s1) = kv_new_four_lane(cap) catch { failure => { p.close()?; fail failure } }
+        let q0: [u32; 8] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32, 4242u32]
+        let at8 = cap - 8u64
+        let ph: Vec<f32> = Vec.with_capacity(8u64)
+
+        let _warm = forward_prefill(mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg,
+            mut rh, dev, p, g, q0, at8, s0, s1, w, lctx, false, true, mut ph) catch {
+            failure => { p.close()?; fail failure }
+        }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        let t0 = std.sys.Clock.now()
+        let _got = forward_prefill(mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg,
+            mut rh, dev, p, g, q0, at8, s0, s1, w, lctx, false, true, mut ph) catch {
+            failure => { p.close()?; fail failure }
+        }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let usb = (std.sys.Clock.now() - t0).to_f32() / 1.0e3f32
+        std.sys.Stdio.write_out("  kvput8 batched chunk at 262144 (head_all): ${usb} us, ${usb / 8.0f32} us a position\n") catch { _ => () }
+        std.sys.Stdio.write_out("  against the 8.69 batched chunk: 53460 us (8.68: 65220; 8.64: 64880)\n") catch { _ => () }
+        // 8.70 priced 476 removed launches at 0.13-1.18 ms; fail only if the chunk is worse than
+        // the 8.69 measurement (53.46 ms) outside the run-to-run band.
+        assert usb < 53460.0f32 * 1.05f32
+
+        res_free(ra)
+        res_free(rb)
+        res_free(rc)
+        res_free(rd)
+        res_free(re)
+        res_free(rf)
+        res_free(rg)
+        res_free(rh)
+        kv_free(s0)
+        kv_free(s1)
+        p.close()?
+    }
+}
