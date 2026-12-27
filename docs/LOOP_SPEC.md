@@ -1,7 +1,7 @@
 # The loop adapter, exactly
 
 Transcribed from the code that produced the checkpoint, not inferred from tensor names. Every claim below
-cites a file under `$HOME/repos/basalt-wt-sft/`; the mirror that trained it is
+cites a file under `~/repos/basalt-wt-sft/`; the mirror that trained it is
 `training/loop_glimmer/modules.py`, and the C++ reader it is tested against is `src/model/loop/`.
 
 ## Checkpoint configuration

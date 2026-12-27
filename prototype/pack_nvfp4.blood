@@ -291,7 +291,7 @@ test "probes across the whole 19 GB tensor agree with the reference" {
         let n_codes = shape.codes
         let ts = shape.ts
         let g_blocks = k / pack.GROUP / pack.TILE_GROUPS
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
 
         let checked: u64 = 0
         let worst: f32 = 0.0

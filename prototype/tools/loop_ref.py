@@ -1,3 +1,4 @@
+import os
 """Golden vectors for the loop adapter's three kernels, from the real checkpoint.
 
 Emits, for a fixed seeded input, the fp32 output of:
@@ -11,8 +12,8 @@ import json, struct
 import numpy as np
 
 H, RANK, ALPHA, EPS = 6656, 16, 32.0, 1e-6
-CK = "$HOME/loop-glimmer/train/stageB/ckpt_900.safetensors"
-OUT = "$HOME/.openclaw/workspace/research/blood-inference-engine/prototype/tools/loop_golden.npz"
+CK = os.path.expanduser("~/loop-glimmer/train/stageB/ckpt_900.safetensors")
+OUT = os.path.expanduser("~/.openclaw/workspace/research/blood-inference-engine/prototype/tools/loop_golden.npz")
 
 def load(path):
     with open(path, "rb") as f:

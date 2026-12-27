@@ -709,7 +709,7 @@ test "the resident loop lands where the host loop lands, and costs less" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let five: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
         let one: [u32; 1] = [13796u32]
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
@@ -808,7 +808,7 @@ test "the resident loop lands where the host loop lands, and costs less" {
 test "each resident layer leaves the residual where the host layer left it" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let five: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
@@ -882,7 +882,7 @@ test "each resident layer leaves the residual where the host layer left it" {
 test "each resident core step lands where the host core stream does" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let one: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
@@ -970,7 +970,7 @@ test "measure where a resident token's time goes" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let five: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
         let one: [u32; 1] = [13796u32]
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
@@ -1136,7 +1136,7 @@ test "what the core's adapter launches cost a token" {
 test "every position's logits land where the numpy oracle put them" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let all: [u32; 6] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32]
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
@@ -1430,7 +1430,7 @@ fn lane_vector(lane: u64) -> Vec<f32> {
 
 test "four lanes through one layer match four single-lane layers" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
@@ -2061,7 +2061,7 @@ priv fn parity_resid(r: Res) -> Vec<f32> needs { cuda.Gpu } fails { cuda.Error }
 /// magnitude, and the same at position 11 as at position 0 (`PERFORMANCE.md` 8.5).
 test "four lanes through one layer compute what four single lanes compute" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
@@ -2249,7 +2249,7 @@ test "four lanes through one layer compute what four single lanes compute" {
 
 test "four lanes through the loop predict what four single lanes predict" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
@@ -2389,7 +2389,7 @@ test "four lanes through the loop predict what four single lanes predict" {
 /// describes has room to act, and it asserts both the prediction and the bound on the logit difference.
 test "four lanes predict sixteen tokens on a context each lane wrote" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }

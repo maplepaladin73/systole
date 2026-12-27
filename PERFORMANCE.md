@@ -1,7 +1,7 @@
 # Performance: what a token costs, what was measured, what is next
 
 This file is the measurement record for `systole`. Every number below was produced on the RTX 5090
-in this machine (`host`, 170 multiprocessors, 1.79 TB/s of GDDR7) by a test in `prototype/` or by
+in this machine (`the host`, 170 multiprocessors, 1.79 TB/s of GDDR7) by a test in `prototype/` or by
 the served HTTP path, and every entry names the test or the run that produced it. Numbers without a
 source do not belong in this file.
 
@@ -3283,7 +3283,7 @@ nothing here was read from it.
 ## 10. How to re-run any of this
 
 ```sh
-export PATH=$HOME/.blood/bin:$PATH
+export PATH=~/.blood/bin:$PATH
 export LIBRARY_PATH=/tmp:${LIBRARY_PATH:-}
 export BLOOD_TEST_COHORT=0 BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_TIMEOUT_MS=1800000
 export BLOOD_GLIMMER_DEVICE=1
@@ -3405,7 +3405,7 @@ BI_NPOS=2000 ./attn_bench2 kv_attn_partial_m
 The engine gates:
 
 ```sh
-cd prototype && export PATH=$HOME/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+cd prototype && export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
 export LANG=en_US.UTF-8 LC_COLLATE=en_US.UTF-8 && unset LC_ALL
 export BLOOD_TEST_COHORT=0 BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_TIMEOUT_MS=1800000
 blood test zz_s6_prefill_parity.blood --release --show-output   # 8/8 argmax, worst 0.1306 < 0.28 (8.25)
@@ -3449,7 +3449,7 @@ shipped kernel in `vendor/cuda/shim.c` was never wrong).
 ### The ported engine gates (8.32)
 
 ```sh
-cd prototype && export PATH=$HOME/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+cd prototype && export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
 export LANG=en_US.UTF-8 LC_COLLATE=en_US.UTF-8 && unset LC_ALL
 export BLOOD_TEST_COHORT=0 BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_TIMEOUT_MS=1800000
 blood test zz_s6_prefill_parity.blood --release --show-output   # 8/8, worst 0.1306 (8.32)

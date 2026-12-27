@@ -6,7 +6,7 @@
 engine on the DGX Sparks, adding expert streaming so a model larger than one card's VRAM spans the pair.
 
 Two things follow from "our own model". First, the target is not a GGUF off Hugging Face: it is
-`$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt`, 19.3 GB in basalt's own container.
+`~/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt`, 19.3 GB in basalt's own container.
 Second, the engine has to be validated against *basalt's* numbers on that model, not against llama.cpp
 on a 2B: the 2B seed was the proof that Blood can drive a GPU kernel for kernel; the 30B is the job.
 
@@ -232,7 +232,7 @@ hardcoded ids is a seed, not a release.
 - **2026-12-25 — name: systole.** Phases are diastole (prefill) and systole (decode). Repo renamed from
   `blood-inference-engine`.
 - **2026-12-25 — maintenance window, `basalt` stopped on the owner's word.** 26.3 GB freed, 29.3 GB free,
-  ComfyUI's models unloaded. Restart with `$HOME/maintenance/restart-basalt.sh` on host; the
+  ComfyUI's models unloaded. Restart with `~/maintenance/restart-basalt.sh` on the host; the
   transient unit's definition is saved beside it. **`basalt` is down until that script runs**, and B3
   needs it up again to capture the reference fixture.
 - **2026-12-25 — measurement protocol.** Numbers are comparable only when taken the same way: check the

@@ -19,9 +19,9 @@ import struct
 
 import numpy as np
 
-ENGINE = "$HOME/.openclaw/workspace/research/blood-inference-engine"
+ENGINE = os.path.expanduser("~/.openclaw/workspace/research/blood-inference-engine")
 NPZ = f"{ENGINE}/prototype/tools/loop_golden.npz"
-CK = "$HOME/loop-glimmer/train/stageB/ckpt_900.safetensors"
+CK = os.path.expanduser("~/loop-glimmer/train/stageB/ckpt_900.safetensors")
 OUT = f"{ENGINE}/prototype/tools/golden"
 
 # The checkpoint tensors the three kernels read, named exactly as the checkpoint names them.

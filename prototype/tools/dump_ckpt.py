@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import os
 """Writes the loop checkpoint as raw f32 files plus a manifest, in the shape `golden_open` already reads.
 
 `tools/dump_golden.py` wrote nine vectors for the kernel tests; this writes all 494 checkpoint tensors so the
@@ -8,8 +9,8 @@ manifest is plain JSON with one array per line, which is what lets Blood scan it
 import json, os, struct, sys
 import numpy as np
 
-SRC = "$HOME/loop-glimmer/train/stageB/ckpt_900.safetensors"
-OUT = "$HOME/.openclaw/workspace/research/blood-inference-engine/prototype/tools/loop_ckpt"
+SRC = os.path.expanduser("~/loop-glimmer/train/stageB/ckpt_900.safetensors")
+OUT = os.path.expanduser("~/.openclaw/workspace/research/blood-inference-engine/prototype/tools/loop_ckpt")
 
 def load(path):
     with open(path, "rb") as f:

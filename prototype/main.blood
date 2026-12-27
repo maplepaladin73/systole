@@ -153,7 +153,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fa
         return
     }
 
-    let path = "$HOME/models/lfm3-omni/LFM3-Omni-2B-Q8_0.gguf"
+    let path = "LFM3-Omni-2B-Q8_0.gguf"
     std.sys.Stdio.write_out("Reading GGUF file: ${path}\n")?
 
     let data = std.sys.Fs.read(path)?
