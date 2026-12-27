@@ -16,6 +16,11 @@ namespace glimmer
 pub struct Res {
     /// The residual stream, which is the only thing carried between layers.
     pub resid: cuda.Buffer
+    /// The anchor snapshot the workspace entry reads: the residual as it entered the core,
+    /// copied device-side when the loop runs on the card (8.51).
+    pub snap_a: cuda.Buffer
+    /// The `mprev` snapshot the entry and the mixers read: the residual as pass 0 left it.
+    pub snap_m: cuda.Buffer
     /// The normed input to whichever projection is next.
     pub normed: cuda.Buffer
     pub m: cuda.Buffer
@@ -52,8 +57,10 @@ pub struct Res {
 }
 
 pub fn res_new() -> Res needs { cuda.Gpu } fails { cuda.Error } {
-    Res {
-        resid: cuda.Gpu.alloc(EMBED * 4u64)?,
+            Res {
+            snap_a: cuda.Gpu.alloc(EMBED * 4u64)?,
+            snap_m: cuda.Gpu.alloc(EMBED * 4u64)?,
+resid: cuda.Gpu.alloc(EMBED * 4u64)?,
         normed: cuda.Gpu.alloc(EMBED * 4u64)?,
         m: cuda.Gpu.alloc(EMBED * 4u64)?,
         post: cuda.Gpu.alloc(EMBED * 4u64)?,
@@ -1662,34 +1669,63 @@ pub fn forward_looped_res4(
         // pass 0, stopping at the coda, keeping the two streams pass 1 needs
         for l in 0..CORE_END {
             if l == CORE_START {
-                cuda.Gpu.download_at(mut anchor0.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
-                cuda.Gpu.download_at(mut anchor1.view_of_mut(), 0u64, r1.resid, 0u64, EMBED)?
-                cuda.Gpu.download_at(mut anchor2.view_of_mut(), 0u64, r2.resid, 0u64, EMBED)?
-                cuda.Gpu.download_at(mut anchor3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
+                if lctx.card {
+                    // Device-side snapshots, stream-ordered with the layers around them: no
+                    // host round trip stands between the pass and the entry that reads this.
+                    cuda.Gpu.copy(r0.snap_a, r0.resid, EMBED * 4u64)?
+                    cuda.Gpu.copy(r1.snap_a, r1.resid, EMBED * 4u64)?
+                    cuda.Gpu.copy(r2.snap_a, r2.resid, EMBED * 4u64)?
+                    cuda.Gpu.copy(r3.snap_a, r3.resid, EMBED * 4u64)?
+                } else {
+                    cuda.Gpu.download_at(mut anchor0.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
+                    cuda.Gpu.download_at(mut anchor1.view_of_mut(), 0u64, r1.resid, 0u64, EMBED)?
+                    cuda.Gpu.download_at(mut anchor2.view_of_mut(), 0u64, r2.resid, 0u64, EMBED)?
+                    cuda.Gpu.download_at(mut anchor3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
+                }
             }
             layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, kv0, kv0, kv0,
                 kv0, w, 0u64, false)?
         }
-        cuda.Gpu.download_at(mut mprev0.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
-        cuda.Gpu.download_at(mut mprev1.view_of_mut(), 0u64, r1.resid, 0u64, EMBED)?
-        cuda.Gpu.download_at(mut mprev2.view_of_mut(), 0u64, r2.resid, 0u64, EMBED)?
-        cuda.Gpu.download_at(mut mprev3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
+        if lctx.card {
+            cuda.Gpu.copy(r0.snap_m, r0.resid, EMBED * 4u64)?
+            cuda.Gpu.copy(r1.snap_m, r1.resid, EMBED * 4u64)?
+            cuda.Gpu.copy(r2.snap_m, r2.resid, EMBED * 4u64)?
+            cuda.Gpu.copy(r3.snap_m, r3.resid, EMBED * 4u64)?
+        } else {
+            cuda.Gpu.download_at(mut mprev0.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
+            cuda.Gpu.download_at(mut mprev1.view_of_mut(), 0u64, r1.resid, 0u64, EMBED)?
+            cuda.Gpu.download_at(mut mprev2.view_of_mut(), 0u64, r2.resid, 0u64, EMBED)?
+            cuda.Gpu.download_at(mut mprev3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
+        }
         if record {
             cuda.Gpu.sync()?
             phases.push((std.sys.Clock.now() - t_pass0).to_f32() / 1.0e6f32)
         }
 
         let t_entry = std.sys.Clock.now()
-        // the entry, a lane at a time: it is 6656 floats of host arithmetic a lane, and it is the same
-        // code the one-lane path runs, so what the four lanes see is the arithmetic that path sees
-        let entered0 = loop_entry(anchor0.view_of(), mprev0.view_of(), w.entry, lctx, w.amp)?
-        let entered1 = loop_entry(anchor1.view_of(), mprev1.view_of(), w.entry, lctx, w.amp)?
-        let entered2 = loop_entry(anchor2.view_of(), mprev2.view_of(), w.entry, lctx, w.amp)?
-        let entered3 = loop_entry(anchor3.view_of(), mprev3.view_of(), w.entry, lctx, w.amp)?
-        cuda.Gpu.upload(r0.resid, entered0.view_of())?
-        cuda.Gpu.upload(r1.resid, entered1.view_of())?
-        cuda.Gpu.upload(r2.resid, entered2.view_of())?
-        cuda.Gpu.upload(r3.resid, entered3.view_of())?
+        if lctx.card {
+            // The entry on the card (8.51): one launch for the four lanes, the weights
+            // resident since load, and no host round trip anywhere in the adapter.
+            cuda.Gpu.loop_entry_l4(r0.resid, r1.resid, r2.resid, r3.resid,
+                r0.snap_a, r1.snap_a, r2.snap_a, r3.snap_a,
+                r0.snap_m, r1.snap_m, r2.snap_m, r3.snap_m,
+                w.entry.norm_s_dev, w.entry.norm_a_dev,
+                w.entry.entry_a_dev, w.entry.entry_b_dev,
+                w.entry.gs_base_dev, w.entry.gs_pass_dev, w.entry.gs_rem_dev,
+                w.entry.gm_base_dev, w.entry.gm_pass_dev, w.entry.gm_rem_dev,
+                EMBED, w.entry.rank, w.amp, LOOP_EPS)?
+        } else {
+            // the entry, a lane at a time: it is 6656 floats of host arithmetic a lane, and it is the same
+            // code the one-lane path runs, so what the four lanes see is the arithmetic that path sees
+            let entered0 = loop_entry(anchor0.view_of(), mprev0.view_of(), w.entry, lctx, w.amp)?
+            let entered1 = loop_entry(anchor1.view_of(), mprev1.view_of(), w.entry, lctx, w.amp)?
+            let entered2 = loop_entry(anchor2.view_of(), mprev2.view_of(), w.entry, lctx, w.amp)?
+            let entered3 = loop_entry(anchor3.view_of(), mprev3.view_of(), w.entry, lctx, w.amp)?
+            cuda.Gpu.upload(r0.resid, entered0.view_of())?
+            cuda.Gpu.upload(r1.resid, entered1.view_of())?
+            cuda.Gpu.upload(r2.resid, entered2.view_of())?
+            cuda.Gpu.upload(r3.resid, entered3.view_of())?
+        }
         if record {
             cuda.Gpu.sync()?
             phases.push((std.sys.Clock.now() - t_entry).to_f32() / 1.0e6f32)
@@ -1701,19 +1737,31 @@ pub fn forward_looped_res4(
             let l = CORE_START + i
             for mi in 0..4u64 {
                 if MIXER_STEPS[mi] == i && w.mixers.len() > mi {
-                    let mw = w.mixers[mi].clone()
-                    cuda.Gpu.download_at(mut held0.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
-                    cuda.Gpu.download_at(mut held1.view_of_mut(), 0u64, r1.resid, 0u64, EMBED)?
-                    cuda.Gpu.download_at(mut held2.view_of_mut(), 0u64, r2.resid, 0u64, EMBED)?
-                    cuda.Gpu.download_at(mut held3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
-                    let mixed0 = loop_mixer(held0.view_of(), mprev0.view_of(), mw, lctx, w.amp)?
-                    let mixed1 = loop_mixer(held1.view_of(), mprev1.view_of(), mw, lctx, w.amp)?
-                    let mixed2 = loop_mixer(held2.view_of(), mprev2.view_of(), mw, lctx, w.amp)?
-                    let mixed3 = loop_mixer(held3.view_of(), mprev3.view_of(), mw, lctx, w.amp)?
-                    cuda.Gpu.upload(r0.resid, mixed0.view_of())?
-                    cuda.Gpu.upload(r1.resid, mixed1.view_of())?
-                    cuda.Gpu.upload(r2.resid, mixed2.view_of())?
-                    cuda.Gpu.upload(r3.resid, mixed3.view_of())?
+                    if lctx.card {
+                        // The mixer on the card (8.51): one launch, the four lanes' residuals
+                        // updated in place against the resident `mprev` snapshots.
+                        let mw = w.mixers[mi].clone()
+                        cuda.Gpu.loop_mixer_l4(r0.resid, r1.resid, r2.resid, r3.resid,
+                            r0.snap_m, r1.snap_m, r2.snap_m, r3.snap_m,
+                            mw.norm_dev, mw.mix_a_dev, mw.mix_b_dev,
+                            mw.gamma_dev, mw.gamma_pass_dev, mw.gamma_rem_dev,
+                            mw.dk_dev, mw.dk_pass_dev, mw.dk_rem_dev,
+                            EMBED, mw.rank, w.amp, LOOP_EPS)?
+                    } else {
+                        let mw = w.mixers[mi].clone()
+                        cuda.Gpu.download_at(mut held0.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
+                        cuda.Gpu.download_at(mut held1.view_of_mut(), 0u64, r1.resid, 0u64, EMBED)?
+                        cuda.Gpu.download_at(mut held2.view_of_mut(), 0u64, r2.resid, 0u64, EMBED)?
+                        cuda.Gpu.download_at(mut held3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
+                        let mixed0 = loop_mixer(held0.view_of(), mprev0.view_of(), mw, lctx, w.amp)?
+                        let mixed1 = loop_mixer(held1.view_of(), mprev1.view_of(), mw, lctx, w.amp)?
+                        let mixed2 = loop_mixer(held2.view_of(), mprev2.view_of(), mw, lctx, w.amp)?
+                        let mixed3 = loop_mixer(held3.view_of(), mprev3.view_of(), mw, lctx, w.amp)?
+                        cuda.Gpu.upload(r0.resid, mixed0.view_of())?
+                        cuda.Gpu.upload(r1.resid, mixed1.view_of())?
+                        cuda.Gpu.upload(r2.resid, mixed2.view_of())?
+                        cuda.Gpu.upload(r3.resid, mixed3.view_of())?
+                    }
                 }
             }
             layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, kv1, kv1, kv1,

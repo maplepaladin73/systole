@@ -86,21 +86,37 @@ pub fn loop_run_load(
     let e = "workspace_entry."
     let entry_a = golden_f32(g, "${e}entry_a", LOOP_ENTRY_RANK, 2u64 * h)?
     let entry_b = golden_f32(g, "${e}entry_b", h, LOOP_ENTRY_RANK)?
+    let norm_s = golden_flat(g, "${e}norm_s.weight", h)?
+    let norm_a = golden_flat(g, "${e}norm_a.weight", h)?
+    let gs_base = golden_flat(g, "${e}g_state_base", h)?
+    let gs_pass = golden_flat(g, "${e}g_state_pass", h)?
+    let gs_rem = golden_flat(g, "${e}g_state_rem", h)?
+    let gm_base = golden_flat(g, "${e}g_mix_base", h)?
+    let gm_pass = golden_flat(g, "${e}g_mix_pass", h)?
+    let gm_rem = golden_flat(g, "${e}g_mix_rem", h)?
     let entry = EntryW {
         h: h,
         rank: LOOP_ENTRY_RANK,
-        norm_s: golden_flat(g, "${e}norm_s.weight", h)?,
-        norm_a: golden_flat(g, "${e}norm_a.weight", h)?,
+        norm_s_dev: upload_matrix(norm_s.view_of(), dev.card)?,
+        norm_s: norm_s,
+        norm_a_dev: upload_matrix(norm_a.view_of(), dev.card)?,
+        norm_a: norm_a,
         entry_a_dev: upload_matrix(entry_a.view_of(), dev.card)?,
         entry_b_dev: upload_matrix(entry_b.view_of(), dev.card)?,
         entry_a: entry_a,
         entry_b: entry_b,
-        g_state_base: golden_flat(g, "${e}g_state_base", h)?,
-        g_state_pass: golden_flat(g, "${e}g_state_pass", h)?,
-        g_state_rem: golden_flat(g, "${e}g_state_rem", h)?,
-        g_mix_base: golden_flat(g, "${e}g_mix_base", h)?,
-        g_mix_pass: golden_flat(g, "${e}g_mix_pass", h)?,
-        g_mix_rem: golden_flat(g, "${e}g_mix_rem", h)?,
+        gs_base_dev: upload_matrix(gs_base.view_of(), dev.card)?,
+        g_state_base: gs_base,
+        gs_pass_dev: upload_matrix(gs_pass.view_of(), dev.card)?,
+        g_state_pass: gs_pass,
+        gs_rem_dev: upload_matrix(gs_rem.view_of(), dev.card)?,
+        g_state_rem: gs_rem,
+        gm_base_dev: upload_matrix(gm_base.view_of(), dev.card)?,
+        g_mix_base: gm_base,
+        gm_pass_dev: upload_matrix(gm_pass.view_of(), dev.card)?,
+        g_mix_pass: gm_pass,
+        gm_rem_dev: upload_matrix(gm_rem.view_of(), dev.card)?,
+        g_mix_rem: gm_rem,
     }
 
     let mixers: Vec<MixW> = Vec.with_capacity(4u64)
@@ -109,20 +125,34 @@ pub fn loop_run_load(
         let m = "core_steps.${step}.mixer."
         let mix_a = golden_f32(g, "${m}mix_a", LOOP_ENTRY_RANK, h)?
         let mix_b = golden_f32(g, "${m}mix_b", h, LOOP_ENTRY_RANK)?
+        let mnorm = golden_flat(g, "${m}norm.weight", h)?
+        let mgamma = golden_flat(g, "${m}gamma", h)?
+        let mgamma_p = golden_flat(g, "${m}gamma_pass", h)?
+        let mgamma_r = golden_flat(g, "${m}gamma_rem", h)?
+        let mdk = golden_flat(g, "${m}delta_kappa", h)?
+        let mdk_p = golden_flat(g, "${m}dkappa_pass", h)?
+        let mdk_r = golden_flat(g, "${m}dkappa_rem", h)?
         let w = MixW {
             h: h,
             rank: LOOP_ENTRY_RANK,
-            norm: golden_flat(g, "${m}norm.weight", h)?,
+            norm_dev: upload_matrix(mnorm.view_of(), dev.card)?,
+            norm: mnorm,
             mix_a_dev: upload_matrix(mix_a.view_of(), dev.card)?,
             mix_b_dev: upload_matrix(mix_b.view_of(), dev.card)?,
             mix_a: mix_a,
             mix_b: mix_b,
-            gamma: golden_flat(g, "${m}gamma", h)?,
-            gamma_pass: golden_flat(g, "${m}gamma_pass", h)?,
-            gamma_rem: golden_flat(g, "${m}gamma_rem", h)?,
-            delta_kappa: golden_flat(g, "${m}delta_kappa", h)?,
-            dkappa_pass: golden_flat(g, "${m}dkappa_pass", h)?,
-            dkappa_rem: golden_flat(g, "${m}dkappa_rem", h)?,
+            gamma_dev: upload_matrix(mgamma.view_of(), dev.card)?,
+            gamma: mgamma,
+            gamma_pass_dev: upload_matrix(mgamma_p.view_of(), dev.card)?,
+            gamma_pass: mgamma_p,
+            gamma_rem_dev: upload_matrix(mgamma_r.view_of(), dev.card)?,
+            gamma_rem: mgamma_r,
+            dk_dev: upload_matrix(mdk.view_of(), dev.card)?,
+            delta_kappa: mdk,
+            dk_pass_dev: upload_matrix(mdk_p.view_of(), dev.card)?,
+            dkappa_pass: mdk_p,
+            dk_rem_dev: upload_matrix(mdk_r.view_of(), dev.card)?,
+            dkappa_rem: mdk_r,
         }
         mixers.push(move w)
     }
@@ -181,6 +211,15 @@ pub fn run_zeroed(
         g_mix_base: zeros_h.clone(),
         g_mix_pass: zeros_h.clone(),
         g_mix_rem: zeros_h.clone(),
+        // The card reads its own copies, so zeroing the host vectors is not enough: the
+        // device gate buffers must be zeroed too, or the four-lane path would keep the real
+        // gates and the zeroed-adapter test would prove nothing.
+        gs_base_dev: upload_matrix(zeros_h.view_of(), dev.card)?,
+        gs_pass_dev: upload_matrix(zeros_h.view_of(), dev.card)?,
+        gs_rem_dev: upload_matrix(zeros_h.view_of(), dev.card)?,
+        gm_base_dev: upload_matrix(zeros_h.view_of(), dev.card)?,
+        gm_pass_dev: upload_matrix(zeros_h.view_of(), dev.card)?,
+        gm_rem_dev: upload_matrix(zeros_h.view_of(), dev.card)?,
         ..w.entry
     }
     let mixers: Vec<MixW> = Vec.with_capacity(w.mixers.len())
@@ -193,6 +232,12 @@ pub fn run_zeroed(
             delta_kappa: zeros_h.clone(),
             dkappa_pass: zeros_h.clone(),
             dkappa_rem: zeros_h.clone(),
+            gamma_dev: upload_matrix(zeros_h.view_of(), dev.card)?,
+            gamma_pass_dev: upload_matrix(zeros_h.view_of(), dev.card)?,
+            gamma_rem_dev: upload_matrix(zeros_h.view_of(), dev.card)?,
+            dk_dev: upload_matrix(zeros_h.view_of(), dev.card)?,
+            dk_pass_dev: upload_matrix(zeros_h.view_of(), dev.card)?,
+            dk_rem_dev: upload_matrix(zeros_h.view_of(), dev.card)?,
             ..m
         })
     }

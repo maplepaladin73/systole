@@ -2828,6 +2828,42 @@ Provenance: the instrument and its findings are ours. The fusion and capture pat
 technique-level from the engines already credited (vLLM, SGLang, Apache-2.0; PERFORMANCE.md
 section 4 / the near-peer study); nothing read from any source. Evidence:
 `fourlane-s4-forward-evidence/step-decomp/` (the instrumented step log, the gate run).
+### 8.51 The loop adapter leaves the host: entry and mixers as card kernels
+
+Arc A of 8.50's list: the loop entry and the four cross-pass mixers a pass ran on the
+host -- each a blocking device-to-host read, host arithmetic, and an upload -- are now
+two card kernels, `loop_entry_l4` and `loop_mixer_l4`, one block a lane, the weights
+resident since load. The snapshots they read (the anchor before the core, `mprev` at the
+end of pass 0) are device-to-device copies on the kernel stream (`bi_copy`), so the whole
+68-call body now runs without one host round trip: the prerequisite the capture arc (C)
+names, and nine sync points gone.
+
+Measured at the 262K four-lane operating point: step **47.0 -> 45.7 ms (87.7 tok/s
+aggregate)**, entry phase 0.41 -> 0.14 ms, core phase 14.28 -> 13.02 ms, launches 2294 ->
+2299 (the copies add twelve; the adapters drop their GEMM round trips). The honest
+accounting against 8.50's estimate: the nine sync points cost ~1.3 ms, not the better
+part of ten -- most of their drain/refill ramp was hiding under queued work already, and
+the remaining ~9 ms of the 8.50 gap lives in per-launch gaps across the windowed-heavy
+sections, which is arc B's (fusion) and arc C's (capture) territory. What A bought
+beyond the 1.3 ms is structural: the loop body is a pure kernel DAG now.
+
+Parity. `zz_s7l_loop_dev.blood` pins both kernels against the host twins on the
+checkpoint's own weights, four lanes one launch: worst 1.2e-07, one ulp at stream scale
+(bound 1e-05). The pin caught nothing less than the arc's own central bug, twice removed:
+the first gate run failed with ten-logit drift, and the cause was the entry's combine
+using the residual (which holds `mprev` at entry time) as its base instead of the anchor
+snapshot -- the parity fixture had uploaded the anchor into both, so r == a hid it. The
+fixture now uploads distinct values, so a base-vs-stream mistake cannot hide behind equal
+inputs again. After the fix: the sixteen-token resident comparison holds argmax 16/16 at
+worst 0.25 logits (bound 0.5), the lane engine agrees 9 of 10 picks with the one
+divergence inside the test's own 0.28 batch-noise rule, and all 37 gate cases pass,
+including s9 3/3 and serve4 20/20.
+
+Provenance: the kernels are the host adapters' own arithmetic (glimmer_loop.blood,
+ours); the fusion-into-one-launch pattern is the same technique-level borrowing the
+engine already credits (vLLM/SGLang epilogue fusion, Apache-2.0; PERFORMANCE.md 4).
+Evidence: `fourlane-s4-forward-evidence/loop-dev/` (the parity log, the gate run, the
+step log).
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,

@@ -68,6 +68,7 @@ _Static_assert(sizeof(bi_size_t) == 8, "bi_size_t must be a 64-bit unsigned long
 _Static_assert(sizeof(int) == 4, "cudaError_t/cublasStatus_t are 4-byte enums");
 
 #define BI_MEMCPY_H2D 1
+#define BI_MEMCPY_D2D 3
 #define BI_MEMCPY_D2H 2
 #define BI_OP_N 0
 
@@ -2957,6 +2958,8 @@ static void * g_kernel_kv_partial_m = 0;
 static void * g_kernel_kv_combine = 0;
 static void * g_kernel_kv_partial_l4 = 0;
 static void * g_kernel_kv_partial_m4 = 0;
+static void * g_kernel_loop_mixer_l4 = 0;
+static void * g_kernel_loop_entry_l4 = 0;
 static void * g_kernel_kv_combine_l4 = 0;
 static void * g_kernel_gemv_nv4_l4 = 0;
 static void * g_kernel_gemv_nv4_k4m = 0;
@@ -3806,6 +3809,197 @@ static const char * BI_KV_M4_SRC =
     "}\n"
     ;
 
+static const char * BI_LOOP_SRC =
+    "__device__ __forceinline__ float loop_block_sum(float v, float * red, int tid, int nt) {\n"
+    "  __syncthreads();\n"
+    "  for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);\n"
+    "  if ((tid & 31) == 0) red[tid >> 5] = v;\n"
+    "  __syncthreads();\n"
+    "  float t = 0.0f;\n"
+    "  for (int k = 0; k < (nt >> 5); ++k) t += red[k];\n"
+    "  __syncthreads();\n"
+    "  return t;\n"
+    "}\n"
+    "\n"
+    "\n"
+    "// The loop adapter's mixer and entry on the card, four lanes one launch (8.51). The host\n"
+    "// versions (glimmer_loop.blood's loop_mixer / loop_entry) are the pinned reference; these\n"
+    "// kernels are the same arithmetic fused so the decode step stops paying a device-to-host\n"
+    "// round trip and a host combine at each of the nine sites (the entry and the eight\n"
+    "// mixers). One block a lane, 512 threads; every reduction is a block reduction; ns, na\n"
+    "// and u are formed on the fly from their inputs rather than staged, so the block needs\n"
+    "// no large shared: just the rank-wide mid table and the reduction scratch.\n"
+    "extern \"C\" __global__ __launch_bounds__(512) void loop_mixer_l4(\n"
+    "    float * __restrict__ r0, float * __restrict__ r1,\n"
+    "    float * __restrict__ r2, float * __restrict__ r3,\n"
+    "    const float * __restrict__ m0, const float * __restrict__ m1,\n"
+    "    const float * __restrict__ m2, const float * __restrict__ m3,\n"
+    "    const float * __restrict__ norm,\n"
+    "    const float * __restrict__ mix_a, const float * __restrict__ mix_b,\n"
+    "    const float * __restrict__ gamma, const float * __restrict__ gamma_p,\n"
+    "    const float * __restrict__ gamma_r,\n"
+    "    const float * __restrict__ dkap, const float * __restrict__ dkap_p,\n"
+    "    const float * __restrict__ dkap_r,\n"
+    "    long long h, long long rank, float amp, float eps) {\n"
+    "  const int lane = blockIdx.x;\n"
+    "  float * r = (lane == 0) ? r0 : (lane == 1) ? r1 : (lane == 2) ? r2 : r3;\n"
+    "  const float * m = (lane == 0) ? m0 : (lane == 1) ? m1 : (lane == 2) ? m2 : m3;\n"
+    "  const int tid = threadIdx.x;\n"
+    "  const int nt = (int) blockDim.x;\n"
+    "  __shared__ float sh_mid[32];\n"
+    "  __shared__ float sh_red[32];\n"
+    "  __shared__ float sh_part[512];\n"
+    "\n"
+    "  // block sum: every thread leaves with the total\n"
+    "\n"
+    "  // ---- rms(M), rms(R): the two norms the mixer needs first ----\n"
+    "  float sm = 0.0f;\n"
+    "  for (long long i = tid; i < h; i += nt) sm += m[i] * m[i];\n"
+    "  sm = loop_block_sum(sm, sh_red, tid, nt);\n"
+    "  const float inv_m = 1.0f / sqrtf(sm / (float) h + eps);\n"
+    "  float sr = 0.0f;\n"
+    "  for (long long i = tid; i < h; i += nt) sr += r[i] * r[i];\n"
+    "  sr = loop_block_sum(sr, sh_red, tid, nt);\n"
+    "  const float rms_r = sqrtf(sr / (float) h + eps);\n"
+    "\n"
+    "  // ---- mid = mix_a . u with u = M * norm / rms(M) formed on the fly ----\n"
+    "  const int row = tid >> 4;          // rank row, 16 threads a row (rank <= 32)\n"
+    "  const int sub = tid & 15;\n"
+    "  if (row < rank) {\n"
+    "    float acc = 0.0f;\n"
+    "    for (long long i = sub; i < h; i += 16) acc += mix_a[row * h + i] * (m[i] * norm[i] * inv_m);\n"
+    "    sh_part[tid] = acc;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  if (tid < rank) {\n"
+    "    float acc = 0.0f;\n"
+    "    for (int k = 0; k < 16; ++k) acc += sh_part[tid * 16 + k];\n"
+    "    sh_mid[tid] = acc;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "\n"
+    "  // ---- delta and its squares, in registers: 13 elements a thread at h = 6656 ----\n"
+    "  float dreg[16];\n"
+    "  int dn = 0;\n"
+    "  float sd = 0.0f;\n"
+    "  for (long long i = tid; i < h; i += nt) {\n"
+    "    float acc = 0.0f;\n"
+    "    const float * brow = mix_b + i * rank;\n"
+    "    for (long long j = 0; j < rank; ++j) acc += brow[j] * sh_mid[j];\n"
+    "    dreg[dn++] = acc;\n"
+    "    sd += acc * acc;\n"
+    "  }\n"
+    "  sd = loop_block_sum(sd, sh_red, tid, nt);\n"
+    "  const float rms_d = sqrtf(sd / (float) h + eps);\n"
+    "  const float scale = rms_r / rms_d;\n"
+    "\n"
+    "  // ---- the combine, in place on R: R' = R + dk*R + g*(delta*scale) ----\n"
+    "  for (long long i = tid, k = 0; i < h; i += nt, ++k) {\n"
+    "    const float g = tanhf(amp * (gamma[i] + gamma_p[i] + gamma_r[i]));\n"
+    "    const float dk = tanhf(amp * (dkap[i] + dkap_p[i] + dkap_r[i]));\n"
+    "    const float d = dreg[k] * scale;\n"
+    "    r[i] = r[i] + dk * r[i] + g * d;\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// The workspace entry: R = A + gs * (s_hat - A) + gm * d, with s_hat the normed previous\n"
+    "// stream rescaled to the anchor's rms and d the entry delta rescaled to it. ns and na are\n"
+    "// formed on the fly inside the matvec and the combine, so nothing wide is ever staged.\n"
+    "extern \"C\" __global__ __launch_bounds__(512) void loop_entry_l4(\n"
+    "    float * __restrict__ r0, float * __restrict__ r1,\n"
+    "    float * __restrict__ r2, float * __restrict__ r3,\n"
+    "    const float * __restrict__ a0, const float * __restrict__ a1,\n"
+    "    const float * __restrict__ a2, const float * __restrict__ a3,\n"
+    "    const float * __restrict__ m0, const float * __restrict__ m1,\n"
+    "    const float * __restrict__ m2, const float * __restrict__ m3,\n"
+    "    const float * __restrict__ norm_s, const float * __restrict__ norm_a,\n"
+    "    const float * __restrict__ entry_a, const float * __restrict__ entry_b,\n"
+    "    const float * __restrict__ gs_b, const float * __restrict__ gs_p,\n"
+    "    const float * __restrict__ gs_r,\n"
+    "    const float * __restrict__ gm_b, const float * __restrict__ gm_p,\n"
+    "    const float * __restrict__ gm_r,\n"
+    "    long long h, long long rank, float amp, float eps) {\n"
+    "  const int lane = blockIdx.x;\n"
+    "  float * r = (lane == 0) ? r0 : (lane == 1) ? r1 : (lane == 2) ? r2 : r3;\n"
+    "  const float * a = (lane == 0) ? a0 : (lane == 1) ? a1 : (lane == 2) ? a2 : a3;\n"
+    "  const float * m = (lane == 0) ? m0 : (lane == 1) ? m1 : (lane == 2) ? m2 : m3;\n"
+    "  const int tid = threadIdx.x;\n"
+    "  const int nt = (int) blockDim.x;\n"
+    "  __shared__ float sh_mid[32];\n"
+    "  __shared__ float sh_red[32];\n"
+    "  __shared__ float sh_part[512];\n"
+    "\n"
+    "\n"
+    "  // ---- rms(A) once (the rescale numerator and na's denominator), rms(M) for ns ----\n"
+    "  float sa = 0.0f;\n"
+    "  for (long long i = tid; i < h; i += nt) sa += a[i] * a[i];\n"
+    "  sa = loop_block_sum(sa, sh_red, tid, nt);\n"
+    "  const float rms_a = sqrtf(sa / (float) h + eps);\n"
+    "  const float inv_a = 1.0f / rms_a;\n"
+    "  float sm2 = 0.0f;\n"
+    "  for (long long i = tid; i < h; i += nt) sm2 += m[i] * m[i];\n"
+    "  sm2 = loop_block_sum(sm2, sh_red, tid, nt);\n"
+    "  const float inv_m = 1.0f / sqrtf(sm2 / (float) h + eps);\n"
+    "\n"
+    "  // ---- mid = entry_a . [ns ; na], both halves formed on the fly ----\n"
+    "  const int row = tid >> 4;\n"
+    "  const int sub = tid & 15;\n"
+    "  if (row < rank) {\n"
+    "    const float * wa = entry_a + (long long) row * (2 * h);\n"
+    "    float acc = 0.0f;\n"
+    "    for (long long i = sub; i < h; i += 16) {\n"
+    "      const float ns = m[i] * norm_s[i] * inv_m;\n"
+    "      acc += wa[i] * ns;\n"
+    "    }\n"
+    "    for (long long i = sub; i < h; i += 16) {\n"
+    "      const float na = a[i] * norm_a[i] * inv_a;\n"
+    "      acc += wa[h + i] * na;\n"
+    "    }\n"
+    "    sh_part[tid] = acc;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  if (tid < rank) {\n"
+    "    float acc = 0.0f;\n"
+    "    for (int k = 0; k < 16; ++k) acc += sh_part[tid * 16 + k];\n"
+    "    sh_mid[tid] = acc;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "\n"
+    "  // ---- delta in registers, and rms(ns) for the s_hat rescale ----\n"
+    "  float dreg[16];\n"
+    "  int dn = 0;\n"
+    "  float sd = 0.0f;\n"
+    "  float sns = 0.0f;\n"
+    "  for (long long i = tid; i < h; i += nt) {\n"
+    "    float acc = 0.0f;\n"
+    "    const float * brow = entry_b + i * rank;\n"
+    "    for (long long j = 0; j < rank; ++j) acc += brow[j] * sh_mid[j];\n"
+    "    dreg[dn++] = acc;\n"
+    "    sd += acc * acc;\n"
+    "    const float ns = m[i] * norm_s[i] * inv_m;\n"
+    "    sns += ns * ns;\n"
+    "  }\n"
+    "  sd = loop_block_sum(sd, sh_red, tid, nt);\n"
+    "  const float rms_d = sqrtf(sd / (float) h + eps);\n"
+    "  sns = loop_block_sum(sns, sh_red, tid, nt);\n"
+    "  const float rms_ns = sqrtf(sns / (float) h + eps);\n"
+    "  const float s_scale = rms_a / rms_ns;\n"
+    "  const float d_scale = rms_a / rms_d;\n"
+    "\n"
+    "  // ---- the entry combine: the base is the ANCHOR, not R ----\n"
+    "  // R (the residual) holds the previous pass's leaving stream at entry time; the anchor\n"
+    "  // is the separate snapshot in A. The entered stream overwrites R element by element,\n"
+    "  // and every element reads only its own A slot, so the in-place write is safe.\n"
+    "  for (long long i = tid, k = 0; i < h; i += nt, ++k) {\n"
+    "    const float gs = tanhf(amp * (gs_b[i] + gs_p[i] + gs_r[i]));\n"
+    "    const float gm = tanhf(amp * (gm_b[i] + gm_p[i] + gm_r[i]));\n"
+    "    const float s_hat = (m[i] * norm_s[i] * inv_m) * s_scale;\n"
+    "    const float d = dreg[k] * d_scale;\n"
+    "    r[i] = a[i] + gs * (s_hat - a[i]) + gm * d;\n"
+    "  }\n"
+    "}\n"
+    ;
+
 // Compiles and loads the kernel once. Returns 0 or a negative code; a failed attempt is remembered
 // so a broken toolkit does not retry on every matvec.
 static const char * BI_WGEMM_SRC =
@@ -4467,8 +4661,8 @@ static int32_t bi_kernels_init(void) {
     // One translation unit from two sources: the kernels above and the four-lane attention
     // pair, which needs KVC_DIM and the other defines.
     const char * const bi_src_parts[] = {BI_KERNEL_SRC, BI_KV_L4_SRC, BI_KV_F_SRC,
-                                         BI_KV_M_SRC, BI_KV_M4_SRC, BI_WGEMM_SRC,
-                                         BI_TMA_SRC, 0};
+                                         BI_KV_M_SRC, BI_KV_M4_SRC, BI_LOOP_SRC,
+                                         BI_WGEMM_SRC, BI_TMA_SRC, 0};
     size_t src_len = 1;
     for (int i = 0; bi_src_parts[i] != 0; ++i) {
         src_len += strlen(bi_src_parts[i]);
@@ -4576,6 +4770,8 @@ static int32_t bi_kernels_init(void) {
     void * fn_kv_combine = 0;
     void * fn_kv_partial_l4 = 0;
     void * fn_kv_partial_m4 = 0;
+    void * fn_loop_mixer_l4 = 0;
+    void * fn_loop_entry_l4 = 0;
     void * fn_kv_combine_l4 = 0;
     void * fn_gemv_nv4_l4 = 0;
     void * fn_gemv_nv4_k4m = 0;
@@ -4625,6 +4821,8 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_kv_combine, mod, "kv_attn_combine") != 0
         || cu_fn(&fn_kv_partial_l4, mod, "kv_attn_partial_l4") != 0
         || cu_fn(&fn_kv_partial_m4, mod, "kv_attn_partial_m4") != 0
+        || cu_fn(&fn_loop_mixer_l4, mod, "loop_mixer_l4") != 0
+        || cu_fn(&fn_loop_entry_l4, mod, "loop_entry_l4") != 0
         || cu_fn(&fn_kv_combine_l4, mod, "kv_attn_combine_l4") != 0
         || cu_fn(&fn_gemv_nv4_l4, mod, "gemv_nvfp4_l4") != 0
         || cu_fn(&fn_gemv_nv4_k4m, mod, "gemv_nvfp4_k4m") != 0
@@ -4676,6 +4874,8 @@ static int32_t bi_kernels_init(void) {
     g_kernel_kv_combine = fn_kv_combine;
     g_kernel_kv_partial_l4 = fn_kv_partial_l4;
     g_kernel_kv_partial_m4 = fn_kv_partial_m4;
+    g_kernel_loop_mixer_l4 = fn_loop_mixer_l4;
+    g_kernel_loop_entry_l4 = fn_loop_entry_l4;
     g_kernel_kv_combine_l4 = fn_kv_combine_l4;
     g_kernel_gemv_nv4_l4 = fn_gemv_nv4_l4;
     g_kernel_gemv_nv4_k4m = fn_gemv_nv4_k4m;
@@ -6023,6 +6223,194 @@ int32_t bi_kv_attn_m4(int64_t cells0, int64_t cells1, int64_t cells2, int64_t ce
         return BI_ERR_KERNEL_LAUNCH;
     }
     return 0;
+}
+
+
+// The mixer on the card, four lanes one launch (8.51). `r{j}` is lane j's residual, updated
+// in place: the combine reads r[i] once and writes r[i] once. `m{j}` is lane j's `mprev`
+// snapshot. The weight vectors are the checkpoint's, uploaded once at load; `amp` and
+// `eps` arrive as bit patterns, the float-cast convention the quantised entries use.
+int32_t bi_loop_mixer_l4(int64_t r0, int64_t r1, int64_t r2, int64_t r3,
+                         int64_t m0, int64_t m1, int64_t m2, int64_t m3,
+                         int64_t norm, int64_t mix_a, int64_t mix_b,
+                         int64_t gamma, int64_t gamma_p, int64_t gamma_r,
+                         int64_t dkap, int64_t dkap_p, int64_t dkap_r,
+                         int64_t h, int64_t rank, int64_t amp_bits, int64_t eps_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    int64_t rs[4] = {r0, r1, r2, r3};
+    int64_t ms[4] = {m0, m1, m2, m3};
+    int64_t ws[9] = {norm, mix_a, mix_b, gamma, gamma_p, gamma_r, dkap, dkap_p, dkap_r};
+    if (h <= 0 || rank <= 0 || rank > 32 || (h % 16) != 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    for (int b = 0; b < 4; b++) {
+        if (resolve(rs[b]) == 0 || resolve(ms[b]) == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+        if ((bi_size_t) resolve(rs[b])->bytes < (bi_size_t) (h * 4) ||
+            (bi_size_t) resolve(ms[b])->bytes < (bi_size_t) (h * 4)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+    }
+    for (int k = 0; k < 9; k++) {
+        bi_slot * t = resolve(ws[k]);
+        if (t == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+    }
+    if ((bi_size_t) resolve(norm)->bytes < (bi_size_t) (h * 4) ||
+        (bi_size_t) resolve(mix_a)->bytes < (bi_size_t) (rank * h * 4) ||
+        (bi_size_t) resolve(mix_b)->bytes < (bi_size_t) (h * rank * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    for (int k = 3; k < 9; k++) {
+        if ((bi_size_t) resolve(ws[k])->bytes < (bi_size_t) (h * 4)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int64_t addr_r[4];
+    int64_t addr_m[4];
+    int64_t addr_w[9];
+    for (int b = 0; b < 4; b++) {
+        addr_r[b] = resolve(rs[b])->address;
+        addr_m[b] = resolve(ms[b])->address;
+    }
+    for (int k = 0; k < 9; k++) {
+        addr_w[k] = resolve(ws[k])->address;
+    }
+    float amp;
+    float eps;
+    memcpy(&amp, &amp_bits, sizeof(float));
+    memcpy(&eps, &eps_bits, sizeof(float));
+    void * pargs[] = {&addr_r[0], &addr_r[1], &addr_r[2], &addr_r[3],
+                      &addr_m[0], &addr_m[1], &addr_m[2], &addr_m[3],
+                      &addr_w[0], &addr_w[1], &addr_w[2], &addr_w[3], &addr_w[4],
+                      &addr_w[5], &addr_w[6], &addr_w[7], &addr_w[8],
+                      &h, &rank, &amp, &eps};
+    int rc = launch(g_kernel_loop_mixer_l4, 4, 1, 1, 512, 1, 1, 0, (void *) stream(), pargs, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// The workspace entry on the card, four lanes one launch (8.51). `r{j}` holds the anchor's
+// values on entry and the entered residual on return; `a{j}` is the anchor snapshot and
+// `m{j}` the `mprev` snapshot, both device-side copies the caller makes without a host
+// round trip.
+int32_t bi_loop_entry_l4(int64_t r0, int64_t r1, int64_t r2, int64_t r3,
+                         int64_t a0, int64_t a1, int64_t a2, int64_t a3,
+                         int64_t m0, int64_t m1, int64_t m2, int64_t m3,
+                         int64_t norm_s, int64_t norm_a, int64_t entry_a, int64_t entry_b,
+                         int64_t gs_b, int64_t gs_p, int64_t gs_r,
+                         int64_t gm_b, int64_t gm_p, int64_t gm_r,
+                         int64_t h, int64_t rank, int64_t amp_bits, int64_t eps_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    int64_t rs[4] = {r0, r1, r2, r3};
+    int64_t as[4] = {a0, a1, a2, a3};
+    int64_t ms[4] = {m0, m1, m2, m3};
+    int64_t ws[10] = {norm_s, norm_a, entry_a, entry_b, gs_b, gs_p, gs_r, gm_b, gm_p, gm_r};
+    if (h <= 0 || rank <= 0 || rank > 32 || (h % 16) != 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    for (int b = 0; b < 4; b++) {
+        if (resolve(rs[b]) == 0 || resolve(as[b]) == 0 || resolve(ms[b]) == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+        if ((bi_size_t) resolve(rs[b])->bytes < (bi_size_t) (h * 4) ||
+            (bi_size_t) resolve(as[b])->bytes < (bi_size_t) (h * 4) ||
+            (bi_size_t) resolve(ms[b])->bytes < (bi_size_t) (h * 4)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+    }
+    for (int k = 0; k < 10; k++) {
+        if (resolve(ws[k]) == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+    }
+    if ((bi_size_t) resolve(norm_s)->bytes < (bi_size_t) (h * 4) ||
+        (bi_size_t) resolve(norm_a)->bytes < (bi_size_t) (h * 4) ||
+        (bi_size_t) resolve(entry_a)->bytes < (bi_size_t) (rank * 2 * h * 4) ||
+        (bi_size_t) resolve(entry_b)->bytes < (bi_size_t) (h * rank * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    for (int k = 4; k < 10; k++) {
+        if ((bi_size_t) resolve(ws[k])->bytes < (bi_size_t) (h * 4)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int64_t addr_r[4];
+    int64_t addr_a[4];
+    int64_t addr_m[4];
+    int64_t addr_w[10];
+    for (int b = 0; b < 4; b++) {
+        addr_r[b] = resolve(rs[b])->address;
+        addr_a[b] = resolve(as[b])->address;
+        addr_m[b] = resolve(ms[b])->address;
+    }
+    for (int k = 0; k < 10; k++) {
+        addr_w[k] = resolve(ws[k])->address;
+    }
+    float amp;
+    float eps;
+    memcpy(&amp, &amp_bits, sizeof(float));
+    memcpy(&eps, &eps_bits, sizeof(float));
+    void * pargs[] = {&addr_r[0], &addr_r[1], &addr_r[2], &addr_r[3],
+                      &addr_a[0], &addr_a[1], &addr_a[2], &addr_a[3],
+                      &addr_m[0], &addr_m[1], &addr_m[2], &addr_m[3],
+                      &addr_w[0], &addr_w[1], &addr_w[2], &addr_w[3], &addr_w[4],
+                      &addr_w[5], &addr_w[6], &addr_w[7], &addr_w[8], &addr_w[9],
+                      &h, &rank, &amp, &eps};
+    int rc = launch(g_kernel_loop_entry_l4, 4, 1, 1, 512, 1, 1, 0, (void *) stream(), pargs, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// A device-to-device copy: the snapshots the entry and the mixers read (the anchor before
+// the core, `mprev` at the end of pass 0) are card-side copies of a lane's residual, so no
+// host round trip stands between the pass and the adapter that consumes it.
+int32_t bi_copy(int64_t dst, int64_t src, int64_t bytes) {
+    bi_slot * s_dst = resolve(dst);
+    bi_slot * s_src = resolve(src);
+    if (s_dst == 0 || s_src == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (bytes < 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if ((bi_size_t) s_dst->bytes < (bi_size_t) bytes ||
+        (bi_size_t) s_src->bytes < (bi_size_t) bytes) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (bytes == 0) {
+        return 0;
+    }
+    bi_stream s = stream();
+    if (s == 0) {
+        return BI_ERR_NO_STREAM;
+    }
+    // DeviceToDevice on the kernel stream: ordered with the launches around it, so the
+    // snapshot a pass hands the adapter needs no sync of its own.
+    int rc = cudaMemcpyAsync((void *) (intptr_t) s_dst->address,
+                            (const void *) (intptr_t) s_src->address,
+                            (bi_size_t) bytes, BI_MEMCPY_D2D, s);
+    return (int32_t) rc;
 }
 
 
