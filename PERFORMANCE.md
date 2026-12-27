@@ -3232,6 +3232,55 @@ blood-lang issue #318 (`blood check` passes but `blood build` fails when non-tes
 Lesson recorded in `prototype/AGENTS.md`: gates passing is not a build passing. Every server
 candidate must run `blood build blood_inference.main --release` before it is seated on 8011.
 
+### 8.63 The prefill chunk still pays the host adapter: 80 blocking round trips and ~1.8 ms of host arithmetic a chunk (CPU probe, no GPU run)
+
+8.51 took the loop adapter off the host for the decode step: `loop_entry_l4` and
+`loop_mixer_l4` are card kernels, the weights stay resident, and the nine host sync points
+a step are gone. `forward_prefill` (glimmer_resident.blood) was never ported. It still calls
+the host `loop_entry` (eight times, one a position) and `loop_mixer` (four mixers before core
+steps 1, 5, 9 and 13, each over eight positions = thirty-two calls). Both call `loop_mv`,
+which with `lctx.card = true` (what the serving entry point builds, `loop_dev(true)`) is
+`loop_matvec_card` -- `upload_at` + `gemm_at` + `download_at`, and the shim's `upload_at`
+and `download_at` each call `cudaStreamSynchronize`. Everything else in the two functions is
+host arithmetic: `loop_rms`, `loop_grms`, two `loop_gate`s (6656 `tanh` each), the `[ns; na]`
+concat and the combine loop.
+
+Count a chunk: 8 entries x 2 matvec round trips + 32 mixers x 2 = **80 blocking host<->device
+round trips**, plus the host arithmetic, inside an 85.2 ms four-lane chunk at 262144
+(`prefill-262k-phases-current.log`) or a 166.3 ms batched chunk. That is the drain/refill
+signature 8.50 measured for the old decode step, back in the prefill path -- and the reason a
+captured prefill-chunk graph (roadmap item 2) cannot exist yet: a host-computed value inside
+the chunk is a barrier a graph cannot cross.
+
+**The CPU probe** (`fourlane-s4-forward-evidence/prefill-host-work/`, 5090 serving on 8011 so
+CPU only) prices the host side on this box, single thread, `-O2`, three runs:
+
+| slice | per call | per chunk |
+|---|---|---|
+| `loop_entry` host part: rms + 2 grms + 2 gates + combine | 51.0-51.8 us | 408-414 us |
+| `loop_mixer` host part: grms + 2 gates + combine | 44.2-44.5 us | 1413-1426 us |
+| `loop_gate` alone (6656 tanh) | 16.9-17.0 us | -- |
+| host-only arithmetic a chunk | | **1.82-1.84 ms** |
+| the same functions with the matvecs on the host too (upper bound) | | 6.57 ms |
+
+Cross-check against the measured batched phase 1 (entry, 0.797 ms for eight `loop_entry`
+calls): host-only entry arithmetic is 0.41 ms of it, leaving ~0.39 ms for its 16 round trips
+-> ~24 us a round trip (26 KB upload + GEMV + 26 KB download, two stream syncs). The
+projected win from taking the prefill adapter to the card, if the round trips cost ~24 us
+each: ~1.9 ms of sync plus 1.8 ms of host work = **~3.7 ms of an 85.2 ms chunk (~4.4%)**,
+~2.2% of the 166.3 ms batched chunk. Not claimed as a number: the GPU was serving, so the
+card-side twin (an `_b8` grid, or two `_l4` launches for four positions each) is not
+written yet.
+
+Next arc (needs the card free): add the eight-position card adapter in the shim beside
+`loop_entry_l4`/`loop_mixer_l4`, wire `forward_prefill`'s `lctx.card` branch to it with the
+device-to-device snapshot copies 8.51 introduced, pin it with an extended
+`zz_s7l_loop_dev.blood` (eight positions), then `zz_s6_prefill_parity` 8/8,
+`zz_s6_prefill_batch` 3/3, the full suite, `blood build`, and the `zz_s5_262k` chunk time.
+
+Provenance: the finding is ours; the card twins and the capture pattern are 8.51's own
+(vLLM/SGLang epilogue-fusion technique level, Apache-2.0, already credited in section 9).
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
