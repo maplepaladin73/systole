@@ -1,0 +1,24 @@
+query-v2 test scope=local release=true
+glimmer.flip probe: four slots against alone, reference top-two gaps at every pick (depth 0, Direct) release
+  pass cases=1
+  steps=8 slabs reporting ahead of schedule: chunked steps=5, lane parks=7
+  argmax agreed 4+2+1+2 of 10
+  worst final logit difference 3.8878589 (d0=0.17203283 d1=3.8878589 d2=0.068894625 d3=0.18742824)
+  probe lane0: first mismatch 4/4, ref gap there 0.0, min ref gap 0.013576508
+  probe lane1: first mismatch 0/3, ref gap there 0.0093717575, min ref gap 0.0093717575
+  probe lane2: first mismatch 1/1, ref gap there 0.0, min ref gap 0.16451454
+  probe lane3: first mismatch 2/2, ref gap there 0.0, min ref gap 0.33332253
+  admitted mid flight: agreed 3 of 3, worst logit difference 0.18005347, lanes 1-3 at 14, 4, 7
+  probe admitted lane: first mismatch 3/3, ref gap there 0.0, min ref gap 1.0623417, admitted=1, d4=0.18005347
+  wrap: prompt built, allocating a lane a cache
+  wrap: reference for the long request, 2058 positions one at a time
+  wrap: reference for the short request
+  wrap: the four-lane engine, lanes 2 and 3 empty and parked
+  ring wrap: window 2048 of 2560 cells, 2058 positions: agreed 3 of 3 and 2 of 2, worst logit difference 0.49564028 / 0.2133503, long lane ended at 2061
+  probe wrap long lane: first mismatch 3/3, ref gap there 0.0, min ref gap 0.11763382
+  probe wrap short lane: first mismatch 2/2, ref gap there 0.0, min ref gap 0.14956284
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
