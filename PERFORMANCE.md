@@ -2864,6 +2864,28 @@ ours); the fusion-into-one-launch pattern is the same technique-level borrowing 
 engine already credits (vLLM/SGLang epilogue fusion, Apache-2.0; PERFORMANCE.md 4).
 Evidence: `fourlane-s4-forward-evidence/loop-dev/` (the parity log, the gate run, the
 step log).
+### 8.52 The launch-count diet begins: four KV writes become one, 272 to 68 a step
+
+The capture arc's (C) first cut is the cheapest launch batch there is: `kv_put_l4`, the
+four lanes' KV writes as one launch per layer call -- `kv_put`'s own 128-thread body, a
+block a lane, positions still host arguments. Bit-identical to the four calls it
+replaces by construction (nothing inside a block moves), and the gates hold: 37/37,
+s9 3/3, serve4 20/20.
+
+Measured at the 262K four-lane operating point: step **45.67 -> 45.30 ms (88.3 tok/s
+aggregate)**, launches **2299 -> 2095** (the 204 the four-per-layer writes cost), core
+phase 13.03 -> 12.89 ms, coda 11.04 -> 10.96 ms. The per-launch saving is ~1.8 us a
+launch -- the writes are tiny kernels, so this is the floor of what batching buys; the
+same shape applied to the elementwise chain (arc B) is where the multiplier is.
+
+The design note for the capture arc: positions stay host arguments here because six call
+sites drive `layer_res4` with per-call position conventions, and a device-side position
+table (the graph-safe form) is a coordinated change that belongs to capture itself --
+there the whole parameter story (positions, spans, group tables) moves to device
+memory at once, set once a step, and the body replays without parameter updates.
+
+Provenance: ours. Evidence: `fourlane-s4-forward-evidence/launch-diet/` (the gate run,
+the step log).
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,

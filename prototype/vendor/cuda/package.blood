@@ -47,6 +47,7 @@ Package {
             "bi_loop_mixer_l4",
             "bi_loop_entry_l4",
             "bi_copy",
+            "bi_kv_put_l4",
             "bi_gemv_nvfp4_l4",
             "bi_gemv_nvfp4_k4m",
             "bi_gemv_nvfp4_k4p",

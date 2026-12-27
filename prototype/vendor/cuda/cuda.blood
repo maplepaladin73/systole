@@ -232,6 +232,13 @@ pub service Gpu {
     /// layer's ring wraps without the caller tracking it. Cells are `cap * 512` bytes, scales
     /// `cap * 16`.
     fn kv_put(cells: Buffer, scales: Buffer, kv: Buffer, pos: u64, cap: u64) fails { Error }
+
+    /// The four lanes KV writes as one launch (8.52): kv_put body a block a lane,
+    /// bit-identical to the four separate calls.
+    fn kv_put_l4(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                  scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                  kv0: Buffer, kv1: Buffer, kv2: Buffer, kv3: Buffer,
+                  p0: u64, p1: u64, p2: u64, p3: u64, cap: u64) fails { Error }
     /// Attention over `npos` positions of one layer's cache: `q` is 32 heads of 128 values in, `out`
     /// the same shape out, and `part` the scratch the position groups fold through, `32 * groups * 130`
     /// floats. A windowed layer reads only the newest `cap` positions of its ring.
@@ -1423,6 +1430,21 @@ pub layer Live: Gpu needs { Sys } {
         }
         let rc = Sys.bi_kv_put(cells.handle.to_i64(), scales.handle.to_i64(), kv.handle.to_i64(),
             pos.to_i64(), cap.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn kv_put_l4(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                  scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                  kv0: Buffer, kv1: Buffer, kv2: Buffer, kv3: Buffer,
+                  p0: u64, p1: u64, p2: u64, p3: u64, cap: u64) fails { Error } {
+        let rc = Sys.bi_kv_put_l4(
+            cells0.handle.to_i64(), cells1.handle.to_i64(), cells2.handle.to_i64(), cells3.handle.to_i64(),
+            scales0.handle.to_i64(), scales1.handle.to_i64(), scales2.handle.to_i64(), scales3.handle.to_i64(),
+            kv0.handle.to_i64(), kv1.handle.to_i64(), kv2.handle.to_i64(), kv3.handle.to_i64(),
+            p0.to_i64(), p1.to_i64(), p2.to_i64(), p3.to_i64(), cap.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }
