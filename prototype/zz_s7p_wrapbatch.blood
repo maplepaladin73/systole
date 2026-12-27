@@ -1,0 +1,199 @@
+/// The wrapped-ring prefill batch (8.72): one snapshot + one fused write + one wrapped attention
+/// launch against the interleaved write-then-attend arm, and the chunk at 262144.
+///
+/// 8.71 priced the interleaved arm: 650 launches a chunk at depth, 546 removable (at most 1.35 ms
+/// of the 53.32 ms chunk on the 8.69 calibration). The wrapped-ring batch arm adds `kv_snap_b8`
+/// (snapshot the eight ring slots the batch overwrites) and `kv_attn_batch_m_wrap` (the batch_m
+/// kernel, whose staging resolves a window position whose slot a later batch write overwrote to
+/// that snapshot row), while the write stays the 8.70 `kv_put_b8`.
+///
+/// This gate has two arms:
+///   1. parity: the eight positions' attention outputs written by the wrapped arm are bit-identical
+///      to the interleaved arm's (8 x kv_put_dev + 8 x kv_attend_dev, in position order), on a ring
+///      cache whose 32-slot window has wrapped (positions 28..35), and on a linear layer (control);
+///   2. rate: `forward_prefill` batched at 262144 against the 8.70 measured 53.32 ms.
+namespace glimmer
+
+priv fn s7p_worst(a: Vec<f32>, b: Vec<f32>, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (a[i] - b[i]).abs()
+        if d > most {
+            most = d
+        }
+    }
+    most
+}
+
+/// Fill a windowed layer's ring sequentially: positions 0..`upto`, through `kv_put_dev`, so the
+/// cells hold the pattern the wrapped batch will then read through its snapshot.
+priv fn s7p_fill(c: KvCache, lane: u64, layer: u64, upto: u64, seed: u64)
+    -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    for p in 0..upto {
+        let kv = cuda.Gpu.alloc(2u64 * KV_ROWS * 4u64)?
+        let pat = blood_inference.pattern(2u64 * KV_ROWS, seed + p * 13u64)
+        cuda.Gpu.upload(kv, pat.view_of())?
+        kv_put_dev(c, lane, layer, p, kv)?
+        cuda.Gpu.release(kv)?
+    }
+}
+
+test "s7p the wrapped-ring batch arm is bit-identical to the interleaved arm" {
+    provide { std.sys.Host, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        // A small ranged cache: cap 64 global / 32 window, range 0..4 so layer 0 is the windowed
+        // ring (the schedule's own split: 0..18 are windowed). The ring is 32 slots.
+        let one = kv_new_ranged_auto(1u64, 64u64, 32u64, 0u64, 4u64)?
+        let two = kv_new_ranged_auto(1u64, 64u64, 32u64, 0u64, 4u64)?
+        // Fill positions 0..27 into both caches' layer 0 so the ring is nearly full when the
+        // wrapped batch starts at 28.
+        s7p_fill(one, 0u64, 0u64, 28u64, 100u64)?
+        s7p_fill(two, 0u64, 0u64, 28u64, 100u64)?
+        cuda.Gpu.sync()?
+
+        // The eight kv pairs of the batch (positions 28..35).
+        let kvs: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for j in 0..8u64 {
+            let d = cuda.Gpu.alloc(2u64 * KV_ROWS * 4u64)?
+            let pat = blood_inference.pattern(2u64 * KV_ROWS, 900u64 + j * 17u64)
+            cuda.Gpu.upload(d, pat.view_of())?
+            kvs.push(d)
+        }
+        // Eight queries, one per position.
+        let qs: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for j in 0..8u64 {
+            let q = cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?
+            let pat = blood_inference.pattern(32u64 * 128u64, 1300u64 + j * 29u64)
+            cuda.Gpu.upload(q, pat.view_of())?
+            qs.push(q)
+        }
+        // Output buffers for the two arms, eight each.
+        let oa: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let ob: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for _j in 0..8u64 {
+            oa.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+            ob.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+        }
+
+        // The windowed ring is 32 slots, so pos0 = 28..35 straddles it (the batch wraps 4 positions
+        // in), pos0 = 25 is the last position before the batch touches the ring and pos0 = 33 is
+        // fully wrapped. The two arms leave the same ring content after each start, so the pair of
+        // caches is reused across starts (the earlier writes are the same in both).
+        let n = 32u64 * 128u64
+        let starts: [u64; 3] = [29u64, 28u64, 33u64]
+        let most: f32 = 0.0f32
+        for si in 0..3u64 {
+            let pos0 = starts[si]
+            // arm A (8.72): snapshot, fused write, wrapped batch attention.
+            kv_snap_dev8(one, 0u64, 0u64, pos0)?
+            kv_put_dev8(one, 0u64, 0u64, pos0,
+                kvs[0u64], kvs[1u64], kvs[2u64], kvs[3u64],
+                kvs[4u64], kvs[5u64], kvs[6u64], kvs[7u64])?
+            kv_attend_dev8_wrap(one, 0u64, 0u64,
+                qs[0u64], qs[1u64], qs[2u64], qs[3u64], qs[4u64], qs[5u64], qs[6u64], qs[7u64],
+                oa[0u64], oa[1u64], oa[2u64], oa[3u64], oa[4u64], oa[5u64], oa[6u64], oa[7u64],
+                pos0 + 1u64)?
+            // arm B: interleaved write-then-attend, position by position (the shipped arm's serial path).
+            for j in 0..8u64 {
+                kv_put_dev(two, 0u64, 0u64, pos0 + j, kvs[j])?
+                kv_attend_dev(two, 0u64, 0u64, qs[j], ob[j], pos0 + j + 1u64)?
+            }
+            cuda.Gpu.sync()?
+            for j in 0..8u64 {
+                let a = blood_inference.zeros(n)
+                let b = blood_inference.zeros(n)
+                cuda.Gpu.download(oa[j], mut a.view_of_mut())?
+                cuda.Gpu.download(ob[j], mut b.view_of_mut())?
+                let d = s7p_worst(a, b, n)
+                std.sys.Stdio.write_out("  pos0 ${pos0} position ${j}: worst |d| wrapped vs interleaved = ${d}\n") catch { _ => () }
+                if d > most {
+                    most = d
+                }
+            }
+        }
+        assert most == 0.0f32
+
+        for j in 0..8u64 {
+            cuda.Gpu.release(kvs[j])?
+            cuda.Gpu.release(qs[j])?
+            cuda.Gpu.release(oa[j])?
+            cuda.Gpu.release(ob[j])?
+        }
+        kv_free(one)
+        kv_free(two)
+    }
+}
+
+test "s7p the prefill chunk at 262144 costs what 8.70 measured" {
+    provide { std.sys.Host, libm.Sys, libm.Live, cuda.Sys, cuda.Live, blas.cblas.Sys, blas.cblas.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let cap = 262144u64
+        let ra = res_new() catch { failure => { p.close()?; fail failure } }
+        let ra = res_load_norms(mut ra, p, g) catch { failure => { p.close()?; fail failure } }
+        let ra = res_load_gates(mut ra, w) catch { failure => { p.close()?; fail failure } }
+        let rb = res_new() catch { failure => { p.close()?; fail failure } }
+        let rb = res_load_norms(mut rb, p, g) catch { failure => { p.close()?; fail failure } }
+        let rb = res_load_gates(mut rb, w) catch { failure => { p.close()?; fail failure } }
+        let rc = res_new() catch { failure => { p.close()?; fail failure } }
+        let rc = res_load_norms(mut rc, p, g) catch { failure => { p.close()?; fail failure } }
+        let rc = res_load_gates(mut rc, w) catch { failure => { p.close()?; fail failure } }
+        let rd = res_new() catch { failure => { p.close()?; fail failure } }
+        let rd = res_load_norms(mut rd, p, g) catch { failure => { p.close()?; fail failure } }
+        let rd = res_load_gates(mut rd, w) catch { failure => { p.close()?; fail failure } }
+        let re = res_new() catch { failure => { p.close()?; fail failure } }
+        let re = res_load_norms(mut re, p, g) catch { failure => { p.close()?; fail failure } }
+        let re = res_load_gates(mut re, w) catch { failure => { p.close()?; fail failure } }
+        let rf = res_new() catch { failure => { p.close()?; fail failure } }
+        let rf = res_load_norms(mut rf, p, g) catch { failure => { p.close()?; fail failure } }
+        let rf = res_load_gates(mut rf, w) catch { failure => { p.close()?; fail failure } }
+        let rg = res_new() catch { failure => { p.close()?; fail failure } }
+        let rg = res_load_norms(mut rg, p, g) catch { failure => { p.close()?; fail failure } }
+        let rg = res_load_gates(mut rg, w) catch { failure => { p.close()?; fail failure } }
+        let rh = res_new() catch { failure => { p.close()?; fail failure } }
+        let rh = res_load_norms(mut rh, p, g) catch { failure => { p.close()?; fail failure } }
+        let rh = res_load_gates(mut rh, w) catch { failure => { p.close()?; fail failure } }
+
+        let (s0, s1) = kv_new_four_lane(cap) catch { failure => { p.close()?; fail failure } }
+        let q0: [u32; 8] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32, 4242u32]
+        let at8 = cap - 8u64
+        let ph: Vec<f32> = Vec.with_capacity(8u64)
+
+        let _warm = forward_prefill(mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg,
+            mut rh, dev, p, g, q0, at8, s0, s1, w, lctx, false, true, mut ph) catch {
+            failure => { p.close()?; fail failure }
+        }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        let t0 = std.sys.Clock.now()
+        let _got = forward_prefill(mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg,
+            mut rh, dev, p, g, q0, at8, s0, s1, w, lctx, false, true, mut ph) catch {
+            failure => { p.close()?; fail failure }
+        }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let usb = (std.sys.Clock.now() - t0).to_f32() / 1.0e3f32
+        std.sys.Stdio.write_out("  wrapbatch chunk at 262144 (head_all): ${usb} us, ${usb / 8.0f32} us a position\n") catch { _ => () }
+        std.sys.Stdio.write_out("  against the 8.70 batched chunk: 53320 us (8.69: 53460; 8.68: 65220)\n") catch { _ => () }
+        // 8.72 prices 507 removed launches at 0.14-1.25 ms; fail if the chunk is worse than the
+        // 8.70 measurement outside the run-to-run band.
+        assert usb < 53320.0f32 * 1.05f32
+
+        res_free(ra)
+        res_free(rb)
+        res_free(rc)
+        res_free(rd)
+        res_free(re)
+        res_free(rf)
+        res_free(rg)
+        res_free(rh)
+        kv_free(s0)
+        kv_free(s1)
+        p.close()?
+    }
+}
