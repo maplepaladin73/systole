@@ -1258,6 +1258,7 @@ pub fn layer_res4(
     w: RunW,
     step: u64,
     lora: bool,
+    tab: cuda.Buffer,
 ) -> () needs { cuda.Gpu, libm.Math } fails { cuda.Error, KvError } {
     let nb = l * 4u64 * EMBED
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
@@ -1320,14 +1321,23 @@ pub fn layer_res4(
         2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
     // The four lanes' writes as one launch (8.52): 68 launches a step instead of 272,
     // bit-identical to the four calls it replaces.
-    kv_put_dev4(k0, l, pos0, pos1, pos2, pos3, r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf)?
+    if tab.handle != 0u64 {
+        kv_put_dev4_tab(k0, l, pos0, pos1, pos2, pos3, r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf, tab)?
+    } else {
+        kv_put_dev4(k0, l, pos0, pos1, pos2, pos3, r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf)?
+    }
     // The four lanes' attention through `kv_attend_dev4`, which batches the four launches into one
     // pair wherever a lane's own launch would leave the wave underfilled -- the windowed ring runs
     // 3.31x that way, bit-identically (s7g) -- and keeps the serial form at spans whose group count
     // already fills the card, where the batch measured slower. Every call site hands the same
     // four-lane cache in as k0..k3, and the batch reads its four lanes from k0.
-    kv_attend_dev4(k0, l, r0.q, r1.q, r2.q, r3.q, r0.attn, r1.attn, r2.attn, r3.attn,
-        pos0 + 1u64, pos1 + 1u64, pos2 + 1u64, pos3 + 1u64)?
+    if tab.handle != 0u64 {
+        kv_attend_dev4_tab(k0, l, r0.q, r1.q, r2.q, r3.q, r0.attn, r1.attn, r2.attn, r3.attn,
+            pos0 + 1u64, pos1 + 1u64, pos2 + 1u64, pos3 + 1u64, tab)?
+    } else {
+        kv_attend_dev4(k0, l, r0.q, r1.q, r2.q, r3.q, r0.attn, r1.attn, r2.attn, r3.attn,
+            pos0 + 1u64, pos1 + 1u64, pos2 + 1u64, pos3 + 1u64)?
+    }
 
     // the per-channel gate on the attention output, then the output projection for all four
     cuda.Gpu.res_gate4(r0.attn, r1.attn, r2.attn, r3.attn, r0.qg, r1.qg, r2.qg, r3.qg, Q_ROWS,
@@ -1532,7 +1542,7 @@ test "four lanes through one layer match four single-lane layers" {
                     cuda.Gpu.upload(r3.resid, got3)?
                 }
                 layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, b0 + t, b1 + t, b2 + t, b3 + t,
-                    k4, k4, k4, k4, w, step, true)?
+                    k4, k4, k4, k4, w, step, true, step_eager().tab)?
                 cuda.Gpu.download(r0.resid, mut got0.view_of_mut())?
                 cuda.Gpu.download(r1.resid, mut got1.view_of_mut())?
                 cuda.Gpu.download(r2.resid, mut got2.view_of_mut())?
@@ -1575,6 +1585,8 @@ pub struct Logits4 {
     pub l1: Vec<f32>,
     pub l2: Vec<f32>,
     pub l3: Vec<f32>,
+    /// The graph a capture produced, or a dead handle when the step ran eagerly.
+    pub graph: cuda.Graph,
 }
 
 /// Four lanes down one schedule: the same pass 0, entry, core, coda and head as `forward_looped_res`,
@@ -1589,6 +1601,33 @@ pub struct Logits4 {
 /// The two KV streams are four-lane caches: pass 0 and the coda write layer `l` at the lane's position
 /// once, and the core writes the same slot on every step of the loop (each step's keys and values
 /// overwrite the last), which is why the core needs a stream of its own.
+/// How one token step is issued (8.56): eagerly through the argument forms, recorded into a
+/// CUDA graph once the lanes sit in the regime the graph is captured for, or replayed from a
+/// recorded graph. The table is what the `_pos` kernels read (8.55); handle 0 means the
+/// argument forms, the eager path's own.
+pub struct StepMode {
+    /// The position table; handle 0 selects the argument forms.
+    pub tab: cuda.Buffer,
+    /// 0 eager, 1 capture.
+    pub mode: u64,
+    /// The graph a replay runs; a dead handle otherwise.
+    pub graph: cuda.Graph,
+}
+
+/// The eager step: the argument forms, no graph.
+pub fn step_eager() -> StepMode {
+    StepMode {
+        tab: cuda.Buffer { handle: 0u64, bytes: 0u64 },
+        mode: 0u64,
+        graph: cuda.Graph { handle: -1i64 },
+    }
+}
+
+/// The capture step: the `_pos` forms, the region recorded and then run once.
+pub fn step_capture(tab: cuda.Buffer) -> StepMode {
+    StepMode { tab: tab, mode: 1u64, graph: cuda.Graph { handle: -1i64 } }
+}
+
 pub fn forward_looped_res4(
     mut r0: Res,
     mut r1: Res,
@@ -1610,6 +1649,7 @@ pub fn forward_looped_res4(
     w: RunW,
     lctx: LoopDev,
     record: bool,
+    sm: StepMode,
     mut core_out: Vec<f32>,
     mut phases: Vec<f32>,
 ) -> Logits4
@@ -1634,6 +1674,7 @@ pub fn forward_looped_res4(
     let mprev1 = blood_inference.zeros(EMBED)
     let mprev2 = blood_inference.zeros(EMBED)
     let mprev3 = blood_inference.zeros(EMBED)
+    let graph_made = cuda.Graph { handle: -1i64 }
     let held0 = blood_inference.zeros(EMBED)
     let held1 = blood_inference.zeros(EMBED)
     let held2 = blood_inference.zeros(EMBED)
@@ -1667,10 +1708,21 @@ pub fn forward_looped_res4(
         cuda.Gpu.res_norm(r3.resid, r3.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64, EMBED,
             RMS_EPS)?
 
-        if record {
+        if record && sm.mode != 1u64 {
             cuda.Gpu.sync()?
         }
+        let capturing = sm.mode == 1u64
         let t_pass0 = std.sys.Clock.now()
+        // The table the _pos kernels read (8.55): one 32-byte write a step, ordered ahead of
+        // whatever consumes it, and the one dynamic thing a replay does.
+        if sm.tab.handle != 0u64 {
+            cuda.Gpu.kv_pos_put(sm.tab, pos0 + 1u64, pos1 + 1u64, pos2 + 1u64, pos3 + 1u64)?
+        }
+        // Capture begins after the token upload: the upload's host source is the one thing a
+        // replay could not re-read. Everything from pass 0 to the coda is recorded, not run.
+        if capturing {
+            cuda.Gpu.graph_begin()?
+        }
         // pass 0, stopping at the coda, keeping the two streams pass 1 needs
         for l in 0..CORE_END {
             if l == CORE_START {
@@ -1689,7 +1741,7 @@ pub fn forward_looped_res4(
                 }
             }
             layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, kv0, kv0, kv0,
-                kv0, w, 0u64, false)?
+                kv0, w, 0u64, false, sm.tab)?
         }
         if lctx.card {
             cuda.Gpu.copy(r0.snap_m, r0.resid, EMBED * 4u64)?
@@ -1702,7 +1754,7 @@ pub fn forward_looped_res4(
             cuda.Gpu.download_at(mut mprev2.view_of_mut(), 0u64, r2.resid, 0u64, EMBED)?
             cuda.Gpu.download_at(mut mprev3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
         }
-        if record {
+        if record && !capturing {
             cuda.Gpu.sync()?
             phases.push((std.sys.Clock.now() - t_pass0).to_f32() / 1.0e6f32)
         }
@@ -1731,7 +1783,7 @@ pub fn forward_looped_res4(
             cuda.Gpu.upload(r2.resid, entered2.view_of())?
             cuda.Gpu.upload(r3.resid, entered3.view_of())?
         }
-        if record {
+        if record && !capturing {
             cuda.Gpu.sync()?
             phases.push((std.sys.Clock.now() - t_entry).to_f32() / 1.0e6f32)
         }
@@ -1770,7 +1822,7 @@ pub fn forward_looped_res4(
                 }
             }
             layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, kv1, kv1, kv1,
-                kv1, w, i, true)?
+                kv1, w, i, true, sm.tab)?
             // lane 0's core stream, for the one comparison that can say which step of the loop diverged
             if record && t + 1u64 == n {
                 let step = blood_inference.zeros(EMBED)
@@ -1780,7 +1832,7 @@ pub fn forward_looped_res4(
                 }
             }
         }
-        if record {
+        if record && !capturing {
             cuda.Gpu.sync()?
             phases.push((std.sys.Clock.now() - t_core).to_f32() / 1.0e6f32)
         }
@@ -1789,11 +1841,20 @@ pub fn forward_looped_res4(
         // the coda: the layers after the core, once, on the stream pass 1 produced
         for l in CORE_END..N_LAYER {
             layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, kv0, kv0, kv0,
-                kv0, w, 0u64, false)?
+                kv0, w, 0u64, false, sm.tab)?
         }
-        if record {
+        if record && !capturing {
             cuda.Gpu.sync()?
             phases.push((std.sys.Clock.now() - t_coda).to_f32() / 1.0e6f32)
+        }
+
+        // The region ends with the coda. A capture instantiates what it recorded and runs it
+        // once, so this step's answer exists; the handle rides out on the logits for the
+        // replay path to use.
+        if capturing {
+            let gr = cuda.Gpu.graph_end()?
+            graph_made = gr
+            cuda.Gpu.graph_replay(gr)?
         }
 
         if t + 1u64 == n {
@@ -1819,7 +1880,100 @@ pub fn forward_looped_res4(
             }
         }
     }
-    Logits4 { l0: out0, l1: out1, l2: out2, l3: out3 }
+    Logits4 { l0: out0, l1: out1, l2: out2, l3: out3, graph: graph_made }
+}
+
+/// One token step from a captured graph (8.56): the gather, the upload and the head run
+/// eagerly -- the head downloads, and the upload's host source is the one thing a replay
+/// could not re-read -- and the whole recorded region, pass 0 through the coda, is one
+/// cuGraphLaunch that reads its positions from the table. The prologue and the head are the
+/// driver's own blocks; the capture/replay parity fixture is what holds them together: a
+/// replayed step has to answer what an eager step answers.
+pub fn forward_looped_res4_replay(
+    mut r0: Res,
+    mut r1: Res,
+    mut r2: Res,
+    mut r3: Res,
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    tokens0: [u32],
+    tokens1: [u32],
+    tokens2: [u32],
+    tokens3: [u32],
+    at0: u64,
+    at1: u64,
+    at2: u64,
+    at3: u64,
+    tab: cuda.Buffer,
+    graph: cuda.Graph,
+) -> Logits4
+    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, LoadError } {
+    let n = tokens0.len()
+    if n == 0u64 {
+        fail LoadError.NoTokens
+    }
+    if tokens1.len() != n || tokens2.len() != n || tokens3.len() != n {
+        fail LoadError.NoTokens
+    }
+    let out0 = blood_inference.zeros(VOCAB_ROWS)
+    let out1 = blood_inference.zeros(VOCAB_ROWS)
+    let out2 = blood_inference.zeros(VOCAB_ROWS)
+    let out3 = blood_inference.zeros(VOCAB_ROWS)
+
+    for t in 0..n {
+        let pos0 = at0 + t
+        let pos1 = at1 + t
+        let pos2 = at2 + t
+        let pos3 = at3 + t
+
+        // the four token rows, normed on the card: the driver's own prologue
+        let row0 = row_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS, tokens0[t].to_u64(),
+            global_scale(G_TOKEN_EMBD))?
+        let row1 = row_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS, tokens1[t].to_u64(),
+            global_scale(G_TOKEN_EMBD))?
+        let row2 = row_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS, tokens2[t].to_u64(),
+            global_scale(G_TOKEN_EMBD))?
+        let row3 = row_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS, tokens3[t].to_u64(),
+            global_scale(G_TOKEN_EMBD))?
+        cuda.Gpu.upload(r0.resid, row0.view_of())?
+        cuda.Gpu.upload(r1.resid, row1.view_of())?
+        cuda.Gpu.upload(r2.resid, row2.view_of())?
+        cuda.Gpu.upload(r3.resid, row3.view_of())?
+        cuda.Gpu.res_norm(r0.resid, r0.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64, EMBED,
+            RMS_EPS)?
+        cuda.Gpu.res_norm(r1.resid, r1.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64, EMBED,
+            RMS_EPS)?
+        cuda.Gpu.res_norm(r2.resid, r2.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64, EMBED,
+            RMS_EPS)?
+        cuda.Gpu.res_norm(r3.resid, r3.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64, EMBED,
+            RMS_EPS)?
+
+        // the one dynamic write a replay step makes, then the recorded region as one launch
+        cuda.Gpu.kv_pos_put(tab, pos0 + 1u64, pos1 + 1u64, pos2 + 1u64, pos3 + 1u64)?
+        cuda.Gpu.graph_replay(graph)?
+
+        if t + 1u64 == n {
+            // the head: the driver's own block
+            cuda.Gpu.res_norm(r0.m, r0.resid, r0.onorm, 0u64, EMBED, RMS_EPS)?
+            cuda.Gpu.res_norm(r1.m, r1.resid, r1.onorm, 0u64, EMBED, RMS_EPS)?
+            cuda.Gpu.res_norm(r2.m, r2.resid, r2.onorm, 0u64, EMBED, RMS_EPS)?
+            cuda.Gpu.res_norm(r3.m, r3.resid, r3.onorm, 0u64, EMBED, RMS_EPS)?
+            let (ko, ro) = global_shape(G_OUTPUT)
+            dev_matvec_into4(dev, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT), r0.m, r1.m,
+                r2.m, r3.m, r0.logit, r1.logit, r2.logit, r3.logit)?
+            cuda.Gpu.res_softcap(r0.logit, r0.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+            cuda.Gpu.res_softcap(r1.logit, r1.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+            cuda.Gpu.res_softcap(r2.logit, r2.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+            cuda.Gpu.res_softcap(r3.logit, r3.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+            cuda.Gpu.download_at(mut out0.view_of_mut(), 0u64, r0.logit, 0u64, VOCAB_ROWS)?
+            cuda.Gpu.download_at(mut out1.view_of_mut(), 0u64, r1.logit, 0u64, VOCAB_ROWS)?
+            cuda.Gpu.download_at(mut out2.view_of_mut(), 0u64, r2.logit, 0u64, VOCAB_ROWS)?
+            cuda.Gpu.download_at(mut out3.view_of_mut(), 0u64, r3.logit, 0u64, VOCAB_ROWS)?
+        }
+    }
+    Logits4 { l0: out0, l1: out1, l2: out2, l3: out3, graph: graph }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1985,7 +2139,7 @@ test "four lanes through one layer compute what four single lanes compute" {
 
             let fc = if core { m1 } else { m0 }
             layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, fc, fc, fc, fc, w,
-                0u64, false) catch { failure => { p.close()?; fail failure } }
+                0u64, false, step_eager().tab) catch { failure => { p.close()?; fail failure } }
             layer_res(mut s0, dev, l, pos0, if core { a1 } else { a0 }, 0u64, w, 0u64, false, pos0 + 1u64) catch { failure => { p.close()?; fail failure } }
             layer_res(mut s1, dev, l, pos1, if core { b1 } else { b0 }, 0u64, w, 0u64, false, pos1 + 1u64) catch { failure => { p.close()?; fail failure } }
             layer_res(mut s2, dev, l, pos2, if core { c1 } else { c0 }, 0u64, w, 0u64, false, pos2 + 1u64) catch { failure => { p.close()?; fail failure } }
@@ -2033,7 +2187,7 @@ test "four lanes through one layer compute what four single lanes compute" {
             let core = l >= CORE_START && l < CORE_END
             let fc = if core { m1 } else { m0 }
             layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, fc, fc, fc, fc, w,
-                0u64, false) catch { failure => { p.close()?; fail failure } }
+                0u64, false, step_eager().tab) catch { failure => { p.close()?; fail failure } }
             layer_res(mut s0, dev, l, pos0, if core { a1 } else { a0 }, 0u64, w, 0u64, false, pos0 + 1u64) catch { failure => { p.close()?; fail failure } }
             layer_res(mut s1, dev, l, pos1, if core { b1 } else { b0 }, 0u64, w, 0u64, false, pos1 + 1u64) catch { failure => { p.close()?; fail failure } }
             layer_res(mut s2, dev, l, pos2, if core { c1 } else { c0 }, 0u64, w, 0u64, false, pos2 + 1u64) catch { failure => { p.close()?; fail failure } }
@@ -2157,7 +2311,7 @@ test "four lanes through the loop predict what four single lanes predict" {
 
         // the prefix, through the merged path for the merged caches and a lane at a time for the reference
         let _pre0 = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, x0, x1, x2, x3,
-            0u64, 0u64, 0u64, 0u64, m0, m1, w, lctx, false, mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+            0u64, 0u64, 0u64, 0u64, m0, m1, w, lctx, false, step_eager(), mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
         let _pre1 = forward_looped_res(mut r0, dev, p, g, x0, 0u64, a0, a1, w, lctx, false,
             mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
         let _pre2 = forward_looped_res(mut r1, dev, p, g, x1, 0u64, b0, b1, w, lctx, false,
@@ -2176,7 +2330,7 @@ test "four lanes through the loop predict what four single lanes predict" {
             mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
 
         let got = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0,
-            t1, t2, t3, at0, at1, at2, at3, m0, m1, w, lctx, false,
+            t1, t2, t3, at0, at1, at2, at3, m0, m1, w, lctx, false, step_eager(),
             mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
 
         let w0 = worst_of(ref0.view_of(), got.l0.view_of())
@@ -2292,7 +2446,7 @@ test "four lanes predict sixteen tokens on a context each lane wrote" {
 
         // the context, written by whichever path will read it
         let _pre0 = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, c0, c1, c2, c3,
-            0u64, 0u64, 0u64, 0u64, m0, m1, w, lctx, false, mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+            0u64, 0u64, 0u64, 0u64, m0, m1, w, lctx, false, step_eager(), mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
         let _pre1 = forward_looped_res(mut r0, dev, p, g, c0, 0u64, a0, a1, w, lctx, false,
             mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
         let _pre2 = forward_looped_res(mut r1, dev, p, g, c1, 0u64, b0, b1, w, lctx, false,
@@ -2332,7 +2486,7 @@ test "four lanes predict sixteen tokens on a context each lane wrote" {
             let ref3 = forward_looped_res(mut r3, dev, p, g, f3q.view_of(), at, d0, d1, w, lctx, false,
                 mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
             let got = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, f0q.view_of(),
-                f1q.view_of(), f2q.view_of(), f3q.view_of(), at, at, at, at, m0, m1, w, lctx, false,
+                f1q.view_of(), f2q.view_of(), f3q.view_of(), at, at, at, at, m0, m1, w, lctx, false, step_eager(),
                 mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
 
             let d0 = worst_of(ref0.view_of(), got.l0.view_of())

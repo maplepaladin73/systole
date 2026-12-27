@@ -74,12 +74,12 @@ test "four lanes at the context sizes a user runs" {
             let ph: Vec<f32> = Vec.with_capacity(8u64)
 
             let _warm = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
-                at, at, at, at, s0, s1, w, lctx, false,
+                at, at, at, at, s0, s1, w, lctx, false, step_eager(),
                 mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
             cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
             let t_step = std.sys.Clock.now()
             let _got = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
-                at, at, at, at, s0, s1, w, lctx, true,
+                at, at, at, at, s0, s1, w, lctx, true, step_eager(),
                 mut sink, mut ph) catch { failure => { p.close()?; fail failure } }
             cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
             let us_step = (std.sys.Clock.now() - t_step).to_f32() / 1.0e3f32

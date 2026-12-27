@@ -2984,6 +2984,41 @@ Provenance: the device-side parameter move is the coordinated step the CUDA-grap
 technique requires, as SGLang's decode capture and TRT-LLM's piecewise capture
 (arXiv:2312.07104, Apache-2.0) do it; the kernels are the engine's own.
 
+### 8.56 The decode step through a captured graph: bit-identical, and the honest answer is that it buys nothing here
+
+The wiring a captured decode step needs is in and proven. `StepMode` selects how a token
+step is issued: `step_eager()` (the argument forms, today's path), `step_capture(tab)`
+(the `_pos` forms, the region from pass 0 through the coda recorded and then run once,
+the graph handle riding out on the logits), and `forward_looped_res4_replay` (the gather,
+the upload and the head eager -- the head downloads and the upload's host source is the
+one thing a replay could not re-read -- then one 32-byte table write and one
+`cuGraphLaunch` for the whole recorded region). The capture/replay fixture
+(`zz_graph_step.blood`) answers the three questions: a captured step answers what an
+eager step answers, max_abs_diff 0.0 on all four lanes' logits; a replayed step answers
+the same, 0.0 again; and the timing is the number that matters -- eager 42.86 ms a step,
+replay 43.02 ms, 0.996x.
+
+That is a negative result, and it closes the question the design study left open. The
+study projected a third to a half of a 33 ms overhead slice as launch gaps a graph would
+remove. The 8.51-8.53 launch diet already took that slice apart: at 1711 launches under
+43 ms the GPU holds 25 us of work per launch, and the Blood-side issue path -- the
+interpreter, the span-group table, the per-projection clones -- hides entirely under
+execution. A replay replaces 1700 submissions with one and the step does not move,
+because the step was never waiting on submissions. The 8.54 probe said this on a dense
+chain; the whole step now says it at the operating point.
+
+Where this leaves the roadmap: the step is GPU-bound, and the slices that remain are
+weight read and attention. The graph plumbing stays -- capture and replay are proven,
+bit-identical, and free to keep for the day the schedule grows host work again (a
+sampling loop on the card, a scheduler admission mid-step) -- but the next gains are
+where the bytes are: the weight-read bandwidth push (the 8.50 evidence-ordered item)
+and speculative decoding, which amortizes the weight read across accepted tokens. All
+37 gates pass; the step measures 43.66 ms / 91.62 tokens a second, unchanged.
+
+Provenance: decode-graph capture as SGLang does it (arXiv:2312.07104, Apache-2.0) and
+TRT-LLM's piecewise capture (Apache-2.0), at technique level; the negative result is
+the rig's own measurement.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,

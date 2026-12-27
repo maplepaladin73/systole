@@ -631,7 +631,7 @@ pub fn batch_step_duty(
     let phases: Vec<f32> = Vec.with_capacity(0u64)
     let out = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0.view_of(),
         t1.view_of(), t2.view_of(), t3.view_of(), a0.at, a1.at, a2.at, a3.at, kv0, kv1, w, lctx,
-        false, mut core, mut phases)?
+        false, step_eager(), mut core, mut phases)?
 
     lane_apply(mut slots, 0u64, a0, move out.l0)
     lane_apply(mut slots, 1u64, a1, move out.l1)
