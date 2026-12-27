@@ -1,0 +1,53 @@
+layer_res8 source-call audit (cuda.Gpu.* + launching helpers):
+  res_norm     source calls=32   arm(no-lora)=32
+  res_qk       source calls=8    arm(no-lora)=8
+  res_copy     source calls=8    arm(no-lora)=8
+  res_gate     source calls=8    arm(no-lora)=8
+  elem_silu    source calls=8    arm(no-lora)=8
+  elem_add     source calls=16   arm(no-lora)=16
+
+fusing the 6 families (one 8-position kernel each):
+  no-lora arm:  94 ->  20 launches/layer  (-74)
+  lora arm:    127 ->  53 launches/layer  (-74)
+  68 layer calls: 5416 -> 1568 launches  (-3848)
+
+stored prefill trace (/tmp/prefill262k.sqlite), kernel summary for the six families:
+  res_norm     n=24042  total=  106.44 ms  mean=  4.43 us  (4.9% of kernel time)
+  res_qk       n=5984   total=    8.52 ms  mean=  1.42 us  (0.4% of kernel time)
+  res_copy     n=5984   total=    5.16 ms  mean=  0.86 us  (0.2% of kernel time)
+  res_gate     n=5984   total=    6.39 ms  mean=  1.07 us  (0.3% of kernel time)
+  elem_silu    n=5984   total=   11.27 ms  mean=  1.88 us  (0.5% of kernel time)
+  elem_add     n=11968  total=   12.58 ms  mean=  1.05 us  (0.6% of kernel time)
+  six-family GPU time: 150.37 ms of 2193.05 ms kernel time (6.9%)
+
+steady-state phase A (0.1-1.9 s of the trace): 74639 kernels over 1800.0 ms
+  GPU idle = 59.31 ms (3.30%), work = 1740.71 ms (96.70%)
+  idle after a fused family:  20.14 ms (of which sub-5us 12.19 ms, spikes 7.95 ms)
+  idle after anything else:   39.17 ms (stays: kv_attn/gemv/kv_put, not part of this fusion)
+  fused-family launches in phase A: 45600 -> 5700 if 8-position (-39900)
+  ordinary gap per fused launch: 267 ns (measured <5us gaps / launches)
+  ordinary gap removed by the fusion: 10.67 ms
+  => 6.41% of a 166.3 ms batched chunk; 12.52% of a 85.2 ms four-lane chunk
+  (if the 5-120us host-adapter spikes also vanish: +7.95 ms, upper bound)
+
+cross-check, host submission at 1.603 us/launch x 3848 launches removed:
+  6.17 ms (3.71% of the batched chunk)
+  the trace's own gap per launch is 0.27 us -- the two agree within 6x
+
+CAVEAT: the stored trace predates 8.64 (the prefill adapter on the card). Its
+        5-120 us spikes sit at the host adapter's memcpy+sync pairs, which 8.64
+        removed; the sub-5us ordinary gap is the launch-count term and is what
+        this fusion prices. The ceiling is the 3.30% idle in phase A; the fused
+        families carry 12.19 of its 59.31 ms. No engine change yet: a GPU probe
+        with the eight-position twins is still the bench-first gate.
+
+VERDICT: layer_res8 still issues the six elementwise families a position at a
+         time (80 launches a layer call); the four-lane path fused them in
+         8.35/8.36 for 82.3 -> 77.4 ms a step and explicitly left the prefill
+         path eager. Fusing them to eight-position twins takes the 68 layer
+         calls from 5416 to 1568 launches (-3848) and removes the measured
+         ordinary per-launch gaps: ~10.7 ms of a 166.3 ms batched chunk (~6.4%),
+         with the GPU work unchanged (same bytes touched, one launch per
+         position replaced by one launch for eight). A GPU probe that builds
+         the eight-position twins and times a chunk at 262144 is still the
+         bench-first gate before any engine change.
