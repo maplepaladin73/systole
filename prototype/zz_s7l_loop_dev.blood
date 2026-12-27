@@ -133,3 +133,96 @@ test "s7l the loop adapter on the card: entry and mixer vs their host twins" {
         assert wm < 1.0e-5f32
     }
 }
+
+/// The prefill adapter (8.64): the eight-position twins against the same host reference.
+/// One launch each over eight blocks, one block a position, same reduction order as the
+/// four-lane pair; the worst over the eight streams must stay in the _l4 band.
+test "s7l the prefill adapter on the card: eight positions of entry and mixer vs their host twins" {
+    provide { std.sys.Host, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let gk = golden_open("tools/loop_ckpt")?
+        let lctx = loop_dev(true)?
+        let w = loop_run_load(gk, lctx, 1.0f32)?
+        let amp = w.amp
+        let mw = w.mixers[0].clone()
+
+        // Eight pattern streams per role: anchor, mprev (the mixer's second read), held.
+        let anchor: [Vec<f32>; 8] = [
+            s7l_stream(201u64), s7l_stream(202u64), s7l_stream(203u64), s7l_stream(204u64),
+            s7l_stream(205u64), s7l_stream(206u64), s7l_stream(207u64), s7l_stream(208u64)]
+        let mprev: [Vec<f32>; 8] = [
+            s7l_stream(211u64), s7l_stream(212u64), s7l_stream(213u64), s7l_stream(214u64),
+            s7l_stream(215u64), s7l_stream(216u64), s7l_stream(217u64), s7l_stream(218u64)]
+        let held: [Vec<f32>; 8] = [
+            s7l_stream(221u64), s7l_stream(222u64), s7l_stream(223u64), s7l_stream(224u64),
+            s7l_stream(225u64), s7l_stream(226u64), s7l_stream(227u64), s7l_stream(228u64)]
+
+        let r: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(EMBED * 4u64)?, cuda.Gpu.alloc(EMBED * 4u64)?,
+            cuda.Gpu.alloc(EMBED * 4u64)?, cuda.Gpu.alloc(EMBED * 4u64)?,
+            cuda.Gpu.alloc(EMBED * 4u64)?, cuda.Gpu.alloc(EMBED * 4u64)?,
+            cuda.Gpu.alloc(EMBED * 4u64)?, cuda.Gpu.alloc(EMBED * 4u64)?]
+        let a: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(EMBED * 4u64)?, cuda.Gpu.alloc(EMBED * 4u64)?,
+            cuda.Gpu.alloc(EMBED * 4u64)?, cuda.Gpu.alloc(EMBED * 4u64)?,
+            cuda.Gpu.alloc(EMBED * 4u64)?, cuda.Gpu.alloc(EMBED * 4u64)?,
+            cuda.Gpu.alloc(EMBED * 4u64)?, cuda.Gpu.alloc(EMBED * 4u64)?]
+        let m: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(EMBED * 4u64)?, cuda.Gpu.alloc(EMBED * 4u64)?,
+            cuda.Gpu.alloc(EMBED * 4u64)?, cuda.Gpu.alloc(EMBED * 4u64)?,
+            cuda.Gpu.alloc(EMBED * 4u64)?, cuda.Gpu.alloc(EMBED * 4u64)?,
+            cuda.Gpu.alloc(EMBED * 4u64)?, cuda.Gpu.alloc(EMBED * 4u64)?]
+
+        let want_e: [Vec<f32>; 8] = [
+            Vec.with_capacity(EMBED), Vec.with_capacity(EMBED), Vec.with_capacity(EMBED),
+            Vec.with_capacity(EMBED), Vec.with_capacity(EMBED), Vec.with_capacity(EMBED),
+            Vec.with_capacity(EMBED), Vec.with_capacity(EMBED)]
+        let want_m: [Vec<f32>; 8] = [
+            Vec.with_capacity(EMBED), Vec.with_capacity(EMBED), Vec.with_capacity(EMBED),
+            Vec.with_capacity(EMBED), Vec.with_capacity(EMBED), Vec.with_capacity(EMBED),
+            Vec.with_capacity(EMBED), Vec.with_capacity(EMBED)]
+
+        for j in 0..8u64 {
+            let e = loop_entry(anchor[j].view_of(), mprev[j].view_of(), w.entry, lctx, amp)?
+            for i in 0..EMBED { want_e[j].push(e[i]) }
+            let x = loop_mixer(held[j].view_of(), mprev[j].view_of(), mw, lctx, amp)?
+            for i in 0..EMBED { want_m[j].push(x[i]) }
+            cuda.Gpu.upload(a[j], anchor[j].view_of())?
+            cuda.Gpu.upload(m[j], mprev[j].view_of())?
+        }
+
+        // The entry arm: r arrives holding mprev (so r != a and a base-vs-stream mistake cannot hide).
+        for j in 0..8u64 { cuda.Gpu.upload(r[j], mprev[j].view_of())? }
+        cuda.Gpu.loop_entry_l8(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
+            a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+            w.entry.norm_s_dev, w.entry.norm_a_dev, w.entry.entry_a_dev, w.entry.entry_b_dev,
+            w.entry.gs_base_dev, w.entry.gs_pass_dev, w.entry.gs_rem_dev,
+            w.entry.gm_base_dev, w.entry.gm_pass_dev, w.entry.gm_rem_dev,
+            EMBED, w.entry.rank, amp, LOOP_EPS)?
+        cuda.Gpu.sync()?
+        let we: f32 = 0.0f32
+        for j in 0..8u64 {
+            let d = s7l_worst(r[j], want_e[j].view_of())?
+            if d > we { we = d }
+        }
+
+        // The mixer arm: r arrives holding its own input stream.
+        for j in 0..8u64 { cuda.Gpu.upload(r[j], held[j].view_of())? }
+        cuda.Gpu.loop_mixer_l8(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
+            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+            mw.norm_dev, mw.mix_a_dev, mw.mix_b_dev,
+            mw.gamma_dev, mw.gamma_pass_dev, mw.gamma_rem_dev,
+            mw.dk_dev, mw.dk_pass_dev, mw.dk_rem_dev,
+            EMBED, mw.rank, amp, LOOP_EPS)?
+        cuda.Gpu.sync()?
+        let wm: f32 = 0.0f32
+        for j in 0..8u64 {
+            let d = s7l_worst(r[j], want_m[j].view_of())?
+            if d > wm { wm = d }
+        }
+        std.sys.Stdio.write_out("  S7L8 entry worst=${we} mixer worst=${wm}\n")?
+
+        assert we < 1.0e-5f32
+        assert wm < 1.0e-5f32
+    }
+}

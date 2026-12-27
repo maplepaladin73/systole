@@ -50,6 +50,8 @@ Package {
             "bi_launch_ns",
             "bi_loop_mixer_l4",
             "bi_loop_entry_l4",
+            "bi_loop_mixer_l8",
+            "bi_loop_entry_l8",
             "bi_copy",
             "bi_kv_put_l4",
             "bi_kv_pos_put",
