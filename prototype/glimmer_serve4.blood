@@ -1428,8 +1428,13 @@ pub fn serve4(port: i32)
                         .Reply { status, body } => {
                             // Refusals are logged, because a client that gets a 400 and the server that
                             // sent it should agree on which one it was; an admitted request already has its
-                            // own line.
-                            std.sys.Stdio.write_out("  refused: ${status}\n") catch { _ => () }
+                            // own line. A 200 here is /health or /v1/models, and the old always-refused
+                            // label made a healthy probe read like a rejection in the server log.
+                            if status == "200 OK" {
+                                std.sys.Stdio.write_out("  reply: ${status}\n") catch { _ => () }
+                            } else {
+                                std.sys.Stdio.write_out("  refused: ${status}\n") catch { _ => () }
+                            }
                             let sbytes = text_bytes(status)
                             let text = reply(sbytes.view_of(), body)
                             let out = text_bytes(text)
