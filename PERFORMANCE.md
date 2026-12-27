@@ -2427,6 +2427,49 @@ its use as a decode-loop scheduling lever is credited to Basalt (MIT), whose PR 
 +4.7-6.2% decode from PDL with fusion and read-ahead -- a gain this probe attributes to
 launch-gap and prologue overlap in their kernel shapes, and prices for ours.
 
+### 8.42 The 750 GB/s wall is not the memory system: staging depth probed, TMA exonerated, the dequant path indicted
+
+The GEMM reads the weights at ~750 GB/s where the card streams the same bytes at 1,620. Three
+candidate explanations -- too-shallow staging, the TMA tile engine, and scheduling -- are now
+probed and two are closed (`gemm-depth-sweep/`).
+
+**Deeper staging does not help.** The kernel's staging ring was generalized from two buffers to
+N (the generator `mksweep.py` rewrites the shim's own kernel source; `w_sweep.cu` is the
+generated unit, `bench_sweep.c` the driver). Getting there required finding a real trap: the
+staging offsets in the copy macros are `bf ? 8192 : 0` ternaries -- correct for two buffers,
+silently aliasing every buffer above one onto buffer one for N >= 3. With real multiples of the
+buffer stride, all depths are **bit-identical to the shipped kernel on the parity gate**
+(worst 0.0136, the same value the engine's gates pin). And the sweep's answer is flat:
+N=2 760, N=3 732, N=4 707, N=5 722 GB/s. Four outstanding 16 KB tiles a block buy nothing;
+the ring was never the wall.
+
+**The TMA tile engine is exonerated.** A probe (`tma2d_rate.cu`, `bench_tma2d.c`) streams the
+GEMM's exact copy pattern -- 128 blocks, each its own 64 rows, 176 tensor tiles of 8192 B
+through a 4-deep mbarrier ring, no compute, no x, no scales -- and sustains **1,599 GB/s**
+(115.4 us for 185 MB). The 2D tile path delivers 96% of the naive stream rate at this shape;
+the GEMM's copies could have the memory system nearly to themselves.
+
+**So the wall is the kernel's own per-chunk critical path.** The GEMM spends ~1.56 us per chunk
+(274 us / 176 chunks) while its copies need 0.65 us of pure memory time (115.4 / 176). With
+N-stage rings the copies overlap the compute -- that is what the depth sweep proves -- and the
+iteration time is the larger of the two: the compute itself. Per chunk each thread walks four
+k-tiles through two `lut16` shared-table lookups, a scale-table lookup, and two packed
+multiplies before the mma, and the dependent shared-memory latencies stack into a path longer
+than the copy time. The memory system idles ~60% of the iteration; the dequant table round
+trips are the indictment.
+
+This redirects the weight-path roadmap to its next item, the Marlin-lineage one: replace the
+`lut16`/`slut` shared-memory table lookups with in-register bit math (lop3-class), and look
+hard at the per-chunk `__syncthreads`-and-wait structure at the same time. The 8.41 probe
+priced PDL at a rounding error; this arc prices staging depth at zero; the TMA engine at
+full rate; what remains is the arithmetic between the loads and the mma -- worth up to
+~14 ms a step if it can be brought under the copy time.
+
+Provenance: N-stage mbarrier rings with `cp.async.bulk.tensor.2d` staging are the standard
+Blackwell pipeline (CUTLASS SM100/SM120 kernels, Apache-2.0, technique level); the dequant
+in-`lut` shared-table pattern is the engine's own; the in-register alternative is the Marlin
+lineage (arXiv:2408.11743) as credited in the design study.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
