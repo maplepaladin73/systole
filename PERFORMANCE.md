@@ -3330,6 +3330,66 @@ Provenance: the eight-position card twins are this engine's own `_l4` kernels (8
 which credited the vLLM/SGLang epilogue-fusion lineage); the `_l8` launch shape and the
 device-side snapshot wiring mirror the four-lane step's, no external code read.
 
+### 8.65 The prefill chunk is 5,450 launches and 30.5 us of GPU work each -- a captured graph is priced, not built (CPU probe, no GPU run)
+
+8.64 removed the host barrier that stood in front of the roadmap's prefill-chunk CUDA
+graph. This CPU probe (5090 serving on 8011, 25.7 GB used, so nothing on the card was
+touched) does the accounting: a static launch inventory of one eight-position chunk
+from the current tree, and the price read off the measurements the repo already holds.
+
+`probe_launch_inventory.py` (in `fourlane-s4-forward-evidence/prefill-chunk-graph/`)
+counts the launches of `layer_res8`, the prefill layer kernel call, from its source:
+**94 launches a layer** with `lora=false` (pass 0 and coda) and **127** with
+`lora=true` (the 16 core layers) -- 32 `res_norm`, 16 `elem_add`, 8 `res_qk`, 8
+`res_copy`, 8 `res_gate`, 8 `elem_silu`, 5 `dev_matvec_into8` (one batched GEMM a
+projection), 8 `kv_put_dev`, 1 `kv_attend_dev8`, and the 9 LoRA launches of the core.
+68 layer calls (18 pass 0, 16 core, 18 coda) are **5,416 launches**; the prefill
+adapter's own rows/snapshots/entry/4 mixers add 37, the head 25 for all eight
+positions (4 for the last only). **Total: 5,478 launches (head_all) / 5,457
+(head_last) a chunk.**
+
+The price, from stored numbers:
+
+| quantity | value | source |
+|---|---|---|
+| batched chunk at 262144 | 166.25655 ms | `prefill-262k-phases-current.log` |
+| GPU work per launch | 30.5 us (166.3 ms / 5,457) | this probe |
+| decode step, for comparison | 25.1 us (43 ms / 1,711), graph replay 0.996x | 8.56 |
+| submission at 1.603 us/launch | 8.78 ms = **5.3%** of the chunk | `elementwise-launch-cost.log` |
+| GPU idle in the stored prefill trace | 5.32% (94.68% busy, 96,954 kernels / 2.316 s) | `/tmp/prefill262k.sqlite` export |
+
+The two 5.3% numbers are the honest reading: the submission share equals the idle
+ceiling, and each launch now carries *more* GPU work than decode's where a replayed
+graph measured 0.996x (8.56). So a prefill-chunk graph is **expected negative by
+construction** -- but the ceiling is real (8.8 ms of a 166.3 ms chunk) and the probe
+that would confirm it is specified, not run.
+
+**Not built, and why.** Three capture prerequisites are still open after 8.64: (1)
+`kv_put_dev` and `kv_attend_dev8` take their position/span as launch arguments and the
+8-position attention (`kv_attn_batch_m`) has no `_pos` twin (the l4 forms gained one in
+8.55); (2) `kv_span_groups(pos+1)` makes the group count a function of the span, so it
+is not constant across a chunk's eight positions at every depth; (3) the rope tables
+(16 uploads a chunk) are host-built and position-indexed, and the shim's `bi_copy_h2d`
+synchronizes -- capture-illegal. The token-row uploads and the head's downloads stay
+eager outside the region exactly as in the decode replay (8.56).
+
+**GPU probe spec** (`zz_graph_prefill.blood`, next GPU window): warm `forward_prefill`
+once at 262144, time 10 eager chunks, capture one chunk into a graph, replay 10 times,
+assert replayed logits bit-identical to eager (max_abs_diff 0.0), print eager vs
+replay chunk ms; gate on parity 0.0 and `replay < eager - 1 ms`. Prerequisite work:
+`kv_put_b8_pos` (a device-table position for the single-lane put),
+`kv_attn_batch_m_pos` (device-table span and group count for the 8-position
+attention), and a device-side rope table.
+
+Gates (CPU-only): `blood check` ok; `blood build blood_inference.main --release` ok
+(`LIBRARY_PATH=/tmp`). No engine code changed, so no GPU gate was run and no parity
+claim is made. Evidence: `fourlane-s4-forward-evidence/prefill-chunk-graph/`
+(probe script, `probe.log`, README with the spec).
+
+Provenance: the finding and the accounting are this engine's own; the capture
+technique and its negative-on-decode result are 8.54-8.56's (SGLang arXiv:2312.07104
+and TRT-LLM piecewise capture, Apache-2.0, credited in section 9).
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
