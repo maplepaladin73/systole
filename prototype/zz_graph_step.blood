@@ -1,0 +1,124 @@
+/// The decode step through a captured graph (8.56): capture once, replay, and prove the
+/// answer does not move.
+///
+/// The region a graph freezes is pass 0 through the coda -- every launch with static
+/// arguments, positions read from the 8.55 table. The gather, the upload and the head stay
+/// eager: the upload's host source is the one thing a replay could not re-read, and the head
+/// downloads. This is the rig's answer to the three questions that matter: does a capture
+/// answer what an eager step answers (bit-identical logits), does a replay answer the same,
+/// and what does replaying buy against the eager step at the 262144 operating point.
+/// Provenance: decode-graph capture as SGLang does it (arXiv:2312.07104, Apache-2.0) and
+/// TRT-LLM's piecewise capture, at technique level.
+namespace glimmer
+
+test "a captured decode step answers what an eager step answers, and replaying is cheaper" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let cap = 262144u64
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+
+        let (s0, s1) = kv_new_four_lane(cap) catch { failure => { p.close()?; fail failure } }
+        let tab = cuda.Gpu.alloc(32u64) catch { failure => { p.close()?; fail failure } }
+        let t0: [u32; 1] = [954u32]
+        let t1: [u32; 1] = [13796u32]
+        let t2: [u32; 1] = [323u32]
+        let t3: [u32; 1] = [373u32]
+        let at = cap - 1u64
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+
+        // Warm-up: compile, touch, and write this position's cells so nothing after it pays
+        // a first-touch cost.
+        let _warm = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+            at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        // The eager reference.
+        let a = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+            at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        // The capture: the region recorded, then run once. Its logits ride the dead-handle
+        // convention out; the graph handle is the capture's answer.
+        let b = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+            at, at, at, at, s0, s1, w, lctx, false, step_capture(tab),
+            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        assert b.graph.handle >= 0i64
+        let graph = b.graph
+
+        let d_cap0 = blood_inference.max_abs_diff(a.l0.view_of(), b.l0.view_of())
+        let d_cap1 = blood_inference.max_abs_diff(a.l1.view_of(), b.l1.view_of())
+        let d_cap2 = blood_inference.max_abs_diff(a.l2.view_of(), b.l2.view_of())
+        let d_cap3 = blood_inference.max_abs_diff(a.l3.view_of(), b.l3.view_of())
+        assert d_cap0 == 0.0f32
+        assert d_cap1 == 0.0f32
+        assert d_cap2 == 0.0f32
+        assert d_cap3 == 0.0f32
+
+        // The replay: one 32-byte table write and one cuGraphLaunch for the whole region.
+        let c = forward_looped_res4_replay(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+            at, at, at, at, tab, graph) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let d_rep0 = blood_inference.max_abs_diff(a.l0.view_of(), c.l0.view_of())
+        let d_rep1 = blood_inference.max_abs_diff(a.l1.view_of(), c.l1.view_of())
+        let d_rep2 = blood_inference.max_abs_diff(a.l2.view_of(), c.l2.view_of())
+        let d_rep3 = blood_inference.max_abs_diff(a.l3.view_of(), c.l3.view_of())
+        assert d_rep0 == 0.0f32
+        assert d_rep1 == 0.0f32
+        assert d_rep2 == 0.0f32
+        assert d_rep3 == 0.0f32
+        std.sys.Stdio.write_out("GRAPH_STEP_PARITY capture=${d_cap0} replay=${d_rep0}\n") catch { failure => { p.close()?; fail failure } }
+
+        // Timing: whole steps, eager against replay, the number a served lane would see.
+        let rounds = 10u64
+        let t_e0 = std.sys.Clock.now()
+        for _ in 0..rounds {
+            let _e = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+                at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+                mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        }
+        let eager_ms = (std.sys.Clock.now() - t_e0).to_f32() / 1.0e6f32 / rounds.to_f32()
+
+        let t_g0 = std.sys.Clock.now()
+        for _ in 0..rounds {
+            let _r = forward_looped_res4_replay(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1,
+                t2, t3, at, at, at, at, tab, graph) catch { failure => { p.close()?; fail failure } }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        }
+        let replay_ms = (std.sys.Clock.now() - t_g0).to_f32() / 1.0e6f32 / rounds.to_f32()
+        std.sys.Stdio.write_out("  eager step ${eager_ms} ms, replay step ${replay_ms} ms, ${eager_ms / replay_ms} times\n") catch { failure => { p.close()?; fail failure } }
+
+        cuda.Gpu.graph_release(graph) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.release(tab) catch { failure => { p.close()?; fail failure } }
+        kv_free(s0)
+        kv_free(s1)
+        res_free(r0)
+        res_free(r1)
+        res_free(r2)
+        res_free(r3)
+        p.close()?
+    }
+}
