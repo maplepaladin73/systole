@@ -1,0 +1,255 @@
+/// Sampled speculation at a deep context, against temperature (8.59).
+///
+/// 8.57 measured greedy speculation at 32768 positions (2.56 accepted a verify, 1.26x) and
+/// 8.58 measured the sampling path at a 16-token context (exactly 1.0 a verify at
+/// temperature 0.8 -- only the constructed first draft token lands). What is open is the
+/// curve between them: acceptance against temperature at depth, which decides where a
+/// sampling lane buys anything from an n-gram drafter. Two tests here, one at temperature
+/// 0.2 and one at 0.8, the same shape as zz_s9b_deep.blood -- one lane, 32768 copies of
+/// token 279, 32 tokens wanted, three lanes parked, the scheduler's chunked prefill
+/// outside the clock and decode alone timed -- with the eager and spec arms sharing the
+/// boilerplate through one helper, so the two temperatures differ in nothing but the knob.
+namespace glimmer
+
+priv struct DeepOut {
+    out: Vec<u32>
+    pos: u64
+    runs: u64
+    toks: u64
+    ms: f32
+    iters: u64
+}
+
+/// One arm of the deep measurement: fresh caches, one lane busy, the prompt prefilled by
+/// the scheduler outside the clock and the decode alone timed. Returns the lane's reply
+/// and position, the speculative bookkeeping, and the decode window's wall.
+priv fn deep_arm(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    w: RunW,
+    lctx: LoopDev,
+    mut r0: Res,
+    mut r1: Res,
+    mut r2: Res,
+    mut r3: Res,
+    mut r4: Res,
+    mut r5: Res,
+    mut r6: Res,
+    mut r7: Res,
+    pr: [u32],
+    want: u64,
+    temp: f32,
+    seed: u64,
+    spec: bool,
+    k: u64,
+) -> DeepOut
+    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    let pr_len = pr.len()
+    let (kv0, kv1) = kv_new_four_lane(pr_len + 256u64)?
+    let slots: Vec<Slot> = Vec.with_capacity(4u64)
+    slots.push(slot_open(pr, want, temp, seed))
+    slots.push(slot_empty())
+    slots.push(slot_empty())
+    slots.push(slot_empty())
+    if spec {
+        slots[0u64].spec = true
+    }
+    let pace = pace_new()
+    let it_pf = 0u64
+    let t_pf = std.sys.Clock.now()
+    while slots[0u64].pos < pr_len && it_pf < 40000u64 {
+        let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, 1u64,
+            ChunkPick.MostRemaining, move pace, mut r0, mut r1, mut r2, mut r3, mut r4,
+            mut r5, mut r6, mut r7, move slots, spec, k)?
+        slots = stepped.slots
+        pace = stepped.pace
+        it_pf = it_pf + 1u64
+    }
+    let ms_pf = (std.sys.Clock.now() - t_pf).to_f32() / 1.0e6f32
+    std.sys.Stdio.write_out("  ${if spec { "spec" } else { "eager" }} prefill: ${it_pf} chunks, ${ms_pf} ms (untimed window)\n")?
+    let iters = 0u64
+    let t = std.sys.Clock.now()
+    while !all_done(slots.view_of()) && iters < 2000u64 {
+        let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, 1u64,
+            ChunkPick.MostRemaining, move pace, mut r0, mut r1, mut r2, mut r3, mut r4,
+            mut r5, mut r6, mut r7, move slots, spec, k)?
+        slots = stepped.slots
+        pace = stepped.pace
+        iters = iters + 1u64
+    }
+    let ms = (std.sys.Clock.now() - t).to_f32() / 1.0e6f32
+    let out: Vec<u32> = Vec.with_capacity(slots[0u64].out.len())
+    for j in 0..slots[0u64].out.len() {
+        out.push(slots[0u64].out[j])
+    }
+    let pos = slots[0u64].pos
+    let runs = pace.spec_runs
+    let toks = pace.spec_toks
+    kv_free(kv0)
+    kv_free(kv1)
+    DeepOut { out: out, pos: pos, runs: runs, toks: toks, ms: ms, iters: iters }
+}
+
+test "sampled speculation at a deep context: temperature 0.2 over 32768 positions of one token" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        let pr_len = 32768u64
+        let pr: Vec<u32> = Vec.with_capacity(pr_len)
+        for _i in 0..pr_len {
+            pr.push(279u32)
+        }
+        let want = 32u64
+        let temp = 0.2f32
+        let seed = 7u64
+
+        let eager = deep_arm(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+            mut r5, mut r6, mut r7, pr.view_of(), want, temp, seed, false, 8u64) catch {
+            failure => { p.close()?; fail failure } }
+        let spec = deep_arm(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+            mut r5, mut r6, mut r7, pr.view_of(), want, temp, seed, true, 8u64) catch {
+            failure => { p.close()?; fail failure } }
+
+        let agree = 0u64
+        for j in 0..want {
+            if spec.out[j] == eager.out[j] {
+                agree = agree + 1u64
+            }
+        }
+        let per = if spec.runs > 0u64 { spec.toks.to_f32() / spec.runs.to_f32() } else { 0.0f32 }
+        let tps_a = want.to_f32() / (eager.ms / 1000.0f32)
+        let tps_b = want.to_f32() / (spec.ms / 1000.0f32)
+        std.sys.Stdio.write_out("  temp 0.2 decode eager: ${eager.iters} iterations, ${eager.ms} ms, ${tps_a} tok/s\n") catch { _ => () }
+        std.sys.Stdio.write_out("  temp 0.2 decode spec: ${spec.iters} iterations, ${spec.ms} ms, ${tps_b} tok/s, ${spec.runs} verifies, ${spec.toks} from drafts, ${per} accepted a verify, agreement ${agree} of ${want}\n") catch { _ => () }
+
+        assert spec.out.len() == want
+        assert spec.pos == pr_len + want
+        assert spec.runs > 0u64
+        assert spec.toks >= spec.runs
+
+        res_free(r0)
+        res_free(r1)
+        res_free(r2)
+        res_free(r3)
+        res_free(r4)
+        res_free(r5)
+        res_free(r6)
+        res_free(r7)
+        p.close()?
+    }
+}
+
+test "sampled speculation at a deep context: temperature 0.8 over 32768 positions of one token" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        let pr_len = 32768u64
+        let pr: Vec<u32> = Vec.with_capacity(pr_len)
+        for _i in 0..pr_len {
+            pr.push(279u32)
+        }
+        let want = 32u64
+        let temp = 0.8f32
+        let seed = 7u64
+
+        let eager = deep_arm(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+            mut r5, mut r6, mut r7, pr.view_of(), want, temp, seed, false, 8u64) catch {
+            failure => { p.close()?; fail failure } }
+        let spec = deep_arm(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+            mut r5, mut r6, mut r7, pr.view_of(), want, temp, seed, true, 8u64) catch {
+            failure => { p.close()?; fail failure } }
+
+        let agree = 0u64
+        for j in 0..want {
+            if spec.out[j] == eager.out[j] {
+                agree = agree + 1u64
+            }
+        }
+        let per = if spec.runs > 0u64 { spec.toks.to_f32() / spec.runs.to_f32() } else { 0.0f32 }
+        let tps_a = want.to_f32() / (eager.ms / 1000.0f32)
+        let tps_b = want.to_f32() / (spec.ms / 1000.0f32)
+        std.sys.Stdio.write_out("  temp 0.8 decode eager: ${eager.iters} iterations, ${eager.ms} ms, ${tps_a} tok/s\n") catch { _ => () }
+        std.sys.Stdio.write_out("  temp 0.8 decode spec: ${spec.iters} iterations, ${spec.ms} ms, ${tps_b} tok/s, ${spec.runs} verifies, ${spec.toks} from drafts, ${per} accepted a verify, agreement ${agree} of ${want}\n") catch { _ => () }
+
+        assert spec.out.len() == want
+        assert spec.pos == pr_len + want
+        assert spec.runs > 0u64
+        assert spec.toks >= spec.runs
+
+        res_free(r0)
+        res_free(r1)
+        res_free(r2)
+        res_free(r3)
+        res_free(r4)
+        res_free(r5)
+        res_free(r6)
+        res_free(r7)
+        p.close()?
+    }
+}
