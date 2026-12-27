@@ -1696,6 +1696,49 @@ cost. Credits: the fused single walk with online rescaling is FlashAttention's s
 2022), the row added to section 9; the half-warp fold is the same decomposition the split-KV fold of this
 repository already uses, applied inside a warp.
 
+### 8.23 What the fused walk is actually bound by: instruction issue, not memory
+
+Section 8.22's fused kernel reads 134 MB in 2949 us, 45 GB/s where `read_bench` streams 1.69 TB/s of
+the same card, and the gap had to be explained before anything was built on top of it. Four
+restructurings of the walk were measured in a standalone driver-API bench that loads the same
+NVRTC PTX the engine loads (`fourlane-s4-forward-evidence/attn-bench/`, harness and every variant),
+each changing one thing about the inner loop:
+
+| variant | what changed | us at 170 groups | verdict |
+|---|---|---|---|
+| shipped v1 | -- | 2949 (engine) / 3289 (bench) | the baseline |
+| specialised walks | the 64-bit slot divide hoisted out of the linear walk (the SASS shows `MUFU.RCP` per iteration even on the linear path: a select evaluates both arms) | 3290 | no gain, 11% worse |
+| `#pragma unroll 2`, software prefetch | two iterations of loads in flight | 3910, 3900 | worse: registers 40->44+ cost the third resident block |
+| warp-per-slice | the sixteen warps of a block walk disjoint position ranges, partials folded in shared memory -- sixteen distinct streams instead of one shared | 4139 | worse |
+| eight positions batched | four pair-iterations' loads issued as one group before any processing | 3401 | no gain |
+| K/V tile staged in shared memory | the block loads its tile once, co-operatively and coalesced; all sixteen warps compute from shared memory | 2865 | 13%, not the 4x the request theory predicted |
+
+**Two measurements decide it.** The batch sweep at one span: 444.7, 868.9, 1693.4, 3288.9 us at
+batch 1, 2, 4, 8 -- *perfectly linear in the batch*, although every batched position reads the same
+134 MB the first one already fetched. And the instruction count: a (position, query-head) item costs
+about 57 issued instructions a lane (16 FMA of dot, 4 shuffles, 2 `MUFU.EX2`, 16 rescale-and-accumulate
+FMA, 6 loads, addressing), the call is 8 x 32 x 262136 = 67M items, and 67M x 57 / 170 multiprocessors
+/ 4 issue slots a cycle / 2.1 GHz = 2.7 ms. **The kernel is instruction-issue-bound**, and that is
+why every memory-shaped fix -- divide removal, unrolling, prefetch, slicing, batching, staging --
+measured flat or worse: they do not touch the item count, and the ones that cost registers lost more
+occupancy than they bought.
+
+The shipped kernel stays v1 (2949 us): the shared-memory tile is 13% at 64 registers and 33 KB of
+shared, which is not worth the port until the real bound moves. What would move it:
+
+- **DP4A**: the key dot is int8 x fp32; converting the query to int8 per head (one scale a head,
+  the same shape the KV cells already have) turns the 16 FMA of the dot into 4 `dp4a`, about 20% of
+  the item. The parity gates (8.5's 0.15 logit bound, 8/8 argmax) decide whether the quantised query
+  holds -- measurable in the standalone bench before anything touches the engine.
+- **Tensor cores**: the walk is a 32x1542 x 1542x128 matmul pair; `mma`/IMMA replaces the whole
+  scalar inner loop with the unit the card has for exactly this shape, the way FlashAttention, vLLM
+  and SGLang's prefill kernels are actually written. A big build with the same Q-quantisation
+  question in front of it, and the item count it removes is the 2.7 ms floor itself.
+
+Credits: the shared-memory K/V tile is FlashAttention's own structure (Dao et al., 2022), and the
+negative result is recorded because it is the evidence that rules the request theory out. The
+instruction count and the batch-linearity are ours.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
