@@ -184,7 +184,7 @@ test "s7g one attention call at a 2048-position window" {
                 cuda.Gpu.sync()?
                 let serial_w: Vec<f32> = Vec.with_capacity(32u64 * 128u64 * 4u64)
                 for lane in 0..4u64 {
-                    let got: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+                    let got: Vec<f32> = blood_inference.zeros(32u64 * 128u64)
                     cuda.Gpu.download(c.lanes[lane].scratch.out, mut got.view_of_mut())?
                     for i in 0..32u64 * 128u64 {
                         serial_w.push(got[i])
@@ -194,7 +194,7 @@ test "s7g one attention call at a 2048-position window" {
                 attn_line("batched", "window", WINDOW, lanes, cb)?
                 let worst_w: f32 = 0.0f32
                 for lane in 0..4u64 {
-                    let got: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+                    let got: Vec<f32> = blood_inference.zeros(32u64 * 128u64)
                     cuda.Gpu.download(c.lanes[lane].scratch.out, mut got.view_of_mut())?
                     for i in 0..32u64 * 128u64 {
                         let d = got[i] - serial_w[lane * 32u64 * 128u64 + i]

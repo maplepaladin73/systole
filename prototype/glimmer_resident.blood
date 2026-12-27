@@ -1305,10 +1305,13 @@ pub fn layer_res4(
     kv_put_dev(k1, 1u64, l, pos1, r1.kvbuf)?
     kv_put_dev(k2, 2u64, l, pos2, r2.kvbuf)?
     kv_put_dev(k3, 3u64, l, pos3, r3.kvbuf)?
-    kv_attend_dev(k0, 0u64, l, r0.q, r0.attn, pos0 + 1u64)?
-    kv_attend_dev(k1, 1u64, l, r1.q, r1.attn, pos1 + 1u64)?
-    kv_attend_dev(k2, 2u64, l, r2.q, r2.attn, pos2 + 1u64)?
-    kv_attend_dev(k3, 3u64, l, r3.q, r3.attn, pos3 + 1u64)?
+    // The four lanes' attention through `kv_attend_dev4`, which batches the four launches into one
+    // pair wherever a lane's own launch would leave the wave underfilled -- the windowed ring runs
+    // 3.31x that way, bit-identically (s7g) -- and keeps the serial form at spans whose group count
+    // already fills the card, where the batch measured slower. Every call site hands the same
+    // four-lane cache in as k0..k3, and the batch reads its four lanes from k0.
+    kv_attend_dev4(k0, l, r0.q, r1.q, r2.q, r3.q, r0.attn, r1.attn, r2.attn, r3.attn,
+        pos0 + 1u64, pos1 + 1u64, pos2 + 1u64, pos3 + 1u64)?
 
     // the per-channel gate on the attention output, then the output projection for all four
     cuda.Gpu.res_gate(r0.attn, r0.qg, Q_ROWS, Q_ROWS)?
