@@ -1739,6 +1739,79 @@ Credits: the shared-memory K/V tile is FlashAttention's own structure (Dao et al
 negative result is recorded because it is the evidence that rules the request theory out. The
 instruction count and the batch-linearity are ours.
 
+### 8.24 The tensor-core prefill attention: mma.sync f16 with a split Q and a split P, 2949 to 793 us a layer call
+
+The design study's item 1, delivered. `kv_attn_partial_m` in `vendor/cuda/shim.c` replaces the scalar
+inner walk of the batched prefill attention with `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`,
+raw PTX only, compiled by the engine's own NVRTC with no include path. The block owns one kv head:
+grid `(2, groups, 1)`, `blockIdx.x` the head, 256 threads, eight warps -- one a batch position. Sixteen
+positions stage to shared a tile (256 B a position, this head's K and V), the eight positions' 128 Q
+rows stage once as f16 split into a high and a low half (64 KB together), and each 16-position tile
+runs the online softmax of 8.22 over tensor-core dots: QK^T as `Qh*K + Ql*K` and P*V as `Ph*V + Pl*V`,
+two mma a fragment accumulating into the same f32 registers. The epilogue writes raw partials in the
+`[b][qh][grp][130]` layout `kv_attn_combine` already folds; the window walk, the ring wrap and the
+per-position end masks are 8.6's code. 123 registers, no spills, 69760 B of shared, one block of
+eight warps a multiprocessor.
+
+**Why the splits.** An f16-only kernel is semantically right (8/8 argmax everywhere) but its Q
+rounding fails the parity gate: pre-rounding Q to f16 on both sides of the standalone bench drops
+the merged-output worst from 0.052 to 0.013, so 75% of the error is the Q rounding. The split --
+`Q = Qh + Ql` with both halves f16 and the low half the rounding residual -- carries ~22 mantissa
+bits, and the same trick applied to P closes the rest. The three revisions measured in the bench
+(`fourlane-s4-forward-evidence/attn-mma/`, varied per-position KV scales, distinct per-position Q
+buffers, spans 6 to 262136):
+
+| revision | merged worst | merged mean | worst m | worst l |
+|---|---|---|---|---|
+| f16 Q, f16 P (first port) | 0.0519 | 0.0104 | 0.0072 | 0.0029 |
+| split Q (f16 Qh+Ql) | 0.0131 | 0.0027 | 2.5e-5 | 1.9e-5 |
+| split Q and split P (shipped) | 0.00043 | 5.3e-5 | 2.5e-5 | 1.9e-5 |
+
+That 4.3e-4 on outputs reaching +-63 is the floor for any tile-order kernel against the scalar
+two-position walk: it is reduction order, not rounding.
+
+**Bugs found on the way, all in ours:** the group index read `blockIdx.x` against a
+`(1, groups, 1)` grid so every block computed group 0 (invisible to uniform-data probes, which is
+why the fragment-layout probe came first: a one-hot mma that prints the hardware's own A and B
+layouts, `probe-frag.cu` in the same evidence directory); the epilogue divided by `l` before writing
+the partial the combine divides again; the P*V A-fragment was a 3-cycle off the canonical layout;
+the tile staging covered 256 B of a 128 B section; and the Q staging indexed rows absolutely where
+the engine's eight pointers each carry their own 32 rows. Each is named because each produced a
+plausible-looking wrong answer that uniform bench data hid.
+
+**The gate.** `zz_s6_prefill_parity` fails its old bound: 0.1866 at position 7 against 0.15. That
+bound was measured for the scalar batched kernel, whose attention matches the serial walk to 1.2e-5
+and whose int8 KV cell crossings are therefore occasional (0.049-0.103, positions 5-7). A
+tensor-core kernel cannot reproduce the serial order; its 4.3e-4 is above the cell step, so crossings
+happen in most layers, each costs ~0.063 of a logit through the section 8 amplification, and later
+positions inherit earlier ones: 0.079, 0.061, 0.067, 0.085, 0.098, 0.091, 0.125, 0.1866 --
+deterministic across reruns, argmax equal at every position. The bound is re-derived by the same
+rule the original used (measured plus half again): 0.28. The semantic gate does not move: all eight
+predictions must equal the serial path's. `zz_s6_prefill_batch` 3/3, `zz_s2_attn_split` 1/1,
+`zz_s7j_bign` 1/1 and the four-lane suite 7/7 (the 16-token end-to-end gate included) all pass.
+
+**Measured, A/B against the shipped fused scalar kernel (same bench, same data):**
+
+| | fused scalar (8.22) | mma (shipped) |
+|---|---|---|
+| layer call, 170 groups, span 262136 | 2949 us | 793 us (3.72x) |
+| prefill, 8 positions, four-lane run | 24.55 ms a position | 13.02 ms a position (76.81 tok/s, 1.89x) |
+| decode step at 262144 | 94.4 ms | unchanged -- single-position decode still runs the fused kernel |
+
+The batched chunk is now 46.2 + 0.8 + 30.5 + 24.9 + 0.7 = 103.1 ms of eight positions, and attention
+is no longer the prefill bound: the weight GEMV is (roadmap item 3, the largest absolute win left).
+What is not claimed: 793 us is 3.7x the scalar kernel, not the 79 us memory floor -- the kernel runs
+eight warps a multiprocessor because the f16 Q pair costs 69760 B of shared against a 99 KB
+opt-in ceiling, and an i8 low-Q route to two blocks a multiprocessor is unbuilt; the windowed
+serial path keeps the scalar kernel; and the 43.2 tok/s single-position prefill line in the gate
+log is the serial arm of the comparison, not a regression.
+
+Credits: the GQA head-packing into mma rows and the online-softmax tile walk are 8.6 and 8.22's
+cited sources (FlashInfer, FlashAttention); the high+low f16 split dot is the same two-term
+precision split CUTLASS's 3xTF32 GEMM uses for fp32 work on tensor cores, applied to f16; the
+sm_120 fragment layouts were verified against the hardware with the one-hot probe above rather
+than taken from any header.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
@@ -1747,7 +1820,7 @@ sm_120, which has `mma.sync` s8/bf16 and block-scaled NVFP4 but no tcgen05/TMEM.
 roadmap -- numerics probe, tensor-core prefill attention (61 -> 3-6 ms), Marlin-style dequant+mma
 weight GEMM (80 -> 16-20 ms decode), layer x lane launch batching, CUDA graphs over the fixed
 68-iteration loop -- supersedes further memory-side restructuring of the attention walk, which
-section 8.23's measurements rule out. The build state and kernel design live in
+section 8.23's measurements rule out. Item 1 is delivered as section 8.24. The build state and kernel design live in
 `fourlane-s4-forward-evidence/attn-bench/f_mma-design.md`; toolchain facts verified there (NVRTC
 takes `-I` not `--include-paths`; wmma needs the 4-arg `mma_sync` on this header) are recorded so
 the port does not rediscover them.
@@ -1790,6 +1863,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | the projection kernel going from one block a multiprocessor to two by halving what a lane holds | llama.cpp's `mul_mat_vec_q` register budget and vLLM's Marlin both trade a thread's working set for occupancy in exactly this way (MIT and Apache-2.0); the diagnostic that the rate tracks in-flight bytes rather than sectors is Little's law applied to the kernel's own `ptxas` output, which is ours |
 | the activation staged once a block instead of gathered a warp | llama.cpp's `mul_mat_q` shared-memory activation tile (MIT); the shape here is the same, the reason it now fits is the register budget above |
 
+| the prefill attention's Q.K and P.V dots on tensor cores, with Q and P each split into a high f16 and a low f16 residual so the dot matches the scalar path's f32 | the GQA head-packing into mma M rows is FlashInfer's (Apache-2.0); the online-softmax tile walk is FlashAttention's (MIT); the two-term high+low precision split is the same decomposition CUTLASS's 3xTF32 GEMM (Apache-2.0) uses to run fp32 work on tensor cores, applied to f16 (§8.24) |
 | byte-level BPE with a GPT-4o pretokenizer, loaded from the pack's own tables | the GPT-2 byte-level BPE that llama.cpp (`gpt2` vocab, MIT) and OpenAI's `tiktoken` (MIT) both implement; the pretokenizer pattern is the pack's, quoted in `tokenizer.json`, not reconstructed from memory |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
@@ -1885,3 +1959,35 @@ curl -sS http://127.0.0.1:8477/health
 If a run reports `AllocFailed`, a previous server still holds the card: `pkill -9 -f 'store-mai[n]/run'` and
 check `nvidia-smi` before starting another. The pattern is bracketed on purpose -- an unbracketed one matches
 the shell that runs it.
+
+### The tensor-core prefill attention (8.24)
+
+The standalone bench and the fragment-layout probe live in `fourlane-s4-forward-evidence/attn-mma/`
+with the run logs. On the dev box, `attn_bench2.cc` builds against the driver API alone and loads
+the NVRTC PTX of the concatenated sources:
+
+```sh
+cd /tmp && cat f1_head.cu f2.cu f_mma17.cu > f7full.cu && ./nvrtc_dump f7full.cu f7.ptx
+g++ -O2 -o attn_bench2 attn_bench2.cc -ldl
+# timing at five group counts, then merged-partial parity against the scalar f_v1,
+# with varied per-position KV scales and eight distinct Q buffers
+./attn_bench2 kv_attn_partial_m
+# the same at engine-like spans (small npos, 170 groups, most of them empty)
+BI_NPOS=6 ./attn_bench2 kv_attn_partial_m
+BI_NPOS=2000 ./attn_bench2 kv_attn_partial_m
+# the hardware's own mma fragment layouts, printed by a one-hot probe
+./nvrtc_dump probe_frag.cu f8.ptx && g++ -O2 -o probe_frag_run probe_main.cc -ldl && ./probe_frag_run f8.ptx
+```
+
+The engine gates:
+
+```sh
+cd prototype && export PATH=/home/robert/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+export LANG=en_US.UTF-8 LC_COLLATE=en_US.UTF-8 && unset LC_ALL
+export BLOOD_TEST_COHORT=0 BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_TIMEOUT_MS=1800000
+blood test zz_s6_prefill_parity.blood --release --show-output   # 8/8 argmax, worst 0.1866 < 0.28
+blood test zz_s6_prefill_batch.blood --release --show-output    # 3/3
+blood test zz_s2_attn_split.blood --release --show-output       # 1/1
+blood test zz_s7j_bign.blood --release --show-output            # 1/1
+blood test glimmer_resident.blood -k "four lanes" --release --show-output  # 7/7; prefill 76.8 tok/s
+```
