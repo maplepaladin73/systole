@@ -9,7 +9,7 @@ priv const FIXTURE_TOKENS: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32
 
 test "the Blood forward pass predicts Paris, as the numpy reference does" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let opened: Option<pack.Pack> = try {
             Option.Some(pack.open(path)?)
         } catch {
@@ -121,7 +121,7 @@ test "the Blood forward pass predicts Paris, as the numpy reference does" {
 
 test "the int8 cache holds the forward pass to the same Paris" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let opened: Option<pack.Pack> = try {
             Option.Some(pack.open(path)?)
         } catch {
@@ -191,7 +191,7 @@ test "the int8 cache holds the forward pass to the same Paris" {
 /// computed against the wrong positions, and the output stays plausible — which is the worst kind of bug.
 test "prefill and one token of continuation match one pass over all five" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let opened: Option<pack.Pack> = try {
             Option.Some(pack.open(path)?)
         } catch {

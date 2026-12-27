@@ -3,7 +3,7 @@
 # client: python3 raw socket, timestamps are seconds from the first send
 
 gpu used before: 22 MiB
-  opening /home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt
+  opening ~/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt
   uploaded 262 four-bit tensors
   kv bytes: full 7366115328, core only 2266497024
   tokenizer loaded: a request may name its prompt as text

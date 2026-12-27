@@ -32,7 +32,7 @@ make the same five calls measure five times slower. Detail in `prototype/README.
 ## 0. Publishing, and the private repo
 
 The engine is a folder inside a 16 GB private workspace repository
-(`/home/robert/.openclaw/workspace`, branch `master`, no remote). It also exists as its own
+(`~/.openclaw/workspace`, branch `master`, no remote). It also exists as its own
 repository, **private**: `https://github.com/maplepaladin73/systole`, branch `main`.
 That one holds only `research/blood-inference-engine` (31 files, with the history the workspace repo
 has for that folder), produced with `git subtree split -P research/blood-inference-engine`. Nothing
@@ -41,17 +41,17 @@ about this project is public: an anonymous request for the repo returns 404.
 It stays private until Rob says otherwise. To publish, the only step is flipping visibility:
 `gh repo edit maplepaladin73/systole --visibility public`.
 
-**robert2 has no GitHub credentials**, so pushes go out from the Mac, where `gh` is logged in as
+**the host has no GitHub credentials**, so pushes go out from the Mac, where `gh` is logged in as
 `maplepaladin73`. The cycle after committing here:
 
 ```sh
-# on robert2 — rebuild the split branch and hand it over as a bundle
-cd /home/robert/.openclaw/workspace
+# on the host — rebuild the split branch and hand it over as a bundle
+cd ~/.openclaw/workspace
 git subtree split -P research/blood-inference-engine -b engine-split   # reuses the existing branch
 git bundle create /tmp/engine.bundle engine-split
 
 # on the Mac — where gh holds the credentials
-scp robert2:/tmp/engine.bundle /tmp/engine.bundle
+scp the host:/tmp/engine.bundle /tmp/engine.bundle
 git -C /tmp/engine-push fetch /tmp/engine.bundle engine-split
 git -C /tmp/engine-push push origin FETCH_HEAD:main
 ```
@@ -61,7 +61,7 @@ bundle's head.
 
 **`basalt` is currently stopped** (the 2026-12-25 maintenance window). It was a transient systemd user
 unit, `gl-loop-serve.service`, running a 30B NVFP4 model, and it held 26.3 GB of the 32.6 GB card.
-Restart it with `/home/robert/maintenance/restart-basalt.sh` on robert2, or re-create the unit with the
+Restart it with `~/maintenance/restart-basalt.sh` on the host, or re-create the unit with the
 `systemd-run` line in the comment at the top of that script; the captured unit file sits beside it. Do
 not leave the card in this state without telling Rob.
 
@@ -104,11 +104,11 @@ without his OK. No optional extras; he wants measurable results.
 
 ### Verified facts (evidence)
 
-- Blood **0.0.21** installed on robert2 at `/home/robert/.blood/bin/blood`.
+- Blood **0.0.21** installed on the host at `~/.blood/bin/blood`.
 - `blood new hello && blood test && blood run` works.
 - All 6 `blas.cblas.Live` FFI tests pass when `LIBRARY_PATH=/tmp` (symlink
   `/tmp/libopenblas.so` → `/usr/lib/x86_64-linux-gnu/libopenblas.so.0`).
-- GGUF read of `/home/robert/models/lfm3-omni/LFM3-Omni-2B-Q8_0.gguf`:
+- GGUF read of `~/models/lfm3-omni/LFM3-Omni-2B-Q8_0.gguf`:
   - version 3, 287 tensors, 43 KV entries, file_type 7 (Q8_0), 1,846,240,768 bytes
   - architecture `lfm3`, name "LFM3 Omni 2B", embedding_length 2048,
     tokenizer.ggml.tokens count 128000
@@ -146,7 +146,7 @@ without his OK. No optional extras; he wants measurable results.
 
 ---
 
-## 3. Files (all under `/home/robert/.openclaw/workspace/research/blood-inference-engine/`)
+## 3. Files (all under `~/.openclaw/workspace/research/blood-inference-engine/`)
 
 | Path | What |
 |---|---|
@@ -171,12 +171,12 @@ Knowledge page: "Blood Inference Engine" (type project) — id
 
 ---
 
-## 4. Environment — robert2 (the host these files live on)
+## 4. Environment — the host (the host these files live on)
 
 - User `robert`, 32 cores, ~89 GB RAM. **RTX 5090 (32 GB)**, driver 595.91.07.
-- **CUDA 12.9 toolkit present**: `/usr/local/cuda` (libcudart.so.12, libcublas.so.12, nvcc at `/home/robert/bin/nvcc`).
+- **CUDA 12.9 toolkit present**: `/usr/local/cuda` (libcudart.so.12, libcublas.so.12, nvcc at `~/bin/nvcc`).
 - Clang 18.1.8 (`clang-18`; plain `clang` not on PATH — Blood's compiler locates it itself).
-- Blood: `/home/robert/.blood/bin/blood` (v0.0.21). Put it on PATH for every shell.
+- Blood: `~/.blood/bin/blood` (v0.0.21). Put it on PATH for every shell.
 - OpenBLAS runtime exists but the dev symlink does not: `libopenblas.so.0` is in
   `/usr/lib/x86_64-linux-gnu/`. Workaround used:
   ```sh
@@ -200,7 +200,7 @@ Knowledge page: "Blood Inference Engine" (type project) — id
   `pkg/gguf/README.md`, `pkg/gpu/README.md`, `docs/`.
   Re-vendoring after a repo update = copy the three package folders into `prototype/vendor/`.
 
-### Models on robert2 (`/home/robert/models/`)
+### Models on the host (`~/models/`)
 
 | Model | Size | Notes |
 |---|---|---|
@@ -218,9 +218,9 @@ simplest "full transformer block" target — see step 2b.
 ## 5. Build / test / run (exact commands)
 
 ```sh
-export PATH="/home/robert/.blood/bin:$PATH"
+export PATH="~/.blood/bin:$PATH"
 export LIBRARY_PATH="/tmp:$LIBRARY_PATH"   # see the three symlinks below
-cd /home/robert/.openclaw/workspace/research/blood-inference-engine/prototype
+cd ~/.openclaw/workspace/research/blood-inference-engine/prototype
 
 BLOOD_TEST_COHORT=0 blood test   # 25 tests; cohorting MUST be off, see below
 blood run        # all steps, prints every check
@@ -609,7 +609,7 @@ Atlas baseline on Spark pair: ~30-35 tok/s decode, ~1.0-1.5K prefill.
   `pkg/gpu/README.md` in the repo (gpu = graphics/Vulkan only, NOT CUDA).
 - Original decision/claims: Knowledge page "Blood Inference Engine"
   (`cc9fa054-c39a-4c84-83e5-346a18e307df`); `plan.md` here.
-- **Reference implementation for arch `lfm3`: `/home/robert/llama.cpp-omni`** (a llama.cpp
+- **Reference implementation for arch `lfm3`: `~/llama.cpp-omni`** (a llama.cpp
   fork that implements LFM3, built in `build/bin`, CPU or GPU). These are the files that
   answered every semantic question in step 2b: `src/models/lfm3.cpp` (block graph),
   `src/models/lfm-base.cpp` (shortconv, dense FFN), `src/llama-graph.cpp` (QKV/attn),
@@ -617,10 +617,10 @@ Atlas baseline on Spark pair: ~30-35 tok/s decode, ~1.0-1.5K prefill.
   (`rotate_pairs`, `ggml_rope_cache_init`, `ggml_compute_forward_ssm_conv_f32`).
   Verification recipe: `llama-server -m <gguf> -ngl 0 --port 8391`, then
   `POST /tokenize` for ids and `POST /completions` with `n_probs: 20, temperature: 0`
-  for reference logprobs. Stop it afterwards; the GPU on robert2 is usually busy.
+  for reference logprobs. Stop it afterwards; the GPU on the host is usually busy.
 - Independent numpy twin of the graph, kept in-tree: `prototype/tools/ref_lfm3.py`
   (`python3 tools/ref_lfm3.py <gguf> [comma,separated,token,ids]`).
-- Atlas (the incumbent): `/home/robert/repos/atlas` (fork
+- Atlas (the incumbent): `~/repos/atlas` (fork
   `maplepaladin73/atlas`, upstream `Atlas-Inf/atlas`), not modified by this project.
 
 ## State at the end of the 22-tokens-a-second session
@@ -645,23 +645,23 @@ them; the plumbing was worth 16.
 **Next, in the order they should be tried.** (1) The remaining 26 ms of host work, which is now the residual
 adds, the attention gate, `kv_write`'s host vectors and the per-token embedding row -- each needs timing
 before it needs fixing, since two of the last three guesses were wrong. (2) The loop adapter, from
-`/home/robert/loop-glimmer/train/stageB/ckpt_900.safetensors`, shaped after `src/models/museglimmer/loop/`
+`~/loop-glimmer/train/stageB/ckpt_900.safetensors`, shaped after `src/models/museglimmer/loop/`
 in basalt: entry and a per-layer mixer on the residual, with `attn_norm` re-run after each pass. Nothing
 serves a token over a socket yet; sampling and an OpenAI-compatible server are entirely unbuilt. (3) Speed
 past about 50 tokens a second needs either the tensor-core GEMV (dequantise a code tile to bf16 in shared,
 mma into f32 accumulators -- activation traffic is 256 B per 9 B of codes with four lanes, which is why the
 plain-CUDA version is 4.5 passes) or speculative decoding at 2.6 accepted drafts a pass.
 
-**Environment.** `ssh robert2`, workspace `/home/robert/.openclaw/workspace/research/blood-inference-engine`,
-pack `/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt`, tests
+**Environment.** `ssh the host`, workspace `~/.openclaw/workspace/research/blood-inference-engine`,
+pack `~/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt`, tests
 `BLOOD_TEST_TIMEOUT_MS=900000 BLOOD_GLIMMER_DEVICE=1 BLOOD_TEST_COHORT=0 BLOOD_NO_VERDICT_CACHE=1 blood test
--k <substring> --show-output`. `basalt` is stopped and its restart script is `/home/robert/restart-basalt.sh`
+-k <substring> --show-output`. `basalt` is stopped and its restart script is `~/restart-basalt.sh`
 -- do not restart it without asking Rob. The shim now prints NVRTC's own log on a kernel that will not
 compile, which is how a stray brace was found in one run rather than an hour.
 
 ## The loop adapter, read from the checkpoint rather than guessed
 
-`/home/robert/loop-glimmer/train/stageB/ckpt_900.safetensors` holds 494 tensors, all F32, no metadata.
+`~/loop-glimmer/train/stageB/ckpt_900.safetensors` holds 494 tensors, all F32, no metadata.
 Read out, they are the loop's topology, so the adapter has a target instead of a guess:
 
 ```

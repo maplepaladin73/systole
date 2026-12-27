@@ -266,7 +266,7 @@ pub fn forward_looped_at(
 test "a zeroed adapter makes the looped pass reproduce the base logits" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let tokens: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let opened: Option<pack.Pack> = try {
             Option.Some(pack.open(path)?)
         } catch {
@@ -320,7 +320,7 @@ test "a zeroed adapter makes the looped pass reproduce the base logits" {
 test "the looped forward matches the numpy oracle on the fixture prompt" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let tokens: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let opened: Option<pack.Pack> = try {
             Option.Some(pack.open(path)?)
         } catch {
@@ -414,7 +414,7 @@ test "the served loader reproduces the entry and mixer vectors" {
 test "the entry moves the anchor by the amount the oracle reports" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let tokens: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
@@ -454,7 +454,7 @@ test "the entry moves the anchor by the amount the oracle reports" {
 test "dump the pass-1 core stream for comparison" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let tokens: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
@@ -494,7 +494,7 @@ test "one token at a time lands where the batch lands" {
         let five: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
         let six: [u32; 6] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32]
         let one: [u32; 1] = [13796u32]
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
@@ -540,7 +540,7 @@ test "measure where a looped token spends its time" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let five: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
         let one: [u32; 1] = [13796u32]
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }

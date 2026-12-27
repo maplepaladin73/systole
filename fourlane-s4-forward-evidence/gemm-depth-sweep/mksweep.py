@@ -1,5 +1,6 @@
-SHIM = "/home/robert/.openclaw/workspace/research/blood-inference-engine/prototype/vendor/cuda/shim.c"
-WGEMM = "/home/robert/.openclaw/workspace/research/blood-inference-engine/fourlane-s4-forward-evidence/gemm-tma/w_gemm.cu"
+import os
+SHIM = os.path.expanduser("~'/.openclaw/workspace/research/blood-inference-engine/prototype/vendor/cuda/shim.c")'
+WGEMM = os.path.expanduser("~'/.openclaw/workspace/research/blood-inference-engine/fourlane-s4-forward-evidence/gemm-tma/w_gemm.cu")'
 OUT = "/tmp/w_sweep.cu"
 
 shim = open(SHIM, encoding="utf-8").read()

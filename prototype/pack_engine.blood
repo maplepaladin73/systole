@@ -8,7 +8,7 @@
 /// every fallible step here is either caught or resolved with `??`.
 namespace blood_inference
 
-priv const DEFAULT_PACK: str = "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+priv const DEFAULT_PACK: str = "Amuse-Glummer-30B-v1-NVFP4.basalt"
 
 priv fn pack_path() -> str needs { std.sys.Env } {
     std.sys.Env.var("BLOOD_PACK") ?? DEFAULT_PACK

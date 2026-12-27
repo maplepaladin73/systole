@@ -1,1 +1,5 @@
-._*
+__pycache__/
+*.pyc
+# rig-local model links: the engine resolves packs by name from the package root
+prototype/Amuse-Glummer-30B-v1-NVFP4.basalt
+prototype/LFM3-Omni-2B-Q8_0.gguf

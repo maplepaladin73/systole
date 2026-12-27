@@ -3,7 +3,7 @@
 Target: replace the scalar fused walk (2949 us, instruction-issue-bound at 57 inst/item) with
 mma.sync s8 tiles per DESIGN-STUDY.md item 1. Predicted 0.25-0.5 ms/call, then memory-bound.
 
-## Toolchain facts (verified on robert2 this session)
+## Toolchain facts (verified on the host this session)
 
 - NVRTC (12.9, loaded via ldconfig -> /usr/local/cuda/targets/x86_64-linux/lib/libnvrtc.so.12)
   compiles `#include <mma.h>` + wmma bf16 code for sm_120 IF given the option

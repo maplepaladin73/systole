@@ -13,7 +13,7 @@ namespace glimmer
 
 test "a captured decode step answers what an eager step answers, and replaying is cheaper" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let cap = 262144u64
         let p = pack.open(path)?
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }

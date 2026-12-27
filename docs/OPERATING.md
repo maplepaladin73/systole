@@ -6,7 +6,7 @@ cross-referenced to `PERFORMANCE.md`, which is the record; this file is the manu
 ## Start
 
 ```sh
-export PATH=/home/robert/.blood/bin:$PATH
+export PATH=~/.blood/bin:$PATH
 export LIBRARY_PATH=/tmp:${LIBRARY_PATH:-}
 cd research/blood-inference-engine/prototype
 BLOOD_GLIMMER_DEVICE=1 BLOOD_SERVE4_PORT=8477 blood run blood_inference.main --release
@@ -23,7 +23,7 @@ A server left over from an earlier run holds the card's memory and makes the nex
 | variable | default | what it does |
 |---|---|---|
 | `BLOOD_SERVE4_PORT` | 8477 | the port the four lanes serve on |
-| `BLOOD_PACK` | `/home/robert/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt` | the model pack |
+| `BLOOD_PACK` | `~/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt` | the model pack |
 | `BLOOD_GLIMMER_DEVICE` | unset | set to `1` to run on the card |
 | `BLOOD_SCHED_TARGET_MS` | 72 | the delay a decoding lane may see between its own tokens while another prompt fills; the chunk rate is derived from it (`PERFORMANCE.md` §8.16) |
 | `BLOOD_SCHED_DUTY` | unset | pins the chunk rate to one chunk every N steps instead of deriving it — the A/B spelling |
