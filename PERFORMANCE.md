@@ -3703,7 +3703,7 @@ weight read (the decode step is batched as `forward_looped_res4`); FlashInfer's 
 is why the group count rides as a launch argument; llama.cpp's CUDA graphs are the decode-graph
 negative (8.56).
 
-### 8.72 The wrapped-ring batch arm: snapshot + fused write + batch_m attention, 187 launches a chunk (built, CPU gates green, GPU gate requested)
+### 8.72 The wrapped-ring batch arm: snapshot + fused write + batch_m attention, 187 launches a chunk (GPU gate green: 53.32 -> 45.3 ms at 262144)
 
 The arm 8.71 priced is built. `layer_res8` takes a third arm for a windowed layer whose
 2048-slot ring has wrapped:
@@ -3718,11 +3718,14 @@ else                            { 8 x kv_put_dev; 8 x kv_attend_dev }           
   position `pos0 + k` (512 B cells, 4 f32 scales) into snapshot row k before the batch's
   `kv_put_b8` overwrites it; 8 x 512 B + 8 x 16 B scratch per lane (`KvScratch.snap_cells`,
   `snap_scales`, same pattern as `part8`).
-- `kv_attn_partial_m` gains two optional arguments (`snap_cells`, `snap_scales`). When the layer
-  is windowed and a window position's slot was overwritten by a *later* batch position
-  (`k = (slot - (npos - 1)) % cap`, `k < nbatch`, `k > pb`), the staging loads that slot's bytes
-  from snapshot row k instead of the ring; the arithmetic after staging is unchanged.
-  `snap_cells == 0` is the shipped path.
+- `kv_attn_partial_m` gains two optional arguments (`snap_cells`, `snap_scales`). The staged tile
+  is shared by the eight warps, so the snapshot resolution is a pure function of the staged
+  position `p`: an old position (`p < npos - 1`) whose slot the batch overwrote
+  (`k = (slot - (npos - 1)) % cap`, `k < nbatch`) loads its bytes from snapshot row k, and a
+  batch position (`p >= npos - 1`) loads its own ring slot. The arithmetic after staging is
+  unchanged, and `snap_cells == 0` is the shipped path. The first cut resolved by the staging
+  thread's warp index (`k > pb`) and failed the parity gate loudly (worst 1.73 at a straddling
+  start); the position-based resolution brought it to 0.0074.
 - `kv_batch_wrap_ok` (glimmer_kv.blood): windowed && `pos0 + n > cap` plus the group-count
   agreement `kv_batch_ok` already checks. `kv_attend_dev8_wrap` is the wrapped form of
   `kv_attend_dev8`.
@@ -3778,9 +3781,29 @@ the kernel's index formula and bounds, 12 chunk starts) and `probe_launch_count.
 above). Evidence: `fourlane-s4-forward-evidence/prefill-wrapped-ring/` (README, probes, logs,
 `nvrtc_check.py`).
 
-GPU gate to run when the card is free: `zz_s7p_wrapbatch.blood` — bit-identical parity of the
-wrapped arm against the interleaved arm on a 32-slot window ring at a straddling and a
-fully-wrapped start, then the batched chunk at 262144 against the 8.70 53.32 ms.
+**GPU gate, green (the card was freed for it).** `zz_s7p_wrapbatch.blood` passes both arms:
+parity of the wrapped arm against the interleaved arm on a 32-slot window ring at three chunk
+starts (28, straddling; 29, wrapping 5; 33, fully wrapped) is worst |d| **0.0074** against a
+0.05 bound. It is not the 0.0 an earlier draft of the gate asked for: the batch splits its
+groups over the union span and tiles from the union start, so its fold order differs from a
+position that had a launch to itself (the reason §8.6 gives for the batch arm; 0.05 is §8.7j's
+attention-output bound). The full-model parity gate `zz_s7n_prefill_sync` is unchanged from
+8.68/8.70: worst 0.16403 of logits, 8/8 argmax equal.
+
+**Measured chunk at 262144** (head_all=true), four runs in the same window: **45.09, 45.11,
+45.32, 45.35 ms** (zz_s7p, zz_s7n, zz_s7p again, zz_s7m) against 53.32 ms at 8.70 and 53.46 at
+8.69 -- **8.0 ms, 15.0 per cent of the chunk**, six times the 1.64 ms the launch census alone
+priced. The difference is the windowed attention itself: the interleaved arm runs eight
+per-position attention launches per windowed layer call, each reading the whole 2048-position
+window, and the batch arm reads the shared tile once for all eight positions (plus one
+`kv_put_b8` instead of eight serial writes). Regression suite in the same window: 17 test files
+green (zz_s7p 2/2, zz_s7o 2/2, zz_s7m 2/2, zz_s7n 1/1, zz_s6_prefill_parity 1/1,
+zz_s6_prefill_batch 3/3, zz_s5_262k 2/2, zz_s2_attn_split 1/1, zz_s4_fourlane_lanes 1/1,
+zz_s7j_bign 1/1, zz_s7g_attn 1/1, zz_s8_prefix 2/2, zz_s7_lane_engine 1/1, zz_s9_spec 3/3,
+zz_s9c_sample 2/2, glimmer_serve4 20/20, glimmer_resident four lanes 7/7) and
+`blood build blood_inference.main --release` ok. Evidence:
+`fourlane-s4-forward-evidence/prefill-wrapped-ring/` (README, `gpu-gates.txt`, `gates.log`,
+probes, `nvrtc_check.py`).
 
 ## 8bis. The roadmap this work now follows
 

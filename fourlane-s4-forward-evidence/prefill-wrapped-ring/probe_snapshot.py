@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CPU-only probe (8.72): the wrapped-ring snapshot mask is a pure function of pos0 and cap.
 
-`layer_res8`'s interleaved arm (8.71 priced it: 650 launches a chunk, 546 removable) runs
+`layer_res8`'s interleaved arm (8.71 priced it: 850 launches a chunk, 663 removable) runs
 for a windowed layer once the 2048-slot ring has wrapped.  This probe simulates the ring
 by hand — no GPU, no CUDA — and proves the *snapshot shape* that a batched wrapped-ring
 arm would use:
@@ -103,25 +103,26 @@ def snapshot_resolved_reads(pos0, cap, n=8):
 
 
 def kernel_emulated_reads(pos0, cap, n=8):
-    """Literal emulation of the shim kernel's wrapped-batch decode (8.72).
+    """Literal emulation of the shim kernel's wrapped-batch decode (8.72), as shipped.
 
-    Mirrors `kv_attn_partial_m`'s staging + per-warp window mask as shipped in shim.c:
+    Mirrors `kv_attn_partial_m`'s staging + per-warp window mask in shim.c:
       npos      = pos0 + 1                 (first position's count)
       end_max   = npos + 7
-      lo        = end_max - cap if windowed and npos > cap else 0
+      lo        = npos - cap if windowed and npos > cap else 0
       my_end    = npos + pb
       my_lo     = my_end - cap if windowed and my_end > cap else 0
-      for q in [lo, end_max): q's slot = q % cap; resolved to snapshot when
-        k = (slot - (pos0 % cap) + cap) % cap  and  k < n  and  k > pb
-    The warp reads q when q >= my_lo and q < my_end.  The resolved *value* is
-    ("new", q) when the slot is an earlier-or-own batch write (k <= pb) and ("old", q)
-    when the batch's later write clobbered it but the serial arm would have seen the old
-    content (q is then q_b - cap, the old position that had the slot).
+    The staged tile is *shared by the eight warps*, so the snapshot resolution is a pure
+    function of the staged position q (not of the staging thread's warp, which the first cut
+    of 8.72 wrongly used; see the section's parity note):
+      q < pos0 (an old position): slot = q % cap; k = (slot - (pos0 % cap)) % cap;
+        if k < n the slot was overwritten by batch position k -> snapshot row k, which holds
+        the pre-batch content of the slot -> value ("old", slot); else the slot is untouched
+        and holds the same value.
+      q >= pos0 (a batch position): the slot holds q's own new content -> ("new", q).
+    The warp reads q when q >= my_lo and q < my_end, which equals the serial arm's window.
     """
     npos = pos0 + 1
     end_max = npos + n - 1
-    ring_old = {s: ("old", s) for s in range(cap)}
-    new = {pos0 + k: ("new", pos0 + k) for k in range(n)}
     out = []
     for pb in range(n):
         my_end = npos + pb
@@ -132,18 +133,12 @@ def kernel_emulated_reads(pos0, cap, n=8):
             if not (q >= my_lo and q < my_end):
                 continue
             slot = q % cap
-            k = (slot - (pos0 % cap) + cap) % cap
-            if k < n and k > pb:
-                # snapshot row k: the pre-batch content of that slot, which is q (q<pos0 < batch)
-                # if q is the old position; the snapshot stores the slot's content: ("old", slot).
+            if q < pos0:
+                k = (slot - (pos0 % cap) + cap) % cap
+                # q < pos0: old content of the slot (snapshot row k when k < n, ring otherwise)
                 reads.append(("old", slot))
             else:
-                # the slot's post-batch content: batch write if the slot is one of the batch's
-                # slots (k < n), else the untouched old content of that slot.
-                if k < n:
-                    reads.append(("new", pos0 + k))
-                else:
-                    reads.append(("old", slot))
+                reads.append(("new", q))
         out.append(reads)
     return out
 
@@ -206,7 +201,8 @@ def main():
             max_stale_posn = max(max_stale_posn, stale)
     print(f"wrapped chunk: stale (snapshot-resolved) window entries per chunk: "
           f"{max_stale_posn} at most a position (7 slot ring hole), {total_stale} total over 4 chunks")
-    print(f"snapshot bytes: 7 cells x 512 B + 7 scales x 16 B = {7*512} + {7*16} = {7*512+7*16} B a layer call")
+    print(f"snapshot rows: 8 (one a batch offset; at most 7 stale at any position): "
+          f"8 cells x 512 B + 8 scales x 16 B = {8*512} + {8*16} = {8*512+8*16} B a layer call")
     return 0 if worst == 0 else 1
 
 

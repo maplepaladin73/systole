@@ -18,12 +18,14 @@ else                                { 8 x (kv_put_dev; kv_attend_dev) }         
 - **`kv_snap_b8`** (shim.c): one block per batch offset k, 128 threads; copies the ring slot
   of position `pos0 + k` (512 B cells, 4 f32 scales) into snapshot row k before the batch's
   `kv_put_b8` overwrites it. One launch, 8 x 512 B + 8 x 16 B scratch per lane.
-- **`kv_attn_partial_m`** grows two optional arguments (`snap_cells`, `snap_scales`): when the
-  layer is windowed and the batch straddles or has passed the ring, the staging block resolves a
-  window position whose slot was overwritten by a *later* batch position to that snapshot row
-  (`k = (slot - (npos - 1)) % cap`, `k < nbatch`, `k > pb`). The staging loads the same bytes
-  from the snapshot pointer instead of the ring; the arithmetic after staging does not change.
-  With `snap_cells == 0` the shipped path is untouched.
+- **`kv_attn_partial_m`** grows two optional arguments (`snap_cells`, `snap_scales`). The staged
+  tile is shared by the eight warps, so the resolution is a pure function of the staged position
+  `p`: an old position (`p < npos - 1`) whose slot the batch overwrote
+  (`k = (slot - (npos - 1)) % cap`, `k < nbatch`) stages its bytes from snapshot row k, and a
+  batch position (`p >= npos - 1`) stages its own ring slot. The arithmetic after staging does
+  not change; with `snap_cells == 0` the shipped path is untouched. (A first cut resolved by the
+  staging thread's warp index, `k > pb`, which is not the reading warp: the gate caught it at
+  worst 1.73; position-based staging brings it to 0.0074.)
 - **`kv_batch_wrap_ok`** (glimmer_kv.blood): the windowed && `pos0 + n > cap` condition, plus the
   group-count agreement `kv_batch_ok` already checks. `kv_attend_dev8_wrap` is the wrapped form
   of `kv_attend_dev8` (same `kv_attn_batch_m` + combine, snapshot buffers from the lane scratch).
@@ -93,13 +95,21 @@ vs 8.72's 663-removal = 1.08 ms more at the 8.69 calibration). It was evaluated 
   adds one launch a wrapped layer call (the 51 above) and two per-lane scratch buffers (8 x 512
   + 8 x 16 B), with the branch in the staging block once a position, not in the dot inner loop.
 
-## GPU gate (to run when the card is free)
+## GPU gate (run, green)
 
-`prototype/zz_s7p_wrapbatch.blood`:
+`prototype/zz_s7p_wrapbatch.blood` both arms pass:
 
-1. parity: on a 32-slot window ring, the wrapped arm's eight attention outputs are bit-identical
-   to the interleaved arm's at three chunk starts (straddle: 28, fully wrapped: 33, and one more);
-2. rate: `forward_prefill` batched at 262144 against the 8.70 53.32 ms.
+1. parity on a 32-slot window ring at three chunk starts (28 straddling, 29 wrapping 5, 33 fully
+   wrapped): worst |d| **0.0074** wrapped vs interleaved against a 0.05 bound (the 0.05 is
+   zz_s7j's attention-output bound; exact 0.0 is not available because the batch's group split
+   and tile start are the union's, not each position's -- section 8.6's reason). Caches are
+   filled through position 28 so no start reads an unwritten slot.
+2. rate: `forward_prefill` batched at 262144 measures **45.09 / 45.11 / 45.32 / 45.35 ms**
+   (zz_s7p, zz_s7n, zz_s7p again, zz_s7m) against 53.32 ms at 8.70 -> 8.0 ms, 15.0 per cent.
+
+Full-model parity `zz_s7n_prefill_sync`: worst 0.16403 of logits, 8/8 argmax equal (unchanged
+from 8.68/8.70). Regression suite: 17 files green (counts in PERFORMANCE.md 8.72 and
+`gpu-gates.txt`), `blood build blood_inference.main --release` ok.
 
 ## Survey (technique + credit)
 
@@ -126,4 +136,4 @@ external design: the wrap is a snapshot of the 8 overwritten slots plus an index
 - `probe_launch_count.py` / `probe_launch_count.log` — the launch census and three-way price.
 - `nvrtc_check.py` — CPU NVRTC compile of the embedded kernel unit (sm_120), names present.
 - `gates.log` — CPU-only gate record (transcript of the commands run).
-- `gpu-gates.txt` — the GPU gates to run when the card is free.
+- `gpu-gates.txt` — the GPU gate results (2026-12-27, card free).

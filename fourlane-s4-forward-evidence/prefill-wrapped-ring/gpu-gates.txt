@@ -1,15 +1,19 @@
-GPU gates NOT run yet: port 8011 served on the 5090 (~25.7 GB used) during this iteration.
-Run when the card is free:
+GPU gates for 8.72, run 2026-12-27 with the card free (server stopped, 22 MiB used).
+Host: the serving host, BLOOD_PACK=~/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt.
 
-  BLOOD_PACK=~/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt \
-    blood test zz_s7p_wrapbatch.blood --release --show-output
-  BLOOD_PACK=... blood test zz_s7m_elem8.blood --release --show-output
-  BLOOD_PACK=... blood test zz_s7n_prefill_sync.blood --release --show-output
-  BLOOD_PACK=... blood test zz_s6_prefill_parity.blood --release --show-output
-  BLOOD_PACK=... blood test zz_s6_prefill_batch.blood --release --show-output
-  BLOOD_PACK=... blood test zz_s5_262k.blood --release --show-output
-  BLOOD_PACK=... blood build blood_inference.main --release
-  full blood test suite --release
-
-Expected: zz_s7p parity arm prints worst |d| 0.0 for every position at three chunk starts and
-the chunk at 262144 < 53320 * 1.05 us (8.70: 53320 us).
+== zz_s7p_wrapbatch.blood (--show-output) -- rc=0, 2/2
+  parity (32-slot window ring, starts 28/29/33): worst |d| wrapped vs interleaved 0.007392943
+    over 24 positions, bound 0.05 (not bit-identical; union group split/tile start)
+  chunk at 262144 (head_all): 45093.7 / 45318.0 / 45300 us
+== zz_s7n_prefill_sync.blood -- rc=0, 1/1
+  async chunk parity vs reference: worst 0.16403036 of logits, 8/8 argmax equal
+  async batched chunk at 262144: 45109.5 / 45347.0 us
+== zz_s7m_elem8.blood -- rc=0, 2/2
+  elem8 batched chunk at 262144: 45300.6 / 45346.8 us
+== full regression suite, all rc=0 (/tmp/gpu_0827i.log)
+  zz_s7p 2/2 zz_s7o 2/2 zz_s7m 2/2 zz_s7n 1/1 zz_s6_prefill_parity 1/1 zz_s6_prefill_batch 3/3
+  zz_s5_262k 2/2 zz_s2_attn_split 1/1 zz_s4_fourlane_lanes 1/1 zz_s7j_bign 1/1 zz_s7g_attn 1/1
+  zz_s8_prefix 2/2 zz_s7_lane_engine 1/1 zz_s9_spec 3/3 zz_s9c_sample 2/2 glimmer_serve4 20/20
+  glimmer_resident -k "four lanes" 7/7
+  blood build blood_inference.main --release: rc=0
+against 8.70: 53320 us (8.69: 53460 us; 8.68: 65220 us) -> 8.0 ms, 15.0 % of the chunk.
