@@ -1,0 +1,5 @@
+=== CPU-only iteration: port 8011 LISTENING, nvidia-smi 25676 MiB used (serving candidate) ===
+blood check: ok
+blood build blood_inference.main --release (LIBRARY_PATH=/tmp): ok
+probe_launch_inventory.py: ok (see probe.log)
+GPU gates: NOT run (card busy serving)
