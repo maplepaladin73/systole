@@ -1644,6 +1644,58 @@ attacks it. Credits: sizing a launch to one wave of the card is standard occupan
 there to llama.cpp's grid heuristics and vLLM's kernels); the sweep, the stale-pair finding and the fix are
 ours.
 
+### 8.22 The fused single-walk attention: one load of a cell answers the score and the sum
+
+Section 8.21's ablation skipped the value walk of the batched full-span call and took it from 3887 us to
+1607, so 59% of the call is the second walk. The split kernel `kv_attn_partial` reads every cell's key in
+the score pass, stages the scores in 32 KB of shared memory, syncs the warp, then walks the values against
+the staged exponentials -- the two-pass softmax. `kv_attn_partial_f` is the same launch, batch, grid and
+partial layout, with the walk FlashAttention gave attention: one pass loads a position's key and value
+together, rescales the running (max, denominator, sums) online, and stages no score. Two positions a
+warp-iteration, sixteen lanes a position, eight dimensions a lane: the two half-warps keep independent
+online states over their own positions and are folded at the end the way the group partials are, so the
+kernel uses no shared memory and no barriers at all. `bi_kv_attn_batch_f` is the host call; the decode
+path and the serialised windowed attends keep the split kernel, whose `nbatch == 1` spelling they already
+run, and the fold `kv_attn_combine` is unchanged because the partial layout is.
+
+**Measured** (`zz_s7j_bign.blood`, eight positions at 262136, one lane, median of five):
+
+| groups | split us | fused us |
+|---|---|---|
+| 85 | 3952 | 3001 |
+| **170 = one wave** | 3889 | **2949** |
+| 340 | 3909 | 2926 |
+| 2048 | 4987 | 3449 |
+
+1.32x at the wave count, flat across the sweep as the split call is. Parity at one position over the same
+scratch: worst 0.0.
+
+**Through the forward** (the `four lanes` filter of `glimmer_resident.blood`, same run shape as 8.21's
+after column):
+
+| | before | after |
+|---|---|---|
+| prefill chunk, eight positions at 262144 | 159.8 ms | **139.7 ms (-12.6%)** |
+| a position | 19.97 ms | **17.46 ms** |
+| against the serial four-lane arm | 4.52x | **5.29x** |
+| a 262144 fill, worst case | 1.45 h | **1.26 h** |
+| decode step, four lanes at 262144 | 94.5 ms | 94.4 ms (unchanged, as built) |
+
+Parity: the eight-position prefill 8 of 8 argmax, worst 0.0725 against the 0.15 bound (per position
+1.2e-5, 1.1e-5, 1.0e-5, 1.0e-5, 9.1e-6, then 0.029, 0.073, 0.057 -- the int8 cell boundary amplification
+8.5 measures, same shape as 8.4b's table, slightly different values because the online rescale rounds
+where the chunked rescale did); four lanes 7 of 7 with the sixteen-token test at 16 of 16; s2 attention
+split passes; the batched GEMV file 3 of 3.
+
+**What is left in the chunk.** The 17 batched full-span calls now carry ~50 ms (17 x 2.95), the weight
+read is the ~59 ms floor, the 408 serialised windowed attends still ~11 ms, and the elementwise chain and
+launch gaps the rest. The next levers, in the order they pay: batching the windowed attends (8.6's
+serialised set, which needs the ring staging design reasoned out there), then the elementwise chain
+(8.12's `res_norm`, 5.9% of the chunk's launches), then prefix reuse to make the remaining fill a one-time
+cost. Credits: the fused single walk with online rescaling is FlashAttention's structure (Dao et al.,
+2022), the row added to section 9; the half-warp fold is the same decomposition the split-KV fold of this
+repository already uses, applied inside a warp.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
@@ -1668,6 +1720,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | four lanes through one pass of the weights with every sequence's state left private | vLLM's continuous batching makes the same division: sequences stay independent, only the weight traffic is shared, and that is what a batched step is worth |
 | eight positions through one pass of the weights, with the cell writes left serialised per position | the token-batched GEMV of a multi-token prefill, where the prompt is one matrix so a single pass of the weights serves every row: llama.cpp's `mul_mat_q` token batches and vLLM's prefill GEMM (`cutlass_scaled_mm`) are the same shape, and writing cells in position order so a later position reads only earlier ones is what any chunked-prefill pass must preserve. Which axis gets batched -- lanes or positions -- is this repository's own framing. Distinct from chunked *prefill* below: this batches the projections of one prompt's positions, it does not schedule a prompt in chunks across steps |
 | one attention launch over a batch of query rows, with each grid's fastest dimension carrying the batch so one group's keys are read once for all of them | the shape prefill attention has in FlashAttention (Dao et al., 2022), which walks a tile of query rows against the keys rather than a row at a time, and in vLLM's and SGLang's prefill backends, which hand a chunk of the prompt to one attention kernel. Here the sharing is between resident blocks meeting in the cache rather than between rows inside one block, because the block is at its register ceiling (§8.1a) and cannot hold eight query rows. That the ring forbids it past the window is this repository's own finding (§8.6) |
+| one fused walk loading a position's key and value once and rescaling the running sums online, instead of a score pass staged in shared memory and a second value pass | FlashAttention's online-softmax single pass (Dao et al., 2022) is where that shape comes from; vLLM's and SGLang's prefill backends build on the same fused tile. That the two half-warps' independent states are folded at the end is the same decomposition this repository's split-KV fold uses, applied inside a warp (§8.22) |
 | a streamed reply as one frame a step, with the delta taken from the whole detokenisation | vLLM's SSE `data:` frames, `delta` object and `data: [DONE]` sentinel (Apache-2.0, `vllm/entrypoints/openai/serving_completions.py`); the seam chosen here -- one frame per `batch_step`, not per token -- is ours, because the forward carries no idea which lane asked for frames |
 | holding an incomplete UTF-8 tail back until the token that completes it | SGLang's detokenizer (Apache-2.0), which buffers a partial character for the same reason: a frame that ends mid-character renders as a replacement glyph |
 | `TCP_NODELAY` on a stream of small frames | standard socket practice; llama.cpp's `server` sets it for the same reason, and that is where the shape of the call was read from |
@@ -1744,6 +1797,12 @@ positions prefilled in one call against eight single-position calls. The prefill
 The served A/B needs the model pack and a free port 8477; the script used for the table in §5 runs a
 fresh server per arm, sends one warm-up and two identical requests, and records health, models,
 startup, memory, tokens and port state per arm.
+
+The fused-walk attention of section 8.22 is `zz_s7j_bign.blood`, whose sweep prints BIGN_BATCH against
+BIGN_FLASH and whose parity arm asserts the fused answer against the split one over the same scratch; the
+gates it must pass with it are the four of the section's table (`zz_s6_prefill_parity.blood`, the `four
+lanes` filter of `glimmer_resident.blood`, `zz_s2_attn_split.blood`, `zz_s6_prefill_batch.blood`), and the
+evidence logs are `prefill-attn-fused-*.log` in `fourlane-s4-forward-evidence/`.
 
 The streaming check in §8.15 is a server, not a test: nothing in the suite can own a socket and a card at
 once. Start one on a free port and time the frames yourself, which is what the log
