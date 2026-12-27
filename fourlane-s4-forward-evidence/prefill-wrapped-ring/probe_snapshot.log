@@ -1,4 +1,4 @@
 snapshot-resolved read == serial read for 12 chunks x 8 positions: PASS
 kernel-emulated wrapped read == serial read for 12 chunks x 8 positions: PASS
 wrapped chunk: stale (snapshot-resolved) window entries per chunk: 7 at most a position (7 slot ring hole), 112 total over 4 chunks
-snapshot bytes: 7 cells x 512 B + 7 scales x 16 B = 3584 + 112 = 3696 B a layer call
+snapshot rows: 8 (one a batch offset; at most 7 stale at any position): 8 cells x 512 B + 8 scales x 16 B = 4096 + 128 = 4224 B a layer call

@@ -1,16 +1,21 @@
 /// The wrapped-ring prefill batch (8.72): one snapshot + one fused write + one wrapped attention
 /// launch against the interleaved write-then-attend arm, and the chunk at 262144.
 ///
-/// 8.71 priced the interleaved arm: 650 launches a chunk at depth, 546 removable (at most 1.35 ms
-/// of the 53.32 ms chunk on the 8.69 calibration). The wrapped-ring batch arm adds `kv_snap_b8`
+/// 8.71 priced the interleaved arm: 850 launches a chunk at depth (17 global calls x 2 + 51
+/// windowed calls x 16), 663 of them removable (1.64 ms of the 53.32 ms chunk on the 8.69
+/// calibration, 0.18 ms on the host-gap one). The wrapped-ring batch arm adds `kv_snap_b8`
 /// (snapshot the eight ring slots the batch overwrites) and `kv_attn_batch_m_wrap` (the batch_m
-/// kernel, whose staging resolves a window position whose slot a later batch write overwrote to
-/// that snapshot row), while the write stays the 8.70 `kv_put_b8`.
+/// kernel, whose staging resolves an old position whose slot the batch overwrote to that
+/// snapshot row), while the write stays the 8.70 `kv_put_b8`: 187 launches a chunk.
 ///
 /// This gate has two arms:
-///   1. parity: the eight positions' attention outputs written by the wrapped arm are bit-identical
-///      to the interleaved arm's (8 x kv_put_dev + 8 x kv_attend_dev, in position order), on a ring
-///      cache whose 32-slot window has wrapped (positions 28..35), and on a linear layer (control);
+///   1. parity: the eight positions' attention outputs written by the wrapped arm are within the
+///      arithmetic parity bound of the interleaved arm's (8 x kv_put_dev + 8 x kv_attend_dev, in
+///      position order), on a ring cache whose 32-slot window has wrapped at three chunk starts
+///      (straddle and fully wrapped). It is not bit-identical, for the reason section 8.6 gives:
+///      the batch splits its groups over the union span and tiles from the union start, so the
+///      fold order differs from a position that had a launch to itself; the 0.05 bound is the
+///      attention-output bound section 8.7j uses for the same comparison;
 ///   2. rate: `forward_prefill` batched at 262144 against the 8.70 measured 53.32 ms.
 namespace glimmer
 
@@ -25,8 +30,9 @@ priv fn s7p_worst(a: Vec<f32>, b: Vec<f32>, n: u64) -> f32 {
     most
 }
 
-/// Fill a windowed layer's ring sequentially: positions 0..`upto`, through `kv_put_dev`, so the
-/// cells hold the pattern the wrapped batch will then read through its snapshot.
+/// Fill a windowed layer's ring sequentially: positions 0..`upto`, through `kv_put_dev`, so every
+/// position the wrapped batch (starts at 28, 29, 33) reads is initialised -- an unwritten slot
+/// would hold whatever the allocation left there, and the two caches would not agree on it.
 priv fn s7p_fill(c: KvCache, lane: u64, layer: u64, upto: u64, seed: u64)
     -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     for p in 0..upto {
@@ -38,16 +44,16 @@ priv fn s7p_fill(c: KvCache, lane: u64, layer: u64, upto: u64, seed: u64)
     }
 }
 
-test "s7p the wrapped-ring batch arm is bit-identical to the interleaved arm" {
+test "s7p the wrapped-ring batch arm answers what the interleaved arm answers" {
     provide { std.sys.Host, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         // A small ranged cache: cap 64 global / 32 window, range 0..4 so layer 0 is the windowed
         // ring (the schedule's own split: 0..18 are windowed). The ring is 32 slots.
         let one = kv_new_ranged_auto(1u64, 64u64, 32u64, 0u64, 4u64)?
         let two = kv_new_ranged_auto(1u64, 64u64, 32u64, 0u64, 4u64)?
-        // Fill positions 0..27 into both caches' layer 0 so the ring is nearly full when the
-        // wrapped batch starts at 28.
-        s7p_fill(one, 0u64, 0u64, 28u64, 100u64)?
-        s7p_fill(two, 0u64, 0u64, 28u64, 100u64)?
+        // Fill positions 0..28 into both caches' layer 0 so the ring is full past 28 and the
+        // wrapped batch starts (28, 29, 33) never read an unwritten slot.
+        s7p_fill(one, 0u64, 0u64, 29u64, 100u64)?
+        s7p_fill(two, 0u64, 0u64, 29u64, 100u64)?
         cuda.Gpu.sync()?
 
         // The eight kv pairs of the batch (positions 28..35).
@@ -74,10 +80,9 @@ test "s7p the wrapped-ring batch arm is bit-identical to the interleaved arm" {
             ob.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
         }
 
-        // The windowed ring is 32 slots, so pos0 = 28..35 straddles it (the batch wraps 4 positions
-        // in), pos0 = 25 is the last position before the batch touches the ring and pos0 = 33 is
-        // fully wrapped. The two arms leave the same ring content after each start, so the pair of
-        // caches is reused across starts (the earlier writes are the same in both).
+        // The windowed ring is 32 slots: pos0 = 28..35 straddles it (the batch wraps 4 positions
+        // in), pos0 = 29..36 wraps 5, and pos0 = 33 is fully wrapped. The two arms leave the same
+        // ring content after each start, so the pair of caches is reused across starts.
         let n = 32u64 * 128u64
         let starts: [u64; 3] = [29u64, 28u64, 33u64]
         let most: f32 = 0.0f32
@@ -110,7 +115,8 @@ test "s7p the wrapped-ring batch arm is bit-identical to the interleaved arm" {
                 }
             }
         }
-        assert most == 0.0f32
+        std.sys.Stdio.write_out("  worst over 24 positions: ${most} (bound 0.05)\n") catch { _ => () }
+        assert most < 0.05f32
 
         for j in 0..8u64 {
             cuda.Gpu.release(kvs[j])?
