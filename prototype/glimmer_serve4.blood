@@ -98,6 +98,10 @@ pub enum Decision {
         /// what a request that names neither gets, costs nothing at draw time.
         presence: f32
         frequency: f32
+        /// Whether the request opted into speculative decoding (8.37): the lane's slot carries the
+        /// flag, and the schedule speculates only for a greedy request without penalties. A request
+        /// that names nothing is served exactly as before.
+        spec: bool
     }
 }
 
@@ -1031,6 +1035,7 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool) -> Decision {
     let told_fre = json_f64(body, text_bytes("frequency_penalty").view_of()) ?? 0.0f64
     let presence = clamp_penalty4(told_pre)
     let frequency = clamp_penalty4(told_fre)
+    let spec = json_true4(body, text_bytes("spec").view_of())
     let no_ids: Vec<u32> = Vec.with_capacity(0u64)
     let stop_ids = json_u32_list(body, text_bytes("stop_token_ids").view_of()) ?? no_ids
     match stop_field4(body) {
@@ -1055,6 +1060,7 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool) -> Decision {
             chat: chat,
             presence: presence,
             frequency: frequency,
+            spec: spec,
         },
         .Got { strings } => Decision.Admit {
             prompt: prompt,
@@ -1069,6 +1075,7 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool) -> Decision {
             chat: chat,
             presence: presence,
             frequency: frequency,
+            spec: spec,
         },
     }
 }
@@ -1425,9 +1432,10 @@ pub fn serve4(port: i32)
                             net.write_all(got, out.view_of()) catch { _ => () }
                             net.close(got) catch { _ => () }
                         },
-                        .Admit { prompt, want, temperature, seed, stream, top_k, top_p, stops, stop_ids, chat, presence, frequency } => {
+                        .Admit { prompt, want, temperature, seed, stream, top_k, top_p, stops, stop_ids, chat, presence, frequency, spec } => {
                             let at = free_lane(slots.view_of())
                             slots[at] = slot_open_p(prompt.view_of(), want, temperature, seed, top_k, top_p, presence, frequency)
+                            slots[at].spec = spec
                             // A prompt that extends the cached prefix takes the pool: its cells
                             // land in the lane and prefill resumes at the cut, which is what the
                             // seconds a shared system prompt costs come down to -- one device copy.
@@ -1486,8 +1494,11 @@ pub fn serve4(port: i32)
                 let rem_pre: [u64; 4] = [slot_remaining(slots[0u64]), slot_remaining(slots[1u64]),
                     slot_remaining(slots[2u64]), slot_remaining(slots[3u64])]
                 let began = std.sys.Clock.now()
+                // The schedule's master flag is the OR of the lanes' requests; the pick pass still
+                // decides per lane, from the slot's own flag and its eligibility.
+                let spec_on = slots[0u64].spec || slots[1u64].spec || slots[2u64].spec || slots[3u64].spec
                 let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, duty, pick, pace,
-                    mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
+                    mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots, spec_on)?
                 slots = stepped.slots
                 pace = stepped.pace
                 // The capture moment, per lane: a chunk path that just finished holds its rings as-of
@@ -2010,6 +2021,17 @@ test "the stream flag reaches the lane the request is admitted to" {
             assert status == "a stream request must be admitted"
         }
         .Admit { stream, .. } => assert stream,
+    }
+}
+
+test "the spec flag reaches the lane the request is admitted to" {
+    let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"spec\":true}")
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+        .Reply { status, .. } => {
+            assert status == "200 OK"
+            assert status == "a spec request must be admitted"
+        }
+        .Admit { spec, .. } => assert spec,
     }
 }
 

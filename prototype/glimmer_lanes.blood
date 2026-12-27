@@ -124,6 +124,10 @@ pub struct Slot {
     /// unless a penalty was named: 202112 u32 is three quarters of a megabyte a lane, spent only when the
     /// request asked for the thing that needs it.
     pub counts: Vec<u32>
+    /// Whether this request opted into speculative decoding (8.37). The schedule speculates only
+    /// for a lane that asked and is greedy without penalties, so the flag is a request, not a
+    /// promise, and a request that names nothing is served exactly as before.
+    pub spec: bool
     /// Next-token logits for the position last written, which is what the next decode token is picked from.
     pub logits: Vec<f32>
 }
@@ -229,6 +233,7 @@ pub fn slot_empty() -> Slot {
         presence: 0.0f32,
         frequency: 0.0f32,
         counts: Vec.with_capacity(0u64),
+        spec: false,
         logits: Vec.with_capacity(0u64),
     }
 }
@@ -255,6 +260,7 @@ pub fn slot_open(prompt: [u32], want: u64, temperature: f32, seed: u64) -> Slot 
         presence: 0.0f32,
         frequency: 0.0f32,
         counts: Vec.with_capacity(0u64),
+        spec: false,
         logits: Vec.with_capacity(0u64),
     }
 }
@@ -419,7 +425,8 @@ pub fn batch_step(
 /// lane's own history drafts up to `spec_k` tokens, one weight pass verifies them, the agreed
 /// prefix is kept. A prompt chunk always keeps priority over a verify. `spec_k = 1` is the
 /// drafter disabled: every verify proposes the greedy token alone, which is the same schedule
-/// with nothing speculated -- the reference an enabled drafter is compared against.
+/// with nothing speculated -- the reference an enabled drafter is compared against. A lane
+/// must also have asked: the slot's `spec` flag, which the server sets from the request.
 pub fn batch_step_duty(
     dev: Dev,
     p: pack.Pack,
@@ -491,7 +498,7 @@ pub fn batch_step_duty(
         for i in 0..4u64 {
             if slots[i].state is .Decode && slots[i].want - slots[i].out.len() >= 2u64
                 && slots[i].temperature <= 0.0f32 && slots[i].counts.len() == 0u64
-                && slots[i].logits.len() == VOCAB_ROWS {
+                && slots[i].spec && slots[i].logits.len() == VOCAB_ROWS {
                 let due = pace.due_at[i]
                 if pick_by is .LeastRecent {
                     if pick_at == 4u64 || due < least_due {
