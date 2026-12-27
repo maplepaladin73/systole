@@ -182,6 +182,10 @@ pub service Gpu {
     fn gemv_nvfp4_k4t(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
     fn gemv_nvfp4_k4s(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
     fn gemv_nvfp4_k4r(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
+    /// Four lanes through the same tensor-core GEMM as `gemm_nvfp4_m`: one read of the codes feeds
+    /// the four decode lanes at memory speed. Same buffers and results as `gemv_nvfp4_k4r`; the
+    /// two shape knobs are accepted and ignored, because the tile geometry is the kernel's own.
+    fn gemm_nvfp4_k4(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
     /// Eight activations through one pass of the codes: `d{j}[r] = dequant(row r) * x{j} * ts`, the
     /// prefill mirror of `gemv_nvfp4_k4m`.
     fn gemv_nvfp4_k8m(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, d4: Buffer, d5: Buffer, d6: Buffer, d7: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, x4: Buffer, x5: Buffer, x6: Buffer, x7: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
@@ -960,6 +964,39 @@ pub layer Live: Gpu needs { Sys } {
             fail Error.SizeMismatch { expected: rows * 4u64, actual: d0.bytes }
         }
         let rc = Sys.bi_gemv_nvfp4_k4r(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(), x0.handle.to_i64(),
+            x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), rows.to_i64(), cols.to_i64(),
+            ts.to_bits().to_i64(), rows_per.to_i64(), warps.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// Four lanes through the same tensor-core GEMM as `gemm_nvfp4_m`: one read of the codes feeds
+    /// the four decode lanes at memory speed, where the scalar per-thread loop was issue-bound.
+    /// Same buffers and results as `gemv_nvfp4_k4r`; the shape knobs are accepted and ignored.
+    fn gemm_nvfp4_k4(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error } {
+        if cols % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 16u64 }
+        }
+        let codes_need = rows * (cols / 2u64)
+        if codes_need > codes.bytes {
+            fail Error.SizeMismatch { expected: codes_need, actual: codes.bytes }
+        }
+        let scales_need = rows * (cols / 16u64)
+        if scales_need > scales.bytes {
+            fail Error.SizeMismatch { expected: scales_need, actual: scales.bytes }
+        }
+        if cols * 4u64 > x0.bytes || cols * 4u64 > x1.bytes || cols * 4u64 > x2.bytes
+            || cols * 4u64 > x3.bytes {
+            fail Error.SizeMismatch { expected: cols * 4u64, actual: x0.bytes }
+        }
+        if rows * 4u64 > d0.bytes || rows * 4u64 > d1.bytes || rows * 4u64 > d2.bytes
+            || rows * 4u64 > d3.bytes {
+            fail Error.SizeMismatch { expected: rows * 4u64, actual: d0.bytes }
+        }
+        let rc = Sys.bi_gemm_nvfp4_k4(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
             d3.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(), x0.handle.to_i64(),
             x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), rows.to_i64(), cols.to_i64(),
             ts.to_bits().to_i64(), rows_per.to_i64(), warps.to_i64())
