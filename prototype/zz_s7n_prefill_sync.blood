@@ -1,0 +1,208 @@
+/// The prefill chunk with its 32 blocking copies removed (8.68): parity and the chunk time.
+///
+/// 8.67 counted 32 synchronous host<->device copies inside one eight-position `forward_prefill`
+/// chunk after 8.64: 8 token-row uploads, 16 rope-table uploads, 8 head logit downloads. 8.68
+/// orders them on the stream (two new async twins, a persistent host keepalive for the rope tables)
+/// and leaves one explicit wait at the head. This gate asks two questions at the 262144 operating
+/// point: does the async chunk answer what the synchronous one answered (the 8.24/8.25 parity
+/// bound, 8/8 argmax, worst < 0.28), and what does the chunk cost against the 8.25 166.26 ms.
+namespace glimmer
+
+/// The largest disagreement between two vectors, a window each.
+priv fn s7n_worst_window(a: [f32], aoff: u64, b: [f32], boff: u64, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (a[aoff + i] - b[boff + i]).abs()
+        if d > most {
+            most = d
+        }
+    }
+    most
+}
+
+/// The largest magnitude in a window, so a disagreement can be read against what it is inside.
+priv fn s7n_most_of(a: [f32], off: u64, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = a[off + i].abs()
+        if d > most {
+            most = d
+        }
+    }
+    most
+}
+
+/// Which logit a window predicts.
+priv fn s7n_top_of(a: [f32], off: u64, n: u64) -> u64 {
+    let best: u64 = 0u64
+    let bestv: f32 = a[off]
+    for i in 1..n {
+        if a[off + i] > bestv {
+            bestv = a[off + i]
+            best = i
+        }
+    }
+    best
+}
+
+test "the async prefill chunk answers the reference and costs what 8.68 prices" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        // --- parity: the async chunk against eight single-position calls (the 8.24 fixture) ---
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+        let rr = res_new() catch { failure => { p.close()?; fail failure } }
+        let rr = res_load_norms(mut rr, p, g) catch { failure => { p.close()?; fail failure } }
+        let rr = res_load_gates(mut rr, w) catch { failure => { p.close()?; fail failure } }
+
+        let toks: [u32; 8] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32, 4242u32]
+        let at = 0u64
+
+        let ra0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ra1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ba0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ba1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+
+        let refs: Vec<f32> = Vec.with_capacity(PREFILL_K * VOCAB_ROWS)
+        for j in 0..PREFILL_K {
+            let one: [u32; 1] = [toks[j]]
+            let got = forward_looped_res(mut rr, dev, p, g, one, at + j, ra0, ra1, w, lctx, false,
+                mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            for i in 0..VOCAB_ROWS {
+                refs.push(got[i])
+            }
+        }
+
+        // The subject: one call, eight positions, async uploads/downloads (8.68).
+        let batched = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
+            mut r7, dev, p, g, toks, at, ba0, ba1, w, lctx, false, true, mut tail) catch {
+            failure => { p.close()?; fail failure }
+        }
+
+        let worst: f32 = 0.0f32
+        let agree: u64 = 0u64
+        for j in 0..PREFILL_K {
+            let d = s7n_worst_window(refs.view_of(), j * VOCAB_ROWS, batched.view_of(),
+                j * VOCAB_ROWS, VOCAB_ROWS)
+            let top_r = s7n_top_of(refs.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            let top_b = s7n_top_of(batched.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            let most = s7n_most_of(refs.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            if d > worst { worst = d }
+            if top_r == top_b { agree = agree + 1u64 }
+            std.sys.Stdio.write_out("  position ${j}: worst ${d} of logits to ${most}, argmax ${top_r}/${top_b}\n") catch { _ => () }
+        }
+        std.sys.Stdio.write_out("  async chunk: worst ${worst} over all eight, ${agree}/8 predictions equal\n") catch { _ => () }
+        assert agree == PREFILL_K
+        assert worst < 0.28f32
+
+        res_free(r0)
+        res_free(r1)
+        res_free(r2)
+        res_free(r3)
+        res_free(r4)
+        res_free(r5)
+        res_free(r6)
+        res_free(r7)
+        res_free(rr)
+        kv_free(ra0)
+        kv_free(ra1)
+        kv_free(ba0)
+        kv_free(ba1)
+
+        // --- timing at 262144: the batched chunk, warm, head_all = true (the verify path) ---
+        let cap = 262144u64
+        let ra = res_new() catch { failure => { p.close()?; fail failure } }
+        let ra = res_load_norms(mut ra, p, g) catch { failure => { p.close()?; fail failure } }
+        let ra = res_load_gates(mut ra, w) catch { failure => { p.close()?; fail failure } }
+        let rb = res_new() catch { failure => { p.close()?; fail failure } }
+        let rb = res_load_norms(mut rb, p, g) catch { failure => { p.close()?; fail failure } }
+        let rb = res_load_gates(mut rb, w) catch { failure => { p.close()?; fail failure } }
+        let rc = res_new() catch { failure => { p.close()?; fail failure } }
+        let rc = res_load_norms(mut rc, p, g) catch { failure => { p.close()?; fail failure } }
+        let rc = res_load_gates(mut rc, w) catch { failure => { p.close()?; fail failure } }
+        let rd = res_new() catch { failure => { p.close()?; fail failure } }
+        let rd = res_load_norms(mut rd, p, g) catch { failure => { p.close()?; fail failure } }
+        let rd = res_load_gates(mut rd, w) catch { failure => { p.close()?; fail failure } }
+        let re = res_new() catch { failure => { p.close()?; fail failure } }
+        let re = res_load_norms(mut re, p, g) catch { failure => { p.close()?; fail failure } }
+        let re = res_load_gates(mut re, w) catch { failure => { p.close()?; fail failure } }
+        let rf = res_new() catch { failure => { p.close()?; fail failure } }
+        let rf = res_load_norms(mut rf, p, g) catch { failure => { p.close()?; fail failure } }
+        let rf = res_load_gates(mut rf, w) catch { failure => { p.close()?; fail failure } }
+        let rg = res_new() catch { failure => { p.close()?; fail failure } }
+        let rg = res_load_norms(mut rg, p, g) catch { failure => { p.close()?; fail failure } }
+        let rg = res_load_gates(mut rg, w) catch { failure => { p.close()?; fail failure } }
+        let rh = res_new() catch { failure => { p.close()?; fail failure } }
+        let rh = res_load_norms(mut rh, p, g) catch { failure => { p.close()?; fail failure } }
+        let rh = res_load_gates(mut rh, w) catch { failure => { p.close()?; fail failure } }
+
+        let (s0, s1) = kv_new_four_lane(cap) catch { failure => { p.close()?; fail failure } }
+        let q0: [u32; 8] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32, 4242u32]
+        let at8 = cap - 8u64
+        let ph: Vec<f32> = Vec.with_capacity(8u64)
+
+        let _warm = forward_prefill(mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg,
+            mut rh, dev, p, g, q0, at8, s0, s1, w, lctx, false, true, mut ph) catch {
+            failure => { p.close()?; fail failure }
+        }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        let t0 = std.sys.Clock.now()
+        let _got = forward_prefill(mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg,
+            mut rh, dev, p, g, q0, at8, s0, s1, w, lctx, false, true, mut ph) catch {
+            failure => { p.close()?; fail failure }
+        }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let usb = (std.sys.Clock.now() - t0).to_f32() / 1.0e3f32
+        std.sys.Stdio.write_out("  async batched chunk at 262144 (head_all): ${usb} us, ${usb / 8.0f32} us a position\n") catch { _ => () }
+        std.sys.Stdio.write_out("  against the 8.25 synchronous chunk: 166256.55 us\n") catch { _ => () }
+        // 8.25 measured 166.3 ms for this chunk; the 8.67 price was 0.6-0.8 ms, so anything within
+        // the run-to-run band passes and the printed number is the record. A hard gate only fires
+        // if the async wiring made the chunk worse than the synchronous one by more than noise.
+        assert usb < 166256.55f32 * 1.05f32
+
+        res_free(ra)
+        res_free(rb)
+        res_free(rc)
+        res_free(rd)
+        res_free(re)
+        res_free(rf)
+        res_free(rg)
+        res_free(rh)
+        kv_free(s0)
+        kv_free(s1)
+        p.close()?
+    }
+}

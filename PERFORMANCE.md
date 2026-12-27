@@ -3488,6 +3488,53 @@ plan/run split (allocation and compile at plan time, run() only launches) and ll
 CUDA-graph capture (all Apache-2.0 / MIT, technique-level, no code copied); the credits
 table in section 9 records them.
 
+### 8.68 The 32 blocking copies shipped async: rows, rope tables and the verify head ordered on the stream (CPU probe + wiring; GPU gate pending)
+
+8.67 priced 32 synchronous host<->device copies inside one `forward_prefill` chunk after 8.64.
+This iteration ships the wiring 8.67 specified: every one of those copies that can be ordered on
+the stream now is, and the single wait the chunk still needs is explicit.
+
+| site (one eight-position chunk) | 8.67 | 8.68 |
+|---|---|---|
+| `forward_prefill` token rows | `upload` x8, blocking | `upload_at_async` x8 (row Vecs outlive the call) |
+| `layer_res8` rope tables | `upload` x16, blocking | `rope_upload` -> `upload_at_async` x2 per position; source in a per-`Res` host keepalive (`rope_cos_h`/`rope_sin_h`, `[f32; 64]`) |
+| `forward_prefill` head, `head_all=true` (verify) | `download_at` x8, blocking | `download_at_async` x8 + ONE `cuda.Gpu.sync()` |
+| `forward_prefill` head, `head_all=false` (serving) | 1 blocking `download_at` | unchanged: it is the last op before return and the caller reads `out` at once |
+
+The async download twin did not exist: `bi_copy_d2h_at_async` joins `bi_copy_h2d_at_async` in
+`vendor/cuda/shim.c`, is declared in `sys.blood`, exposed as `cuda.Gpu.download_at_async`, and
+admitted in `package.blood`'s `ffi.symbols`. The rope table could not simply switch to
+`upload_at_async` where it stood: `rope_table` returns a block-local `RopeTab` whose `Vec`s die
+where the block ends, which the synchronous `upload` hid (it drained the stream before the memory
+went away). `rope_upload` fills the `Res`'s inline keepalive arrays and enqueues the two uploads,
+so the source outlives the copy.
+
+The price, bracketed from the stored measurements 8.67 used (19.87 us trace short sync stall,
+24 us 8.63 sync round trip):
+
+| caller | blocking copies 8.67 -> 8.68 | saving | share of the 166.26 ms batched chunk |
+|---|---|---|---|
+| serving prompt chunk (`head_all=false`) | 32 -> 8 (1 head download left) | 0.48 - 0.58 ms | 0.29 - 0.35 % |
+| speculative-verify chunk (`head_all=true`) | 32 -> 1 (one head sync) | 0.62 - 0.74 ms | 0.37 - 0.45 % |
+
+The decode path got the same rope wiring for free: `layer_res4` (4 lanes) and `layer_res` (1 lane)
+call `rope_upload` when a lane's position changes (every decode step for a live lane), so those
+2 uploads per lane per step no longer drain the stream. The eager step ends with blocking logit
+`download_at`s, which drain the stream, so the next step's keepalive overwrite is ordered.
+
+Not claimed as measured: the card was serving on port 8011 (25.7 GB used) so no GPU gate ran. The
+gate is `zz_s7n_prefill_sync.blood`: the 8.24/8.25 parity bound (8/8 argmax, worst < 0.28) and a
+batched chunk at 262144 timed against the 8.25 166.26 ms. Gates run (CPU-only): `blood check` ok,
+`blood build blood_inference.main --release` ok (`LIBRARY_PATH=/tmp`), `gcc -fsyntax-only` on
+`shim.c` ok, the CPU-only test files green (`glimmer_math`, `glimmer_http`, `glimmer_sample`,
+`glimmer_serve4` 20/20, `pack_engine`, `zz_s7b_tokens`). Evidence:
+`fourlane-s4-forward-evidence/prefill-async-uploads/` (probe script, `probe.log`, README).
+
+Provenance: the async-copy twin is this engine's own shim (`bi_copy_h2d_at_async` and the 8.63
+measurement); the stream-ordered copy discipline is credited in section 9 from vLLM's piecewise
+CUDA-graph capture, SGLang's overlap scheduling (`forward_stream`), FlashInfer's plan/run split
+and llama.cpp's CUDA graphs (Apache-2.0 / MIT, technique-level, no code copied).
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,

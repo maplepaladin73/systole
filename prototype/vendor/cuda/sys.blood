@@ -226,6 +226,9 @@ pub extern service Sys {
     /// Downloads `elems` floats from `src` at `src_elem` into `dst` at `dst_elem`.
     priv fn bi_copy_d2h_at(@ptr mut dst: [f32], dst_elem: i64, src: i64, src_elem: i64, elems: i64) -> i32 = "bi_copy_d2h_at";
 
+    /// Enqueues the same download without waiting for the stream.
+    priv fn bi_copy_d2h_at_async(@ptr mut dst: [f32], dst_elem: i64, src: i64, src_elem: i64, elems: i64) -> i32 = "bi_copy_d2h_at_async";
+
     /// `dst = src * (1/sqrt(mean(src^2) + eps)) * w`, `w` zero for a weightless norm.
     priv fn bi_elem_norm(dst: i64, src: i64, w: i64, n: i64, eps_bits: i64) -> i32 = "bi_elem_norm";
 

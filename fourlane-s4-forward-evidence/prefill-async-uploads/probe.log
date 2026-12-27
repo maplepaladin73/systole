@@ -1,0 +1,19 @@
+forward_prefill token-row uploads: async 8 / sync 16 (card path 0, host reference 16)
+layer_res8 rope uploads: rope_upload calls 8 (each -> 2 async uploads)
+layer_res8 remaining sync rope uploads: 0
+forward_prefill head downloads: async 8 / sync 1 (serving head_all=false: 1 sync)
+  one explicit cuda.Gpu.sync() follows the 8 async downloads: yes
+shim async twins: bi_copy_h2d_at_async, bi_copy_d2h_at_async present
+
+serving chunk (head_all=false): 24 blocking copies removed (32 -> 8)
+  0.48 .. 0.58 ms = 0.29% .. 0.35% of the 166.26 ms batched chunk
+
+verify chunk (head_all=true): 31 blocking copies removed (32 -> 1)
+  0.62 .. 0.74 ms = 0.37% .. 0.45% of the 166.26 ms batched chunk
+
+decode four-lane layer_res4 rope_upload calls: 4 (was 8 sync uploads per step when a lane's position changed)
+
+VERDICT: the 32 blocking copies 8.67 priced are now ordered on the stream; the serving
+         chunk keeps one blocking head download and the verify chunk one head sync.
+         Expected saving: 0.48-0.57 ms (serving) / 0.62-0.74 ms (verify) of the
+         166.26 ms batched chunk. GPU parity + timing probe still to run.
