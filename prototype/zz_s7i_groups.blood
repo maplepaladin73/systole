@@ -1,0 +1,99 @@
+/// The group count swept, because the group count is the whole geometry question.
+///
+/// zz_s7g measured one attention call at the group count `kv_span_groups` picks and found 80 GB/s at a
+/// 32768 span and 30 at a 2048 window. What that cannot say is whether the count is the bound, and the
+/// count is a *parameter*: this file times the same call over a sweep of group counts, one lane, nothing
+/// else on the stream, so the rate curve answers what the single-point measurement could not. If the rate
+/// climbs with the count, the serial walk a block does is the bound and the fix is geometry -- more
+/// blocks, each walking fewer positions. If it is flat, the per-iteration cost is the bound and the fix
+/// is inside the kernel. The partial buffer is built wide (8 positions a group at the deepest layer) so
+/// every count in the sweep fits it.
+namespace glimmer
+
+priv const SWEEP_CAP: u64 = 32768u64
+priv const SWEEP_RING: u64 = 2048u64
+priv const SWEEP_REPS: u64 = 5u64
+priv const SWEEP_LAYER_WINDOW: u64 = 0u64
+priv const SWEEP_LAYER_GLOBAL: u64 = 3u64
+
+/// The middle timing of five, counting rather than sorting so ties still answer.
+priv fn sweep_median(v: Vec<f32>) -> f32 {
+    let pick: f32 = v[0u64]
+    for i in 0..v.len() {
+        let lo: u64 = 0u64
+        let hi: u64 = 0u64
+        for j in 0..v.len() {
+            if v[j] < v[i] {
+                lo = lo + 1u64
+            }
+            if v[j] > v[i] {
+                hi = hi + 1u64
+            }
+        }
+        if lo < 3u64 && hi < 3u64 {
+            pick = v[i]
+        }
+    }
+    pick
+}
+
+/// One call at an explicit group count: `cuda.Gpu.kv_attn` takes the count as a parameter, so the sweep
+/// needs no kernel change and no table edit. The warm call is discarded; the printed figure is the median.
+priv fn sweep_one(c: KvCache, lane: u64, layer: u64, npos: u64, groups: u64, windowed: bool)
+    -> f32 needs { std.sys.Clock, cuda.Gpu } fails { cuda.Error, KvError } {
+    let l = kv_layer_at(c, lane, layer)?
+    cuda.Gpu.kv_attn(l.cells, l.scales, c.lanes[lane].scratch.q, c.lanes[lane].scratch.part,
+        c.lanes[lane].scratch.out, npos, l.cap, groups, windowed)?
+    cuda.Gpu.sync()?
+    let reps: Vec<f32> = Vec.with_capacity(SWEEP_REPS)
+    for _ in 0..SWEEP_REPS {
+        let t0 = std.sys.Clock.now()
+        cuda.Gpu.kv_attn(l.cells, l.scales, c.lanes[lane].scratch.q, c.lanes[lane].scratch.part,
+            c.lanes[lane].scratch.out, npos, l.cap, groups, windowed)?
+        cuda.Gpu.sync()?
+        reps.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+    }
+    sweep_median(reps)
+}
+
+test "s7i the group count swept, one lane, window and full span" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        // Eight positions a group at the deepest layer, so the partial buffer holds 4096 groups and every
+        // count in the sweep fits it without a rebuild.
+        let c = kv_new_ranged_split(1u64, SWEEP_CAP, SWEEP_RING, 8u64, 64u64, 0u64, 4u64)?
+        let q = blood_inference.pattern(32u64 * 128u64, 11u64)
+        cuda.Gpu.upload(c.lanes[0u64].scratch.q, q.view_of())?
+        let kw = blood_inference.pattern(KV_ROWS, 3u64)
+        let vw = blood_inference.pattern(KV_ROWS, 5u64)
+        kv_write(c, 0u64, SWEEP_LAYER_WINDOW, SWEEP_RING - 1u64, kw.view_of(), vw.view_of())?
+        kv_write(c, 0u64, SWEEP_LAYER_GLOBAL, SWEEP_CAP - 1u64, kw.view_of(), vw.view_of())?
+
+        std.sys.Stdio.write_out("s7i group sweep: one lane, cap ${SWEEP_CAP}, window ${SWEEP_RING}\n")?
+        std.sys.Stdio.write_out("  kind=global attends 32768 positions; kind=window attends its 2048 ring\n")?
+        std.sys.Stdio.write_out("  the printed groups is what the launch used; blocks is groups x 2 KV heads\n")?
+
+        let global_counts: [u64; 9] = [16u64, 32u64, 64u64, 128u64, 170u64, 256u64, 340u64, 512u64, 1024u64]
+        for i in 0..9u64 {
+            let g = global_counts[i]
+            let us = sweep_one(c, 0u64, SWEEP_LAYER_GLOBAL, SWEEP_CAP, g, false)?
+            let mb = (SWEEP_CAP * 512u64).to_f32() / 1000000.0f32
+            let gbs = if us > 0.0f32 { mb / us / 1000.0f32 } else { 0.0f32 }
+            std.sys.Stdio.write_out(
+                "SWEEP kind=global groups=${g} blocks=${g * 2u64} us=${us} gbs=${gbs}\n")?
+        }
+
+        let window_counts: [u64; 8] = [8u64, 16u64, 32u64, 64u64, 128u64, 256u64, 512u64, 1024u64]
+        for i in 0..8u64 {
+            let g = window_counts[i]
+            // Past the ring, so the window is the whole 2048 and the span is the ring, as it is for every
+            // windowed layer call at a context past 2048.
+            let us = sweep_one(c, 0u64, SWEEP_LAYER_WINDOW, SWEEP_CAP, g, true)?
+            let mb = (SWEEP_RING * 512u64).to_f32() / 1000000.0f32
+            let gbs = if us > 0.0f32 { mb / us / 1000.0f32 } else { 0.0f32 }
+            std.sys.Stdio.write_out(
+                "SWEEP kind=window groups=${g} blocks=${g * 2u64} us=${us} gbs=${gbs}\n")?
+        }
+        kv_free(c)
+        std.sys.Stdio.write_out("s7i done\n")?
+    }
+}
