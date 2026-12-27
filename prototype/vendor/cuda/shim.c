@@ -6380,6 +6380,28 @@ int32_t bi_copy_h2d_at_async(int64_t dst, int64_t dst_elem, const float * src, i
                                      (bi_size_t) (elems * f32), BI_MEMCPY_H2D, s);
 }
 
+// Enqueues a download and returns without waiting, the twin of `bi_copy_h2d_at_async` above.
+//
+// The synchronous `bi_copy_d2h_at` drains the stream after every copy, which in the prefill head
+// turned eight logit-row downloads into eight full pipeline stalls. The caller has to keep `dst`
+// valid and must wait (a later `sync`, or the next synchronous copy) before reading it.
+int32_t bi_copy_d2h_at_async(float * dst, int64_t dst_elem, int64_t src, int64_t src_elem, int64_t elems) {
+    bi_slot * slot = resolve(src);
+    if (slot == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    const int64_t f32 = (int64_t) sizeof(float);
+    if (dst_elem < 0 || src_elem < 0 || elems <= 0 || (src_elem + elems) * f32 > slot->bytes) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_stream s = stream();
+    if (s == 0) {
+        return BI_ERR_NO_STREAM;
+    }
+    return (int32_t) cudaMemcpyAsync(dst + dst_elem, (const void *) (intptr_t) (slot->address + src_elem * f32),
+                                     (bi_size_t) (elems * f32), BI_MEMCPY_D2H, s);
+}
+
 // Row-major `c = a * b` where each operand contributes a window of its allocation, so a shared
 // scratch and a maximum-size vector buffer can serve shapes that are smaller than the allocation.
 int32_t bi_sgemm_at(int64_t m, int64_t n, int64_t k,
