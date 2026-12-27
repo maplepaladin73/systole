@@ -128,6 +128,15 @@ pub extern service Sys {
                          cap: i64) -> i32 = "bi_kv_put_l4"
     /// Writes the four lanes' positions into a device table, 32 bytes of int64.
     priv fn bi_kv_pos_put(table: i64, p0: i64, p1: i64, p2: i64, p3: i64) -> i32 = "bi_kv_pos_put"
+    /// The eight prefill positions' KV writes as one launch (8.70).
+    priv fn bi_kv_put_b8(cells0: i64, cells1: i64, cells2: i64, cells3: i64,
+                         cells4: i64, cells5: i64, cells6: i64, cells7: i64,
+                         scales0: i64, scales1: i64, scales2: i64, scales3: i64,
+                         scales4: i64, scales5: i64, scales6: i64, scales7: i64,
+                         kv0: i64, kv1: i64, kv2: i64, kv3: i64,
+                         kv4: i64, kv5: i64, kv6: i64, kv7: i64,
+                         p0: i64, p1: i64, p2: i64, p3: i64,
+                         p4: i64, p5: i64, p6: i64, p7: i64, cap: i64) -> i32 = "bi_kv_put_b8"
     /// `bi_kv_put_l4` with the positions read from the device table.
     priv fn bi_kv_put_l4_pos(cells0: i64, cells1: i64, cells2: i64, cells3: i64,
                              scales0: i64, scales1: i64, scales2: i64, scales3: i64,

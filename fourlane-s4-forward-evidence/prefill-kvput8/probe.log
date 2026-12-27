@@ -1,0 +1,17 @@
+layer_res8 KV-write calls from the tree:
+  batch branch:  kv_put_dev=0  kv_put_dev8=1
+  interleaved:   kv_put_dev=8 (unchanged: the ring forbids batching there)
+  tree has kv_put_dev8 in the batch arm: True
+
+per layer call: 8 -> 1 KV-write launches (removed 7)
+per chunk (68 layer calls): 544 -> 68, removed 476
+
+8.69 calibration: 4760 launches removed -> 11.76 ms = 2.471 us / launch
+  8.69 measured                  1.18 ms  (2.2% of the 53.46 ms 8.69 chunk)
+  host submission 1.603 us/launch 0.76 ms  (1.4% of the 53.46 ms 8.69 chunk)
+  trace ordinary gap 267 ns/launch 0.13 ms  (0.2% of the 53.46 ms 8.69 chunk)
+
+Beyond the launch count: the eight 128-thread blocks become one launch of eight
+blocks (still tiny against 170 SMs, but one submission instead of eight), and the
+put now has a fixed-grid eight-position form -- one of the three capture
+prerequisites 8.65 named for the prefill chunk CUDA graph.

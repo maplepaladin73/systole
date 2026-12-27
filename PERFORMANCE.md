@@ -3590,6 +3590,64 @@ this arc read vLLM's chunked-prefill scheduler and piecewise CUDA-graph capture,
 scheduling, FlashInfer's plan/run split and llama.cpp's CUDA graphs (Apache-2.0 / MIT,
 technique-level, no code copied). Section 9 records the credit.
 
+### 8.70 The prefill layer's eight KV writes become one launch: kv_put_b8 (CPU probe + wiring; GPU gate pending)
+
+8.69 fused the six elementwise families of `layer_res8`, leaving the batch arm's eight
+`kv_put_dev` calls a layer call — each a single 128-thread block (`kv_put`) — as the largest
+remaining per-position duplication in the chunk. 8.65 had also named `kv_put_dev`'s per-call
+position as one of the three things holding the prefill-chunk CUDA graph shut.
+
+This iteration adds `kv_put_b8`, the eight-position twin of `kv_put` in `kv_put_l4`'s shape:
+`kv_put`'s own body a block, `blockIdx.x` the position, the eight positions as launch arguments
+p0..p7. The kernel, its launcher `bi_kv_put_b8`, the Blood wrappers (`Gpu.kv_put_b8`,
+`kv_put_dev8`) and the `layer_res8` batch-arm call site ship together; `kv_put_dev8` keeps
+`kv_put_dev`'s range checks (a linear layer past capacity fails with the first offending
+position named). The interleaved arm (a windowed ring that already wrapped) is unchanged: there
+the write and the read must stay interleaved position by position.
+
+| | 8.69 | 8.70 |
+|---|---|---|
+| KV-write kernel | `kv_put` x8, 1 block x 128 threads each | `kv_put_b8`, 8 blocks x 128 threads, `blockIdx.x` = position |
+| positions | `pos0 + j` in 8 host calls | p0..p7 launch arguments |
+| launches a layer call (batch arm) | 8 | 1 |
+| launches a chunk (68 layer calls) | 544 | 68 — **476 removed** |
+
+Every block keeps `kv_put`'s exact mapping and arithmetic (the claim `kv_put_l4` carries from
+four lanes to eight positions; pinned by the parity arm of `zz_s7o_kvput8.blood`).
+
+Price, from the 8.69 measured calibration (4,760 launches removed -> 65.22 -> 53.46 ms, 11.76 ms)
+and the two brackets the repo already holds, against the 53.46 ms 8.69 batched chunk at 262144
+(head_all=true):
+
+| basis | removed launches | saving | share of the 53.46 ms batched chunk (8.69) |
+|---|---|---|---|
+| 8.69 measured calibration | 476 | 1.18 ms | 2.2 % |
+| 1.603 us / launch (host submission) | 476 | 0.76 ms | 1.4 % |
+| 267 ns / launch (trace ordinary gap) | 476 | 0.13 ms | 0.2 % |
+
+Beyond the launch count: the eight 128-thread blocks become one launch of eight blocks (still
+small against 170 SMs, but one submission instead of eight), and the put now has a fixed-grid
+eight-position form — one of the three capture prerequisites 8.65 named for the prefill chunk
+CUDA graph.
+
+What was verified CPU-only (the 5090 was serving on port 8011, ~25.7 GB used): `blood check` ok,
+`blood build blood_inference.main --release` ok (`LIBRARY_PATH=/tmp`), `gcc -fsyntax-only
+vendor/cuda/shim.c` ok, NVRTC compile of the embedded kernel source with
+`--gpu-architecture=sm_120 --std=c++17` rc=0 with `kv_put_b8` present, and the CPU-only test
+files green (`glimmer_math` 7/7, `glimmer_http` 9/9, `glimmer_sample` 4/4, `glimmer_serve4`
+20/20, `pack_engine` 1/1, `zz_s7b_tokens` 4/4). Not claimed as measured: the GPU gate is
+`zz_s7o_kvput8.blood` — `kv_put_dev8` vs eight `kv_put_dev` calls bit-identical (window wrap and
+linear positions, cells and scales) and the batched chunk at 262144 against the 8.69 53.46 ms
+batched measurement — plus `zz_s7m_elem8`, `zz_s7n_prefill_sync`, `zz_s6_prefill_parity`,
+`zz_s6_prefill_batch`, `zz_s5_262k`, the full suite and the build with the pack set. Evidence:
+`fourlane-s4-forward-evidence/prefill-kvput8/` (launch census, `probe.log`, `nvrtc_check.py`,
+`gates.log`, README).
+
+Provenance: the block-per-position shape is this engine's own `kv_put_l4` (8.52, credited there);
+the batched KV write follows the same plan-and-run launch-batching technique section 9 credits
+to vLLM's CUDA-graph capture and FlashInfer's plan/run split (Apache-2.0, technique-level, no
+code copied).
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
@@ -3652,6 +3710,8 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | byte-level BPE with a GPT-4o pretokenizer, loaded from the pack's own tables | the GPT-2 byte-level BPE that llama.cpp (`gpt2` vocab, MIT) and OpenAI's `tiktoken` (MIT) both implement; the pretokenizer pattern is the pack's, quoted in `tokenizer.json`, not reconstructed from memory |
 | stream-ordered uploads on the device stream with no host drain inside the chunk (the 32 remaining sync copies priced in §8.67) | the same async-copy discipline vLLM's CUDA-graph capture (piecewise capture) and SGLang's overlap scheduling (`forward_stream`, launches ahead of the result) both require; FlashInfer's plan/run split puts allocation and compile at plan time so run() only launches. The accounting on this rig is ours (§8.67) |
 | a chunk's launches overlapped with a step's weight read by keeping the two streams independent (the roadmap's chunk pipelining study) | SGLang's overlap scheduling across a `forward_stream` and vLLM's chunked-prefill token budget; surveyed for the prefill focus, not yet implemented for this engine |
+
+| one launch of N blocks, blockIdx selecting the lane/position, in place of N single-block launches (the `*_l4` lane twins, the `*_8` eight-position twins, `kv_put_b8` §8.70) | the same batching-of-tiny-launches idea as vLLM's piecewise CUDA-graph capture (`cudagraph_utils.py`) and FlashInfer's plan/run split, where fixed-shape batched launches stand in for per-item ones (Apache-2.0); the per-block exact-mapping invariance is ours (§8.6, §8.35, §8.52, §8.69) |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.
