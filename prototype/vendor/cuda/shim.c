@@ -3861,33 +3861,44 @@ static const char * BI_TMA_SRC =
     "// tensor, box {128,64}, SWIZZLE_128B), 16 one-dimensional 512 B copies for the pre-split\n"
     "// activations, scales per-thread raw bytes stored one chunk ahead, one __syncthreads a chunk.\n"
     "#define WT_SCAROW 17            // raw u8 scale row, as WG_SCAROW\n"
-    "#define WT_XROW 264             // 528 B, 16-aligned, banks spread in u32 words\n"
-    "// The activation pre-split of the TMA-staged GEMM (8.31): the f32 -> f16 hi/lo halves of\n"
-    "// all eight positions, once per GEMM call, chunk-major [chunk][pos][256], with zeros past the\n"
-    "// live columns so the bulk copies of a tail chunk carry no garbage into the dot.\n"
-    "extern \"C\" __global__ void x_split8(const float * __restrict__ x0, const float * __restrict__ x1,\n"
+    "#define WT_XROW 272             // 8.44: interleaved row, 1088 B, 16-aligned\n"
+    "// The activation pre-split of the TMA-staged GEMM (8.31, interleaved 8.44): the f32 -> f16\n"
+    "// hi/lo halves of all eight positions, once per GEMM call, chunk-major\n"
+    "// [chunk][pos][272 u32]: per (kt, t4) quad the four u32 words\n"
+    "// [hi{2t4,2t4+1} | hi{2t4+8,2t4+9} | lo{2t4,2t4+1} | lo{2t4+8,2t4+9}], so one 1088 B row\n"
+    "// feeds one uint4 shared load in the dot loop and one 8704 B bulk copy stages a chunk.\n"
+    "// Zeros past the live columns keep tail-chunk copies garbage-free.\n"
+    "extern \"C\" __global__ void x_split8i(const float * __restrict__ x0, const float * __restrict__ x1,\n"
     "                                    const float * __restrict__ x2, const float * __restrict__ x3,\n"
     "                                    const float * __restrict__ x4, const float * __restrict__ x5,\n"
     "                                    const float * __restrict__ x6, const float * __restrict__ x7,\n"
-    "                                    u16 * __restrict__ xh, u16 * __restrict__ xl, int cols) {\n"
+    "                                    u32 * __restrict__ xw, int cols) {\n"
     "  const int c = blockIdx.x;\n"
     "  const int d = (c << 8) + threadIdx.x;\n"
     "  const bool live = d < cols;\n"
     "  const float * xp[8] = {x0, x1, x2, x3, x4, x5, x6, x7};\n"
+    "  const int kt = threadIdx.x >> 4;\n"
+    "  const int dw = threadIdx.x & 15;\n"
+    "  const int t4 = (dw & 7) >> 1;\n"
+    "  const int slot = (dw >> 3) & 1;\n"
+    "  const int half = dw & 1;\n"
     "  for (int p = 0; p < 8; ++p) {\n"
     "    const float v = live ? __ldg(xp[p] + d) : 0.0f;\n"
     "    const unsigned short h = w_f16(v);\n"
     "    float f;\n"
     "    asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h));\n"
-    "    const long long i = (((long long) c << 3) + p) << 8 | threadIdx.x;\n"
-    "    xh[i] = h;\n"
-    "    xl[i] = w_f16(v - f);\n"
+    "    const unsigned short l = w_f16(v - f);\n"
+    "    const long long base32 = (((long long) c << 3) + p) * 272 + (kt << 4) + (t4 << 2) + slot;\n"
+    "    unsigned short * dh = (unsigned short *) (xw + base32);\n"
+    "    dh[half] = h;\n"
+    "    unsigned short * dl = (unsigned short *) (xw + base32 + 2);\n"
+    "    dl[half] = l;\n"
     "  }\n"
     "}\n"
     "\n"
     "extern \"C\" __global__ __launch_bounds__(1024) void gemm_nvfp4_tma(\n"
     "    const unsigned long long * __restrict__ tm_codes,\n"
-    "    const u16 * __restrict__ xh, const u16 * __restrict__ xl,\n"
+    "    const u32 * __restrict__ xw,\n"
     "    const u8 * __restrict__ scales,\n"
     "    float * __restrict__ y0, float * __restrict__ y1,\n"
     "    float * __restrict__ y2, float * __restrict__ y3,\n"
@@ -3908,8 +3919,7 @@ static const char * BI_TMA_SRC =
     "\n"
     "  __shared__ __align__(1024) u8 scode[2][WG_RPB * 128];\n"
     "  __shared__ u8 sscale8[2][WG_RPB * WT_SCAROW];\n"
-    "  __shared__ u16 sxh[2][WG_POS * WT_XROW];\n"
-    "  __shared__ u16 sxl[2][WG_POS * WT_XROW];\n"
+    "  __shared__ __align__(16) u32 sxhl[2][8 * 272];\n"
     "  __shared__ u32 lut16[256];\n"
     "  __shared__ u16 slut[256];\n"
     "  __shared__ float red[4][8][8][8];\n"
@@ -3922,10 +3932,9 @@ static const char * BI_TMA_SRC =
     "    lut16[b] = ((u32) w_f16(lo)) | (((u32) w_f16(hi)) << 16);\n"
     "    slut[b] = w_f16(ue4m3((u8) b));\n"
     "  }\n"
-    "  unsigned long long sc_s, sxh_s, sxl_s, m_s;\n"
+    "  unsigned long long sc_s, sxh_s, m_s;\n"
     "  asm volatile(\"cvta.to.shared.u64 %0, %1;\" : \"=l\"(sc_s) : \"l\"((unsigned long long) &scode[0][0]));\n"
-    "  asm volatile(\"cvta.to.shared.u64 %0, %1;\" : \"=l\"(sxh_s) : \"l\"((unsigned long long) &sxh[0][0]));\n"
-    "  asm volatile(\"cvta.to.shared.u64 %0, %1;\" : \"=l\"(sxl_s) : \"l\"((unsigned long long) &sxl[0][0]));\n"
+    "  asm volatile(\"cvta.to.shared.u64 %0, %1;\" : \"=l\"(sxh_s) : \"l\"((unsigned long long) &sxhl[0][0]));\n"
     "  asm volatile(\"cvta.to.shared.u64 %0, %1;\" : \"=l\"(m_s) : \"l\"((unsigned long long) &mbar[0]));\n"
     "\n"
     "  const int s_sr = tid >> 4;\n"
@@ -3938,41 +3947,32 @@ static const char * BI_TMA_SRC =
     "      sreg = (u32) scales[(long long)(first + s_sr) * groups + gb + s_sg]; \\\n"
     "  } while (0)\n"
     "\n"
-    "  // tid 0 opens the fill phase (constant tx: codes tile 8192 + x 16x512)\n"
+    "  // tid 0 opens the fill phase (constant tx: codes tile 8192 + x 8704 interleaved)\n"
     "  #define WT_EXPECT(c) do { \\\n"
     "    const int cc = (c); \\\n"
     "    if (cc < nchunk && tid == 0) \\\n"
     "      asm volatile(\"mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\" \\\n"
-    "                   :: \"l\"(m_s + ((cc & 1) << 3)), \"r\"(16384)); \\\n"
+    "                   :: \"l\"(m_s + ((cc & 1) << 3)), \"r\"(8192 + 8704)); \\\n"
     "  } while (0)\n"
     "\n"
-    "  // tid 0: one tensor-tile copy of the whole codes chunk; tids 1..16: the\n"
-    "  // activation rows\n"
+    "  // tid 0: one tensor-tile copy of the whole codes chunk plus one 8704 B copy\n"
+    "  // of the interleaved activation chunk\n"
     "  #define WT_COPIES(c) do { \\\n"
     "    const int cc = (c); \\\n"
-    "    if (cc < nchunk && tid < 17) { \\\n"
+    "    if (cc < nchunk && tid == 0) { \\\n"
     "      const int bf = cc & 1; \\\n"
     "      const unsigned long long md = m_s + (bf << 3); \\\n"
-    "      if (tid == 0) { \\\n"
-    "        asm volatile(\"cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes\" \\\n"
-    "                     \" [%0], [%1, {%3, %2}], [%4];\" \\\n"
-    "                     :: \"l\"(sc_s + (bf ? (unsigned long long)(WG_RPB * 128) : 0ULL)), \\\n"
-    "                        \"l\"((unsigned long long) tm_codes), \"r\"(first), \\\n"
-    "                        \"r\"(cc << 7), \"l\"(md) : \"memory\"); \\\n"
-    "      } else if (tid < 9) { \\\n"
-    "        const u16 * src = xh + (((long long) cc << 3) + (tid - 1)) * 256; \\\n"
-    "        asm volatile(\"cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\" \\\n"
-    "          :: \"l\"(sxh_s + (bf ? (unsigned long long)(WG_POS * WT_XROW * 2) : 0ULL) + (unsigned long long)(tid - 1) * (WT_XROW * 2)), \\\n"
-    "             \"l\"((unsigned long long) src), \"r\"(512), \"l\"(md) : \"memory\"); \\\n"
-    "      } else { \\\n"
-    "        const u16 * src = xl + (((long long) cc << 3) + (tid - 9)) * 256; \\\n"
-    "        asm volatile(\"cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\" \\\n"
-    "          :: \"l\"(sxl_s + (bf ? (unsigned long long)(WG_POS * WT_XROW * 2) : 0ULL) + (unsigned long long)(tid - 9) * (WT_XROW * 2)), \\\n"
-    "             \"l\"((unsigned long long) src), \"r\"(512), \"l\"(md) : \"memory\"); \\\n"
-    "      } \\\n"
+    "      asm volatile(\"cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes\" \\\n"
+    "                   \" [%0], [%1, {%3, %2}], [%4];\" \\\n"
+    "                   :: \"l\"(sc_s + (bf ? (unsigned long long)(WG_RPB * 128) : 0ULL)), \\\n"
+    "                      \"l\"((unsigned long long) tm_codes), \"r\"(first), \\\n"
+    "                      \"r\"(cc << 7), \"l\"(md) : \"memory\"); \\\n"
+    "      asm volatile(\"cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\" \\\n"
+    "                   :: \"l\"(sxh_s + (bf ? 8704ULL : 0ULL)), \\\n"
+    "                      \"l\"((unsigned long long) (xw + (long long) cc * 2176)), \\\n"
+    "                      \"r\"(8704), \"l\"(md) : \"memory\"); \\\n"
     "    } \\\n"
     "  } while (0)\n"
-    "\n"
     "  #define WT_WAIT(buf, ph) asm volatile( \\\n"
     "    \"{\\n\\t.reg .pred P;\\n\" \\\n"
     "    \"WTW:\\n\\t\" \\\n"
@@ -4022,17 +4022,16 @@ static const char * BI_TMA_SRC =
     "        blive |= (1u << j);\n"
     "      }\n"
     "    }\n"
-    "    const u32 * xhp = (const u32 *) (sxh[buf] + g4 * WT_XROW);\n"
-    "    const u32 * xlp = (const u32 *) (sxl[buf] + g4 * WT_XROW);\n"
+    "    const u32 * xbase = sxhl[buf] + g4 * 272;\n"
     "    #pragma unroll\n"
     "    for (int j = 0; j < 4; ++j) {\n"
     "      if (!(blive & (1u << j))) break;\n"
     "      const int kt = kh + 4 * j;\n"
-    "      const int w2 = (kt << 3) + t4;\n"
-    "      const u32 a0h = xhp[w2];\n"
-    "      const u32 a2h = xhp[w2 + 4];\n"
-    "      const u32 a0l = xlp[w2];\n"
-    "      const u32 a2l = xlp[w2 + 4];\n"
+    "      const uint4 xv = *(const uint4 *) (xbase + (kt << 4) + (t4 << 2));\n"
+    "      const u32 a0h = xv.x;\n"
+    "      const u32 a2h = xv.y;\n"
+    "      const u32 a0l = xv.z;\n"
+    "      const u32 a2l = xv.w;\n"
     "      const u32 z = 0u;\n"
     "      asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 \"\n"
     "                   \"{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\"\n"
@@ -4275,7 +4274,7 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_gemm_wm, mod, "gemm_nvfp4_m") != 0
         || cu_fn(&fn_gemm_k4, mod, "gemm_nvfp4_k4") != 0
         || cu_fn(&fn_gemm_tma, mod, "gemm_nvfp4_tma") != 0
-        || cu_fn(&fn_x_split8, mod, "x_split8") != 0
+        || cu_fn(&fn_x_split8, mod, "x_split8i") != 0
         || cu_fn(&fn_gemv_nv4_k8v, mod, "gemv_nvfp4_k8v") != 0
         || cu_fn(&fn_gemv_nv4_k4p, mod, "gemv_nvfp4_k4p") != 0
         || cu_fn(&fn_gemv_nv4_k4q, mod, "gemv_nvfp4_k4q") != 0
@@ -6167,7 +6166,7 @@ int32_t bi_gemm_nvfp4_tma(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_
         return tm_rc;
     }
     int64_t nchunk = ((cols / 16) + 15) / 16;
-    bi_size_t ws = (bi_size_t) nchunk * 8 * 256 * 2;
+    bi_size_t ws = (bi_size_t) nchunk * 8 * 272 * 4;
     if (g_ws_bytes < ws) {
         if (g_xh_ws != 0) {
             cudaFree(g_xh_ws);
@@ -6178,22 +6177,21 @@ int32_t bi_gemm_nvfp4_tma(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_
         g_xh_ws = 0;
         g_xl_ws = 0;
         g_ws_bytes = 0;
-        if (cudaMalloc(&g_xh_ws, ws) != 0 || cudaMalloc(&g_xl_ws, ws) != 0) {
+        if (cudaMalloc(&g_xh_ws, ws) != 0) {
             return BI_ERR_REGISTRY_FULL;
         }
         g_ws_bytes = ws;
     }
     int64_t xh_addr = (int64_t) (intptr_t) g_xh_ws;
-    int64_t xl_addr = (int64_t) (intptr_t) g_xl_ws;
     void * split_args[] = {&xa0, &xa1, &xa2, &xa3, &xa4, &xa5, &xa6, &xa7,
-                           &xh_addr, &xl_addr, &i_cols};
+                           &xh_addr, &i_cols};
     int rc = launch(g_kernel_x_split8, (unsigned) nchunk, 1, 1, 256, 1, 1, 0, (void *) stream(),
                     split_args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }
     int i_live = 8;
-    void * args[] = {&tm, &xh_addr, &xl_addr, &scales_addr,
+    void * args[] = {&tm, &xh_addr, &scales_addr,
                      &ya0, &ya1, &ya2, &ya3, &ya4, &ya5, &ya6, &ya7,
                      &i_rows, &i_cols, &ts, &i_live};
     unsigned blocks = (unsigned) ((rows + 63) / 64);
@@ -6348,7 +6346,7 @@ int32_t bi_gemm_nvfp4_k4t(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_
         return tm_rc;
     }
     int64_t nchunk = ((cols / 16) + 15) / 16;
-    bi_size_t ws = (bi_size_t) nchunk * 8 * 256 * 2;
+    bi_size_t ws = (bi_size_t) nchunk * 8 * 272 * 4;
     if (g_ws_bytes < ws) {
         if (g_xh_ws != 0) {
             cudaFree(g_xh_ws);
@@ -6359,22 +6357,21 @@ int32_t bi_gemm_nvfp4_k4t(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_
         g_xh_ws = 0;
         g_xl_ws = 0;
         g_ws_bytes = 0;
-        if (cudaMalloc(&g_xh_ws, ws) != 0 || cudaMalloc(&g_xl_ws, ws) != 0) {
+        if (cudaMalloc(&g_xh_ws, ws) != 0) {
             return BI_ERR_REGISTRY_FULL;
         }
         g_ws_bytes = ws;
     }
     int64_t xh_addr = (int64_t) (intptr_t) g_xh_ws;
-    int64_t xl_addr = (int64_t) (intptr_t) g_xl_ws;
     int i_live = 4;
     void * split_args[] = {&xa0, &xa1, &xa2, &xa3, &xa0, &xa0, &xa0, &xa0,
-                           &xh_addr, &xl_addr, &i_cols};
+                           &xh_addr, &i_cols};
     int rc = launch(g_kernel_x_split8, (unsigned) nchunk, 1, 1, 256, 1, 1, 0, (void *) stream(),
                     split_args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }
-    void * args[] = {&tm, &xh_addr, &xl_addr, &scales_addr,
+    void * args[] = {&tm, &xh_addr, &scales_addr,
                      &ya0, &ya1, &ya2, &ya3, &ya0, &ya0, &ya0, &ya0,
                      &i_rows, &i_cols, &ts, &i_live};
     unsigned blocks = (unsigned) ((rows + 63) / 64);
