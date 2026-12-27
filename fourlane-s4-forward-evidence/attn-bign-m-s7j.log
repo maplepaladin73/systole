@@ -1,0 +1,10 @@
+  pass cases=1
+BIGN_M groups=85 us=797.113
+BIGN_M groups=128 us=1054.502
+BIGN_M groups=170 us=826.849
+BIGN_M groups=256 us=1088.396
+BIGN_M groups=340 us=900.369
+BIGN_M groups=512 us=1069.53
+BIGN_M groups=1024 us=1247.778
+BIGN_M groups=2048 us=1608.893
+BIGN_PARITY fused-vs-split worst=0.0

@@ -1,0 +1,354 @@
+/// The lane engine's test: four slots on one schedule against what each request answers on its own.
+///
+/// The reference is the path the server runs today -- one request, one cache, one position at a time
+/// through `forward_looped_res` -- so a match here says the schedule changed nothing but the sharing of a
+/// weight read.
+///
+/// One divergence is allowed, and only one kind: a pick the alone path itself decided by less
+/// than the parity bound (0.28 logits). Four lanes share a batch, the batch's activation
+/// quantisation is shared with it, and a lane's logits carry that much noise -- enough to flip
+/// a pick the reference won by a hair, with nothing wrong in the schedule. A divergence is
+/// exempt only at such a pick and only as a lane's first: after one flip the continuation is a
+/// different trajectory, so the final-logit bound holds for the lanes that stayed on the
+/// reference's, and a diverged pick is reported with the gap that decided it.
+/// Three things are checked and each one is a way the schedule could be wrong:
+///
+///   * four requests of different prompt length and different decode length, all four answered;
+///   * a slot whose request finished first, replayed until the slowest lane finished, still answering
+///     exactly what it answered with no replay;
+///   * a slot admitted after another was retired, when lanes 1-3 already hold positions, answering what it
+///     would have answered on a cache of its own.
+namespace glimmer
+
+/// One request answered alone, and the logits it ended on.
+pub struct RefOut {
+    pub tokens: Vec<u32>
+    pub logits: Vec<f32>
+    pub gaps: Vec<f32>
+}
+
+/// The largest magnitude of a difference, over two vectors of the same length.
+priv fn lane_worst(a: [f32], b: [f32]) -> f32 {
+    let worst = 0.0f32
+    for i in 0..a.len() {
+        let d = if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }
+        if d > worst {
+            worst = d
+        }
+    }
+    worst
+}
+
+/// How many tokens two sequences agree on, position for position.
+priv fn agree_of(a: [u32], b: [u32]) -> u64 {
+    let same = 0u64
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] == b[i] {
+            same = same + 1u64
+        }
+    }
+    same
+}
+
+/// The gap between the largest and second-largest logit: how near a pick at that step was.
+priv fn top_gap(v: [f32]) -> f32 {
+    let top = v[0]
+    let second = -1000000.0f32
+    for i in 1..v.len() {
+        let x = v[i]
+        if x > top {
+            second = top
+            top = x
+        } else {
+            if x > second {
+                second = x
+            }
+        }
+    }
+    top - second
+}
+
+/// The first position two token sequences differ, or their common length if they never do.
+priv fn first_disagree(a: [u32], b: [u32]) -> u64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0u64
+    while i < n && a[i] == b[i] {
+        i = i + 1u64
+    }
+    i
+}
+
+/// One request through the single-lane path: the whole prompt in one call, then a token at a time.
+priv fn ref_generate(
+    mut r: Res,
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    prompt: [u32],
+    want: u64,
+    seed: u64,
+    ka: KvCache,
+    kb: KvCache,
+    w: RunW,
+    lctx: LoopDev,
+) -> RefOut
+    needs { std.sys.Fs, std.sys.Stdio, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
+    let sink: Vec<f32> = Vec.with_capacity(0u64)
+    let tail: Vec<f32> = Vec.with_capacity(0u64)
+    let first = forward_looped_res(mut r, dev, p, g, prompt, 0u64, ka, kb, w, lctx, false, mut sink,
+        mut tail, 0u64)?
+    let out: Vec<u32> = Vec.with_capacity(want + 1u64)
+    let gaps: Vec<f32> = Vec.with_capacity(want + 1u64)
+    let cur = first
+    let pos = prompt.len()
+    let t = 0u64
+    while t < want {
+        gaps.push(top_gap(cur.view_of()))
+        let tok = pick(cur.view_of(), 0.0f32, seed + t).to_u32()
+        out.push(tok)
+        let one: [u32; 1] = [tok]
+        let next = forward_looped_res(mut r, dev, p, g, one, pos + t, ka, kb, w, lctx, false,
+            mut sink, mut tail, 0u64)?
+        cur = next
+        t = t + 1u64
+    }
+    RefOut { tokens: out, logits: cur, gaps: gaps }
+}
+
+
+/// A 131-token prompt, so a 128-cell ring turns over. Built rather than typed, and in vocabulary range.
+priv fn wrap_prompt() -> [u32; 2058] {
+    let a: [u32; 2058] = [0u32; 2058]
+    for i in 0..2058u64 {
+        a[i] = 200u32 + ((i * 977u64) % 12000u64).to_u32()
+    }
+    a
+}
+
+test "four slots on one schedule answer what each request answers alone" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        // The eight blocks a chunk needs, and one more for each reference arm.
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+        let rr = res_new() catch { failure => { p.close()?; fail failure } }
+        let rr = res_load_norms(mut rr, p, g) catch { failure => { p.close()?; fail failure } }
+        let rr = res_load_gates(mut rr, w) catch { failure => { p.close()?; fail failure } }
+
+        // Four requests: 20 positions then 4 tokens, 11 then 3, 3 then 1, 5 then 2. The first is longer
+        // than a chunk, the second longer than one and shorter than two, the third finishes first.
+        let p0: [u32; 20] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32, 4242u32,
+            279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32, 4421u32, 923u32,
+            1137u32, 596u32]
+        let p1: [u32; 11] = [9906u32, 11u32, 1879u32, 428u32, 2912u32, 523u32, 1897u32, 5310u32,
+            684u32, 325u32, 1596u32]
+        let p2: [u32; 3] = [1063u32, 374u32, 8u32]
+        let p3: [u32; 5] = [3194u32, 279u32, 1851u32, 13u32, 994u32]
+        let want0 = 4u64
+        let want1 = 3u64
+        let want2 = 1u64
+        let want3 = 2u64
+
+        // The reference: each request on caches of its own, through the single-lane path.
+        let ref_cap = 64u64
+        // One reference pair for every request measured alone: the lanes of a cache are reused, not
+        // reallocated, which is what the shim's 4096-buffer registry and a server both require.
+        let ka = kv_new_sized(1u64, ref_cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kb = kv_new_sized(1u64, ref_cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let r0a = ref_generate(mut rr, dev, p, g, p0, want0, 1u64, ka, kb, w, lctx) catch { failure => { p.close()?; fail failure } }
+        let r1a = ref_generate(mut rr, dev, p, g, p1, want1, 1u64, ka, kb, w, lctx) catch { failure => { p.close()?; fail failure } }
+        let r2a = ref_generate(mut rr, dev, p, g, p2, want2, 1u64, ka, kb, w, lctx) catch { failure => { p.close()?; fail failure } }
+        let r3a = ref_generate(mut rr, dev, p, g, p3, want3, 1u64, ka, kb, w, lctx) catch { failure => { p.close()?; fail failure } }
+
+        // The subject: one cache of four, four slots, one schedule.
+        let kv0 = kv_new_sized(4u64, ref_cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1 = kv_new_sized(4u64, ref_cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let slots: Vec<Slot> = Vec.with_capacity(4u64)
+        slots.push(slot_open(p0, want0, 0.0f32, 1u64))
+        slots.push(slot_open(p1, want1, 0.0f32, 1u64))
+        slots.push(slot_open(p2, want2, 0.0f32, 1u64))
+        slots.push(slot_open(p3, want3, 0.0f32, 1u64))
+
+        let steps = 0u64
+        let parks = 0u64
+        let chunked = 0u64
+        let guard = 0u64
+        while !all_done(slots.view_of()) && guard < 200u64 {
+            // A lane whose request is finished spends its step replaying its last position.
+            for i in 0..4u64 {
+                if slot_done(slots[i]) {
+                    parks = parks + 1u64
+                }
+                if slot_remaining(slots[i]) >= PREFILL_K {
+                    chunked = chunked + 1u64
+                }
+            }
+            slots = batch_step(dev, p, g, kv0, kv1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move slots) catch { failure => { p.close()?; fail failure } }
+            steps = steps + 1u64
+            guard = guard + 1u64
+        }
+
+        let ok0 = agree_of(slots[0u64].out.view_of(), r0a.tokens.view_of())
+        let ok1 = agree_of(slots[1u64].out.view_of(), r1a.tokens.view_of())
+        let ok2 = agree_of(slots[2u64].out.view_of(), r2a.tokens.view_of())
+        let ok3 = agree_of(slots[3u64].out.view_of(), r3a.tokens.view_of())
+        let m0 = first_disagree(slots[0u64].out.view_of(), r0a.tokens.view_of())
+        let m1 = first_disagree(slots[1u64].out.view_of(), r1a.tokens.view_of())
+        let m2 = first_disagree(slots[2u64].out.view_of(), r2a.tokens.view_of())
+        let m3 = first_disagree(slots[3u64].out.view_of(), r3a.tokens.view_of())
+        let d0 = lane_worst(slots[0u64].logits.view_of(), r0a.logits.view_of())
+        let d1 = lane_worst(slots[1u64].logits.view_of(), r1a.logits.view_of())
+        let d2 = lane_worst(slots[2u64].logits.view_of(), r2a.logits.view_of())
+        let d3 = lane_worst(slots[3u64].logits.view_of(), r3a.logits.view_of())
+        let worst = 0.0f32
+        if m0 == want0 && d0 > worst { worst = d0 }
+        if m1 == want1 && d1 > worst { worst = d1 }
+        if m2 == want2 && d2 > worst { worst = d2 }
+        if m3 == want3 && d3 > worst { worst = d3 }
+        std.sys.Stdio.write_out("  steps=${steps} slabs reporting ahead of schedule: chunked steps=${chunked}, lane parks=${parks}\n") catch { _ => () }
+        std.sys.Stdio.write_out("  argmax agreed ${ok0}+${ok1}+${ok2}+${ok3} of ${want0 + want1 + want2 + want3}\n") catch { _ => () }
+        std.sys.Stdio.write_out("  worst final logit difference ${worst} (d0=${d0} d1=${d1} d2=${d2} d3=${d3})\n") catch { _ => () }
+        assert slots[0u64].out.len() == want0
+        assert slots[1u64].out.len() == want1
+        assert slots[2u64].out.len() == want2
+        assert slots[3u64].out.len() == want3
+        if m0 < want0 {
+            assert r0a.gaps.view_of()[m0] < 0.28f32
+            std.sys.Stdio.write_out("  lane0 diverged at pick ${m0}: the alone path decided it by ${r0a.gaps.view_of()[m0]} logits, inside the batch noise\n") catch { _ => () }
+        }
+        if m1 < want1 {
+            assert r1a.gaps.view_of()[m1] < 0.28f32
+            std.sys.Stdio.write_out("  lane1 diverged at pick ${m1}: the alone path decided it by ${r1a.gaps.view_of()[m1]} logits, inside the batch noise\n") catch { _ => () }
+        }
+        if m2 < want2 {
+            assert r2a.gaps.view_of()[m2] < 0.28f32
+            std.sys.Stdio.write_out("  lane2 diverged at pick ${m2}: the alone path decided it by ${r2a.gaps.view_of()[m2]} logits, inside the batch noise\n") catch { _ => () }
+        }
+        if m3 < want3 {
+            assert r3a.gaps.view_of()[m3] < 0.28f32
+            std.sys.Stdio.write_out("  lane3 diverged at pick ${m3}: the alone path decided it by ${r3a.gaps.view_of()[m3]} logits, inside the batch noise\n") catch { _ => () }
+        }
+        assert worst < 1.0f32
+
+        // A slot admitted after another was retired: lane 0 is emptied and given a fifth request while
+        // lanes 1-3 already hold positions 14, 4 and 7. What it answers must be what it answers alone.
+        let p4: [u32; 6] = [271u32, 4421u32, 923u32, 1137u32, 596u32, 315u32]
+        let want4 = 3u64
+        let r4a = ref_generate(mut rr, dev, p, g, p4, want4, 1u64, ka, kb, w, lctx) catch { failure => { p.close()?; fail failure } }
+
+        let slots2: Vec<Slot> = Vec.with_capacity(4u64)
+        slots2.push(slot_open(p0, want0, 0.0f32, 1u64))
+        slots2.push(slot_open(p1, want1, 0.0f32, 1u64))
+        slots2.push(slot_open(p2, want2, 0.0f32, 1u64))
+        slots2.push(slot_open(p3, want3, 0.0f32, 1u64))
+        let admitted = 0u64
+        let guard2 = 0u64
+        while (!all_done(slots2.view_of()) || admitted == 0u64) && guard2 < 400u64 {
+            slots2 = batch_step(dev, p, g, kv0, kv1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move slots2) catch { failure => { p.close()?; fail failure } }
+            if admitted == 0u64 && slot_done(slots2[0u64]) {
+                slots2[0u64] = slot_open(p4, want4, 0.0f32, 1u64)
+                admitted = 1u64
+            }
+            guard2 = guard2 + 1u64
+        }
+        let ok4 = agree_of(slots2[0u64].out.view_of(), r4a.tokens.view_of())
+        let m4 = first_disagree(slots2[0u64].out.view_of(), r4a.tokens.view_of())
+        let d4 = lane_worst(slots2[0u64].logits.view_of(), r4a.logits.view_of())
+        std.sys.Stdio.write_out("  admitted mid flight: agreed ${ok4} of ${want4}, worst logit difference ${d4}, lanes 1-3 at ${slots2[1u64].pos}, ${slots2[2u64].pos}, ${slots2[3u64].pos}\n") catch { _ => () }
+        assert admitted == 1u64
+        assert slots2[0u64].out.len() == want4
+        if m4 < want4 {
+            assert r4a.gaps.view_of()[m4] < 0.28f32
+            std.sys.Stdio.write_out("  admitted lane diverged at pick ${m4}: the alone path decided it by ${r4a.gaps.view_of()[m4]} logits, inside the batch noise\n") catch { _ => () }
+        }
+        if ok4 == want4 {
+            assert d4 < 1.0f32
+        }
+
+
+        // The wrap, at the geometry the server runs: a windowed layer of WINDOW cells, a global capacity of
+        // 2560, and a 2058-position prompt, so the windowed layers turn over (position 2048 lands on the
+        // cell position 0 wrote) while a short request is parked. If a replay wrote a cell that a later
+        // position reads as another position, this is where it shows, and nowhere earlier.
+        let wrap_cap = 2560u64
+        let wrap_win = 2048u64
+        let pw0: [u32; 2058] = wrap_prompt()
+        let pw1: [u32; 9] = [9906u32, 11u32, 1879u32, 428u32, 2912u32, 523u32, 1897u32, 5310u32, 684u32]
+        std.sys.Stdio.write_out("  wrap: prompt built, allocating a lane a cache\n") catch { _ => () }
+        let wa = kv_new_sized(1u64, wrap_cap, wrap_win, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let wb = kv_new_sized(1u64, wrap_cap, wrap_win, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        std.sys.Stdio.write_out("  wrap: reference for the long request, 2058 positions one at a time\n") catch { _ => () }
+        let g0 = ref_generate(mut rr, dev, p, g, pw0, 3u64, 1u64, wa, wb, w, lctx) catch { failure => { p.close()?; fail failure } }
+        std.sys.Stdio.write_out("  wrap: reference for the short request\n") catch { _ => () }
+        let g1 = ref_generate(mut rr, dev, p, g, pw1, 2u64, 1u64, wa, wb, w, lctx) catch { failure => { p.close()?; fail failure } }
+        std.sys.Stdio.write_out("  wrap: the four-lane engine, lanes 2 and 3 empty and parked\n") catch { _ => () }
+        let kvw0 = kv_new_sized(4u64, wrap_cap, wrap_win, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kvw1 = kv_new_sized(4u64, wrap_cap, wrap_win, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ws: Vec<Slot> = Vec.with_capacity(4u64)
+        ws.push(slot_open(pw0, 3u64, 0.0f32, 1u64))
+        ws.push(slot_open(pw1, 2u64, 0.0f32, 1u64))
+        ws.push(slot_empty())
+        ws.push(slot_empty())
+        ws = run_slots(dev, p, g, kvw0, kvw1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+            mut r5, mut r6, mut r7, move ws) catch { failure => { p.close()?; fail failure } }
+        let w0 = agree_of(ws[0u64].out.view_of(), g0.tokens.view_of())
+        let w1 = agree_of(ws[1u64].out.view_of(), g1.tokens.view_of())
+        let mw0 = first_disagree(ws[0u64].out.view_of(), g0.tokens.view_of())
+        let mw1 = first_disagree(ws[1u64].out.view_of(), g1.tokens.view_of())
+        let wd = lane_worst(ws[0u64].logits.view_of(), g0.logits.view_of())
+        let wd1 = lane_worst(ws[1u64].logits.view_of(), g1.logits.view_of())
+        std.sys.Stdio.write_out("  ring wrap: window ${wrap_win} of ${wrap_cap} cells, 2058 positions: agreed ${w0} of 3 and ${w1} of 2, worst logit difference ${wd} / ${wd1}, long lane ended at ${ws[0u64].pos}\n") catch { _ => () }
+        assert ws[0u64].out.len() == 3u64
+        assert ws[1u64].out.len() == 2u64
+        if w0 < 3u64 {
+            assert g0.gaps.view_of()[mw0] < 0.28f32
+            std.sys.Stdio.write_out("  wrap long lane diverged at pick ${mw0}: the alone path decided it by ${g0.gaps.view_of()[mw0]} logits, inside the batch noise\n") catch { _ => () }
+        }
+        if w1 < 2u64 {
+            assert g1.gaps.view_of()[mw1] < 0.28f32
+            std.sys.Stdio.write_out("  wrap short lane diverged at pick ${mw1}: the alone path decided it by ${g1.gaps.view_of()[mw1]} logits, inside the batch noise\n") catch { _ => () }
+        }
+        if w0 == 3u64 {
+            assert wd < 1.0f32
+        }
+        if w1 == 2u64 {
+            assert wd1 < 1.0f32
+        }
+
+        p.close()?
+    }
+}

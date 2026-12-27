@@ -1,0 +1,11 @@
+query-v2 test scope=workspace release=true
+glimmer.the per-layer elementwise chain, issued a lane at a time (depth 0, Direct) release
+  pass cases=1
+  one step of elementwise chain, four lanes, 68 layer calls
+  1904 launches, 3052.916 us, 1.6034223 us a launch
+  against a measured four-lane step at 8192 of 85658 us, and 10800 us of weight read at peak
+  so the chain is 3.5640757 per cent of a step as issued here
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== done ===

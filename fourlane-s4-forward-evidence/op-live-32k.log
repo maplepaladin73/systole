@@ -1,0 +1,6 @@
+=== operating point op32k: 4 lanes, 32768-position prompts, 8 tokens each ===
+  lane 0: first token 1801739 ms (fill 32768 positions), 8 frames, mean gap 59.8 ms, done 1802158 ms
+  lane 1: first token 1802319 ms (fill 32768 positions), 8 frames, mean gap 56.0 ms, done 1802711 ms
+  lane 2: first token 1802181 ms (fill 32768 positions), 8 frames, mean gap 55.5 ms, done 1802570 ms
+  lane 3: first token 1802108 ms (fill 32768 positions), 8 frames, mean gap 53.1 ms, done 1802480 ms
+  aggregate from first token on: 17.8 tok/s over 4 lanes

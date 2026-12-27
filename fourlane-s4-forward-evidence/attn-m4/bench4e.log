@@ -1,0 +1,2 @@
+BENCH-e full4 g170 us=575.5 gbs=932.9
+M4E-PARITY worst=0.00893021 mean_df=0.000676144 blocks=128 per-lane=32/32/32/32 m4zero=0/0/0/0 v1zero=0/0/0/0

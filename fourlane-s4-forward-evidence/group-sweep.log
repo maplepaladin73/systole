@@ -1,0 +1,27 @@
+query-v2 test scope=local release=true
+glimmer.s7i the group count swept, one lane, window and full span (depth 0, Direct) release
+  pass cases=1
+s7i group sweep: one lane, cap 32768, window 2048
+  kind=global attends 32768 positions; kind=window attends its 2048 ring
+  the printed groups is what the launch used; blocks is groups x 2 KV heads
+SWEEP kind=global groups=16 blocks=32 us=401.582 gbs=4.1777806e-5
+SWEEP kind=global groups=32 blocks=64 us=206.992 gbs=8.105248e-5
+SWEEP kind=global groups=64 blocks=128 us=112.814 gbs=0.00014871571
+SWEEP kind=global groups=128 blocks=256 us=91.844 gbs=0.00018267079
+SWEEP kind=global groups=170 blocks=340 us=82.687 gbs=0.0002029003
+SWEEP kind=global groups=256 blocks=512 us=101.612 gbs=0.00016511057
+SWEEP kind=global groups=340 blocks=680 us=106.021 gbs=0.00015824426
+SWEEP kind=global groups=512 blocks=1024 us=128.093 gbs=0.00013097684
+SWEEP kind=global groups=1024 blocks=2048 us=186.584 gbs=8.991776e-5
+SWEEP kind=window groups=8 blocks=16 us=101.622 gbs=1.0318396e-5
+SWEEP kind=window groups=16 blocks=32 us=55.686 gbs=1.8830155e-5
+SWEEP kind=window groups=32 blocks=64 us=34.015 gbs=3.082687e-5
+SWEEP kind=window groups=64 blocks=128 us=26.1 gbs=4.0175328e-5
+SWEEP kind=window groups=128 blocks=256 us=31.389 gbs=3.3405846e-5
+SWEEP kind=window groups=256 blocks=512 us=49.915 gbs=2.1007232e-5
+SWEEP kind=window groups=512 blocks=1024 us=85.612 gbs=1.2248003e-5
+SWEEP kind=window groups=1024 blocks=2048 us=160.004 gbs=6.5534364e-6
+s7i done
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

@@ -1,0 +1,358 @@
+/// The five products a four-lane layer issues, measured at the shapes the engine actually calls.
+///
+/// The question. A four-lane decode step at 8192 positions takes 85.66 ms (PERFORMANCE.md §8.11) and is
+/// flat to 32768 (85.67), so attention and the span are not its cost. It reads 19.27 GB of weights once,
+/// which a card streaming 1790 GB/s does in 10.8 ms and `gemv_nvfp4_k4m` at its measured 528 GB/s does in
+/// 36.5 ms. Take off 3.05 ms of elementwise launches (1904 of them, 1.6 us each) and about 5 ms of
+/// attention, and the products as the engine issues them move their bytes at
+///
+///   19.27e9 / (85.66 - 3.05 - 5) ms = 248 GB/s
+///
+/// against 528 GB/s for the same kernel in isolation. Half. This file asks whether that half is the
+/// kernel's shape or something around the launches.
+///
+/// The shapes are not free choices. `dev_matvec_into4` (`glimmer_resident.blood`) calls
+/// `gemv_nvfp4_k4m(..., rows, k, ts, 16u64, 8u64)` with `(k, rows) = layer_shape(l, family)`, so `k` is
+/// the column count, `rows` the output rows, and `rows_per` 16 with 8 warps are baked in rather than
+/// passed down. `layer_shape` is indexed `layer * LAYER_FAMILIES + family` with `LAYER_FAMILIES` 9, and
+/// layer 0's block of nine is (0 norm) 1 = (6656, 8704) 2 = (4096, 6656) (3, 4 norms) 5 = (6656, 19968)
+/// 6 = (6656, 19968) 7 = (19968, 6656) (8 norm), repeated identically for every layer. So the five
+/// products a layer issues, with the bytes each moves (codes `rows*cols/2` plus scales `rows*cols/16`,
+/// which is what the launcher checks and what the kernel reads):
+///
+///   product        family  cols(k)  rows    codes        scales       bytes
+///   attn q|g|k|v     1      6656    8704   28 966 912   3 620 864   32 587 776
+///   attn output      2      4096    6656   13 631 488   1 703 936   15 335 424
+///   ffn gate         5      6656   19968   66 453 504   8 306 688   74 760 192
+///   ffn up           6      6656   19968   66 453 504   8 306 688   74 760 192
+///   ffn down         7     19968    6656   66 453 504   8 306 688   74 760 192
+///                                                                  -----------
+///                                                                  272 203 776
+///
+/// Times the 68 layer calls a step walks (every comment in `glimmer_resident.blood` names the same 68)
+/// that is 18 509 856 768 B, and the head alone (`G_OUTPUT`, 202112 x 6656, read once after the coda) is
+/// 756 707 328 B more: 19 266 564 096 B, the 19.27 GB the step is said to read (the pack's offset table
+/// puts the head 4 096 B further in than its own bytes, alignment). The accounting reconciles to 0.02%,
+/// so 248 GB/s is a statement about this kernel at these shapes and not about the bookkeeping. The head
+/// is measured here too, as a sixth row, because it is 3.9% of the bytes and it is the one product whose
+/// tile count passes MAX_GRID.
+///
+/// What the shapes do to the tiling before anything is measured. `MAX_GRID` is 2048 and the launcher
+/// walks `ceil(rows/rows_per)` tiles `MAX_GRID` at a time; a warp covers 32 groups a chunk and a block
+/// has 8 warps, so a block covers a row's groups in `ceil(groups/256)` windows:
+///
+///   product        groups  windows  tiles(rows_per 16)  tiles/170 SMs  blocks a wave's worth
+///   attn q|g|k|v     416      2            544               3.2        1.07 waves of 510
+///   attn output      256      1            416               2.4        0.82 of 510
+///   ffn gate         416      2           1248               7.3        2.45 of 510
+///   ffn up           416      2           1248               7.3        2.45 of 510
+///   ffn down        1248      5            416               2.4        0.82 of 510
+///   head             416      2         12 632              74.3        6.2 launches of MAX_GRID
+///
+/// The hypothesis, and it is written as a hypothesis, not a conclusion: the loss is the block count
+/// (the first candidate), not the shared-memory join, not the chunked-grid walk, and not the activation
+/// gather.
+///
+/// Why the other three are not my bet. The chunked-grid walk cannot be it: every one of the five tile
+/// counts above is under MAX_GRID 2048, so each product is exactly one launch and the walk never
+/// iterates. The only tensor here that walks is the head. The per-row join cannot be it: it is once a
+/// block, on 4 of 256 threads, rows_per(16) x warps(8) = 128 adds after one `__syncthreads`, tens of
+/// cycles against a block's 60 KB of codes. The activation gather cannot be it *by itself*, and that is
+/// the interesting one: at these shapes a block gathers 8 warps x 32 groups x 16 floats x 4 lanes =
+/// 128 KB per group window against 53 KB of codes, twice the weight traffic for the 6656-column
+/// products -- but the 184 MB rectangle the 528 GB/s was measured on gathers 320 KB against 180 KB of
+/// codes, a similar ratio, so the gather is already inside that 528 and did not change. It is however
+/// the reason rows_per cannot simply be halved to buy more blocks, which is the coupling that would keep
+/// a step at half rate while the sweep on the fat tensor showed 8, 16 and 32 within 4 us.
+///
+/// Why the block count is: a wave is 340 blocks at the 16 warps a multiprocessor the shim measured for
+/// this kernel (80 registers would allow 3 blocks, or 510), and the products issue 416, 416, 544, 1248,
+/// 1248 blocks. A partial wave costs what a full one costs, so attn output and ffn down pay 2 waves for
+/// 1.2 waves of work and the q|g|k|v product pays 2 for 1.07. That alone is a 1.2x to 2.5x on three of
+/// the five products, and it predicts a signature this file's sweep can falsify: in situ, rows_per 8
+/// (double the blocks, half the bytes a block) should beat 16 on attn output, ffn down and q|g|k|v,
+/// where on the 184 MB tensor it lost. If the five come back near 528 GB/s cold instead, then the
+/// kernel is not what costs the step and the 248 GB/s lives between the launches.
+///
+/// How the numbers are made honest. A 74.76 MB product fits inside this card's 92 MB L2, so timing one
+/// back to back would report L2 bandwidth, not the DRAM read the step pays. Every timed arm here is a
+/// pair: the product, then a flush tensor of 16384 x 16384 = 150 994 944 B (1.64x L2) launched straight
+/// after it, with the flush's own cost -- measured cold on its own, a tensor too big to cache itself --
+/// subtracted. Both raw times are printed so the subtraction can be audited, and the flush is measured
+/// before and after the sweep so drift shows.
+///
+/// What this does not claim. The codes and scales are synthetic: a DRAM read does not care about
+/// content, but this does not reproduce the engine's real layout, where the tensors sit at offsets in
+/// one 19 GB allocation and the head sits 756 MB into it. It also measures the kernel, not the step: it
+/// cannot see a stall between two launches.
+namespace blood_inference
+
+/// A four-lane decode step at 8192 positions, measured (`zz_s7c_span.blood`).
+priv const STEP_MS: f32 = 85.66f32
+/// The rate PERFORMANCE.md §8.8 records for this kernel alone on a 184 025 088-byte tensor.
+priv const ALONE_MB_S: f32 = 528000.0f32
+/// What the card streams, for scale.
+priv const PEAK_MB_S: f32 = 1790000.0f32
+
+/// 170 multiprocessors on this card (PERFORMANCE.md §1).
+priv const SM_COUNT: u64 = 170u64
+/// The values `dev_matvec_into4` bakes in, and the warps its sweep chose.
+priv const WARPS: u64 = 8u64
+priv const ROWS_PER: u64 = 16u64
+/// What the sweep asked for instead: a shape that prefers another tiling shows up here.
+priv const SWEEP: [u64; 3] = [8u64, 16u64, 32u64]
+/// `vendor/cuda/shim.c`, and the shared partial table's depth is why rows_per stops at 32.
+priv const MAX_GRID: u64 = 2048u64
+/// Pairs timed an arm; the flush an arm is measured against rides between them.
+priv const COLD_REPS: u64 = 4u64
+/// 16 KB of host chunk a copy, so a 672 MB tensor is filled without building it on the host.
+priv const CHUNK_FLOATS: u64 = 4096u64
+priv const CHUNK_BYTES: u64 = CHUNK_FLOATS * 4u64
+
+/// The five products a layer issues, the head, and the flush instrument that is not a product.
+priv const PRODUCTS: u64 = 5u64
+priv const HEAD: u64 = 5u64
+priv const FLUSH: u64 = 6u64
+priv const SLOTS: u64 = 7u64
+/// The layer calls a step walks.
+priv const LAYER_CALLS: u64 = 68u64
+
+priv fn round_up(n: u64, m: u64) -> u64 {
+    ((n + m - 1u64) / m) * m
+}
+
+/// The bytes one product moves: the codes the kernel reads, plus one scale byte a group a row.
+priv fn product_bytes(rows: u64, cols: u64) -> u64 {
+    rows * (cols / 2u64) + rows * (cols / 16u64)
+}
+
+/// The blocks the launcher issues, before `MAX_GRID` is applied.
+priv fn tiles_at(rows: u64, rowper: u64) -> u64 {
+    (rows + rowper - 1u64) / rowper
+}
+
+/// The group windows a row's sum needs: a warp takes 32 groups a chunk, 8 warps a block.
+priv fn windows_of(cols: u64) -> u64 {
+    let groups = cols / 16u64
+    (groups + WARPS * 32u64 - 1u64) / (WARPS * 32u64)
+}
+
+priv fn shape_name(i: u64) -> str {
+    match i {
+        0u64 => "attn q|gate|k|v",
+        1u64 => "attn output   ",
+        2u64 => "ffn gate      ",
+        3u64 => "ffn up        ",
+        4u64 => "ffn down      ",
+        5u64 => "head (G_OUTPUT",
+        _ => "flush (16384x16384",
+    }
+}
+
+/// Fill a device buffer from one host chunk, a copy a piece. The buffers are allocated rounded up to a
+/// whole number of chunks, so this always lands exactly on the end.
+priv fn fill(dev: cuda.Buffer, chunk: [f32]) needs { cuda.Gpu } fails { cuda.Error } {
+    let total = dev.bytes / 4u64
+    let at: u64 = 0u64
+    while at < total {
+        cuda.Gpu.upload_at(dev, at, chunk)?
+        at = at + chunk.len()
+    }
+}
+
+/// One product, exactly as `dev_matvec_into4` issues it: the engine's warps, and the row tiling under test.
+priv fn launch(i: u64, rows: u64, cols: u64, rowper: u64, ts: f32,
+               codes: [cuda.Buffer; 7], scales: [cuda.Buffer; 7],
+               xs: [cuda.Buffer; 4], ys: [cuda.Buffer; 4]) needs { cuda.Gpu } fails { cuda.Error } {
+    cuda.Gpu.gemv_nvfp4_k4m(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes[i], scales[i],
+        xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, rowper, WARPS)?
+}
+
+test "the five products a four-lane layer issues, at the shapes the engine calls" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        // rows, cols: layer_shape's (k, rows) turned round, which is how the kernel takes them.
+        let s_rows: [u64; 7] = [8704u64, 6656u64, 19968u64, 19968u64, 6656u64, 202112u64, 16384u64]
+        let s_cols: [u64; 7] = [6656u64, 4096u64, 6656u64, 6656u64, 19968u64, 6656u64, 16384u64]
+        let ts: f32 = 0.00016421f32
+
+        std.sys.Stdio.write_out("the five products a four-lane layer issues, cold, at the shapes the engine calls\n")?
+        std.sys.Stdio.write_out("  kernel: gemv_nvfp4_k4m, rows_per ${ROWS_PER} and warps ${WARPS} as dev_matvec_into4 bakes them\n")?
+        std.sys.Stdio.write_out("  sweep: rows_per 8 / 16 / 32, everything else fixed, so a shape that wants another tiling shows\n")?
+        std.sys.Stdio.write_out("  blocks: 256 threads, 80 registers a thread -> 3 blocks a multiprocessor by registers, 2 by the\n")?
+        std.sys.Stdio.write_out("    16 warps the shim measured; 170 multiprocessors, so a wave is 510 or 340 blocks\n")?
+        std.sys.Stdio.write_out("  cold, not warm: each arm is (product, 150994944 B flush), the flush's own cost subtracted\n")?
+
+        let dev_codes: [cuda.Buffer; 7] = [
+            cuda.Gpu.alloc(round_up(s_rows[0u64] * (s_cols[0u64] / 2u64), CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(s_rows[1u64] * (s_cols[1u64] / 2u64), CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(s_rows[2u64] * (s_cols[2u64] / 2u64), CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(s_rows[3u64] * (s_cols[3u64] / 2u64), CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(s_rows[4u64] * (s_cols[4u64] / 2u64), CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(s_rows[5u64] * (s_cols[5u64] / 2u64), CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(s_rows[6u64] * (s_cols[6u64] / 2u64), CHUNK_BYTES))?,
+        ]
+        let dev_scales: [cuda.Buffer; 7] = [
+            cuda.Gpu.alloc(round_up(s_rows[0u64] * (s_cols[0u64] / 16u64), CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(s_rows[1u64] * (s_cols[1u64] / 16u64), CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(s_rows[2u64] * (s_cols[2u64] / 16u64), CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(s_rows[3u64] * (s_cols[3u64] / 16u64), CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(s_rows[4u64] * (s_cols[4u64] / 16u64), CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(s_rows[5u64] * (s_cols[5u64] / 16u64), CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(s_rows[6u64] * (s_cols[6u64] / 16u64), CHUNK_BYTES))?,
+        ]
+        // Four activations and four outputs, sized for the widest and the tallest product.
+        let xs: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(round_up(19968u64 * 4u64, CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(19968u64 * 4u64, CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(19968u64 * 4u64, CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(19968u64 * 4u64, CHUNK_BYTES))?,
+        ]
+        let ys: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(round_up(202112u64 * 4u64, CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(202112u64 * 4u64, CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(202112u64 * 4u64, CHUNK_BYTES))?,
+            cuda.Gpu.alloc(round_up(202112u64 * 4u64, CHUNK_BYTES))?,
+        ]
+
+        // 16 KB of host chunk, reused: the fill is set-up traffic, never timed, and building 953 MB of
+        // host vectors to move it would cost more than the measurement.
+        let chunk: Vec<f32> = Vec.with_capacity(CHUNK_FLOATS)
+        for k in 0..CHUNK_FLOATS {
+            chunk.push(((k * 37u64 + 11u64) % 251u64).to_f32() * 0.0625f32 - 7.0f32)
+        }
+
+        let failed: Option<cuda.Error> = .None
+        let us_all: Vec<f32> = Vec.with_capacity(SLOTS * SWEEP.len())
+        let f_before: u64 = 0u64
+        let f_after: u64 = 0u64
+
+        try {
+            for i in 0..SLOTS {
+                fill(dev_codes[i], chunk)?
+                fill(dev_scales[i], chunk)?
+            }
+            for j in 0..4u64 {
+                fill(xs[j], chunk)?
+                fill(ys[j], chunk)?
+            }
+
+            // Warm: the first call compiles the shim, and one launch a shape faults its pages in.
+            for i in 0..SLOTS {
+                launch(i, s_rows[i], s_cols[i], ROWS_PER, ts, dev_codes, dev_scales, xs, ys)?
+            }
+            cuda.Gpu.sync()?
+
+            // The instrument, cold on its own: 151 MB cannot cache itself, so this is a DRAM read.
+            let t_fb = std.sys.Clock.now()
+            for _ in 0..COLD_REPS {
+                launch(FLUSH, s_rows[FLUSH], s_cols[FLUSH], ROWS_PER, ts, dev_codes, dev_scales, xs, ys)?
+            }
+            cuda.Gpu.sync()?
+            f_before = std.sys.Clock.now() - t_fb
+
+            for i in 0..SLOTS {
+                for k in 0..SWEEP.len() {
+                    let rowper = SWEEP[k]
+                    // Warm, and waited for: a launch left in the stream lands inside the timed window.
+                    launch(i, s_rows[i], s_cols[i], rowper, ts, dev_codes, dev_scales, xs, ys)?
+                    cuda.Gpu.sync()?
+                    let t0 = std.sys.Clock.now()
+                    for _ in 0..COLD_REPS {
+                        launch(i, s_rows[i], s_cols[i], rowper, ts, dev_codes, dev_scales, xs, ys)?
+                        launch(FLUSH, s_rows[FLUSH], s_cols[FLUSH], ROWS_PER, ts, dev_codes, dev_scales,
+                            xs, ys)?
+                    }
+                    cuda.Gpu.sync()?
+                    let pair_ns = std.sys.Clock.now() - t0
+                    // The flush between them is the same launch, so what this leaves is the product. The
+                    // figure subtracted is the flush measured cold before the sweep; the one after it is
+                    // printed beside this table, so drift between the two is visible rather than assumed.
+                    let us = (pair_ns.to_f32() - f_before.to_f32()) / COLD_REPS.to_f32() / 1000.0f32
+                    us_all.push(us)
+                }
+            }
+
+            let t_fa = std.sys.Clock.now()
+            for _ in 0..COLD_REPS {
+                launch(FLUSH, s_rows[FLUSH], s_cols[FLUSH], ROWS_PER, ts, dev_codes, dev_scales, xs, ys)?
+            }
+            cuda.Gpu.sync()?
+            f_after = std.sys.Clock.now() - t_fa
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+
+        let released: u64 = 0u64
+        for i in 0..SLOTS {
+            let gone = try_release(dev_codes[i])
+            if gone is .Some(reason) { fail reason }
+            released = released + 1u64
+        }
+        for i in 0..SLOTS {
+            let gone = try_release(dev_scales[i])
+            if gone is .Some(reason) { fail reason }
+            released = released + 1u64
+        }
+        for j in 0..4u64 {
+            let gone = try_release(xs[j])
+            if gone is .Some(reason) { fail reason }
+            let gone_y = try_release(ys[j])
+            if gone_y is .Some(reason) { fail reason }
+            released = released + 2u64
+        }
+        if failed is .Some(reason) { fail reason }
+
+        let f_before_us = f_before.to_f32() / COLD_REPS.to_f32() / 1000.0f32
+        let f_after_us = f_after.to_f32() / COLD_REPS.to_f32() / 1000.0f32
+        std.sys.Stdio.write_out("  flush alone: ${f_before_us} us before the sweep, ${f_after_us} us after it; ${f_before_us} us is what the table subtracts (${(151.0f32 * 1048576.0f32) / f_before_us} MB/s)
+")?
+        std.sys.Stdio.write_out("  handles held by this test: ${released} of ${SLOTS * 2u64 + 8u64}\n")?
+
+        let bytes_five: u64 = 0u64
+        for i in 0..PRODUCTS {
+            bytes_five = bytes_five + product_bytes(s_rows[i], s_cols[i])
+        }
+        let us_five: f32 = 0.0f32
+
+        for i in 0..SLOTS {
+            let rows = s_rows[i]
+            let cols = s_cols[i]
+            let bytes = product_bytes(rows, cols)
+            let tiles = tiles_at(rows, ROWS_PER)
+            let blocks = if tiles > MAX_GRID { MAX_GRID } else { tiles }
+            let launches = (tiles + MAX_GRID - 1u64) / MAX_GRID
+            let us8 = us_all[i * SWEEP.len()]
+            let us16 = us_all[i * SWEEP.len() + 1u64]
+            let us32 = us_all[i * SWEEP.len() + 2u64]
+            let mb8 = if us8 > 0.0f32 { bytes.to_f32() / us8 } else { 0.0f32 }
+            let mb16 = if us16 > 0.0f32 { bytes.to_f32() / us16 } else { 0.0f32 }
+            let mb32 = if us32 > 0.0f32 { bytes.to_f32() / us32 } else { 0.0f32 }
+            let tiles_per_sm = tiles.to_f32() / SM_COUNT.to_f32()
+            let waves = tiles.to_f32() / (SM_COUNT.to_f32() * 2.0f32)
+            if i < PRODUCTS { us_five = us_five + us16 }
+            std.sys.Stdio.write_out("  ${shape_name(i)} ${rows} x ${cols}: ${bytes} B, ${windows_of(cols)} windows, ${tiles} tiles (${tiles_per_sm} a multiprocessor, ${waves} waves at 2 blocks (340 slots), ${launches} launch(es), ${blocks} blocks the first)\n")?
+            std.sys.Stdio.write_out("    rows 8: ${us8} us ${mb8} MB/s   |   rows 16: ${us16} us ${mb16} MB/s   |   rows 32: ${us32} us ${mb32} MB/s\n")?
+        }
+
+        let head_bytes = product_bytes(s_rows[HEAD], s_cols[HEAD])
+        let us_head = us_all[HEAD * SWEEP.len() + 1u64]
+        let us_layer = us_five
+        let us_step = us_layer * LAYER_CALLS.to_f32() + us_head
+        let step_bytes = bytes_five * LAYER_CALLS + head_bytes
+        let rate = step_bytes.to_f32() / us_step
+        let us_alone = step_bytes.to_f32() / ALONE_MB_S
+        let us_ideal = step_bytes.to_f32() / PEAK_MB_S
+        std.sys.Stdio.write_out("  a layer's five products: ${bytes_five} B, ${us_layer} us cold at rows 16 = ${bytes_five.to_f32() / us_layer} MB/s\n")?
+        std.sys.Stdio.write_out("  a step: 5 products x ${LAYER_CALLS} layer calls + head = ${step_bytes} B, which is the 19.27 GB it reads\n")?
+        std.sys.Stdio.write_out("    at the rate measured here: ${us_step / 1000.0f32} ms for the weights, ${rate} MB/s\n")?
+        std.sys.Stdio.write_out("    the step is ${STEP_MS} ms, so ${STEP_MS - us_step / 1000.0f32} ms of it is not these five products\n")?
+        std.sys.Stdio.write_out("    at the ${ALONE_MB_S} MB/s measured alone the same bytes are ${us_alone / 1000.0f32} ms; at peak ${us_ideal / 1000.0f32} ms\n")?
+        std.sys.Stdio.write_out("    of peak: ${rate / PEAK_MB_S * 100.0f32}%; the isolated tensor reached ${ALONE_MB_S / PEAK_MB_S * 100.0f32}%\n")?
+
+        assert bytes_five == 272203776u64
+        assert step_bytes == 19266564096u64
+        assert us_layer > 0.0f32
+    }
+}
+
+

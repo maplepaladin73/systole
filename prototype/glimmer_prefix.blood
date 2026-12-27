@@ -1,0 +1,158 @@
+/// The prompt-prefix pool: one cached prompt's KV, copied into a lane instead of recomputed.
+///
+/// A prompt's cells are a function of its own tokens alone: position i's key and value come from the
+/// forward pass over tokens 0..i, whatever else the request says. Two requests that share a prefix
+/// therefore share its cells exactly, and the seconds a shared system prompt costs to prefill need be
+/// paid once -- vLLM's automatic prefix caching and SGLang's RadixAttention (both Apache-2.0) in the
+/// shape this engine's caches allow: one cached prompt, not a radix tree, because of what the window
+/// layers make partial reuse cost.
+///
+/// Why one entry and not a tree: a global layer's cells are per-position and any prefix of them is
+/// reusable as-is, but a window layer keeps a RING, and a ring is a snapshot of the newest KV_RING
+/// positions, not a store of all of them. A pool that cached the first n positions of a prompt would
+/// hold the ring as the prompt's END left it, while a request reusing a shorter cut of the same
+/// prompt needs the ring as the cut left it -- which the pool no longer has. So the pool is captured
+/// whole, at the one moment the ring is exactly the cut: when the chunk path finishes a prefill, the
+/// ring holds the newest positions of everything written so far, and that state -- cells, ring, taken
+/// count -- is what the pool keeps. Reuse is all-or-nothing on it: a request whose prompt strictly
+/// extends the cached prompt takes the whole entry, and everything else prefills from empty.
+///
+/// The capture moment is exact by construction, and so is the reuse. A lane that takes the pool
+/// starts at position `pool.len` with cells 0..pool.len-1 already in place; its next chunk attends
+/// position pool.len against those cells, writes its own cell there, and every position after
+/// proceeds as if the lane had prefilled the prefix itself -- the same kernels reading the same
+/// bytes, so the logits and the cells are bit-identical to a from-empty prefill of the same prompt.
+///
+/// What is deliberately not here: logits are not cached (a request exactly as long as the cached
+/// prompt re-prefills, the rare case of a byte-identical resend), and there is no eviction beyond
+/// last-writer-wins, because one entry is what a shared system prompt needs and a tree is what the
+/// ring makes expensive.
+namespace glimmer
+
+/// The smallest prefix the server will capture or reuse: below this the copies and the bookkeeping
+/// are worth more than the prefill they save.
+pub const PREFIX_MIN: u64 = 256u64
+
+/// How many positions the pool's caches hold. A capture past the cap is refused rather than cut,
+/// because a cut of a longer prompt is a different entry -- its ring is not the ring at the cut.
+pub const PREFIX_CAP: u64 = 32768u64
+
+/// One cached prompt: its tokens, and one lane's worth of cache in each of the two shapes the
+/// engine keeps. `len` is how many positions the entry covers; `len == 0` means empty.
+pub struct PrefixPool {
+    pub len: u64
+    /// The tokens the entry covers, `len` of them: what a prompt is compared against.
+    pub tokens: Vec<u32>
+    /// FNV-1a over the tokens: the entry's identity, what the server logs and a caller can hash
+    /// a candidate against before comparing.
+    pub hash: u64
+    /// The main stream's layers: every layer, one lane.
+    pub cache0: KvCache
+    /// The second stream's layers: the core's own copy, one lane.
+    pub cache1: KvCache
+}
+
+/// The empty pool, its caches already allocated so no request path ever allocates.
+pub fn prefix_pool_new() -> PrefixPool
+    needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    PrefixPool {
+        len: 0u64,
+        tokens: Vec.with_capacity(0u64),
+        hash: 0u64,
+        cache0: kv_new_ranged_auto(1u64, PREFIX_CAP, KV_RING, 0u64, N_LAYER)?,
+        cache1: kv_new_ranged_auto(1u64, PREFIX_CAP, KV_RING, CORE_START, CORE_END)?,
+    }
+}
+
+/// A hash over tokens: the entry's identity. The 31-bit LCG the sampler uses, folded over the
+/// tokens, because its every product stays inside 64 bits and a guarded build cannot fault on the
+/// overflow a wider multiply would cause.
+pub fn prefix_hash(tokens: [u32]) -> u64 {
+    let h: u64 = 0u64
+    for i in 0..tokens.len() {
+        h = mix(h ^ tokens[i].to_u64())
+    }
+    h
+}
+
+/// How many positions of `prompt` the pool can hand over: `pool.len` when the prompt strictly
+/// extends the cached tokens, else zero.
+///
+/// Strictly, because a take leaves the lane at position `pool.len` with the rest of the prompt
+/// still to prefill; a prompt that ends exactly at the cut would have nothing left to prefill and
+/// no logits of its own, so it falls back to prefilling from empty. How small an entry is worth
+/// taking is the server's policy (`PREFIX_MIN`), not the pool's.
+pub fn prefix_match(pool: PrefixPool, prompt: [u32]) -> u64 {
+    if pool.len == 0u64 {
+        return 0u64
+    }
+    if prompt.len() <= pool.len {
+        return 0u64
+    }
+    for i in 0..pool.len {
+        if pool.tokens[i] != prompt[i] {
+            return 0u64
+        }
+    }
+    pool.len
+}
+
+/// Copy the pool into lane `lane` of the serving caches. The lane's cells are overwritten in the
+/// positions the entry covers; the caller sets the slot to position `pool.len` and prefill
+/// continues from there.
+pub fn prefix_take(pool: PrefixPool, kv0: KvCache, kv1: KvCache, lane: u64)
+    needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    prefix_copy(kv0, pool.cache0, lane, 0u64, pool.len)?
+    prefix_copy(kv1, pool.cache1, lane, 0u64, pool.len)?
+}
+
+/// Capture lane `lane`'s first `n` positions into the pool, with the prompt's first `n` tokens.
+///
+/// The caller owns the timing -- that `n` is 8-aligned, at least `PREFIX_MIN`, and that the rings
+/// really are as-of `n`, which is the moment the chunk path finished this prefill -- because only
+/// the caller knows where the prefill stands. The pool refuses what it cannot store: an `n` past
+/// its capacity, or past the prompt.
+pub fn prefix_fill(move pool: PrefixPool, kv0: KvCache, kv1: KvCache, lane: u64, prompt: [u32], n: u64)
+    -> PrefixPool needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if n == 0u64 || n > PREFIX_CAP || n > prompt.len() {
+        return pool
+    }
+    prefix_copy(pool.cache0, kv0, 0u64, lane, n)?
+    prefix_copy(pool.cache1, kv1, 0u64, lane, n)?
+    let toks: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        toks.push(prompt[i])
+    }
+    pool.hash = prefix_hash(toks.view_of())
+    pool.tokens = toks
+    pool.len = n
+    pool
+}
+
+/// One shape's layers, `n` positions, dst lane `dl` from src lane `sl`.
+///
+/// A global layer copies positions 0..n-1. A window layer copies the ring whole, `min(n, cap)`
+/// positions slot for slot: the ring is the snapshot as-of `n`, and slot s holds the position
+/// `n - cap + s` -- so the destination ring is the same snapshot, and a lane resuming at position
+/// `n` writes slot `n % cap` next, exactly where the snapshot says the future begins. Scales
+/// travel with their cells: 512 bytes and 16 bytes a position, so 128 and 4 floats.
+priv fn prefix_copy(dst: KvCache, src: KvCache, dl: u64, sl: u64, n: u64)
+    needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if dl >= dst.lanes.len() {
+        fail KvError.BadLane { lane: dl }
+    }
+    if sl >= src.lanes.len() {
+        fail KvError.BadLane { lane: sl }
+    }
+    for l in 0..N_LAYER {
+        let da = dst.lanes[dl].layers[l]
+        let sa = src.lanes[sl].layers[l]
+        if da.present && sa.present {
+            let take = if n < da.cap { n } else { da.cap }
+            if take > 0u64 {
+                cuda.Gpu.res_copy(da.cells, 0u64, sa.cells, 0u64, take * 128u64)?
+                cuda.Gpu.res_copy(da.scales, 0u64, sa.scales, 0u64, take * 4u64)?
+            }
+        }
+    }
+}

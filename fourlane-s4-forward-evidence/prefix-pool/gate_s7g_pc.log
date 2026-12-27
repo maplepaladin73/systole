@@ -1,0 +1,27 @@
+query-v2 test scope=local release=true
+glimmer.s7g one attention call at a 2048-position window (depth 0, Direct) release
+  pass cases=1
+s7g one attention call: the window, and the spans, one lane and four
+  geometry: KV_RING=2048 WINDOW=2048 group_global=1024 group_window=64 kv_heads=2 combine_blocks=32
+  card: wave_groups=170 block slots=340 (170 multiprocessors x 2 blocks a multiprocessor)
+  cache: cap 32768, layers 0..3 (0 windowed, 3 full span); cells_mb is the set's cell bytes, gbs is those over its us
+ATTN_CALL mode=serial kind=window npos=2048 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=1.048576 us=34.185 gbs=30.673569
+ATTN_CALL mode=serial kind=window npos=32768 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=1.048576 us=34.004 gbs=30.836842
+ATTN_CALL mode=serial kind=global npos=2048 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=1.048576 us=22.863 gbs=45.863445
+ATTN_CALL mode=serial kind=global npos=8192 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=4.194304 us=59.553 gbs=70.42976
+ATTN_CALL mode=serial kind=global npos=32768 lanes=1 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=16.777216 us=207.322 gbs=80.92347
+ATTN_CALL mode=serial kind=window npos=2048 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=4.194304 us=123.764 gbs=33.88953
+ATTN_CALL mode=serial kind=window npos=32768 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=4.194304 us=123.674 gbs=33.914192
+ATTN_CALL mode=serial kind=global npos=2048 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=4.194304 us=78.719 gbs=53.281975
+ATTN_CALL mode=serial kind=global npos=8192 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=16.777216 us=225.897 gbs=74.26931
+ATTN_CALL mode=serial kind=global npos=32768 lanes=4 calls=4 launches=8 blocks=384 part_blocks=64 groups=32 cells_mb=67.108864 us=816.465 gbs=82.19441
+ATTN_CALL mode=batched kind=window npos=2048 lanes=4 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=4.194304 us=37.351 gbs=112.29428
+ATTN_PARITY kind=window npos=2048 lanes=4 batch_vs_serial_worst=0.0
+ATTN_CALL mode=batched kind=global npos=32768 lanes=4 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=67.108864 us=283.667 gbs=236.57622
+ATTN_GAIN window_npos=2048 serial_us=123.764 batched_us=37.351 x=3.313539
+ATTN_GAIN global_npos=32768 serial_us=817.117 batched_us=283.667 x=2.8805501
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

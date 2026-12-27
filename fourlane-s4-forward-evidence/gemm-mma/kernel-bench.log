@@ -1,0 +1,4 @@
+   bad by pos: 1676 1443 1130 1703 1312 1228 1789 1212   worst at pos=0 row=4945 (blk 77)
+   blocks with any bad: 128 of 128; first few: 0:10 1:124 2:130 3:20 4:111 5:126 6:42 7:102
+PARITY n=65536 worst=0.0136108 mean=0.000600406 mean_abs_y=25.26 max_abs_y=634.4 rel_mean=2.38e-05 rel_worst=2.15e-05 nbad(>1e-3)=11493
+BENCH gemm_nvfp4_m us=310.3 GB/s=672 of 207.7 MB (codes 184 + scales 23 + x 1.4)

@@ -1,0 +1,21 @@
+    step phases: 14.47387 0.153351 10.38828 7.728181 1.045941 ms
+    phases: 23.892212 0.797201 19.85776 12.48915 0.715505 ms
+    step phases: 14.932739 0.153792 10.580644 7.990457 1.051993 ms
+    phases: 24.568773 0.816848 20.208704 12.936968 0.728981 ms
+    step phases: 19.889751 0.155174 13.02232 11.086523 1.065929 ms
+    phases: 29.914673 0.809033 22.845991 16.252169 0.724593 ms
+glimmer.one token step at 262144, four lanes, timed whole (depth 1, TransitiveDef) release
+  one token step, four lanes at 262144: 45669.887 us
+  so 21.896267 steps a second, 87.58507 tokens across the four lanes
+  phase 0: 19.835115 ms
+  phase 1: 0.154833 ms
+  phase 2: 13.025496 ms
+  phase 3: 11.0375 ms
+  phase 4: 1.075878 ms
+  step launches: 2299 (submit 0 ns, 0.0 ms)
+  batched phase 0: 29.897099 ms
+  batched phase 1: 0.789656 ms
+  batched phase 2: 22.854996 ms
+  batched phase 3: 16.251226 ms
+  batched phase 4: 0.724112 ms
+ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0

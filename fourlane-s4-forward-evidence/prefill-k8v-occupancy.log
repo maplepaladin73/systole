@@ -1,0 +1,41 @@
+ok: check
+query-v2 test scope=workspace
+blood_inference.eight positions through one pass of a tensor larger than the cache (depth 0, Direct) native
+  pass cases=1
+  eight single-lane passes: 1456 us, 126390 MB/s over 184025088 bytes
+  k8 rows 16 / warps 8: 726 us, 253478 MB/s
+  k8 rows 8 / warps 8: 837 us, 219862 MB/s
+  k8 rows 32 / warps 8: 732 us, 251400 MB/s
+  k8v rows 16 / warps 8: 457 us, 402680 MB/s
+  k8v rows 32 / warps 8: 452 us, 407135 MB/s
+  k8v rows 8 / warps 8: 461 us, 399186 MB/s
+  best 726 us against 1456 us, 2.0x; a position 90 us against 1456 us
+  (a token reading 18.4 GB of these at this rate: 290 us for all eight positions)
+()
+
+blood_inference.four lanes through one pass of a tensor larger than the cache (depth 0, Direct) native
+  pass cases=1
+  four single-lane passes: 718 us, 256302 MB/s over 184025088 bytes
+  k4 rows 8 / warps 8: 367 us
+  k4 rows 16 / warps 8: 347 us
+  k4 rows 8 / warps 13: 455 us
+  k4 rows 16 / warps 13: 455 us
+  k4 rows 8 / warps 16: 523 us
+  best 347 us against 718 us, 2.6x
+  (a token reading 18.4 GB of these at this rate: 138 us)
+()
+
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
+query-v2 test scope=workspace
+blood_inference.eight positions through one pass agree when a row is wider than one warp group window (depth 0, Direct) native
+  pass cases=1
+  PASS: 8 rows x 8 positions over five group windows agree with eight single passes, worst 4.4703484e-7
+()
+
+blood_inference.the transposed four-lane GEMV agrees when a row is wider than one warp group window (depth 0, Direct) native
+  pass cases=1
+  PASS: 8 rows x 19968 columns over three windows, worst 4.7683716e-7
+()
+
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
+=== done ===

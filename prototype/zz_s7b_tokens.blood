@@ -1,0 +1,189 @@
+/// The tokenizer against the pack it was read from.
+///
+/// Two kinds of check, and they are not the same kind of evidence:
+///
+///   * **Round trip.** `decode(encode(s)) == s` for plain ASCII. This catches an asymmetry between the
+///     two directions -- a byte mapped back to the wrong stand-in, a merge that builds a token `decode`
+///     cannot resolve -- without needing any outside answer.
+///   * **Hand-computed ids.** `encode` must return exactly the ids a separate reader of the same
+///     `vocab.json` and `merges.txt` produces. Those numbers were computed with an independent Python
+///     reader over the pack's own tokenizer sections, and the facts that tie them to the model are in
+///     `glimmer_parity.blood`: its fixture is `[954, 7963, 323, 11698, 373]` and its docstring calls
+///     `' Paris'` token 13796. Both fall out of the table below, so the arithmetic is checkable rather
+///     than a copy of another tokenizer's answer key.
+///
+/// They are *not* a HuggingFace reference: nothing here has been compared against `tokenizers` or
+/// `transformers`. What that means is that a wrong id list here could be wrong in the same way in both
+/// readers, and only the model answering sensibly settles it -- which is what the parent measures.
+namespace glimmer
+
+priv const PACK: str = "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+
+/// Element-wise equality for id lists, since a `Vec` and an array are different types.
+priv fn same_ids(got: [u32], want: [u32]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+/// The ids as text, so a failure says what came back instead of only that it was not expected.
+priv fn ids_text(ids: [u32]) -> str {
+    let s = std.text.with_capacity(ids.len() * 7u64)
+    std.text.push(mut s, "[")
+    for i in 0..ids.len() {
+        if i > 0u64 { std.text.push(mut s, ", ") }
+        std.text.push(mut s, "${ids[i]}")
+    }
+    std.text.push(mut s, "]")
+    s
+}
+
+/// Encodes `text`, decodes it back, and reports both when the result is not the input.
+priv fn round_trip(t: Tok, text: str) -> bool
+    needs { std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    let ids = t.encode(text)
+    let back = t.decode(ids.view_of())?
+    if back == text {
+        return true
+    }
+    std.sys.Stdio.write_out("    ${text} -> ${ids_text(ids.view_of())} -> ${back}\n")?
+    false
+}
+
+/// Encodes `text` and compares the ids with the hand-computed list, reporting the mismatch.
+priv fn expect_ids(t: Tok, text: str, want: [u32]) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ids = t.encode(text)
+    if same_ids(ids.view_of(), want) {
+        return true
+    }
+    std.sys.Stdio.write_out("    ${text}: got ${ids_text(ids.view_of())}, want ${ids_text(want)}\n")?
+    false
+}
+
+/// Opens the tokenizer, or says SKIP and answers `None` when the pack is not on this machine.
+///
+/// A missing pack is a skip and not a pass, the same way `pack_engine.blood` treats it: a test that
+/// cannot see its subject has not shown anything.
+priv fn open_tokens() -> Option<Tok>
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, pack.Status, std.Malformed } {
+    let path = std.sys.Env.var("BLOOD_PACK") ?? PACK
+    let opened: Option<Tok> = try {
+        Option.Some(tokens_load(path)?)
+    } catch {
+        std.sys.IoError => Option.None,
+        _ => ?,
+    }
+    if opened is Option.None {
+        std.sys.Stdio.write_out("  SKIP: no pack at ${path}\n")?
+    }
+    opened
+}
+
+test "the tokenizer tables match what the pack states" {
+    provide { std.sys.Host } {
+        let maybe = open_tokens()?
+        let .Some(t) = maybe else { return }
+        // `tokenizer/tokenizer.json` says 202048 entries and 439802 merges, and the section sizes agree
+        // (4,442,420 bytes of vocab.json, 5,431,037 bytes of merges.txt at two fields a line).
+        assert t.starts.len() == VOCAB_SIZE.to_u64() + 1u64
+        assert t.byte_id.len() == 256u64
+        assert t.merges.len() == MERGE_COUNT.to_u64()
+        std.sys.Stdio.write_out("  ${t.starts.len()} token offsets, ${t.merges.len()} merges, ${t.byte_id.len()} byte symbols\n")?
+    }
+}
+
+test "decode of a known id list is the text it stands for" {
+    provide { std.sys.Host } {
+        let maybe = open_tokens()?
+        let .Some(t) = maybe else { return }
+        let none: Vec<u32> = Vec.with_capacity(0u64)
+        // The engine's own fixture prompt, from `glimmer_parity.blood`.
+        assert t.decode([954u32, 7963u32, 323u32])? == "The capital of"
+        // `' Paris'` is 13796, per the same fixture's docstring.
+        assert t.decode([13796u32])? == " Paris"
+        // A control token decodes to nothing, which is what a server prints.
+        assert t.decode([ID_BOS, 954u32, ID_EOS])? == "The"
+        // ... unless the caller asks for it, which is what a round trip of a literal needs.
+        assert t.decode_all([ID_BOS, 954u32, ID_EOS])? == "<|begin_of_text|>The<|end_of_text|>"
+        // Nothing at all is the empty string, not an error.
+        assert t.decode(none.view_of())? == ""
+        // A multi-byte character split across two tokens comes back whole: the bytes are collected
+        // before any UTF-8 decoding.
+        let e_acute = t.encode("\u{00e9}")
+        assert e_acute.len() >= 1u64
+        assert t.decode(e_acute.view_of())? == "\u{00e9}"
+        std.sys.Stdio.write_out("  [954, 7963, 323] -> \"${t.decode([954u32, 7963u32, 323u32])?}\"\n")?
+    }
+}
+
+test "encode then decode returns the input for plain ASCII" {
+    provide { std.sys.Host } {
+        let maybe = open_tokens()?
+        let .Some(t) = maybe else { return }
+        // Ordinary sentences, with the double-space and trailing-space cases that the pre-tokenizer's
+        // `\s+(?!\S)` backtracking decides.
+        assert round_trip(t, "The capital of")?
+        assert round_trip(t, "The capital of France is Paris.")?
+        assert round_trip(t, "Hello, world!")?
+        assert round_trip(t, "a  b")?
+        assert round_trip(t, "  leading")?
+        assert round_trip(t, "trailing  ")?
+        assert round_trip(t, "   ")?
+        assert round_trip(t, "a b")?
+        // Digits group three at a time, so a run of them is several tokens.
+        assert round_trip(t, "1234 56")?
+        assert round_trip(t, "0 00 000 0000")?
+        // Code, which is what a model like this is actually asked for.
+        assert round_trip(t, "def f(x):\n    return x + 1\n")?
+        assert round_trip(t, "/// doc comment\n")?
+        assert round_trip(t, "for i in 0..n { v.push(a[i]) }\n")?
+        // Punctuation runs, the `[\r\n/]*` tail, and the apostrophe suffixes.
+        assert round_trip(t, "(((")?
+        assert round_trip(t, "hello...///")?
+        assert round_trip(t, "it's")?
+        assert round_trip(t, "DON'T stop")?
+        assert round_trip(t, "we're they've I'll you'd")?
+        // Line endings and tabs.
+        assert round_trip(t, "line one\nline two\n\nend")?
+        assert round_trip(t, "a\r\nb\r\n")?
+        assert round_trip(t, "tab\there")?
+        // The ends of the range: nothing, and one character of every ASCII class.
+        assert round_trip(t, "")?
+        assert round_trip(t, "x")?
+        assert round_trip(t, "Z")?
+        assert round_trip(t, "0")?
+        assert round_trip(t, " ")?
+        assert round_trip(t, "~")?
+        // Every printable ASCII character in one string.
+        assert round_trip(t, "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~")?
+        std.sys.Stdio.write_out("  ASCII round trips: all passed\n")?
+    }
+}
+
+test "encode of known ASCII text is the hand-computed id list" {
+    provide { std.sys.Host } {
+        let maybe = open_tokens()?
+        let .Some(t) = maybe else { return }
+        let none: Vec<u32> = Vec.with_capacity(0u64)
+        // The fixture prompt: this is the list the forward-pass parity test already uses.
+        assert expect_ids(t, "The capital of", [954u32, 7963u32, 323u32])?
+        // ` Paris` at 13796, as `glimmer_parity.blood` names it.
+        assert expect_ids(t, "The capital of France is Paris.",
+            [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 26u32])?
+        assert expect_ids(t, "Hello, world!", [19873u32, 24u32, 3817u32, 13u32])?
+        // `a` + `" "` + `" b"`: the double space is two pieces, not one, because `\s+(?!\S)` gives a
+        // character back when a non-space follows.
+        assert expect_ids(t, "a  b", [77u32, 220u32, 297u32])?
+        assert expect_ids(t, "a b", [77u32, 297u32])?
+        // Two spaces at the very start are also two pieces, one of them merged with the word.
+        assert expect_ids(t, "  leading", [220u32, 10855u32])?
+        // Digits three at a time, with the space merging into the following group.
+        assert expect_ids(t, "1234 56", [7235u32, 32u32, 220u32, 4329u32])?
+        assert expect_ids(t, "x", [100u32])?
+        assert expect_ids(t, "", none.view_of())?
+        std.sys.Stdio.write_out("  hand-computed id lists: all passed\n")?
+    }
+}

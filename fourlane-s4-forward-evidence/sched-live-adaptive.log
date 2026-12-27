@@ -1,0 +1,16 @@
+=== live duty A/B, arm adaptive2 (port 8477), long prompt 200 positions ===
+  s1: 64 frames, first 554 ms, mean gap 70.0 ms, worst 134.8 ms, done 4966 ms
+  s2: 64 frames, first 814 ms, mean gap 71.4 ms, worst 134.9 ms, done 5314 ms
+  s3: 64 frames, first 1209 ms, mean gap 72.8 ms, worst 134.9 ms, done 5795 ms
+  long: 4 frames, first 6085 ms, mean gap 34.7 ms, worst 52.0 ms, done 6189 ms
+
+  s1 gaps ms: [52.19, 51.99, 51.98, 52.04, 52.07, 130.55, 52.71, 52.96, 52.0, 53.03, 52.96, 130.8, 52.24, 53.2, 53.03, 134.02, 52.99, 52.98, 52.97, 134.03, 53.03, 52.99, 53.08, 134.8, 53.18, 52.93, 52.99, 134.21, 53.77, 53.14, 53.01, 134.37, 52.65, 53.03, 53.05, 134.27, 52.81, 53.01, 52.98, 134.3, 52.66, 52.8, 53.28, 134.28, 52.76, 52.98, 52.96, 134.24, 52.81, 53.0, 53.06, 134.35, 53.7, 52.91, 53.07, 134.75, 53.36, 53.03, 52.96, 134.75, 53.12, 53.16, 0.01]
+
+Duty log after the fix, at a 72 ms target:
+
+  schedule: duty 1 -- a chunk costs 0 ns over a plain 0 ns step
+  schedule: duty 4 -- a chunk costs 80717330 ns over a plain 49706486 ns step
+
+One interval before the first measurement, then the steady rate. 80.7 ms a chunk over a 49.7 ms plain step
+against a 72 ms target leaves 22.3 ms to absorb it, so 80.7 / 22.3 = 3.6 and four steps: the ceiling taken,
+which is why the achieved mean is 71.4 ms and not 76.

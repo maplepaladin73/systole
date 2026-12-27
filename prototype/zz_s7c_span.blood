@@ -1,0 +1,134 @@
+/// The four-lane engine at the context sizes a user runs, not only the one the finish line names.
+///
+/// Every number this engine had at 262144 positions needed a two-hour cache fill to produce, which is why
+/// the spans that decide a working day were not on record: 8192 is a chat turn, 32768 is a long document,
+/// and 262144 is the target. This file puts all three on record, and it does it by placing four lanes at
+/// the last position of a cache allocated at the span rather than filling the cache.
+///
+/// Why placed and not filled: a step cost is set by the positions a lane attends and the layers it walks,
+/// not by what the cells hold, so a lane placed at position span-1 does the same work a filled cache makes
+/// it do. That is what `zz_s5_262k.blood` does for its 262144 figures and it is why they take a minute.
+/// A first attempt here drove the fill through `run_slots` instead, one eight-position chunk a call, and
+/// it was still inside a single GPU-bound synchronisation after 33 minutes at 8192 positions with no host
+/// progress at all; it was killed rather than debugged. So the fill column below is derived from the
+/// measured cost of a position and says so, and nothing here claims a measured time to first token.
+namespace glimmer
+
+/// The spans measured, in positions.
+priv const OPS_SPANS: [u64; 3] = [8192u64, 32768u64, 262144u64]
+
+test "four lanes at the context sizes a user runs" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "$HOME/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        // Four residual blocks for the step, and eight for the chunk: the engine holds both at once.
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        std.sys.Stdio.write_out("four lanes, one schedule, the context sizes a user runs\n") catch { _ => () }
+        std.sys.Stdio.write_out("  geometry: KV_CONTEXT=${KV_CONTEXT} KV_RING=${KV_RING} KV_GROUP=${KV_GROUP} WINDOW=${WINDOW} PREFILL_K=${PREFILL_K}\n") catch { _ => () }
+        std.sys.Stdio.write_out("  caches: kv_new_four_lane(span), the shipped split (1024 / 64 groups)\n") catch { _ => () }
+        std.sys.Stdio.write_out("  step: four lanes writing one token each at position span-1, after a warm pass\n") catch { _ => () }
+        std.sys.Stdio.write_out("  chunk: eight positions ending at span-1 through forward_prefill, after a warm call\n") catch { _ => () }
+        std.sys.Stdio.write_out("  placed, not filled: the work a step or a chunk does depends on the positions attended, not on the cells\n") catch { _ => () }
+
+        for si in 0..OPS_SPANS.len() {
+            let span = OPS_SPANS[si]
+            let (s0, s1) = kv_new_four_lane(span) catch { failure => { p.close()?; fail failure } }
+            let t0: [u32; 1] = [954u32]
+            let t1: [u32; 1] = [13796u32]
+            let t2: [u32; 1] = [323u32]
+            let t3: [u32; 1] = [373u32]
+            let at = span - 1u64
+            let sink: Vec<f32> = Vec.with_capacity(0u64)
+            let tail: Vec<f32> = Vec.with_capacity(0u64)
+            let ph: Vec<f32> = Vec.with_capacity(8u64)
+
+            let _warm = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+                at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+                mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+            let t_step = std.sys.Clock.now()
+            let _got = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+                at, at, at, at, s0, s1, w, lctx, true, step_eager(),
+                mut sink, mut ph) catch { failure => { p.close()?; fail failure } }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+            let us_step = (std.sys.Clock.now() - t_step).to_f32() / 1.0e3f32
+            let step_ph: Vec<f32> = ph
+
+            if step_ph.len() >= 5u64 {
+                std.sys.Stdio.write_out("    step phases: ${step_ph[0u64]} ${step_ph[1u64]} ${step_ph[2u64]} ${step_ph[3u64]} ${step_ph[4u64]} ms\n") catch { _ => () }
+            }
+            let at8 = span - 8u64
+            let b0: [u32; 8] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32, 954u32]
+            let bph: Vec<f32> = Vec.with_capacity(8u64)
+            let _bwarm = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
+                mut r7, dev, p, g, b0, at8, s0, s1, w, lctx, false, false, mut bph) catch {
+                failure => { p.close()?; fail failure }
+            }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+            let t_chunk = std.sys.Clock.now()
+            let _bgot = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
+                mut r7, dev, p, g, b0, at8, s0, s1, w, lctx, true, false, mut bph) catch {
+                failure => { p.close()?; fail failure }
+            }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+            let us_chunk = (std.sys.Clock.now() - t_chunk).to_f32() / 1.0e3f32
+
+            // The chunk is the worst case, the eight positions nearest the end of the cache: an earlier
+            // position attends fewer cells, so a whole fill averages nearer half this rate.
+            let ms_pos = us_chunk / 8000.0f32
+            let ttft_s = (us_chunk / 8.0f32) * span.to_f32() / 1000000.0f32
+            std.sys.Stdio.write_out("  span ${span}: step ${us_step / 1000.0f32} ms, ${4000000.0f32 / us_step} tokens a second across four lanes\n") catch { _ => () }
+            std.sys.Stdio.write_out("    chunk eight positions: ${us_chunk / 1000.0f32} ms, ${ms_pos} ms a position, ${8000000.0f32 / us_chunk} tokens a second\n") catch { _ => () }
+            std.sys.Stdio.write_out("    a prompt of ${span} from empty, derived not measured: ${ttft_s} s at this per-position rate\n") catch { _ => () }
+            if bph.len() >= 5u64 {
+                let bbase = bph.len() - 5u64
+                std.sys.Stdio.write_out("    phases: ${bph[bbase]} ${bph[bbase + 1u64]} ${bph[bbase + 2u64]} ${bph[bbase + 3u64]} ${bph[bbase + 4u64]} ms\n") catch { _ => () }
+            }
+            kv_free(s0)
+            kv_free(s1)
+        }
+
+        res_free(r0)
+        res_free(r1)
+        res_free(r2)
+        res_free(r3)
+        res_free(r4)
+        res_free(r5)
+        res_free(r6)
+        res_free(r7)
+        p.close()?
+        ()
+    }
+}
+

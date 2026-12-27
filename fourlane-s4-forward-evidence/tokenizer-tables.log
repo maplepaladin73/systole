@@ -1,0 +1,33 @@
+### the tokenizer tables match what the pack states
+query-v2 test scope=workspace release=true
+glimmer.the tokenizer tables match what the pack states (depth 0, Direct) release
+  pass cases=1
+  202049 token offsets, 439802 merges, 256 byte symbols
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+### decode of a known id list is the text it stands for
+query-v2 test scope=workspace release=true
+glimmer.decode of a known id list is the text it stands for (depth 0, Direct) release
+  pass cases=1
+  [954, 7963, 323] -> "The capital of"
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+### encode then decode returns the input for plain ASCII
+query-v2 test scope=workspace release=true
+glimmer.encode then decode returns the input for plain ASCII (depth 0, Direct) release
+  pass cases=1
+  ASCII round trips: all passed
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+### encode of known ASCII text is the hand-computed id list
+query-v2 test scope=workspace release=true
+glimmer.encode of known ASCII text is the hand-computed id list (depth 0, Direct) release
+  pass cases=1
+  hand-computed id lists: all passed
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== done ===

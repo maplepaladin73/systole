@@ -1,0 +1,11 @@
+query-v2 test scope=local release=true
+glimmer.s2 attention split geometry and parity (depth 0, Direct) release
+  pass cases=1
+SPLIT_GEOMETRY wave=170 global_group=1543 global_groups=170 window_group=32 window_groups=64 part_bytes=2828800
+SPLIT_SPAN_TABLE npos6=2 npos64=16 npos700=32 npos2048=64 npos4000=125 full=170 window64=16 window_full=64
+SPLIT_PARITY npos=6 global_max_abs_diff=0.0 window_max_abs_diff=1.1920929e-7
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

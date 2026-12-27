@@ -1,0 +1,170 @@
+query-v2 test scope=local release=true
+glimmer.four lanes predict sixteen tokens on a context each lane wrote (depth 0, Direct) release
+  pass cases=1
+  step 1: |d| 0.12911081 0.20971012 0.16481304 0.11294782, argmax 16838/16838 121567/121567 36296/36296 843/843
+  step 2: |d| 0.18960333 0.19379234 0.15941668 0.11231017, argmax 24757/24757 129486/129486 44215/44215 148944/148944
+  step 3: |d| 0.1646967 0.19644213 0.12989655 0.14921182, argmax 32676/32676 137405/137405 52134/52134 156863/156863
+  step 4: |d| 0.23593235 0.14269817 0.15877247 0.13003755, argmax 40595/40595 145324/145324 60053/60053 164782/164782
+  step 5: |d| 0.18213034 0.18208075 0.1611383 0.13217354, argmax 48514/48514 153243/153243 67972/67972 172701/172701
+  step 6: |d| 0.17344761 0.18465996 0.18984413 0.12605476, argmax 56433/56433 161162/161162 75891/75891 180620/180620
+  step 7: |d| 0.20817423 0.17908335 0.120538354 0.115321934, argmax 64352/64352 169081/169081 83810/83810 188539/188539
+  step 8: |d| 0.14677691 0.23634982 0.12342775 0.10710108, argmax 72271/72271 177000/177000 91729/91729 6458/6458
+  step 9: |d| 0.16655016 0.19049597 0.16529703 0.18126546, argmax 80190/80190 184919/184919 99648/99648 14377/14377
+  step 10: |d| 0.12097347 0.20286298 0.1306293 0.22195056, argmax 8919/8919 113648/113648 28377/28377 133106/133106
+  step 11: |d| 0.14982677 0.20065248 0.13441467 0.14062977, argmax 4084/4084 110/110 24/24 290/290
+  step 12: |d| 0.23140907 0.2558899 0.16053343 0.11403799, argmax 6857/6857 121567/121567 220/220 26/26
+  step 13: |d| 0.16833329 0.20978403 0.13361621 0.15440035, argmax 16838/16838 26/26 850/850 336/336
+  step 14: |d| 0.15563536 0.23000857 0.16083431 0.12617302, argmax 3326/3326 330/330 26/26 13699/13699
+  step 15: |d| 0.16803789 0.24248362 0.14824301 0.16861999, argmax 8919/8919 121567/121567 26/26 1858/1858
+  step 16: |d| 0.11679268 0.13855076 0.11193848 0.15389776, argmax 730/730 29206/29206 95/95 61891/61891
+  steps where all four argmax agreed: 16 of 16
+  worst logit difference 0.23593235 0.2558899 0.18984413 0.22195056, logits reach +/-18.37018
+()
+
+glimmer.four lanes through one layer compute what four single lanes compute (depth 0, Direct) release
+  pass cases=1
+  layer 0: residual 4.386902e-5 7.271767e-5 0.0001320839 0.00010347366, reach +/-14.03627
+  layer 17: residual 2.670288e-5 3.528595e-5 3.7670135e-5 3.361702e-5, reach +/-20.985352
+  layer 18: residual 2.7656555e-5 3.0517578e-5 4.2915344e-5 2.9325485e-5, reach +/-41.308025
+  layer 19: residual 3.5762787e-5 3.838539e-5 4.6670437e-5 4.7504902e-5, reach +/-34.561527
+  layer 20: residual 3.671646e-5 6.318092e-5 4.386902e-5 3.325939e-5, reach +/-30.705004
+  layer 33: residual 3.2424927e-5 3.349781e-5 3.59416e-5 4.196167e-5, reach +/-24.02895
+  worst over the six layers: 0.0001320839
+  layer 0: 4.386902e-5 7.271767e-5 0.0001320839 0.00010347366
+  layer 1: 0.0001449585 5.7458878e-5 0.00011920929 9.250641e-5
+  layer 2: 0.00024032593 5.8174133e-5 0.000113487244 0.00020599365
+  layer 3: 0.000289917 0.00013637543 0.00015640259 0.00022470951
+  layer 4: 0.000579834 0.001625061 0.00033831596 0.0003157854
+  layer 5: 0.00064086914 0.0025939941 0.0002812147 0.00028467178
+  layer 6: 0.00079345703 0.0033874512 0.0051883757 0.00028967857
+  layer 7: 0.0007324219 0.0037231445 0.012768745 0.0002632141
+  layer 8: 0.0010375977 0.0040283203 0.03366089 0.00043964386
+  layer 9: 0.0012817383 0.003967285 0.12880135 0.00042533875
+  layer 10: 0.0012817383 0.003967285 0.12564754 0.005970478
+  layer 11: 0.0012817383 0.003967285 0.1109314 0.0065746307
+  layer 12: 0.0012817383 0.00390625 0.09023285 0.013542175
+  layer 13: 0.0012817383 0.0038452148 0.07176304 0.017166138
+  layer 14: 0.0012817383 0.0037841797 0.07014084 0.017062485
+  layer 15: 0.0012207031 0.0036621094 0.08728409 0.028112054
+  layer 16: 0.0012207031 0.0036010742 0.104034424 0.026696205
+  layer 17: 0.0012817383 0.0037231445 0.098653525 0.03994751
+  layer 18: 0.0012817383 0.0037231445 0.13669586 0.05873108
+  layer 19: 0.0014038086 0.0037231445 0.15601635 0.060005188
+  layer 20: 0.0014648438 0.00390625 0.26789665 0.089530945
+  layer 21: 0.0014648438 0.0039367676 0.26080132 0.17993927
+  layer 22: 0.0014648438 0.0040283203 0.2447772 0.11413574
+  layer 23: 0.0014648438 0.004058838 0.38283443 0.17255783
+  layer 24: 0.0013427734 0.0040893555 0.57325745 0.23223495
+  layer 25: 0.0012207031 0.0039978027 0.45666087 0.1764803
+  layer 26: 0.0012207031 0.0040283203 0.55067873 0.17769814
+  layer 27: 0.001159668 0.003967285 0.6928139 0.35062408
+  layer 28: 0.0010375977 0.0037841797 0.8045082 0.31920242
+  layer 29: 0.0010375977 0.0038146973 0.6699047 0.3312292
+  layer 30: 0.0010986328 0.0038757324 0.940506 0.36580086
+  layer 31: 0.0010986328 0.0038757324 1.2206907 0.48344326
+  layer 32: 0.0010375977 0.003967285 1.0492334 0.5996747
+  layer 33: 0.0010375977 0.0040283203 1.1842504 0.77825165
+  after pass 0: 0.0010375977 0.0040283203 1.1842504 0.77825165
+()
+
+glimmer.four lanes through one layer match four single-lane layers (depth 0, Direct) release
+  pass cases=1
+  layer 18 t0 of 6.713597: 3.4332275e-5 5.888939e-5 8.058548e-5 4.3153763e-5
+  layer 18 t1 of 20.273321: 4.7683716e-5 6.389618e-5 4.005432e-5 4.1007996e-5
+  layer 18 t2 of 26.702345: 3.838539e-5 5.340576e-5 5.054474e-5 3.7908554e-5
+  layer 18 t3 of 33.505943: 3.4689903e-5 2.670288e-5 4.720688e-5 6.0081482e-5
+  layer 18 t4 of 41.290585: 2.69413e-5 2.5749207e-5 5.1498413e-5 4.1007996e-5
+  layer 18 t5 of 48.319595: 3.1471252e-5 3.0517578e-5 4.5776367e-5 3.4332275e-5
+  layer 19 t0 of 20.33162: 3.33786e-5 3.349781e-5 3.33786e-5 0.013073921
+  layer 19 t1 of 22.036797: 4.6491623e-5 4.2915344e-5 3.194809e-5 0.0034923553
+  layer 19 t2 of 36.822968: 4.196167e-5 5.2928925e-5 3.194809e-5 0.0005092621
+  layer 19 t3 of 52.953793: 4.673004e-5 7.104874e-5 4.196167e-5 0.00059211254
+  layer 19 t4 of 69.19286: 7.1525574e-5 8.773804e-5 4.386902e-5 0.0015335083
+  layer 19 t5 of 86.90357: 7.247925e-5 4.5776367e-5 4.9591064e-5 0.0020093918
+  worst of the four lanes: 0.013073921
+()
+
+glimmer.four lanes through the loop predict what four single lanes predict (depth 0, Direct) release
+  pass cases=1
+  logits: 0.06419517 0.122280836 0.0932523 0.13670492
+  argmax: 13796/13796 24/24 323/323 323/323
+  logits reach +/-17.995138
+()
+
+glimmer.four lanes at 262144 positions: memory, and the split that decides the cost (depth 1, TransitiveDef) release
+  pass cases=1
+  global group 2048 (128 groups, 256 blocks): 3740.125 us at 0.14802931 GB/s
+  window group 256 (8 groups, 16 blocks): 1403.599 us at 0.0030816323 GB/s
+  global group 1024 (256 groups, 512 blocks): 3652.108 us at 0.15159686 GB/s
+  window group 256 (8 groups, 16 blocks): 1399.993 us at 0.0030895695 GB/s
+  global group 512 (512 groups, 1024 blocks): 3764.691 us at 0.14706337 GB/s
+  window group 256 (8 groups, 16 blocks): 1399.18 us at 0.0030913649 GB/s
+  global group 256 (1024 groups, 2048 blocks): 4013.022 us at 0.1379629 GB/s
+  window group 128 (16 groups, 32 blocks): 1060.158 us at 0.0040799356 GB/s
+  global group 128 (2048 groups, 4096 blocks): 5249.745 us at 0.10546191 GB/s
+  window group 64 (32 groups, 64 blocks): 896.568 us at 0.00482437 GB/s
+  a token at 262144, tightest split: 134.97063 ms of layer calls (17 full-span + 51 windowed)
+  a token at 262144, group 2048/256: 135.16566 ms
+  shipped four-lane streams: 7366115328 + 2266497024 bytes
+  shipped: full-span 3046.25 us, windowed 822.158 us, 93.71632 ms a token step at 262144
+  span 262144: 3046.09 us, 176.24919 GB/s of cells for four lanes
+  span 131072: 1945.665 us, 137.96591 GB/s of cells for four lanes
+  span 65536: 1397.949 us, 96.01046 GB/s of cells for four lanes
+  span 32768: 1097.93 us, 61.12308 GB/s of cells for four lanes
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.four lanes at the context sizes a user runs (depth 1, TransitiveDef) release
+  pass cases=1
+four lanes, one schedule, the context sizes a user runs
+  geometry: KV_CONTEXT=262144 KV_RING=2048 KV_GROUP=16384 WINDOW=2048 PREFILL_K=8
+  caches: kv_new_four_lane(span), the shipped split (1024 / 64 groups)
+  step: four lanes writing one token each at position span-1, after a warm pass
+  chunk: eight positions ending at span-1 through forward_prefill, after a warm call
+  placed, not filled: the work a step or a chunk does depends on the positions attended, not on the cells
+    step phases: 22.452171 0.429524 15.550488 11.905944 1.173924 ms
+  span 8192: step 52.056496 ms, 76.83959 tokens a second across four lanes
+    chunk eight positions: 65.85896 ms, 8.23237 ms a position, 121.4717 tokens a second
+    a prompt of 8192 from empty, derived not measured: 67.439575 s at this per-position rate
+    phases: 27.319153 0.804364 21.36895 14.321561 0.701058 ms
+    step phases: 24.352652 0.406029 16.466654 13.067364 1.186178 ms
+  span 32768: step 56.0132 ms, 71.41174 tokens a second across four lanes
+    chunk eight positions: 66.959694 ms, 8.369962 ms a position, 119.47485 tokens a second
+    a prompt of 32768 from empty, derived not measured: 274.2669 s at this per-position rate
+    phases: 27.978882 0.800746 21.713984 14.726327 0.715054 ms
+    step phases: 39.97099 0.429925 24.26177 22.818848 1.18785 ms
+  span 262144: step 89.20049 ms, 44.8428 tokens a second across four lanes
+    chunk eight positions: 78.13481 ms, 9.766851 ms a position, 102.38714 tokens a second
+    a prompt of 262144 from empty, derived not measured: 2560.3215 s at this per-position rate
+    phases: 33.254395 0.793102 24.333769 18.020828 0.704325 ms
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.one token step at 262144, four lanes, timed whole (depth 1, TransitiveDef) release
+  pass cases=1
+  one token step, four lanes at 262144: 89170.16 us
+  so 11.214515 steps a second, 44.85806 tokens across the four lanes
+  phase 0: 39.95411 ms
+  phase 1: 0.420857 ms
+  phase 2: 24.23028 ms
+  phase 3: 22.82648 ms
+  phase 4: 1.189553 ms
+  prefill eight positions at 262144, four lanes: 700207.06 us, 87525.88 us a position
+  so a prefill of 8 positions runs at 45.700768 tokens a second
+  and filling 262144 this way is 6.313825 hours worst case, 3.1569126 with the average position at half the span
+  prefill eight positions at 262144, batched, one lane: 78244.62 us, 9780.577 us a position
+  against 87525.88 us a position unbatched: 8.948949 times
+  so a prefill of 8 positions runs at 102.243454 tokens a second
+  and filling 262144 this way is 0.7055382 hours worst case, 0.3527691 with the average position at half the span
+  batched phase 0: 33.26183 ms
+  batched phase 1: 0.799174 ms
+  batched phase 2: 24.344229 ms
+  batched phase 3: 18.029152 ms
+  batched phase 4: 0.72292 ms
+()
+
+systole: kv wave groups=170 sms=170 occ=2 heads=2 regs=53 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0

@@ -1,175 +1,693 @@
-/// Four lanes through one pass of the weights.
+/// Four lane slots on one schedule: the engine the server runs.
 ///
-/// Decode is bound by reading the codes, not by arithmetic: at the measured 1.03 TB/s a token's 17.1 GB
-/// is 16.6 ms, and one lane's GEMV leaves most of that bandwidth's arithmetic idle. So four lanes cost
-/// one pass and return four tokens, which is where the throughput the goal asks for comes from.
+/// The four-lane forward has no inactive lane. Every call writes all four lanes at the position each one is
+/// given, so a slot with nothing to do cannot be left out of the batch. It replays the last position it
+/// wrote instead. That write is idempotent -- same token, same cells attended, same arithmetic, and the
+/// cell it overwrites already holds the result -- so the replay cannot change what the lane later sees; it
+/// only spends the lane share of a weight read the other lanes were making anyway.
 ///
-/// The kernel is checked against four single-lane passes on the same weights: interleaving a lane's
-/// vector into a float4 and back out has to change nothing at all.
+/// Each iteration is at most one eight-position prefill chunk and then one four-lane step. The chunk is
+/// where `forward_prefill`'s batched GEMV pays off; the step is where four requests share one read of the
+/// weights. A slot whose prompt has fewer than eight positions left finishes its prompt a position at a
+/// time in the step, so no token is ever duplicated to fill a batch.
+///
+/// **A chunk is indivisible, so the schedule spends it as a duty cycle rather than a slice.** Eight
+/// positions is the width the batched weight read pays off over (§8.4b: a chunk is 4.5 to 5.0 times a
+/// position), so a chunk cannot be made smaller without throwing away the reason it exists -- but it costs
+/// about three decode steps (§8.8: 168 to 174 ms a step while a 200-token prompt chunked, against 56.4 to
+/// 56.8 ms with prompts done). Running one in every iteration is what made a co-resident lane answer 5.8
+/// tok/s where it does 17.0 alone. `batch_step_duty` therefore admits at most one chunk every `duty` steps
+/// while any lane is decoding, and one every step while none is, so a single request's prefill is exactly
+/// as fast as it was.
+///
+/// The policy is carried in a `Pace` the caller passes and keeps: a step number, the step of the last chunk
+/// and, per lane, the step after which that lane may next be served. It is deliberately *not* derived from
+/// the lanes on each call. A gate read from the live lanes is not monotone -- a prompt that finishes its
+/// tail joins `.Decode` with an empty output and a fresh clock, and a retiring lane moves the clock on --
+/// so a gate built that way opens early (two chunks back to back) and then shuts for up to 2N-1 steps. A
+/// counter that only ever moves forward cannot do either.
+///
+/// Borrowed, with credit, and not copied: a slot that holds one request's state while other requests
+/// advance is continuous batching as vLLM describes it (Apache-2.0, `vllm/v1/core/scheduler.py`); splitting
+/// one prompt into pieces scheduled between decode steps is its chunked prefill (Apache-2.0,
+/// `vllm/v1/core/sched/scheduler.py`, `enable_chunked_prefill`). The duty cycle is vLLM's per-step token
+/// budget with a different unit: there a step is a budget that prompt tokens and decode tokens both draw
+/// on, so a long prompt cannot take the whole step. Here a chunk is all-or-nothing, so the same idea buys a
+/// rate instead of a split. Padding a batch with fake work is the thing both engines avoid, which is why
+/// the short-prompt tail is stepped a position at a time rather than padded up to eight.
 namespace glimmer
 
-/// A tensor of `rows` by `cols` made-up NVFP4 weights: every nibble appears and the scales span
-/// subnormals, ordinary exponents and negatives, the shape `nvfp4_gemv.blood` uses.
-priv struct Planes {
-    codes: Vec<u8>
-    scales: Vec<u8>
+/// What one eight-position chunk costs, in units of one four-lane decode step, measured.
+///
+/// PERFORMANCE.md §8.8, the four-concurrent-client run: a step with a 200-token prompt chunking in flight
+/// was 168 to 174 ms, and a step with one or two lanes decoding and prompts done was 56.4 to 56.8 ms. The
+/// ratio is 174 / 56.6 = 3.07, so a chunk-bearing step is worth three plain steps. This constant is that
+/// floor, and it is the only number the duty cycle is derived from.
+pub const CHUNK_STEPS: u64 = 3u64
+
+/// The default prefill duty cycle: at most one chunk every N = 4 steps while any lane is decoding.
+///
+/// The arithmetic, from `CHUNK_STEPS`: a chunk-bearing step costs 3.07 plain steps, and over 4 steps a
+/// decoding lane then gets 3 steps at 1 unit and one at 3.07, so its mean inter-token gap is
+/// `(3 x 1 + 3.07) / 4 = 1.52` steps -- 86 ms at §8.8's 56.6 ms step, where before every gap was 3.07
+/// steps, 174 ms. That is 5.8 tok/s to 11.6 tok/s on a co-resident lane, against 17.0 alone. 4 is
+/// `floor(3.07) + 1`: the smallest N that leaves the decode lanes more plain steps than chunk steps (3 of
+/// 4), so the majority of tokens stay cheap while prefill still moves.
+///
+/// What it costs: a prompt's 25 chunks now take 25 x 4 iterations instead of 25, so a 200-token prompt
+/// fills about twice as slowly while another lane decodes -- 25 x 3.07 = 77 step-units before, 25 x 3.07 +
+/// 75 = 152 after. That is the trade, and it is only paid while someone else is waiting for a token: with
+/// no lane decoding the gate is open and the fill is unchanged.
+///
+/// What bounds a prompt, and why it holds under admission and retirement -- two separate guarantees:
+///
+///   * **The rate.** No two chunks are closer than `duty` steps while a lane is decoding, because
+///     `Pace.last_chunk` is only ever moved to the current step and the gate reopens at `last_chunk +
+///     duty`. It is a counter that only moves forward, so a lane joining `.Decode`, a lane retiring or a
+///     prompt finishing cannot move it. (A gate read from the live lanes can: `min(out.len()) % duty`
+///     re-opens on the very step a prompt finishes its tail, because the new decode lane's count is 0, and
+///     then shuts for up to 2N-1 steps when that lane retires. That is the [1, 2N-1] spacing this replaces.)
+///   * **The queue.** The chunk goes to the unfinished prompt with the smallest `due_at`, which is its last
+///     service (or its admission) plus `duty`, so `due_at` *is* the queue position and the lanes are served
+///     first in first out. A prompt can be passed over only by lanes served after it, at most one chunk
+///     each, so its service interval is at most `duty x K` steps with K <= 4 prompts competing -- 16 steps
+///     at N = 4 -- and exactly `duty` when it is the only unfinished prompt. `pace_admit` stamps `due_at`
+///     per lane at admission, so a new prompt joins the back of the queue and inherits nobody's credit,
+///     and a retiring lane's deadline leaves with it.
+///
+/// Neither bound depends on how many lanes are live or on which one goes quiet, which is the property the
+/// modulo clock could not offer.
+pub const PREFILL_DUTY: u64 = CHUNK_STEPS + 1u64
+
+/// What a slot is doing. `Empty` is a slot nobody owns; `Parked` is not a state a request ends in, it is
+/// what a lane does in a step where the request it holds has no position to write.
+pub enum SlotState { Empty, Prefill, Decode }
+
+/// Which lane a chunk goes to, and therefore what the schedule guarantees about waiting.
+pub enum ChunkPick {
+    /// The unfinished prompt with the most left: the choice the schedule made before the duty cycle. Kept
+    /// because it is the "before" half of the A/B, and because `batch_step` cannot carry a `Pace` (see
+    /// below) and so has to keep the schedule it had.
+    MostRemaining
+    /// The unfinished prompt with the smallest `due_at`: least recently served, first in first out. This is
+    /// the only choice that bounds a prompt's wait, because the lane it serves is exactly the lane the rate
+    /// gate has been holding back.
+    LeastRecent
 }
 
-priv fn synthetic_planes(rows: u64, cols: u64) -> Planes {
-    let codes: Vec<u8> = Vec.with_capacity(rows * cols / 2u64)
-    for i in 0..rows * cols / 2u64 {
-        codes.push(((i * 37u64 + (i / 8u64) * 11u64) % 256u64).to_u8())
-    }
-    let groups = cols / pack.GROUP
-    let scales: Vec<u8> = Vec.with_capacity(rows * groups)
-    for r in 0..rows {
-        for g in 0..groups {
-            scales.push(((r * 13u64 + g * 29u64) % 256u64).to_u8())
-        }
-    }
-    Planes { codes: codes, scales: scales }
+/// One request, and the little the forward needs to resume it: the position it will write next, and the
+/// last position it wrote, which is the one a park replay repeats.
+pub struct Slot {
+    pub state: SlotState
+    /// The prompt, whole. `taken` is how much of it has been written, so the remaining prompt is the tail.
+    pub prompt: Vec<u32>
+    pub taken: u64
+    /// The next position this lane will write.
+    pub pos: u64
+    /// The last position written and the token at it: what a park replay repeats.
+    pub park_tok: u32
+    pub park_pos: u64
+    /// Tokens generated so far, and how many were asked for.
+    pub out: Vec<u32>
+    pub want: u64
+    pub temperature: f32
+    pub seed: u64
+    /// The truncation the request asked for. `top_k = 0` with `top_p = 1` leaves the draw untruncated, which
+    /// is what a request that names neither gets, so the field is opt-in on the wire and not here.
+    pub top_k: u64
+    pub top_p: f32
+    /// The repetition penalties the request asked for, applied to the logits before anything else. Both
+    /// zero is no penalty at all, and then `counts` stays empty and the draw pays nothing for the feature.
+    pub presence: f32
+    pub frequency: f32
+    /// How many times each token id occurs in this request's context, sized to the vocabulary. Empty
+    /// unless a penalty was named: 202112 u32 is three quarters of a megabyte a lane, spent only when the
+    /// request asked for the thing that needs it.
+    pub counts: Vec<u32>
+    /// Whether this request opted into speculative decoding (8.37). The schedule speculates only
+    /// for a lane that asked and is without penalties, so the flag is a request, not a
+    /// promise, and a request that names nothing is served exactly as before.
+    pub spec: bool
+    /// Next-token logits for the position last written, which is what the next decode token is picked from.
+    pub logits: Vec<f32>
 }
 
-test "four lanes in one pass equal four single-lane passes" {
-    provide { cuda.Sys, cuda.Live, std.sys.Host } {
-        let rows = 32u64
-        let cols = 512u64
-        let ts: f32 = 0.00016421f32
-        let planes = synthetic_planes(rows, cols)
-        let codes = cuda.Gpu.alloc(planes.codes.len())?
-        cuda.Gpu.upload_bytes(codes, planes.codes.view_of())?
-        let scales = cuda.Gpu.alloc(planes.scales.len())?
-        cuda.Gpu.upload_bytes(scales, planes.scales.view_of())?
+/// The (token, position) one lane writes in a step.
+pub struct LaneAction {
+    pub tok: u32
+    pub at: u64
+    /// True when this write is a generated token that belongs in `out`.
+    pub decode: bool
+    /// True when the lane is replaying its last position because it had nothing to write.
+    pub park: bool
+}
 
-        // Four different activation vectors: a lane that read another lane's vector, or a warp whose
-        // float4 lanes were permuted, cannot agree with four separate runs.
-        let lanes: Vec<Vec<f32>> = Vec.with_capacity(4u64)
-        for l in 0..4u64 {
-            let v: Vec<f32> = Vec.with_capacity(cols)
-            for i in 0..cols {
-                let n = (i * 7u64 + l * 131u64) % 23u64
-                v.push(n.to_f32() * 0.0625f32 - 0.5f32)
+/// The schedule's own state, held by whoever runs the loop -- the server, or a test.
+///
+/// It travels with the caller rather than in the slots or in a global, so it survives admission and
+/// retirement untouched: `step` and `last_chunk` only ever move forward, and `due_at` is per lane. `step`
+/// is the iteration being run, numbered from 1, and `last_chunk = 0` means no chunk has run yet.
+pub struct Pace {
+    pub step: u64
+    pub last_chunk: u64
+    /// Per lane: the first step at which that lane may be served a chunk again, which is also its queue
+    /// position, because every lane's is its last service plus the same `duty`.
+    pub due_at: Vec<u64>
+    /// Speculative verify chunks run so far, and the tokens they emitted (8.37). The acceptance a
+    /// workload offers is `spec_toks` against `spec_runs` and the draft length.
+    pub spec_runs: u64
+    pub spec_toks: u64
+}
+
+/// A fresh schedule: step 0, no chunk yet, every lane due at once.
+pub fn pace_new() -> Pace {
+    let due: Vec<u64> = Vec.with_capacity(4u64)
+    for i in 0..4u64 {
+        due.push(0u64)
+    }
+    Pace { step: 0u64, last_chunk: 0u64, due_at: due, spec_runs: 0u64, spec_toks: 0u64 }
+}
+
+/// Records a request arriving on `lane`: it is stamped with the last completed step, so it joins the back
+/// of the queue and cannot open the gate for itself or anybody else. A server calls this wherever it puts a
+/// `slot_open` on a lane.
+pub fn pace_admit(move pace: Pace, lane: u64) -> Pace {
+    if lane < 4u64 {
+        let at = pace.step
+        pace.due_at[lane] = at
+    }
+    pace
+}
+
+/// Opens the rate gate for the next iteration, as if a chunk had run `duty` steps ago.
+///
+/// A request that just arrived has waited for nothing, and a gate closed for a full duty cycle would idle
+/// the card for up to `duty` steps before its first chunk for no gain. Opening it here is not a bypass of
+/// the rate: the chunk that follows closes it again for `duty` steps like any other.
+pub fn pace_open(move pace: Pace, duty: u64) -> Pace {
+    let target = if pace.step + 1u64 > duty { pace.step + 1u64 - duty } else { 0u64 }
+    pace.last_chunk = target
+    pace
+}
+
+/// One iteration's result: the four slots, and whether this iteration spent a prefill chunk.
+///
+/// The flag is returned rather than inferred because the duty cycle's own test prices an iteration against
+/// whether it carried a chunk, and because a server that logs step time wants the same fact.
+pub struct StepOut {
+    pub slots: Vec<Slot>
+    pub chunked: bool
+    /// The schedule this iteration ran under, carried out so a caller can hand it back. A server that keeps
+    /// no `Pace` is a server that forgets which lane it served last and how many steps are left in the duty
+    /// cycle, which is exactly the schedule the duty gate exists to replace.
+    pub pace: Pace
+}
+
+/// True when some lane is waiting for a token: `.Decode` with tokens still owed. A lane that has all it
+/// asked for is parked, and a lane still reading its prompt is not waiting on a token, so neither holds the
+/// schedule back -- the duty cycle exists only for a lane whose next token is being delayed.
+priv fn any_decoding(slots: [Slot]) -> bool {
+    for i in 0..slots.len() {
+        if slots[i].state is .Decode && slots[i].out.len() < slots[i].want {
+            return true
+        }
+    }
+    false
+}
+
+/// A slot nobody owns.
+pub fn slot_empty() -> Slot {
+    Slot {
+        state: SlotState.Empty,
+        prompt: Vec.with_capacity(0u64),
+        taken: 0u64,
+        pos: 0u64,
+        park_tok: 0u32,
+        park_pos: 0u64,
+        out: Vec.with_capacity(0u64),
+        want: 0u64,
+        temperature: 0.0f32,
+        seed: 1u64,
+        top_k: 0u64,
+        top_p: 1.0f32,
+        presence: 0.0f32,
+        frequency: 0.0f32,
+        counts: Vec.with_capacity(0u64),
+        spec: false,
+        logits: Vec.with_capacity(0u64),
+    }
+}
+
+/// A slot holding one request: read `prompt`, then generate `want` tokens.
+pub fn slot_open(prompt: [u32], want: u64, temperature: f32, seed: u64) -> Slot {
+    let copy: Vec<u32> = Vec.with_capacity(prompt.len())
+    for i in 0..prompt.len() {
+        copy.push(prompt[i])
+    }
+    Slot {
+        state: SlotState.Prefill,
+        prompt: copy,
+        taken: 0u64,
+        pos: 0u64,
+        park_tok: 0u32,
+        park_pos: 0u64,
+        out: Vec.with_capacity(want + 1u64),
+        want: want,
+        temperature: temperature,
+        seed: seed,
+        top_k: 0u64,
+        top_p: 1.0f32,
+        presence: 0.0f32,
+        frequency: 0.0f32,
+        counts: Vec.with_capacity(0u64),
+        spec: false,
+        logits: Vec.with_capacity(0u64),
+    }
+}
+
+/// The same slot with the truncation a request named.
+///
+/// A separate spelling rather than a wider `slot_open`, because every benchmark and scratch test in this
+/// repository opens a slot with a prompt, a count and a temperature, and none of them should have to name a
+/// truncation they do not want. `top_k = 0` with `top_p = 1` is the untruncated draw.
+pub fn slot_open_p(
+    prompt: [u32],
+    want: u64,
+    temperature: f32,
+    seed: u64,
+    top_k: u64,
+    top_p: f32,
+    presence: f32,
+    frequency: f32,
+) -> Slot {
+    let s = slot_open(prompt, want, temperature, seed)
+    s.top_k = top_k
+    s.top_p = top_p
+    s.presence = presence
+    s.frequency = frequency
+    // The counts exist only when a penalty needs them, and are built from the prompt: the API penalises a
+    // token for being in the context at all, and the prompt is in the context. Each generated token is
+    // counted as it is appended, in `lane_apply`.
+    if presence != 0.0f32 || frequency != 0.0f32 {
+        let counts: Vec<u32> = Vec.with_capacity(VOCAB_ROWS)
+        for _ in 0..VOCAB_ROWS {
+            counts.push(0u32)
+        }
+        for i in 0..prompt.len() {
+            counts[prompt[i]] = counts[prompt[i]] + 1u32
+        }
+        s.counts = counts
+    }
+    s
+}
+
+/// The slot for the next request on this lane. The cells the finished request wrote are not cleared: the
+/// next request writes position 0 first and attention never reaches past the position it is computing, so
+/// what is left behind beyond its prompt is never read.
+pub fn slot_retire() -> Slot {
+    slot_empty()
+}
+
+/// True when this slot has generated everything it was asked for.
+pub fn slot_done(s: Slot) -> bool {
+    if s.state is .Empty {
+        return true
+    }
+    if s.state is .Decode && s.out.len() >= s.want {
+        return true
+    }
+    false
+}
+
+/// True when every slot has finished.
+pub fn all_done(slots: [Slot]) -> bool {
+    let done = true
+    for i in 0..slots.len() {
+        if !slot_done(slots[i]) {
+            done = false
+        }
+    }
+    done
+}
+
+/// How many prompt positions this slot still has to write.
+pub fn slot_remaining(s: Slot) -> u64 {
+    if s.state is .Prefill {
+        return s.prompt.len() - s.taken
+    }
+    0u64
+}
+
+/// The write one lane makes this step: the next prompt position, the next generated token, or the replay.
+priv fn lane_action(s: Slot) -> LaneAction needs { libm.Math } {
+    if s.state is .Prefill {
+        return LaneAction { tok: s.prompt[s.taken], at: s.pos, decode: false, park: false }
+    }
+    if s.state is .Decode && s.out.len() < s.want {
+        let tok = pick_n(s.logits.view_of(), s.temperature, s.top_k, s.top_p, s.presence, s.frequency,
+            s.counts.view_of(), s.seed + s.out.len())
+        return LaneAction { tok: tok.to_u32(), at: s.pos, decode: true, park: false }
+    }
+    LaneAction { tok: s.park_tok, at: s.park_pos, decode: false, park: true }
+}
+
+/// Records what a lane's write did. `logits` is that lane's next-token logits after the write.
+priv fn lane_apply(mut slots: Vec<Slot>, i: u64, a: LaneAction, move logits: Vec<f32>) {
+    if a.decode {
+        slots[i].out.push(a.tok)
+        // A generated token joins the context the penalties read, counted as it is appended so the next
+        // draw sees it without a walk over the reply.
+        if slots[i].counts.len() > 0u64 {
+            let at = a.tok.to_u64()
+            slots[i].counts[at] = slots[i].counts[at] + 1u32
+        }
+    }
+    if !a.park {
+        let next = slots[i].pos + 1u64
+        slots[i].park_tok = a.tok
+        slots[i].park_pos = a.at
+        slots[i].pos = next
+        if slots[i].state is .Prefill {
+            let taken = slots[i].taken + 1u64
+            slots[i].taken = taken
+            if taken == slots[i].prompt.len() {
+                slots[i].state = SlotState.Decode
             }
-            lanes.push(v)
         }
+    }
+    slots[i].logits = move logits
+}
 
-        let x1 = cuda.Gpu.alloc(cols * 4u64)?
-        let y1 = cuda.Gpu.alloc(rows * 4u64)?
-        let alone: Vec<Vec<f32>> = Vec.with_capacity(4u64)
-        for l in 0..4u64 {
-            cuda.Gpu.upload(x1, lanes[l].view_of())?
-            cuda.Gpu.gemv_nvfp4(y1, codes, scales, x1, rows, cols, ts)?
-            let got = blood_inference.zeros(rows)
-            cuda.Gpu.download(y1, mut got.view_of_mut())?
-            alone.push(got)
-        }
+/// One iteration of the schedule as it was, at duty 1: a chunk every step that can carry one, given to the
+/// unfinished prompt with the most left.
+///
+/// This signature carries no `Pace` and cannot: it is the four lanes and their blocks, and the callers that
+/// hold it (the server, §8.7's and §8.9's measurements) keep their step time unchanged. A caller that wants
+/// the duty cycle holds a `Pace` across iterations and calls `batch_step_duty`, which is two lines in the
+/// loop it already has: `pace = pace_admit(mut pace, lane)` on admission, and the paced call below.
+pub fn batch_step(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    kv0: KvCache,
+    kv1: KvCache,
+    w: RunW,
+    lctx: LoopDev,
+    mut r0: Res,
+    mut r1: Res,
+    mut r2: Res,
+    mut r3: Res,
+    mut r4: Res,
+    mut r5: Res,
+    mut r6: Res,
+    mut r7: Res,
+    move slots: Vec<Slot>,
+) -> Vec<Slot>
+    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, 1u64, ChunkPick.MostRemaining,
+        pace_new(), mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
+    move stepped.slots
+}
 
-        // The same four vectors, interleaved by lane.
-        let together: Vec<f32> = Vec.with_capacity(cols * 4u64)
-        for c in 0..cols {
-            for l in 0..4u64 {
-                together.push(lanes[l][c])
-            }
-        }
-        let x4 = cuda.Gpu.alloc(cols * 16u64)?
-        let y4 = cuda.Gpu.alloc(rows * 16u64)?
-        cuda.Gpu.upload(x4, together.view_of())?
-        cuda.Gpu.gemv_nvfp4_l4(y4, codes, scales, x4, rows, cols, ts)?
-        let batched = blood_inference.zeros(rows * 4u64)
-        cuda.Gpu.download(y4, mut batched.view_of_mut())?
+/// One iteration of the schedule at an explicit duty cycle: at most one eight-position prefill chunk every
+/// `duty` steps while a lane is decoding, and every step while none is, then one four-lane step.
+///
+/// `duty = 1` with `ChunkPick.MostRemaining` is the schedule before the policy -- a chunk in every
+/// iteration that can carry one, given to the longest prompt -- so a test can run both arms in one process
+/// and price them against the same prompts. The duty cycle's own rate gate is transparent at duty 1: the
+/// first chunk runs on step 1 (`last_chunk = 0`), so nothing is held back that was not held back before.
+///
+/// `r0..r3` carry the four lanes of the step; `r0..r7` carry the eight positions of a chunk, so the same
+/// eight buffers serve both phases and no lane owns a buffer.
+///
+/// With `spec` set, a decoding lane can take the chunk slot as a speculative verify (8.37): the
+/// lane's own history drafts up to `spec_k` tokens, one weight pass verifies them, the agreed
+/// prefix is kept. A prompt chunk always keeps priority over a verify. `spec_k = 1` is the
+/// drafter disabled: every verify proposes the first token alone, which is the same schedule
+/// with nothing speculated -- the reference an enabled drafter is compared against. A lane
+/// must also have asked: the slot's `spec` flag, which the server sets from the request. A
+/// greedy lane keeps the prefix the argmax agrees with; a lane that samples keeps the prefix
+/// its seeded draws agree with (8.58), which is the same property one level up: the emitted
+/// stream is the stream the lane's own sampler produces. A request that names repetition
+/// penalties never speculates, at any temperature.
+pub fn batch_step_duty(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    kv0: KvCache,
+    kv1: KvCache,
+    w: RunW,
+    lctx: LoopDev,
+    duty: u64,
+    pick_by: ChunkPick,
+    move pace: Pace,
+    mut r0: Res,
+    mut r1: Res,
+    mut r2: Res,
+    mut r3: Res,
+    mut r4: Res,
+    mut r5: Res,
+    mut r6: Res,
+    mut r7: Res,
+    move slots: Vec<Slot>,
+    spec: bool = false,
+    spec_k: u64 = 8u64,
+) -> StepOut
+    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    if slots.len() != 4u64 {
+        // Four slots is the width the four-lane forward has. A narrower engine is a different kernel.
+        fail LoadError.NoTokens
+    }
+    if duty == 0u64 {
+        // A duty cycle of zero steps is not a slower prefill, it is no prefill: the gate would never reopen
+        // and a prompt would sit unfinished while its lane kept replaying.
+        fail LoadError.NoTokens
+    }
 
-        let worst: f32 = 0.0f32
-        for r in 0..rows {
-            for l in 0..4u64 {
-                let want = alone[l][r]
-                let have = batched[r * 4u64 + l]
-                let diff = (have - want).abs()
-                if diff > worst {
-                    worst = diff
+    // The step number this iteration runs under. It only ever goes up, which is what makes the gate below a
+    // bound rather than a function of which lanes happen to be live.
+    let now = pace.step + 1u64
+    pace.step = now
+
+    // Which lane would carry the chunk, by the choice this schedule was asked for.
+    let pick_at = 4u64
+    let most_rem = 0u64
+    let least_due = 0u64
+    for i in 0..4u64 {
+        let rem = slot_remaining(slots[i])
+        let due = pace.due_at[i]
+        if rem >= PREFILL_K {
+            if pick_by is .LeastRecent {
+                if pick_at == 4u64 || due < least_due {
+                    least_due = due
+                    pick_at = i
                 }
-                // The two kernels sum a row in the same order, so this is exact rather than close: any
-                // difference at all would mean the interleaving moved a value.
-                assert diff == 0.0f32
+            } else {
+                if pick_at == 4u64 || rem > most_rem {
+                    most_rem = rem
+                    pick_at = i
+                }
             }
         }
-        std.sys.Stdio.write_out("  ${rows * 4u64} values, worst ${worst}, bit for bit\\n")?
     }
+
+    // Speculative verify chunks (8.37): with `spec` on, a greedy decoding lane is chunk-shaped work too --
+    // a verify is the same eight-position weight pass a prompt chunk is, and the duty gate prices it
+    // identically. A prompt chunk always keeps priority: a waiting prompt is time to first token.
+    // Never for a request that names penalties: the counts move with every accepted token, so
+    // the draw a draft would have to reproduce changes underneath it. Temperature is not a bar
+    // (8.58): the seeded draw is a function of the row and the position, so the draft and the
+    // acceptance walk can reproduce it exactly, which is what makes speculation lossless.
+    if spec && pick_at == 4u64 {
+        for i in 0..4u64 {
+            if slots[i].state is .Decode && slots[i].want - slots[i].out.len() >= 2u64
+                && slots[i].counts.len() == 0u64
+                && slots[i].spec && slots[i].logits.len() == VOCAB_ROWS {
+                let due = pace.due_at[i]
+                if pick_by is .LeastRecent {
+                    if pick_at == 4u64 || due < least_due {
+                        least_due = due
+                        pick_at = i
+                    }
+                } else {
+                    let rem = slots[i].want - slots[i].out.len()
+                    if pick_at == 4u64 || rem > most_rem {
+                        most_rem = rem
+                        pick_at = i
+                    }
+                }
+            }
+        }
+    }
+
+    // The gate. With no lane decoding nothing is waiting on a token, so prefill runs every step -- the
+    // single-request case, and the case §8.9's fill numbers were measured in: it must not change. With a
+    // lane decoding, a chunk costs about three of its steps, so one chunk every `duty` steps is the rate and
+    // `last_chunk` is the only thing that decides when the next may run.
+    let allowed = if pick_at == 4u64 {
+        false
+    } else if !any_decoding(slots.view_of()) {
+        true
+    } else {
+        now - pace.last_chunk >= duty
+    }
+    let chunk_at = if allowed { pick_at } else { 4u64 }
+    let chunked = chunk_at < 4u64
+    if chunked {
+        if slots[chunk_at].state is .Prefill {
+            let start = slots[chunk_at].taken
+            let pos = slots[chunk_at].pos
+            let plen = slots[chunk_at].prompt.len()
+            let tokens: Vec<u32> = Vec.with_capacity(PREFILL_K)
+            for j in 0..PREFILL_K {
+                tokens.push(slots[chunk_at].prompt[start + j])
+            }
+            let phases: Vec<f32> = Vec.with_capacity(0u64)
+            // head_all = false: the step that follows picks the next token from the last position's logits.
+            let got = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev,
+                p, g, tokens.view_of(), pos, kv0, kv1, w, lctx, false, false, mut phases, chunk_at)?
+            let last = tokens[PREFILL_K - 1u64]
+            let after = start + PREFILL_K
+            slots[chunk_at].taken = after
+            slots[chunk_at].pos = pos + PREFILL_K
+            slots[chunk_at].park_tok = last
+            slots[chunk_at].park_pos = after - 1u64
+            slots[chunk_at].logits = got
+            if after == plen {
+                slots[chunk_at].state = SlotState.Decode
+            }
+        } else {
+            // A speculative verify (8.37): the lane's history drafted up to `PREFILL_K` tokens, all
+            // eight positions are verified in one weight pass, and the agreed prefix is kept. The stale
+            // cells a rejected tail leaves behind sit beyond the lane's span -- attention never reads
+            // past the position it computes -- and are overwritten as decoding continues.
+            let ctx: Vec<u32> = Vec.with_capacity(slots[chunk_at].prompt.len()
+                + slots[chunk_at].out.len())
+            for j in 0..slots[chunk_at].prompt.len() {
+                ctx.push(slots[chunk_at].prompt[j])
+            }
+            for j in 0..slots[chunk_at].out.len() {
+                ctx.push(slots[chunk_at].out[j])
+            }
+            let k = if spec_k > 0u64 { spec_k } else { 1u64 }
+            let m = slots[chunk_at].out.len()
+            let smp = slots[chunk_at].temperature > 0.0f32
+            let draft = if smp {
+                spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
+                    slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
+                    slots[chunk_at].seed, m)
+            } else {
+                spec_draft(ctx.view_of(), slots[chunk_at].logits.view_of(), k)
+            }
+            let tokens: Vec<u32> = Vec.with_capacity(PREFILL_K)
+            for j in 0..PREFILL_K {
+                // Pad with the first drafted token. The pad positions are beyond the span and their
+                // cells are never read, but the chunk's rows share one batched activation
+                // quantisation (the same cross-batch parity class as any chunk boundary), so
+                // the pad rows perturb every row's logits slightly: the pads are a real token
+                // the model itself chose, which keeps the noise the same class a real chunk's
+                // is and matches the drafter-disabled reference's pads exactly.
+                tokens.push(draft[0u64])
+            }
+            let phases: Vec<f32> = Vec.with_capacity(0u64)
+            // head_all = true: acceptance needs every position's logits, not only the last.
+            let got = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
+                mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, kv0, kv1, w, lctx,
+                false, true, mut phases, chunk_at)?
+            let acc = if smp {
+                spec_accept_s(draft.view_of(), got.view_of(), VOCAB_ROWS,
+                    slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
+                    slots[chunk_at].seed, m)
+            } else {
+                spec_accept(draft.view_of(), got.view_of(), VOCAB_ROWS)
+            }
+            let room = slots[chunk_at].want - slots[chunk_at].out.len()
+            let take = if acc < room { acc } else { room }
+            for j in 0..take {
+                slots[chunk_at].out.push(draft[j])
+            }
+            // The lane's stored logits become the row of the last position it emitted: the row's
+            // argmax is the correction a rejected draft leaves, and the step that follows writes it
+            // at the position it belongs to, exactly as a prompt chunk hands the last position's
+            // logits to the step.
+            let keep = take - 1u64
+            let row: Vec<f32> = Vec.with_capacity(VOCAB_ROWS)
+            for j in 0..VOCAB_ROWS {
+                row.push(got[keep * VOCAB_ROWS + j])
+            }
+            slots[chunk_at].park_tok = draft[take - 1u64]
+            slots[chunk_at].park_pos = slots[chunk_at].pos + keep
+            slots[chunk_at].logits = row
+            slots[chunk_at].pos = slots[chunk_at].pos + take
+            pace.spec_runs = pace.spec_runs + 1u64
+            pace.spec_toks = pace.spec_toks + take
+        }
+        // The two stamps the next iterations read: this is when the schedule last spent a chunk, and this
+        // is where the served lane goes in the queue -- behind every lane served before it, because every
+        // lane's due_at is its last service plus the same `duty`.
+        let next_due = now + duty
+        pace.last_chunk = now
+        pace.due_at[chunk_at] = next_due
+    }
+
+    // The step: one position a lane, all four lanes present. It runs whether or not this iteration carried
+    // a chunk, which is why the duty cycle costs a decoding lane the price of a step and not its token: a
+    // chunk in the same iteration delays the token by the chunk and never skips it.
+    let a0 = lane_action(slots[0u64])
+    let a1 = lane_action(slots[1u64])
+    let a2 = lane_action(slots[2u64])
+    let a3 = lane_action(slots[3u64])
+    let t0: Vec<u32> = Vec.with_capacity(1u64)
+    let t1: Vec<u32> = Vec.with_capacity(1u64)
+    let t2: Vec<u32> = Vec.with_capacity(1u64)
+    let t3: Vec<u32> = Vec.with_capacity(1u64)
+    t0.push(a0.tok)
+    t1.push(a1.tok)
+    t2.push(a2.tok)
+    t3.push(a3.tok)
+    let core: Vec<f32> = Vec.with_capacity(0u64)
+    let phases: Vec<f32> = Vec.with_capacity(0u64)
+    let out = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0.view_of(),
+        t1.view_of(), t2.view_of(), t3.view_of(), a0.at, a1.at, a2.at, a3.at, kv0, kv1, w, lctx,
+        false, step_eager(), mut core, mut phases)?
+
+    lane_apply(mut slots, 0u64, a0, move out.l0)
+    lane_apply(mut slots, 1u64, a1, move out.l1)
+    lane_apply(mut slots, 2u64, a2, move out.l2)
+    lane_apply(mut slots, 3u64, a3, move out.l3)
+    StepOut { slots: slots, chunked: chunked, pace: pace }
 }
 
-/// What four lanes cost today, measured rather than assumed.
-///
-/// It is 4.5 passes, not one, and the reason is activation traffic rather than weights: a row reads
-/// sixteen values for each of four lanes, 256 bytes, for every nine bytes of codes. Staging that in
-/// shared memory hit the shared bandwidth limit (8 TB/s, 4.56 passes); reading it through the cache
-/// instead hit the same wall from the other side (4.52). A single lane reads 64 bytes for the same nine,
-/// which is why one lane saturates the card's 1.06 TB/s and four do not.
-///
-/// The fix is not a wider tile but fewer reads: hold one lane's sixteen values in registers and apply them
-/// to several rows before moving to the next lane, which divides the activation traffic by the rows a warp
-/// keeps and lets the codes come from L1. That is the next kernel; until it lands the engine serves one
-/// lane per pass, because at 4.5 passes four lanes are slower than one.
-test "four lanes cost one pass over the weights, not four" {
-    provide { cuda.Sys, cuda.Live, std.sys.Host } {
-        // Large enough that the tensor cannot sit in the card's 96 MB of L2, which is the regime a
-        // real layer's weights are in: 12288 rows of 19968 is 138 MB of codes and scales.
-        let rows = 12288u64
-        let cols = 19968u64
-        let planes = synthetic_planes(rows, cols)
-        let bytes = planes.codes.len() + planes.scales.len()
-        let codes = cuda.Gpu.alloc(planes.codes.len())?
-        cuda.Gpu.upload_bytes(codes, planes.codes.view_of())?
-        let scales = cuda.Gpu.alloc(planes.scales.len())?
-        cuda.Gpu.upload_bytes(scales, planes.scales.view_of())?
-
-        let x1 = cuda.Gpu.alloc(cols * 4u64)?
-        let y1 = cuda.Gpu.alloc(rows * 4u64)?
-        let x4 = cuda.Gpu.alloc(cols * 16u64)?
-        let y4 = cuda.Gpu.alloc(rows * 16u64)?
-        let one: Vec<f32> = Vec.with_capacity(cols)
-        let four: Vec<f32> = Vec.with_capacity(cols * 4u64)
-        for c in 0..cols {
-            let n = (c * 7u64) % 23u64
-            one.push(n.to_f32() * 0.0625f32 - 0.5f32)
-            for _ in 0..4u64 {
-                four.push(n.to_f32() * 0.0625f32 - 0.5f32)
-            }
-        }
-        cuda.Gpu.upload(x1, one.view_of())?
-        cuda.Gpu.upload(x4, four.view_of())?
-
-        let rounds = 12u64
-        // One warm pass each, so the first launch's module load and page-in are outside the timing.
-        cuda.Gpu.gemv_nvfp4(y1, codes, scales, x1, rows, cols, 1.0f32)?
-        cuda.Gpu.gemv_nvfp4_l4(y4, codes, scales, x4, rows, cols, 1.0f32)?
-        cuda.Gpu.sync()?
-
-        let t0 = std.sys.Clock.now()
-        for _ in 0..rounds {
-            cuda.Gpu.gemv_nvfp4(y1, codes, scales, x1, rows, cols, 1.0f32)?
-        }
-        cuda.Gpu.sync()?
-        let alone_ns = std.sys.Clock.now() - t0
-
-        let t1 = std.sys.Clock.now()
-        for _ in 0..rounds {
-            cuda.Gpu.gemv_nvfp4_l4(y4, codes, scales, x4, rows, cols, 1.0f32)?
-        }
-        cuda.Gpu.sync()?
-        let four_ns = std.sys.Clock.now() - t1
-
-        let alone_us = (alone_ns / rounds) / 1000u64
-        let four_us = (four_ns / rounds) / 1000u64
-        // Bytes a pass streams, over the microseconds it took: the card's streaming rate on this tensor.
-        let mb = bytes / 1000u64
-        let rate = if alone_us > 0u64 { mb * 1000u64 / alone_us } else { 0u64 }
-        std.sys.Stdio.write_out("  ${rows}x${cols}: one lane ${alone_us} us, four lanes ${four_us} us, ${rate} GB/s over ${mb} MB\n")?
-        let hundredths = if alone_us > 0u64 { four_us * 100u64 / alone_us } else { 0u64 }
-        std.sys.Stdio.write_out("  four lanes cost ${hundredths / 100u64}.${hundredths % 100u64} passes\n")?
-
-        // Batching buys nothing until the activation traffic is divided, so this asserts the number the
-        // comment above records rather than the number the design wanted: a change that makes four lanes
-        // cheaper fails here and has to be re-measured instead of quietly believed.
-        assert alone_us > 0u64
-        assert four_us < alone_us * 6u64
+/// Drives four slots to completion and returns them. The server calls `batch_step` itself so it can admit
+/// and retire between steps; this is the loop the tests and a batch caller use.
+pub fn run_slots(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    kv0: KvCache,
+    kv1: KvCache,
+    w: RunW,
+    lctx: LoopDev,
+    mut r0: Res,
+    mut r1: Res,
+    mut r2: Res,
+    mut r3: Res,
+    mut r4: Res,
+    mut r5: Res,
+    mut r6: Res,
+    mut r7: Res,
+    move slots: Vec<Slot>,
+) -> Vec<Slot>
+    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    let guard = 0u64
+    let slot_cap = 1000000u64
+    while !all_done(slots.view_of()) && guard < slot_cap {
+        slots = batch_step(dev, p, g, kv0, kv1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+            mut r5, mut r6, mut r7, move slots)?
+        guard = guard + 1u64
     }
+    slots
 }

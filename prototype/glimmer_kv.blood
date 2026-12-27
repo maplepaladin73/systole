@@ -19,6 +19,14 @@ pub const KV_GROUP: u64 = 16_384
 /// 64 groups of 32 positions is the minimum of the measured curve.
 pub const KV_WINDOW_POSITIONS: u64 = 32
 
+/// The most position groups a tensor-core m4 attention call splits into. The m4 block is
+/// (lane, kv head, group) with eight warps a block, so `KV_M4_GROUPS_MAX` groups already put
+/// `8 * KV_M4_GROUPS_MAX` walkers on the card -- one full wave at two blocks a multiprocessor
+/// -- and the partial table the fold has to scan grows a slot a walker, so past the wave the
+/// extra groups cost fold time without buying walk time. The count is clamped, not replaced:
+/// a span still splits by its own `kv_span_groups` result, and the clamp only caps it.
+pub const KV_M4_GROUPS_MAX: u64 = 64
+
 /// The most positions a global layer holds: the finish line's context, 4 lanes of 262144.
 pub const KV_CONTEXT: u64 = 262_144
 
@@ -261,8 +269,14 @@ pub fn kv_new_auto(
 /// token's position and pass 0 and the coda need their own copy of those same sixteen layers.
 pub fn kv_new_four_lane(cap_global: u64) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    let kv0 = kv_new_ranged_split(4u64, cap_global, KV_RING, 1024u64, 64u64, 0u64, N_LAYER)?
-    let kv1 = kv_new_ranged_split(4u64, cap_global, KV_RING, 1024u64, 64u64, CORE_START, CORE_END)?
+    // The wave-derived pair the auto paths already use, not a hardcoded one: the group sweep
+    // (zz_s7i_groups.blood, PERFORMANCE.md 8.21) timed the same call over counts from 8 to 1024 and
+    // found the optimum at exactly one wave of the card for a deep span -- 170 groups, 340 blocks, 82.7 us
+    // over a 32768 span against 206.5 at the 32 this pair used to pick -- and at 64 groups for a 2048
+    // window, 26.1 us against 34.1. The hardcoded pair sat at 256 and 32, both off the optimum, and the
+    // four-lane cache is the path the server runs.
+    let kv0 = kv_new_ranged_auto(4u64, cap_global, KV_RING, 0u64, N_LAYER)?
+    let kv1 = kv_new_ranged_auto(4u64, cap_global, KV_RING, CORE_START, CORE_END)?
     (kv0, kv1)
 }
 
@@ -403,6 +417,42 @@ pub fn kv_put_dev(
     cuda.Gpu.kv_put(l.cells, l.scales, both, pos, l.cap)?
 }
 
+/// The four lanes' KV writes as one launch (8.52): `kv_put`'s own body a block a lane,
+/// bit-identical to the four `kv_put_dev` calls it replaces. The checks are those calls'
+/// own, so a refusal names the same condition it always did.
+pub fn kv_put_dev4(
+    c: KvCache,
+    layer: u64,
+    pos0: u64,
+    pos1: u64,
+    pos2: u64,
+    pos3: u64,
+    both0: cuda.Buffer,
+    both1: cuda.Buffer,
+    both2: cuda.Buffer,
+    both3: cuda.Buffer,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l0 = kv_layer_at(c, 0u64, layer)?
+    let l1 = kv_layer_at(c, 1u64, layer)?
+    let l2 = kv_layer_at(c, 2u64, layer)?
+    let l3 = kv_layer_at(c, 3u64, layer)?
+    if !l0.windowed && pos0 >= l0.cap {
+        fail KvError.PastCapacity { pos: pos0, cap: l0.cap }
+    }
+    if !l1.windowed && pos1 >= l1.cap {
+        fail KvError.PastCapacity { pos: pos1, cap: l1.cap }
+    }
+    if !l2.windowed && pos2 >= l2.cap {
+        fail KvError.PastCapacity { pos: pos2, cap: l2.cap }
+    }
+    if !l3.windowed && pos3 >= l3.cap {
+        fail KvError.PastCapacity { pos: pos3, cap: l3.cap }
+    }
+    cuda.Gpu.kv_put_l4(l0.cells, l1.cells, l2.cells, l3.cells,
+        l0.scales, l1.scales, l2.scales, l3.scales,
+        both0, both1, both2, both3, pos0, pos1, pos2, pos3, l0.cap)?
+}
+
 /// The group count one pass at `span` live positions uses.
 ///
 /// The cache is built for the deepest pass it will ever serve, so its own count is the right one at
@@ -477,13 +527,196 @@ pub fn kv_attend_dev8(
     // first position's count serves all eight.
     let span = if npos0 < l.cap { npos0 } else { l.cap }
     let groups = kv_span_groups(l.groups, span)
-    cuda.Gpu.kv_attn_batch(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
+    cuda.Gpu.kv_attn_batch_m(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
         c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
         npos0, PREFILL_K, l.cap, groups, l.windowed)?
 }
 
 /// Attention over `npos` positions of one layer with the query and the answer both on the card: the weighted
 /// values, `N_HEAD` heads of `HEAD_DIM`.
+/// Attention over one layer's four lanes in one pair of launches, where four single-lane calls make
+/// eight. Lane `j` reads its own cache's cells and folds through its own partial buffer, and its
+/// span decides its group count on its own, because the split follows the live span: two lanes of
+/// one step can sit on opposite sides of a row of `kv_span_groups`.
+///
+/// Nothing inside a block moves, so lane `j`'s output is bit-identical to
+/// `kv_attend_dev(c, j, layer, q{j}, o{j}, npos{j})` -- which is what the parity tests compare, and
+/// why this is a launch-geometry change rather than a numerical one (PERFORMANCE.md 8.6). What it
+/// buys is the fill: a windowed layer at a 2048-position ring is 2 x 32 = 64 blocks of 512 threads
+/// against 170 multiprocessors that hold two blocks each, so one lane's partial pass leaves 81% of
+/// the card idle and four of them leave it idle four times, one after another on one stream.
+///
+/// The batch is chosen by the fill, not taken unconditionally: at spans where a lane's own group
+/// count already fills a wave (262144 positions, 1024 groups against the card's 170), the serial
+/// form is kept, because there the batch only round-robins four lanes over 9.4 GB of cells and
+/// measured 2.9 ms a step slower. Under the wave the batch wins everywhere it can run -- 3.31x at
+/// the ring, 2.89x at a 32768 span (s7g) -- and bit-identically either way.
+/// `kv_put_dev4` through the position table (8.55): the spans are written once a step with
+/// `kv_pos_put`, and the kernel derives its write position from the table, so the launch has
+/// nothing dynamic in it and a captured graph can replay it. The `pos` arguments still run
+/// the range checks a caller owes its cache.
+pub fn kv_put_dev4_tab(
+    c: KvCache,
+    layer: u64,
+    pos0: u64,
+    pos1: u64,
+    pos2: u64,
+    pos3: u64,
+    both0: cuda.Buffer,
+    both1: cuda.Buffer,
+    both2: cuda.Buffer,
+    both3: cuda.Buffer,
+    table: cuda.Buffer,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l0 = kv_layer_at(c, 0u64, layer)?
+    let l1 = kv_layer_at(c, 1u64, layer)?
+    let l2 = kv_layer_at(c, 2u64, layer)?
+    let l3 = kv_layer_at(c, 3u64, layer)?
+    if !l0.windowed && pos0 >= l0.cap {
+        fail KvError.PastCapacity { pos: pos0, cap: l0.cap }
+    }
+    if !l1.windowed && pos1 >= l1.cap {
+        fail KvError.PastCapacity { pos: pos1, cap: l1.cap }
+    }
+    if !l2.windowed && pos2 >= l2.cap {
+        fail KvError.PastCapacity { pos: pos2, cap: l2.cap }
+    }
+    if !l3.windowed && pos3 >= l3.cap {
+        fail KvError.PastCapacity { pos: pos3, cap: l3.cap }
+    }
+    cuda.Gpu.kv_put_l4_pos(l0.cells, l1.cells, l2.cells, l3.cells,
+        l0.scales, l1.scales, l2.scales, l3.scales,
+        both0, both1, both2, both3, table, l0.cap)?
+}
+
+/// `kv_attend_dev4` through the position table (8.55): the spans, group counts and the
+/// m4-or-l4 branch are computed here exactly as the argument form computes them, because in
+/// the regime a graph is captured for they are constants -- and the kernel reads the span
+/// itself from the table, so the replay follows the lane wherever it has moved.
+pub fn kv_attend_dev4_tab(
+    c: KvCache,
+    layer: u64,
+    q0: cuda.Buffer,
+    q1: cuda.Buffer,
+    q2: cuda.Buffer,
+    q3: cuda.Buffer,
+    o0: cuda.Buffer,
+    o1: cuda.Buffer,
+    o2: cuda.Buffer,
+    o3: cuda.Buffer,
+    npos0: u64,
+    npos1: u64,
+    npos2: u64,
+    npos3: u64,
+    table: cuda.Buffer,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l0 = kv_layer_at(c, 0u64, layer)?
+    let l1 = kv_layer_at(c, 1u64, layer)?
+    let l2 = kv_layer_at(c, 2u64, layer)?
+    let l3 = kv_layer_at(c, 3u64, layer)?
+    let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
+    let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
+    let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
+    let s3 = if npos3 < l3.cap { npos3 } else { l3.cap }
+    let g0 = kv_span_groups(l0.groups, s0)
+    let g1 = kv_span_groups(l1.groups, s1)
+    let g2 = kv_span_groups(l2.groups, s2)
+    let g3 = kv_span_groups(l3.groups, s3)
+    let wave = cuda.Gpu.kv_wave_groups()?
+    let fill = if wave > 0i64 { wave.to_u64() } else { 170u64 }
+    let widest = if g0 > g1 { g0 } else { g1 }
+    let widest = if widest > g2 { widest } else { g2 }
+    let widest = if widest > g3 { widest } else { g3 }
+    if widest >= fill {
+        let m0 = if g0 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g0 }
+        let m1 = if g1 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g1 }
+        let m2 = if g2 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g2 }
+        let m3 = if g3 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g3 }
+        cuda.Gpu.kv_attn_m4_pos(l0.cells, l1.cells, l2.cells, l3.cells,
+            l0.scales, l1.scales, l2.scales, l3.scales,
+            q0, q1, q2, q3,
+            c.lanes[0u64].scratch.part8, c.lanes[1u64].scratch.part8,
+            c.lanes[2u64].scratch.part8, c.lanes[3u64].scratch.part8,
+            o0, o1, o2, o3,
+            table, m0, m1, m2, m3, l0.cap, l0.windowed)?
+        return
+    }
+    cuda.Gpu.kv_attn_l4_pos(l0.cells, l1.cells, l2.cells, l3.cells,
+        l0.scales, l1.scales, l2.scales, l3.scales,
+        q0, q1, q2, q3,
+        c.lanes[0u64].scratch.part, c.lanes[1u64].scratch.part,
+        c.lanes[2u64].scratch.part, c.lanes[3u64].scratch.part,
+        o0, o1, o2, o3,
+        table, g0, g1, g2, g3, l0.cap, l0.windowed)?
+}
+
+pub fn kv_attend_dev4(
+    c: KvCache,
+    layer: u64,
+    q0: cuda.Buffer,
+    q1: cuda.Buffer,
+    q2: cuda.Buffer,
+    q3: cuda.Buffer,
+    o0: cuda.Buffer,
+    o1: cuda.Buffer,
+    o2: cuda.Buffer,
+    o3: cuda.Buffer,
+    npos0: u64,
+    npos1: u64,
+    npos2: u64,
+    npos3: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l0 = kv_layer_at(c, 0u64, layer)?
+    let l1 = kv_layer_at(c, 1u64, layer)?
+    let l2 = kv_layer_at(c, 2u64, layer)?
+    let l3 = kv_layer_at(c, 3u64, layer)?
+    let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
+    let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
+    let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
+    let s3 = if npos3 < l3.cap { npos3 } else { l3.cap }
+    let g0 = kv_span_groups(l0.groups, s0)
+    let g1 = kv_span_groups(l1.groups, s1)
+    let g2 = kv_span_groups(l2.groups, s2)
+    let g3 = kv_span_groups(l3.groups, s3)
+    // The wave off the card: the largest group count that still fills one wave, so a lane at or
+    // above it needs no batching to fill the machine, and under it the batch is the fill.
+    let wave = cuda.Gpu.kv_wave_groups()?
+    let fill = if wave > 0i64 { wave.to_u64() } else { 170u64 }
+    let widest = if g0 > g1 { g0 } else { g1 }
+    let widest = if widest > g2 { widest } else { g2 }
+    let widest = if widest > g3 { widest } else { g3 }
+    if widest >= fill {
+        // At or above the wave the scalar split has no batching to add, so the layer goes to
+        // the tensor cores instead: one m4 launch over all four lanes and the fold, through
+        // the part8 scratch (eight slots a group, one a warp -- exactly this table). The
+        // windowed layers never reach this branch (their spans stay under the wave), so the
+        // scalar l4 pair below keeps the rings.
+        let m0 = if g0 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g0 }
+        let m1 = if g1 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g1 }
+        let m2 = if g2 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g2 }
+        let m3 = if g3 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g3 }
+        cuda.Gpu.kv_attn_m4(l0.cells, l1.cells, l2.cells, l3.cells,
+            l0.scales, l1.scales, l2.scales, l3.scales,
+            q0, q1, q2, q3,
+            c.lanes[0u64].scratch.part8, c.lanes[1u64].scratch.part8,
+            c.lanes[2u64].scratch.part8, c.lanes[3u64].scratch.part8,
+            o0, o1, o2, o3,
+            npos0, npos1, npos2, npos3,
+            m0, m1, m2, m3,
+            l0.cap, l0.windowed)?
+        return
+    }
+    cuda.Gpu.kv_attn_l4(l0.cells, l1.cells, l2.cells, l3.cells,
+        l0.scales, l1.scales, l2.scales, l3.scales,
+        q0, q1, q2, q3,
+        c.lanes[0u64].scratch.part, c.lanes[1u64].scratch.part,
+        c.lanes[2u64].scratch.part, c.lanes[3u64].scratch.part,
+        o0, o1, o2, o3,
+        npos0, npos1, npos2, npos3,
+        g0, g1, g2, g3,
+        l0.cap, l0.windowed)?
+}
+
 pub fn kv_attend_dev(
     c: KvCache,
     lane: u64,

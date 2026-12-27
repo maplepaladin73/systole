@@ -40,6 +40,8 @@ pub enum Error {
     KernelLoadFailed { code: i32 },
     /// A kernel launch was rejected.
     KernelLaunchFailed { code: i32 },
+    /// A graph capture, instantiation or replay failed.
+    GraphCaptureFailed { code: i32 },
 }
 
 /// A live device allocation: the shim's handle and the byte size it was created with.
@@ -52,6 +54,13 @@ pub enum Error {
 pub struct Buffer {
     pub handle: u64,
     pub bytes: u64,
+}
+
+/// A captured, instantiated CUDA graph: the shim's handle for a recorded launch sequence.
+/// Copyable like `Buffer`; liveness is the shim's registry, so a stale handle is refused.
+@derive(Copy)
+pub struct Graph {
+    pub handle: i64,
 }
 
 /// What the driver reports about one device.
@@ -112,6 +121,27 @@ pub service Gpu {
     /// `dst = src * (1/sqrt(mean(src^2) + eps)) * w[woff ..]`. A zero-handle `w` is a weightless norm.
     /// `src` and `dst` may be the same buffer.
     fn res_norm(dst: Buffer, src: Buffer, w: Buffer, woff: u64, n: u64, eps: f32) fails { Error }
+    /// The four lanes' res_norm in one launch (PERFORMANCE.md 8.35): bit-identical to four
+    /// `res_norm` calls, the lane selected by the kernel's blockIdx.z.
+    fn res_norm4(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, s0: Buffer, s1: Buffer,
+        s2: Buffer, s3: Buffer, w0: Buffer, w1: Buffer, w2: Buffer, w3: Buffer, woff: u64, n: u64,
+        eps: f32) fails { Error }
+
+    /// The four-lane elementwise families (PERFORMANCE.md 8.35): `blockIdx.z` is the lane and every
+    /// lane keeps its single-lane kernel's exact mapping, so each lane's result is bit-identical
+    /// to its own call.
+    fn elem_add4(x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, y0: Buffer, y1: Buffer, y2: Buffer,
+        y3: Buffer, n: u64) fails { Error }
+    fn elem_silu4(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, g0: Buffer, g1: Buffer, g2: Buffer,
+        g3: Buffer, u0: Buffer, u1: Buffer, u2: Buffer, u3: Buffer, n: u64) fails { Error }
+    fn res_gate4(o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer, s0: Buffer, s1: Buffer, s2: Buffer,
+        s3: Buffer, goff: u64, n: u64) fails { Error }
+    fn res_copy4(dst0: Buffer, dst1: Buffer, dst2: Buffer, dst3: Buffer, doff: u64, src0: Buffer,
+        src1: Buffer, src2: Buffer, src3: Buffer, soff: u64, n: u64) fails { Error }
+    fn res_qk4(q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer, k0: Buffer, k1: Buffer, k2: Buffer,
+        k3: Buffer, src0: Buffer, src1: Buffer, src2: Buffer, src3: Buffer, koff: u64, qscale: f32,
+        cos0: Buffer, cos1: Buffer, cos2: Buffer, cos3: Buffer, sin0: Buffer, sin1: Buffer,
+        sin2: Buffer, sin3: Buffer, dim: u64, nq: u64, nk: u64, rope: bool, eps: f32) fails { Error }
 
     /// The queries and keys normed per head, in place in their own buffers: `nq` heads out of `src` from
     /// the start, then `nk` heads from element `koff`. The queries are scaled by `qscale`, the keys are
@@ -146,6 +176,42 @@ pub service Gpu {
     fn res_lora_a(h: Buffer, x: Buffer, a: Buffer, gate: Buffer, goff: u64, k: u64, rank: u64) fails { Error }
     fn res_lora_b(y: Buffer, h: Buffer, b: Buffer, rank: u64, out: u64, yoff: u64, scale: f32) fails { Error }
 
+    /// The four lanes' LoRA halves, one launch each (8.53): the a3/b3/a2/b2/a/b kernels
+    /// with the lane as blockIdx.x, bit-identical to the four separate calls. The size
+    /// checks are the shim's, once per lane.
+    fn res_lora_a3_l4(h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
+                      x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer,
+                      a0: Buffer, a1: Buffer, a2: Buffer,
+                      gate0: Buffer, gate1: Buffer, gate2: Buffer, gate3: Buffer,
+                      goff: u64, k: u64, rank: u64) fails { Error }
+
+    fn res_lora_b3_l4(y0: Buffer, y1: Buffer, y2: Buffer, y3: Buffer,
+                      h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
+                      b0: Buffer, b1: Buffer, b2: Buffer, rank: u64,
+                      out0: u64, out1: u64, out2: u64,
+                      yoff0: u64, yoff1: u64, yoff2: u64, scale: f32) fails { Error }
+
+    fn res_lora_a2_l4(h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
+                      x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer,
+                      a0: Buffer, a1: Buffer,
+                      gate0: Buffer, gate1: Buffer, gate2: Buffer, gate3: Buffer,
+                      goff: u64, k: u64, rank: u64) fails { Error }
+
+    fn res_lora_b2_l4(y00: Buffer, y01: Buffer, y10: Buffer, y11: Buffer,
+                      y20: Buffer, y21: Buffer, y30: Buffer, y31: Buffer,
+                      h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
+                      b0: Buffer, b1: Buffer, rank: u64, out: u64,
+                      yoff: u64, scale: f32) fails { Error }
+
+    fn res_lora_a_l4(h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
+                     x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer,
+                     a: Buffer, gate0: Buffer, gate1: Buffer, gate2: Buffer, gate3: Buffer,
+                     goff: u64, k: u64, rank: u64) fails { Error }
+
+    fn res_lora_b_l4(y0: Buffer, y1: Buffer, y2: Buffer, y3: Buffer,
+                     h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
+                     b: Buffer, rank: u64, out: u64, yoff: u64, scale: f32) fails { Error }
+
     /// `dst[i] = cap * tanh(src[i] * mult / cap)`.
     fn res_softcap(dst: Buffer, src: Buffer, n: u64, mult: f32, cap: f32) fails { Error }
 
@@ -172,14 +238,78 @@ pub service Gpu {
     /// four sequences, which is what makes batching lanes nearly free on a bandwidth-bound decode.
     fn gemv_nvfp4_l4(dst: Buffer, codes: Buffer, scales: Buffer, x: Buffer, rows: u64, cols: u64, ts: f32) fails { Error }
     fn gemv_nvfp4_k4m(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
+    /// The same product with four rows of codes in flight a warp: the row loop pipelined, which
+    /// is the whole of the bandwidth difference against `gemv_nvfp4_k4m`.
+    fn gemv_nvfp4_k4p(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
+    /// Eight rows in flight a warp, the deeper arm of the same pipeline.
+    fn gemv_nvfp4_k4q(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
+    /// `gemv_nvfp4_k4m`'s shape, one row in flight, with a single 64-bit code load, the exact scale
+    /// decode, and the row three ahead prefetched into L2.
+    fn gemv_nvfp4_k4t(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
+    fn gemv_nvfp4_k4s(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
+    fn gemv_nvfp4_k4r(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
+    /// Four lanes through the same tensor-core GEMM as `gemm_nvfp4_m`: one read of the codes feeds
+    /// the four decode lanes at memory speed. Same buffers and results as `gemv_nvfp4_k4r`; the
+    /// two shape knobs are accepted and ignored, because the tile geometry is the kernel's own.
+    fn gemm_nvfp4_k4(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
+    /// The four decode lanes through the tensor-tile TMA GEMM (PERFORMANCE.md 8.32): the buffers,
+    /// arguments and outputs of `gemm_nvfp4_k4`, staged on the bulk engine.
+    fn gemm_nvfp4_k4t(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
     /// Eight activations through one pass of the codes: `d{j}[r] = dequant(row r) * x{j} * ts`, the
     /// prefill mirror of `gemv_nvfp4_k4m`.
     fn gemv_nvfp4_k8m(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, d4: Buffer, d5: Buffer, d6: Buffer, d7: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, x4: Buffer, x5: Buffer, x6: Buffer, x7: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
+    /// The same product as `gemv_nvfp4_k8m`, laid out to run at two blocks a multiprocessor: the
+    /// activations are carried four positions at a time and two rows are kept in flight, which is 96
+    /// registers a thread instead of 167. Same arguments, same outputs to the bit, and it exists so
+    /// the two can be timed against each other.
+    fn gemv_nvfp4_k8v(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, d4: Buffer, d5: Buffer, d6: Buffer, d7: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, x4: Buffer, x5: Buffer, x6: Buffer, x7: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
+    /// Eight activations through one tensor-core GEMM over one read of the codes: the weight
+    /// decode happens in registers and the products run as mma.sync f16 tiles, so the read
+    /// feeds eight positions at memory speed instead of instruction-issue speed. Same buffers
+    /// and same results as `gemv_nvfp4_k8m`; the two shape knobs are accepted and ignored,
+    /// because the tile geometry is the kernel's own.
+    fn gemm_nvfp4_m(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, d4: Buffer, d5: Buffer, d6: Buffer, d7: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, x4: Buffer, x5: Buffer, x6: Buffer, x7: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
+    /// Eight positions through the tensor-tile TMA GEMM (PERFORMANCE.md 8.31): the buffers,
+    /// arguments and outputs of `gemm_nvfp4_m`, staged on the bulk engine.
+    fn gemm_nvfp4_tma(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, d4: Buffer, d5: Buffer, d6: Buffer, d7: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, x4: Buffer, x5: Buffer, x6: Buffer, x7: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
     /// Stores one position's two keys and two values as int8 cells with a scale a head and a part.
     /// `kv` holds 2 x 128 keys then 2 x 128 values; the slot written is `pos % cap`, so a windowed
     /// layer's ring wraps without the caller tracking it. Cells are `cap * 512` bytes, scales
     /// `cap * 16`.
     fn kv_put(cells: Buffer, scales: Buffer, kv: Buffer, pos: u64, cap: u64) fails { Error }
+
+    /// The four lanes KV writes as one launch (8.52): kv_put body a block a lane,
+    /// bit-identical to the four separate calls.
+    fn kv_put_l4(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                  scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                  kv0: Buffer, kv1: Buffer, kv2: Buffer, kv3: Buffer,
+                  p0: u64, p1: u64, p2: u64, p3: u64, cap: u64) fails { Error }
+    /// Writes the four lanes' positions into a device table, 32 bytes of int64, ordered on the
+    /// shim's stream ahead of the launches (and replays) that read it.
+    fn kv_pos_put(table: Buffer, p0: u64, p1: u64, p2: u64, p3: u64) fails { Error }
+    /// `kv_put_l4` with the four positions read from the device table.
+    fn kv_put_l4_pos(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                     scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                     kv0: Buffer, kv1: Buffer, kv2: Buffer, kv3: Buffer,
+                     table: Buffer, cap: u64) fails { Error }
+    /// `kv_attn_l4` with the four spans' positions read from the device table.
+    fn kv_attn_l4_pos(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                      scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                      q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                      part0: Buffer, part1: Buffer, part2: Buffer, part3: Buffer,
+                      o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                      table: Buffer,
+                      groups0: u64, groups1: u64, groups2: u64, groups3: u64,
+                      cap: u64, windowed: bool) fails { Error }
+    /// `kv_attn_m4` with the four spans' positions read from the device table.
+    fn kv_attn_m4_pos(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                      scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                      q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                      part0: Buffer, part1: Buffer, part2: Buffer, part3: Buffer,
+                      o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                      table: Buffer,
+                      groups0: u64, groups1: u64, groups2: u64, groups3: u64,
+                      cap: u64, windowed: bool) fails { Error }
     /// Attention over `npos` positions of one layer's cache: `q` is 32 heads of 128 values in, `out`
     /// the same shape out, and `part` the scratch the position groups fold through, `32 * groups * 130`
     /// floats. A windowed layer reads only the newest `cap` positions of its ring.
@@ -190,6 +320,37 @@ pub service Gpu {
     /// `8 * 32 * groups * 130` floats. Eight launches become one, and the eight positions' blocks
     /// are one grid so they are dispatched together.
     fn kv_attn_batch(cells: Buffer, scales: Buffer, q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer, q4: Buffer, q5: Buffer, q6: Buffer, q7: Buffer, part: Buffer, o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer, o4: Buffer, o5: Buffer, o6: Buffer, o7: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool) fails { Error }
+    /// The fused single-walk attention over the same eight positions: one walk loads a position's key
+    /// and value once and rescales the running sums online. Same buffers, same partial layout, same fold.
+    fn kv_attn_batch_f(cells: Buffer, scales: Buffer, q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer, q4: Buffer, q5: Buffer, q6: Buffer, q7: Buffer, part: Buffer, o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer, o4: Buffer, o5: Buffer, o6: Buffer, o7: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool) fails { Error }
+    /// The tensor-core spelling of the same call: one block a position group, the batch in M.
+    fn kv_attn_batch_m(cells: Buffer, scales: Buffer, q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer, q4: Buffer, q5: Buffer, q6: Buffer, q7: Buffer, part: Buffer, o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer, o4: Buffer, o5: Buffer, o6: Buffer, o7: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool) fails { Error }
+    /// One layer of four lanes in two launches, the partial and the fold, where four single-lane
+    /// calls make eight. `cells{j}`, `scales{j}`, `q{j}`, `part{j}` and `o{j}` are lane `j`'s, and
+    /// `npos{j}`/`groups{j}` are lane `j`'s own span and group count -- the split follows the live
+    /// span, so two lanes of one step can need different counts. `cap` and `windowed` are the
+    /// layer's, shared: the four lanes are the same layer of four caches. Bit-identical to the four
+    /// single-lane calls, because nothing inside a block moves.
+    fn kv_attn_l4(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                  scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                  q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                  part0: Buffer, part1: Buffer, part2: Buffer, part3: Buffer,
+                  o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                  npos0: u64, npos1: u64, npos2: u64, npos3: u64,
+                  groups0: u64, groups1: u64, groups2: u64, groups3: u64,
+                  cap: u64, windowed: bool) fails { Error }
+
+    /// The tensor-core four-lane decode attention: one launch over the layer instead of two,
+    /// the Q.K and P.V dots in mma.sync. `part{j}` is eight slots a group (one a warp), so a
+    /// `part8`-shaped buffer, eight times the `part` the scalar pair needs.
+    fn kv_attn_m4(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                  scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                  q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                  part0: Buffer, part1: Buffer, part2: Buffer, part3: Buffer,
+                  o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                  npos0: u64, npos1: u64, npos2: u64, npos3: u64,
+                  groups0: u64, groups1: u64, groups2: u64, groups3: u64,
+                  cap: u64, windowed: bool) fails { Error }
     /// Reads `bytes` of `src` once, discarding the result. Exists so a bandwidth number can be
     /// compared against what the card streams with no arithmetic at all.
     fn read_bench(dst: Buffer, src: Buffer, bytes: u64) fails { Error }
@@ -214,10 +375,51 @@ pub service Gpu {
     /// One block is launched per (group, KV head); the value comes from the driver's SM count and
     /// the kernel's own occupancy, so it is a property of the card and not a hardware constant here.
     fn kv_wave_groups() -> i64 fails { Error }
+
+    /// Kernel launches since the last read. Reading resets the counter.
+    fn launch_count() -> u64 fails { Error }
+
+    /// Host nanoseconds spent submitting kernels since the last read, when BI_LAUNCH_TIME=1
+    /// is set for the process. Reading resets the counter.
+    fn launch_ns() -> u64 fails { Error }
+
+    /// The loop adapter's cross-pass mixer on the card: one block a lane, the whole
+    /// mixer arithmetic fused, `r{j}` updated in place and `m{j}` the lane's `mprev`
+    /// snapshot. The device twin of `loop_mixer` in `glimmer_loop.blood` (8.51).
+    fn loop_mixer_l4(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
+                     m0: Buffer, m1: Buffer, m2: Buffer, m3: Buffer,
+                     norm: Buffer, mix_a: Buffer, mix_b: Buffer,
+                     gamma: Buffer, gamma_p: Buffer, gamma_r: Buffer,
+                     dkap: Buffer, dkap_p: Buffer, dkap_r: Buffer,
+                     h: u64, rank: u64, amp: f32, eps: f32) fails { Error }
+
+    /// The workspace entry on the card: `r{j}` holds the anchor on entry and the entered
+    /// residual on return, `a{j}` is the anchor snapshot, `m{j}` the `mprev` snapshot.
+    /// The device twin of `loop_entry` (8.51).
+    fn loop_entry_l4(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
+                     a0: Buffer, a1: Buffer, a2: Buffer, a3: Buffer,
+                     m0: Buffer, m1: Buffer, m2: Buffer, m3: Buffer,
+                     norm_s: Buffer, norm_a: Buffer, entry_a: Buffer, entry_b: Buffer,
+                     gs_b: Buffer, gs_p: Buffer, gs_r: Buffer,
+                     gm_b: Buffer, gm_p: Buffer, gm_r: Buffer,
+                     h: u64, rank: u64, amp: f32, eps: f32) fails { Error }
+
+    /// A device-to-device copy on the kernel stream: the snapshots the entry and the
+    /// mixers read, taken without a host round trip.
+    fn copy(dst: Buffer, src: Buffer, bytes: u64) fails { Error }
     /// Whether the architecture the kernel was compiled for matches the device it is running on.
     fn arch_targets_device() -> bool fails { Error }
     /// Blocks until the device queue is drained.
     fn sync() fails { Error }
+    /// Begins CUDA stream capture on the shim's stream: the launches that follow are recorded,
+    /// not executed, until `graph_end`.
+    fn graph_begin() fails { Error }
+    /// Ends capture and instantiates the recorded graph; returns its handle.
+    fn graph_end() -> Graph fails { Error }
+    /// Replays a captured graph on the shim's stream, ordered with the launches around it.
+    fn graph_replay(graph: Graph) fails { Error }
+    /// Destroys a captured graph; a handle that is not live is refused.
+    fn graph_release(graph: Graph) fails { Error }
     /// Destroys this layer's cuBLAS handle and stream; returns their status.
     fn shutdown() -> i32
 }
@@ -365,6 +567,37 @@ pub layer Live: Gpu needs { Sys } {
         fail_for(rc, Error.SyncFailed { code: rc })?
     }
 
+    fn graph_begin() fails { Error } {
+        let rc = Sys.bi_graph_begin()
+        if rc != 0i32 {
+            fail Error.GraphCaptureFailed { code: rc }
+        }
+    }
+
+    fn graph_end() -> Graph fails { Error } {
+        let h = Sys.bi_graph_end()
+        if h < 0i64 {
+            fail Error.GraphCaptureFailed { code: h.to_i32() }
+        }
+        Graph { handle: h }
+    }
+
+    fn graph_replay(graph: Graph) fails { Error } {
+        let rc = Sys.bi_graph_replay(graph.handle)
+        if rc == SHIM_UNKNOWN_HANDLE {
+            fail Error.UnknownHandle { code: rc }
+        }
+        fail_for(rc, Error.GraphCaptureFailed { code: rc })?
+    }
+
+    fn graph_release(graph: Graph) fails { Error } {
+        let rc = Sys.bi_graph_release(graph.handle)
+        if rc == SHIM_UNKNOWN_HANDLE {
+            fail Error.UnknownHandle { code: rc }
+        }
+        fail_for(rc, Error.GraphCaptureFailed { code: rc })?
+    }
+
     /// Returns 0 on success, or `-7` while any buffer is still live (the shim will not orphan it).
     fn upload_bytes(buffer: Buffer, src: [u8]) fails { Error } {
         let actual = src.len()
@@ -495,6 +728,125 @@ pub layer Live: Gpu needs { Sys } {
         fail_for(rc, Error.CopyFailed { code: rc })?
     }
 
+    fn elem_add4(x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, y0: Buffer, y1: Buffer, y2: Buffer,
+        y3: Buffer, n: u64) fails { Error } {
+        if x0.bytes < n * 4u64 || x1.bytes < n * 4u64 || x2.bytes < n * 4u64 || x3.bytes < n * 4u64
+            || y0.bytes < n * 4u64 || y1.bytes < n * 4u64 || y2.bytes < n * 4u64
+            || y3.bytes < n * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4u64, actual: x0.bytes }
+        }
+        let rc = Sys.bi_elem_add4(x0.handle.to_i64(), x1.handle.to_i64(), x2.handle.to_i64(),
+            x3.handle.to_i64(), y0.handle.to_i64(), y1.handle.to_i64(), y2.handle.to_i64(),
+            y3.handle.to_i64(), n.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+    fn elem_silu4(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, g0: Buffer, g1: Buffer, g2: Buffer,
+        g3: Buffer, u0: Buffer, u1: Buffer, u2: Buffer, u3: Buffer, n: u64) fails { Error } {
+        if d0.bytes < n * 4u64 || d1.bytes < n * 4u64 || d2.bytes < n * 4u64 || d3.bytes < n * 4u64
+            || g0.bytes < n * 4u64 || g1.bytes < n * 4u64 || g2.bytes < n * 4u64
+            || g3.bytes < n * 4u64 || u0.bytes < n * 4u64 || u1.bytes < n * 4u64
+            || u2.bytes < n * 4u64 || u3.bytes < n * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4u64, actual: d0.bytes }
+        }
+        let rc = Sys.bi_elem_silu4(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), g0.handle.to_i64(), g1.handle.to_i64(), g2.handle.to_i64(),
+            g3.handle.to_i64(), u0.handle.to_i64(), u1.handle.to_i64(), u2.handle.to_i64(),
+            u3.handle.to_i64(), n.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+    fn res_gate4(o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer, s0: Buffer, s1: Buffer, s2: Buffer,
+        s3: Buffer, goff: u64, n: u64) fails { Error } {
+        if o0.bytes < n * 4u64 || o1.bytes < n * 4u64 || o2.bytes < n * 4u64 || o3.bytes < n * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4u64, actual: o0.bytes }
+        }
+        if s0.bytes < (goff + n) * 4u64 || s1.bytes < (goff + n) * 4u64
+            || s2.bytes < (goff + n) * 4u64 || s3.bytes < (goff + n) * 4u64 {
+            fail Error.SizeMismatch { expected: (goff + n) * 4u64, actual: s0.bytes }
+        }
+        let rc = Sys.bi_res_gate4(o0.handle.to_i64(), o1.handle.to_i64(), o2.handle.to_i64(),
+            o3.handle.to_i64(), s0.handle.to_i64(), s1.handle.to_i64(), s2.handle.to_i64(),
+            s3.handle.to_i64(), goff.to_i64(), n.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+    fn res_copy4(dst0: Buffer, dst1: Buffer, dst2: Buffer, dst3: Buffer, doff: u64, src0: Buffer,
+        src1: Buffer, src2: Buffer, src3: Buffer, soff: u64, n: u64) fails { Error } {
+        if dst0.bytes < (doff + n) * 4u64 || dst1.bytes < (doff + n) * 4u64
+            || dst2.bytes < (doff + n) * 4u64 || dst3.bytes < (doff + n) * 4u64 {
+            fail Error.SizeMismatch { expected: (doff + n) * 4u64, actual: dst0.bytes }
+        }
+        if src0.bytes < (soff + n) * 4u64 || src1.bytes < (soff + n) * 4u64
+            || src2.bytes < (soff + n) * 4u64 || src3.bytes < (soff + n) * 4u64 {
+            fail Error.SizeMismatch { expected: (soff + n) * 4u64, actual: src0.bytes }
+        }
+        let rc = Sys.bi_res_copy4(dst0.handle.to_i64(), dst1.handle.to_i64(), dst2.handle.to_i64(),
+            dst3.handle.to_i64(), doff.to_i64(), src0.handle.to_i64(), src1.handle.to_i64(),
+            src2.handle.to_i64(), src3.handle.to_i64(), soff.to_i64(), n.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+    fn res_qk4(q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer, k0: Buffer, k1: Buffer, k2: Buffer,
+        k3: Buffer, src0: Buffer, src1: Buffer, src2: Buffer, src3: Buffer, koff: u64, qscale: f32,
+        cos0: Buffer, cos1: Buffer, cos2: Buffer, cos3: Buffer, sin0: Buffer, sin1: Buffer,
+        sin2: Buffer, sin3: Buffer, dim: u64, nq: u64, nk: u64, rope: bool, eps: f32) fails { Error } {
+        if dim % 2u64 != 0u64 || nq == 0u64 {
+            fail Error.SizeMismatch { expected: dim, actual: nq }
+        }
+        if q0.bytes < nq * dim * 4u64 || q1.bytes < nq * dim * 4u64 || q2.bytes < nq * dim * 4u64
+            || q3.bytes < nq * dim * 4u64 {
+            fail Error.SizeMismatch { expected: nq * dim * 4u64, actual: q0.bytes }
+        }
+        if k0.bytes < nk * dim * 4u64 || k1.bytes < nk * dim * 4u64 || k2.bytes < nk * dim * 4u64
+            || k3.bytes < nk * dim * 4u64 {
+            fail Error.SizeMismatch { expected: nk * dim * 4u64, actual: k0.bytes }
+        }
+        if src0.bytes < (koff + nk * dim) * 4u64 || src1.bytes < (koff + nk * dim) * 4u64
+            || src2.bytes < (koff + nk * dim) * 4u64 || src3.bytes < (koff + nk * dim) * 4u64 {
+            fail Error.SizeMismatch { expected: (koff + nk * dim) * 4u64, actual: src0.bytes }
+        }
+        if cos0.bytes < dim * 2u64 || cos1.bytes < dim * 2u64 || cos2.bytes < dim * 2u64
+            || cos3.bytes < dim * 2u64 || sin0.bytes < dim * 2u64 || sin1.bytes < dim * 2u64
+            || sin2.bytes < dim * 2u64 || sin3.bytes < dim * 2u64 {
+            fail Error.SizeMismatch { expected: dim * 2u64, actual: cos0.bytes }
+        }
+        let r = if rope { 1i64 } else { 0i64 }
+        let rc = Sys.bi_res_qk4(q0.handle.to_i64(), q1.handle.to_i64(), q2.handle.to_i64(),
+            q3.handle.to_i64(), k0.handle.to_i64(), k1.handle.to_i64(), k2.handle.to_i64(),
+            k3.handle.to_i64(), src0.handle.to_i64(), src1.handle.to_i64(), src2.handle.to_i64(),
+            src3.handle.to_i64(), koff.to_i64(), qscale.to_bits().to_i64(), cos0.handle.to_i64(),
+            cos1.handle.to_i64(), cos2.handle.to_i64(), cos3.handle.to_i64(), sin0.handle.to_i64(),
+            sin1.handle.to_i64(), sin2.handle.to_i64(), sin3.handle.to_i64(), dim.to_i64(),
+            nq.to_i64(), nk.to_i64(), r, eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
     fn res_qk(q: Buffer, k: Buffer, src: Buffer, koff: u64, qscale: f32, cos: Buffer, sin: Buffer,
               dim: u64, nq: u64, nk: u64, rope: bool, eps: f32) fails { Error } {
         if dim % 2u64 != 0u64 || nq == 0u64 {
@@ -719,6 +1071,104 @@ pub layer Live: Gpu needs { Sys } {
         fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
 
+    fn res_lora_a3_l4(h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
+                      x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer,
+                      a0: Buffer, a1: Buffer, a2: Buffer,
+                      gate0: Buffer, gate1: Buffer, gate2: Buffer, gate3: Buffer,
+                      goff: u64, k: u64, rank: u64) fails { Error } {
+        let rc = Sys.bi_res_lora_a3_l4(
+            h0.handle.to_i64(), h1.handle.to_i64(), h2.handle.to_i64(), h3.handle.to_i64(),
+            x0.handle.to_i64(), x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(),
+            a0.handle.to_i64(), a1.handle.to_i64(), a2.handle.to_i64(),
+            gate0.handle.to_i64(), gate1.handle.to_i64(), gate2.handle.to_i64(), gate3.handle.to_i64(),
+            goff.to_i64(), k.to_i64(), rank.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn res_lora_b3_l4(y0: Buffer, y1: Buffer, y2: Buffer, y3: Buffer,
+                      h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
+                      b0: Buffer, b1: Buffer, b2: Buffer, rank: u64,
+                      out0: u64, out1: u64, out2: u64,
+                      yoff0: u64, yoff1: u64, yoff2: u64, scale: f32) fails { Error } {
+        let rc = Sys.bi_res_lora_b3_l4(
+            y0.handle.to_i64(), y1.handle.to_i64(), y2.handle.to_i64(), y3.handle.to_i64(),
+            h0.handle.to_i64(), h1.handle.to_i64(), h2.handle.to_i64(), h3.handle.to_i64(),
+            b0.handle.to_i64(), b1.handle.to_i64(), b2.handle.to_i64(), rank.to_i64(),
+            out0.to_i64(), out1.to_i64(), out2.to_i64(),
+            yoff0.to_i64(), yoff1.to_i64(), yoff2.to_i64(), scale.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn res_lora_a2_l4(h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
+                      x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer,
+                      a0: Buffer, a1: Buffer,
+                      gate0: Buffer, gate1: Buffer, gate2: Buffer, gate3: Buffer,
+                      goff: u64, k: u64, rank: u64) fails { Error } {
+        let rc = Sys.bi_res_lora_a2_l4(
+            h0.handle.to_i64(), h1.handle.to_i64(), h2.handle.to_i64(), h3.handle.to_i64(),
+            x0.handle.to_i64(), x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(),
+            a0.handle.to_i64(), a1.handle.to_i64(),
+            gate0.handle.to_i64(), gate1.handle.to_i64(), gate2.handle.to_i64(), gate3.handle.to_i64(),
+            goff.to_i64(), k.to_i64(), rank.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn res_lora_b2_l4(y00: Buffer, y01: Buffer, y10: Buffer, y11: Buffer,
+                      y20: Buffer, y21: Buffer, y30: Buffer, y31: Buffer,
+                      h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
+                      b0: Buffer, b1: Buffer, rank: u64, out: u64,
+                      yoff: u64, scale: f32) fails { Error } {
+        let rc = Sys.bi_res_lora_b2_l4(
+            y00.handle.to_i64(), y01.handle.to_i64(), y10.handle.to_i64(), y11.handle.to_i64(),
+            y20.handle.to_i64(), y21.handle.to_i64(), y30.handle.to_i64(), y31.handle.to_i64(),
+            h0.handle.to_i64(), h1.handle.to_i64(), h2.handle.to_i64(), h3.handle.to_i64(),
+            b0.handle.to_i64(), b1.handle.to_i64(), rank.to_i64(), out.to_i64(),
+            yoff.to_i64(), scale.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn res_lora_a_l4(h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
+                     x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer,
+                     a: Buffer, gate0: Buffer, gate1: Buffer, gate2: Buffer, gate3: Buffer,
+                     goff: u64, k: u64, rank: u64) fails { Error } {
+        let rc = Sys.bi_res_lora_a_l4(
+            h0.handle.to_i64(), h1.handle.to_i64(), h2.handle.to_i64(), h3.handle.to_i64(),
+            x0.handle.to_i64(), x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(),
+            a.handle.to_i64(),
+            gate0.handle.to_i64(), gate1.handle.to_i64(), gate2.handle.to_i64(), gate3.handle.to_i64(),
+            goff.to_i64(), k.to_i64(), rank.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn res_lora_b_l4(y0: Buffer, y1: Buffer, y2: Buffer, y3: Buffer,
+                     h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
+                     b: Buffer, rank: u64, out: u64, yoff: u64, scale: f32) fails { Error } {
+        let rc = Sys.bi_res_lora_b_l4(
+            y0.handle.to_i64(), y1.handle.to_i64(), y2.handle.to_i64(), y3.handle.to_i64(),
+            h0.handle.to_i64(), h1.handle.to_i64(), h2.handle.to_i64(), h3.handle.to_i64(),
+            b.handle.to_i64(), rank.to_i64(), out.to_i64(), yoff.to_i64(),
+            scale.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
     fn res_softcap(dst: Buffer, src: Buffer, n: u64, mult: f32, cap: f32) fails { Error } {
         if dst.bytes < n * 4u64 {
             fail Error.SizeMismatch { expected: n * 4u64, actual: dst.bytes }
@@ -760,6 +1210,42 @@ pub layer Live: Gpu needs { Sys } {
         fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
 
+    /// The four lanes' res_norm in one launch (PERFORMANCE.md 8.35): bit-identical to four
+    /// `res_norm` calls, the lane selected by the kernel's blockIdx.z.
+    fn res_norm4(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, s0: Buffer, s1: Buffer,
+        s2: Buffer, s3: Buffer, w0: Buffer, w1: Buffer, w2: Buffer, w3: Buffer, woff: u64, n: u64,
+        eps: f32) fails { Error } {
+        if d0.bytes < n * 4u64 || d1.bytes < n * 4u64 || d2.bytes < n * 4u64 || d3.bytes < n * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4u64, actual: d0.bytes }
+        }
+        if s0.bytes < n * 4u64 || s1.bytes < n * 4u64 || s2.bytes < n * 4u64 || s3.bytes < n * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4u64, actual: s0.bytes }
+        }
+        if w0.handle.to_i64() != 0i64 && w0.bytes < (woff + n) * 4u64 {
+            fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w0.bytes }
+        }
+        if w1.handle.to_i64() != 0i64 && w1.bytes < (woff + n) * 4u64 {
+            fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w1.bytes }
+        }
+        if w2.handle.to_i64() != 0i64 && w2.bytes < (woff + n) * 4u64 {
+            fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w2.bytes }
+        }
+        if w3.handle.to_i64() != 0i64 && w3.bytes < (woff + n) * 4u64 {
+            fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w3.bytes }
+        }
+        let rc = Sys.bi_res_norm4(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), s0.handle.to_i64(), s1.handle.to_i64(), s2.handle.to_i64(),
+            s3.handle.to_i64(), w0.handle.to_i64(), w1.handle.to_i64(), w2.handle.to_i64(),
+            w3.handle.to_i64(), woff.to_i64(), n.to_i64(), eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
     /// Four lanes through one pass of the codes: `d{j}[r] = dequant(row r) * x{j} * ts`.
     fn gemv_nvfp4_k4m(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error } {
         if cols % 16u64 != 0u64 {
@@ -782,6 +1268,285 @@ pub layer Live: Gpu needs { Sys } {
         let rc = Sys.bi_gemv_nvfp4_k4m(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
             d3.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(), x0.handle.to_i64(),
             x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), rows.to_i64(), cols.to_i64(),
+            ts.to_bits().to_i64(), rows_per.to_i64(), warps.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn gemv_nvfp4_k4p(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error } {
+        if cols % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 16u64 }
+        }
+        let codes_need = rows * (cols / 2u64)
+        if codes_need > codes.bytes {
+            fail Error.SizeMismatch { expected: codes_need, actual: codes.bytes }
+        }
+        let scales_need = rows * (cols / 16u64)
+        if scales_need > scales.bytes {
+            fail Error.SizeMismatch { expected: scales_need, actual: scales.bytes }
+        }
+        if cols * 4u64 > x0.bytes || cols * 4u64 > x1.bytes || cols * 4u64 > x2.bytes || cols * 4u64 > x3.bytes {
+            fail Error.SizeMismatch { expected: cols * 4u64, actual: x0.bytes }
+        }
+        if rows * 4u64 > d0.bytes || rows * 4u64 > d1.bytes || rows * 4u64 > d2.bytes || rows * 4u64 > d3.bytes {
+            fail Error.SizeMismatch { expected: rows * 4u64, actual: d0.bytes }
+        }
+        let rc = Sys.bi_gemv_nvfp4_k4p(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(), x0.handle.to_i64(),
+            x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), rows.to_i64(), cols.to_i64(),
+            ts.to_bits().to_i64(), rows_per.to_i64(), warps.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn gemv_nvfp4_k4q(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error } {
+        if cols % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 16u64 }
+        }
+        let codes_need = rows * (cols / 2u64)
+        if codes_need > codes.bytes {
+            fail Error.SizeMismatch { expected: codes_need, actual: codes.bytes }
+        }
+        let scales_need = rows * (cols / 16u64)
+        if scales_need > scales.bytes {
+            fail Error.SizeMismatch { expected: scales_need, actual: scales.bytes }
+        }
+        if cols * 4u64 > x0.bytes || cols * 4u64 > x1.bytes || cols * 4u64 > x2.bytes || cols * 4u64 > x3.bytes {
+            fail Error.SizeMismatch { expected: cols * 4u64, actual: x0.bytes }
+        }
+        if rows * 4u64 > d0.bytes || rows * 4u64 > d1.bytes || rows * 4u64 > d2.bytes || rows * 4u64 > d3.bytes {
+            fail Error.SizeMismatch { expected: rows * 4u64, actual: d0.bytes }
+        }
+        let rc = Sys.bi_gemv_nvfp4_k4q(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(), x0.handle.to_i64(),
+            x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), rows.to_i64(), cols.to_i64(),
+            ts.to_bits().to_i64(), rows_per.to_i64(), warps.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn gemv_nvfp4_k4t(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error } {
+        if cols % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 16u64 }
+        }
+        let codes_need = rows * (cols / 2u64)
+        if codes_need > codes.bytes {
+            fail Error.SizeMismatch { expected: codes_need, actual: codes.bytes }
+        }
+        let scales_need = rows * (cols / 16u64)
+        if scales_need > scales.bytes {
+            fail Error.SizeMismatch { expected: scales_need, actual: scales.bytes }
+        }
+        if cols * 4u64 > x0.bytes || cols * 4u64 > x1.bytes || cols * 4u64 > x2.bytes || cols * 4u64 > x3.bytes {
+            fail Error.SizeMismatch { expected: cols * 4u64, actual: x0.bytes }
+        }
+        if rows * 4u64 > d0.bytes || rows * 4u64 > d1.bytes || rows * 4u64 > d2.bytes || rows * 4u64 > d3.bytes {
+            fail Error.SizeMismatch { expected: rows * 4u64, actual: d0.bytes }
+        }
+        let rc = Sys.bi_gemv_nvfp4_k4t(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(), x0.handle.to_i64(),
+            x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), rows.to_i64(), cols.to_i64(),
+            ts.to_bits().to_i64(), rows_per.to_i64(), warps.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn gemv_nvfp4_k4s(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error } {
+        if cols % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 16u64 }
+        }
+        let codes_need = rows * (cols / 2u64)
+        if codes_need > codes.bytes {
+            fail Error.SizeMismatch { expected: codes_need, actual: codes.bytes }
+        }
+        let scales_need = rows * (cols / 16u64)
+        if scales_need > scales.bytes {
+            fail Error.SizeMismatch { expected: scales_need, actual: scales.bytes }
+        }
+        if cols * 4u64 > x0.bytes || cols * 4u64 > x1.bytes || cols * 4u64 > x2.bytes || cols * 4u64 > x3.bytes {
+            fail Error.SizeMismatch { expected: cols * 4u64, actual: x0.bytes }
+        }
+        if rows * 4u64 > d0.bytes || rows * 4u64 > d1.bytes || rows * 4u64 > d2.bytes || rows * 4u64 > d3.bytes {
+            fail Error.SizeMismatch { expected: rows * 4u64, actual: d0.bytes }
+        }
+        let rc = Sys.bi_gemv_nvfp4_k4s(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(), x0.handle.to_i64(),
+            x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), rows.to_i64(), cols.to_i64(),
+            ts.to_bits().to_i64(), rows_per.to_i64(), warps.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn gemv_nvfp4_k4r(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error } {
+        if cols % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 16u64 }
+        }
+        let codes_need = rows * (cols / 2u64)
+        if codes_need > codes.bytes {
+            fail Error.SizeMismatch { expected: codes_need, actual: codes.bytes }
+        }
+        let scales_need = rows * (cols / 16u64)
+        if scales_need > scales.bytes {
+            fail Error.SizeMismatch { expected: scales_need, actual: scales.bytes }
+        }
+        if cols * 4u64 > x0.bytes || cols * 4u64 > x1.bytes || cols * 4u64 > x2.bytes || cols * 4u64 > x3.bytes {
+            fail Error.SizeMismatch { expected: cols * 4u64, actual: x0.bytes }
+        }
+        if rows * 4u64 > d0.bytes || rows * 4u64 > d1.bytes || rows * 4u64 > d2.bytes || rows * 4u64 > d3.bytes {
+            fail Error.SizeMismatch { expected: rows * 4u64, actual: d0.bytes }
+        }
+        let rc = Sys.bi_gemv_nvfp4_k4r(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(), x0.handle.to_i64(),
+            x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), rows.to_i64(), cols.to_i64(),
+            ts.to_bits().to_i64(), rows_per.to_i64(), warps.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// Four lanes through the same tensor-core GEMM as `gemm_nvfp4_m`: one read of the codes feeds
+    /// the four decode lanes at memory speed, where the scalar per-thread loop was issue-bound.
+    /// Same buffers and results as `gemv_nvfp4_k4r`; the shape knobs are accepted and ignored.
+    fn gemm_nvfp4_k4(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error } {
+        if cols % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 16u64 }
+        }
+        let codes_need = rows * (cols / 2u64)
+        if codes_need > codes.bytes {
+            fail Error.SizeMismatch { expected: codes_need, actual: codes.bytes }
+        }
+        let scales_need = rows * (cols / 16u64)
+        if scales_need > scales.bytes {
+            fail Error.SizeMismatch { expected: scales_need, actual: scales.bytes }
+        }
+        if cols * 4u64 > x0.bytes || cols * 4u64 > x1.bytes || cols * 4u64 > x2.bytes
+            || cols * 4u64 > x3.bytes {
+            fail Error.SizeMismatch { expected: cols * 4u64, actual: x0.bytes }
+        }
+        if rows * 4u64 > d0.bytes || rows * 4u64 > d1.bytes || rows * 4u64 > d2.bytes
+            || rows * 4u64 > d3.bytes {
+            fail Error.SizeMismatch { expected: rows * 4u64, actual: d0.bytes }
+        }
+        let rc = Sys.bi_gemm_nvfp4_k4(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(), x0.handle.to_i64(),
+            x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), rows.to_i64(), cols.to_i64(),
+            ts.to_bits().to_i64(), rows_per.to_i64(), warps.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// The four decode lanes through the tensor-tile TMA GEMM (PERFORMANCE.md 8.32): the buffers,
+    /// arguments and outputs of `gemm_nvfp4_k4`, staged on the bulk engine.
+    fn gemm_nvfp4_k4t(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error } {
+        if cols % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 16u64 }
+        }
+        let codes_need = rows * (cols / 2u64)
+        if codes_need > codes.bytes {
+            fail Error.SizeMismatch { expected: codes_need, actual: codes.bytes }
+        }
+        let scales_need = rows * (cols / 16u64)
+        if scales_need > scales.bytes {
+            fail Error.SizeMismatch { expected: scales_need, actual: scales.bytes }
+        }
+        if cols * 4u64 > x0.bytes || cols * 4u64 > x1.bytes || cols * 4u64 > x2.bytes
+            || cols * 4u64 > x3.bytes {
+            fail Error.SizeMismatch { expected: cols * 4u64, actual: x0.bytes }
+        }
+        if rows * 4u64 > d0.bytes || rows * 4u64 > d1.bytes || rows * 4u64 > d2.bytes
+            || rows * 4u64 > d3.bytes {
+            fail Error.SizeMismatch { expected: rows * 4u64, actual: d0.bytes }
+        }
+        let rc = Sys.bi_gemm_nvfp4_k4t(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(), x0.handle.to_i64(),
+            x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), rows.to_i64(), cols.to_i64(),
+            ts.to_bits().to_i64(), rows_per.to_i64(), warps.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// Eight activations through one tensor-core GEMM over one read of the codes: the products
+    /// run as mma.sync f16 tiles with the weight decode in registers, memory-bound where the
+    /// scalar per-thread loops are issue-bound. Same buffers and outputs as `gemv_nvfp4_k8m`;
+    /// the shape knobs are accepted and ignored because the tile geometry is the kernel's own.
+    fn gemm_nvfp4_m(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, d4: Buffer, d5: Buffer, d6: Buffer, d7: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, x4: Buffer, x5: Buffer, x6: Buffer, x7: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error } {
+        if cols % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 16u64 }
+        }
+        let codes_need = rows * (cols / 2u64)
+        if codes_need > codes.bytes {
+            fail Error.SizeMismatch { expected: codes_need, actual: codes.bytes }
+        }
+        let scales_need = rows * (cols / 16u64)
+        if scales_need > scales.bytes {
+            fail Error.SizeMismatch { expected: scales_need, actual: scales.bytes }
+        }
+        if cols * 4u64 > x0.bytes || cols * 4u64 > x1.bytes || cols * 4u64 > x2.bytes
+            || cols * 4u64 > x3.bytes || cols * 4u64 > x4.bytes || cols * 4u64 > x5.bytes
+            || cols * 4u64 > x6.bytes || cols * 4u64 > x7.bytes {
+            fail Error.SizeMismatch { expected: cols * 4u64, actual: x0.bytes }
+        }
+        if rows * 4u64 > d0.bytes || rows * 4u64 > d1.bytes || rows * 4u64 > d2.bytes
+            || rows * 4u64 > d3.bytes || rows * 4u64 > d4.bytes || rows * 4u64 > d5.bytes
+            || rows * 4u64 > d6.bytes || rows * 4u64 > d7.bytes {
+            fail Error.SizeMismatch { expected: rows * 4u64, actual: d0.bytes }
+        }
+        let rc = Sys.bi_gemm_nvfp4_m(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), d4.handle.to_i64(), d5.handle.to_i64(), d6.handle.to_i64(),
+            d7.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(), x0.handle.to_i64(),
+            x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), x4.handle.to_i64(),
+            x5.handle.to_i64(), x6.handle.to_i64(), x7.handle.to_i64(), rows.to_i64(), cols.to_i64(),
+            ts.to_bits().to_i64(), rows_per.to_i64(), warps.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// Eight positions through the tensor-tile TMA GEMM (PERFORMANCE.md 8.31): the buffers,
+    /// arguments and outputs of `gemm_nvfp4_m`, staged on the bulk engine.
+    fn gemm_nvfp4_tma(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, d4: Buffer, d5: Buffer, d6: Buffer, d7: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, x4: Buffer, x5: Buffer, x6: Buffer, x7: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error } {
+        if cols % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 16u64 }
+        }
+        let codes_need = rows * (cols / 2u64)
+        if codes_need > codes.bytes {
+            fail Error.SizeMismatch { expected: codes_need, actual: codes.bytes }
+        }
+        let scales_need = rows * (cols / 16u64)
+        if scales_need > scales.bytes {
+            fail Error.SizeMismatch { expected: scales_need, actual: scales.bytes }
+        }
+        if cols * 4u64 > x0.bytes || cols * 4u64 > x1.bytes || cols * 4u64 > x2.bytes
+            || cols * 4u64 > x3.bytes || cols * 4u64 > x4.bytes || cols * 4u64 > x5.bytes
+            || cols * 4u64 > x6.bytes || cols * 4u64 > x7.bytes {
+            fail Error.SizeMismatch { expected: cols * 4u64, actual: x0.bytes }
+        }
+        if rows * 4u64 > d0.bytes || rows * 4u64 > d1.bytes || rows * 4u64 > d2.bytes
+            || rows * 4u64 > d3.bytes || rows * 4u64 > d4.bytes || rows * 4u64 > d5.bytes
+            || rows * 4u64 > d6.bytes || rows * 4u64 > d7.bytes {
+            fail Error.SizeMismatch { expected: rows * 4u64, actual: d0.bytes }
+        }
+        let rc = Sys.bi_gemm_nvfp4_tma(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), d4.handle.to_i64(), d5.handle.to_i64(), d6.handle.to_i64(),
+            d7.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(), x0.handle.to_i64(),
+            x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), x4.handle.to_i64(),
+            x5.handle.to_i64(), x6.handle.to_i64(), x7.handle.to_i64(), rows.to_i64(), cols.to_i64(),
             ts.to_bits().to_i64(), rows_per.to_i64(), warps.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
@@ -826,6 +1591,42 @@ pub layer Live: Gpu needs { Sys } {
         fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
 
+    /// The same eight activations through one pass of the codes, at two blocks a multiprocessor:
+    /// `d{j}[r] = dequant(row r) * x{j} * ts`, with the outputs bit-identical to `gemv_nvfp4_k8m`'s.
+    fn gemv_nvfp4_k8v(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, d4: Buffer, d5: Buffer, d6: Buffer, d7: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, x4: Buffer, x5: Buffer, x6: Buffer, x7: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error } {
+        if cols % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 16u64 }
+        }
+        let codes_need = rows * (cols / 2u64)
+        if codes_need > codes.bytes {
+            fail Error.SizeMismatch { expected: codes_need, actual: codes.bytes }
+        }
+        let scales_need = rows * (cols / 16u64)
+        if scales_need > scales.bytes {
+            fail Error.SizeMismatch { expected: scales_need, actual: scales.bytes }
+        }
+        if cols * 4u64 > x0.bytes || cols * 4u64 > x1.bytes || cols * 4u64 > x2.bytes
+            || cols * 4u64 > x3.bytes || cols * 4u64 > x4.bytes || cols * 4u64 > x5.bytes
+            || cols * 4u64 > x6.bytes || cols * 4u64 > x7.bytes {
+            fail Error.SizeMismatch { expected: cols * 4u64, actual: x0.bytes }
+        }
+        if rows * 4u64 > d0.bytes || rows * 4u64 > d1.bytes || rows * 4u64 > d2.bytes
+            || rows * 4u64 > d3.bytes || rows * 4u64 > d4.bytes || rows * 4u64 > d5.bytes
+            || rows * 4u64 > d6.bytes || rows * 4u64 > d7.bytes {
+            fail Error.SizeMismatch { expected: rows * 4u64, actual: d0.bytes }
+        }
+        let rc = Sys.bi_gemv_nvfp4_k8v(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), d4.handle.to_i64(), d5.handle.to_i64(), d6.handle.to_i64(),
+            d7.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(), x0.handle.to_i64(),
+            x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), x4.handle.to_i64(),
+            x5.handle.to_i64(), x6.handle.to_i64(), x7.handle.to_i64(), rows.to_i64(), cols.to_i64(),
+            ts.to_bits().to_i64(), rows_per.to_i64(), warps.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
     fn kv_put(cells: Buffer, scales: Buffer, kv: Buffer, pos: u64, cap: u64) fails { Error } {
         if kv.bytes < 512u64 * 4u64 {
             fail Error.SizeMismatch { expected: 512u64 * 4u64, actual: kv.bytes }
@@ -838,6 +1639,90 @@ pub layer Live: Gpu needs { Sys } {
         }
         let rc = Sys.bi_kv_put(cells.handle.to_i64(), scales.handle.to_i64(), kv.handle.to_i64(),
             pos.to_i64(), cap.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn kv_put_l4(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                  scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                  kv0: Buffer, kv1: Buffer, kv2: Buffer, kv3: Buffer,
+                  p0: u64, p1: u64, p2: u64, p3: u64, cap: u64) fails { Error } {
+        let rc = Sys.bi_kv_put_l4(
+            cells0.handle.to_i64(), cells1.handle.to_i64(), cells2.handle.to_i64(), cells3.handle.to_i64(),
+            scales0.handle.to_i64(), scales1.handle.to_i64(), scales2.handle.to_i64(), scales3.handle.to_i64(),
+            kv0.handle.to_i64(), kv1.handle.to_i64(), kv2.handle.to_i64(), kv3.handle.to_i64(),
+            p0.to_i64(), p1.to_i64(), p2.to_i64(), p3.to_i64(), cap.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn kv_pos_put(table: Buffer, p0: u64, p1: u64, p2: u64, p3: u64) fails { Error } {
+        let rc = Sys.bi_kv_pos_put(table.handle.to_i64(), p0.to_i64(), p1.to_i64(),
+            p2.to_i64(), p3.to_i64())
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn kv_put_l4_pos(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                     scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                     kv0: Buffer, kv1: Buffer, kv2: Buffer, kv3: Buffer,
+                     table: Buffer, cap: u64) fails { Error } {
+        let rc = Sys.bi_kv_put_l4_pos(
+            cells0.handle.to_i64(), cells1.handle.to_i64(), cells2.handle.to_i64(), cells3.handle.to_i64(),
+            scales0.handle.to_i64(), scales1.handle.to_i64(), scales2.handle.to_i64(), scales3.handle.to_i64(),
+            kv0.handle.to_i64(), kv1.handle.to_i64(), kv2.handle.to_i64(), kv3.handle.to_i64(),
+            table.handle.to_i64(), cap.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn kv_attn_l4_pos(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                      scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                      q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                      part0: Buffer, part1: Buffer, part2: Buffer, part3: Buffer,
+                      o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                      table: Buffer,
+                      groups0: u64, groups1: u64, groups2: u64, groups3: u64,
+                      cap: u64, windowed: bool) fails { Error } {
+        let flag = if windowed { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_attn_l4_pos(
+            cells0.handle.to_i64(), cells1.handle.to_i64(), cells2.handle.to_i64(), cells3.handle.to_i64(),
+            scales0.handle.to_i64(), scales1.handle.to_i64(), scales2.handle.to_i64(), scales3.handle.to_i64(),
+            q0.handle.to_i64(), q1.handle.to_i64(), q2.handle.to_i64(), q3.handle.to_i64(),
+            part0.handle.to_i64(), part1.handle.to_i64(), part2.handle.to_i64(), part3.handle.to_i64(),
+            o0.handle.to_i64(), o1.handle.to_i64(), o2.handle.to_i64(), o3.handle.to_i64(),
+            table.handle.to_i64(),
+            groups0.to_i64(), groups1.to_i64(), groups2.to_i64(), groups3.to_i64(),
+            cap.to_i64(), flag)
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn kv_attn_m4_pos(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                      scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                      q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                      part0: Buffer, part1: Buffer, part2: Buffer, part3: Buffer,
+                      o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                      table: Buffer,
+                      groups0: u64, groups1: u64, groups2: u64, groups3: u64,
+                      cap: u64, windowed: bool) fails { Error } {
+        let flag = if windowed { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_attn_m4_pos(
+            cells0.handle.to_i64(), cells1.handle.to_i64(), cells2.handle.to_i64(), cells3.handle.to_i64(),
+            scales0.handle.to_i64(), scales1.handle.to_i64(), scales2.handle.to_i64(), scales3.handle.to_i64(),
+            q0.handle.to_i64(), q1.handle.to_i64(), q2.handle.to_i64(), q3.handle.to_i64(),
+            part0.handle.to_i64(), part1.handle.to_i64(), part2.handle.to_i64(), part3.handle.to_i64(),
+            o0.handle.to_i64(), o1.handle.to_i64(), o2.handle.to_i64(), o3.handle.to_i64(),
+            table.handle.to_i64(),
+            groups0.to_i64(), groups1.to_i64(), groups2.to_i64(), groups3.to_i64(),
+            cap.to_i64(), flag)
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }
@@ -924,6 +1809,280 @@ pub layer Live: Gpu needs { Sys } {
             o0.handle.to_i64(), o1.handle.to_i64(), o2.handle.to_i64(), o3.handle.to_i64(),
             o4.handle.to_i64(), o5.handle.to_i64(), o6.handle.to_i64(), o7.handle.to_i64(),
             npos.to_i64(), nbatch.to_i64(), cap.to_i64(), groups.to_i64(), flag)
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn kv_attn_batch_f(cells: Buffer, scales: Buffer,
+                     q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                     q4: Buffer, q5: Buffer, q6: Buffer, q7: Buffer, part: Buffer,
+                     o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                     o4: Buffer, o5: Buffer, o6: Buffer, o7: Buffer,
+                     npos: u64, nbatch: u64, cap: u64, groups: u64,
+                     windowed: bool) fails { Error } {
+        let need = 32u64 * 128u64 * 4u64
+        let qs: Vec<Buffer> = Vec.with_capacity(8u64)
+        qs.push(q0)
+        qs.push(q1)
+        qs.push(q2)
+        qs.push(q3)
+        qs.push(q4)
+        qs.push(q5)
+        qs.push(q6)
+        qs.push(q7)
+        let os: Vec<Buffer> = Vec.with_capacity(8u64)
+        os.push(o0)
+        os.push(o1)
+        os.push(o2)
+        os.push(o3)
+        os.push(o4)
+        os.push(o5)
+        os.push(o6)
+        os.push(o7)
+        for i in 0..8u64 {
+            if qs[i].bytes < need {
+                fail Error.SizeMismatch { expected: need, actual: qs[i].bytes }
+            }
+            if os[i].bytes < need {
+                fail Error.SizeMismatch { expected: need, actual: os[i].bytes }
+            }
+        }
+        let part_need = nbatch * 32u64 * groups * 130u64 * 4u64
+        if part.bytes < part_need {
+            fail Error.SizeMismatch { expected: part_need, actual: part.bytes }
+        }
+        if cells.bytes < cap * 512u64 {
+            fail Error.SizeMismatch { expected: cap * 512u64, actual: cells.bytes }
+        }
+        if scales.bytes < cap * 16u64 {
+            fail Error.SizeMismatch { expected: cap * 16u64, actual: scales.bytes }
+        }
+        let flag = if windowed { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_attn_batch_f(cells.handle.to_i64(), scales.handle.to_i64(),
+            q0.handle.to_i64(), q1.handle.to_i64(), q2.handle.to_i64(), q3.handle.to_i64(),
+            q4.handle.to_i64(), q5.handle.to_i64(), q6.handle.to_i64(), q7.handle.to_i64(),
+            part.handle.to_i64(),
+            o0.handle.to_i64(), o1.handle.to_i64(), o2.handle.to_i64(), o3.handle.to_i64(),
+            o4.handle.to_i64(), o5.handle.to_i64(), o6.handle.to_i64(), o7.handle.to_i64(),
+            npos.to_i64(), nbatch.to_i64(), cap.to_i64(), groups.to_i64(), flag)
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn kv_attn_batch_m(cells: Buffer, scales: Buffer,
+                     q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                     q4: Buffer, q5: Buffer, q6: Buffer, q7: Buffer, part: Buffer,
+                     o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                     o4: Buffer, o5: Buffer, o6: Buffer, o7: Buffer,
+                     npos: u64, nbatch: u64, cap: u64, groups: u64,
+                     windowed: bool) fails { Error } {
+        let need = 32u64 * 128u64 * 4u64
+        let qs: Vec<Buffer> = Vec.with_capacity(8u64)
+        qs.push(q0)
+        qs.push(q1)
+        qs.push(q2)
+        qs.push(q3)
+        qs.push(q4)
+        qs.push(q5)
+        qs.push(q6)
+        qs.push(q7)
+        let os: Vec<Buffer> = Vec.with_capacity(8u64)
+        os.push(o0)
+        os.push(o1)
+        os.push(o2)
+        os.push(o3)
+        os.push(o4)
+        os.push(o5)
+        os.push(o6)
+        os.push(o7)
+        for i in 0..8u64 {
+            if qs[i].bytes < need {
+                fail Error.SizeMismatch { expected: need, actual: qs[i].bytes }
+            }
+            if os[i].bytes < need {
+                fail Error.SizeMismatch { expected: need, actual: os[i].bytes }
+            }
+        }
+        let part_need = nbatch * 32u64 * groups * 130u64 * 4u64
+        if part.bytes < part_need {
+            fail Error.SizeMismatch { expected: part_need, actual: part.bytes }
+        }
+        if cells.bytes < cap * 512u64 {
+            fail Error.SizeMismatch { expected: cap * 512u64, actual: cells.bytes }
+        }
+        if scales.bytes < cap * 16u64 {
+            fail Error.SizeMismatch { expected: cap * 16u64, actual: scales.bytes }
+        }
+        let flag = if windowed { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_attn_batch_m(cells.handle.to_i64(), scales.handle.to_i64(),
+            q0.handle.to_i64(), q1.handle.to_i64(), q2.handle.to_i64(), q3.handle.to_i64(),
+            q4.handle.to_i64(), q5.handle.to_i64(), q6.handle.to_i64(), q7.handle.to_i64(),
+            part.handle.to_i64(),
+            o0.handle.to_i64(), o1.handle.to_i64(), o2.handle.to_i64(), o3.handle.to_i64(),
+            o4.handle.to_i64(), o5.handle.to_i64(), o6.handle.to_i64(), o7.handle.to_i64(),
+            npos.to_i64(), nbatch.to_i64(), cap.to_i64(), groups.to_i64(), flag)
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+
+    fn kv_attn_l4(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                  scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                  q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                  part0: Buffer, part1: Buffer, part2: Buffer, part3: Buffer,
+                  o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                  npos0: u64, npos1: u64, npos2: u64, npos3: u64,
+                  groups0: u64, groups1: u64, groups2: u64, groups3: u64,
+                  cap: u64, windowed: bool) fails { Error } {
+        let need = 32u64 * 128u64 * 4u64
+        let cs: Vec<Buffer> = Vec.with_capacity(4u64)
+        cs.push(cells0)
+        cs.push(cells1)
+        cs.push(cells2)
+        cs.push(cells3)
+        let ss: Vec<Buffer> = Vec.with_capacity(4u64)
+        ss.push(scales0)
+        ss.push(scales1)
+        ss.push(scales2)
+        ss.push(scales3)
+        let qs: Vec<Buffer> = Vec.with_capacity(4u64)
+        qs.push(q0)
+        qs.push(q1)
+        qs.push(q2)
+        qs.push(q3)
+        let ps: Vec<Buffer> = Vec.with_capacity(4u64)
+        ps.push(part0)
+        ps.push(part1)
+        ps.push(part2)
+        ps.push(part3)
+        let os: Vec<Buffer> = Vec.with_capacity(4u64)
+        os.push(o0)
+        os.push(o1)
+        os.push(o2)
+        os.push(o3)
+        let gr: Vec<u64> = Vec.with_capacity(4u64)
+        gr.push(groups0)
+        gr.push(groups1)
+        gr.push(groups2)
+        gr.push(groups3)
+        for i in 0..4u64 {
+            if qs[i].bytes < need {
+                fail Error.SizeMismatch { expected: need, actual: qs[i].bytes }
+            }
+            if os[i].bytes < need {
+                fail Error.SizeMismatch { expected: need, actual: os[i].bytes }
+            }
+            let part_need = 32u64 * gr[i] * 130u64 * 4u64
+            if ps[i].bytes < part_need {
+                fail Error.SizeMismatch { expected: part_need, actual: ps[i].bytes }
+            }
+            if cs[i].bytes < cap * 512u64 {
+                fail Error.SizeMismatch { expected: cap * 512u64, actual: cs[i].bytes }
+            }
+            if ss[i].bytes < cap * 16u64 {
+                fail Error.SizeMismatch { expected: cap * 16u64, actual: ss[i].bytes }
+            }
+        }
+        let flag = if windowed { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_attn_l4(
+            cells0.handle.to_i64(), cells1.handle.to_i64(), cells2.handle.to_i64(),
+            cells3.handle.to_i64(),
+            scales0.handle.to_i64(), scales1.handle.to_i64(), scales2.handle.to_i64(),
+            scales3.handle.to_i64(),
+            q0.handle.to_i64(), q1.handle.to_i64(), q2.handle.to_i64(), q3.handle.to_i64(),
+            part0.handle.to_i64(), part1.handle.to_i64(), part2.handle.to_i64(),
+            part3.handle.to_i64(),
+            o0.handle.to_i64(), o1.handle.to_i64(), o2.handle.to_i64(), o3.handle.to_i64(),
+            npos0.to_i64(), npos1.to_i64(), npos2.to_i64(), npos3.to_i64(),
+            groups0.to_i64(), groups1.to_i64(), groups2.to_i64(), groups3.to_i64(),
+            cap.to_i64(), flag)
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// The tensor-core four-lane decode attention (8.49): the Q.K and P.V dots in mma.sync with
+    /// the split-precision f16 fragments of 8.24's parity class, one (lane, kv head, group)
+    /// block of 256 threads whose eight warps each walk every-eighth tile with their own
+    /// online-softmax state. Measured 549 us a layer at the 262K four-lane operating point,
+    /// against the per-lane scalar path's 2944 us.
+    fn kv_attn_m4(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                  scales0: Buffer, scales1: Buffer, scales2: Buffer, scales3: Buffer,
+                  q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                  part0: Buffer, part1: Buffer, part2: Buffer, part3: Buffer,
+                  o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                  npos0: u64, npos1: u64, npos2: u64, npos3: u64,
+                  groups0: u64, groups1: u64, groups2: u64, groups3: u64,
+                  cap: u64, windowed: bool) fails { Error } {
+        let need = 32u64 * 128u64 * 4u64
+        let cs: Vec<Buffer> = Vec.with_capacity(4u64)
+        cs.push(cells0)
+        cs.push(cells1)
+        cs.push(cells2)
+        cs.push(cells3)
+        let ss: Vec<Buffer> = Vec.with_capacity(4u64)
+        ss.push(scales0)
+        ss.push(scales1)
+        ss.push(scales2)
+        ss.push(scales3)
+        let qs: Vec<Buffer> = Vec.with_capacity(4u64)
+        qs.push(q0)
+        qs.push(q1)
+        qs.push(q2)
+        qs.push(q3)
+        let ps: Vec<Buffer> = Vec.with_capacity(4u64)
+        ps.push(part0)
+        ps.push(part1)
+        ps.push(part2)
+        ps.push(part3)
+        let os: Vec<Buffer> = Vec.with_capacity(4u64)
+        os.push(o0)
+        os.push(o1)
+        os.push(o2)
+        os.push(o3)
+        let gr: Vec<u64> = Vec.with_capacity(4u64)
+        gr.push(groups0)
+        gr.push(groups1)
+        gr.push(groups2)
+        gr.push(groups3)
+        for i in 0..4u64 {
+            if qs[i].bytes < need {
+                fail Error.SizeMismatch { expected: need, actual: qs[i].bytes }
+            }
+            if os[i].bytes < need {
+                fail Error.SizeMismatch { expected: need, actual: os[i].bytes }
+            }
+            let part_need = 32u64 * gr[i] * 8u64 * 130u64 * 4u64
+            if ps[i].bytes < part_need {
+                fail Error.SizeMismatch { expected: part_need, actual: ps[i].bytes }
+            }
+            if cs[i].bytes < cap * 512u64 {
+                fail Error.SizeMismatch { expected: cap * 512u64, actual: cs[i].bytes }
+            }
+            if ss[i].bytes < cap * 16u64 {
+                fail Error.SizeMismatch { expected: cap * 16u64, actual: ss[i].bytes }
+            }
+        }
+        let flag = if windowed { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_attn_m4(
+            cells0.handle.to_i64(), cells1.handle.to_i64(), cells2.handle.to_i64(),
+            cells3.handle.to_i64(),
+            scales0.handle.to_i64(), scales1.handle.to_i64(), scales2.handle.to_i64(),
+            scales3.handle.to_i64(),
+            q0.handle.to_i64(), q1.handle.to_i64(), q2.handle.to_i64(), q3.handle.to_i64(),
+            part0.handle.to_i64(), part1.handle.to_i64(), part2.handle.to_i64(),
+            part3.handle.to_i64(),
+            o0.handle.to_i64(), o1.handle.to_i64(), o2.handle.to_i64(), o3.handle.to_i64(),
+            npos0.to_i64(), npos1.to_i64(), npos2.to_i64(), npos3.to_i64(),
+            groups0.to_i64(), groups1.to_i64(), groups2.to_i64(), groups3.to_i64(),
+            cap.to_i64(), flag)
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }
@@ -1146,6 +2305,63 @@ pub layer Live: Gpu needs { Sys } {
         groups
     }
 
+    fn launch_count() -> u64 fails { Error } {
+        // A monotonically growing counter cannot be negative; no error branch is needed.
+        Sys.bi_launch_count().to_u64()
+    }
+
+    fn launch_ns() -> u64 fails { Error } {
+        Sys.bi_launch_ns().to_u64()
+    }
+
+    fn loop_mixer_l4(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
+                     m0: Buffer, m1: Buffer, m2: Buffer, m3: Buffer,
+                     norm: Buffer, mix_a: Buffer, mix_b: Buffer,
+                     gamma: Buffer, gamma_p: Buffer, gamma_r: Buffer,
+                     dkap: Buffer, dkap_p: Buffer, dkap_r: Buffer,
+                     h: u64, rank: u64, amp: f32, eps: f32) fails { Error } {
+        let rc = Sys.bi_loop_mixer_l4(
+            r0.handle.to_i64(), r1.handle.to_i64(), r2.handle.to_i64(), r3.handle.to_i64(),
+            m0.handle.to_i64(), m1.handle.to_i64(), m2.handle.to_i64(), m3.handle.to_i64(),
+            norm.handle.to_i64(), mix_a.handle.to_i64(), mix_b.handle.to_i64(),
+            gamma.handle.to_i64(), gamma_p.handle.to_i64(), gamma_r.handle.to_i64(),
+            dkap.handle.to_i64(), dkap_p.handle.to_i64(), dkap_r.handle.to_i64(),
+            h.to_i64(), rank.to_i64(), amp.to_bits().to_i64(), eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn loop_entry_l4(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
+                     a0: Buffer, a1: Buffer, a2: Buffer, a3: Buffer,
+                     m0: Buffer, m1: Buffer, m2: Buffer, m3: Buffer,
+                     norm_s: Buffer, norm_a: Buffer, entry_a: Buffer, entry_b: Buffer,
+                     gs_b: Buffer, gs_p: Buffer, gs_r: Buffer,
+                     gm_b: Buffer, gm_p: Buffer, gm_r: Buffer,
+                     h: u64, rank: u64, amp: f32, eps: f32) fails { Error } {
+        let rc = Sys.bi_loop_entry_l4(
+            r0.handle.to_i64(), r1.handle.to_i64(), r2.handle.to_i64(), r3.handle.to_i64(),
+            a0.handle.to_i64(), a1.handle.to_i64(), a2.handle.to_i64(), a3.handle.to_i64(),
+            m0.handle.to_i64(), m1.handle.to_i64(), m2.handle.to_i64(), m3.handle.to_i64(),
+            norm_s.handle.to_i64(), norm_a.handle.to_i64(),
+            entry_a.handle.to_i64(), entry_b.handle.to_i64(),
+            gs_b.handle.to_i64(), gs_p.handle.to_i64(), gs_r.handle.to_i64(),
+            gm_b.handle.to_i64(), gm_p.handle.to_i64(), gm_r.handle.to_i64(),
+            h.to_i64(), rank.to_i64(), amp.to_bits().to_i64(), eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn copy(dst: Buffer, src: Buffer, bytes: u64) fails { Error } {
+        let rc = Sys.bi_copy(dst.handle.to_i64(), src.handle.to_i64(), bytes.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
     fn kernel_arch() -> str fails { Error } {
         let raw: Vec<u8> = Vec.with_capacity(64u64)
         for _ in 0..64u64 { raw.push(0u8) }
