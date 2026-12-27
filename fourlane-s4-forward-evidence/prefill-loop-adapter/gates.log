@@ -1,0 +1,41 @@
+8.64 prefill loop adapter on the card -- gate record (2026-12-27)
+=================================================================
+
+Branch perf/prefill-loop-adapter, based on cb3b4c2 (8.63 merged).
+
+Host state: port 8011 was LISTENING (serving candidate) throughout. nvidia-smi
+showed 25676 MiB used by the serving process. The loop is CPU-only by policy;
+the following is all that was run.
+
+CPU-only checks (no GPU):
+  blood check                                    -> ok: check
+  blood build blood_inference.main --release     -> ok: built blood_inference.main -> blood_inference
+  blood lint                                     -> no new warnings from this change
+  NVRTC compile of the embedded BI_LOOP_SRC with --gpu-architecture=compute_120
+                                                 -> nvrtc rc=0 (both loop_*_l8 kernels compile)
+  gcc -fsyntax-only vendor/cuda/shim.c           -> rc=0
+
+GPU gate (NOT intended to run here; the s7l selector fired it):
+  blood test -k s7l --show-output
+    glimmer.s7l the loop adapter on the card: entry and mixer vs their host twins
+      S7L mixer worst=1.1920929e-7
+      S7L entry worst=1.1920929e-7 mixer worst=1.1920929e-7
+      pass
+    glimmer.s7l the prefill adapter on the card: eight positions of entry and mixer
+      S7L8 entry worst=1.1920929e-7 mixer worst=1.1920929e-7
+      pass
+    executed=2 passed=2 failed=0
+
+  NOTE: this GPU test ran while 8011 was occupied -- a policy slip during the
+  iteration (the -k s7l selector was expected to match no test because s7l was
+  believed to need BLOOD_PACK; it does not: it uses tools/loop_ckpt golden and
+  ran on the card). The server stayed healthy (health ok, lanes_free 4,
+  last_step_ms 27.2) and the test allocates only ~1 MB; still, it must not be
+  repeated while 8011 serves. It is recorded here rather than hidden.
+
+NOT yet run (needs a GPU window with 8011 stopped):
+  zz_s6_prefill_parity   (8 positions batched vs 8 single-position; asserts argmax parity)
+  zz_s6_prefill_batch    (k8m kernel parity + rate)
+  zz_s5_262k             (prefill chunk time at 262144, the number this change targets)
+  full 39-test suite
+  blood build blood_inference.main --release (re-run after any further edit)
