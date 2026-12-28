@@ -2651,6 +2651,7 @@ pub fn layer_res8(
     w: RunW,
     step: u64,
     lora: bool,
+    depth: u64 = 0u64,
 ) -> () needs { cuda.Gpu, libm.Math } fails { cuda.Error, KvError } {
     let nb = l * 4u64 * EMBED
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
@@ -2759,7 +2760,7 @@ pub fn layer_res8(
             r4.kvbuf, r5.kvbuf, r6.kvbuf, r7.kvbuf)?
         kv_attend_dev8(kv, lane, l, r0.q, r1.q, r2.q, r3.q, r4.q, r5.q, r6.q, r7.q,
             r0.attn, r1.attn, r2.attn, r3.attn, r4.attn, r5.attn, r6.attn, r7.attn,
-            pos0 + 1u64)?
+            pos0 + 1u64, depth)?
     } else if kv_batch_wrap_ok(kv, lane, l, pos0, PREFILL_K)? {
         // Wrapped windowed ring (8.72): snapshot the eight slots, write the batch in one launch,
         // then one attention launch whose staging reads the snapshot wherever a later write landed.
@@ -2769,7 +2770,7 @@ pub fn layer_res8(
             r4.kvbuf, r5.kvbuf, r6.kvbuf, r7.kvbuf)?
         kv_attend_dev8_wrap(kv, lane, l, r0.q, r1.q, r2.q, r3.q, r4.q, r5.q, r6.q, r7.q,
             r0.attn, r1.attn, r2.attn, r3.attn, r4.attn, r5.attn, r6.attn, r7.attn,
-            pos0 + 1u64)?
+            pos0 + 1u64, depth)?
     } else {
         // Cell j is written before position j attends, in position order: the ring a window layer
         // reads must not hold a position this one is not allowed to see.
@@ -2862,6 +2863,24 @@ pub fn layer_res8(
     cuda.Gpu.elem_add8(r0.resid, r1.resid, r2.resid, r3.resid, r4.resid, r5.resid, r6.resid, r7.resid, r0.post, r1.post, r2.post, r3.post, r4.post, r5.post, r6.post, r7.post, EMBED)?
 }
 
+/// 8.76: the cp.async staging-ring depth for the prefill attention batch, from
+/// `BLOOD_ATTN_DEPTH` (0 = the shipped single-stage kernel, 2, 4 or 8; 8.76 measured depth 4
+/// best: -4.3 % a chunk, parity bit-identical).  Absent or unreadable means depth 4, the measured
+/// default (set 0 for the shipped kernel).
+priv fn attn_depth_env() -> u64 needs { std.sys.Env } {
+    let dflt = 4u64
+    let .Some(text) = std.sys.Env.var("BLOOD_ATTN_DEPTH") else { return dflt }
+    let bytes = text_bytes(text)
+    if bytes.len() == 0u64 { return dflt }
+    let n = 0u64
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return dflt }
+        n = n * 10u64 + (b - 48u8).to_u64()
+    }
+    if n == 0u64 || n == 2u64 || n == 4u64 || n == 8u64 { n } else { dflt }
+}
+
 /// The whole looped schedule for eight consecutive positions of one lane: pass 0, the entry, the
 /// sixteen core steps each wearing its adapter, the coda, and the head.
 ///
@@ -2898,8 +2917,11 @@ pub fn forward_prefill(
     mut phases: Vec<f32>,
     lane: u64 = 0u64,
 ) -> Vec<f32>
-    needs { std.sys.Fs, cuda.Gpu, libm.Math, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    // 8.76: the staging-ring depth, read from BLOOD_ATTN_DEPTH once a chunk; 0 (absent or any
+    // other value) is the shipped single-stage kernel.
+    let attn_depth = attn_depth_env()
     if tokens.len() != PREFILL_K {
         // A short batch is the caller's to split: position j would otherwise need a token it does
         // not have, and a duplicated token writes a cell at a position this lane does not hold.
@@ -3005,7 +3027,7 @@ pub fn forward_prefill(
             }
         }
         layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-            dev, l, at, kv0, lane, w, 0u64, false)?
+            dev, l, at, kv0, lane, w, 0u64, false, attn_depth)?
     }
     if lctx.card {
         cuda.Gpu.copy(r0.snap_m, r0.resid, EMBED * 4u64)?
@@ -3135,7 +3157,7 @@ pub fn forward_prefill(
             }
         }
         layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-            dev, l, at, kv1, lane, w, i, true)?
+            dev, l, at, kv1, lane, w, i, true, attn_depth)?
     }
     if record {
         cuda.Gpu.sync()?
@@ -3146,7 +3168,7 @@ pub fn forward_prefill(
     // the coda: the layers after the core, once, on the stream pass 1 produced
     for l in CORE_END..N_LAYER {
         layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-            dev, l, at, kv0, lane, w, 0u64, false)?
+            dev, l, at, kv0, lane, w, 0u64, false, attn_depth)?
     }
     if record {
         cuda.Gpu.sync()?

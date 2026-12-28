@@ -1,0 +1,408 @@
+/// The prefill full-span attention staging ring (8.76): parity of the cp.async ring twins
+/// against the shipped single-stage kernel, the depth sweep at the real span, and the chunk.
+///
+/// The slice: 17 of the 68 layer calls of one eight-position chunk are full-span batched
+/// attentions (`kv_attn_batch_m`), measured at 826.8 us a call at 262136 positions / 170 groups
+/// -- 14.1 ms of the 45.3 ms chunk. The kernel stages ONE 16-position tile (4,096 B of cells
+/// + 128 B scales) with plain uint4 loads, then two __syncthreads() around the mma/softmax, so
+/// nothing is in flight while it computes (340 blocks x 4 KB = 1.39 MB = 0.78 us at 1.79 TB/s,
+/// against a measured 4.26 us a tile). The 8.75 m8 geometry (warp-per-slice) went 1.5-1.75x
+/// SLOWER because it re-read the KV 8x and the 134 MB does not fit L2.
+///
+/// 8.76 adds a DEPTH-stage cp.async ring to the same walk: `kv_attn_partial_mp2/4/8`, stages of
+/// 4,224 B in the sm_120 100 KB shared budget (65,536 Q + DEPTH x 4,224), the tile cells staged
+/// with cp.async.cg 16 B and the scales with cp.async.ca 4 B, issued DEPTH tiles ahead.
+///
+/// This gate has three arms:
+///   1. parity: every depth answers the shipped kernel bit-for-bit (worst |d| exactly 0.0) at
+///      262136 / 170 groups over eight positions, and on a small wrapped-ring cache with the
+///      8.72 snapshot (the snapshot and mask paths are the shipped body's own text);
+///   2. rate: depth 1 (shipped), 2, 4, 8 at 262136, groups 85 / 170 / 256 (the 8.47 sweep
+///      shape), median of 5 runs, and the per-call saving the chunk arithmetic needs
+///      (17 calls x saving vs the 17 x 826.8 us slice);
+///   3. chunk: `forward_prefill` at 262144 (head_all), with BLOOD_ATTN_DEPTH selecting the depth
+///      (default 0 = the shipped kernel), against the 8.72 measured 45.3 ms.
+namespace glimmer
+
+priv const S7S_CAP: u64 = 262144u64
+priv const S7S_RING: u64 = 2048u64
+priv const S7S_REPS: u64 = 5u64
+priv const S7S_LAYER: u64 = 3u64
+
+priv fn s7s_median(v: Vec<f32>) -> f32 {
+    let pick: f32 = v[0u64]
+    for i in 0..v.len() {
+        let lo: u64 = 0u64
+        let hi: u64 = 0u64
+        for j in 0..v.len() {
+            if v[j] < v[i] {
+                lo = lo + 1u64
+            }
+            if v[j] > v[i] {
+                hi = hi + 1u64
+            }
+        }
+        if lo < 3u64 && hi < 3u64 {
+            pick = v[i]
+        }
+    }
+    pick
+}
+
+/// Median us of one `kv_attn_batch_mp(depth)` call at the given group count.
+priv fn s7s_time_mp(
+    l: KvLayer,
+    sc: KvScratch,
+    npos0: u64,
+    groups: u64,
+    depth: u64,
+) -> f32 needs { cuda.Gpu, std.sys.Clock } fails { cuda.Error } {
+    cuda.Gpu.kv_attn_batch_mp(depth, l.cells, l.scales,
+        sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.part8,
+        sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out,
+        npos0, 8u64, l.cap, groups, false,
+        cuda.Buffer { handle: 0u64, bytes: 0u64 }, cuda.Buffer { handle: 0u64, bytes: 0u64 })?
+    cuda.Gpu.sync()?
+    let reps: Vec<f32> = Vec.with_capacity(S7S_REPS)
+    for _ in 0..S7S_REPS {
+        let t0 = std.sys.Clock.now()
+        cuda.Gpu.kv_attn_batch_mp(depth, l.cells, l.scales,
+            sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.part8,
+            sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out,
+            npos0, 8u64, l.cap, groups, false,
+            cuda.Buffer { handle: 0u64, bytes: 0u64 }, cuda.Buffer { handle: 0u64, bytes: 0u64 })?
+        cuda.Gpu.sync()?
+        reps.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+    }
+    s7s_median(reps)
+}
+
+/// Median us of the shipped `kv_attn_batch_m` (depth 1).
+priv fn s7s_time_m(
+    l: KvLayer,
+    sc: KvScratch,
+    npos0: u64,
+    groups: u64,
+) -> f32 needs { cuda.Gpu, std.sys.Clock } fails { cuda.Error } {
+    cuda.Gpu.kv_attn_batch_m(l.cells, l.scales,
+        sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.part8,
+        sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out,
+        npos0, 8u64, l.cap, groups, false)?
+    cuda.Gpu.sync()?
+    let reps: Vec<f32> = Vec.with_capacity(S7S_REPS)
+    for _ in 0..S7S_REPS {
+        let t0 = std.sys.Clock.now()
+        cuda.Gpu.kv_attn_batch_m(l.cells, l.scales,
+            sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.part8,
+            sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out,
+            npos0, 8u64, l.cap, groups, false)?
+        cuda.Gpu.sync()?
+        reps.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+    }
+    s7s_median(reps)
+}
+
+test "s7s the staging ring answers the shipped kernel bit-for-bit" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let c = kv_new_ranged_split(1u64, S7S_CAP, S7S_RING, 128u64, 64u64, 0u64, 4u64)?
+        let q = blood_inference.pattern(32u64 * 128u64, 11u64)
+        cuda.Gpu.upload(c.lanes[0u64].scratch.q, q.view_of())?
+        let kw = blood_inference.pattern(KV_ROWS, 3u64)
+        let vw = blood_inference.pattern(KV_ROWS, 5u64)
+        kv_write(c, 0u64, S7S_LAYER, S7S_CAP - 1u64, kw.view_of(), vw.view_of())?
+        let l = kv_layer_at(c, 0u64, S7S_LAYER)?
+        let sc = c.lanes[0u64].scratch
+        let npos0 = S7S_CAP - 8u64
+        let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+        let n = 32u64 * 128u64
+        // one output buffer per position: kv_attn_combine launches nbatch blocks and the batch
+        // shares one output only if the caller aliases it, which races the eight folds
+        let mo: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let mm: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        // eight different queries so the eight positions' outputs are distinguishable
+        let mq: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for j in 0..8u64 {
+            let qb = cuda.Gpu.alloc(n * 4u64)?
+            let qp = blood_inference.pattern(n, 11u64 + j * 29u64)
+            cuda.Gpu.upload(qb, qp.view_of())?
+            mq.push(qb)
+            mo.push(cuda.Gpu.alloc(n * 4u64)?)
+            mm.push(cuda.Gpu.alloc(n * 4u64)?)
+        }
+        // the shipped kernel's answer for the same span
+        cuda.Gpu.kv_attn_batch_m(l.cells, l.scales,
+            mq[0u64], mq[1u64], mq[2u64], mq[3u64],
+            mq[4u64], mq[5u64], mq[6u64], mq[7u64], sc.part8,
+            mo[0u64], mo[1u64], mo[2u64], mo[3u64],
+            mo[4u64], mo[5u64], mo[6u64], mo[7u64],
+            npos0, 8u64, l.cap, 170u64, false)?
+        cuda.Gpu.sync()?
+        let ref: Vec<f32> = Vec.with_capacity(8u64 * n)
+        for j in 0..8u64 {
+            let tmp = blood_inference.zeros(n)
+            cuda.Gpu.download(mo[j], mut tmp.view_of_mut())?
+            for i in 0..n {
+                ref.push(tmp[i])
+            }
+        }
+        let depths: [u64; 3] = [2u64, 4u64, 8u64]
+        for di in 0..3u64 {
+            let d = depths[di]
+            cuda.Gpu.kv_attn_batch_mp(d, l.cells, l.scales,
+                mq[0u64], mq[1u64], mq[2u64], mq[3u64],
+                mq[4u64], mq[5u64], mq[6u64], mq[7u64], sc.part8,
+                mm[0u64], mm[1u64], mm[2u64], mm[3u64],
+                mm[4u64], mm[5u64], mm[6u64], mm[7u64],
+                npos0, 8u64, l.cap, 170u64, false, none, none)?
+            cuda.Gpu.sync()?
+            let most: f32 = 0.0f32
+            for j in 0..8u64 {
+                let got = blood_inference.zeros(n)
+                cuda.Gpu.download(mm[j], mut got.view_of_mut())?
+                for i in 0..n {
+                    let dd = (ref[j * n + i] - got[i]).abs()
+                    if dd > most {
+                        most = dd
+                    }
+                }
+            }
+            std.sys.Stdio.write_out("  depth ${d}: worst |d| vs shipped = ${most}\n")?
+            assert most == 0.0f32
+        }
+        for j in 0..8u64 {
+            cuda.Gpu.release(mo[j])?
+            cuda.Gpu.release(mm[j])?
+            cuda.Gpu.release(mq[j])?
+        }
+
+        // Wrapped-ring snapshot path: a 32-slot window ring with the 8.72 snapshot, at a start
+        // that straddles the ring (pos0 = 29..36).  The depth twins must agree bit-for-bit with
+        // the shipped wrap kernel there too (same snapshot resolution and mask text).
+        let one = kv_new_ranged_auto(1u64, 64u64, 32u64, 0u64, 4u64)?
+        s7s_fill(one, 0u64, 0u64, 29u64, 100u64)?
+        cuda.Gpu.sync()?
+        let wl = kv_layer_at(one, 0u64, 0u64)?
+        let wsc = one.lanes[0u64].scratch
+        let wq = blood_inference.pattern(32u64 * 128u64, 1300u64)
+        cuda.Gpu.upload(wsc.q, wq.view_of())?
+        // one wrapped batch: snapshot the 8 slots, put 8 cells, then attend with each depth
+        let kvs: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for j in 0..8u64 {
+            let d = cuda.Gpu.alloc(2u64 * KV_ROWS * 4u64)?
+            let pat = blood_inference.pattern(2u64 * KV_ROWS, 900u64 + j * 17u64)
+            cuda.Gpu.upload(d, pat.view_of())?
+            kvs.push(d)
+        }
+        // the shipped wrap kernel's answer, then the depth twins on the same snapshot/write
+        kv_snap_dev8(one, 0u64, 0u64, 29u64)?
+        kv_put_dev8(one, 0u64, 0u64, 29u64,
+            kvs[0u64], kvs[1u64], kvs[2u64], kvs[3u64],
+            kvs[4u64], kvs[5u64], kvs[6u64], kvs[7u64])?
+        // eight distinct outputs (the eight positions of this batch differ once the window
+        // masks bind, so one shared output buffer would race the eight combine blocks)
+        let wo: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let wm: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for _j in 0..8u64 {
+            wo.push(cuda.Gpu.alloc(n * 4u64)?)
+            wm.push(cuda.Gpu.alloc(n * 4u64)?)
+        }
+        cuda.Gpu.kv_attn_batch_m_wrap(wl.cells, wl.scales,
+            wsc.q, wsc.q, wsc.q, wsc.q, wsc.q, wsc.q, wsc.q, wsc.q, wsc.part8,
+            wo[0u64], wo[1u64], wo[2u64], wo[3u64],
+            wo[4u64], wo[5u64], wo[6u64], wo[7u64],
+            30u64, 8u64, wl.cap, 64u64, wl.windowed, wsc.snap_cells, wsc.snap_scales)?
+        cuda.Gpu.sync()?
+        let wref: Vec<f32> = Vec.with_capacity(8u64 * n)
+        for j in 0..8u64 {
+            let tmp = blood_inference.zeros(n)
+            cuda.Gpu.download(wo[j], mut tmp.view_of_mut())?
+            for i in 0..n {
+                wref.push(tmp[i])
+            }
+        }
+        for di in 0..3u64 {
+            let d = depths[di]
+            cuda.Gpu.kv_attn_batch_mp(d, wl.cells, wl.scales,
+                wsc.q, wsc.q, wsc.q, wsc.q, wsc.q, wsc.q, wsc.q, wsc.q, wsc.part8,
+                wm[0u64], wm[1u64], wm[2u64], wm[3u64],
+                wm[4u64], wm[5u64], wm[6u64], wm[7u64],
+                30u64, 8u64, wl.cap, 64u64, wl.windowed, wsc.snap_cells, wsc.snap_scales)?
+            cuda.Gpu.sync()?
+            let most: f32 = 0.0f32
+            for j in 0..8u64 {
+                let wgot = blood_inference.zeros(n)
+                cuda.Gpu.download(wm[j], mut wgot.view_of_mut())?
+                for i in 0..n {
+                    let dd = (wref[j * n + i] - wgot[i]).abs()
+                    if dd > most {
+                        most = dd
+                    }
+                }
+            }
+            std.sys.Stdio.write_out("  wrap depth ${d}: worst |d| vs shipped = ${most}\n")?
+            assert most == 0.0f32
+        }
+        for j in 0..8u64 {
+            cuda.Gpu.release(wo[j])?
+            cuda.Gpu.release(wm[j])?
+        }
+
+        // Tail tile: a 39-position span (not a multiple of 16) in ONE group: ntiles = 3 is
+        // smaller than DEPTH (8) -- the clamp branch and the wait_group 0 tail arm.  One group
+        // is also what the scratch part8 holds (gmax = 1 for cap 64 / group 64).
+        let tw = kv_new_ranged_split(1u64, 64u64, 32u64, 64u64, 64u64, 1u64, 4u64)?
+        for p in 0..40u64 {
+            kv_write(tw, 0u64, 3u64, p, kw.view_of(), vw.view_of())?
+        }
+        let tl = kv_layer_at(tw, 0u64, 3u64)?
+        let tsc = tw.lanes[0u64].scratch
+        cuda.Gpu.upload(tsc.q, q.view_of())?
+        cuda.Gpu.kv_attn_batch_m(tl.cells, tl.scales,
+            tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.part8,
+            tsc.out, tsc.out, tsc.out, tsc.out, tsc.out, tsc.out, tsc.out, tsc.out,
+            32u64, 8u64, tl.cap, 1u64, false)?
+        cuda.Gpu.sync()?
+        let tref = blood_inference.zeros(32u64 * 8u64 * 130u64)
+        cuda.Gpu.download(tsc.part8, mut tref.view_of_mut())?
+        for di in 0..3u64 {
+            let d = depths[di]
+            cuda.Gpu.kv_attn_batch_mp(d, tl.cells, tl.scales,
+                tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.part8,
+                tsc.out, tsc.out, tsc.out, tsc.out, tsc.out, tsc.out, tsc.out, tsc.out,
+                32u64, 8u64, tl.cap, 1u64, false, none, none)?
+            cuda.Gpu.sync()?
+            let tgot = blood_inference.zeros(32u64 * 8u64 * 130u64)
+            cuda.Gpu.download(tsc.part8, mut tgot.view_of_mut())?
+            let most: f32 = 0.0f32
+            for i in 0..tref.len() {
+                let dd = (tref[i] - tgot[i]).abs()
+                if dd > most {
+                    most = dd
+                }
+            }
+            std.sys.Stdio.write_out("  tail depth ${d}: worst |d| part = ${most}\n")?
+            assert most == 0.0f32
+        }
+        for j in 0..8u64 {
+            cuda.Gpu.release(kvs[j])?
+        }
+        kv_free(tw)
+        kv_free(one)
+        kv_free(c)
+        std.sys.Stdio.write_out("  parity bit-identical at depths 2/4/8\n")?
+    }
+}
+
+priv fn s7s_fill(c: KvCache, lane: u64, layer: u64, upto: u64, seed: u64)
+    -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    for p in 0..upto {
+        let kv = cuda.Gpu.alloc(2u64 * KV_ROWS * 4u64)?
+        let pat = blood_inference.pattern(2u64 * KV_ROWS, seed + p * 13u64)
+        cuda.Gpu.upload(kv, pat.view_of())?
+        kv_put_dev(c, lane, layer, p, kv)?
+        cuda.Gpu.release(kv)?
+    }
+}
+
+test "s7s the staging ring rate at 262136, depths 2/4/8 against the shipped kernel" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let c = kv_new_ranged_split(1u64, S7S_CAP, S7S_RING, 128u64, 64u64, 0u64, 4u64)?
+        let q = blood_inference.pattern(32u64 * 128u64, 11u64)
+        cuda.Gpu.upload(c.lanes[0u64].scratch.q, q.view_of())?
+        let kw = blood_inference.pattern(KV_ROWS, 3u64)
+        let vw = blood_inference.pattern(KV_ROWS, 5u64)
+        kv_write(c, 0u64, S7S_LAYER, S7S_CAP - 1u64, kw.view_of(), vw.view_of())?
+        let l = kv_layer_at(c, 0u64, S7S_LAYER)?
+        let sc = c.lanes[0u64].scratch
+        let npos0 = S7S_CAP - 8u64
+        let counts: [u64; 3] = [85u64, 170u64, 256u64]
+        let depths: [u64; 3] = [2u64, 4u64, 8u64]
+        for ci in 0..3u64 {
+            let g = counts[ci]
+            let base = s7s_time_m(l, sc, npos0, g)?
+            std.sys.Stdio.write_out("S7S_RATE groups=${g} depth=1( shipped) us=${base}\n")?
+            for di in 0..3u64 {
+                let d = depths[di]
+                let us = s7s_time_mp(l, sc, npos0, g, d)?
+                std.sys.Stdio.write_out("S7S_RATE groups=${g} depth=${d} us=${us} ratio=${base / us}\n")?
+            }
+        }
+        kv_free(c)
+    }
+}
+
+test "s7s the prefill chunk at 262144 with BLOOD_ATTN_DEPTH" {
+    provide { std.sys.Host, libm.Sys, libm.Live, cuda.Sys, cuda.Live, blas.cblas.Sys, blas.cblas.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let cap = 262144u64
+        let ra = res_new() catch { failure => { p.close()?; fail failure } }
+        let ra = res_load_norms(mut ra, p, g) catch { failure => { p.close()?; fail failure } }
+        let ra = res_load_gates(mut ra, w) catch { failure => { p.close()?; fail failure } }
+        let rb = res_new() catch { failure => { p.close()?; fail failure } }
+        let rb = res_load_norms(mut rb, p, g) catch { failure => { p.close()?; fail failure } }
+        let rb = res_load_gates(mut rb, w) catch { failure => { p.close()?; fail failure } }
+        let rc = res_new() catch { failure => { p.close()?; fail failure } }
+        let rc = res_load_norms(mut rc, p, g) catch { failure => { p.close()?; fail failure } }
+        let rc = res_load_gates(mut rc, w) catch { failure => { p.close()?; fail failure } }
+        let rd = res_new() catch { failure => { p.close()?; fail failure } }
+        let rd = res_load_norms(mut rd, p, g) catch { failure => { p.close()?; fail failure } }
+        let rd = res_load_gates(mut rd, w) catch { failure => { p.close()?; fail failure } }
+        let re = res_new() catch { failure => { p.close()?; fail failure } }
+        let re = res_load_norms(mut re, p, g) catch { failure => { p.close()?; fail failure } }
+        let re = res_load_gates(mut re, w) catch { failure => { p.close()?; fail failure } }
+        let rf = res_new() catch { failure => { p.close()?; fail failure } }
+        let rf = res_load_norms(mut rf, p, g) catch { failure => { p.close()?; fail failure } }
+        let rf = res_load_gates(mut rf, w) catch { failure => { p.close()?; fail failure } }
+        let rg = res_new() catch { failure => { p.close()?; fail failure } }
+        let rg = res_load_norms(mut rg, p, g) catch { failure => { p.close()?; fail failure } }
+        let rg = res_load_gates(mut rg, w) catch { failure => { p.close()?; fail failure } }
+        let rh = res_new() catch { failure => { p.close()?; fail failure } }
+        let rh = res_load_norms(mut rh, p, g) catch { failure => { p.close()?; fail failure } }
+        let rh = res_load_gates(mut rh, w) catch { failure => { p.close()?; fail failure } }
+
+        let (s0, s1) = kv_new_four_lane(cap) catch { failure => { p.close()?; fail failure } }
+        let q0: [u32; 8] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32, 4242u32]
+        let at8 = cap - 8u64
+        let ph: Vec<f32> = Vec.with_capacity(8u64)
+
+        let _warm = forward_prefill(mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg,
+            mut rh, dev, p, g, q0, at8, s0, s1, w, lctx, false, true, mut ph) catch {
+            failure => { p.close()?; fail failure }
+        }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        let t0 = std.sys.Clock.now()
+        let _got = forward_prefill(mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg,
+            mut rh, dev, p, g, q0, at8, s0, s1, w, lctx, false, true, mut ph) catch {
+            failure => { p.close()?; fail failure }
+        }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let usb = (std.sys.Clock.now() - t0).to_f32() / 1.0e3f32
+        res_free(ra)
+        res_free(rb)
+        res_free(rc)
+        res_free(rd)
+        res_free(re)
+        res_free(rf)
+        res_free(rg)
+        res_free(rh)
+        kv_free(s0)
+        kv_free(s1)
+        p.close()?
+        let dname = std.sys.Env.var("BLOOD_ATTN_DEPTH") ?? "0"
+        std.sys.Stdio.write_out("  pipeline chunk at 262144 (head_all), BLOOD_ATTN_DEPTH=${dname}: ${usb} us, ${usb / 8.0f32} us a position\n")?
+        std.sys.Stdio.write_out("  against the 8.72 measured chunk: 45300 us\n")?
+        // 8.76 prices the ring at 500-800 GB/s: 17 calls saving 0.55-0.66 ms each is 9.4-11.2 ms.
+        // A hard gate fires only if a depth made the chunk worse than the 8.72 measurement
+        // outside the run-to-run band; the printed number is the record.
+        assert usb < 45300.0f32 * 1.05f32
+    }
+}
