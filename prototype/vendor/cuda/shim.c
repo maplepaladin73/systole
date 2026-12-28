@@ -7677,6 +7677,7 @@ static const char * BI_CHUNK64_SRC =
     "}\n"
     ;
 
+// --- P1b 32-cell prefill attention (kv_attn_partial_h32) ---
 static const char * BI_ATTN_H32_SRC =
     "// P1b 32-cell prefill attention kernel (H32, v4: single-f16 Q and P -- 64 HMMA a tile instead of 128).\n"
     "//\n"
