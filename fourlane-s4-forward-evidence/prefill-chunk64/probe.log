@@ -1,0 +1,72 @@
+== P1 chunk 8 -> 64: roofline and pricing (CPU only) ==
+
+chunk at 262144, 8 pos, head_all: 43.15 ms -> 5.394 ms/pos -> 185 tok/s
+
+weights:
+  per layer call (5 projections): 272.2 MB
+  68 layer calls: 18.51 GB  (+ head 0.757 GB)
+  floor at 1.79 TB/s: 10.76 ms
+  at the measured 8-pos GEMM rate (814 GB/s): 23.67 ms
+  at the 1.4 TB/s W4A16 gate: 13.76 ms
+
+slices of the measured 43.15 ms chunk:
+  weights (measured GEMM rate)   23.67 ms   54.9 %
+  full-span attn 17 x 698 us     11.87 ms   27.5 %
+  wrapped window 51 x 38.6 us     1.97 ms    4.6 %
+  six elementwise families        2.98 ms    6.9 %
+  rest (kv put, loop, head, sync)  2.67 ms    6.2 %
+
+the chunk-size ceiling (weights are read once per chunk, whatever its width):
+  the weight pass is a fixed ~10.8/23.7/13.8 ms per chunk, so tok/s = c / pass:
+  chunk   8: weight pass  10.8 ms floor ->    743 tok/s at 1.79 TB/s |    338 tok/s at 814 GB/s |    581 tok/s at 1.4 TB/s
+  chunk  16: weight pass  10.8 ms floor ->   1487 tok/s at 1.79 TB/s |    676 tok/s at 814 GB/s |   1163 tok/s at 1.4 TB/s
+  chunk  32: weight pass  10.8 ms floor ->   2973 tok/s at 1.79 TB/s |   1352 tok/s at 814 GB/s |   2325 tok/s at 1.4 TB/s
+  chunk  64: weight pass  10.8 ms floor ->   5946 tok/s at 1.79 TB/s |   2704 tok/s at 814 GB/s |   4651 tok/s at 1.4 TB/s
+  chunk 128: weight pass  10.8 ms floor ->  11892 tok/s at 1.79 TB/s |   5408 tok/s at 814 GB/s |   9301 tok/s at 1.4 TB/s
+  chunk 256: weight pass  10.8 ms floor ->  23784 tok/s at 1.79 TB/s |  10816 tok/s at 814 GB/s |  18602 tok/s at 1.4 TB/s
+
+block count (gemm_nvfp4_tma: WG_RPB=64 rows a block, all 8 tokens in the block):
+  chunk  8: 928 row-tile blocks a layer call (5 projections), 63104 blocks a chunk
+  chunk 64 (NT=2, 16 tokens a block): 3712 blocks a layer call, 252416 a chunk -- the same weight bytes, 4x the blocks
+  chunk 64 (NT=4, 32 tokens a block): 1856 blocks a layer call, 126208 a chunk -- the same weight bytes, 2x the blocks
+  chunk 64 (NT=8, 64 tokens a block): 928 blocks a layer call, 63104 a chunk -- the same weight bytes, 1x the blocks
+
+L2: one row tile's 64-token chunk of codes =
+  64 rows x K=6656: codes 64x3328 B + scales 64x416 B = 240 KB
+  a 64-token chunk's 8 token tiles x that = 1.92 MB (L2 is ~96 MB -> the row tile's codes stay resident across its 8 token-tile blocks)
+
+registers / shared (from the 8.82 kernel and the 8.84 study):
+  NT=1 (shipped w4a16): 192 regs, 38,916 B smem, 2 blocks/SM, 4-stage ring
+  NT=2 (16 tokens, ST=3): 27,648 + 2x8 KB x = 44 KB -> 2 blocks/SM, ~70-90 regs
+  NT=4 (32 tokens, ST=4): 36,864 + 2x16 KB = 68.8 KB -> 1 block/SM, ~55-70 regs
+  NT=8 (64 tokens, CS=2): two warps split the columns (basalt nvfp4_wide(8))
+
+P1 gate targets:
+  chunk 64 at the 814 GB/s GEMM rate: one weight pass 23.7 ms + attn/elem -> 40.5 ms -> 1581 tok/s
+  the P1 bar is >= 600 tok/s (3.2x the 185 now) and the 1.79 TB/s floor is 6200 tok/s
+  chunk-64 GEMM time is ~1.0x the chunk-8 weight pass (23.7 ms) for 8x the
+  tokens -- the weight read is the chunk's fixed cost; tok/s scales with chunk width
+
+attention at chunk 64 (kv_attn_partial_m: 8 query rows a call, 8 warps = 8 positions):
+  the shipped call serves 8 positions; chunk 64 = 8 such calls -> 17 x 8 = 136 calls,
+  each reading the SAME 262K KV span again unless the block shares a tile over 64 rows
+  -> at the shipped 698 us call: 136 x 698 us = 94.9 ms (2x the 64-token
+  weight pass, so it becomes the new bottleneck) vs 11.9 ms at chunk 8.
+  basalt's prompt geometry (gqa_prompt_f16.cuh: PROWS=96 = 6 positions x 16 heads, PBN=32)
+  reads a 32-cell KV tile once per 16 query heads -> the 64-row tile is the P1 attention
+  port (block = 64 positions x 16 heads = 1,024 rows is too big; PROWS=96 -> 16 blocks/head).
+
+an independent free win (lead's 9th-token candidate, priced from the same numbers):
+  step @262144 (8.83): 37.78 ms. Every prefill iteration runs chunk (43.15 ms) + step: ~81 ms for 9 tokens = 111 tok/s -> skipping it when no lane decodes gives 185 tok/s (1.7-1.9x at 262K)
+  the shipped call serves 8 positions; chunk 64 = 8 such calls -> 17 x 8 = 136 calls,
+  each reading the SAME 262K KV span again unless the block shares a tile over 64 rows
+  -> at the shipped 698 us call: 136 x 698 us = 94.9 ms (2x the 64-token
+  weight pass, so it becomes the new bottleneck) vs 11.9 ms at chunk 8.
+  basalt's prompt geometry (gqa_prompt_f16.cuh: PNW=6, PROWS=96 = 6 positions x 16 heads (G=32/2), PBN=32)
+  reads a 32-cell KV tile once per 16 query heads -> for chunk 64 the P1 attention is
+  64/6 = 11 blocks per KV head (22 a call) instead of 1 (2), 11x the blocks but the same
+  KV bytes per block: 11 x 6 positions share nothing, so 64 positions still read the span
+  ~8x (one per 6-position tile...); the tile count is (64/6) x 2 kv heads per call.
+
+an independent free win (lead's 9th-token candidate, priced from the same numbers):
+  step @262144 (8.83): 37.78 ms. Every prefill iteration runs chunk (43.15 ms) + step: ~81 ms for 9 tokens = 111 tok/s -> skipping it when no lane decodes gives 185 tok/s (1.7-1.9x at 262K)
