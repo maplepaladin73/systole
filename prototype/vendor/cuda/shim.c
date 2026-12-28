@@ -7069,6 +7069,8 @@ static const char * BI_P64_SRC =
     "\n";
 
 // --- P1b 64-position prefill attention (kv_attn_partial_p64 + combine) ---
+// --- P1b 64-position prefill attention (kv_attn_partial_p64 + combine) ---
+// --- P1b 64-position prefill attention (kv_attn_partial_p64 + combine) ---
 static const char * BI_ATTN_P64_SRC =
     "// kv_attn_p64: the 64-position int8 prompt attention kernel (P1b).\n"
     "//\n"
@@ -7098,8 +7100,8 @@ static const char * BI_ATTN_P64_SRC =
     "// The kernel is standalone for NVRTC; the shim embeds this same file.\n"
     "\n"
     "#define P64_STAGE 4224\n"
-    "#define P64_QH 32768\n"
-    "#define P64_QL 32768\n"
+    "#define P64_QH 16384\n"
+    "#define P64_QL 16384\n"
     "\n"
     "__device__ __forceinline__ void p64v_split_f16(float v, unsigned short * hi, unsigned short * lo) {\n"
     "  unsigned short h;\n"
@@ -7474,7 +7476,7 @@ static const char * BI_ATTN_P64_SRC =
     "  }\n"
     "  out[((long long) b * 32 + h) * 128 + d] = (l == 0.0f) ? 0.0f : (a / l);\n"
     "}\n"
-    "\n";
+    "\n";;;
 
 static int32_t bi_kernels_init(void) {
     if (g_kernel_state != 0) {

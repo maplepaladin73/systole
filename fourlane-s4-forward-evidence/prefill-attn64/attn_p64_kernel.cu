@@ -26,8 +26,8 @@
 // The kernel is standalone for NVRTC; the shim embeds this same file.
 
 #define P64_STAGE 4224
-#define P64_QH 32768
-#define P64_QL 32768
+#define P64_QH 16384
+#define P64_QL 16384
 
 __device__ __forceinline__ void p64v_split_f16(float v, unsigned short * hi, unsigned short * lo) {
   unsigned short h;
