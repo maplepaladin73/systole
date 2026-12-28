@@ -1,0 +1,92 @@
+# 8.77 — P0: tensor-core W4A16 decode weight kernel
+
+The slice: the 18.0 GB of NVFP4 weights a four-lane decode step reads (68 layer calls + the head),
+**22.1 ms of the 42.62 ms step at 814 GB/s** through `gemm_nvfp4_tma` / `gemm_nvfp4_k4t`
+(`probe_w4a16.py`, `probe.log`, CPU-only from the measured 8.45 rate and the 8.46 cost map).
+Floor **10.06 ms** at the 1.79 TB/s card ceiling, 11.25 ms at the 1.6 TB/s basalt sustains.
+The gate target is **1.4 TB/s** -> 12.86 ms weight slice -> **33.36 ms step**, 0.78x of 42.62.
+
+Why the wall is load latency, not the multiply: the shipped path reads the codes through a
+2-stage TMA ring with an f16 hi/lo split of the activations and a per-byte shared LUT
+(`lut16[256]` / `slut[256]`), 1024 threads, 64-row blocks; 2 stages of 8192 B codes + 8704 B
+activations = 3.38 MB in flight per launch, which covers 1.89 us at 1.79 TB/s, against a
+measured 814 GB/s. The value of the tensor-core route basalt shows is not the MMA FLOPs (9 FLOPs
+a weight a lane is nothing) but the *decode*: the weight fragment is decoded in registers and
+reused across N token columns, so no shared-memory LUT, no f16 hi/lo activation split, and no
+per-byte table traffic.
+
+## What was built
+
+`gemm_nvfp4_w4a16` (`w4a16_kernel.cu`, spliced as `BI_W4A16_SRC` by `gen_w4a16.py`):
+
+- **one block = 64 weight rows, 128 threads** (4 warps, each one 16-row m-tile), one CTA per
+  64 rows (`blocks = ceil(rows/64)`);
+- **4-stage shared ring** of a CH=256-dim chunk: swizzled codes 64 rows x 128 B = 8192 B
+  + scales 16 groups x 64 rows = 1024 B -> 9216 B a stage, **36,864 B** static shared
+  (sm_120 48 KB static cap). First cut: plain `ld.global` + `st.shared`, one stage issued
+  ahead of the mma of the current chunk; the `cp.async.cg` ring is the next step if the rate
+  falls short;
+- **in-register E2M1 decode**: code byte -> two f16 values (`w4_byte_f16x2`, the 8-magnitude
+  table `{0,.5,1,1.5,2,3,4,6}` + sign bit), the 16-value group's E4M3 scale -> exact f16
+  (`w4_sc_f16x2`, the 8.9 exact-byte decoder), broadcast with `mul.f16x2` — `e2m1 * e4m3` is a
+  finite f16 (<= 2688), so no scale loop, no LUT in shared;
+- **`mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`** with the weights as A (16 rows x
+  16 K) and the four token lanes as the N=8 tile (4 pad). Thread (g4, t4) holds weight rows
+  g4, g4+8 at k-slots 2t4,2t4+1 and 8+2t4,8+2t4+1: the two swizzled code bytes of the group
+  at device positions `2*t4` and `2*t4+1` (one `u16` load; the 8.61 swizzle inverse is
+  `dev(k) = 2*(k&3)+(k>>2)`);
+- activations read as f32 from global per lane and converted `cvt.rn.f16.f32` to the B
+  fragment; epilogue multiplies the f32 accumulator by `ts`.
+
+`gen_w4a16.py --apply` splices the kernel literal, the `bi_src_parts` entry, the kernel
+pointer registration, `bi_gemm_nvfp4_w4a16`, and the Blood FFI (`cuda.blood` service + Live
+impl, `sys.blood`, `package.blood`). The kernel compiles under NVRTC for compute_120
+(no errors); ptxas reports **74 registers, 36,864 B smem, 128 threads, 0 spills** — 2 blocks
+/SM by smem (8 warps/SM).
+
+## Price (probe_w4a16.py / probe.log), CPU-only
+
+| path | rate | weight slice | step (4-lane @262144) |
+|---|---|---|---|
+| shipped k4t (measured) | 814 GB/s | 22.1 ms | 42.62 ms |
+| gate target | 1.4 TB/s | 12.86 ms | 33.36 ms |
+| basalt sustains | 1.6 TB/s | 11.25 ms | 31.76 ms |
+| card ceiling | 1.79 TB/s | 10.06 ms | 30.56 ms |
+
+The lever is 9.3 ms (22 % of the step) if the port reaches the gate, 11.9 ms at the ceiling.
+17.6 GB of the 18.0 is weights read (68 layer calls x 272,203,776 B + head 756,707,328 B).
+
+## Gate: `prototype/zz_s8a_w4a16.blood`
+
+1. parity on a real-width rectangle (48 x 6656, swizzled codes): `gemm_nvfp4_w4a16` against
+   the f16-mma reference `gemm_nvfp4_k4t` and against a CPU `pack.dequant` product; assert
+   worst |d| <= 0.05 and >= 3 of 4 lanes agree on the argmax;
+2. rate on the five layer shapes a four-lane layer issues (8704x6656, 6656x4096, 19968x6656,
+   19968x6656, 6656x19968), cold with a 150,994,944 B flush subtracted; claim ffn gate
+   (19968x6656, 74.76 MB) >= 1.4 TB/s.
+
+Exact command (GPU window):
+```
+cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+BLOOD_PACK=<pack> blood test zz_s8a_w4a16.blood --release --show-output
+```
+
+After this passes: `zz_s5_262k` (step 42.62 -> <= 34 ms expected), `zz_s3_gemv_k4m`,
+`zz_s7h_pipe`, `zz_s6_prefill_parity`, the full suite, `blood build --release`.
+
+## Status this iteration (CPU-only)
+
+Port 8011 is listening and the 5090 holds another process's memory, so no GPU gate was run:
+`s8a` has not been exercised on the card. CPU gates green: NVRTC compile (all shim sources),
+`blood check`, `blood build blood_inference.main --release`, ptxas resource check.
+
+## Credits
+
+- basalt `src/kernels/cuda/window_gemm.cuh` and `window_gemm_nvfp4.cu` (MIT): the RS=64 /
+  CH=256 / ST=4 windowed NVFP4 GEMM with the weight fragment decoded in registers and the
+  same weight tile reused over the token columns.
+- cutlass `examples/79_blackwell_geforce_gemm/79a_...cu` (BSD-3): the sm_120 block-scaled
+  NVFP4 GEMM geometry (Small block 128x128x128, `nv_float4_t`, mma.sync block_scale).
+- vLLM `marlin_utils_fp4.py` (Apache-2.0): the NVFP4 group-16 scale layout and permuted
+  weight packing (S0E5M3 scale format).
+- llama.cpp `mmvq.cu` (MIT): the NVFP4 GEMV reference used for the E2M1 nibble order.

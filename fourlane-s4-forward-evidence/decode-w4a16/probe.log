@@ -1,0 +1,21 @@
+slice: decode weights, 18.0 GB a step at 42.62 ms
+  measured weight slice 22.1 ms at 814 GB/s -> 22.11 ms
+  floor at 1.79 TB/s = 10.06 ms (gate target 1.4 TB/s = 12.86 ms, basalt 1.6 TB/s = 11.25 ms)
+
+row: 3744 B (1872 codes + 234 scale bytes)
+port stage: RS 64 rows x CB 128 B codes + SB 1024 B scales = 9216 B a stage
+  4 stages = 36864 B static shared (sm_120 48 KB static cap, 100 KB dynamic)
+  a block: 4 warps x 1 m-tile = 64 weight rows, 128 threads
+
+  measured 814 GB/s : weight slice  22.11 ms -> step  42.62 ms (1.00x of 42.62)
+  gate 1.4 TB/s     : weight slice  12.86 ms -> step  33.36 ms (0.78x of 42.62)
+  basalt 1.6 TB/s   : weight slice  11.25 ms -> step  31.76 ms (0.75x of 42.62)
+  ceiling 1.79 TB/s : weight slice  10.06 ms -> step  30.56 ms (0.72x of 42.62)
+
+bytes in flight (the 8.45 floor probe: pure TMA stream ~115 us of 256):
+  2 stages: 3.13 MB in flight -> covers 1.75 us at 1.79 TB/s
+  4 stages: 6.27 MB in flight -> covers 3.50 us at 1.79 TB/s
+
+the built kernel (ptxas, sm_120): 74 regs, 36864 B smem, 128 threads, 0 spills
+  -> 2 blocks/SM by smem (8 warps/SM); one 9216 B stage issued ahead per block = 18 KB/SM
+  m16n8k16 lane: 4 A f16x2, 2 B f16x2, 4 f32 accumulators; e2m1 pair -> f16x2 + scale mul

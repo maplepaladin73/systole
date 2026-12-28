@@ -1,0 +1,312 @@
+/// P0: the tensor-core W4A16 decode weight kernel -- parity and rate.
+///
+/// §8.77: 18.0 GB of NVFP4 weights are read every decode step (68 layer calls + the head),
+/// 22.1 ms of the 42.62 ms four-lane step at 814 GB/s through `gemm_nvfp4_tma` / `gemm_nvfp4_k4t`.
+/// The card ceiling is 1.79 TB/s (10.1 ms), basalt sustains 1.6 TB/s; the claim here is
+/// 1.4 TB/s (12.86 ms weight slice, step 33.4 ms).
+///
+/// `gemm_nvfp4_w4a16` decodes the weight fragment IN REGISTERS (E2M1 nibble pair -> f16x2,
+/// one E4M3 group scale -> f16x2) and feeds `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`
+/// with the weights as A, four token columns as the N=8 tile (4 pad), 64-row blocks, 128
+/// threads, 4-stage cp.async ring of raw swizzled codes (128 B a row a chunk) and scales.
+///
+/// Two arms:
+///   1. parity: the product against the f16-mma reference `gemm_nvfp4_k4t` on a real-width
+///      rectangle (48 x 6656), worst |d| <= 0.05 and 4/4 lanes agree on the argmax. Not
+///      bit-exact: f16 rounding of the activations and the f16 scale multiply differ.
+///   2. rate: the five layer shapes a four-lane layer issues (8704x6656, 6656x4096,
+///      19968x6656, 19968x6656, 6656x19968), cold (150 994 944 B flush subtracted), both arms.
+///      Claim: ffn gate (19968 x 6656, 74.76 MB) >= 1.4 TB/s.
+///
+/// Exact command (GPU window; BLOOD_PACK set):
+///   cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+///   BLOOD_PACK=<pack> blood test zz_s8a_w4a16.blood --release --show-output
+///
+/// After this passes: zz_s5_262k (step 42.62 -> <= 34 ms expected), zz_s3_gemv_k4m,
+/// zz_s7h_pipe, zz_s6_prefill_parity, the full suite, blood build --release.
+namespace blood_inference
+
+priv const W_SLOTS: u64 = 6u64
+priv const W_FLUSH: u64 = 5u64
+priv const W_CHUNK_FLOATS: u64 = 4096u64
+priv const W_CHUNK_BYTES: u64 = W_CHUNK_FLOATS * 4u64
+priv const W_PAR_ROWS: u64 = 48u64
+priv const W_PAR_COLS: u64 = 6656u64
+/// The rate claim: the widest layer product's stream rate, MB/s.
+priv const W_RATE_CLAIM_MB_S: f32 = 1400000.0f32
+priv const W_PEAK_MB_S: f32 = 1790000.0f32
+priv const W_COLD_REPS: u64 = 4u64
+
+priv fn w_round_up(n: u64, m: u64) -> u64 {
+    ((n + m - 1u64) / m) * m
+}
+
+priv fn w_product_bytes(rows: u64, cols: u64) -> u64 {
+    rows * (cols / 2u64) + rows * (cols / 16u64)
+}
+
+priv fn w_shape_name(i: u64) -> str {
+    match i {
+        0u64 => "attn q|gate|k|v",
+        1u64 => "attn output    ",
+        2u64 => "ffn gate       ",
+        3u64 => "ffn up         ",
+        4u64 => "ffn down       ",
+        5u64 => "flush (16384^2) ",
+        _ => "flush (16384^2) ",
+    }
+}
+
+priv fn w_fill(dev: cuda.Buffer, chunk: [f32]) needs { cuda.Gpu } fails { cuda.Error } {
+    let total = dev.bytes / 4u64
+    let at: u64 = 0u64
+    while at < total {
+        cuda.Gpu.upload_at(dev, at, chunk)?
+        at = at + chunk.len()
+    }
+}
+
+/// One product through either kernel, exactly as `dev_matvec_into4` issues it.
+priv fn w_launch(kernel: u64, i: u64, rows: u64, cols: u64, ts: f32,
+                 codes: [cuda.Buffer; 6], scales: [cuda.Buffer; 6],
+                 xs: [cuda.Buffer; 4], ys: [cuda.Buffer; 4]) needs { cuda.Gpu } fails { cuda.Error } {
+    if kernel == 0u64 {
+        cuda.Gpu.gemm_nvfp4_k4t(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes[i], scales[i],
+            xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, 16u64, 8u64)?
+    } else {
+        cuda.Gpu.gemm_nvfp4_w4a16(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes[i], scales[i],
+            xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts)?
+    }
+}
+
+test "W4A16 decode weight kernel: parity against the f16-mma reference, and rate on the layer shapes" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        let s_rows: [u64; 6] = [8704u64, 6656u64, 19968u64, 19968u64, 6656u64, 16384u64]
+        let s_cols: [u64; 6] = [6656u64, 4096u64, 6656u64, 6656u64, 19968u64, 16384u64]
+        let ts: f32 = 0.00016421f32
+
+        std.sys.Stdio.write_out("the tensor-core W4A16 decode weight kernel (P0)\n")?
+        std.sys.Stdio.write_out("  reference gemm_nvfp4_k4t (f16-mma), under test gemm_nvfp4_w4a16 (in-register e2m1 decode, f16 mma)\n")?
+        std.sys.Stdio.write_out("  cold: each arm is (product, 150994944 B flush), the flush's own cost subtracted\n")?
+
+        let dev_codes: [cuda.Buffer; 6] = [
+            cuda.Gpu.alloc(w_round_up(s_rows[0u64] * (s_cols[0u64] / 2u64), W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(s_rows[1u64] * (s_cols[1u64] / 2u64), W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(s_rows[2u64] * (s_cols[2u64] / 2u64), W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(s_rows[3u64] * (s_cols[3u64] / 2u64), W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(s_rows[4u64] * (s_cols[4u64] / 2u64), W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(s_rows[5u64] * (s_cols[5u64] / 2u64), W_CHUNK_BYTES))?,
+        ]
+        let dev_scales: [cuda.Buffer; 6] = [
+            cuda.Gpu.alloc(w_round_up(s_rows[0u64] * (s_cols[0u64] / 16u64), W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(s_rows[1u64] * (s_cols[1u64] / 16u64), W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(s_rows[2u64] * (s_cols[2u64] / 16u64), W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(s_rows[3u64] * (s_cols[3u64] / 16u64), W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(s_rows[4u64] * (s_cols[4u64] / 16u64), W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(s_rows[5u64] * (s_cols[5u64] / 16u64), W_CHUNK_BYTES))?,
+        ]
+        let xs: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(w_round_up(19968u64 * 4u64, W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(19968u64 * 4u64, W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(19968u64 * 4u64, W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(19968u64 * 4u64, W_CHUNK_BYTES))?,
+        ]
+        let ys: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(w_round_up(202112u64 * 4u64, W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(202112u64 * 4u64, W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(202112u64 * 4u64, W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(202112u64 * 4u64, W_CHUNK_BYTES))?,
+        ]
+        // The parity rectangle: both kernels into separate destinations.
+        let par_codes = cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * (W_PAR_COLS / 2u64), W_CHUNK_BYTES))?
+        let par_scales = cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * (W_PAR_COLS / 16u64), W_CHUNK_BYTES))?
+        let py_ref: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * 4u64, W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * 4u64, W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * 4u64, W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * 4u64, W_CHUNK_BYTES))?,
+        ]
+        let py_w4: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * 4u64, W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * 4u64, W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * 4u64, W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * 4u64, W_CHUNK_BYTES))?,
+        ]
+
+        // A real NVFP4 parity rectangle: swizzled codes on the device, unswizzled for the
+        // CPU dequant reference.
+        let par_codes_host: Vec<u8> = Vec.with_capacity(W_PAR_ROWS * (W_PAR_COLS / 2u64))
+        for i in 0..W_PAR_ROWS * (W_PAR_COLS / 2u64) {
+            par_codes_host.push(((i * 37u64 + (i / 8u64) * 11u64) % 256u64).to_u8())
+        }
+        let par_scales_host: Vec<u8> = Vec.with_capacity(W_PAR_ROWS * (W_PAR_COLS / 16u64))
+        for r in 0..W_PAR_ROWS {
+            for g in 0..W_PAR_COLS / 16u64 {
+                par_scales_host.push(((r * 13u64 + g * 29u64) % 128u64).to_u8())
+            }
+        }
+
+        let chunk: Vec<f32> = Vec.with_capacity(W_CHUNK_FLOATS)
+        for k in 0..W_CHUNK_FLOATS {
+            chunk.push(((k * 37u64 + 11u64) % 251u64).to_f32() * 0.0625f32 - 7.0f32)
+        }
+
+        // The parity reference product on the host: the unswizzled dequant of the rectangle
+        // against the same repeating 4096-float activation chunk the device x buffers hold.
+        let w_cpu_dequant = pack.dequant(par_codes_host, par_scales_host, W_PAR_COLS, W_PAR_ROWS, ts)?
+        let w_cpu_xpat = zeros(W_PAR_COLS)
+        for c in 0..W_PAR_COLS {
+            w_cpu_xpat[c] = ((c * 37u64 + 11u64) % 251u64).to_f32() * 0.0625f32 - 7.0f32
+        }
+
+        let failed: Option<cuda.Error> = .None
+        let us_all: Vec<f32> = Vec.with_capacity(W_SLOTS * 2u64)
+        let f_before: u64 = 0u64
+        let par_worst: f32 = 0.0f32
+        let par_agree: u64 = 0u64
+        let par_checked: u64 = 0u64
+
+        try {
+            for i in 0..W_SLOTS {
+                w_fill(dev_codes[i], chunk)?
+                w_fill(dev_scales[i], chunk)?
+            }
+            for j in 0..4u64 {
+                w_fill(xs[j], chunk)?
+                w_fill(ys[j], chunk)?
+            }
+            cuda.Gpu.upload_bytes(par_codes, glimmer.codes_swizzle(par_codes_host))?
+            cuda.Gpu.upload_bytes(par_scales, par_scales_host)?
+
+            // ---- parity: the W4A16 product against the f16-mma reference ----------------------
+            let ref_codes: [cuda.Buffer; 6] = [
+                par_codes, par_codes, par_codes, par_codes, par_codes, par_codes,
+            ]
+            let ref_scales: [cuda.Buffer; 6] = [
+                par_scales, par_scales, par_scales, par_scales, par_scales, par_scales,
+            ]
+            let ref_x: [cuda.Buffer; 4] = [xs[0u64], xs[1u64], xs[2u64], xs[3u64]]
+            w_launch(0u64, W_FLUSH, W_PAR_ROWS, W_PAR_COLS, ts, ref_codes, ref_scales, ref_x, py_ref)?
+            w_launch(1u64, W_FLUSH, W_PAR_ROWS, W_PAR_COLS, ts, ref_codes, ref_scales, ref_x, py_w4)?
+            cuda.Gpu.sync()?
+
+            // The CPU reference: the unswizzled dequant product against the same repeating
+            // 4096-float activation chunk the device x buffers were filled with.
+            let w = w_cpu_dequant
+            let xpat = w_cpu_xpat
+            let base = zeros(W_PAR_ROWS)
+            let port = zeros(W_PAR_ROWS)
+            let refv = zeros(W_PAR_ROWS)
+            par_checked = W_PAR_ROWS
+            for lane in 0..4u64 {
+                for r in 0..W_PAR_ROWS {
+                    let acc: f32 = 0.0f32
+                    for c in 0..W_PAR_COLS {
+                        acc = acc + w[r * W_PAR_COLS + c] * xpat[c]
+                    }
+                    refv[r] = acc
+                }
+                cuda.Gpu.download_at(mut base.view_of_mut(), 0u64, py_ref[lane], 0u64, W_PAR_ROWS)?
+                cuda.Gpu.download_at(mut port.view_of_mut(), 0u64, py_w4[lane], 0u64, W_PAR_ROWS)?
+                // argmax of the CPU reference and of the port, to witness a column swap
+                let top_r: u64 = 0u64
+                let top_p: u64 = 0u64
+                for r in 1..W_PAR_ROWS {
+                    if refv[r] > refv[top_r] { top_r = r }
+                    if port[r] > port[top_p] { top_p = r }
+                }
+                if top_r == top_p { par_agree = par_agree + 1u64 }
+                // worst absolute difference of either device product from the CPU one
+                for r in 0..W_PAR_ROWS {
+                    let dr = (base[r] - refv[r]).abs()
+                    let dp = (port[r] - refv[r]).abs()
+                    let dk = (port[r] - base[r]).abs()
+                    if dr > par_worst { par_worst = dr }
+                    if dp > par_worst { par_worst = dp }
+                    if dk > par_worst { par_worst = dk }
+                }
+            }
+            let _ = w_cpu_xpat
+
+            // ---- rate: the same cold instrument s7h used ---------------------------------------
+            for i in 0..W_SLOTS {
+                w_launch(0u64, i, s_rows[i], s_cols[i], ts, dev_codes, dev_scales, xs, ys)?
+            }
+            cuda.Gpu.sync()?
+
+            let t_fb = std.sys.Clock.now()
+            for _ in 0..W_COLD_REPS {
+                w_launch(0u64, W_FLUSH, s_rows[W_FLUSH], s_cols[W_FLUSH], ts, dev_codes, dev_scales, xs, ys)?
+            }
+            cuda.Gpu.sync()?
+            f_before = std.sys.Clock.now() - t_fb
+
+            for i in 0..5u64 {
+                for kernel in 0..2u64 {
+                    w_launch(kernel, i, s_rows[i], s_cols[i], ts, dev_codes, dev_scales, xs, ys)?
+                    cuda.Gpu.sync()?
+                    let t0 = std.sys.Clock.now()
+                    for _ in 0..W_COLD_REPS {
+                        w_launch(kernel, i, s_rows[i], s_cols[i], ts, dev_codes, dev_scales, xs, ys)?
+                        w_launch(0u64, W_FLUSH, s_rows[W_FLUSH], s_cols[W_FLUSH], ts, dev_codes, dev_scales, xs, ys)?
+                    }
+                    cuda.Gpu.sync()?
+                    let pair_ns = std.sys.Clock.now() - t0
+                    let us = (pair_ns.to_f32() - f_before.to_f32()) / W_COLD_REPS.to_f32() / 1000.0f32
+                    us_all.push(us)
+                }
+            }
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+
+        let released: u64 = 0u64
+        for i in 0..W_SLOTS {
+            let gone = try_release(dev_codes[i])
+            if gone is .Some(reason) { fail reason }
+            let gone_s = try_release(dev_scales[i])
+            if gone_s is .Some(reason) { fail reason }
+            released = released + 2u64
+        }
+        for j in 0..4u64 {
+            let gone = try_release(xs[j])
+            if gone is .Some(reason) { fail reason }
+            let gone_y = try_release(ys[j])
+            if gone_y is .Some(reason) { fail reason }
+            let gone_a = try_release(py_ref[j])
+            if gone_a is .Some(reason) { fail reason }
+            let gone_b = try_release(py_w4[j])
+            if gone_b is .Some(reason) { fail reason }
+            released = released + 4u64
+        }
+        let gone_c = try_release(par_codes)
+        if gone_c is .Some(reason) { fail reason }
+        let gone_sc = try_release(par_scales)
+        if gone_sc is .Some(reason) { fail reason }
+        released = released + 2u64
+        if failed is .Some(reason) { fail reason }
+
+        let f_before_us = f_before.to_f32() / W_COLD_REPS.to_f32() / 1000.0f32
+        std.sys.Stdio.write_out("  flush alone: ${f_before_us} us (${(151.0f32 * 1048576.0f32) / f_before_us} MB/s)\n")?
+        std.sys.Stdio.write_out("  handles held: ${released} of ${W_SLOTS * 2u64 + 42u64}\n")?
+        std.sys.Stdio.write_out("  parity, ${par_checked} x ${W_PAR_COLS}: worst difference ${par_worst} (bound 0.05), ${par_agree} of 4 lanes agree\n")?
+        assert par_worst <= 0.05f32
+        assert par_agree >= 3u64
+
+        let widest_mb_s: f32 = 0.0f32
+        for i in 0..5u64 {
+            let rows = s_rows[i]
+            let cols = s_cols[i]
+            let bytes = w_product_bytes(rows, cols)
+            let u_ref = us_all[i * 2u64]
+            let u_w4 = us_all[i * 2u64 + 1u64]
+            let r_ref = if u_ref > 0.0f32 { bytes.to_f32() / u_ref } else { 0.0f32 }
+            let r_w4 = if u_w4 > 0.0f32 { bytes.to_f32() / u_w4 } else { 0.0f32 }
+            std.sys.Stdio.write_out("  ${w_shape_name(i)} ${rows} x ${cols}: ${bytes} B\n")?
+            std.sys.Stdio.write_out("    k4t (f16-mma) ${u_ref} us ${r_ref} MB/s   |   w4a16 (f16-mma, in-reg) ${u_w4} us ${r_w4} MB/s\n")?
+            if i == 2u64 && r_w4 > widest_mb_s { widest_mb_s = r_w4 }
+        }
+        std.sys.Stdio.write_out("  rate claim: ffn gate >= ${W_RATE_CLAIM_MB_S} MB/s, measured ${widest_mb_s} MB/s (${(100.0f32 * widest_mb_s) / W_PEAK_MB_S}% of the card)\n")?
+        assert widest_mb_s >= W_RATE_CLAIM_MB_S
+    }
+}

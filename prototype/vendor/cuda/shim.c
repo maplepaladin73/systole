@@ -3701,6 +3701,7 @@ static void * g_kernel_gemv_nv4_k8m = 0;
 static void * g_kernel_gemm_wm = 0;
 static void * g_kernel_gemm_k4 = 0;
 static void * g_kernel_gemm_tma = 0;
+static void * g_kernel_gemm_w4a16 = 0;
 static void * g_kernel_x_split8 = 0;
 static void * g_kernel_gemv_nv4_k8v = 0;
 static void * g_kernel_gemv_nv4_k4p = 0;
@@ -6318,6 +6319,234 @@ static const char * BI_TMA_SRC =
     "}\n"
     "\n";
 
+// --- W4A16 decode weight kernel (PERFORMANCE.md 8.77, P0): in-register e2m1 decode ---
+static const char * BI_W4A16_SRC =
+    "// gemm_nvfp4_w4a16: the tensor-core W4A16 decode weight kernel (8.77, P0).\n"
+    "//\n"
+    "// The slice: 18.0 GB of NVFP4 weights per decode step, 22.1 ms of the 42.62 ms\n"
+    "// four-lane step at 814 GB/s through gemm_nvfp4_tma / gemm_nvfp4_k4t.  Floor\n"
+    "// 10.1 ms at 1.79 TB/s; target 1.4 TB/s (12.86 ms).\n"
+    "//\n"
+    "// Design (own code; technique credit: basalt window_gemm_nvfp4.cu, MIT; cutlass\n"
+    "// examples/79a sm120 block-scaled GEMM, BSD-3; vLLM Marlin fp4, Apache-2.0):\n"
+    "//   * one block = 64 weight rows, 128 threads (4 warps, each warp one 16-row\n"
+    "//     m-tile); a 4-stage shared ring stages a CH=256-dim chunk of the raw\n"
+    "//     swizzled codes (64 rows x 128 B = 8192 B) and the scales (16 groups x\n"
+    "//     64 rows = 1024 B) -> 9216 B a stage, 36864 B static shared.  (First cut:\n"
+    "//     plain ld.global + st.shared, one stage issued ahead of the mma; the\n"
+    "//     cp.async.cg ring is the next step if the rate falls short.)\n"
+    "//   * the weight fragment is decoded IN REGISTERS per thread: one code byte\n"
+    "//     holds two E2M1 nibbles (dims 2k, 2k+1); the 16-value group's scale is one\n"
+    "//     E4M3 byte.  e2m1(code) * e4m3(scale) is a finite f16 (basalt says exact:\n"
+    "//     e2m1 magnitude <= 6 and e4m3 <= 448 -> 2688 fits f16), so the nibble pair\n"
+    "//     is decoded to f16x2 and multiplied by the broadcast scale with mul.f16x2.\n"
+    "//   * mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 with the weights as\n"
+    "//     the A operand (16 rows x 16 K) and the token columns as the N=8 tile\n"
+    "//     (4 live lanes, 4 pad).  Thread (g4, t4) holds weight rows g4, g4+8 at\n"
+    "//     k-slots 2t4,2t4+1 and 2t4+8,2t4+9: the two swizzled code bytes of the\n"
+    "//     group at device positions 2*t4 and 2*t4+1 (one u16 load).\n"
+    "//   * the activation is loaded as f32 from global and converted to f16 (w_f16)\n"
+    "//     and assembled to f16x2: B fragment, lane column g4 (token), k-pairs\n"
+    "//     (2t4, 2t4+1) and (2t4+8, 2t4+9).  Not quantised; f16 rounding is what the\n"
+    "//     0.05 parity bound allows.\n"
+    "//   * K loop: chunks of CH=256 = 16 groups; 16 groups -> 16 mma k-steps, one a\n"
+    "//     group.  One m16n8k16 consumes a 16-K window = one group; the lane's 4 A\n"
+    "//     regs hold the 8 values it owns in that window (rows g4/g4+8, k-pairs\n"
+    "//     t4/t4+4).  4-stage ring of chunks so the next chunk's loads overlap the\n"
+    "//     mma of the current one.\n"
+    "//   * epilogue: 16 rows x 8 token columns per warp in f32; multiply by ts.\n"
+    "\n"
+    "__device__ __forceinline__ unsigned short w4_f16(float v) {\n"
+    "  unsigned short h;\n"
+    "  asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(v));\n"
+    "  return h;\n"
+    "}\n"
+    "\n"
+    "// One E2M1 nibble -> its exact f16 bit pattern.  The 8 magnitudes\n"
+    "// {0,.5,1,1.5,2,3,4,6}; the sign is bit 3 of the nibble.\n"
+    "__device__ __forceinline__ unsigned short w4_e2m1_f16(unsigned nib) {\n"
+    "  const unsigned m = nib & 7u;\n"
+    "  const float mag = (m == 0u) ? 0.0f : (m == 1u) ? 0.5f : (m == 2u) ? 1.0f\n"
+    "                  : (m == 3u) ? 1.5f : (m == 4u) ? 2.0f : (m == 5u) ? 3.0f\n"
+    "                  : (m == 6u) ? 4.0f : 6.0f;\n"
+    "  const float v = (nib & 8u) ? -mag : mag;\n"
+    "  return w4_f16(v);\n"
+    "}\n"
+    "\n"
+    "// A code byte -> two f16 values as one f16x2 (low nibble = dim 2k, high = 2k+1).\n"
+    "__device__ __forceinline__ unsigned w4_byte_f16x2(unsigned byte) {\n"
+    "  const unsigned short lo = w4_e2m1_f16(byte & 0x0fu);\n"
+    "  const unsigned short hi = w4_e2m1_f16(byte >> 4);\n"
+    "  return ((unsigned) lo) | (((unsigned) hi) << 16);\n"
+    "}\n"
+    "\n"
+    "// The E4M3 scale byte -> its exact value as f16, broadcast to both halves.\n"
+    "__device__ __forceinline__ unsigned w4_sc_f16x2(unsigned char b) {\n"
+    "  const unsigned e = (unsigned) (b >> 3) & 15u;\n"
+    "  const unsigned m = (unsigned) b & 7u;\n"
+    "  const float mag = (e == 0u) ? ((float) m * 0.001953125f)\n"
+    "                              : __int_as_float((int) (((e + 120u) << 23) | (m << 20)));\n"
+    "  const float v = (b & 0x80u) ? -mag : mag;\n"
+    "  const unsigned short h = w4_f16(v);\n"
+    "  return ((unsigned) h) | (((unsigned) h) << 16);\n"
+    "}\n"
+    "\n"
+    "#define W4_RS 64\n"
+    "#define W4_CH 256\n"
+    "#define W4_ST 4\n"
+    "#define W4_CB (W4_CH / 2)                 // 128 B of codes a row a chunk\n"
+    "#define W4_SC (W4_CH / 16)               // 16 scale bytes a row a chunk\n"
+    "\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(\n"
+    "    const unsigned char * __restrict__ codes,\n"
+    "    const unsigned char * __restrict__ scales,\n"
+    "    const float * __restrict__ x0, const float * __restrict__ x1,\n"
+    "    const float * __restrict__ x2, const float * __restrict__ x3,\n"
+    "    float * __restrict__ y0, float * __restrict__ y1,\n"
+    "    float * __restrict__ y2, float * __restrict__ y3,\n"
+    "    int rows, int cols, float ts) {\n"
+    "  const int tid = threadIdx.x;\n"
+    "  const int warp = tid >> 5;              // 0..3: m-tile of 16 rows\n"
+    "  const int lane = tid & 31;\n"
+    "  const int g4 = lane >> 2;               // 0..7: row-in-fragment / token column\n"
+    "  const int t4 = lane & 3;                // 0..3: k-pair index\n"
+    "\n"
+    "  const int first = blockIdx.x * W4_RS;\n"
+    "  const int groups = cols >> 4;\n"
+    "  const int nchunk = (groups + 15) >> 4;\n"
+    "  const long long halfcols = (long long) (cols >> 1);\n"
+    "\n"
+    "  __shared__ unsigned char scode[W4_ST][W4_RS * W4_CB];\n"
+    "  __shared__ unsigned char sscale[W4_ST][W4_RS * W4_SC];\n"
+    "\n"
+    "  // ---- staging: 128 threads copy 8192 B codes + 1024 B scales per stage -----\n"
+    "  // codes: tid -> row tid>>1 (0..63), half (tid&1) of the 128 B row (64 B = 4 uint4)\n"
+    "  // scales: tid -> row tid>>1, 8 scales half (tid&1): 2 u32 = 8 B a thread -> 64*16 B\n"
+    "  const int s_r = tid >> 1;\n"
+    "  const int s_half = tid & 1;\n"
+    "  auto w4_stage = [&](int c, int slot) {\n"
+    "    const long long cb = (long long) c * W4_CB;\n"
+    "    const int row = first + s_r;\n"
+    "    const bool rl = row < rows;\n"
+    "    const unsigned char * cs = codes + (long long) (rl ? row : 0) * halfcols + cb + s_half * 64;\n"
+    "    unsigned char * cd = &scode[slot][s_r * W4_CB + s_half * 64];\n"
+    "    // 4 x 16 B: the loop is unrolled by the compiler\n"
+    "    #pragma unroll\n"
+    "    for (int k = 0; k < 4; ++k) {\n"
+    "      const bool live = rl && (cb + s_half * 64 + k * 16 < halfcols);\n"
+    "      unsigned a = 0, b = 0, cc = 0, d = 0;\n"
+    "      if (live) {\n"
+    "        const unsigned char * p = cs + k * 16;\n"
+    "        a = *(const unsigned *) p; b = *(const unsigned *) (p + 4);\n"
+    "        cc = *(const unsigned *) (p + 8); d = *(const unsigned *) (p + 12);\n"
+    "      }\n"
+    "      const unsigned long long dst = (unsigned long long) __cvta_generic_to_shared(cd + k * 16);\n"
+    "      asm volatile(\"st.shared.v4.u32 [%0], {%1,%2,%3,%4};\"\n"
+    "                   :: \"l\"(dst), \"r\"(a), \"r\"(b), \"r\"(cc), \"r\"(d));\n"
+    "    }\n"
+    "    // scales: 16 bytes a row; thread s_half copies 8 bytes (2 u32)\n"
+    "    const long long gb = (long long) c * W4_SC + s_half * 8;\n"
+    "    const unsigned sc0 = (rl && gb < groups) ? (unsigned) scales[(long long) row * groups + gb] : 0u;\n"
+    "    const unsigned sc1 = (rl && gb + 1 < groups) ? (unsigned) scales[(long long) row * groups + gb + 1] : 0u;\n"
+    "    const unsigned sc2 = (rl && gb + 2 < groups) ? (unsigned) scales[(long long) row * groups + gb + 2] : 0u;\n"
+    "    const unsigned sc3 = (rl && gb + 3 < groups) ? (unsigned) scales[(long long) row * groups + gb + 3] : 0u;\n"
+    "    const unsigned sc4 = (rl && gb + 4 < groups) ? (unsigned) scales[(long long) row * groups + gb + 4] : 0u;\n"
+    "    const unsigned sc5 = (rl && gb + 5 < groups) ? (unsigned) scales[(long long) row * groups + gb + 5] : 0u;\n"
+    "    const unsigned sc6 = (rl && gb + 6 < groups) ? (unsigned) scales[(long long) row * groups + gb + 6] : 0u;\n"
+    "    const unsigned sc7 = (rl && gb + 7 < groups) ? (unsigned) scales[(long long) row * groups + gb + 7] : 0u;\n"
+    "    unsigned char * sd = &sscale[slot][s_r * W4_SC + s_half * 8];\n"
+    "    const unsigned long long sdst = (unsigned long long) __cvta_generic_to_shared(sd);\n"
+    "    const unsigned p0 = sc0 | (sc1 << 8) | (sc2 << 16) | (sc3 << 24);\n"
+    "    const unsigned p1 = sc4 | (sc5 << 8) | (sc6 << 16) | (sc7 << 24);\n"
+    "    asm volatile(\"st.shared.v2.u32 [%0], {%1,%2};\" :: \"l\"(sdst), \"r\"(p0), \"r\"(p1));\n"
+    "  };\n"
+    "\n"
+    "  // synchronous staging for the first version (4 stages of plain loads, then\n"
+    "  // one __syncthreads a chunk; the cp.async ring is the next step if the rate\n"
+    "  // needs it: the 8.76 ring bought 17% on a latency-bound walk)\n"
+    "  w4_stage(0, 0);\n"
+    "  __syncthreads();\n"
+    "\n"
+    "  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;\n"
+    "  const float * xk[4] = {x0, x1, x2, x3};\n"
+    "\n"
+    "  for (int c = 0; c < nchunk; ++c) {\n"
+    "    const int slot = c % W4_ST;\n"
+    "    // stage the next chunk into the next slot while we compute this one\n"
+    "    const int cnext = c + 1;\n"
+    "    if (cnext < nchunk) w4_stage(cnext, cnext % W4_ST);\n"
+    "\n"
+    "    // per group g in this chunk (16 groups): one mma m16n8k16 over the\n"
+    "    // 16-value window.\n"
+    "    #pragma unroll\n"
+    "    for (int g = 0; g < 16; ++g) {\n"
+    "      const int gi = (c << 4) + g;          // global group index\n"
+    "      if (gi >= groups) break;\n"
+    "      // weight rows for this warp's tile: row_in_tile = warp*16 + g4 (+8)\n"
+    "      const int r0 = warp * 16 + g4;\n"
+    "      const int r1 = r0 + 8;\n"
+    "      // the lane's two code bytes in the group: device positions 2*t4, 2*t4+1\n"
+    "      const unsigned short pair =\n"
+    "          *(const unsigned short *) (&scode[slot][r0 * W4_CB + g * 8 + 2 * t4]);\n"
+    "      const unsigned scb = sscale[slot][r0 * W4_SC + g];\n"
+    "      const unsigned w0 = w4_byte_f16x2(pair & 0xffu);\n"
+    "      const unsigned w1 = w4_byte_f16x2(pair >> 8);\n"
+    "      const unsigned sc2 = w4_sc_f16x2((unsigned char) scb);\n"
+    "      unsigned a0, a2;\n"
+    "      asm(\"mul.f16x2 %0, %1, %2;\" : \"=r\"(a0) : \"r\"(w0), \"r\"(sc2));\n"
+    "      asm(\"mul.f16x2 %0, %1, %2;\" : \"=r\"(a2) : \"r\"(w1), \"r\"(sc2));\n"
+    "\n"
+    "      const unsigned short pair1 =\n"
+    "          *(const unsigned short *) (&scode[slot][r1 * W4_CB + g * 8 + 2 * t4]);\n"
+    "      const unsigned scb1 = sscale[slot][r1 * W4_SC + g];\n"
+    "      const unsigned u0 = w4_byte_f16x2(pair1 & 0xffu);\n"
+    "      const unsigned u1 = w4_byte_f16x2(pair1 >> 8);\n"
+    "      const unsigned sc2b = w4_sc_f16x2((unsigned char) scb1);\n"
+    "      unsigned a1, a3;\n"
+    "      asm(\"mul.f16x2 %0, %1, %2;\" : \"=r\"(a1) : \"r\"(u0), \"r\"(sc2b));\n"
+    "      asm(\"mul.f16x2 %0, %1, %2;\" : \"=r\"(a3) : \"r\"(u1), \"r\"(sc2b));\n"
+    "\n"
+    "      // activation: token column g4 (4 live), k-pairs (2t4, 2t4+1) and (8+2t4, 8+2t4+1)\n"
+    "      unsigned b0 = 0u, b1 = 0u;\n"
+    "      if (g4 < 4) {\n"
+    "        const float * xp = xk[g4];\n"
+    "        const int k0 = gi * 16;\n"
+    "        const float xa = (k0 + 2 * t4 < cols) ? __ldg(xp + k0 + 2 * t4) : 0.0f;\n"
+    "        const float xb = (k0 + 2 * t4 + 1 < cols) ? __ldg(xp + k0 + 2 * t4 + 1) : 0.0f;\n"
+    "        const float xc = (k0 + 8 + 2 * t4 < cols) ? __ldg(xp + k0 + 8 + 2 * t4) : 0.0f;\n"
+    "        const float xd = (k0 + 8 + 2 * t4 + 1 < cols) ? __ldg(xp + k0 + 8 + 2 * t4 + 1) : 0.0f;\n"
+    "        b0 = (unsigned) w4_f16(xa) | (((unsigned) w4_f16(xb)) << 16);\n"
+    "        b1 = (unsigned) w4_f16(xc) | (((unsigned) w4_f16(xd)) << 16);\n"
+    "      }\n"
+    "      asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 \"\n"
+    "                   \"{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\"\n"
+    "                   : \"+f\"(d0), \"+f\"(d1), \"+f\"(d2), \"+f\"(d3)\n"
+    "                   : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1));\n"
+    "    }\n"
+    "    __syncthreads();\n"
+    "  }\n"
+    "\n"
+    "  // epilogue: D fragment layout for m16n8k16: lane (g4, t4) holds\n"
+    "  //   d0 = D[row g4][col 2t4], d1 = D[row g4][col 2t4+1]\n"
+    "  //   d2 = D[row g4+8][col 2t4], d3 = D[row g4+8][col 2t4+1]\n"
+    "  // with the weight row = warp*16 + (g4 or g4+8) and the token column = 2t4 or 2t4+1.\n"
+    "  const int row0 = first + warp * 16 + g4;\n"
+    "  const int row1 = row0 + 8;\n"
+    "  float * yp[4] = {y0, y1, y2, y3};\n"
+    "  if (t4 < 2) {               // token columns 0..3 = the four live lanes\n"
+    "    const int tok0 = 2 * t4;\n"
+    "    if (row0 < rows) {\n"
+    "      yp[tok0][row0] = d0 * ts;\n"
+    "      yp[tok0 + 1][row0] = d1 * ts;\n"
+    "    }\n"
+    "    if (row1 < rows) {\n"
+    "      yp[tok0][row1] = d2 * ts;\n"
+    "      yp[tok0 + 1][row1] = d3 * ts;\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "\n";
+
 static int32_t bi_kernels_init(void) {
     if (g_kernel_state != 0) {
         return g_kernel_state < 0 ? g_kernel_state : 0;
@@ -6364,7 +6593,7 @@ static int32_t bi_kernels_init(void) {
     // pair, which needs KVC_DIM and the other defines.
     const char * const bi_src_parts[] = {BI_KERNEL_SRC, BI_LORA_L4_SRC, BI_KV_L4_SRC,
                                          BI_KV_F_SRC, BI_KV_M_SRC, BI_KV_MP_SRC, BI_KV_M4_SRC,
-                                         BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, 0};
+                                         BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, BI_W4A16_SRC, 0};
     size_t src_len = 1;
     for (int i = 0; bi_src_parts[i] != 0; ++i) {
         src_len += strlen(bi_src_parts[i]);
@@ -6492,6 +6721,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_gemm_wm = 0;
     void * fn_gemm_k4 = 0;
     void * fn_gemm_tma = 0;
+    void * fn_gemm_w4a16 = 0;
     void * fn_x_split8 = 0;
     void * fn_gemv_nv4_k8v = 0;
     void * fn_gemv_nv4_k4p = 0;
@@ -6566,6 +6796,7 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_gemm_wm, mod, "gemm_nvfp4_m") != 0
         || cu_fn(&fn_gemm_k4, mod, "gemm_nvfp4_k4") != 0
         || cu_fn(&fn_gemm_tma, mod, "gemm_nvfp4_tma") != 0
+        || cu_fn(&fn_gemm_w4a16, mod, "gemm_nvfp4_w4a16") != 0
         || cu_fn(&fn_x_split8, mod, "x_split8i") != 0
         || cu_fn(&fn_gemv_nv4_k8v, mod, "gemv_nvfp4_k8v") != 0
         || cu_fn(&fn_gemv_nv4_k4p, mod, "gemv_nvfp4_k4p") != 0
@@ -6642,6 +6873,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_gemm_wm = fn_gemm_wm;
     g_kernel_gemm_k4 = fn_gemm_k4;
     g_kernel_gemm_tma = fn_gemm_tma;
+    g_kernel_gemm_w4a16 = fn_gemm_w4a16;
     g_kernel_x_split8 = fn_x_split8;
     g_kernel_gemv_nv4_k8v = fn_gemv_nv4_k8v;
     g_kernel_gemv_nv4_k4p = fn_gemv_nv4_k4p;
@@ -9388,6 +9620,77 @@ int32_t bi_gemm_nvfp4_k4(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t
 // arguments of `bi_gemm_nvfp4_k4`: one codes tile a chunk on the bulk engine, the split
 // pre-pass feeding four live positions (the dead M rows carry lane 0's data, never written
 // out -- `live` masks the epilogue). The two shape knobs are accepted and ignored.
+
+// The tensor-core W4A16 decode weight kernel (8.77, P0): four decode lanes through one
+// read of the weights, in-register e2m1 decode, 64-row blocks, 128 threads. Same buffers
+// and outputs as bi_gemm_nvfp4_k4t; the shape knobs are accepted and ignored.
+int32_t bi_gemm_nvfp4_w4a16(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t codes,
+                            int64_t scales, int64_t x0, int64_t x1, int64_t x2, int64_t x3,
+                            int64_t rows, int64_t cols, int64_t ts_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_codes = resolve(codes);
+    bi_slot * s_scales = resolve(scales);
+    bi_slot * s_x0 = resolve(x0);
+    bi_slot * s_x1 = resolve(x1);
+    bi_slot * s_x2 = resolve(x2);
+    bi_slot * s_x3 = resolve(x3);
+    bi_slot * s_d0 = resolve(d0);
+    bi_slot * s_d1 = resolve(d1);
+    bi_slot * s_d2 = resolve(d2);
+    bi_slot * s_d3 = resolve(d3);
+    if (s_codes == 0 || s_scales == 0 || s_x0 == 0 || s_x1 == 0 || s_x2 == 0 || s_x3 == 0
+        || s_d0 == 0 || s_d1 == 0 || s_d2 == 0 || s_d3 == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (rows <= 0 || cols <= 0 || cols % 16 != 0 || rows > 2147483647LL || cols > 2147483647LL) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t groups = cols / 16;
+    if (s_codes->bytes < (bi_size_t) (rows * (cols / 2)) ||
+        s_scales->bytes < (bi_size_t) (rows * groups)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_x0->bytes < (bi_size_t) (cols * 4) || s_x1->bytes < (bi_size_t) (cols * 4) ||
+        s_x2->bytes < (bi_size_t) (cols * 4) || s_x3->bytes < (bi_size_t) (cols * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_d0->bytes < (bi_size_t) (rows * 4) || s_d1->bytes < (bi_size_t) (rows * 4) ||
+        s_d2->bytes < (bi_size_t) (rows * 4) || s_d3->bytes < (bi_size_t) (rows * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int64_t codes_addr = s_codes->address;
+    int64_t scales_addr = s_scales->address;
+    int64_t xa0 = s_x0->address;
+    int64_t xa1 = s_x1->address;
+    int64_t xa2 = s_x2->address;
+    int64_t xa3 = s_x3->address;
+    int64_t ya0 = s_d0->address;
+    int64_t ya1 = s_d1->address;
+    int64_t ya2 = s_d2->address;
+    int64_t ya3 = s_d3->address;
+    int i_rows = (int) rows;
+    int i_cols = (int) cols;
+    float ts;
+    memcpy(&ts, &ts_bits, sizeof(float));
+    void * args[] = {&codes_addr, &scales_addr,
+                     &xa0, &xa1, &xa2, &xa3,
+                     &ya0, &ya1, &ya2, &ya3,
+                     &i_rows, &i_cols, &ts};
+    unsigned blocks = (unsigned) ((rows + 63) / 64);
+    int rc = launch(g_kernel_gemm_w4a16, blocks, 1, 1, 128, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
 int32_t bi_gemm_nvfp4_k4t(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t codes,
                          int64_t scales, int64_t x0, int64_t x1, int64_t x2, int64_t x3,
                          int64_t rows, int64_t cols, int64_t ts_bits, int64_t rows_per,
