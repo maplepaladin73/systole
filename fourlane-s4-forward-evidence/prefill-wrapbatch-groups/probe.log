@@ -1,40 +1,44 @@
 kv_attn_partial_m: 69760 B dynamic shared, 256 threads, 1 block/SM (8.24)
-wave = 170 SMs x 1 block/SM = 170 blocks; grid = (2 kv_heads, groups)
+wave = 170 SMs x 1 block/SM = 170 blocks; grid = (2 kv heads, groups)
 
-windowed allocated groups (kv_wave_group_window(2048)): 32
+windowed allocated groups: kv_wave_group_window(2048) = 32
 wrapped span = min(npos0, cap) = 2048; kv_span_groups(32, 2048) = 32
+  (the span table's 2048 row is 64, clamped by the 32 the layer allocated)
 wrapped windowed launch: 64 blocks of 256 thr = 0.376 wave (62% of the 170 SMs idle)
-per block: 64 positions a group = 4.0 tiles of 16
 
-forward_prefill schedule: 68 layer calls a chunk (51 windowed, 17 global)
-global batch: groups = ceil(262144/170) = 1543 -> 3086 blocks = 18.2 waves per call, 17 calls
+batch span (end_max - lo) = 2048 + 7 = 2055
+kernel walk per group (per = ceil(span / groups), 16-position tiles):
+  groups=  32  per= 65  tiles=5  blocks=  64  wave= 0.38  active groups=  31  trailing partial group live= 40
+  groups=  48  per= 43  tiles=3  blocks=  96  wave= 0.56  active groups=  47  trailing partial group live= 34
+  groups=  64  per= 33  tiles=3  blocks= 128  wave= 0.75  active groups=  62  trailing partial group live=  0
+  groups=  85  per= 25  tiles=2  blocks= 170  wave= 1.00  active groups=  81  trailing partial group live=  0
+  groups= 128  per= 17  tiles=2  blocks= 256  wave= 1.51  active groups= 120  trailing partial group live=  0
+  groups= 170  per= 13  tiles=1  blocks= 340  wave= 2.00  active groups= 157  trailing partial group live=  0
+  groups= 256  per=  9  tiles=1  blocks= 512  wave= 3.01  active groups= 227  trailing partial group live=  0
 
-group sweep of a wrapped windowed call (span 2048):
-  groups=  32  blocks=  64   0.38 wave    64.0 positions a group   4.00 tiles of 16
-  groups=  48  blocks=  96   0.56 wave    42.7 positions a group   2.67 tiles of 16
-  groups=  64  blocks= 128   0.75 wave    32.0 positions a group   2.00 tiles of 16
-  groups=  85  blocks= 170   1.00 wave    24.1 positions a group   1.51 tiles of 16
-  groups= 128  blocks= 256   1.51 wave    16.0 positions a group   1.00 tiles of 16
-  groups= 170  blocks= 340   2.00 wave    12.0 positions a group   0.75 tiles of 16
-  groups= 256  blocks= 512   3.01 wave     8.0 positions a group   0.50 tiles of 16
+8.21 zz_s7i_groups 2048-window sweep (split scalar kernel, same grid families):
+  groups=  32     34.1 us  blocks=  64   0.38 wave
+  groups=  64     26.1 us  blocks= 128   0.75 wave
+  groups= 128     31.2 us  blocks= 256   1.51 wave
+  groups= 256     50.0 us  blocks= 512   3.01 wave
+  measured optimum for a 2048 window: 64 groups (26.1 us) vs 32 (34.1 us), 1.31x;
+  past 64 the fold and the second wave claw it back (128: 31.2, 256: 50.0)
 
-8.47 BIGN_M sweep (262136 span, 8 positions, 256-thread m kernel):
-  groups=  85    797.0 us  blocks= 170   1.00 wave
-  groups= 128   1054.5 us  blocks= 256   1.51 wave
-  groups= 170    826.8 us  blocks= 340   2.00 wave
-  groups= 256   1088.4 us  blocks= 512   3.01 wave
-  groups= 340    900.4 us  blocks= 680   4.00 wave
-  groups= 512   1069.5 us  blocks=1024   6.02 wave
-  (full-span walk: a block walks span/groups positions, so half a wave costs ~the same)
+8.47 trace, interleaved arm 8.72 replaced (per position): 41.9 us partial + fold
+  combine fold: 10.0 us at 32 groups, 68.6 us at 256 -> 0.262 us a group
+  (the fold walks every group slot; raising the count pays this slope on each call)
 
-8.72 delta: 53.32 -> 45.3 ms chunk = -8.02 ms over 51 wrapped layer calls = 157 us a call
-  interleaved call: 8 x (41.9 attend + 2.1 put) = 352 us
-  wrapped call: ~195 us  (snap + put8 + attend8_wrap)
-  wrapped attention launch: ~193 us against 8 x 41.9 = 335 us
+8.72 measured chunk: 53.32 -> 45.3 ms = -8.02 ms over 51 wrapped windowed layer calls = 157 us a layer call
+  that is the WHOLE 8.72 change (snap + put8 + attend8_wrap vs 8x(put + attend)),
+  not the attention launch alone; the first cut of this probe read it as the launch.
 
-  groups= 64: 2.0 tiles a block vs 4.0 -> ~96 us (save 96 us/call -> 4.9 ms of the 45.3 ms chunk, 10.8%)
-  groups= 85: 1.5 tiles a block vs 4.0 -> ~73 us (save 120 us/call -> 6.1 ms of the 45.3 ms chunk, 13.5%)
-  groups=128: 1.0 tiles a block vs 4.0 -> ~48 us (save 144 us/call -> 7.4 ms of the 45.3 ms chunk, 16.3%)
+Bound on a 2048-window group raise, from the sweep the record actually holds:
+  groups= 64: sweep  26.1 vs  34.1 us ->   8.0 us - fold +  8.4 us =  -0.4 us/call -> -0.02 ms of the 45.3 ms chunk (-0.0%)
+  groups=128: sweep  31.2 vs  34.1 us ->   2.9 us - fold + 25.1 us = -22.2 us/call -> -1.13 ms of the 45.3 ms chunk (-2.5%)
+  The sweep is the split scalar kernel at one position, not the m kernel at eight;
+  it bounds the shape (the 2048-window optimum is 64 groups) but not the m kernel's
+  exact rate.  The gate is the m kernel's own 2048 sweep, zz_s7q_wingroups.blood, run
+  in a free GPU window.
 
-Bound: the CALL is only ~185 us of the 45.3 ms chunk (51 x 185 = 9.4 ms); the chunk's other ~36 ms (17 global attention ~14 ms, weights ~11 ms, elementwise ~9 ms) is untouched.  So the whole windowed-attention slice is 9.4 ms / 20.8% of the chunk.
-Gate: parity of the wrapped arm against the interleaved arm (0.05 bound, zz_s7p) and the batched chunk at 262144 against 45.3 ms.
+Upper bound if the whole wrapped attention call were the delta: 157 us a call x 51 = 8.0 ms
+  (the entire wrapped attention slice is at most 8.0 ms of the 45.3 ms chunk, so no group raise can save more than that).

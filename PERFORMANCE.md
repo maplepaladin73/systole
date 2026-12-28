@@ -3805,64 +3805,89 @@ zz_s9c_sample 2/2, glimmer_serve4 20/20, glimmer_resident four lanes 7/7) and
 `fourlane-s4-forward-evidence/prefill-wrapped-ring/` (README, `gpu-gates.txt`, `gates.log`,
 probes, `nvrtc_check.py`).
 
-### 8.73 The wrap-batch attention fills 0.38 of the card: 64 blocks on 170 SMs (CPU probe, no GPU run)
+### 8.73 The wrap-batch attention fills 0.38 of the card -- and the group raise is worth ~0, not the 4.9-7.4 ms priced (CPU probe, no GPU run)
 
-8.72's wrapped windowed arm (51 layer calls a chunk at depth) runs `kv_attn_partial_m` through
-`kv_attend_dev8_wrap`, which takes its group count from `kv_span_groups(l.groups, span)`.
-A windowed layer allocates `l.groups = kv_wave_group_window(2048) = max(32, ceil(2048/170))
-= 32` (wave 170 is `kv_wave_groups()`'s occupancy query on the 512-thread `kv_attn_partial`;
-stored logs: `kv wave groups=170 sms=170 occ=2 heads=2`), and the wrapped span is the ring
-(2048), so `kv_span_groups(32, 2048) = 32`. `bi_kv_attn_launch_m` launches grid
-`(2 kv_heads, groups)`: **64 blocks of 256 threads** with 69760 B dynamic shared = one block an
-SM (8.24: 123 registers, 69760 B shared, one block of eight warps a multiprocessor) = **0.376
-wave of the 170 SMs** — 62 % of the card idle, each block walking `2048/32 = 64` positions
-(4 tiles of 16).
+8.72's wrapped windowed arm (51 layer calls a chunk at depth) runs `kv_attn_partial_m`
+through `kv_attend_dev8_wrap`, which takes its group count from `kv_span_groups(l.groups,
+span)`. A windowed layer allocates `l.groups = kv_wave_group_window(2048) = max(32,
+ceil(2048/170)) = 32` (wave 170 is the `kv_wave_groups()` occupancy query on the 512-thread
+`kv_attn_partial`; stored logs: `kv wave groups=170 sms=170 occ=2 heads=2`), and the wrapped
+span is the ring (2048), so `kv_span_groups(32, 2048) = min(64, 32) = 32` -- the span table's
+2048 row is 64, clamped by the 32 the layer allocated. `bi_kv_attn_launch_m` launches grid
+`(2 kv_heads, groups)`: **64 blocks of 256 threads** with 69760 B dynamic shared = one block
+an SM (8.24: 123 registers, 69760 B shared, one block of eight warps a multiprocessor) =
+**0.376 wave of the 170 SMs** -- 62 % of the card idle.
 
-| groups | blocks | wave | positions a group | tiles a block |
+| groups | blocks | wave | per = ceil(2055/g) | tiles of 16 a block |
 |---|---|---|---|---|
-| **32 (shipped)** | 64 | 0.38 | 64 | 4.0 |
-| 64 | 128 | 0.75 | 32 | 2.0 |
-| 85 | 170 | 1.00 | 24 | 1.5 |
-| 128 | 256 | 1.51 | 16 | 1.0 |
+| **32 (shipped)** | 64 | 0.38 | 65 | **5** |
+| 48 | 96 | 0.56 | 43 | 3 |
+| 64 | 128 | 0.75 | 33 | 3 |
+| 85 | 170 | 1.00 | 25 | 2 |
+| 128 | 256 | 1.51 | 17 | 2 |
+| 170 | 340 | 2.00 | 13 | 1 |
+| 256 | 512 | 3.01 | 9 | 1 |
 
-`probe_fill.py` (CPU-only) reads the shipped formulas and the stored calibrations. From
-8.72's own delta (8.70 chunk 53.32 -> 8.72 chunk 45.3 ms = -8.02 ms over 51 wrapped windowed
-layer calls = 157 us a call) and 8.47's trace (interleaved `kv_attn_partial` grid
-`(1,32,2)` 41.9 us, `kv_put` 2.1 us: 8 x (41.9 + 2.1) = 352 us a call), the wrapped call is
-~195 us (snap + put8 + attend8_wrap) and the wrapped attention launch ~185 us against
-`8 x 41.9 = 335 us` (1.8x). The windowed-attention slice is 51 x 185 us = **9.4 ms of the
-45.3 ms chunk (20.8 %)**; the other ~36 ms (17 global attention ~14 ms, weights ~11 ms,
-elementwise ~9 ms) is untouched.
+**Correction (the first cut of this section was wrong).** It priced a group raise by scaling
+the wrapped call's time with the tiles a block walks, from a "~185 us at 32 groups" figure
+it inferred by subtracting 8.72's whole-chunk delta (53.32 -> 45.3 ms = -8.02 ms over 51
+windowed layer calls = 157 us a layer call) from the 8.47 trace's interleaved attention cost
+(`8 x 41.9 us`), and it predicted 4.9 ms (64 groups), 6.1 ms (85) or 7.4 ms (128) a chunk.
+Both steps are wrong:
 
-Price of a group raise, if the 2048-position call is tile/latency-bound (the 8.47 sweep is a
-262K-span walk and flat once one wave is filled, so it does not settle the 2048 case):
+- the 8.72 delta is a **changed call** -- `kv_snap + kv_put_b8 + kv_attend_dev8_wrap`
+  replacing `8 x (kv_put + kv_attend)` -- so 157 us a layer call is the whole swap, not the
+  attention launch; the first cut's own log printed `after_us - 2.1 = 193 us` against the
+  `~185 us` in its README and then scaled the 193;
+- the kernel's walk is `per = (span + groups - 1) / groups`, `begin = lo + grp * per`
+  (shim.c, `kv_attn_partial_m`), so the smooth "half the tiles" scaling is not available:
+  the wrapped 8-position batch has `end_max = npos + 7`, `span = 2055`, and g=85 and g=128 are
+  **two** tiles a block, not 1.5 and 1.0.
 
-| groups | saving a call | saving a chunk | share of the 45.3 ms chunk |
-|---|---|---|---|
-| 64 | 96 us | 4.9 ms | 10.8 % |
-| 85 (one wave) | 120 us | 6.1 ms | 13.5 % |
-| 128 | 144 us | 7.4 ms | 16.3 % |
+**What the record actually says about a 2048-window group raise.** The only group sweep that
+measured a 2048-position window is 8.21 `zz_s7i_groups`
+(`fourlane-s4-forward-evidence/group-sweep.log`, split scalar kernel, one lane):
 
-The combiner moves the other way: `kv_attn_combine` walks `groups` partials a head (stored
-trace: 10.0 us at 32 groups, 68.6 us at 256 -> ~0.27 us a group), so 85 groups adds ~14 us a
-call (~0.7 ms a chunk), about 11 % of the gain. `part8` is sized for
-`gmax = max(group_global, group_window) = 1543`, so a raised windowed count (up to 128) fits
-without a new allocation; the shim's `nbatch*32*groups*130*4` check still bounds it.
+| groups | 8 | 16 | 32 | **64** | 128 | 256 | 512 | 1024 |
+|---|---|---|---|---|---|---|---|---|
+| us | 101.6 | 55.7 | 34.0 | **26.1** | 31.4 | 49.9 | 85.6 | 160.0 |
 
-The change, not built (CPU-only iteration; no engine code moved): allocate a larger
-`group_window` (one wave of the 256-thread batch kernel = 85, or 128) and have
-`kv_attend_dev8_wrap` take the wave count for the wrapped span — the eight positions of a
-wrapped windowed layer all have span `cap`, so one count serves the batch. Gate: `zz_s7p_wrapbatch`
-parity (0.05 bound; worst 0.0074 at 8.72) and the batched chunk at 262144 against 45.3 ms.
-CPU gates green: blood check ok, blood build blood_inference.main --release ok
-(LIBRARY_PATH=/tmp), CPU test files glimmer_math 7/7, glimmer_http 9/9, glimmer_sample 4/4,
-glimmer_serve4 20/20, pack_engine 1/1, zz_s7b_tokens 4/4. Evidence:
+The 2048-window optimum is **64 groups**, 1.31x the 32 it got; past 64 the fold and the
+second wave claw it back. The fold moves the other way and walks every group slot: 8.47's
+trace has `kv_attn_combine` at 10.0 us at 32 groups and 68.6 us at 256 -> ~0.262 us a group.
+
+| groups | sweep (us) | gain vs 32 | fold added | net a call | chunk (51 calls) | share of 45.3 ms |
+|---|---|---|---|---|---|---|
+| 64 | 26.1 | 7.9 | +8.4 | **-0.5** | -0.03 ms | ~0 % |
+| 128 | 31.4 | 2.6 | +25.1 | **-22.5** | -1.15 ms | -2.5 % |
+
+At the measured 2048-window optimum the fold pays the group gain back to a rounding error;
+128 is a net loss. Two caveats keep this from being final: the sweep is the split scalar
+kernel at one position, not `kv_attn_partial_m` at eight, so the m kernel's own 2048 curve is
+unmeasured (8.47's `BIGN_M` sweep is 262136 span and flat once one wave is filled, so it does
+not settle 2048); and the wrapped attention is only a slice of the 157 us a layer call.
+The m kernel's 2048 sweep is the gate: `prototype/zz_s7q_wingroups.blood` times
+`kv_attn_batch_m_wrap` at a 2048 ring, fully wrapped (`npos0 = 100001`), over groups 32..256
+and checks every answer against the 32-group answer within the 0.05 attention parity bound.
+It must be run in a free GPU window (the 5090 was serving on port 8011 at the time).
+
+The change, if the sweep justifies it: allocate a larger `group_window` (candidate: 64, the
+8.21 2048-window optimum) and have `kv_attend_dev8_wrap` use the subject count for the wrapped
+span. `kv_batch_wrap_ok` requires all eight positions' counts to agree, and a wrapped
+windowed layer's spans are all `cap`, so one count serves the batch. `part8` is sized for
+`gmax = max(group_global, group_window) = 1543`, so up to 128 fits with no allocation change.
+Not built (CPU-only iteration; no engine code changed).
+
+What was verified CPU-only (the 5090 was serving on port 8011, ~25.7 GB used): `blood check`
+ok, `blood build blood_inference.main --release` ok (`LIBRARY_PATH=/tmp`), CPU test files
+glimmer_math 7/7, glimmer_http 9/9, glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine
+1/1, zz_s7b_tokens 4/4. Evidence:
 `fourlane-s4-forward-evidence/prefill-wrapbatch-groups/` (README, `probe_fill.py`,
 `probe.log`, `gates.log`).
 
 Survey (technique level, credited in section 9): CUTLASS `examples/77_blackwell_fmha`
-(Apache-2.0) — context-phase FMHA tiles Q/K per threadblock, the fill-matching lesson;
-FlashInfer `flashinfer/prefill.py` (Apache-2.0) — plan/run split and `num_splits` from SM
+(Apache-2.0) -- context-phase FMHA tiles Q/K per threadblock, the fill-matching lesson;
+FlashInfer `flashinfer/prefill.py` (Apache-2.0) -- plan/run split and `num_splits` from SM
 count x CTAs/SM, the shape of a wave-derived group count; vLLM, SGLang, llama.cpp and
 TileLang surveyed in 8.65-8.72, no new mechanism for this slice.
 
@@ -3932,7 +3957,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | one launch of N blocks, blockIdx selecting the lane/position, in place of N single-block launches (the `*_l4` lane twins, the `*_8` eight-position twins, `kv_put_b8` §8.70) | the same batching-of-tiny-launches idea as vLLM's piecewise CUDA-graph capture (`cudagraph_utils.py`) and FlashInfer's plan/run split, where fixed-shape batched launches stand in for per-item ones (Apache-2.0); the per-block exact-mapping invariance is ours (§8.6, §8.35, §8.52, §8.69) |
 | the ring-wrap serial windowed arm priced at 714 removable launches a chunk (§8.71; corrected from 546 by the schedule census) | the correctness boundary is the engine's own (§8.6: the wrapped ring makes the batch a different computation, so write and read stay interleaved a position at a time); the snapshot-and-resolve shape follows the same block-per-position exact-mapping invariance as `kv_put_b8` (§8.70) and the tensored `kv_attn_batch_m` geometry (§8.25). The survey of TileLang (Apache-2.0, sm_120 NVFP4 tiled block-scaled GEMM), vLLM token-budget chunked prefill, SGLang overlap scheduling, FlashInfer plan/run and llama.cpp CUDA graphs found no new mechanism for this slice (§8.71) |
 | the wrapped-ring batch arm: pre-batch snapshot of the eight overwritten ring slots, fused `kv_put_b8`, wrapped `kv_attn_batch_m` resolving a clobbered window slot to its snapshot row (§8.72) | the block-per-position exact-mapping invariance of `kv_put_b8` (§8.70) and `kv_attn_batch_m` (§8.25) applied across the ring-wrap correctness boundary (§8.6), plus the batch-of-tiny-launches shape of vLLM's piecewise capture / FlashInfer's plan-and-run already credited above; the snapshot index and the per-warp window bounds are the engine's own (the batch_m kernel had never been called through a wrapped window) |
-| sizing an attention launch's group count from the SM count so the grid fills the card (the wrap-batch call fills 0.376 wave at 32 groups, §8.73) | the fill-matched grid sizing of CUTLASS's context-phase FMHA tiling (`examples/77_blackwell_fmha`, Apache-2.0) and the `num_splits` = CTAs/SM x SM count shape of FlashInfer's plan/run split (`flashinfer/prefill.py`, Apache-2.0), the same shape 8.21's wave-derived global group already uses; the wrapped-span group-count arithmetic and the 8.72 delta decomposition are ours (§8.73) |
+| sizing an attention launch's group count from the SM count so the grid fills the card (the wrap-batch call fills 0.376 wave at 32 groups, §8.73) | the fill-matched grid sizing of CUTLASS's context-phase FMHA tiling (`examples/77_blackwell_fmha`, Apache-2.0) and the `num_splits` = CTAs/SM x SM count shape of FlashInfer's plan/run split (`flashinfer/prefill.py`, Apache-2.0), the same shape 8.21's wave-derived global group already uses; the wrapped-span group-count arithmetic, the kernel's `per = ceil(span/groups)` tile walk and the 8.72 delta decomposition are ours (§8.73) |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.
