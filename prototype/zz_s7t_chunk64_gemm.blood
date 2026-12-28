@@ -112,19 +112,23 @@ test "s7t chunk-64 wide weight kernel: parity against the shipped w4a16 and rate
 
         // per-token reference: x token t's row -> lane 0 of a 4-lane w4a16 call (other lanes zero)
         let xr: [cuda.Buffer; 4] = [
-            cuda.Gpu.alloc(s7t_round(cols * 4u64, S7T_CH_B))?,
-            cuda.Gpu.alloc(s7t_round(cols * 4u64, S7T_CH_B))?,
-            cuda.Gpu.alloc(s7t_round(cols * 4u64, S7T_CH_B))?,
-            cuda.Gpu.alloc(s7t_round(cols * 4u64, S7T_CH_B))?,
+            cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?,
         ]
         let yr: [cuda.Buffer; 4] = [
-            cuda.Gpu.alloc(s7t_round(rows * 4u64, S7T_CH_B))?,
-            cuda.Gpu.alloc(s7t_round(rows * 4u64, S7T_CH_B))?,
-            cuda.Gpu.alloc(s7t_round(rows * 4u64, S7T_CH_B))?,
-            cuda.Gpu.alloc(s7t_round(rows * 4u64, S7T_CH_B))?,
+            cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?,
         ]
         let row: Vec<f32> = Vec.with_capacity(cols)
         for _ in 0..cols { row.push(0.0f32) }
+        // lanes 1..3 stay zero (the comment above); cudaMalloc memory is not zeroed
+        cuda.Gpu.upload(xr[1u64], row.view_of())?
+        cuda.Gpu.upload(xr[2u64], row.view_of())?
+        cuda.Gpu.upload(xr[3u64], row.view_of())?
         let worst: f32 = 0.0f32
         let bad: u64 = 0u64
         let agree: u64 = 0u64
