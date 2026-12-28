@@ -1,0 +1,32 @@
+translation unit: 259834 bytes
+  kv_attn_partial_m8     present
+  kv_attn_partial_m4     present
+  kv_attn_combine        present
+nvrtcCreateProgram rc=0
+nvrtcCompileProgram rc=0
+log:
+shim.cu(3686): warning #177-D: variable "my_end" was declared but never referenced
+    const long long my_end = npos;
+                    ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+shim.cu(4002): warning #177-D: variable "my_end" was declared but never referenced
+    const long long my_end = npos;
+                    ^
+
+shim.cu(219): warning #1556-D: name linkage conflicts with previous declaration of variable "smem" (declared at line 66)
+    extern __shared__ float smem[];
+                            ^
+
+
+
+== the price (8 positions x the group's span = 8 x 134.2 MB read) ==
+  DRAM m4 rate 1005 GB/s    + 7 L2 passes: 357 us a call; 17 calls 6.1 ms; saving 8.0 ms (17.6% of 45.3)
+  DRAM ceiling 1690 GB/s    + 7 L2 passes: 303 us a call; 17 calls 5.2 ms; saving 8.9 ms (19.7% of 45.3)
+  if the L2 misses all seven re-reads: 1068 us a call, 17 calls 18.2 ms (a regression)
+
+== what the gate measures (zz_s7r_warpattn.blood) ==
+  parity: m8 vs kv_attn_batch_m at 262136, 8 positions, bound 0.05
+  rate:   m8 vs m at 262136, groups 85/170/256 (the L2 question)
+  engine: the batched chunk at 262144 against 45.3 ms (head_all)

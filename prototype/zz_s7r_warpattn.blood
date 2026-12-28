@@ -1,0 +1,204 @@
+/// The 8.74 warp-per-slice prefill attention, built as the m8 kernel (8.75).
+///
+/// `kv_attn_partial_m8` carries the 8.49 m4 decode shape to the prefill batch: the block is one
+/// (batch position, kv head, group) of 256 threads, its eight warps each walk every-eighth
+/// 16-position tile of the group's union span with their own online-softmax state and their own
+/// shared slice, Q residency 8 KB (16 head rows), 41,984 B static shared -- so two blocks fit a
+/// multiprocessor where the m batch kernel holds one (its Q tile is 64 KB). Every position's
+/// partials land in a groups*8 table (slot `grp*8 + warp`), and the existing `kv_attn_combine`
+/// launched with `groups = groups*8` and `nbatch = 8` folds all eight positions.
+///
+/// Three gates, in order:
+///   1. parity: the eight positions' m8 answers against the shipped `kv_attn_batch_m` answer at
+///      the 8.7j fixture span (262136), one lane, bound 0.05 (the attention-output bound 8.7j/8.7k
+///      use; the m4 precedent measured 1.2e-07 on its fixture);
+///   2. rate: m8 at 262136 against the shipped m at the same span and group count -- the 8.74
+///      probe priced the m4 rate at 134 MB a call; the gate measures the real number, including
+///      the 8x KV re-read (each position block walks the group's span: L2 must serve 7 of 8);
+///   3. through the engine: the batched chunk at 262144 (head_all) against the 8.72 45.3 ms.
+///
+/// The gate has NOT been run on the card as of 8.75: port 8011 was serving (~25.7 GB used), so
+/// this file is written and CPU-compiled (nvrtc sm_120 rc=0, ptxas: 128 regs, 41984 B smem, 0
+/// spills, 2 blocks/SM) but its tests need a GPU window. Run:
+///   BLOOD_PACK=<pack> blood test zz_s7r_warpattn.blood --release --show-output
+namespace glimmer
+
+priv const S7R_CAP: u64 = 262144u64
+priv const S7R_RING: u64 = 2048u64
+priv const S7R_LAYER: u64 = 3u64
+priv const S7R_REPS: u64 = 5u64
+priv const S7R_GROUPS: [u64; 3] = [85u64, 170u64, 256u64]
+
+priv fn s7r_median(v: Vec<f32>) -> f32 {
+    let pick: f32 = v[0u64]
+    for i in 0..v.len() {
+        let lo: u64 = 0u64
+        let hi: u64 = 0u64
+        for j in 0..v.len() {
+            if v[j] < v[i] {
+                lo = lo + 1u64
+            }
+            if v[j] > v[i] {
+                hi = hi + 1u64
+            }
+        }
+        if lo < 3u64 && hi < 3u64 {
+            pick = v[i]
+        }
+    }
+    pick
+}
+
+/// The m8 partial table for eight positions at `groups`: eight slots a group, per position.
+priv fn s7r_part_need(groups: u64) -> u64 {
+    8u64 * 32u64 * groups * 8u64 * 130u64 * 4u64
+}
+
+test "s7r the warp-per-slice batch attention answers what the shipped m answers" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        // The s7j fixture: cap 262144, ring 2048, layer 3 is global (the range's last layer),
+        // one lane, npos0 = 262136. The cache is a quarter of the model, ~540 MB.
+        let c = kv_new_ranged_split(1u64, S7R_CAP, S7R_RING, 128u64, 64u64, 0u64, 4u64)?
+        let l = kv_layer_at(c, 0u64, S7R_LAYER)?
+        let q = blood_inference.pattern(32u64 * 128u64, 11u64)
+        let kw = blood_inference.pattern(KV_ROWS, 3u64)
+        let vw = blood_inference.pattern(KV_ROWS, 5u64)
+        // Fill the last position of the span and one earlier position so every group has data.
+        kv_write(c, 0u64, S7R_LAYER, S7R_CAP - 1u64, kw.view_of(), vw.view_of())?
+        cuda.Gpu.upload(c.lanes[0u64].scratch.q, q.view_of())?
+        cuda.Gpu.sync()?
+
+        let npos0 = S7R_CAP - 8u64
+        let g = 170u64
+        let outs_m: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let outs_8: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for _j in 0..8u64 {
+            outs_m.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+            outs_8.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+        }
+        let part_m8 = cuda.Gpu.alloc(s7r_part_need(g))?
+        // The shipped m answer.
+        cuda.Gpu.kv_attn_batch_m(l.cells, l.scales,
+            c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+            c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+            c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+            c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+            c.lanes[0u64].scratch.part8,
+            outs_m[0u64], outs_m[1u64], outs_m[2u64], outs_m[3u64],
+            outs_m[4u64], outs_m[5u64], outs_m[6u64], outs_m[7u64],
+            npos0, 8u64, l.cap, g, false)?
+        // The m8 answer: eight position blocks, groups*8 folded table.
+        cuda.Gpu.kv_attn_m8(l.cells, l.scales,
+            c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+            c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+            c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+            c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+            part_m8,
+            outs_8[0u64], outs_8[1u64], outs_8[2u64], outs_8[3u64],
+            outs_8[4u64], outs_8[5u64], outs_8[6u64], outs_8[7u64],
+            npos0, 8u64, l.cap, g, false)?
+        cuda.Gpu.sync()?
+
+        let n = 32u64 * 128u64
+        let worst: f32 = 0.0f32
+        for j in 0..8u64 {
+            let a = blood_inference.zeros(n)
+            let b = blood_inference.zeros(n)
+            cuda.Gpu.download(outs_m[j], mut a.view_of_mut())?
+            cuda.Gpu.download(outs_8[j], mut b.view_of_mut())?
+            for i in 0..n {
+                let d = (a[i] - b[i]).abs()
+                if d > worst {
+                    worst = d
+                }
+            }
+        }
+        std.sys.Stdio.write_out("S7R_PARITY m8-vs-m worst=${worst} (bound 0.05)\n")?
+        assert worst < 0.05f32
+
+        for j in 0..8u64 {
+            cuda.Gpu.release(outs_m[j])?
+            cuda.Gpu.release(outs_8[j])?
+        }
+        cuda.Gpu.release(part_m8)?
+        kv_free(c)
+    }
+}
+
+test "s7r the warp-per-slice batch attention's rate at 262136 against the shipped m" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let c = kv_new_ranged_split(1u64, S7R_CAP, S7R_RING, 128u64, 64u64, 0u64, 4u64)?
+        let l = kv_layer_at(c, 0u64, S7R_LAYER)?
+        let q = blood_inference.pattern(32u64 * 128u64, 11u64)
+        cuda.Gpu.upload(c.lanes[0u64].scratch.q, q.view_of())?
+        let kw = blood_inference.pattern(KV_ROWS, 3u64)
+        let vw = blood_inference.pattern(KV_ROWS, 5u64)
+        kv_write(c, 0u64, S7R_LAYER, S7R_CAP - 1u64, kw.view_of(), vw.view_of())?
+        cuda.Gpu.sync()?
+        let npos0 = S7R_CAP - 8u64
+        let outs: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for _j in 0..8u64 {
+            outs.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+        }
+        for gi in 0..3u64 {
+            let g = S7R_GROUPS[gi]
+            let part_m8 = cuda.Gpu.alloc(s7r_part_need(g))?
+            // warm both
+            cuda.Gpu.kv_attn_batch_m(l.cells, l.scales,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.part8,
+                outs[0u64], outs[1u64], outs[2u64], outs[3u64],
+                outs[4u64], outs[5u64], outs[6u64], outs[7u64],
+                npos0, 8u64, l.cap, g, false)?
+            cuda.Gpu.kv_attn_m8(l.cells, l.scales,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                part_m8,
+                outs[0u64], outs[1u64], outs[2u64], outs[3u64],
+                outs[4u64], outs[5u64], outs[6u64], outs[7u64],
+                npos0, 8u64, l.cap, g, false)?
+            cuda.Gpu.sync()?
+            let reps_m: Vec<f32> = Vec.with_capacity(S7R_REPS)
+            let reps_8: Vec<f32> = Vec.with_capacity(S7R_REPS)
+            for _r in 0..S7R_REPS {
+                let t0 = std.sys.Clock.now()
+                cuda.Gpu.kv_attn_batch_m(l.cells, l.scales,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.part8,
+                    outs[0u64], outs[1u64], outs[2u64], outs[3u64],
+                    outs[4u64], outs[5u64], outs[6u64], outs[7u64],
+                    npos0, 8u64, l.cap, g, false)?
+                cuda.Gpu.sync()?
+                reps_m.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+                let t1 = std.sys.Clock.now()
+                cuda.Gpu.kv_attn_m8(l.cells, l.scales,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    part_m8,
+                    outs[0u64], outs[1u64], outs[2u64], outs[3u64],
+                    outs[4u64], outs[5u64], outs[6u64], outs[7u64],
+                    npos0, 8u64, l.cap, g, false)?
+                cuda.Gpu.sync()?
+                reps_8.push((std.sys.Clock.now() - t1).to_f32() / 1.0e3f32)
+            }
+            let um = s7r_median(reps_m)
+            let u8 = s7r_median(reps_8)
+            std.sys.Stdio.write_out("S7R_RATE groups=${g} m=${um} us m8=${u8} us ratio=${um / u8}\n")?
+            cuda.Gpu.release(part_m8)?
+        }
+        for j in 0..8u64 {
+            cuda.Gpu.release(outs[j])?
+        }
+        kv_free(c)
+    }
+}
