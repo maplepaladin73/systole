@@ -1,23 +1,38 @@
-// P1b 32-cell prefill attention kernel (H32, v2: Q fragments in registers).
+// P1b 32-cell prefill attention kernel (H32, v3: Q fragments in registers + fast exp + rescale skip).
 //
 // Block: 128 threads (4 warps) = 4 query positions x 16 heads of one kv head; warp w owns
 // position tile*4 + w; cells stream in tiles of 32.  Q stays the shipped split f16 hi/lo pair
 // but is held in registers (64 u32 a lane: qh[8][4] + ql[8][4] for 8 k-chunks x 4 A-fragment
 // regs), loaded once at kernel start, so there is no Q shared memory and no Q LDS in the loop.
 // K/V int8 codes are dequantised block-cooperatively once a tile into shared f16 (k16 row-major
-// [32 cells][132 halves], v16t transposed [128 dims][32 cells]); the codes are unscaled int8 ->
+// [32 cells][18 u32 words], v16t transposed [128 dims][34 halves]); the codes are unscaled int8 ->
 // f16 (exact in f16), the per-cell K scale is applied to the score and the V scale folded into
 // P, exactly like the shipped kv_attn_mp_body, so the mma arithmetic is the shipped one.
 //
-// Shared: k16 32*132*2 = 8,448 | v16t 128*32*2 = 8,192 | ksf 128 | vsf 128 -> 16,896 B.
-// __launch_bounds__(128, 3): occupancy register limited at 3 blocks/SM = 12 warps/SM
-// (v1: 8 warps/SM, 49,664 B and 128 regs).
+// v3 (this revision): (1) exact-equality rescale skip -- when the tile max does not raise a
+//   row's anchor the correction scale is exactly 1, so skip the exp and the 64 dreg rescales
+//   (FlashInfer's no_correction path); (2) ex2.approx.ftz via a single MUFU.EX2 for the P
+//   and rescale exponentials (base-e * LOG2E, basalt's exp2 path); (3) the shared k16/v16t
+//   rows are padded (18 u32 words / 34 halves) so the 8-lane mma B-fragment loads hit distinct
+//   banks (v2's stride 132h/32h gave 4-way conflicts); (4) dead my_end warning gone.
+//
+// Shared: k16 32*18*4 = 2,304 B | v16t 128*34*2 = 8,704 B | ksf 128 | vsf 128 -> 11,264 B.
+// __launch_bounds__(128, 3): 3 blocks/SM = 12 warps/SM (128 threads x 168 regs = 64,512 of
+// 65,536).  v2 was 16,896 B (k16 padded rows) and 168 regs.
 //
 // Standalone for NVRTC (raw PTX only); the shim embeds this same file.
 
-#define H32_SK 132
-#define H32_SV 32
-#define H32_SMEM 16896
+#define H32_SK 18    // u32 words a k row: 16 + 2 pad -> bank step 18 (8 lanes distinct)
+#define H32_SV 34    // halves a v dim row: 32 + 2 pad -> bank step 17 words
+#define H32_SMEM 11264
+
+// v3: base-e -> ex2 (single MUFU.EX2 instruction, ftz); LOG2E constant folded by ptxas.
+#define H32_LOG2E 1.4426950408889634f
+__device__ __forceinline__ float h32_exp(float x) {
+  float r;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x * H32_LOG2E));
+  return r;
+}
 
 __device__ __forceinline__ float h32_wmax(float v) {
   v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
@@ -111,9 +126,9 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
   const long long my_lo = (windowed != 0 && my_end > cap) ? (my_end - cap) : 0;
 
   extern __shared__ char dynsm[];
-  unsigned short * k16 = (unsigned short *) (dynsm);
-  unsigned short * v16t = (unsigned short *) (dynsm + 32 * H32_SK * 2);
-  float * ksf = (float *) (dynsm + 32 * H32_SK * 2 + 128 * H32_SV * 2);
+  unsigned * k16 = (unsigned *) (dynsm);                       // 32 cells x 18 words (16 code words + 2 pad)
+  unsigned short * v16t = (unsigned short *) (dynsm + 32 * H32_SK * 4);   // 128 dims x 34 halves (32 + 2 pad)
+  float * ksf = (float *) (dynsm + 32 * H32_SK * 4 + 128 * H32_SV * 2);
   float * vsf = ksf + 32;
 
   // ---- Q A-fragments into registers: lane (g4, t4) holds the m16n8k16 A layout of rows g4 and
@@ -187,15 +202,11 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
         const uint4 ku1 = *(const uint4 *) (cp1 + kvh * 128 + d0);
         unsigned wk[8];
         h32_pack16(ku0, wk);
-        unsigned long long * kd0 = (unsigned long long *) (k16 + (size_t) c0 * H32_SK + d0);
-        for (int q = 0; q < 4; ++q) {
-          kd0[q] = ((unsigned long long) wk[q * 2]) | (((unsigned long long) wk[q * 2 + 1]) << 32);
-        }
+        unsigned * kd0 = k16 + (size_t) c0 * H32_SK + (d0 >> 1);
+        for (int q = 0; q < 8; ++q) kd0[q] = wk[q];
         h32_pack16(ku1, wk);
-        unsigned long long * kd1 = (unsigned long long *) (k16 + (size_t) (c0 + 1) * H32_SK + d0);
-        for (int q = 0; q < 4; ++q) {
-          kd1[q] = ((unsigned long long) wk[q * 2]) | (((unsigned long long) wk[q * 2 + 1]) << 32);
-        }
+        unsigned * kd1 = k16 + (size_t) (c0 + 1) * H32_SK + (d0 >> 1);
+        for (int q = 0; q < 8; ++q) kd1[q] = wk[q];
       }
       {
         const uint4 kv0 = *(const uint4 *) (cp0 + 256 + kvh * 128 + d0);
@@ -234,8 +245,9 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
 #pragma unroll
         for (int f = 0; f < 4; ++f) {
           const int ncell = f * 8 + g4;
-          const unsigned b0 = *(const unsigned *) (k16 + (size_t) ncell * H32_SK + kc * 16 + t4 * 2);
-          const unsigned b1 = *(const unsigned *) (k16 + (size_t) ncell * H32_SK + kc * 16 + t4 * 2 + 8);
+          const unsigned * krow = k16 + (size_t) ncell * H32_SK;
+          const unsigned b0 = krow[kc * 8 + t4];
+          const unsigned b1 = krow[kc * 8 + t4 + 4];
           asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                        : "+f"(sf[f][0]), "+f"(sf[f][1]), "+f"(sf[f][2]), "+f"(sf[f][3])
@@ -265,19 +277,25 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
       mx1 = h32_wmax(mx1);
       const float mn0 = fmaxf(m0, mx0);
       const float mn1 = fmaxf(m1, mx1);
-      const float rc0 = __expf(m0 - mn0);
-      const float rc1 = __expf(m1 - mn1);
-      l0 *= rc0;
-      l1 *= rc1;
+      // v3: exact-equality skip (FlashInfer no_correction path).  When the tile max raises
+      // neither row's anchor the correction scale is exactly 1: skip both exps and all 64 dreg
+      // rescales.  The combined predicate is false on almost every tile once the running max
+      // has been set (the first few hundred cells), so the hot path pays one FSETP + BRA.
+      if (mn0 != m0 || mn1 != m1) {
+        const float rc0 = h32_exp(m0 - mn0);
+        const float rc1 = h32_exp(m1 - mn1);
+        l0 *= rc0;
+        l1 *= rc1;
 #pragma unroll
-      for (int nt = 0; nt < 16; ++nt) {
-        dreg[nt * 4 + 0] *= rc0;
-        dreg[nt * 4 + 1] *= rc0;
-        dreg[nt * 4 + 2] *= rc1;
-        dreg[nt * 4 + 3] *= rc1;
+        for (int nt = 0; nt < 16; ++nt) {
+          dreg[nt * 4 + 0] *= rc0;
+          dreg[nt * 4 + 1] *= rc0;
+          dreg[nt * 4 + 2] *= rc1;
+          dreg[nt * 4 + 3] *= rc1;
+        }
+        m0 = mn0;
+        m1 = mn1;
       }
-      m0 = mn0;
-      m1 = mn1;
 
       // ---- P (value scale folded in, split hi/lo) + PV, two 16-cell k-steps ----
 #pragma unroll
@@ -291,10 +309,10 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
           const int n0 = f * 8 + t4 * 2;
           const bool liv0 = (n0 >= my_lo_off) && (n0 < my_live) && (n0 < live);
           const bool liv1 = (n0 + 1 >= my_lo_off) && (n0 + 1 < my_live) && (n0 + 1 < live);
-          const float e00 = liv0 ? __expf(sf[f][0] - m0) : 0.0f;
-          const float e01 = liv1 ? __expf(sf[f][1] - m0) : 0.0f;
-          const float e10 = liv0 ? __expf(sf[f][2] - m1) : 0.0f;
-          const float e11 = liv1 ? __expf(sf[f][3] - m1) : 0.0f;
+          const float e00 = liv0 ? h32_exp(sf[f][0] - m0) : 0.0f;
+          const float e01 = liv1 ? h32_exp(sf[f][1] - m0) : 0.0f;
+          const float e10 = liv0 ? h32_exp(sf[f][2] - m1) : 0.0f;
+          const float e11 = liv1 ? h32_exp(sf[f][3] - m1) : 0.0f;
           lsum0 += e00 + e01;
           lsum1 += e10 + e11;
           const float vs0 = vsf[n0];
