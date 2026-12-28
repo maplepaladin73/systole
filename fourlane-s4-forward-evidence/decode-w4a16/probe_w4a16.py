@@ -69,9 +69,25 @@ def main():
         cover_us = inflight / CARD_BW * 1e6
         print(f"  {st} stages: {inflight/1e6:.2f} MB in flight -> covers {cover_us:.2f} us at 1.79 TB/s")
     print()
-    print("the built kernel (ptxas, sm_120): 74 regs, 36864 B smem, 128 threads, 0 spills")
-    print("  -> 2 blocks/SM by smem (8 warps/SM); one 9216 B stage issued ahead per block = 18 KB/SM")
-    print("  m16n8k16 lane: 4 A f16x2, 2 B f16x2, 4 f32 accumulators; e2m1 pair -> f16x2 + scale mul")
+    # ---- 8.77 GPU gate (the only card measurement so far) -----------------------------
+    w_mb = 19968 * 6656 // 2 + 19968 * 6656 // 16
+    print("8.77 GPU gate (zz_s8a_w4a16, cold ffn gate 19968 x 6656 = 74.76 MB):")
+    print(f"  gemm_nvfp4_w4a16 (plain ld.global staging) 457 us -> {w_mb/457e-6/1e9:.0f} GB/s")
+    print(f"  gemm_nvfp4_k4t  (f16-mma reference)         71 us -> {w_mb/71e-6/1e9:.0f} GB/s")
+    print(f"  parity 1.64e-4, 4/4 lanes; rate claim 1.4 TB/s missed by {1.4e12/(w_mb/457e-6):.1f}x")
+    print()
+    print("8.77 SASS (ptxas sm_120): 5432 instrs, 390 BRA, 544 FSEL, 515 ISETP.NE, 224 F2F, 64 HMUL2")
+    print("  root cause: w4_e2m1_f16/w4_sc_f16x2 were if-chains over the 8 magnitudes (branches per nibble)")
+    print()
+    print("8.78 (CPU-built, GPU gate pending):")
+    print("  staging: cp.async.cg 16 B codes (4 pieces/thread strided), cp.async.ca 8 B scales (1/thread),")
+    print("           4-stage ring, prologue ST=4 stages, wait_group<3> (wait_group 0 at the tail),")
+    print("           commit_group each stage; 8.76 ordering: wait -> sync -> compute -> sync -> issue c+ST")
+    print("  decode: branchless PRMT e2m1x2 table (2 codes -> f16x2) + bit-math e4m3 -> f16 (selp for e=0)")
+    print("  SASS: 2304 instrs, 44 BRA, 128 PRMT, 64 HMUL2, 64 F2F, 40 LDGSTS (16B) + 10 LDGSTS (8B), 16 HMMA")
+    print("  ptxas: 68 regs, 36,864 B smem, 0 spills, 0 stack; 2 blocks/SM by smem (8 warps/SM)")
+    print("  bytes in flight: 170 blocks x 4 stages x 9216 B = 6.27 MB -> covers 3.5 us at 1.79 TB/s")
+    print("  (k4t 71 us for 74.76 MB = 1.05 TB/s at its 1024-thread 2-stage TMA shape)")
 
 
 if __name__ == "__main__":

@@ -1,3 +1,38 @@
+
+## 8.78 — the rate fix: cp.async ring + branchless decode (CPU-only iteration)
+
+The 8.77 GPU gate (`zz_s8a_w4a16`, 2026-12-28) ran parity **1.64e-4, 4/4 lanes** but the rate
+came in at **163 GB/s cold on the ffn gate (457 us) against k4t's 71 us (1.05 TB/s)** — 9.1 %
+of the 1.79 TB/s card, so the plain `ld.global` staging + if-chain decode were the bug, not
+the memory system. This iteration (port 8011 serving -> CPU-only) replaces both:
+
+* staging: `cp.async.cg.shared.global` 16 B code pieces (512 pieces / 128 threads = 4 a
+  thread, strided `p = tid + 128k`, row p>>3, piece p&7) + `cp.async.ca.shared.global` 8 B
+  scale half-rows (one a thread); 4-stage ring; prologue ST = 4 stages with one
+  `commit_group` each; wait `wait_group<3>` (wait_group 0 in the tail), `__syncthreads()`,
+  compute, `__syncthreads()`, issue chunk c+ST, commit (8.76 ordering). Bounded tails use
+  the PTX src-size 0 zero-fill;
+* decode: branchless `w4_e2m1x2_f16x2` (PRMT magnitude table) and `w4_e4m3_f16` (f16 bit
+  arithmetic + selp for the e=0 subnormal table) — bit-identical to the 8.77 decoders for
+  all 256 code bytes and 255 finite scale bytes (verifier: `nvrtc_check.py` + the CPU
+  cross-check excerpt in `probe.log`); the `xk[4]` / `yp[4]` local pointer arrays are gone
+  (0 stack, 0 spills, 68 regs);
+* SASS: 5432 -> 2304 instructions, 390 -> 44 branches, 128 PRMT, 64 HMUL2, 64 F2F, 16 HMMA,
+  40 LDGSTS.E.BYPASS.128 (16 B) + 10 LDGSTS.E.64 (8 B); wait lowers to `DEPBAR.LE SB0, 0x3`.
+
+CPU gates (all green): NVRTC sm_120 rc=0; ptxas 68 regs / 36,864 B smem / 0 spills / 0
+stack; gcc `-fsyntax-only` of the shim; `blood check`; `blood build blood_inference.main
+--release` with `LIBRARY_PATH=/tmp`; `blood lint`; glimmer_math 7/7, glimmer_http 9/9,
+glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine 1/1, zz_s7b_tokens 4/4.
+
+GPU gate still pending (same command as 8.77):
+```
+cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+BLOOD_PACK=<pack> blood test zz_s8a_w4a16.blood --release --show-output
+```
+Expected: parity <= 0.05 (8.77: 1.64e-4), ffn gate >= 1.4 TB/s; then zz_s5_262k, zz_s3_gemv_k4m,
+zz_s7h_pipe, zz_s6_prefill_parity, full suite, `blood build --release`.
+
 # 8.77 — P0: tensor-core W4A16 decode weight kernel
 
 The slice: the 18.0 GB of NVFP4 weights a four-lane decode step reads (68 layer calls + the head),

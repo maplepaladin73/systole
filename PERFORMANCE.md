@@ -4239,6 +4239,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | the wrapped-ring batch arm: pre-batch snapshot of the eight overwritten ring slots, fused `kv_put_b8`, wrapped `kv_attn_batch_m` resolving a clobbered window slot to its snapshot row (§8.72) | the block-per-position exact-mapping invariance of `kv_put_b8` (§8.70) and `kv_attn_batch_m` (§8.25) applied across the ring-wrap correctness boundary (§8.6), plus the batch-of-tiny-launches shape of vLLM's piecewise capture / FlashInfer's plan-and-run already credited above; the snapshot index and the per-warp window bounds are the engine's own (the batch_m kernel had never been called through a wrapped window) |
 | sizing an attention launch's group count from the SM count so the grid fills the card (the wrap-batch call fills 0.376 wave at 32 groups, §8.73) | the fill-matched grid sizing of CUTLASS's context-phase FMHA tiling (`examples/77_blackwell_fmha`, Apache-2.0) and the `num_splits` = CTAs/SM x SM count shape of FlashInfer's plan/run split (`flashinfer/prefill.py`, Apache-2.0), the same shape 8.21's wave-derived global group already uses; the wrapped-span group-count arithmetic, the kernel's `per = ceil(span/groups)` tile walk and the 8.72 delta decomposition are ours (§8.73) |
 | carrying the m4 warp-per-slice geometry (8 warps walk every-eighth tile of the group, Q residency 8 KB, 2 blocks/SM) from the decode attention to the prefill full-span call (§8.74) | the shape is this engine's own 8.49 `kv_attn_partial_m4`, whose occupancy diagnosis followed the design study's section 4.1; the decode precedent measured it 696-1005 GB/s on the same int8 KV and split-f16 mma fragments. FlashInfer's plan/run split and CUTLASS's fill-matched FMHA tiling (Apache-2.0) are the general grid-shape credits already above; the prefill byte accounting and the served 170-group operating point are ours |
+| the W4A16 decode weight kernel's cp.async 4-stage staging ring (16-byte `cp.async.cg` code pieces, 8-byte `cp.async.ca` scale half-rows, one `commit_group` a stage, prologue ST stages, `wait_group<ST-1>`, wait->sync->compute->sync->issue ordering) and the branchless in-register E2M1/E4M3 decode (PRMT magnitude table for an E2M1 pair -> f16x2, bit arithmetic + selp for E4M3 -> f16) (§8.78) | basalt `src/kernels/cuda/window_gemm.cuh` (MIT) for the cooperative piece-strided `cp.async` staging, `cp_commit`/`cp_wait<ST-1>` ring and the per-thread in-register NVFP4 fragment; basalt `nvfp4_grouped_mma.cuh` (MIT) for the PRMT E2M1 pair table shape; CUTLASS `examples/79_blackwell_geforce_gemm` and `numeric_conversion.h` (BSD-3) for the sm_120 block-scaled geometry and the E2M1/E4M3-to-f16 conversion facts; vLLM `marlin_utils_fp4.py` (Apache-2.0) and llama.cpp `ggml-cuda/mmvq.cu` (MIT) for the Marlin-lineage in-register FP4 decode; the wait-then-sync ring ordering is this engine's own §8.76 |
 | building and measuring the prefill warp-per-slice kernel as `kv_attn_partial_m8` (m4 geometry at the 8-position call): exposure corrected to 8x 134 MB a call, ptxas 128 regs / 41984 B smem / 2 blocks/SM, measured parity 0.0 and a 1.5-1.75x rate regression at 85/170/256 groups, kernel removed (§8.75) | the block and loop were this engine's own 8.49 `kv_attn_partial_m4`; the 8x fold is the m4 convention (8.49). The corrected byte accounting, the resource check and the measured negative are ours |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
@@ -4493,3 +4494,85 @@ hi/lo activation split and the two 256-entry shared LUTs of the shipped TMA kern
 
 Credits: basalt `window_gemm.cuh` / `window_gemm_nvfp4.cu` (MIT), cutlass 79a sm_120
 block-scaled GEMM (BSD-3), vLLM Marlin fp4 (Apache-2.0), llama.cpp `mmvq.cu` (MIT).
+
+### 8.78 P0 rate fix: the W4A16 decode kernel gets the cp.async ring and branchless decode (CPU-only)
+
+The 8.77 GPU gate run (`zz_s8a_w4a16`, 2026-12-28, port 8011 free) pinned the arithmetic
+but not the rate: parity 1.64e-4 with 4/4 argmax lanes, and **163 GB/s cold on the ffn
+gate (457 us) against k4t's 71 us (1.05 TB/s)** — 9.1 % of the card and below the 60 %
+rule, so the staging geometry, not the memory system, was the bug. This iteration is
+CPU-only (port 8011 serving, 25.7 GB held on the 5090): build the next stage, no new
+card number yet.
+
+What 8.77 did: a 4-stage shared ring of a CH=256 chunk (codes 64 rows x 128 B = 8192 B,
+scales 16 x 64 = 1024 B -> 9216 B a stage, 36,864 B static shared), 64 rows a block, 128
+threads, per-thread in-register E2M1/E4M3 decode into `mma.m16n8k16` f16 with the four
+lane activations as the N=8 tile. But the staging was plain 4-byte `ld.global` + `st.shared`
+with byte-at-a-time scale reads, and `w4_e2m1_f16` / `w4_sc_f16x2` were `if`-chains over
+the 8 magnitudes / exponents: ptxas produced **5432 SASS instructions, 390 branches, 544
+FSEL, 515 ISETP.NE per chunk** for 16 mma (314 instructions a group per lane).
+
+What 8.78 changes (own code; technique credit below):
+
+* **staging is a real cp.async ring** (basalt `window_gemm.cuh`'s cooperative copy shape):
+  128 threads copy the 8192 B of codes as 512 16-byte pieces, four a thread strided
+  (`p = tid + k*128`, row = p >> 3, piece = p & 7) with `cp.async.cg.shared.global`, and
+  the 1024 B of scales as 128 8-byte half-rows (`cp.async.ca.shared.global`, 8 B); a
+  bounded tail uses the PTX src-size 0 zero-fill so the consumer needs no branch. One
+  `cp.async.commit_group` a stage; the prologue issues ST = 4 stages; the loop waits
+  `cp.async.wait_group<3>` (wait_group 0 once the tail leaves fewer than ST chunks ahead,
+  as the 8.76 ring does), one `__syncthreads()`, computes the chunk, `__syncthreads()`,
+  then issues chunk c + ST into the freed stage and commits — the 8.76 ordering, so the
+  overwrite always follows a barrier over the readers.
+* **decode is branchless in-register bit math**: an E2M1 pair -> f16x2 via a PRMT
+  magnitude table (`0x3E3C3800`/`0x46444240`, the two high bytes of the f16 value, the low
+  byte always 0, the sign bits from the nibble), and E4M3 -> f16 via the f16 bit
+  arithmetic `(b&0x7F)<<7 + 0x2000` with a one-instruction `selp` for the e = 0 subnormal
+  high-byte table `{00,18,1c,1e,20,21,22,23}`. Both are bit-identical to the 8.77 decoders
+  for all 256 code bytes / 255 finite scale bytes (CPU verifier in the evidence dir).
+* the trip `xk[4]` pointer array and the epilogue `yp[4]` array were also local-memory
+  spills (LDL/STL); both became direct selects — **0 stack bytes, 0 spills, 68 regs**.
+* **SASS 5432 -> 2304 instructions, 390 -> 44 branches, 128 PRMT, 64 HMUL2, 64 F2F, 16
+  HMMA; 40 LDGSTS.E.BYPASS.128 (16 B) + 10 LDGSTS.E.64 (8 B)**, and the wait lowers to
+  `DEPBAR.LE SB0, 0x3` in the steady state. 170 blocks x 4 stages x 9216 B = 6.27 MB in
+  flight covers 3.5 us at 1.79 TB/s, against a 0.26 us-per-chunk copy time at the gate
+  rate (74.76 MB / 1.4 TB/s over 494 chunks), so the staging latency is no longer the
+  wall. Geometry: 64 rows a block, 2 blocks/SM by 36,864 B static shared (sm_120 48 KB
+  static cap), 8 warps/SM; k4t is the same 64-row block at 1024 threads (2-stage TMA) and
+  measured 1.05 TB/s, so the difference is the staging/decode path, not the tile shape.
+
+Price: the slice is 22.1 ms of the 42.62 ms step; the gate remains 1.4 TB/s (12.86 ms ->
+step 33.36 ms, 0.78x), basalt's 1.6 TB/s is 11.25 ms, the card ceiling 10.06 ms. The
+8.77 457 us -> gate 53 us is the 9x this iteration is built to take; the GPU number does
+not exist yet.
+
+Gate **`prototype/zz_s8a_w4a16.blood`** (unchanged): parity on a 48 x 6656 rectangle
+against `gemm_nvfp4_k4t` and a CPU `pack.dequant` product (worst |d| <= 0.05, >= 3/4
+argmax lanes); cold rate on the five layer shapes (150,994,944 B flush subtracted), claim
+ffn gate (19968 x 6656, 74.76 MB) >= 1.4 TB/s. Command (GPU window, `BLOOD_PACK` set):
+
+```
+cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+BLOOD_PACK=<pack> blood test zz_s8a_w4a16.blood --release --show-output
+```
+
+After it passes: `zz_s5_262k` (step 42.62 -> <= 34 ms expected), `zz_s3_gemv_k4m`,
+`zz_s7h_pipe`, `zz_s6_prefill_parity`, the full suite, `blood build --release`.
+
+CPU gates (all green): NVRTC sm_120 compile of the kernel (`nvrtc_check.py`, rc 0);
+ptxas sm_120: 68 regs, 36,864 B smem, 0 spills, 0 stack; gcc `-fsyntax-only` of
+`vendor/cuda/shim.c`; `blood check`; `blood build blood_inference.main --release` with
+`LIBRARY_PATH=/tmp`; `blood lint` (no warning from the kernel); CPU tests `glimmer_math`
+7/7, `glimmer_http` 9/9, `glimmer_sample` 4/4, `glimmer_serve4` 20/20, `pack_engine` 1/1,
+`zz_s7b_tokens` 4/4. Probe: `fourlane-s4-forward-evidence/decode-w4a16/probe_w4a16.py`
++ `probe.log`; verifier `nvrtc_check.py`; README updated.
+
+Credits (technique level, no code transcribed): basalt `src/kernels/cuda/window_gemm.cuh`
+(MIT) for the cooperative `cp.async.cg`/`cp.async.ca` 16-BYTE piece staging, the
+`commit_group`/`wait_group<ST-1>`/single-`__syncthreads` ring and the 4-stage CH=256
+geometry, and `nvfp4_grouped_mma.cuh`'s `e2m1x2_half2` PRMT magnitude table shape (MIT);
+cutlass `examples/79_blackwell_geforce_gemm` (BSD-3) and `numeric_conversion.h` (BSD-3) for
+the sm_120 block-scaled geometry and the E2M1/E4M3-to-f16 conversion facts; vLLM
+`marlin_utils_fp4.py` (Apache-2.0) and llama.cpp `ggml-cuda/mmvq.cu` (MIT) for the Marlin
+lineage in-register FP4 decode. The 8.76 cp.async-ring barrier ordering is our own prior
+result (PERFORMANCE.md 8.76).

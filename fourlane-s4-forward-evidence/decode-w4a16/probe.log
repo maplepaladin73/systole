@@ -16,6 +16,20 @@ bytes in flight (the 8.45 floor probe: pure TMA stream ~115 us of 256):
   2 stages: 3.13 MB in flight -> covers 1.75 us at 1.79 TB/s
   4 stages: 6.27 MB in flight -> covers 3.50 us at 1.79 TB/s
 
-the built kernel (ptxas, sm_120): 74 regs, 36864 B smem, 128 threads, 0 spills
-  -> 2 blocks/SM by smem (8 warps/SM); one 9216 B stage issued ahead per block = 18 KB/SM
-  m16n8k16 lane: 4 A f16x2, 2 B f16x2, 4 f32 accumulators; e2m1 pair -> f16x2 + scale mul
+8.77 GPU gate (zz_s8a_w4a16, cold ffn gate 19968 x 6656 = 74.76 MB):
+  gemm_nvfp4_w4a16 (plain ld.global staging) 457 us -> 164 GB/s
+  gemm_nvfp4_k4t  (f16-mma reference)         71 us -> 1053 GB/s
+  parity 1.64e-4, 4/4 lanes; rate claim 1.4 TB/s missed by 8.6x
+
+8.77 SASS (ptxas sm_120): 5432 instrs, 390 BRA, 544 FSEL, 515 ISETP.NE, 224 F2F, 64 HMUL2
+  root cause: w4_e2m1_f16/w4_sc_f16x2 were if-chains over the 8 magnitudes (branches per nibble)
+
+8.78 (CPU-built, GPU gate pending):
+  staging: cp.async.cg 16 B codes (4 pieces/thread strided), cp.async.ca 8 B scales (1/thread),
+           4-stage ring, prologue ST=4 stages, wait_group<3> (wait_group 0 at the tail),
+           commit_group each stage; 8.76 ordering: wait -> sync -> compute -> sync -> issue c+ST
+  decode: branchless PRMT e2m1x2 table (2 codes -> f16x2) + bit-math e4m3 -> f16 (selp for e=0)
+  SASS: 2304 instrs, 44 BRA, 128 PRMT, 64 HMUL2, 64 F2F, 40 LDGSTS (16B) + 10 LDGSTS (8B), 16 HMMA
+  ptxas: 68 regs, 36,864 B smem, 0 spills, 0 stack; 2 blocks/SM by smem (8 warps/SM)
+  bytes in flight: 170 blocks x 4 stages x 9216 B = 6.27 MB -> covers 3.5 us at 1.79 TB/s
+  (k4t 71 us for 74.76 MB = 1.05 TB/s at its 1024-thread 2-stage TMA shape)
