@@ -209,9 +209,10 @@ test "s7w the 64-position prefill chunk: parity + rate" {
             cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
         }
         let t8x8 = (std.sys.Clock.now() - t1).to_f32() / 1.0e3f32 / 3.0f32
-        let rate64 = 64.0f32 / (t64 / 1000.0f32)
-        let rate8 = 64.0f32 / (t8x8 / 1000.0f32)
-        std.sys.Stdio.write_out("  rate: chunk-64 ${t64} ms (${rate64} tok/s) vs 8 x chunk-8 ${t8x8} ms (${rate8} tok/s), ratio ${t8x8 / t64}\n") catch { _ => () }
+        // t64 and t8x8 are microseconds per 64-token batch (Clock.now is ns, /1e3 /3).
+        let rate64 = 64.0f32 / (t64 / 1.0e6f32)
+        let rate8 = 64.0f32 / (t8x8 / 1.0e6f32)
+        std.sys.Stdio.write_out("  rate: chunk-64 ${t64 / 1000.0f32} ms (${rate64} tok/s) vs 8 x chunk-8 ${t8x8 / 1000.0f32} ms (${rate8} tok/s), ratio ${t8x8 / t64}\n") catch { _ => () }
 
         res64_free(r64)
         res_free(r0)
