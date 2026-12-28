@@ -89,3 +89,7 @@ and nothing but the fact is carried across.
   prefill (`vllm/v1/core/sched/scheduler.py`, Apache-2.0) and llama.cpp's prompt batch (MIT); the
   `[rows][n]` flat layout, the row-per-block twins and the wire are written here, and the
   arithmetic is this repository's own 8-position path (`layer_res8`) unchanged.
+- **Chunk-64 wire fixes (9.0, 9.1, 9.1b)** — the non-live mask in the H32 score stage mirrors the
+  shipped `kv_attn_partial` predicate (own kernel); `res_qk64`'s explicit `krows` row stride is a
+  correction of our own generator; the debug probes (`zz_dbg64b/c`, cross-row diff matrices) and
+  the rate-arm unit fix are ours. No external technique added.
