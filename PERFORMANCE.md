@@ -4448,3 +4448,48 @@ Lead GPU gate run (2026-12-28, port 8011 stopped for the window and restored aft
   Not the 10x the tile-walk floor allows (4.2 us a tile vs 0.78 us of data): the walk is
   instruction / softmax bound, so the next attention lever is a split-key rewrite with >= 32-key
   tiles and a fused online softmax (basalt's prompt attention geometry).
+
+### 8.77 P0: the tensor-core W4A16 decode weight kernel, built (CPU-only iteration)
+
+The slice: the 18.0 GB of NVFP4 weights a four-lane decode step reads (68 layer calls + the
+head), **22.1 ms of the 42.62 ms step at 814 GB/s** through `gemm_nvfp4_tma` /
+`gemm_nvfp4_k4t` (8.45/8.46/8.47, `probe_w4a16.py`). Floor 10.06 ms at the 1.79 TB/s card
+ceiling; basalt sustains 1.6 TB/s (11.25 ms); the gate target is **1.4 TB/s** (12.86 ms ->
+step 33.36 ms, 0.78x). Port 8011 was listening and the 5090 held another process's memory,
+so this iteration is CPU-only: probe, study, kernel, FFI, gate, CPU checks. **No GPU rate
+or parity number exists yet.**
+
+What was built (P0 of the lead's plan):
+
+* **`gemm_nvfp4_w4a16`** (`fourlane-s4-forward-evidence/decode-w4a16/w4a16_kernel.cu`, spliced
+  as `BI_W4A16_SRC` by `gen_w4a16.py`): 64 weight rows a block, 128 threads (4 warps, one
+  16-row m-tile each); a 4-stage shared ring of a CH=256 chunk (codes 64 x 128 B = 8192 B,
+  scales 16 x 64 = 1024 B, 9216 B a stage, 36,864 B static shared); the weight fragment
+  decoded IN REGISTERS -- a code byte is two E2M1 nibbles to f16x2, the 16-value group's
+  E4M3 scale is the exact 8.9 byte decoder to f16, applied with `mul.f16x2` (e2m1 * e4m3 is a
+  finite f16) -- and fed to `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` with the
+  weights as A and the four token lanes as the N=8 tile (4 pad). The lane reads device bytes
+  `2*t4`, `2*t4+1` of the group, which after the 8.61 swizzle are the k-pairs `t4` and
+  `t4+4`. Activations are f32 loads -> `cvt.rn.f16.f32`; `ts` multiplies in the epilogue.
+* FFI: `bi_gemm_nvfp4_w4a16` launcher (`vendor/cuda/shim.c`), `cuda.Gpu.gemm_nvfp4_w4a16`
+  (service + Live), `sys.blood` extern, `package.blood` entry.
+* Gate **`prototype/zz_s8a_w4a16.blood`**: parity on a 48 x 6656 rectangle against
+  `gemm_nvfp4_k4t` and a CPU `pack.dequant` product (worst |d| <= 0.05, >= 3/4 argmax
+  lanes), and cold rate on the five layer shapes (150,994,944 B flush subtracted); claim ffn
+  gate (19968 x 6656, 74.76 MB) >= 1.4 TB/s. Not yet run on the card.
+
+CPU checks (all green): NVRTC compile of the combined shim source for compute_120; ptxas
+sm_120 reports **74 registers, 36,864 B smem, 128 threads, 0 spills** (2 blocks/SM by smem,
+8 warps/SM); `blood check`; `blood build blood_inference.main --release`. The probe is
+`probe_w4a16.py` + `probe.log`; the evidence README is
+`fourlane-s4-forward-evidence/decode-w4a16/README.md`.
+
+Design notes / risks for the GPU window: (1) the first cut uses plain `ld.global` +
+`st.shared` staging (one stage issued ahead), not `cp.async.cg`; 74 regs / 36 KB smem caps
+occupancy at 2 blocks/SM, so if the rate comes in under 1.4 TB/s the next lever is the
+`cp.async` ring (or a smaller stage) rather than more warps. (2) The mma is f16 (not bf16 as
+basalt uses); the parity bound 0.05 is the 8.72 class. (3) The reformulation frees the f16
+hi/lo activation split and the two 256-entry shared LUTs of the shipped TMA kernel.
+
+Credits: basalt `window_gemm.cuh` / `window_gemm_nvfp4.cu` (MIT), cutlass 79a sm_120
+block-scaled GEMM (BSD-3), vLLM Marlin fp4 (Apache-2.0), llama.cpp `mmvq.cu` (MIT).
