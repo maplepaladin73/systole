@@ -9936,10 +9936,10 @@ int32_t bi_gemm_nvfp4_w4a16(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int6
     void * args[] = {&codes_addr, &scales_addr,
                      &xa0, &xa1, &xa2, &xa3,
                      &ya0, &ya1, &ya2, &ya3,
-                     &i_rows, &i_cols, &ts};
-    void * extra[] = {&i_ks, &partial_addr, &tickets_addr};
+                     &i_rows, &i_cols, &ts,
+                     &i_ks, &partial_addr, &tickets_addr};
     unsigned blocks = (unsigned) (tiles * ks);
-    int rc = launch(g_kernel_gemm_w4a16, blocks, 1, 1, 128, 1, 1, 0, (void *) stream(), args, extra);
+    int rc = launch(g_kernel_gemm_w4a16, blocks, 1, 1, 128, 1, 1, 0, (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }
