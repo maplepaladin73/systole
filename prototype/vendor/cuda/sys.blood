@@ -431,6 +431,11 @@ pub extern service Sys {
                               x0: i64, x1: i64, x2: i64, x3: i64, rows: i64, cols: i64,
                               ts_bits: i64, rows_per: i64, warps: i64) -> i32 = "bi_gemm_nvfp4_k4t";
 
+    /// The tensor-core W4A16 decode weight kernel (8.77, P0).
+    priv fn bi_gemm_nvfp4_w4a16(d0: i64, d1: i64, d2: i64, d3: i64, codes: i64, scales: i64,
+                                x0: i64, x1: i64, x2: i64, x3: i64, rows: i64, cols: i64,
+                                ts_bits: i64, ks: i64) -> i32 = "bi_gemm_nvfp4_w4a16";
+
     /// The same eight positions through the same one pass of the codes, with half the activation
     /// floats a lane and two rows in flight: same arguments, bit-identical outputs.
     priv fn bi_gemv_nvfp4_k8v(d0: i64, d1: i64, d2: i64, d3: i64, d4: i64, d5: i64, d6: i64, d7: i64,

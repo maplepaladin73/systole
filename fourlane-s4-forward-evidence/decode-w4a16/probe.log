@@ -1,0 +1,53 @@
+slice: decode weights, 18.0 GB a step at 42.62 ms
+  measured weight slice 22.1 ms at 814 GB/s -> 22.11 ms
+  floor at 1.79 TB/s = 10.06 ms (gate target 1.4 TB/s = 12.86 ms, basalt 1.6 TB/s = 11.25 ms)
+
+row: 3744 B (1872 codes + 234 scale bytes)
+port stage: RS 64 rows x CB 128 B codes + SB 1024 B scales = 9216 B a stage
+  4 stages = 36864 B static shared (sm_120 48 KB static cap, 100 KB dynamic)
+  a block: 4 warps x 1 m-tile = 64 weight rows, 128 threads
+
+  measured 814 GB/s : weight slice  22.11 ms -> step  42.62 ms (1.00x of 42.62)
+  gate 1.4 TB/s     : weight slice  12.86 ms -> step  33.36 ms (0.78x of 42.62)
+  basalt 1.6 TB/s   : weight slice  11.25 ms -> step  31.76 ms (0.75x of 42.62)
+  ceiling 1.79 TB/s : weight slice  10.06 ms -> step  30.56 ms (0.72x of 42.62)
+
+bytes in flight (the 8.45 floor probe: pure TMA stream ~115 us of 256):
+  2 stages: 3.13 MB in flight -> covers 1.75 us at 1.79 TB/s
+  4 stages: 6.27 MB in flight -> covers 3.50 us at 1.79 TB/s
+
+8.77 GPU gate (zz_s8a_w4a16, cold ffn gate 19968 x 6656 = 74.76 MB):
+  gemm_nvfp4_w4a16 (plain ld.global staging) 457 us -> 164 GB/s
+  gemm_nvfp4_k4t  (f16-mma reference)         71 us -> 1053 GB/s
+  parity 1.64e-4, 4/4 lanes; rate claim 1.4 TB/s missed by 8.6x
+
+8.77 SASS (ptxas sm_120): 5432 instrs, 390 BRA, 544 FSEL, 515 ISETP.NE, 224 F2F, 64 HMUL2
+  root cause: w4_e2m1_f16/w4_sc_f16x2 were if-chains over the 8 magnitudes (branches per nibble)
+
+8.78 (CPU-built, GPU gate pending):
+  staging: cp.async.cg 16 B codes (4 pieces/thread strided), cp.async.ca 8 B scales (1/thread),
+           4-stage ring, prologue ST=4 stages, wait_group<3> (wait_group 0 at the tail),
+           commit_group each stage; 8.76 ordering: wait -> sync -> compute -> sync -> issue c+ST
+  decode: branchless PRMT e2m1x2 table (2 codes -> f16x2) + bit-math e4m3 -> f16 (selp for e=0)
+  SASS: 2304 instrs, 44 BRA, 128 PRMT, 64 HMUL2, 64 F2F, 40 LDGSTS (16B) + 10 LDGSTS (8B), 16 HMMA
+  ptxas: 68 regs, 36,864 B smem, 0 spills, 0 stack; 2 blocks/SM by smem (8 warps/SM)
+  bytes in flight: 170 blocks x 4 stages x 9216 B = 6.27 MB -> covers 3.5 us at 1.79 TB/s
+  (k4t 71 us for 74.76 MB = 1.05 TB/s at its 1024-thread 2-stage TMA shape)
+
+8.79 (CPU-built, GPU gate pending): the activation path
+  8.78 GPU gate: 409 GB/s (Blood) / 323 GB/s (standalone) vs k4t 1053 GB/s; lead ablation:
+    staging only 53.25 us = 1.404 TB/s; full minus x 57.09 us = 1.31 TB/s;
+    full as committed 231 us = 323 GB/s; x L1-resident 75.8 us = 986 GB/s;
+    chunk-level x prefetch 86 us = 869 GB/s; x pre-packed f16x2 84 us = 890 GB/s
+  cause: the group loop read x as 4 scalar __ldg (4 B) per group, 4 instructions
+    before the HMMA -> every group paid DRAM latency (x 106 KB, cold after the
+    150 MB flush; 8 warps/SM under 2 blocks/SM by 36,864 B shared)
+  8.79: whole chunk x loaded at the chunk top as float2 (8 B, 32 loads a lane),
+    issued before the first cvt; next chunk prefetched into a second float2[16]x2
+    buffer while this one computes (2 chunk bodies per loop turn, ping-pong)
+  ptxas: 176 regs, 0 spills, 0 stack; smem 36,864 B -> 2 blocks/SM (8 warps);
+    176 regs x 32 x 4 warps = 22,528 of 65,536 -> not register limited
+  96 LDG.E.64.CONSTANT (32 a chunk x 3 chunk bodies), 48 HMMA, staging 40+10 LDGSTS
+  expected per the ablation: ~86 us ffn gate = 869 GB/s (2.7x today's 323), ~84 us
+    pre-packed = 890 GB/s; gate 1.4 TB/s remains the target (shipped k4t = 1.05)
+  parity: the weight decode and mma order are byte-identical to 8.78 (1.64e-4),

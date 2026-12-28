@@ -1,0 +1,10 @@
+8.79 activation-path variants, NVRTC sm_120 + ptxas -v (CPU-only, no GPU):
+  8.78 (branch head before this commit)                  : rc=0 regs=68  spill=0 stack=0
+  8.79 float2 chunk prefetch, float2 double-buffer        : rc=0 regs=176 spill=0 stack=0
+  8.79 + __launch_bounds__(128, 3)                        : rc=0 regs=166 spill=0 stack=0
+  8.79 + __launch_bounds__(128, 4)                        : rc=0 regs=128 spill=308 stack=96  (spills -> rejected)
+  lead ablation k8 (same design, standalone harness)      : 176 regs, measured 86 us = 869 GB/s
+  occupancy: 36,864 B static shared / 100 KB per SM = 2 blocks/SM = 8 warps/SM;
+  176 regs fits (65536/(176*32) = 11 warps) -> not register-limited unless lb4.
+  SASS: 96 LDG.E.64.CONSTANT (32 a chunk x 3 chunk bodies: 2 in the ping-pong loop + tail),
+        48 HMMA (16 a chunk x 3), 40 LDGSTS.E.BYPASS.128 + 10 LDGSTS.E.64 (staging unchanged).

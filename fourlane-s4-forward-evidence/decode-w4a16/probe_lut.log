@@ -1,0 +1,15 @@
+current kernel group body (instrs between HMMA.16816): 38
+  shipped 8.80 (no LUT): 82 instrs/group -> issue-bound ~34 us, measured 64.54 us
+  8.81 scale LUT only  : 64 instrs/group (measured in the first 8.81 build)
+  8.81 both LUTs       : 38 instrs/group
+
+  per-group instruction drop: 82 -> 38 = 53.7 % fewer
+  smem 36,864 -> 38,916 B (+2 KB: two 256-entry u32 tables); 2 x 38,916 = 77,832 B
+  <= sm_120's 100 KB per-SM cap -> 2 blocks/SM (8 warps/SM) preserved
+  regs 188 -> 192 (ptxas -v), 0 spills, 0 stack
+
+  expected on the card (instruction-bound share of the 11 us gap):
+    82 -> 38 instrs; issue-bound time 34 us -> 16 us; if the loop is issue/stall
+    bound the ffn gate moves from 64.5 us (1,158 GB/s) toward the 57.09 us
+    full-minus-x ceiling (1.31 TB/s) and the 53.25 us staging-only floor
+    (1.404 TB/s = the gate).

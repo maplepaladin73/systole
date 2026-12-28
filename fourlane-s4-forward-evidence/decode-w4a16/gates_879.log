@@ -1,0 +1,14 @@
+8.79 CPU gates (GPU NOT FREE: port 8011 listening, ~25.7 GB used -> no GPU work)
+  nvrtc_check.py (kernel only, sm_120): rc=0; ptxas 176 regs, 36,864 B smem, 0 spills, 0 stack
+    cpu decode verifier: e2m1x2 byte table 256/256 exact; e4m3 scale table 255/255 exact
+  combined shim source (all BI_*_SRC in bi_src_parts order, sm_120): NVRTC rc=0
+    (only pre-existing warnings: my_end unused x2, smem extern linkage x2)
+  gcc -fsyntax-only -I/usr/local/cuda/include prototype/vendor/cuda/shim.c: rc=0
+  blood check: ok
+  blood build blood_inference.main --release (LIBRARY_PATH=/tmp): ok
+  blood test (CPU files): glimmer_math 7/7, glimmer_http 9/9, glimmer_sample 4/4,
+    glimmer_serve4 20/20, pack_engine 1/1, zz_s7b_tokens 4/4
+  static: weight decode and mma lines (w4_byte_f16x2 / w4_sc_f16x2 / mul.f16x2 / mma.sync /
+    scode[slot] / sscale[slot]) identical to 8.78 (22/22 lines) -> parity carries over
+  NOT RUN (needs GPU): zz_s8a_w4a16 (parity + rate), zz_s5_262k, zz_s3_gemv_k4m, zz_s7h_pipe,
+    zz_s6_prefill_parity, full suite
