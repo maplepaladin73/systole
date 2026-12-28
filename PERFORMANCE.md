@@ -4322,15 +4322,15 @@ rate (8 vs 64 tokens <= 1.5x), expected 64-token ~100-150 us, not yet measured.
 Evidence: `fourlane-s4-forward-evidence/prefill-chunk64/README-geomE.md`.
 
 
-### 8.86 P1b: the 32-cell prefill attention kernel (H32) -- K/V staged once a tile, Q in registers, 3 blocks/SM; v3 adds the rescale skip, ex2, and bank-conflict-free padding (CPU-only; GPU gate written, not run)
+### 8.86b/8.86c P1b: the 32-cell prefill attention kernel (H32) -- K/V staged once a tile, Q in registers, 3 blocks/SM (8.86b, merged: 2,944 us = 2.20x); v3 adds the rescale skip, ex2, and bank-conflict-free padding (8.86c, CPU-only; GPU gate written, not run)
 
 The 8.85 p64 kernel served 64 positions in one call (5,037 us vs 6,493 us for 8 shipped
 calls, lead 07:22 = 1.29x), but it still runs the shipped body's per-warp instruction
 census per 16-cell tile: ~791 SASS per warp (64 K + 64 V codes dequantised in the loop,
 64 Q LDS, 128 mma with the hi/lo Q pair, 64 __expf + 64 dreg rescales). The 600 tok/s
 chunk-64 arithmetic (weights <= ~25 ms, attention <= ~40 ms: 17 calls x <= 2.3 ms) needs
-~2x more than p64. This iteration (CPU-only; port 8011 serving, 25.7 GB of the 5090 in
-use) builds the H32 redesign and then tightens it.
+~2x more than p64. 8.86b (merged 1c5e84b) built the H32 redesign; 8.86c (this commit,
+CPU-only; port 8011 serving, 25.7 GB of the 5090 in use) tightens its inner loop.
 
 **What H32 does (v1 -> v2 -> v3).** Block = 4 query positions x 16 heads of one kv head
 (128 threads, warp w = position tile*4+w), cells streamed in 32-cell tiles. K/V int8
@@ -4370,8 +4370,11 @@ shipped body at 8 warps/SM (and 12 warps/SM for H32): the instruction-per-warp c
 15 % v2 -> v3 on top of the staging win, and the warps/SM is 12 vs 8. Rate gate
 (zz_s7v, written before the window): median of 3 h32 calls vs 3 x 8 shipped calls at
 262136 / 170 groups, gate `h32 <= 8 shipped * 0.5` (<= 2.5 ms a call at the lead's
-6,493 us 8-call baseline; p64 measured 5,037 us). Not measured on the card: port 8011
-serving.
+6,493 us 8-call baseline). Measured by the lead (2026-12-28 window, 262,136 / 170
+groups): 8.86b v1 (Q in shared, 49,664 B, 8 warps/SM) parity 0.0, 3,558 us = 1.82x FAIL;
+8.86b v2 (Q in registers, 16,896 B, 3 blocks/SM) parity 0.0, **2,944 / 2,950 us vs
+6,486 / 6,505 = 2.20x PASS** (merged as 1c5e84b). 8.86c v3 (this commit) is not yet
+measured: port 8011 serving, 25.7 GB of the 5090 in use.
 
 **Also fixed:** `gen_attn_h32.py` was not idempotent -- a second `--apply` appended a
 `;` and a duplicate `// --- P1b ...` marker to the literal every run (the literal span
