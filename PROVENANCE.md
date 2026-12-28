@@ -68,3 +68,7 @@ and nothing but the fact is carried across.
   conversion with the shipped LUT's NaN value, the prefetched x double buffer and the 5-slot
   ring are tuning of our own kernel; no new external technique. The ablations that located the
   bank conflicts were run with a local NVRTC + ctypes harness (no profiler counters on this host).
+- **P1b attention v4 (8.87)** -- single-f16 Q and P (f16 QK/PV products, f32 accumulate)
+  is the FlashAttention-2/3, FlashInfer, vLLM and TensorRT-LLM attention precision; the
+  edit is ours (removing the Q/P hi/lo split from our own kernel), no external code
+  copied. The live-cache parity gate (zz_s7v2) and the k16 row-stride fix are ours.

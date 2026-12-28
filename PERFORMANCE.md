@@ -5160,3 +5160,65 @@ calls = 47.2 ms) + window layers ~2 ms + the rest ~10 ms = ~89 ms a 64-token chu
 
 CPU-only gates: NVRTC shim TU (14 parts, 320,549 B) 0 errors on sm_120, `blood check`,
 `blood build blood_inference.main --release`.
+
+### 8.87 P1b attention v4 (H16, single-f16 Q/P) + the k16 row-stride fix: 2,776.6 -> 1,589.7 us (1.75x), live-cache parity 0.00098
+
+`kv_attn_partial_h32` (fourlane-s4-forward-evidence/prefill-attn64/attn_h32_kernel.cu).
+The 8.86c kernel was merged on a parity gate that could not fail: `zz_s7v` wrote one cell
+at the very end of a 262k cache (`kv_write(..., cap - 1, ...)`) and called the kernel with
+`npos = cap - 64`, one short of the first querys seen count, so the only non-zero cell was
+
+### 8.87 P1b attention v4 (H16, single-f16 Q/P) + the k16 row-stride fix: 2,776.6 -> 1,589.7 us (1.75x), live-cache parity 0.00098
+
+`kv_attn_partial_h32` (fourlane-s4-forward-evidence/prefill-attn64/attn_h32_kernel.cu).
+The 8.86c kernel was merged on a parity gate that could not fail: `zz_s7v` wrote one cell
+at the very end of a 262k cache (`kv_write(..., cap - 1, ...)`) and called the kernel with
+`npos = cap - 64`, one short of the first query's seen count, so the only non-zero cell was
+causally masked out of every query and both sides' outputs were all zero (`worst |d| = 0.0`
+by construction). The new live-cache gate `zz_s7v2` writes **every** cell of a 1,024-cell
+cache with its own pattern (a windowed layer and a global layer) and compares all 64
+queries against 8 shipped calls; `zz_s7v` now passes `npos + 1` so its single live cell is
+inside the last query's mask.
+
+**v4:**
+* the k16 shared row is **68 u32 words (64 data + 4 pad)**, not 18. K is 128 f16 dims = 64
+  words; 8.86c's 18-word row held only 64 dims, so the 8 staging threads of a cell wrote
+  up to word 63 of their row, over the next three cells' rows and 180 B into v16t -- the
+  QK scores were garbage. 68 mod 32 = 4, so the 8 g4 x 4 t4 mma B-fragment loads cover all
+  32 banks once. Shared: 32*68*4 + 128*34*2 + 256 = 17,664 B (`H32_SMEM`; the launcher's
+  `cuFuncSetAttribute` + dynamic smem follow it, and `gen_attn_h32.py --apply` now refreshes
+  the launcher's size in place and accepts the `BI_CHUNK64_SRC` parts list);
+* Q and P are **single f16** (the FlashAttention-2/3, FlashInfer, vLLM and TensorRT-LLM
+  attention precision: f16 QK/PV products, f32 accumulate) instead of the 22-bit hi/lo
+  split: one mma per (kc, f) score tile and one per PV step. Census (CPU NVRTC+ptxas, sm_120):
+  64 HMMA.16816 (v3 128), 117 LDS, 18 MUFU.EX2, 164 regs (v3 168), 0 spills (v3 6 ops),
+  3 blocks/SM.
+
+Gate (GPU windows 14:03, `BLOOD_PACK=<pack>` release build, wt-h16):
+```
+zz_s7v2 live-cache parity: layer 0 (windowed) worst |d| 0.0009816, layer 3 (global) 0.0009801,
+  max |ref| 0.99998 (bound 0.05); pass cases=1
+zz_s7v  (262k cache, one live cell, npos + 1): worst |d| 1.548e-6;
+  h32 1,589.7 us vs 8 shipped calls 6,488.0 us (ratio 4.08); pass cases=1
+```
+1,589.7 us a 64-position call is 1.75x v3's 2,776.6 us. Full-span attention a 64-token
+chunk: 17 x 1,589.7 us = 27.0 ms (v3 47.2 ms); with the p64 weights (29.7 ms), the window
+layers (~2 ms) and the rest (~10 ms) the chunk estimate is ~69 ms = ~930 tok/s (gate 600).
+
+**Not the chunk-64 wiring.** With this kernel applied to PR #34 (`perf/prefill-chunk64-wire`
+@84fdf1d), `zz_s7w_chunk64.blood` still fails parity (worst 23.21, 6/64 argmax equal,
+positions every row; KvError tag 6 in the rate arm) while `zz_s6_prefill_parity.blood`
+passes (worst 0.164, 8/8). The chunk-64 path has a second bug of its own; the 8-position
+prefill is unaffected (it calls the shipped 8-call attention, not H32).
+
+**Files.** `fourlane-s4-forward-evidence/prefill-attn64/attn_h32_kernel.cu`,
+`gen_attn_h32.py`, `prototype/vendor/cuda/shim.c` (regenerated literals + 17,664 B
+launcher), `prototype/zz_s7v_attn_h32.blood` (npos + 1), `prototype/zz_s7v2_attn_parity.blood`
+(new live-cache parity gate).
+
+CPU gates: NVRTC H32 source 0 errors on sm_120, `blood check`, `blood build
+blood_inference.main --release`. GPU gates above; served path untouched (H32 is not called
+by main's serving code until the chunk-64 wiring lands).
+
+Credits: single-f16 QK/PV attention precision is the FlashAttention-2/3, FlashInfer, vLLM
+and TensorRT-LLM convention; the 68-word row padding is ours.
