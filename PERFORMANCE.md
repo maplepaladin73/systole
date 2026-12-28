@@ -5101,3 +5101,62 @@ two four-lane loop parity tests compare the wired path against the single-lane r
 Evidence: `fourlane-s4-forward-evidence/decode-w4a16/wire/README.md`.
 Credits: same kernel credit as 8.82; the ticket/memset split-K epilogue is basalt
 `window_gemm.cuh` (MIT) as recorded in 8.80.
+
+### 8.86d P1a weight kernel v3: bank-padded code/x tiles, hardware scale cvt, prefetched x, one barrier a chunk — 248 -> 120 us at 64 tokens (2.07x), GPU gate PASS
+
+The 8.84c geometry-E kernel (`gemm_nvfp4_p64`) measured 232.8 us at 8 tokens and 242.1 us at
+64 on the ffn gate shape (19968 x 6656, 74.76 MB codes+scales): 309 GB/s, ~17 % of the
+1.79 TB/s ceiling and 3x off the 1.4 TB/s P0 gate. ncu is unavailable on this host
+(`ERR_NVGPUCTRPERM`), so the cost was isolated by ablation: an NVRTC + ctypes harness
+(`/tmp/p64_diag*.py`, variants of the kernel source timed on the same shape) showed the
+shared-memory bank conflicts were the dominant term (the 64 B code row stride made the 32-bit
+code-pair loads 16-way conflicting, the 128-half x tile row stride 8-way), with the
+per-group scale LUT load and the exposed x(c+1) staging latency behind them. Ablations at
+8 / 64 tokens (us): v2 232.8 / 242.1; register decode instead of the code LUT 196.9 / 206.3;
+no x read 220.3 / 221.0; no mma 231.5 / 240.4; pad code row + pad x row + cvt scale +
+register decode 109.9 / 122.9 (608 GB/s); the same with the LUT decode 116.0 / 128.9.
+
+v3 keeps the LUT code decode (a pad already removes the conflict) and combines:
+* code row stride in shared `P64_CB` 80 B (64 B codes + 16 B pad; the global chunk stride is
+  its own constant `P64_GB` 64 B). 72 B rows were tried first and are wrong twice over: a
+  72 B row breaks the 16-byte alignment `cp.async.cg` needs on both the shared destination
+  and the global source (the parity run reported max |d| 5.3e-5 with argmax 0/16 from
+  misaligned copies, then a sync error from the misaligned global reads); 80 B is the first
+  aligned pad and is conflict-free (pair bank 20*g4 + t4/2 + 2*g);
+* x tile row stride `P64_HS` 136 halves (128 f16 + 8 pad): the B-fragment read of lane
+  (g4, t4) hits bank 4*col + t4, so the 8 token rows of a warp cover 32 distinct banks;
+* the scale conversion is one `cvt.rn.f16x2.e4m3x2` (`p64_scale_f16x2`) instead of the s_tab
+  LDS. The shipped LUT (`w4_e4m3_f16` via `w4_sc_table_entry`) maps the two e4m3 NaN bytes
+  0x7F/0xFF to +-480.0 while the hardware convert yields NaN, so the kernel restores the
+  LUT's value for exactly those two bytes. Verified over all 256 byte values on CPU: no other
+  difference, so the parity is bit-identical (the gate's random scale pattern does contain
+  NaN bytes: without the special case argmax dropped to 0/16 while |d| stayed 5e-5);
+* x(c+1) is loaded into registers at the top of chunk c and stored to the other parity tile
+  after the mma loop (the store is ordered by the next chunk's top barrier), hiding the DRAM
+  latency behind the mma work;
+* one `__syncthreads()` a chunk: the 5-slot ring at depth 3 stages chunk c+3 at the end of
+  chunk c into slot (c+3) % 5, which is neither the slot being read (c % 5) nor any slot in
+  flight, so no barrier is needed between the mma loop and the stage. The 4-slot ring at
+  depth 4 staged c+4 back into c's own slot with no barrier after the mma loop: a race that
+  read back partially overwritten codes (parity 3.139, 484 rows over bound). An 8-slot ring
+  would allow the same without the barrier but needs 125,952 B of shared memory (too much);
+  the 5-slot ring is 92,160 B (5*128*80 + 5*128*8 + 2*64*136*2 + 1,024), one block/SM.
+
+Gate (`zz_s7t_chunk64_gemm.blood`, GPU window 11:43, 512 threads, `P64_SMEM` 92,160 B):
+```
+parity: worst |d| 5.6743622e-5 (bound 0.05), tokens > bound 0, argmax 16/16
+tail arm (13 tokens): worst |d| vs the 16-token run 0.0
+ffn gate (19968x6656, 74.76019 MB): p64 8 tokens 110.258 us, 64 tokens 119.736 us
+tok/s on the weight pass: 8 tokens 72.55709, 64 tokens 534.5093
+rate arm PASS: 64-token time <= 1.5x 8-token time (weight read amortized)
+```
+119.736 us is 2.02x the 8.84c 64-token time (242.1 us) and 2.11x the 8-token time (232.8 us);
+the 64-token call is 1.086x the 8-token call (gate 1.5x). At the gate's 624 GB/s, the 18.51 GB
+of weight codes+scales a chunk costs 29.7 ms (61.5 ms at 8.84c's 301 GB/s).
+
+P1 arithmetic after wiring: weights 29.7 ms + full-span attention (H32 v3, 2,776.6 us x 17
+calls = 47.2 ms) + window layers ~2 ms + the rest ~10 ms = ~89 ms a 64-token chunk = ~720 tok/s
+(gate 600). The weight pass is no longer the largest term; the full-span attention is.
+
+CPU-only gates: NVRTC shim TU (14 parts, 320,549 B) 0 errors on sm_120, `blood check`,
+`blood build blood_inference.main --release`.

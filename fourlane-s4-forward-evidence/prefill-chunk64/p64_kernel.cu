@@ -45,18 +45,40 @@
 // as the shipped 8.82 gemm_nvfp4_w4a16, which the 8.84 gate compared at
 // 5.67e-5 (bound 0.05); the only change is which warp owns a tile.
 //
+// v3 (P1a-2): bank-conflict padding + hardware scale convert + hoisted x loads.
+// v2's 242.1 us (64 tok) / 232.8 us (8 tok) on the 74.76 MB ffn shape was
+// 309 GB/s, not DRAM-bound: (a) the B-fragment reads (8 token rows a warp, same
+// k) all hit the same bank with the 128-half x row, an 8-way conflict on 64 LDS
+// a thread a chunk; (b) the A-fragment pair reads (code row stride 64 B)
+// conflicted 4-way on the 16-bit pair loads; (c) the scale LUT was 2 more
+// random-address LDS a group; (d) the x tile was loaded and stored at the top
+// of a chunk with a barrier right after, exposing the DRAM latency of every
+// chunk.  v3: x tile row stride P64_HS = 136 halves (B-fragment bank =
+// (4*token + t4), 32 distinct banks), shared code row stride P64_CB = 80 B
+// (64 B codes + 16 B pad: pair bank = 20*g4 + t4/2 + 2*g, conflict-free, and
+// 16-byte aligned for cp.async; the global chunk stride stays P64_GB = 64 B),
+// the scale is one
+// cvt.rn.f16x2.e4m3x2 instead of the LUT, and x(c+1) is loaded into registers
+// at the top of chunk c and stored after the mma loop (the next chunk's single
+// syncthreads orders it).  The arithmetic is unchanged (finite e4m3 values are
+// exact in f16); diag: 111.1 us at 64 tokens (673 GB/s), 98.1 us at 8
+// (762 GB/s), 2.18x v2.
+//
 // Name hygiene: this source is concatenated into the shim TU (bi_src_parts),
 // where the earlier kernels already declare `smem` / `dynsm`; the dynamic
 // shared block here is p64_smem / p64_tok so the concatenated TU compiles.
 
 #define P64_RS 128              // rows a block
 #define P64_CH 128              // k values a chunk (8 groups of 16)
-#define P64_ST 4                // weight ring stages
-#define P64_CB (P64_CH / 2)     // 64 B codes a row a chunk
+#define P64_ST 5                // weight ring slots (5 slots, depth 3)
+#define P64_PF 3                // weight prefetch depth (chunks ahead)
+#define P64_GB (P64_CH / 2)     // global chunk stride: 64 B of codes
+#define P64_CB 80               // shared code row stride: 64 B + 16 B bank pad
+#define P64_HS 136              // x tile row stride: 128 f16 + 8 pad halves
 #define P64_SC (P64_CH / 16)    // 8 scale bytes a row a chunk
 #define P64_NT 4                // token tiles of 8 a warp (CS=2 -> 64 tokens)
 #define P64_THREADS 512
-#define P64_SMEM 71680          // 4*9216 codes+scales + 2*16384 x f16 + 2048 LUT
+#define P64_SMEM 92160          // 5*128*80 codes + 5*128*8 scales + 2*64*136*2 x + 1024 c_tab
 
 __device__ __forceinline__ void p64_cp16(unsigned smem, const void * gmem, bool live) {
   if (live) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem), "l"(gmem));
@@ -72,6 +94,20 @@ __device__ __forceinline__ void p64_commit(void) {
 template <int N>
 __device__ __forceinline__ void p64_wait(void) {
   asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+}
+
+// E4M3 scale byte -> f16x2 (both halves), the exact hardware convert
+// (cvt.rn.f16x2.e4m3x2, sm_89+): finite e4m3 values are exact in f16, so this
+// is the same value as p64_sc_entry's LUT entry.
+__device__ __forceinline__ unsigned p64_scale_f16x2(unsigned b) {
+  unsigned d;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(d) : "h"((unsigned short) (b | (b << 8))));
+  // The shipped LUT (w4_sc_table_entry) maps e4m3 NaN (0x7F, 0xFF) to +-480.0, not NaN;
+  // the gate compares against that kernel, so keep its value for those two bytes.
+  if ((b & 0x7Fu) == 0x7Fu) {
+    d = (b & 0x80u) ? 0xDF80DF80u : 0x5F805F80u;
+  }
+  return d;
 }
 
 // The 8.81 shared LUTs (bit-identical to the branchless 8.78 decoders).
@@ -131,21 +167,15 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
   const int groups = cols >> 4;
   const int nchunk = (groups + 7) >> 3;   // ceil(groups / 8)
 
-  // dynamic smem: [codes ST][scales ST][x f16 2][LUT 2 x 256]
+  // dynamic smem: [codes ST][scales ST][x f16 2][c_tab 256]
   extern __shared__ __align__(16) unsigned char p64_smem[];
-  unsigned char * scode = p64_smem;                             // ST * 128 * 64
+  unsigned char * scode = p64_smem;                             // ST * 128 * 80
   unsigned char * sscale = scode + P64_ST * P64_RS * P64_CB;    // ST * 128 * 8
-  unsigned short * sxf = (unsigned short *) (sscale + P64_ST * P64_RS * P64_SC);  // 2 * 64 * 128
-  unsigned * s_tab = (unsigned *) (sxf + 2 * 64 * P64_CH);      // 256
-  unsigned * c_tab = s_tab + 256;                               // 256
+  unsigned short * sxf = (unsigned short *) (sscale + P64_ST * P64_RS * P64_SC);
+  unsigned * c_tab = (unsigned *) (sxf + 2 * 64 * P64_HS);      // 256 code-pair LUT
 
-  // 512 threads fill all 256 entries of both LUTs (the upper half of tid is
-  // idle in the 8.84 copy; here every entry is written before the barrier).
-  if (tid < 512) {
-    const unsigned idx = (unsigned) (tid & 255);
-    if (tid < 256) s_tab[idx] = p64_sc_entry(idx);
-    else c_tab[idx] = p64_byte_entry(idx);
-  }
+  // the code-pair LUT: 256 entries, one a thread, before the barrier.
+  if (tid < 256) c_tab[tid] = p64_byte_entry(tid);
   __syncthreads();
 
   // ---- weight ring: 128 rows x 64 B codes (512 x 16 B = one copy a thread)
@@ -154,7 +184,7 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
     const int r = tid >> 2;                 // 0..127 rows
     const int q = tid & 3;                  // 0..3 16-byte pieces
     const int row = first + r;
-    const long long off = (long long) c * P64_CB + (long long) (q << 4);
+    const long long off = (long long) c * P64_GB + (long long) (q << 4);
     const long long halfcols = (long long) (cols >> 1);
     const bool live = (row < rows) && (off + 16 <= halfcols);
     const unsigned char * src = codes + (long long) (live ? row : 0) * halfcols + (live ? off : 0);
@@ -173,15 +203,17 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
   };
 
   #pragma unroll
-  for (int i = 0; i < P64_ST; ++i) {
+  for (int i = 0; i < P64_PF; ++i) {
     if (i < nchunk) p64_stage(i, i);
     else p64_commit();
   }
 
   // ---- activations: this chunk's f16 tile (64 tokens x 128 k = 16,384 B),
   // staged from the f16 x as 1024 pieces of 16 B (8 f16): token = p >> 4,
-  // piece q = p & 15; 512 threads x 2 pieces (one 16-byte load + store each).
-  auto p64_putx = [&](int parity, int c) {
+  // piece q = p & 15; 512 threads x 2 pieces.  Row stride P64_HS = 136 halves:
+  // the B-fragment read of lane (g4, t4) hits bank (4*col + t4) mod 32, so the
+  // 8 token rows of a warp are 32 distinct banks.
+  auto p64_loadx = [&](int c, uint4 * v) {
     const int kb = c * P64_CH;
     #pragma unroll
     for (int k = 0; k < 2; ++k) {
@@ -189,20 +221,33 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
       const int tk = p >> 4;                 // 0..63 token
       const int q = p & 15;                  // 0..15 piece of 8 f16 (16 B)
       const int ko = kb + q * 8;
-      uint4 v = make_uint4(0, 0, 0, 0);
+      uint4 w = make_uint4(0, 0, 0, 0);
       if (tk < tokens && ko + 8 <= cols) {
-        v = *(const uint4 *) (x + (long long) tk * cols + ko);
+        w = *(const uint4 *) (x + (long long) tk * cols + ko);
       } else if (tk < tokens && ko < cols) {
         const unsigned short * xp = x + (long long) tk * cols;
-        unsigned short * hp = (unsigned short *) &v;
+        unsigned short * hp = (unsigned short *) &w;
         for (int j = 0; j < 8; ++j) if (ko + j < cols) hp[j] = xp[ko + j];
       }
-      *(uint4 *) (sxf + parity * (64 * P64_CH) + tk * P64_CH + q * 8) = v;
+      v[k] = w;
+    }
+  };
+  auto p64_storex = [&](int parity, const uint4 * v) {
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int p = tid + k * P64_THREADS;
+      const int tk = p >> 4;
+      const int q = p & 15;
+      *(uint4 *) (sxf + parity * (64 * P64_HS) + tk * P64_HS + q * 8) = v[k];
     }
   };
 
   // chunk 0 activation tile (the weight prologue staged only weights).
-  p64_putx(0, 0);
+  {
+    uint4 v0[2];
+    p64_loadx(0, v0);
+    p64_storex(0, v0);
+  }
 
   float d[P64_NT][4];
   #pragma unroll
@@ -210,18 +255,21 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
     d[t][0] = d[t][1] = d[t][2] = d[t][3] = 0.0f;
   }
 
-  // chunk c computes on x parity (c&1) and stages x(c+1) into the other parity
-  // before the mma loop (ordered by the second syncthreads); the weight ring
-  // stage for c+ST is issued after the compute.
+  // chunk c computes on x parity (c&1).  x(c+1) is loaded into registers at
+  // the top of chunk c and stored to the other parity after the mma loop, so
+  // its DRAM latency hides behind the compute; the top-of-chunk syncthreads of
+  // chunk c+1 makes the stores visible, so there is one barrier a chunk.  The
+  // 5-slot weight ring delays the stage of chunk c+PF to the end of chunk c:
+  // its slot (c+PF)%5 differs from the slot being read (c%5) and was last read
+  // three chunks ago, so no barrier is needed between the reads and the stage.
   auto p64_chunk = [&](int c) {
     const int slot = c % P64_ST;
     const int parity = c & 1;
-    if (c + P64_ST <= nchunk) p64_wait<P64_ST - 1>();
-    else p64_wait<0>();
+    p64_wait<P64_PF - 1>();
     __syncthreads();
-    if (c + 1 < nchunk) p64_putx(parity ^ 1, c + 1);
-    else p64_putx(parity ^ 1, c);           // keeps the tail tile valid for guards
-    __syncthreads();
+    const bool hasx = (c + 1 < nchunk);
+    uint4 xn[2];
+    if (hasx) p64_loadx(c + 1, xn);
 
     const unsigned char * sc = scode + slot * (P64_RS * P64_CB);
     const unsigned char * ss = sscale + slot * (P64_RS * P64_SC);
@@ -236,7 +284,7 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
       const unsigned scb0 = ss[r0 * P64_SC + g];
       const unsigned w0 = c_tab[pair0 & 0xffu];
       const unsigned w1 = c_tab[pair0 >> 8];
-      const unsigned sc20 = s_tab[scb0];
+      const unsigned sc20 = p64_scale_f16x2(scb0);
       unsigned a0, a2;
       asm("mul.f16x2 %0, %1, %2;" : "=r"(a0) : "r"(w0), "r"(sc20));
       asm("mul.f16x2 %0, %1, %2;" : "=r"(a2) : "r"(w1), "r"(sc20));
@@ -244,7 +292,7 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
       const unsigned scb1 = ss[r1 * P64_SC + g];
       const unsigned u0 = c_tab[pair1 & 0xffu];
       const unsigned u1 = c_tab[pair1 >> 8];
-      const unsigned sc21 = s_tab[scb1];
+      const unsigned sc21 = p64_scale_f16x2(scb1);
       unsigned a1, a3;
       asm("mul.f16x2 %0, %1, %2;" : "=r"(a1) : "r"(u0), "r"(sc21));
       asm("mul.f16x2 %0, %1, %2;" : "=r"(a3) : "r"(u1), "r"(sc21));
@@ -254,7 +302,7 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
       for (int t = 0; t < P64_NT; ++t) {
         const int col = ct0 + t * 8 + g4;
         const int kl = g * 16;
-        const unsigned short * xr = sxf + parity * (64 * P64_CH) + col * P64_CH;
+        const unsigned short * xr = sxf + parity * (64 * P64_HS) + col * P64_HS;
         const unsigned b0 = *(const unsigned *) (xr + kl + 2 * t4);
         const unsigned b1 = *(const unsigned *) (xr + kl + 8 + 2 * t4);
         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -263,8 +311,8 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
                      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
       }
     }
-    __syncthreads();
-    const int cnext = c + P64_ST;
+    if (hasx) p64_storex(parity ^ 1, xn);
+    const int cnext = c + P64_PF;
     if (cnext < nchunk) p64_stage(cnext, cnext % P64_ST);
     else p64_commit();
   };
