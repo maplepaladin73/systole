@@ -44,3 +44,13 @@ recorded here plainly rather than hidden, and the rule above now applies to how 
 
 If a future reading of any other engine's source is needed to settle a fact, it is recorded in this file,
 and nothing but the fact is carried across.
+
+## Technique credits (design, not code)
+
+- **P1a geometry E weight kernel (8.84c)** — `gemm_nvfp4_p64`: 128-row block x CS=2 column
+  halves, all <= 64 tokens in one block, 4-stage cp.async ring, f16 x staged double-buffered in
+  shared. Technique level from basalt `src/kernels/cuda/window_gemm_nvfp4.cu` (MIT, the
+  `nvfp4_wide(nt)` RS/CS/CH/ST/NT instance), basalt `window_gemm.cuh` (MIT, per-warp token-column
+  base and NT-wide accumulator) and CUTLASS `examples/79_blackwell_geforce_gemm` (BSD-3,
+  block-scaled sm_120 tile). The kernel, launcher and `p64_cvt_x` are written here; the one-launch
+  f16 x scratch copies the existing `bi_gemm_nvfp4_tma` `g_xh_ws` pattern in this repository.
