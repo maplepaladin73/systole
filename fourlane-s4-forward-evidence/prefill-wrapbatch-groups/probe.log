@@ -1,0 +1,40 @@
+kv_attn_partial_m: 69760 B dynamic shared, 256 threads, 1 block/SM (8.24)
+wave = 170 SMs x 1 block/SM = 170 blocks; grid = (2 kv_heads, groups)
+
+windowed allocated groups (kv_wave_group_window(2048)): 32
+wrapped span = min(npos0, cap) = 2048; kv_span_groups(32, 2048) = 32
+wrapped windowed launch: 64 blocks of 256 thr = 0.376 wave (62% of the 170 SMs idle)
+per block: 64 positions a group = 4.0 tiles of 16
+
+forward_prefill schedule: 68 layer calls a chunk (51 windowed, 17 global)
+global batch: groups = ceil(262144/170) = 1543 -> 3086 blocks = 18.2 waves per call, 17 calls
+
+group sweep of a wrapped windowed call (span 2048):
+  groups=  32  blocks=  64   0.38 wave    64.0 positions a group   4.00 tiles of 16
+  groups=  48  blocks=  96   0.56 wave    42.7 positions a group   2.67 tiles of 16
+  groups=  64  blocks= 128   0.75 wave    32.0 positions a group   2.00 tiles of 16
+  groups=  85  blocks= 170   1.00 wave    24.1 positions a group   1.51 tiles of 16
+  groups= 128  blocks= 256   1.51 wave    16.0 positions a group   1.00 tiles of 16
+  groups= 170  blocks= 340   2.00 wave    12.0 positions a group   0.75 tiles of 16
+  groups= 256  blocks= 512   3.01 wave     8.0 positions a group   0.50 tiles of 16
+
+8.47 BIGN_M sweep (262136 span, 8 positions, 256-thread m kernel):
+  groups=  85    797.0 us  blocks= 170   1.00 wave
+  groups= 128   1054.5 us  blocks= 256   1.51 wave
+  groups= 170    826.8 us  blocks= 340   2.00 wave
+  groups= 256   1088.4 us  blocks= 512   3.01 wave
+  groups= 340    900.4 us  blocks= 680   4.00 wave
+  groups= 512   1069.5 us  blocks=1024   6.02 wave
+  (full-span walk: a block walks span/groups positions, so half a wave costs ~the same)
+
+8.72 delta: 53.32 -> 45.3 ms chunk = -8.02 ms over 51 wrapped layer calls = 157 us a call
+  interleaved call: 8 x (41.9 attend + 2.1 put) = 352 us
+  wrapped call: ~195 us  (snap + put8 + attend8_wrap)
+  wrapped attention launch: ~193 us against 8 x 41.9 = 335 us
+
+  groups= 64: 2.0 tiles a block vs 4.0 -> ~96 us (save 96 us/call -> 4.9 ms of the 45.3 ms chunk, 10.8%)
+  groups= 85: 1.5 tiles a block vs 4.0 -> ~73 us (save 120 us/call -> 6.1 ms of the 45.3 ms chunk, 13.5%)
+  groups=128: 1.0 tiles a block vs 4.0 -> ~48 us (save 144 us/call -> 7.4 ms of the 45.3 ms chunk, 16.3%)
+
+Bound: the CALL is only ~185 us of the 45.3 ms chunk (51 x 185 = 9.4 ms); the chunk's other ~36 ms (17 global attention ~14 ms, weights ~11 ms, elementwise ~9 ms) is untouched.  So the whole windowed-attention slice is 9.4 ms / 20.8% of the chunk.
+Gate: parity of the wrapped arm against the interleaved arm (0.05 bound, zz_s7p) and the batched chunk at 262144 against 45.3 ms.
