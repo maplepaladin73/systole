@@ -114,6 +114,16 @@ __device__ __forceinline__ void w4_wait(void) {
 #define W4_CB (W4_CH / 2)                 // 128 B of codes a row a chunk
 #define W4_SC (W4_CH / 16)               // 16 scale bytes a row a chunk
 
+// 8.80: split-K. grid.x = tiles * ks (tile fast bit: tile = blockIdx.x % tiles,
+// slice = blockIdx.x / tiles, so the blocks running together share one row
+// tile's codes in L2). Slice s owns chunks [s*cps, min((s+1)*cps, nchunk)),
+// cps = ceil(nchunk / ks). ks == 1 is the shipped 8.79 path (shipped epilogue).
+// ks > 1: the slice's f32 accumulators go to partial[slice][lane][row], one
+// ticket a row tile (atomicAdd); the last arriving slice sums partials
+// 0..ks-1 in slice order (the unsplit K order) x ts into the real outputs and
+// resets the ticket. Technique credit: basalt window_gemm.cuh:473-540 (ks/cps
+// slices, workspace partials, ticket writer, __ldcg slice-order sums, MIT);
+// llama.cpp ggml-cuda/conv3d.cu:237-260,343-356 (two-phase split-K bounds).
 extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
     const unsigned char * __restrict__ codes,
     const unsigned char * __restrict__ scales,
@@ -121,16 +131,26 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
     const float * __restrict__ x2, const float * __restrict__ x3,
     float * __restrict__ y0, float * __restrict__ y1,
     float * __restrict__ y2, float * __restrict__ y3,
-    int rows, int cols, float ts) {
+    int rows, int cols, float ts, int ks, float * __restrict__ partial,
+    int * __restrict__ tickets) {
   const int tid = threadIdx.x;
   const int warp = tid >> 5;              // 0..3: m-tile of 16 rows
   const int lane = tid & 31;
   const int g4 = lane >> 2;               // 0..7: row-in-fragment / token column
   const int t4 = lane & 3;                // 0..3: k-pair index
 
-  const int first = blockIdx.x * W4_RS;
+  const int tiles = (rows + W4_RS - 1) / W4_RS;
+  const int tile = blockIdx.x % tiles;
+  const int slice = blockIdx.x / tiles;   // 0..ks-1
+  const int first = tile * W4_RS;
   const int groups = cols >> 4;
   const int nchunk = (groups + 15) >> 4;
+  // this slice's chunk range [c_lo, c_hi) of the global chunk list
+  const int cps = (nchunk + ks - 1) / ks;
+  const int c_lo = slice * cps;
+  int c_hi = c_lo + cps;
+  if (c_hi > nchunk) c_hi = nchunk;
+  const int nloc = (c_lo < c_hi) ? (c_hi - c_lo) : 0;
   const long long halfcols = (long long) (cols >> 1);
 
   // 16-byte aligned code rows (the swizzle groups are 8 bytes; a row may have an
@@ -146,7 +166,8 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
   //        p = tid: row p>>1, half p&1 (8 B each) -> one 8 B cp.async.ca a thread.
   const int s_p = tid;                     // 0..127
   auto w4_stage = [&](int c, int slot) {
-    const long long cb = (long long) c * W4_CB;
+    const int gc = c_lo + c;               // global chunk of this slice-local chunk
+    const long long cb = (long long) gc * W4_CB;
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
       const int p = s_p + k * 128;         // 0..511
@@ -163,7 +184,7 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
       const int r = s_p >> 1;              // 0..63
       const int h = s_p & 1;               // 0..1: 8-byte half
       const int row = first + r;
-      const long long goff = (long long) c * W4_SC + (long long) (h << 3);
+      const long long goff = (long long) gc * W4_SC + (long long) (h << 3);
       const bool live = (row < rows) && (goff + 8 <= groups);
       const unsigned char * src = scales + (long long) (live ? row : 0) * groups + (live ? goff : 0);
       const unsigned dst = (unsigned) __cvta_generic_to_shared(&sscale[slot][r * W4_SC + (h << 3)]);
@@ -177,7 +198,7 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
   // wait_group(ST-1) leaves ST-1 newer groups in flight and retires chunk c.
   #pragma unroll
   for (int i = 0; i < W4_ST; ++i) {
-    if (i < nchunk) w4_stage(i, i);
+    if (i < nloc) w4_stage(i, i);
     else w4_commit();                         // keep the positional group count
   }
 
@@ -202,7 +223,7 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
     if (g4 < 4) {
       #pragma unroll
       for (int g = 0; g < 16; ++g) {
-        const int k0 = ((cc << 4) + g) * 16;
+        const int k0 = ((c_lo + cc) << 4) * 16 + g * 16;
         if (k0 + 2 * t4 + 1 < cols) {
           qa[g] = *(const float2 *) (xp + k0 + 2 * t4);
           if (k0 + 8 + 2 * t4 + 1 < cols) qb[g] = *(const float2 *) (xp + k0 + 8 + 2 * t4);
@@ -212,7 +233,7 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
   };
 
   float2 xA0[16], xA1[16], xB0[16], xB1[16];
-  if (nchunk > 0) w4_loadx(xA0, xA1, 0);
+  if (nloc > 0) w4_loadx(xA0, xA1, 0);
 
   // chunk c computing on (x0, x1) while chunk nc's x prefetches into (n0, n1)
   auto w4_chunk = [&](int c, const float2 * xa, const float2 * xb,
@@ -221,16 +242,16 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
     // 8.76 ordering: wait for chunk c, barrier, compute it, barrier, then issue
     // chunk c + ST into the freed stage and commit.  The trailing barrier is
     // what guarantees no thread is still reading the stage being overwritten.
-    if (c + W4_ST <= nchunk) w4_wait<W4_ST - 1>();
+    if (c + W4_ST <= nloc) w4_wait<W4_ST - 1>();
     else w4_wait<0>();
     __syncthreads();
-    if (nc < nchunk) w4_loadx(n0, n1, nc);
+    if (nc < nloc) w4_loadx(n0, n1, nc);
 
     // per group g in this chunk (16 groups): one mma m16n8k16 over the 16-value
     // window.
     #pragma unroll
     for (int g = 0; g < 16; ++g) {
-      const int gi = (c << 4) + g;          // global group index
+      const int gi = ((c_lo + c) << 4) + g;  // global group index
       if (gi >= groups) break;
       const int r0 = warp * 16 + g4;
       const int r1 = r0 + 8;
@@ -266,17 +287,17 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
     }
     __syncthreads();
     const int cnext = c + W4_ST;
-    if (cnext < nchunk) w4_stage(cnext, cnext % W4_ST);
+    if (cnext < nloc) w4_stage(cnext, cnext % W4_ST);
     else w4_commit();                         // positional group count stays ST ahead
   };
 
   int c = 0;
-  while (c + 1 < nchunk) {
+  while (c + 1 < nloc) {
     w4_chunk(c, xA0, xA1, xB0, xB1, c + 1);
     w4_chunk(c + 1, xB0, xB1, xA0, xA1, c + 2);
     c += 2;
   }
-  if (c < nchunk) w4_chunk(c, xA0, xA1, xB0, xB1, nchunk);
+  if (c < nloc) w4_chunk(c, xA0, xA1, xB0, xB1, nloc);
   w4_wait<0>();
 
   // epilogue: D fragment layout for m16n8k16: lane (g4, t4) holds
@@ -284,17 +305,81 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
   //   d2 = D[row g4+8][col 2t4], d3 = D[row g4+8][col 2t4+1]
   const int row0 = first + warp * 16 + g4;
   const int row1 = row0 + 8;
-  if (t4 < 2) {               // token columns 0..3 = the four live lanes
+  if (ks == 1) {
+    // shipped 8.79 epilogue: no partials, no tickets
+    if (t4 < 2) {               // token columns 0..3 = the four live lanes
+      const int tok0 = 2 * t4;
+      float * ya = (tok0 == 0) ? y0 : y2;
+      float * yb = (tok0 == 0) ? y1 : y3;
+      if (row0 < rows) {
+        ya[row0] = d0 * ts;
+        yb[row0] = d1 * ts;
+      }
+      if (row1 < rows) {
+        ya[row1] = d2 * ts;
+        yb[row1] = d3 * ts;
+      }
+    }
+    return;
+  }
+
+  // 8.80 split-K epilogue. partial is laid out [slice][lane][row] so a slice's
+  // four token columns are separate contiguous runs (coalesced 4-byte stores).
+  const long long pstride = (long long) rows * 4;
+  if (t4 < 2) {
     const int tok0 = 2 * t4;
-    float * ya = (tok0 == 0) ? y0 : y2;
-    float * yb = (tok0 == 0) ? y1 : y3;
+    float * pa = partial + (long long) slice * pstride + (long long) tok0 * rows;
+    float * pb = pa + rows;
     if (row0 < rows) {
-      ya[row0] = d0 * ts;
-      yb[row0] = d1 * ts;
+      pa[row0] = d0;
+      pb[row0] = d1;
     }
     if (row1 < rows) {
-      ya[row1] = d2 * ts;
-      yb[row1] = d3 * ts;
+      pa[row1] = d2;
+      pb[row1] = d3;
     }
+  }
+  // Publish this slice's partials, then take the tile's ticket. The last slice
+  // to arrive sums slices 0..ks-1 in K order (each slice's accumulators are the
+  // f32 mma accumulators, so adding them in slice order reproduces the unsplit
+  // K order) and writes * ts into the real outputs.
+  __shared__ int w4_last;
+  __syncthreads();
+  if (tid == 0) {
+    __threadfence();                        // publish this slice's partials (device scope)
+    w4_last = (atomicAdd(tickets + tile, 1) == ks - 1) ? 1 : 0;
+  }
+  __syncthreads();
+  if (w4_last) {
+    __threadfence();                        // acquire the other slices' partials
+  }
+  if (w4_last) {
+    if (t4 < 2) {
+      const int tok0 = 2 * t4;
+      float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+      for (int s = 0; s < ks; ++s) {
+        const float * pa = partial + (long long) s * pstride + (long long) tok0 * rows;
+        const float * pb = pa + rows;
+        if (row0 < rows) {
+          acc0 += __ldcg(pa + row0);
+          acc1 += __ldcg(pb + row0);
+        }
+        if (row1 < rows) {
+          acc2 += __ldcg(pa + row1);
+          acc3 += __ldcg(pb + row1);
+        }
+      }
+      float * ya = (tok0 == 0) ? y0 : y2;
+      float * yb = (tok0 == 0) ? y1 : y3;
+      if (row0 < rows) {
+        ya[row0] = acc0 * ts;
+        yb[row0] = acc1 * ts;
+      }
+      if (row1 < rows) {
+        ya[row1] = acc2 * ts;
+        yb[row1] = acc3 * ts;
+      }
+    }
+    if (tid == 0) tickets[tile] = 0;          // reusable workspace (after our reads)
   }
 }

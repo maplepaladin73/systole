@@ -6438,6 +6438,16 @@ static const char * BI_W4A16_SRC =
     "#define W4_CB (W4_CH / 2)                 // 128 B of codes a row a chunk\n"
     "#define W4_SC (W4_CH / 16)               // 16 scale bytes a row a chunk\n"
     "\n"
+    "// 8.80: split-K. grid.x = tiles * ks (tile fast bit: tile = blockIdx.x % tiles,\n"
+    "// slice = blockIdx.x / tiles, so the blocks running together share one row\n"
+    "// tile's codes in L2). Slice s owns chunks [s*cps, min((s+1)*cps, nchunk)),\n"
+    "// cps = ceil(nchunk / ks). ks == 1 is the shipped 8.79 path (shipped epilogue).\n"
+    "// ks > 1: the slice's f32 accumulators go to partial[slice][lane][row], one\n"
+    "// ticket a row tile (atomicAdd); the last arriving slice sums partials\n"
+    "// 0..ks-1 in slice order (the unsplit K order) x ts into the real outputs and\n"
+    "// resets the ticket. Technique credit: basalt window_gemm.cuh:473-540 (ks/cps\n"
+    "// slices, workspace partials, ticket writer, __ldcg slice-order sums, MIT);\n"
+    "// llama.cpp ggml-cuda/conv3d.cu:237-260,343-356 (two-phase split-K bounds).\n"
     "extern \"C\" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(\n"
     "    const unsigned char * __restrict__ codes,\n"
     "    const unsigned char * __restrict__ scales,\n"
@@ -6445,16 +6455,26 @@ static const char * BI_W4A16_SRC =
     "    const float * __restrict__ x2, const float * __restrict__ x3,\n"
     "    float * __restrict__ y0, float * __restrict__ y1,\n"
     "    float * __restrict__ y2, float * __restrict__ y3,\n"
-    "    int rows, int cols, float ts) {\n"
+    "    int rows, int cols, float ts, int ks, float * __restrict__ partial,\n"
+    "    int * __restrict__ tickets) {\n"
     "  const int tid = threadIdx.x;\n"
     "  const int warp = tid >> 5;              // 0..3: m-tile of 16 rows\n"
     "  const int lane = tid & 31;\n"
     "  const int g4 = lane >> 2;               // 0..7: row-in-fragment / token column\n"
     "  const int t4 = lane & 3;                // 0..3: k-pair index\n"
     "\n"
-    "  const int first = blockIdx.x * W4_RS;\n"
+    "  const int tiles = (rows + W4_RS - 1) / W4_RS;\n"
+    "  const int tile = blockIdx.x % tiles;\n"
+    "  const int slice = blockIdx.x / tiles;   // 0..ks-1\n"
+    "  const int first = tile * W4_RS;\n"
     "  const int groups = cols >> 4;\n"
     "  const int nchunk = (groups + 15) >> 4;\n"
+    "  // this slice's chunk range [c_lo, c_hi) of the global chunk list\n"
+    "  const int cps = (nchunk + ks - 1) / ks;\n"
+    "  const int c_lo = slice * cps;\n"
+    "  int c_hi = c_lo + cps;\n"
+    "  if (c_hi > nchunk) c_hi = nchunk;\n"
+    "  const int nloc = (c_lo < c_hi) ? (c_hi - c_lo) : 0;\n"
     "  const long long halfcols = (long long) (cols >> 1);\n"
     "\n"
     "  // 16-byte aligned code rows (the swizzle groups are 8 bytes; a row may have an\n"
@@ -6470,7 +6490,8 @@ static const char * BI_W4A16_SRC =
     "  //        p = tid: row p>>1, half p&1 (8 B each) -> one 8 B cp.async.ca a thread.\n"
     "  const int s_p = tid;                     // 0..127\n"
     "  auto w4_stage = [&](int c, int slot) {\n"
-    "    const long long cb = (long long) c * W4_CB;\n"
+    "    const int gc = c_lo + c;               // global chunk of this slice-local chunk\n"
+    "    const long long cb = (long long) gc * W4_CB;\n"
     "    #pragma unroll\n"
     "    for (int k = 0; k < 4; ++k) {\n"
     "      const int p = s_p + k * 128;         // 0..511\n"
@@ -6487,7 +6508,7 @@ static const char * BI_W4A16_SRC =
     "      const int r = s_p >> 1;              // 0..63\n"
     "      const int h = s_p & 1;               // 0..1: 8-byte half\n"
     "      const int row = first + r;\n"
-    "      const long long goff = (long long) c * W4_SC + (long long) (h << 3);\n"
+    "      const long long goff = (long long) gc * W4_SC + (long long) (h << 3);\n"
     "      const bool live = (row < rows) && (goff + 8 <= groups);\n"
     "      const unsigned char * src = scales + (long long) (live ? row : 0) * groups + (live ? goff : 0);\n"
     "      const unsigned dst = (unsigned) __cvta_generic_to_shared(&sscale[slot][r * W4_SC + (h << 3)]);\n"
@@ -6501,7 +6522,7 @@ static const char * BI_W4A16_SRC =
     "  // wait_group(ST-1) leaves ST-1 newer groups in flight and retires chunk c.\n"
     "  #pragma unroll\n"
     "  for (int i = 0; i < W4_ST; ++i) {\n"
-    "    if (i < nchunk) w4_stage(i, i);\n"
+    "    if (i < nloc) w4_stage(i, i);\n"
     "    else w4_commit();                         // keep the positional group count\n"
     "  }\n"
     "\n"
@@ -6526,7 +6547,7 @@ static const char * BI_W4A16_SRC =
     "    if (g4 < 4) {\n"
     "      #pragma unroll\n"
     "      for (int g = 0; g < 16; ++g) {\n"
-    "        const int k0 = ((cc << 4) + g) * 16;\n"
+    "        const int k0 = ((c_lo + cc) << 4) * 16 + g * 16;\n"
     "        if (k0 + 2 * t4 + 1 < cols) {\n"
     "          qa[g] = *(const float2 *) (xp + k0 + 2 * t4);\n"
     "          if (k0 + 8 + 2 * t4 + 1 < cols) qb[g] = *(const float2 *) (xp + k0 + 8 + 2 * t4);\n"
@@ -6536,7 +6557,7 @@ static const char * BI_W4A16_SRC =
     "  };\n"
     "\n"
     "  float2 xA0[16], xA1[16], xB0[16], xB1[16];\n"
-    "  if (nchunk > 0) w4_loadx(xA0, xA1, 0);\n"
+    "  if (nloc > 0) w4_loadx(xA0, xA1, 0);\n"
     "\n"
     "  // chunk c computing on (x0, x1) while chunk nc's x prefetches into (n0, n1)\n"
     "  auto w4_chunk = [&](int c, const float2 * xa, const float2 * xb,\n"
@@ -6545,16 +6566,16 @@ static const char * BI_W4A16_SRC =
     "    // 8.76 ordering: wait for chunk c, barrier, compute it, barrier, then issue\n"
     "    // chunk c + ST into the freed stage and commit.  The trailing barrier is\n"
     "    // what guarantees no thread is still reading the stage being overwritten.\n"
-    "    if (c + W4_ST <= nchunk) w4_wait<W4_ST - 1>();\n"
+    "    if (c + W4_ST <= nloc) w4_wait<W4_ST - 1>();\n"
     "    else w4_wait<0>();\n"
     "    __syncthreads();\n"
-    "    if (nc < nchunk) w4_loadx(n0, n1, nc);\n"
+    "    if (nc < nloc) w4_loadx(n0, n1, nc);\n"
     "\n"
     "    // per group g in this chunk (16 groups): one mma m16n8k16 over the 16-value\n"
     "    // window.\n"
     "    #pragma unroll\n"
     "    for (int g = 0; g < 16; ++g) {\n"
-    "      const int gi = (c << 4) + g;          // global group index\n"
+    "      const int gi = ((c_lo + c) << 4) + g;  // global group index\n"
     "      if (gi >= groups) break;\n"
     "      const int r0 = warp * 16 + g4;\n"
     "      const int r1 = r0 + 8;\n"
@@ -6590,17 +6611,17 @@ static const char * BI_W4A16_SRC =
     "    }\n"
     "    __syncthreads();\n"
     "    const int cnext = c + W4_ST;\n"
-    "    if (cnext < nchunk) w4_stage(cnext, cnext % W4_ST);\n"
+    "    if (cnext < nloc) w4_stage(cnext, cnext % W4_ST);\n"
     "    else w4_commit();                         // positional group count stays ST ahead\n"
     "  };\n"
     "\n"
     "  int c = 0;\n"
-    "  while (c + 1 < nchunk) {\n"
+    "  while (c + 1 < nloc) {\n"
     "    w4_chunk(c, xA0, xA1, xB0, xB1, c + 1);\n"
     "    w4_chunk(c + 1, xB0, xB1, xA0, xA1, c + 2);\n"
     "    c += 2;\n"
     "  }\n"
-    "  if (c < nchunk) w4_chunk(c, xA0, xA1, xB0, xB1, nchunk);\n"
+    "  if (c < nloc) w4_chunk(c, xA0, xA1, xB0, xB1, nloc);\n"
     "  w4_wait<0>();\n"
     "\n"
     "  // epilogue: D fragment layout for m16n8k16: lane (g4, t4) holds\n"
@@ -6608,18 +6629,82 @@ static const char * BI_W4A16_SRC =
     "  //   d2 = D[row g4+8][col 2t4], d3 = D[row g4+8][col 2t4+1]\n"
     "  const int row0 = first + warp * 16 + g4;\n"
     "  const int row1 = row0 + 8;\n"
-    "  if (t4 < 2) {               // token columns 0..3 = the four live lanes\n"
+    "  if (ks == 1) {\n"
+    "    // shipped 8.79 epilogue: no partials, no tickets\n"
+    "    if (t4 < 2) {               // token columns 0..3 = the four live lanes\n"
+    "      const int tok0 = 2 * t4;\n"
+    "      float * ya = (tok0 == 0) ? y0 : y2;\n"
+    "      float * yb = (tok0 == 0) ? y1 : y3;\n"
+    "      if (row0 < rows) {\n"
+    "        ya[row0] = d0 * ts;\n"
+    "        yb[row0] = d1 * ts;\n"
+    "      }\n"
+    "      if (row1 < rows) {\n"
+    "        ya[row1] = d2 * ts;\n"
+    "        yb[row1] = d3 * ts;\n"
+    "      }\n"
+    "    }\n"
+    "    return;\n"
+    "  }\n"
+    "\n"
+    "  // 8.80 split-K epilogue. partial is laid out [slice][lane][row] so a slice's\n"
+    "  // four token columns are separate contiguous runs (coalesced 4-byte stores).\n"
+    "  const long long pstride = (long long) rows * 4;\n"
+    "  if (t4 < 2) {\n"
     "    const int tok0 = 2 * t4;\n"
-    "    float * ya = (tok0 == 0) ? y0 : y2;\n"
-    "    float * yb = (tok0 == 0) ? y1 : y3;\n"
+    "    float * pa = partial + (long long) slice * pstride + (long long) tok0 * rows;\n"
+    "    float * pb = pa + rows;\n"
     "    if (row0 < rows) {\n"
-    "      ya[row0] = d0 * ts;\n"
-    "      yb[row0] = d1 * ts;\n"
+    "      pa[row0] = d0;\n"
+    "      pb[row0] = d1;\n"
     "    }\n"
     "    if (row1 < rows) {\n"
-    "      ya[row1] = d2 * ts;\n"
-    "      yb[row1] = d3 * ts;\n"
+    "      pa[row1] = d2;\n"
+    "      pb[row1] = d3;\n"
     "    }\n"
+    "  }\n"
+    "  // Publish this slice's partials, then take the tile's ticket. The last slice\n"
+    "  // to arrive sums slices 0..ks-1 in K order (each slice's accumulators are the\n"
+    "  // f32 mma accumulators, so adding them in slice order reproduces the unsplit\n"
+    "  // K order) and writes * ts into the real outputs.\n"
+    "  __shared__ int w4_last;\n"
+    "  __syncthreads();\n"
+    "  if (tid == 0) {\n"
+    "    __threadfence();                        // publish this slice's partials (device scope)\n"
+    "    w4_last = (atomicAdd(tickets + tile, 1) == ks - 1) ? 1 : 0;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  if (w4_last) {\n"
+    "    __threadfence();                        // acquire the other slices' partials\n"
+    "  }\n"
+    "  if (w4_last) {\n"
+    "    if (t4 < 2) {\n"
+    "      const int tok0 = 2 * t4;\n"
+    "      float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;\n"
+    "      for (int s = 0; s < ks; ++s) {\n"
+    "        const float * pa = partial + (long long) s * pstride + (long long) tok0 * rows;\n"
+    "        const float * pb = pa + rows;\n"
+    "        if (row0 < rows) {\n"
+    "          acc0 += __ldcg(pa + row0);\n"
+    "          acc1 += __ldcg(pb + row0);\n"
+    "        }\n"
+    "        if (row1 < rows) {\n"
+    "          acc2 += __ldcg(pa + row1);\n"
+    "          acc3 += __ldcg(pb + row1);\n"
+    "        }\n"
+    "      }\n"
+    "      float * ya = (tok0 == 0) ? y0 : y2;\n"
+    "      float * yb = (tok0 == 0) ? y1 : y3;\n"
+    "      if (row0 < rows) {\n"
+    "        ya[row0] = acc0 * ts;\n"
+    "        yb[row0] = acc1 * ts;\n"
+    "      }\n"
+    "      if (row1 < rows) {\n"
+    "        ya[row1] = acc2 * ts;\n"
+    "        yb[row1] = acc3 * ts;\n"
+    "      }\n"
+    "    }\n"
+    "    if (tid == 0) tickets[tile] = 0;          // reusable workspace (after our reads)\n"
     "  }\n"
     "}\n"
     "\n";
@@ -9700,7 +9785,50 @@ int32_t bi_gemm_nvfp4_k4(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t
 
 // The tensor-core W4A16 decode weight kernel (8.77, P0): four decode lanes through one
 // read of the weights, in-register e2m1 decode, 64-row blocks, 128 threads. Same buffers
-// and outputs as bi_gemm_nvfp4_k4t; the shape knobs are accepted and ignored.
+// and outputs as bi_gemm_nvfp4_k4t.
+//
+// 8.80 split-K: when the row-tile grid leaves the 340 block slots (170 SMs x 2
+// blocks/SM) underfilled (small-row shapes: 104-136 tiles = 0.31-0.40 wave), the K
+// chunks are sliced across ks blocks a row tile and the last arriving slice (per-tile
+// ticket) sums the f32 partials in slice order -- the unsplit K order -- x ts into the
+// outputs. sum(ks) and partial/ticket are not Blood parameters: the launcher owns one
+// persistent workspace (g_w4_ws/g_w4_tk, grown on demand), zeroes the tickets with one
+// cudaMemcpyAsync of a host zero block on the stream, and passes [ks, partial, tickets]
+// through the cuLaunchKernel extra array. A host-side BLOOD_W4A16_KS override (absent
+// or 0 = auto) exists for the gate; the engine never sets it.
+static void * g_w4_ws = 0;
+static bi_size_t g_w4_ws_bytes = 0;
+static void * g_w4_tk = 0;
+static bi_size_t g_w4_tk_bytes = 0;
+
+// The slice-count choice: minimize waves * (chunks a slice + one chunk of fixed
+// prologue/epilogue cost) over the candidates. Equal predicted cost keeps the smaller
+// ks (fewer partials, no ticket). 1 = unsplit whenever nothing improves it.
+static int64_t bi_w4_pick_ks(int64_t rows, int64_t cols, int64_t want) {
+    int64_t tiles = (rows + 63) / 64;
+    int64_t nchunk = ((cols / 16) + 15) / 16;
+    const int64_t slots = 340;
+    if (want >= 1) {
+        if (want > nchunk) want = nchunk;
+        return want;
+    }
+    static const int64_t cand[8] = {1, 2, 3, 4, 5, 6, 8, 10};
+    int64_t best_ks = 1;
+    int64_t best_cost = (tiles + slots - 1) / slots * (nchunk + 1);
+    for (int c = 1; c < 8; c++) {
+        int64_t ks = cand[c];
+        if (ks > nchunk) break;
+        int64_t cps = (nchunk + ks - 1) / ks;
+        int64_t waves = (tiles * ks + slots - 1) / slots;
+        int64_t cost = waves * (cps + 1);
+        if (cost < best_cost) {
+            best_cost = cost;
+            best_ks = ks;
+        }
+    }
+    return best_ks;
+}
+
 int32_t bi_gemm_nvfp4_w4a16(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t codes,
                             int64_t scales, int64_t x0, int64_t x1, int64_t x2, int64_t x3,
                             int64_t rows, int64_t cols, int64_t ts_bits) {
@@ -9742,6 +9870,54 @@ int32_t bi_gemm_nvfp4_w4a16(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int6
     if (launch == 0) {
         return BI_ERR_NO_NVRTC;
     }
+    int64_t tiles = (rows + 63) / 64;
+    int64_t want = 0;
+    {
+        const char * e = getenv("BLOOD_W4A16_KS");
+        if (e != 0 && *e != 0) {
+            want = strtoll(e, 0, 10);
+        }
+    }
+    int64_t ks = bi_w4_pick_ks(rows, cols, want);
+    int64_t partial_addr = 0;
+    int64_t tickets_addr = 0;
+    if (ks > 1) {
+        bi_size_t pbytes = (bi_size_t) ks * (bi_size_t) rows * 16;
+        if (g_w4_ws_bytes < pbytes) {
+            if (g_w4_ws != 0) {
+                cudaFree(g_w4_ws);
+            }
+            g_w4_ws = 0;
+            g_w4_ws_bytes = 0;
+            if (cudaMalloc(&g_w4_ws, pbytes) != 0) {
+                return BI_ERR_REGISTRY_FULL;
+            }
+            g_w4_ws_bytes = pbytes;
+        }
+        bi_size_t tbytes = (bi_size_t) tiles * 4 + 16;
+        if (g_w4_tk_bytes < tbytes) {
+            if (g_w4_tk != 0) {
+                cudaFree(g_w4_tk);
+            }
+            g_w4_tk = 0;
+            g_w4_tk_bytes = 0;
+            if (cudaMalloc(&g_w4_tk, tbytes) != 0) {
+                return BI_ERR_REGISTRY_FULL;
+            }
+            g_w4_tk_bytes = tbytes;
+        }
+        // tickets back to zero on the stream (the kernels reset them too; this covers
+        // a first use after a failed call)
+        static int zero_block[1024];
+        if ((bi_size_t) tiles * 4 <= (bi_size_t) sizeof(zero_block)) {
+            if (cudaMemcpyAsync(g_w4_tk, zero_block, (bi_size_t) tiles * 4, 1 /*memcpy H2D*/,
+                                stream()) != 0) {
+                return BI_ERR_REGISTRY_FULL;
+            }
+        }
+        partial_addr = (int64_t) (intptr_t) g_w4_ws;
+        tickets_addr = (int64_t) (intptr_t) g_w4_tk;
+    }
     int64_t codes_addr = s_codes->address;
     int64_t scales_addr = s_scales->address;
     int64_t xa0 = s_x0->address;
@@ -9754,14 +9930,16 @@ int32_t bi_gemm_nvfp4_w4a16(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int6
     int64_t ya3 = s_d3->address;
     int i_rows = (int) rows;
     int i_cols = (int) cols;
+    int i_ks = (int) ks;
     float ts;
     memcpy(&ts, &ts_bits, sizeof(float));
     void * args[] = {&codes_addr, &scales_addr,
                      &xa0, &xa1, &xa2, &xa3,
                      &ya0, &ya1, &ya2, &ya3,
                      &i_rows, &i_cols, &ts};
-    unsigned blocks = (unsigned) ((rows + 63) / 64);
-    int rc = launch(g_kernel_gemm_w4a16, blocks, 1, 1, 128, 1, 1, 0, (void *) stream(), args, 0);
+    void * extra[] = {&i_ks, &partial_addr, &tickets_addr};
+    unsigned blocks = (unsigned) (tiles * ks);
+    int rc = launch(g_kernel_gemm_w4a16, blocks, 1, 1, 128, 1, 1, 0, (void *) stream(), args, extra);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }

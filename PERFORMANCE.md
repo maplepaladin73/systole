@@ -4242,6 +4242,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | the W4A16 decode weight kernel's cp.async 4-stage staging ring (16-byte `cp.async.cg` code pieces, 8-byte `cp.async.ca` scale half-rows, one `commit_group` a stage, prologue ST stages, `wait_group<ST-1>`, wait->sync->compute->sync->issue ordering) and the branchless in-register E2M1/E4M3 decode (PRMT magnitude table for an E2M1 pair -> f16x2, bit arithmetic + selp for E4M3 -> f16) (§8.78) | basalt `src/kernels/cuda/window_gemm.cuh` (MIT) for the cooperative piece-strided `cp.async` staging, `cp_commit`/`cp_wait<ST-1>` ring and the per-thread in-register NVFP4 fragment; basalt `nvfp4_grouped_mma.cuh` (MIT) for the PRMT E2M1 pair table shape; CUTLASS `examples/79_blackwell_geforce_gemm` and `numeric_conversion.h` (BSD-3) for the sm_120 block-scaled geometry and the E2M1/E4M3-to-f16 conversion facts; vLLM `marlin_utils_fp4.py` (Apache-2.0) and llama.cpp `ggml-cuda/mmvq.cu` (MIT) for the Marlin-lineage in-register FP4 decode; the wait-then-sync ring ordering is this engine's own §8.76 |
 | building and measuring the prefill warp-per-slice kernel as `kv_attn_partial_m8` (m4 geometry at the 8-position call): exposure corrected to 8x 134 MB a call, ptxas 128 regs / 41984 B smem / 2 blocks/SM, measured parity 0.0 and a 1.5-1.75x rate regression at 85/170/256 groups, kernel removed (§8.75) | the block and loop were this engine's own 8.49 `kv_attn_partial_m4`; the 8x fold is the m4 convention (8.49). The corrected byte accounting, the resource check and the measured negative are ours |
 | the W4A16 decode kernel's activation path: the whole CH=256 chunk's activations loaded at the chunk top as 32 `float2` `ld.global.nc.v2.f32` into `float2[16]` buffers, double-buffered across chunks (two chunk bodies per loop turn, ping-pong), converted to f16x2 in the group loop; weight decode and mma order untouched (§8.79) | basalt `src/kernels/cuda/window_gemm.cuh` (MIT) for the activation window held in registers for a K-chunk and prefetched across chunks (`ld_nc32` / `load_x`, `kAhead`, `kSlide`); the lead's 8.78 ablation on the 5090 as the measurement that chose this slice |
+| split-K for the W4A16 decode kernel: K-slice work items `(row tile, K slice)` with the tile-major grid `tiles * ks`, per-slice f32 partials in a persistent workspace, a per-tile `atomicAdd` ticket, the last slice summing partials in slice order (`__ldcg`) x ts and resetting the ticket; launcher ks by `waves * (chunks + 1)` over the 340 block slots (§8.80) | basalt `src/kernels/cuda/window_gemm.cuh` (MIT) lines 194-217 and 473-540 for the `ks`/`cps` slice item, workspace partials, ticket writer and slice-order sums; llama.cpp `ggml-cuda/conv3d.cu` (MIT) lines 237-260, 343-356 for the two-phase split-K slice bounds; the 340-slot wave arithmetic and the launcher cost model are ours |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.
@@ -4647,3 +4648,73 @@ the combined shim source (rc 0, only the pre-existing warnings); ptxas sm_120: 1
 `glimmer_sample` 4/4, `glimmer_serve4` 20/20, `pack_engine` 1/1, `zz_s7b_tokens` 4/4.
 Probe: `fourlane-s4-forward-evidence/decode-w4a16/probe_w4a16.py` + `probe.log`; README
 updated.  GPU NOT FREE (port 8011 serving, 25.7 GB used) -> PR open, NOT merged, no tag.
+
+### 8.80 P0 rate fix, third pass: split-K fills the underfilled small-row grids (CPU-only)
+
+The 8.79 GPU gate (`zz_s8a_w4a16`, 2026-12-28, port 8011 free) kept parity **1.64e-4 /
+4 of 4 argmax lanes** and moved the ffn gate (19968 x 6656, 74.76 MB) to **1,158 GB/s
+(64.54 us)** — 2.8x of 8.78, now ahead of k4t's 1,114 GB/s there — but the 1.4 TB/s
+claim still fails (82.7 % of it) and the small-row shapes lag: attn q|gate|k|v
+8704x6656 **637 GB/s**, attn output 6656x4096 **517 GB/s**, ffn down 6656x19968
+**447 GB/s**. Five-shape total: w4a16 377 us vs k4t 273 us for 272 MB (722 vs
+995 GB/s).
+
+Why (probe `fourlane-s4-forward-evidence/decode-w4a16/probe_splitk.py` + `probe_splitk.log`):
+the block is right (ring + decode + mma at the target per the lead's ablation) but the
+grid is `ceil(rows/64)` blocks against **340 block slots** (170 SMs x 2 blocks/SM by the
+36,864 B shared ring): 136, 104 and 104 tiles = 0.40 / 0.31 / 0.31 wave on the three
+small-row shapes, so most of the card is idle; the 312-tile ffn gate is 0.92 wave.
+
+What 8.80 changes (own code; technique credit: basalt `src/kernels/cuda/window_gemm.cuh`
+MIT, lines 194-217 for the K-slice work item and 473-540 for the per-slice f32 partials,
+the per-tile ticket writer and the slice-order `__ldcg` sum; llama.cpp
+`ggml-cuda/conv3d.cu` lines 237-260, 343-356 for the two-phase split-K slice bounds):
+
+* `gemm_nvfp4_w4a16` gains `int ks, float *partial, int *tickets`. grid.x = tiles * ks;
+  `tile = blockIdx.x % tiles`, `slice = blockIdx.x / tiles` (tile-major: neighbouring
+  blocks share a row tile's codes in L2). Slice s owns chunks
+  `[s*cps, min((s+1)*cps, nchunk))`, `cps = ceil(nchunk/ks)`; the 8.79 staging, chunk
+  loop, decode and mma are untouched (the local chunk index adds `c_lo` to the global
+  chunk for the byte offsets). `ks == 1` keeps the shipped 8.79 epilogue byte-for-byte.
+* `ks > 1` epilogue: the slice's f32 accumulators go to `partial[slice][lane][row]` (four
+  contiguous `rows` runs a slice — coalesced stores), `__syncthreads()`, `__threadfence()`,
+  one `atomicAdd(tickets + tile, 1)`; the last slice (`old == ks - 1`) fences, sums
+  partials 0..ks-1 in slice order with `__ldcg` (K order, but a different f32 association
+  from the unsplit running accumulator — same rounding class as k4t's 1.64e-4), writes
+  `acc * ts` into y0..y3 and resets the ticket to 0 for reuse.
+* launcher `bi_gemm_nvfp4_w4a16` owns a persistent partial workspace (max 3.2 MB) and
+  ticket array (max 312 ints), grows them on demand like k4t's x-split workspace, zeroes
+  the tickets with one host->device `cudaMemcpyAsync` on the stream (1.2 KB), passes
+  `[ks, partial, tickets]` through the `cuLaunchKernel` extra array, and picks ks to
+  minimize `ceil(tiles*ks/340) * (ceil(nchunk/ks) + 1)` over {1,2,3,4,5,6,8,10}:
+  8704x6656 -> 2, 6656x4096 -> 3, 6656x19968 -> 3, 19968x6656 -> 1 (a 0.92-wave shape
+  cannot improve: the wave-chunks product is unchanged, 312 tiles = 26 chunk-times).
+  A host-side `BLOOD_W4A16_KS` override (absent/0 = auto) exists only for the gate; the
+  engine never sets it.
+* ptxas sm_120: **188 regs** (8.79: 176), 0 spills, 0 stack, 36,868 B smem (one extra
+  4-byte `w4_last` shared int) -> still 2 blocks/SM by smem (188 x 128 x 2 = 48,128 <
+  65,536 regs). The kernel body and 6.27 MB in flight are unchanged; the price is one
+  1.2 KB h2d copy a call and 0.06-0.5 MB of L2-resident partial traffic.
+
+Gate `prototype/zz_s8a_w4a16.blood` gains a **split-K parity arm** (forced ks = 3 on the
+48 x 6656 rectangle: worst |d| vs k4t and vs ks = 1 <= 0.05, >= 3/4 argmax lanes) and a
+**ks sweep** (1, 2, 3, 4, 8) on the three underfilled shapes; the rate arms go through
+the launcher's auto-ks. Same rate claim: ffn gate >= 1.4 TB/s (8.79: 1,158 GB/s).
+Command (GPU window, `BLOOD_PACK` set):
+
+```
+cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+BLOOD_PACK=<pack> blood test zz_s8a_w4a16.blood --release --show-output
+```
+
+Expected: parity arms <= 0.05; the three small-row shapes up from 637 / 517 / 447 GB/s
+toward ~1.0-1.15 TB/s (ks 2 / 3 / 3), five-shape total 377 -> ~250 us (~1,090 GB/s, past
+k4t's 273 us). After it passes: `zz_s5_262k`, `zz_s3_gemv_k4m`, `zz_s7h_pipe`,
+`zz_s6_prefill_parity`, the full suite, `blood build --release`.
+
+CPU gates (all green): NVRTC sm_120 rc=0; ptxas 188 regs / 36,868 B smem / 0 spills / 0
+stack; decode verifier 256/256 + 255/255; gcc `-fsyntax-only` of the shim; `blood check`;
+`blood build blood_inference.main --release` with `LIBRARY_PATH=/tmp`; `blood lint` clean;
+glimmer_math 7/7, glimmer_http 9/9, glimmer_sample 4/4, glimmer_serve4 20/20,
+pack_engine 1/1, zz_s7b_tokens 4/4.  GPU NOT FREE (port 8011 serving) -> PR open, not
+merged, no tag.

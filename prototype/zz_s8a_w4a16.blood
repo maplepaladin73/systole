@@ -79,12 +79,20 @@ priv fn w_fill(dev: cuda.Buffer, chunk: [f32]) needs { cuda.Gpu } fails { cuda.E
 priv fn w_launch(kernel: u64, i: u64, rows: u64, cols: u64, ts: f32,
                  codes: [cuda.Buffer; 6], scales: [cuda.Buffer; 6],
                  xs: [cuda.Buffer; 4], ys: [cuda.Buffer; 4]) needs { cuda.Gpu } fails { cuda.Error } {
+    w_launch_ks(kernel, i, rows, cols, ts, 0u64, codes, scales, xs, ys)?
+}
+
+/// `ks` = 0 asks the launcher for its automatic split-K pick (the shipped path);
+/// 1 forces the unsplit kernel; >1 forces ks (used by the split-K parity arm).
+priv fn w_launch_ks(kernel: u64, i: u64, rows: u64, cols: u64, ts: f32, ks: u64,
+                    codes: [cuda.Buffer; 6], scales: [cuda.Buffer; 6],
+                    xs: [cuda.Buffer; 4], ys: [cuda.Buffer; 4]) needs { cuda.Gpu } fails { cuda.Error } {
     if kernel == 0u64 {
         cuda.Gpu.gemm_nvfp4_k4t(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes[i], scales[i],
             xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, 16u64, 8u64)?
     } else {
         cuda.Gpu.gemm_nvfp4_w4a16(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes[i], scales[i],
-            xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts)?
+            xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, ks)?
     }
 }
 
@@ -141,6 +149,13 @@ test "W4A16 decode weight kernel: parity against the f16-mma reference, and rate
             cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * 4u64, W_CHUNK_BYTES))?,
             cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * 4u64, W_CHUNK_BYTES))?,
         ]
+        // 8.80: the split-K parity destination (forced ks = 3 on the 48 x 6656 rectangle).
+        let py_ks: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * 4u64, W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * 4u64, W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * 4u64, W_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * 4u64, W_CHUNK_BYTES))?,
+        ]
 
         // A real NVFP4 parity rectangle: swizzled codes on the device, unswizzled for the
         // CPU dequant reference.
@@ -170,10 +185,13 @@ test "W4A16 decode weight kernel: parity against the f16-mma reference, and rate
 
         let failed: Option<cuda.Error> = .None
         let us_all: Vec<f32> = Vec.with_capacity(W_SLOTS * 2u64)
+        let us_ks: Vec<f32> = Vec.with_capacity(15u64)
         let f_before: u64 = 0u64
         let par_worst: f32 = 0.0f32
         let par_agree: u64 = 0u64
         let par_checked: u64 = 0u64
+        let ks_worst: f32 = 0.0f32
+        let ks_agree: u64 = 0u64
 
         try {
             for i in 0..W_SLOTS {
@@ -197,6 +215,7 @@ test "W4A16 decode weight kernel: parity against the f16-mma reference, and rate
             let ref_x: [cuda.Buffer; 4] = [xs[0u64], xs[1u64], xs[2u64], xs[3u64]]
             w_launch(0u64, W_FLUSH, W_PAR_ROWS, W_PAR_COLS, ts, ref_codes, ref_scales, ref_x, py_ref)?
             w_launch(1u64, W_FLUSH, W_PAR_ROWS, W_PAR_COLS, ts, ref_codes, ref_scales, ref_x, py_w4)?
+            w_launch_ks(1u64, W_FLUSH, W_PAR_ROWS, W_PAR_COLS, ts, 3u64, ref_codes, ref_scales, ref_x, py_ks)?
             cuda.Gpu.sync()?
 
             // The CPU reference: the unswizzled dequant product against the same repeating
@@ -206,6 +225,7 @@ test "W4A16 decode weight kernel: parity against the f16-mma reference, and rate
             let base = zeros(W_PAR_ROWS)
             let port = zeros(W_PAR_ROWS)
             let refv = zeros(W_PAR_ROWS)
+            let ls_host = zeros(W_PAR_ROWS)
             par_checked = W_PAR_ROWS
             for lane in 0..4u64 {
                 for r in 0..W_PAR_ROWS {
@@ -233,6 +253,20 @@ test "W4A16 decode weight kernel: parity against the f16-mma reference, and rate
                     if dr > par_worst { par_worst = dr }
                     if dp > par_worst { par_worst = dp }
                     if dk > par_worst { par_worst = dk }
+                }
+                // 8.80: the forced split-K arm against the CPU reference and against ks = 1
+                ls_host = zeros(W_PAR_ROWS)
+                cuda.Gpu.download_at(mut ls_host.view_of_mut(), 0u64, py_ks[lane], 0u64, W_PAR_ROWS)?
+                let top_k: u64 = 0u64
+                for r in 1..W_PAR_ROWS {
+                    if ls_host[r] > ls_host[top_k] { top_k = r }
+                }
+                if top_k == top_r { ks_agree = ks_agree + 1u64 }
+                for r in 0..W_PAR_ROWS {
+                    let dks = (ls_host[r] - refv[r]).abs()
+                    let dk1 = (ls_host[r] - port[r]).abs()
+                    if dks > ks_worst { ks_worst = dks }
+                    if dk1 > ks_worst { ks_worst = dk1 }
                 }
             }
             let _ = w_cpu_xpat
@@ -265,6 +299,26 @@ test "W4A16 decode weight kernel: parity against the f16-mma reference, and rate
                     us_all.push(us)
                 }
             }
+            // 8.80 split-K sweep on the three underfilled shapes (0, 1, 4): ks = 1, 2, 3, 4, 8
+            let ks_vals: [u64; 5] = [1u64, 2u64, 3u64, 4u64, 8u64]
+            let ks_shapes: [u64; 3] = [0u64, 1u64, 4u64]
+            for si in 0..3u64 {
+                let i = ks_shapes[si]
+                for ki in 0..5u64 {
+                    let ksv = ks_vals[ki]
+                    w_launch_ks(1u64, i, s_rows[i], s_cols[i], ts, ksv, dev_codes, dev_scales, xs, ys)?
+                    cuda.Gpu.sync()?
+                    let t0 = std.sys.Clock.now()
+                    for _ in 0..W_COLD_REPS {
+                        w_launch_ks(1u64, i, s_rows[i], s_cols[i], ts, ksv, dev_codes, dev_scales, xs, ys)?
+                        w_launch(0u64, W_FLUSH, s_rows[W_FLUSH], s_cols[W_FLUSH], ts, dev_codes, dev_scales, xs, ys)?
+                    }
+                    cuda.Gpu.sync()?
+                    let pair_ns = std.sys.Clock.now() - t0
+                    let us = (pair_ns.to_f32() - f_before.to_f32()) / W_COLD_REPS.to_f32() / 1000.0f32
+                    us_ks.push(us)
+                }
+            }
         } catch {
             failure => { failed = .Some(failure) }
         }
@@ -286,7 +340,9 @@ test "W4A16 decode weight kernel: parity against the f16-mma reference, and rate
             if gone_a is .Some(reason) { fail reason }
             let gone_b = try_release(py_w4[j])
             if gone_b is .Some(reason) { fail reason }
-            released = released + 4u64
+            let gone_k = try_release(py_ks[j])
+            if gone_k is .Some(reason) { fail reason }
+            released = released + 5u64
         }
         let gone_c = try_release(par_codes)
         if gone_c is .Some(reason) { fail reason }
@@ -297,10 +353,13 @@ test "W4A16 decode weight kernel: parity against the f16-mma reference, and rate
 
         let f_before_us = f_before.to_f32() / W_COLD_REPS.to_f32() / 1000.0f32
         std.sys.Stdio.write_out("  flush alone: ${f_before_us} us (${(151.0f32 * 1048576.0f32) / f_before_us} MB/s)\n")?
-        std.sys.Stdio.write_out("  handles held: ${released} of ${W_SLOTS * 2u64 + 42u64}\n")?
+        std.sys.Stdio.write_out("  handles held: ${released} of ${W_SLOTS * 2u64 + 46u64}\n")?
         std.sys.Stdio.write_out("  parity, ${par_checked} x ${W_PAR_COLS}: worst difference ${par_worst} (bound 0.05), ${par_agree} of 4 lanes agree\n")?
+        std.sys.Stdio.write_out("  split-K parity (forced ks = 3): worst difference vs k4t/ks=1 ${ks_worst} (bound 0.05), ${ks_agree} of 4 argmax lanes agree\n")?
         assert par_worst <= 0.05f32
         assert par_agree >= 3u64
+        assert ks_worst <= 0.05f32
+        assert ks_agree >= 3u64
 
         let widest_mb_s: f32 = 0.0f32
         for i in 0..5u64 {
@@ -316,6 +375,17 @@ test "W4A16 decode weight kernel: parity against the f16-mma reference, and rate
             if i == 2u64 && r_w4 > widest_mb_s { widest_mb_s = r_w4 }
         }
         std.sys.Stdio.write_out("  rate claim: ffn gate >= ${W_RATE_CLAIM_MB_S} MB/s, measured ${widest_mb_s} MB/s (${(100.0f32 * widest_mb_s) / W_PEAK_MB_S}% of the card)\n")?
+        let ks_vals2: [u64; 5] = [1u64, 2u64, 3u64, 4u64, 8u64]
+        let ks_shapes2: [u64; 3] = [0u64, 1u64, 4u64]
+        for si in 0..3u64 {
+            let i = ks_shapes2[si]
+            let bytes = w_product_bytes(s_rows[i], s_cols[i])
+            for ki in 0..5u64 {
+                let u = us_ks[si * 5u64 + ki]
+                let r = if u > 0.0f32 { bytes.to_f32() / u } else { 0.0f32 }
+                std.sys.Stdio.write_out("  split-K ${w_shape_name(i)} ks ${ks_vals2[ki]}: ${u} us ${r} MB/s\n")?
+            }
+        }
         assert widest_mb_s >= W_RATE_CLAIM_MB_S
     }
 }
