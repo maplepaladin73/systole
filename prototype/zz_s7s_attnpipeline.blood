@@ -247,8 +247,9 @@ test "s7s the staging ring answers the shipped kernel bit-for-bit" {
             cuda.Gpu.release(wm[j])?
         }
 
-        // Tail tile: a span that is not a multiple of 16 (10 positions over 1 group) exercises the
-        // clamp branch and an ntiles (1) smaller than DEPTH (8) -- the wait_group 0 tail arm.
+        // Tail tile: a 39-position span (not a multiple of 16) in ONE group: ntiles = 3 is
+        // smaller than DEPTH (8) -- the clamp branch and the wait_group 0 tail arm.  One group
+        // is also what the scratch part8 holds (gmax = 1 for cap 64 / group 64).
         let tw = kv_new_ranged_split(1u64, 64u64, 32u64, 64u64, 64u64, 1u64, 4u64)?
         for p in 0..40u64 {
             kv_write(tw, 0u64, 3u64, p, kw.view_of(), vw.view_of())?
@@ -259,7 +260,7 @@ test "s7s the staging ring answers the shipped kernel bit-for-bit" {
         cuda.Gpu.kv_attn_batch_m(tl.cells, tl.scales,
             tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.part8,
             tsc.out, tsc.out, tsc.out, tsc.out, tsc.out, tsc.out, tsc.out, tsc.out,
-            32u64, 8u64, tl.cap, 8u64, false)?
+            32u64, 8u64, tl.cap, 1u64, false)?
         cuda.Gpu.sync()?
         let tref = blood_inference.zeros(32u64 * 8u64 * 130u64)
         cuda.Gpu.download(tsc.part8, mut tref.view_of_mut())?
@@ -268,7 +269,7 @@ test "s7s the staging ring answers the shipped kernel bit-for-bit" {
             cuda.Gpu.kv_attn_batch_mp(d, tl.cells, tl.scales,
                 tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.part8,
                 tsc.out, tsc.out, tsc.out, tsc.out, tsc.out, tsc.out, tsc.out, tsc.out,
-                32u64, 8u64, tl.cap, 8u64, false, none, none)?
+                32u64, 8u64, tl.cap, 1u64, false, none, none)?
             cuda.Gpu.sync()?
             let tgot = blood_inference.zeros(32u64 * 8u64 * 130u64)
             cuda.Gpu.download(tsc.part8, mut tgot.view_of_mut())?

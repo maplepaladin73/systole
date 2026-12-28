@@ -2864,18 +2864,21 @@ pub fn layer_res8(
 }
 
 /// 8.76: the cp.async staging-ring depth for the prefill attention batch, from
-/// `BLOOD_ATTN_DEPTH` (2, 4 or 8); 0 (`attn_depth_env`) means the shipped single-stage kernel.
+/// `BLOOD_ATTN_DEPTH` (0 = the shipped single-stage kernel, 2, 4 or 8; 8.76 measured depth 4
+/// best: -4.3 % a chunk, parity bit-identical).  Absent or unreadable means depth 4, the measured
+/// default (set 0 for the shipped kernel).
 priv fn attn_depth_env() -> u64 needs { std.sys.Env } {
-    let .Some(text) = std.sys.Env.var("BLOOD_ATTN_DEPTH") else { return 0u64 }
+    let dflt = 4u64
+    let .Some(text) = std.sys.Env.var("BLOOD_ATTN_DEPTH") else { return dflt }
     let bytes = text_bytes(text)
-    if bytes.len() == 0u64 { return 0u64 }
+    if bytes.len() == 0u64 { return dflt }
     let n = 0u64
     for i in 0..bytes.len() {
         let b = bytes[i]
-        if b < 48u8 || b > 57u8 { return 0u64 }
+        if b < 48u8 || b > 57u8 { return dflt }
         n = n * 10u64 + (b - 48u8).to_u64()
     }
-    if n == 2u64 || n == 4u64 || n == 8u64 { n } else { 0u64 }
+    if n == 0u64 || n == 2u64 || n == 4u64 || n == 8u64 { n } else { dflt }
 }
 
 /// The whole looped schedule for eight consecutive positions of one lane: pass 0, the entry, the

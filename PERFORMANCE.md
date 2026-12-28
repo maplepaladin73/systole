@@ -4423,5 +4423,28 @@ blood test glimmer_resident.blood -k "four lanes" --release --show-output  # 7/7
 blood test glimmer_serve4.blood --release --show-output          # 19/19
 ```
 
+### 8.76c The ring measured on the card: parity bit-identical on every arm, -4.2 to -4.3 % a chunk
 
+Lead GPU gate run (2026-12-28, port 8011 stopped for the window and restored after):
 
+* **parity, all arms, all depths: worst |d| = 0.0** -- full-span (262136 / 170 groups, 8 positions,
+  8 distinct queries and 8 distinct outputs) at depths 2 / 4 / 8, and the wrapped-ring snapshot
+  arm (32-slot ring, pos0 = 29..36, 64 groups, ntiles = 1 < DEPTH) at depths 2 / 4 / 8. The
+  1.524 the first run saw was the gate's aliased output buffer (8.76b), not the kernel.
+* **rate** (median of 5, 262136 positions, 8 positions): groups 85 783.7 -> 668.5 us (1.172x),
+  170 810.4 -> 698.0 us (1.161x), 256 1077.2 -> 930.3 us (1.158x) at **depth 4**; depth 2 within
+  0.6 % of depth 4, depth 8 ~1.5 % behind depth 4 (same ordering as the first run, opposite
+  winner between 2 and 4 -- the two are a tie inside noise, 4 wins the latest sweep).
+* **chunk at 262144 (head_all, gate test)**: shipped 45068 us -> **depth 2 43192 us (-4.2 %),
+  depth 4 43128 us (-4.3 %)**. The shipped number reproduces the 8.72 45.07-45.32 ms.
+* The tail arm of `zz_s7s` (a 39-position span, 1 group, ntiles = 3 < DEPTH 8, windowed = false)
+  failed its first run with a CUDA error before any compare: the gate asked for `groups = 8` in a
+  cache whose scratch `part8` is sized for `gmax = 1` (cap 64 / group 64) -- the shim's size check
+  refuses it. The fixture now uses `groups = 1`, which is what the arm was written to exercise.
+* **Default**: `attn_depth_env` (glimmer_resident.blood) now returns **depth 4 when
+  `BLOOD_ATTN_DEPTH` is absent** (0 = the shipped single-stage kernel, 2 / 4 / 8 override).
+  Every parity arm bit-identical, the chunk -4.3 %, the regression suite 18/18 green on the
+  8.76 + 8.76b code (16 zz files, glimmer_serve4 20/20, resident four lanes 7/7, build).
+  Not the 10x the tile-walk floor allows (4.2 us a tile vs 0.78 us of data): the walk is
+  instruction / softmax bound, so the next attention lever is a split-key rewrite with >= 32-key
+  tiles and a fused online softmax (basalt's prompt attention geometry).
