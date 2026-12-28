@@ -221,8 +221,8 @@ pub fn layer_res64(
 
     // queries and keys normed a head at a time, the queries scaled and rotated on window
     // layers, the values copied beside the keys
-    cuda.Gpu.res_qk64(r.q, r.kvbuf, r.qg, QGKV_ROWS, 2u64 * Q_ROWS, q_scale, r.cos, r.sin,
-        HEAD_DIM, N_HEAD, N_HEAD_KV, rope, RMS_EPS, rows)?
+    cuda.Gpu.res_qk64(r.q, r.kvbuf, r.qg, QGKV_ROWS, 2u64 * Q_ROWS, 2u64 * KV_ROWS, q_scale,
+        r.cos, r.sin, HEAD_DIM, N_HEAD, N_HEAD_KV, rope, RMS_EPS, rows)?
     cuda.Gpu.res_copy64(r.kvbuf, KV_ROWS, r.qg, 2u64 * Q_ROWS + KV_ROWS, KV_ROWS,
         2u64 * KV_ROWS, QGKV_ROWS, rows)?
 

@@ -7261,7 +7261,8 @@ static const char * BI_CHUNK64_SRC =
     "}\n"
     "\n"
     "extern \"C\" __global__ void res_qk64(float * __restrict__ q, float * __restrict__ k,\n"
-    "    const float * __restrict__ src, long long src_rows, long long koff, float qscale,\n"
+    "    const float * __restrict__ src, long long src_rows, long long koff, long long krows,\n"
+    "    float qscale,\n"
     "    const float * __restrict__ cos, const float * __restrict__ sin,\n"
     "    int dim, int nq, int nk, int rope, float eps, int rows) {\n"
     "  __shared__ float red[32];\n"
@@ -7275,7 +7276,7 @@ static const char * BI_CHUNK64_SRC =
     "  const float * srow = src + (long long) row * src_rows;\n"
     "  const float * pr = srow + (isq ? 0 : koff) + (long long) h * dim;\n"
     "  float * qd = q + (long long) row * nq * dim + (long long) h * dim;\n"
-    "  float * kd = k + (long long) row * nk * dim + (long long) h * dim;\n"
+    "  float * kd = k + (long long) row * krows + (long long) h * dim;\n"
     "  float * dst = isq ? qd : kd;\n"
     "  float sumsq = 0.0f;\n"
     "  for (int i = threadIdx.x; i < dim; i += blockDim.x) sumsq += pr[i] * pr[i];\n"
@@ -14082,14 +14083,14 @@ int32_t bi_res_copy64(int64_t d, int64_t doff, int64_t s, int64_t soff, int64_t 
 }
 
 int32_t bi_res_qk64(int64_t q, int64_t k, int64_t src, int64_t src_rows,
-                    int64_t koff, int64_t qscale_bits, int64_t cos, int64_t sin,
+                    int64_t koff, int64_t krows, int64_t qscale_bits, int64_t cos, int64_t sin,
                     int64_t dim, int64_t nq, int64_t nk, int64_t rope, int64_t eps_bits,
                     int64_t rows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) {
         return ready;
     }
-    if (dim <= 0 || dim % 2 != 0 || nq <= 0 || nk <= 0 || rows <= 0 || rows > 64) {
+    if (dim <= 0 || dim % 2 != 0 || nq <= 0 || nk <= 0 || rows <= 0 || rows > 64 || krows < nk * dim) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sq = 0;
@@ -14099,7 +14100,7 @@ int32_t bi_res_qk64(int64_t q, int64_t k, int64_t src, int64_t src_rows,
     bi_slot * sn = 0;
     int32_t rc = res_size(q, &sq, rows * nq * dim * 4);
     if (rc != 0) return rc;
-    rc = res_size(k, &sk, rows * nk * dim * 4);
+    rc = res_size(k, &sk, rows * krows * 4);
     if (rc != 0) return rc;
     rc = res_size(src, &ss, rows * src_rows * 4);
     if (rc != 0) return rc;
@@ -14109,13 +14110,13 @@ int32_t bi_res_qk64(int64_t q, int64_t k, int64_t src, int64_t src_rows,
     if (rc != 0) return rc;
     int64_t q_addr = sq->address, k_addr = sk->address, s_addr = ss->address;
     int64_t c_addr = sc->address, n_addr = sn->address;
-    int64_t i_src_rows = src_rows, i_dim = dim, i_nq = nq, i_nk = nk, i_rope = rope;
+    int64_t i_src_rows = src_rows, i_krows = krows, i_dim = dim, i_nq = nq, i_nk = nk, i_rope = rope;
     int64_t i_rows = rows;
     float qscale, eps;
     int64_t qb = qscale_bits, eb = eps_bits;
     memcpy(&qscale, &qb, sizeof(float));
     memcpy(&eps, &eb, sizeof(float));
-    void * args[] = {&q_addr, &k_addr, &s_addr, &i_src_rows, &koff, &qscale,
+    void * args[] = {&q_addr, &k_addr, &s_addr, &i_src_rows, &koff, &i_krows, &qscale,
                      &c_addr, &n_addr, &i_dim, &i_nq, &i_nk, &i_rope, &eps, &i_rows};
     bi_fn_culaunch launch = bi_launch();
     if (launch == 0) {
