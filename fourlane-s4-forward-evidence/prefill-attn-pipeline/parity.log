@@ -1,0 +1,10 @@
+8.76 quick gate probe on the serving host with the card busy (port 8011 up, 25.7 GB used):
+only the parity arm's short kernels ran (one lane, 262136 span, 8 positions, 170 groups).
+
+zz_s7s_attnpipeline.blood -k "bit-for-bit":
+  depth 2: worst |d| vs shipped = 0.0
+  depth 4: worst |d| vs shipped = 0.0
+  depth 8: worst |d| vs shipped = 0.0
+(the wrapped-ring and tail-tile arms did not run: the first run failed on a gate bug,
+ wl.windowed vs l.windowed, fixed after; the rate sweep and the chunk arm are deferred to
+ the GPU gate window because the card is serving.)
