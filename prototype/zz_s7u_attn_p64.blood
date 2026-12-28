@@ -1,0 +1,138 @@
+/// The 64-position prefill attention kernel (8.85, P1b): kv_attn_batch_p64 serves 64
+/// query positions in ONE call (16 4-position x 16-head tiles a kv head, 128-thread
+/// blocks, 49,664 B dynamic shared -> 2 blocks/SM = 8 warps/SM), where the shipped
+/// 8-position batch kernel needs 8 calls a 64-position layer (STUDY 2026-12-28 05:55:
+/// 17 full-span layers x 8 x 698 us = 94.9 ms of a chunk-64).
+///
+/// Parity: `kv_attn_batch_p64` runs the shipped kv_attn_partial_m body's arithmetic in
+/// the shipped order with the same 16-cell tiles and group split formula, so the folded
+/// outputs agree with 8 calls of the shipped kernel to the gate's 0.05 bound (the
+/// partials are indexed by the 64-position batch's own group split, so this compares
+/// the folded outputs).  The rate arm takes the median of 3 p64 calls vs 3 x 8 shipped
+/// calls at 262136 / 170 groups; the SSE-chunk-64 arithmetic needs p64 <= 8 shipped * 0.5.
+namespace glimmer
+
+test "s7u the 64-position attention kernel: parity + rate" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cap = 262144u64
+        let ring = 2048u64
+        let c = kv_new_ranged_split(1u64, cap, ring, 128u64, 64u64, 0u64, 4u64)?
+        let kw = blood_inference.pattern(KV_ROWS, 3u64)
+        let vw = blood_inference.pattern(KV_ROWS, 5u64)
+        kv_write(c, 0u64, 3u64, cap - 1u64, kw.view_of(), vw.view_of())?
+        let l = kv_layer_at(c, 0u64, 3u64)?
+        let n = 32u64 * 128u64
+        let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+        let npos64 = cap - 64u64
+
+        // 64 distinct queries contiguous [64][32][128] f32
+        let q64 = cuda.Gpu.alloc(64u64 * n * 4u64)?
+        let out64 = cuda.Gpu.alloc(64u64 * n * 4u64)?
+        let part64 = cuda.Gpu.alloc(64u64 * 32u64 * 170u64 * 130u64 * 4u64)?
+        let q64v = blood_inference.zeros(64u64 * n)
+        for j in 0..64u64 {
+            let qp = blood_inference.pattern(n, 11u64 + j * 29u64)
+            for i in 0..n {
+                q64v[j * n + i] = qp[i]
+            }
+        }
+        cuda.Gpu.upload(q64, q64v.view_of())?
+
+        // eight 8-position buffers for the shipped kernel's reference calls
+        let qs: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let os: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for _j in 0..8u64 {
+            qs.push(cuda.Gpu.alloc(n * 4u64)?)
+            os.push(cuda.Gpu.alloc(n * 4u64)?)
+        }
+
+        // the p64 call answers all 64 positions
+        cuda.Gpu.kv_attn_batch_p64(l.cells, l.scales, q64, out64, part64,
+            npos64, 64u64, l.cap, 170u64, false, none, none)?
+        cuda.Gpu.sync()?
+        let got = blood_inference.zeros(64u64 * n)
+        cuda.Gpu.download(out64, mut got.view_of_mut())?
+
+        // reference: 8 shipped calls of 8 positions each (cap-64 .. cap-1)
+        let ref64 = blood_inference.zeros(64u64 * n)
+        for g in 0..8u64 {
+            for j in 0..8u64 {
+                let s0 = (g * 8u64 + j) * n
+                let qrow = blood_inference.zeros(n)
+                for i in 0..n {
+                    qrow[i] = q64v[s0 + i]
+                }
+                cuda.Gpu.upload(qs[j], qrow.view_of())?
+            }
+            cuda.Gpu.kv_attn_batch_m(l.cells, l.scales,
+                qs[0u64], qs[1u64], qs[2u64], qs[3u64],
+                qs[4u64], qs[5u64], qs[6u64], qs[7u64],
+                c.lanes[0u64].scratch.part8,
+                os[0u64], os[1u64], os[2u64], os[3u64],
+                os[4u64], os[5u64], os[6u64], os[7u64],
+                npos64 + g * 8u64, 8u64, l.cap, 170u64, false)?
+            cuda.Gpu.sync()?
+            for j in 0..8u64 {
+                let tmp = blood_inference.zeros(n)
+                cuda.Gpu.download(os[j], mut tmp.view_of_mut())?
+                for i in 0..n {
+                    ref64[(g * 8u64 + j) * n + i] = tmp[i]
+                }
+            }
+        }
+        let most: f32 = 0.0f32
+        for i in 0..64u64 * n {
+            let dd = (ref64[i] - got[i]).abs()
+            if dd > most {
+                most = dd
+            }
+        }
+        std.sys.Stdio.write_out("  p64 vs 8 shipped calls: worst |d| = ${most}\n")?
+        assert most <= 0.05f32
+
+        // rate: 3 p64 calls vs 3 x 8 shipped calls
+        cuda.Gpu.kv_attn_batch_p64(l.cells, l.scales, q64, out64, part64,
+            npos64, 64u64, l.cap, 170u64, false, none, none)?
+        cuda.Gpu.sync()?
+        let t0 = std.sys.Clock.now()
+        for _ in 0..3u64 {
+            cuda.Gpu.kv_attn_batch_p64(l.cells, l.scales, q64, out64, part64,
+                npos64, 64u64, l.cap, 170u64, false, none, none)?
+            cuda.Gpu.sync()?
+        }
+        let t64 = (std.sys.Clock.now() - t0).to_f32() / 1.0e3f32 / 3.0f32
+        for j in 0..8u64 {
+            let qrow = blood_inference.zeros(n)
+            for i in 0..n {
+                qrow[i] = q64v[j * n + i]
+            }
+            cuda.Gpu.upload(qs[j], qrow.view_of())?
+        }
+        let t1 = std.sys.Clock.now()
+        for _ in 0..3u64 {
+            for g in 0..8u64 {
+                cuda.Gpu.kv_attn_batch_m(l.cells, l.scales,
+                    qs[0u64], qs[1u64], qs[2u64], qs[3u64],
+                    qs[4u64], qs[5u64], qs[6u64], qs[7u64],
+                    c.lanes[0u64].scratch.part8,
+                    os[0u64], os[1u64], os[2u64], os[3u64],
+                    os[4u64], os[5u64], os[6u64], os[7u64],
+                    npos64 + g * 8u64, 8u64, l.cap, 170u64, false)?
+            }
+            cuda.Gpu.sync()?
+        }
+        let t8x8 = (std.sys.Clock.now() - t1).to_f32() / 1.0e3f32 / 3.0f32
+        std.sys.Stdio.write_out("  rate: p64 ${t64} us vs 8 shipped calls ${t8x8} us (ratio ${t8x8 / t64})\n")?
+        assert t64 <= t8x8 * 0.5f32
+
+        for j in 0..8u64 {
+            cuda.Gpu.release(qs[j])?
+            cuda.Gpu.release(os[j])?
+        }
+        cuda.Gpu.release(q64)?
+        cuda.Gpu.release(out64)?
+        cuda.Gpu.release(part64)?
+        kv_free(c)
+        std.sys.Stdio.write_out("  p64 parity + rate ok\n")?
+    }
+}

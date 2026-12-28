@@ -121,6 +121,11 @@ pub extern service Sys {
     priv fn bi_copy(dst: i64, src: i64, bytes: i64) -> i32 = "bi_copy"
 
     /// The four lanes' KV writes as one launch (8.52).
+    /// P1b 64-position prefill attention (contiguous q/out, part [npos][32][groups][130]).
+    priv fn bi_kv_attn_batch_p64(cells: i64, scales: i64, q: i64, out: i64,
+                                 part: i64, npos: i64, nbatch: i64, cap: i64,
+                                 groups: i64, windowed: i64, snap_cells: i64,
+                                 snap_scales: i64) -> i32 = "bi_kv_attn_batch_p64"
     priv fn bi_kv_put_l4(cells0: i64, cells1: i64, cells2: i64, cells3: i64,
                          scales0: i64, scales1: i64, scales2: i64, scales3: i64,
                          kv0: i64, kv1: i64, kv2: i64, kv3: i64,

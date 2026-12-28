@@ -1,0 +1,52 @@
+== P1b: 64-position i8 prompt attention (kv_attn_p64) pricing ==
+
+one full-span layer's KV data: 134 MB -> 75 us at 1.79 TB/s
+  (the 8-position call reads the same 134 MB: all 8
+   positions share one tile; 8 calls a chunk-64 layer read it 1x a call,
+   so the port also removes 7 of 8 KV re-reads of the span!)
+
+shipped, chunk 64: 8 calls of the 8-position kernel a layer
+  a layer  5.58 ms; 17 layers 94.9 ms a chunk
+  KV data read: 8 x 134 MB = 1.07 GB a layer
+  (the shipped 8-pos chunk reads it once a call: 17 x 134 MB = 2.28 GB)
+
+shipped call census:
+  340 blocks = 2.00 waves; 97 tiles a block -> 3.60 us a tile
+  8.76c: 791 SASS/warp/tile, 8 warps/SM -> 0.56 us issue floor = 16 % issue efficiency (latency-bound)
+
+ported 64-position call geometry (rows = positions x 16 heads, heads fast):
+  1024 rows a kv head; 64-row block (4 warps) = 4 positions x 16 heads
+  16 blocks a kv head x 2 = 32 blocks a group-slice
+  x 170 groups = 5440 blocks a layer call (= 32.0 waves; the shipped call is 340 blocks = 2 waves)
+  shipped 128-row: Q  65536 + 1 x 4224 =  69760 B -> 1 block/SM x 128 warps = 128 warps/SM
+  shipped 128-row: Q  65536 + 2 x 4224 =  73984 B -> 1 block/SM x 128 warps = 128 warps/SM
+  shipped 128-row: Q  65536 + 4 x 4224 =  82432 B -> 1 block/SM x 128 warps = 128 warps/SM
+  shipped 128-row: Q  65536 + 8 x 4224 =  99328 B -> 1 block/SM x 128 warps = 128 warps/SM
+  ported 64-row: Q  32768 + 1 x 4224 =  36992 B -> 2 block/SM x 64 warps = 128 warps/SM
+  ported 64-row: Q  32768 + 2 x 4224 =  41216 B -> 2 block/SM x 64 warps = 128 warps/SM
+  ported 64-row: Q  32768 + 4 x 4224 =  49664 B -> 2 block/SM x 64 warps = 128 warps/SM
+  ported 64-row: Q  32768 + 8 x 4224 =  66560 B -> 1 block/SM x 64 warps = 64 warps/SM
+
+the partial table (64 positions x 32 heads x groups x 130 f32):
+  groups  85:   90.5 MB  (the 8-pos part8 today:  11.3 MB)
+  groups 170:  181.0 MB  (the 8-pos part8 today:  22.6 MB)
+  groups 256:  272.6 MB  (the 8-pos part8 today:  34.1 MB)
+
+predicted (same instruction count, 2 blocks/SM = 16 warps/SM):
+  a 64-pos layer call: 5584 -> 2792 us (issue throughput x2)
+  chunk-64 attention: 17 x 5.58 = 94.9 ms -> 47.5 ms
+  with weights 14.3 ms + rest 6 ms: 115 ms = 555 tok/s -> 68 ms = 944 tok/s
+  with weights 23.7 ms + rest 6 ms: 125 ms = 514 tok/s -> 77 ms = 829 tok/s
+
+caveats the price depends on:
+  - the 64-row block must reach 2 blocks/SM: Q hi/lo 32,768 + DEPTH 4 x
+    4,224 = 49,664 B <= 51,200 B; 125 regs x 128 threads x 2 blocks = 32,000
+    <= 65,536 (ok); no spills.
+  - the 8.76c census says 13 % issue efficiency is latency, not bytes: 340
+    blocks x 4 stages x 4 KB = 11 MB in flight covers 6 us at 1.79 TB/s vs
+    a 4.26 us tile, so the ring is NOT the wall -- the 8-warp/SM count is.
+    The same conclusion as 8.76c: 'the walk is instruction/softmax bound'.
+  - 8x the partials: 181 MB at 170 groups; sized as PREFILL_K x 32 x gmax x
+    130 x 4 in the lane scratch (memory: 4 lanes x 181 MB = 724 MB -- the
+    5090 has 32 GB, a chunk-64 lane holds 2.28 GB of KV x4... check with
+    the lead: the 4-lane prefill path shares one chunk at a time).
