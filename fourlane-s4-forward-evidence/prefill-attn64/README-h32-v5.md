@@ -56,6 +56,26 @@ The extra instructions are the cp.async commit/wait and the shared-raw reads; th
 is unchanged. At `__launch_bounds__(128, 2)` v5 is 200 regs, 0 spills (2 blocks/SM); the
 168-reg/12 B-spill point keeps v4's 3 blocks/SM.
 
+## 8.91 mask carry-over (from 8.90, PR #34)
+The v5 kernel was rebased onto 8.87 (main 33b41dd) before the 8.90 live-mask fix existed, so it
+had dropped the dead-cell mask the 8.87 v4 kernel also lacked:
+* the score stage took `mx0/mx1` over **all 32 staged cells** with no liveness mask; the
+  `liv0/liv1` predicate was applied only at P-pack time. In the chunk-64 path every cell is
+  written before attention, so a dead (future / out-of-window) cell with a large score wins the
+  running max, every live P = exp(s - m_dead) underflows in the f16 P fragment, and the row
+  collapses to a/l ~ 0 (`zz_s7w` worst 23.21 before 8.90).
+* Fix: `sf[f][..] = lv ? sf[f][..] * k : -1.0e30f` with the same predicate the P stage uses,
+  exactly the shipped `kv_attn_partial` rule (mine[pi] = pi < np ? dot*scale : -1.0e30f).
+  `gen_attn_h32.py --apply` refreshes the shim literal; kernel and shim literal carry it.
+* SASS: 1,656 -> 1,680 total, HMMA span 478 -> 510 (the per-f predicates), 168 regs unchanged,
+  16 B stack / 12 B spills unchanged.
+* Gate: `zz_s7v2_attn_parity.blood` gains arm (b) `s7v2b` -- future cells carry keys parallel to
+  query 0 so a score max over dead cells exceeds the live max by ~30 (CPU simulation: dead 42.9
+  vs live max 10.1) -> fails without the mask, passes with it. The original live-cache arm
+  could not see the bug (its random KV pattern gives score std ~3.8, dead-live max gap < 5, no
+  f16 underflow -> 0.00098 on v4).
+* Census: `sass_census_v5_mask.log`.
+
 ## CPU gates (all green)
 - NVRTC H32 standalone sm_120: 0 errors, 168 regs, 12 B spills.
 - 14-part shim TU NVRTC sm_120: 0 errors.
