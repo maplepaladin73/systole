@@ -175,13 +175,14 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
   __shared__ __align__(16) unsigned char sscale[W4_ST][W4_RS * W4_SC];
   // 8.81: scale-byte -> f16x2 table (1 KB), bit-identical to w4_sc_f16x2.
   __shared__ __align__(16) unsigned s_tab[256];
-  // 8.81b: code-byte -> f16x2 table (1 KB), bit-identical to w4_byte_f16x2.
-  __shared__ __align__(16) unsigned c_tab[256];
+  // 8.82: the chunk's activations as f16, converted once per block (two float4
+  // loads a thread) -- the group loop reads two LDS.U32 per group instead of
+  // converting its own 64 values and 32 LDG.64 a thread a chunk.
+  __shared__ __align__(16) unsigned short sxf[2][4 * W4_CH];
   #pragma unroll
   for (int k = 0; k < 2; ++k) {
     const unsigned idx = (unsigned) (tid + k * 128);
     s_tab[idx] = w4_sc_table_entry(idx);
-    c_tab[idx] = w4_byte_table_entry(idx);
   }
   __syncthreads();
 
@@ -233,38 +234,49 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
   // a lane's activation row (no pointer array: it spilled to local memory)
   const float * xp = (g4 == 0) ? x0 : (g4 == 1) ? x1 : (g4 == 2) ? x2 : (g4 == 3) ? x3 : x0;
 
-  // ---- activation path (8.79) ------------------------------------------------
+  // ---- activation path (8.82) ------------------------------------------------
   // mma.m16n8k16, 16 rows x 16 K: lane (g4, t4) holds weight rows g4 / g4+8 at
   // K slots {2t4, 2t4+1} and {8+2t4, 8+2t4+1} of the group, so its B fragment is
   // x[k0+2t4], x[k0+2t4+1], x[k0+8+2t4], x[k0+8+2t4+1] of token column g4 (the
-  // four live g4 < 4; the rest are pad).  A CH=256 chunk = 16 groups = 64 floats
-  // a lane = 32 float2 loads.  Loaded whole at the chunk top -- every load is
-  // issued before the first cvt, so the 32 loads are one DRAM latency -- and the
-  // next chunk is prefetched into the other buffer while this one computes.
-  auto w4_loadx = [&](float2 * qa, float2 * qb, int cc) {
-    #pragma unroll
-    for (int g = 0; g < 16; ++g) {
-      qa[g] = make_float2(0.0f, 0.0f);
-      qb[g] = make_float2(0.0f, 0.0f);
-    }
-    if (g4 < 4) {
-      #pragma unroll
-      for (int g = 0; g < 16; ++g) {
-        const int k0 = ((c_lo + cc) << 4) * 16 + g * 16;
-        if (k0 + 2 * t4 + 1 < cols) {
-          qa[g] = *(const float2 *) (xp + k0 + 2 * t4);
-          if (k0 + 8 + 2 * t4 + 1 < cols) qb[g] = *(const float2 *) (xp + k0 + 8 + 2 * t4);
-        }
-      }
+  // four live g4 < 4; the rest are pad).  A CH=256 chunk = 16 groups = 256 floats
+  // a lane; the block converts all 4 x 256 to f16 into shared memory at the chunk
+  // top (8 values a thread, two float4 loads), once instead of per warp.
+  // 8.82b: the 8 values this thread converts are loaded one chunk ahead into
+  // registers (two float4), so the chunk-top conversion never waits on DRAM.
+  const int tkl = tid >> 5;               // token lane 0..3
+  const int xoff = (tid & 31) * 8;        // 8 values a thread
+  const float * xsrc = (tkl == 0) ? x0 : (tkl == 1) ? x1 : (tkl == 2) ? x2 : x3;
+  float4 xpa, xpb;
+  auto w4_prefx = [&](int cc) {
+    const int kbase = ((c_lo + cc) << 8) + xoff;
+    xpa = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    xpb = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (kbase + 7 < cols) {
+      xpa = *(const float4 *) (xsrc + kbase);
+      xpb = *(const float4 *) (xsrc + kbase + 4);
+    } else {
+      if (kbase + 0 < cols) xpa.x = xsrc[kbase + 0];
+      if (kbase + 1 < cols) xpa.y = xsrc[kbase + 1];
+      if (kbase + 2 < cols) xpa.z = xsrc[kbase + 2];
+      if (kbase + 3 < cols) xpa.w = xsrc[kbase + 3];
+      if (kbase + 4 < cols) xpb.x = xsrc[kbase + 4];
+      if (kbase + 5 < cols) xpb.y = xsrc[kbase + 5];
+      if (kbase + 6 < cols) xpb.z = xsrc[kbase + 6];
+      if (kbase + 7 < cols) xpb.w = xsrc[kbase + 7];
     }
   };
+  auto w4_putx = [&](int b, int cc) {
+    uint4 pack;
+    pack.x = (unsigned) w4_f16(xpa.x) | (((unsigned) w4_f16(xpa.y)) << 16);
+    pack.y = (unsigned) w4_f16(xpa.z) | (((unsigned) w4_f16(xpa.w)) << 16);
+    pack.z = (unsigned) w4_f16(xpb.x) | (((unsigned) w4_f16(xpb.y)) << 16);
+    pack.w = (unsigned) w4_f16(xpb.z) | (((unsigned) w4_f16(xpb.w)) << 16);
+    *(uint4 *) &sxf[b][tkl * W4_CH + xoff] = pack;
+  };
 
-  float2 xA0[16], xA1[16], xB0[16], xB1[16];
-  if (nloc > 0) w4_loadx(xA0, xA1, 0);
 
   // chunk c computing on (x0, x1) while chunk nc's x prefetches into (n0, n1)
-  auto w4_chunk = [&](int c, const float2 * xa, const float2 * xb,
-                      float2 * n0, float2 * n1, int nc) {
+  auto w4_chunk = [&](int c, int cb) {
     const int slot = c % W4_ST;
     // 8.76 ordering: wait for chunk c, barrier, compute it, barrier, then issue
     // chunk c + ST into the freed stage and commit.  The trailing barrier is
@@ -272,7 +284,9 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
     if (c + W4_ST <= nloc) w4_wait<W4_ST - 1>();
     else w4_wait<0>();
     __syncthreads();
-    if (nc < nloc) w4_loadx(n0, n1, nc);
+    w4_putx(cb, c);
+    if (c + 1 < nloc) w4_prefx(c + 1);
+    __syncthreads();
 
     // per group g in this chunk (16 groups): one mma m16n8k16 over the 16-value
     // window.
@@ -286,8 +300,8 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
       const unsigned short pair =
           *(const unsigned short *) (&scode[slot][r0 * W4_CB + g * 8 + 2 * t4]);
       const unsigned scb = sscale[slot][r0 * W4_SC + g];
-      const unsigned w0 = c_tab[pair & 0xffu];
-      const unsigned w1 = c_tab[pair >> 8];
+      const unsigned w0 = w4_byte_f16x2(pair & 0xffu);
+      const unsigned w1 = w4_byte_f16x2(pair >> 8);
       const unsigned sc2 = s_tab[scb];
       unsigned a0, a2;
       asm("mul.f16x2 %0, %1, %2;" : "=r"(a0) : "r"(w0), "r"(sc2));
@@ -296,17 +310,20 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
       const unsigned short pair1 =
           *(const unsigned short *) (&scode[slot][r1 * W4_CB + g * 8 + 2 * t4]);
       const unsigned scb1 = sscale[slot][r1 * W4_SC + g];
-      const unsigned u0 = c_tab[pair1 & 0xffu];
-      const unsigned u1 = c_tab[pair1 >> 8];
+      const unsigned u0 = w4_byte_f16x2(pair1 & 0xffu);
+      const unsigned u1 = w4_byte_f16x2(pair1 >> 8);
       const unsigned sc2b = s_tab[scb1];
       unsigned a1, a3;
       asm("mul.f16x2 %0, %1, %2;" : "=r"(a1) : "r"(u0), "r"(sc2b));
       asm("mul.f16x2 %0, %1, %2;" : "=r"(a3) : "r"(u1), "r"(sc2b));
 
-      // activation: the lane's four floats of this group, prefetched one chunk
-      // ahead; converted to f16x2 here
-      const unsigned b0 = (unsigned) w4_f16(xa[g].x) | (((unsigned) w4_f16(xa[g].y)) << 16);
-      const unsigned b1 = (unsigned) w4_f16(xb[g].x) | (((unsigned) w4_f16(xb[g].y)) << 16);
+      // activation: this lane's two f16x2 pairs of the group from shared
+      unsigned b0 = 0u, b1 = 0u;
+      if (g4 < 4) {
+        const unsigned short * xr = &sxf[cb][g4 * W4_CH + g * 16];
+        b0 = *(const unsigned *) (xr + 2 * t4);
+        b1 = *(const unsigned *) (xr + 8 + 2 * t4);
+      }
       asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
@@ -318,13 +335,8 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
     else w4_commit();                         // positional group count stays ST ahead
   };
 
-  int c = 0;
-  while (c + 1 < nloc) {
-    w4_chunk(c, xA0, xA1, xB0, xB1, c + 1);
-    w4_chunk(c + 1, xB0, xB1, xA0, xA1, c + 2);
-    c += 2;
-  }
-  if (c < nloc) w4_chunk(c, xA0, xA1, xB0, xB1, nloc);
+  if (nloc > 0) w4_prefx(0);
+  for (int c = 0; c < nloc; ++c) w4_chunk(c, c & 1);
   w4_wait<0>();
 
   // epilogue: D fragment layout for m16n8k16: lane (g4, t4) holds

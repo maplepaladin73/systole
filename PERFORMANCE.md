@@ -4170,6 +4170,47 @@ empty-group question: FlashInfer `attention/msa_sparse_decode_fp8kv_sm103/c12.cu
 `include/cutlass/gemm/collective/sm80_mma_multistage.hpp` (prologue `cp_async_fence()`,
 consumer `cp_async_wait<Stages-2>()`), and `include/cutlass/arch/memory_sm80.h`.
 
+### 8.82 P0: the W4A16 decode kernel passes the rate gate -- activations as f16 in shared, scale LUT, one-chunk-ahead x prefetch
+
+The 8.79 kernel's activation path was the remaining gap: every thread converted its own 64
+activation values per chunk (4 F2F + 2 PRMT per group) from 32 float2 loads issued at the chunk
+top, and each warp re-read the same 4 x 256 floats. 8.82 moves the conversion to the block once a
+chunk: 128 threads each convert 8 values (two float4 loads, eight F2F) into a double-buffered
+shared f16 tile `sxf[2][4 * 256]`, loaded one chunk ahead into 8 registers per thread
+(`w4_prefx`/`w4_putx`), so the group loop's B fragment is two LDS.U32 per group and the chunk-top
+conversion never waits on DRAM. The scale byte is read through the 256-entry shared f16x2 table
+(8.81's `s_tab`, kept); the code-byte table (`c_tab`) was measured a negative (random-index LDS
+bank conflicts) and removed -- the PRMT decode stays, bit-identical.
+
+Standalone NVRTC harness A/B on the ffn gate shape (cold 150 MB flush, median of 5, same clock
+window): 8.79 register x 88.1 us, x in shared 75.7 us, + scale LUT 71.7 us, + code LUT 79.9 us,
+3 blocks/SM (ST=3) 75.7 us (no gain). The kernel is not occupancy- or instruction-count-bound: 38
+group SASS instructions at 2 blocks/SM was no faster than 82 at the same occupancy; the win is the
+load/conversion traffic and its latency.
+
+GPU gate (zz_s8a, 2026-12-28 03:56-04:05, port 8011 stopped for the window and restored after):
+
+* parity, 48 x 6656: worst difference 6.866455e-5 (bound 0.05), 4 of 4 lanes agree; forced
+  split-K ks = 3: 5.531311e-5, 4 of 4 argmax lanes agree.
+* rate, w4a16 vs k4t (MB/s): attn q|gate|k|v 1,186,423 vs 935,597; attn output 1,034,727 vs
+  817,094; ffn gate **1,434,489** vs 1,094,634; ffn up 1,434,001 vs 1,092,550; ffn down 1,327,024
+  vs 858,619. Five-shape total 202.8 us vs 277.4 us for 272 MB (1,342 vs 981 GB/s).
+* **rate claim: ffn gate >= 1,400,000 MB/s -- PASS (1,434,489, 80.1 % of the card).**
+* step @262144: 42,224.8 us (unchanged -- the kernel is not wired into the decode path yet, so
+  this is a gate-satisfied kernel, not yet a step win). Regressions green: zz_s3_gemv_k4m 4/4,
+  zz_s7h_pipe 1/1, zz_s6_prefill_parity 1/1, glimmer_serve4 20/20.
+* Launch fix 8.80b (also in gen_w4a16.py): the kernel takes 16 params; all of them go in `args[]`
+  and extra = 0. cuLaunchKernel's `extra` is a parameter-buffer pointer and is not merged with
+  kernelParams -- a 13-entry args[] plus 3 extras is CUDA_ERROR_INVALID_VALUE.
+* Next: wire gemm_nvfp4_w4a16 into the 4-lane decode path (drop-in for gemm_nvfp4_k4t), parity
+  the step output, and measure the step (weights 18 GB at 1,342 GB/s ~ 13.4 ms against k4t's
+  ~18.6 ms at 981 GB/s predicts 42.2 -> ~37 ms on the five shapes alone).
+
+Credits: shared activation staging + one-chunk-ahead prefetch follow the staging pattern of 8.76's
+prompt ring and basalt's prompt kernels (q/k/v staged as f16 in shared, MIT); the shared
+byte->f16x2 table is the k4t kernel's own approach (shim.c, 8.49 section). Technique notes in
+STATUS.md.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,

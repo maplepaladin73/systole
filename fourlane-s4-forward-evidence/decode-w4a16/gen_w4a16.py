@@ -265,13 +265,17 @@ int32_t bi_gemm_nvfp4_w4a16(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int6
     int i_ks = (int) ks;
     float ts;
     memcpy(&ts, &ts_bits, sizeof(float));
+    // 8.80b: ALL 16 kernel parameters go in args[] and extra = 0. cuLaunchKernel's
+    // `extra` argument is a parameter-buffer pointer, NOT merged with kernelParams:
+    // a 13-entry args[] plus 3 extras fails with CUDA_ERROR_INVALID_VALUE (Blood
+    // cuda.Error tag 2) before any arm runs. Do not split them again.
     void * args[] = {&codes_addr, &scales_addr,
                      &xa0, &xa1, &xa2, &xa3,
                      &ya0, &ya1, &ya2, &ya3,
-                     &i_rows, &i_cols, &ts};
-    void * extra[] = {&i_ks, &partial_addr, &tickets_addr};
+                     &i_rows, &i_cols, &ts,
+                     &i_ks, &partial_addr, &tickets_addr};
     unsigned blocks = (unsigned) (tiles * ks);
-    int rc = launch(g_kernel_gemm_w4a16, blocks, 1, 1, 128, 1, 1, 0, (void *) stream(), args, extra);
+    int rc = launch(g_kernel_gemm_w4a16, blocks, 1, 1, 128, 1, 1, 0, (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }
