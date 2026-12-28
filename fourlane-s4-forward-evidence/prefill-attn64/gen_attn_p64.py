@@ -38,11 +38,18 @@ def kernel_literal():
 
 
 def splice_shim(text):
-    if "static const char * " + MARKER not in text:
+    mark = "static const char * " + MARKER + " ="
+    if mark not in text:
         anchor = "static int32_t bi_kernels_init(void) {"
         assert anchor in text
         text = text.replace(anchor, kernel_literal() + "\n" + anchor, 1)
         print("inserted BI_ATTN_P64_SRC literal")
+    else:
+        # update in place: the literal is regenerated from attn_p64_kernel.cu
+        i = text.index(mark)
+        end = text.index("\";", i) + 1
+        text = text[:i] + kernel_literal().rstrip("\n") + text[end:]
+        print("updated BI_ATTN_P64_SRC literal")
     if MARKER not in text.split("bi_src_parts")[1][:500]:
         old = "BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, BI_W4A16_SRC, BI_P64_SRC, 0};"
         assert old in text
