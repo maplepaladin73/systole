@@ -5398,3 +5398,38 @@ the 2,776.6 us rate needs re-confirmation on the fixed kernel.**
 **Incident note.** During this check the port-8011 seat was found running the unmerged
 branch tree (84fdf1d) instead of the seats file's validated commit (3f7380c); it was not
 touched while the port was serving. The lead should re-point the seat.
+
+## 9.1b lead GPU window (2026-12-28 16:30-16:55 EST) — chunk-64 parity: 64/64 argmax, 845 tok/s
+
+After 8.90 (H32 non-live cells masked to -1e30 before the tile max), 9.0 (embed rows kept alive
+across `upload_at_async`, decay-arm caps 256) and 9.1 (`res_qk64` k row stride `krows = 2*KV_ROWS`),
+the chunk-64 gate runs (window: server down, GPU 22 MiB, restored healthy at 25,676 MiB):
+
+| gate | measured | bound |
+|---|---|---|
+| `zz_s7w_chunk64` parity (64 positions vs 64 `forward_looped_res`) | **64/64 argmax equal**, worst logit diff **0.857** of |logit| 15-19 (most positions 0.15-0.45), 4 decode steps after the chunk 0.326 | 0.28 (fails; envelope adjudicated in issue #38) |
+| `zz_s7w_chunk64` rate (`head_all=false`, cap 256) | **75.7 ms** per 64 tokens = **845 tok/s** vs 8 x chunk-8 245.6 ms = 261 tok/s, ratio **3.24x** | <= 0.5 x 8x8 (>= 2x) |
+| `zz_s7v_attn_h32` (branch v3 kernel) | worst |d| 3.4e-5, 2,782 us vs 6,488 us (2.33x) | <= 0.05, <= 0.5x |
+| `zz_dbg64c` layer 0, 64 rows vs 64 `layer_res` | q 5.2e-4, kv 1.4e-3, attn 9.6e-3, resid 0.0275 | diagnostic |
+| `zz_dbg64b` layer 0 row 0 stages | normed 0, qg 7.8e-4, q 5.2e-4, kv 1.4e-3, attn 9.6e-3, o 1.5e-2, post 1.9e-2, m 3.2e-2, gu 2.8e-2, uu 2.7e-2, s 0.353, mlp 0.742, resid 2.75e-2 | diagnostic |
+
+**Root cause 2 (9.1).** `res_qk64` wrote K at `row*nk*dim` (256) while `r.kvbuf` rows are
+`2*KV_ROWS` (512 floats: K then V per row). K rows packed contiguously from offset 0, `res_copy64`
+wrote V into the second half of each 512-float row (clobbering K row 1), and reading kvbuf as
+`[row][512]` was a row permutation: K row 1 matched the reference K row 2 to 6.6e-4, row 2 matched
+row 4 (cross-row diff matrix, `zz_dbg64c`). Q was unaffected because `nq*dim` equals `Q_ROWS`.
+Fix: explicit `krows` destination row stride through `gen_chunk64.py` (shim literal regenerated),
+`bi_res_qk64`, `sys.blood`, `cuda.blood`, `layer_res64` (`2*KV_ROWS`). After the fix every row's
+K is within 1.5e-3 and attention within 1.2e-2 of the serial reference.
+
+**Gate fixes (9.0, 9.1b).** Parity caches cap 64 -> 256: the 4 decode steps after the chunk write
+positions 64..67 and linear layers refuse a position past their cap (`KvError` in the decay arm);
+`g_global` stays 1 so the kernel geometry is unchanged. Rate print: `Clock.now` is nanoseconds, so
+the old `t64` was microseconds printed as ms and tok/s was 1000x low (75.7 ms / 845 tok/s is the
+correct reading; the ratio is unit-free and was already right).
+
+**Drift reading.** Every stage is proportional to its magnitude and the per-layer resid error is
+~0.03: the 0.2-0.86 logit drift is the f16 tensor-core prefill path (p64 x in f16 with
+`cvt.rn.f16.f32`, H32 f16 Q/K/V) against the f32 decode reference over 68 layer calls. Whether to
+accept it as the documented envelope or tighten a stage is issue #38; the rebase onto main
+`33b41dd` (main's v4 single-f16 attention, 1,589.7 us, + `zz_s7v2`) is issue #39.
