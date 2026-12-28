@@ -82,3 +82,7 @@ and nothing but the fact is carried across.
 - **P1c attention v5 mask carry-over (8.91)** — no new external technique: the -1e30 dead-cell
   mask is our own shipped `kv_attn_partial` rule (8.72) and the 8.90 fix (PR #34) re-applied to
   the v5 cp.async kernel after its rebase onto 8.87 dropped it; the `s7v2b` dead-cell arm is ours.
+- **9.2 parity-envelope probes (issue #38)** — no external code: CPU numpy emulations of our own
+  p64 (`gemm_nvfp4_p64`), H32 (`kv_attn_partial_h32`) and int8 KV (`kv_put`) arithmetic against
+  `prototype/tools/glimmer_ref.py` / `pack_ref.py`; the f16 rounding and group-split arguments
+  are elementary and cited to our own gate logs (PERFORMANCE.md 9.1b/9.1c).
