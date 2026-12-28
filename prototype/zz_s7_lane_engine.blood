@@ -215,7 +215,7 @@ test "four slots on one schedule answer what each request answers alone" {
                     chunked = chunked + 1u64
                 }
             }
-            slots = batch_step(dev, p, g, kv0, kv1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+            slots = batch_step(dev, p, g, mut kv0, mut kv1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move slots) catch { failure => { p.close()?; fail failure } }
             steps = steps + 1u64
             guard = guard + 1u64
@@ -277,7 +277,7 @@ test "four slots on one schedule answer what each request answers alone" {
         let admitted = 0u64
         let guard2 = 0u64
         while (!all_done(slots2.view_of()) || admitted == 0u64) && guard2 < 400u64 {
-            slots2 = batch_step(dev, p, g, kv0, kv1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+            slots2 = batch_step(dev, p, g, mut kv0, mut kv1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move slots2) catch { failure => { p.close()?; fail failure } }
             if admitted == 0u64 && slot_done(slots2[0u64]) {
                 slots2[0u64] = slot_open(p4, want4, 0.0f32, 1u64)
@@ -323,7 +323,7 @@ test "four slots on one schedule answer what each request answers alone" {
         ws.push(slot_open(pw1, 2u64, 0.0f32, 1u64))
         ws.push(slot_empty())
         ws.push(slot_empty())
-        ws = run_slots(dev, p, g, kvw0, kvw1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+        ws = run_slots(dev, p, g, mut kvw0, mut kvw1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
             mut r5, mut r6, mut r7, move ws) catch { failure => { p.close()?; fail failure } }
         let w0 = agree_of(ws[0u64].out.view_of(), g0.tokens.view_of())
         let w1 = agree_of(ws[1u64].out.view_of(), g1.tokens.view_of())

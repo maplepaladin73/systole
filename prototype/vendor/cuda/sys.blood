@@ -291,6 +291,54 @@ pub extern service Sys {
                        sin3: i64, dim: i64, nq: i64, nk: i64, rope: i64, eps_bits: i64) -> i32 = "bi_res_qk4";
 
     /// The eight-position prefill twins (PERFORMANCE.md 8.69): blockIdx.z is the position.
+    /// chunk-64 (P1) twins: the 8-slot b8 kernels over a flat [rows][row] layout, blockIdx.y
+    /// the row (or blockIdx.x for the block-a-row kernels).
+    priv fn bi_res_norm64(d: i64, s: i64, w: i64, woff: i64, n: i64, rows: i64,
+                          eps_bits: i64) -> i32 = "bi_res_norm64";
+    priv fn bi_elem_add64(x: i64, y: i64, n: i64, rows: i64) -> i32 = "bi_elem_add64";
+    priv fn bi_elem_silu64(d: i64, g: i64, u: i64, n: i64, rows: i64) -> i32 = "bi_elem_silu64";
+    priv fn bi_res_gate64(o: i64, s: i64, goff: i64, n: i64, qrows: i64, rows: i64) -> i32 = "bi_res_gate64";
+    priv fn bi_res_copy64(d: i64, doff: i64, s: i64, soff: i64, n: i64, drows: i64, srows: i64,
+                          rows: i64) -> i32 = "bi_res_copy64";
+    priv fn bi_res_qk64(q: i64, k: i64, src: i64, src_rows: i64, koff: i64,
+                        qscale_bits: i64, cos: i64, sin: i64, dim: i64, nq: i64, nk: i64,
+                        rope: i64, eps_bits: i64, rows: i64) -> i32 = "bi_res_qk64";
+    priv fn bi_kv_put_b64(cells: i64, scales: i64, kv: i64, pos0: i64, cap: i64,
+                          rows: i64) -> i32 = "bi_kv_put_b64";
+    priv fn bi_kv_snap_b64(cells: i64, scales: i64, snap_cells: i64, snap_scales: i64,
+                           pos0: i64, cap: i64, rows: i64) -> i32 = "bi_kv_snap_b64";
+    priv fn bi_kv_attn_combine_p64b(part: i64, out: i64, groups: i64, npos: i64) -> i32 = "bi_kv_attn_combine_p64b";
+    priv fn bi_copy_flat64(dst: i64, doff: i64, src: i64, soff: i64, n: i64) -> i32 = "bi_copy_flat64";
+    priv fn bi_loop_mixer_64(r: i64, m: i64, norm: i64, mix_a: i64, mix_b: i64,
+                             gamma: i64, gamma_p: i64, gamma_r: i64,
+                             dkap: i64, dkap_p: i64, dkap_r: i64,
+                             h: i64, rank: i64, amp_bits: i64, eps_bits: i64,
+                             rows: i64) -> i32 = "bi_loop_mixer_64";
+    priv fn bi_loop_entry_64(r: i64, a: i64, m: i64, norm_s: i64, norm_a: i64,
+                             entry_a: i64, entry_b: i64, gs_b: i64, gs_p: i64, gs_r: i64,
+                             gm_b: i64, gm_p: i64, gm_r: i64,
+                             h: i64, rank: i64, amp_bits: i64, eps_bits: i64,
+                             rows: i64) -> i32 = "bi_loop_entry_64";
+    priv fn bi_res_lora_a3_64(h: i64, x: i64, a0: i64, a1: i64, a2: i64, gate: i64,
+                              goff: i64, k: i64, rank: i64, rows: i64, hrows: i64,
+                              xrows: i64, grows: i64) -> i32 = "bi_res_lora_a3_64";
+    priv fn bi_res_lora_b3_64(y: i64, h: i64, b0: i64, b1: i64, b2: i64, rank: i64,
+                              out0: i64, out1: i64, out2: i64, yoff0: i64, yoff1: i64,
+                              yoff2: i64, widest: i64, scale_bits: i64,
+                              rows: i64, yrows: i64, hrows: i64) -> i32 = "bi_res_lora_b3_64";
+    priv fn bi_res_lora_a2_64(h: i64, x: i64, a0: i64, a1: i64, gate: i64, goff: i64,
+                              k: i64, rank: i64, rows: i64, hrows: i64,
+                              xrows: i64, grows: i64) -> i32 = "bi_res_lora_a2_64";
+    priv fn bi_res_lora_b2_64(y0: i64, y1: i64, h: i64, b0: i64, b1: i64, rank: i64,
+                              out: i64, yoff: i64, scale_bits: i64,
+                              rows: i64, yrows: i64, hrows: i64) -> i32 = "bi_res_lora_b2_64";
+    priv fn bi_res_lora_a_64(h: i64, x: i64, a: i64, gate: i64, goff: i64, k: i64,
+                             rank: i64, rows: i64, hrows: i64, xrows: i64,
+                             grows: i64) -> i32 = "bi_res_lora_a_64";
+    priv fn bi_res_lora_b_64(y: i64, h: i64, b: i64, rank: i64, out: i64, yoff: i64,
+                             scale_bits: i64, rows: i64, yrows: i64,
+                             hrows: i64) -> i32 = "bi_res_lora_b_64";
+
     priv fn bi_res_norm8(d0: i64, d1: i64, d2: i64, d3: i64, d4: i64, d5: i64, d6: i64, d7: i64,
                          s0: i64, s1: i64, s2: i64, s3: i64, s4: i64, s5: i64, s6: i64, s7: i64,
                          w0: i64, w1: i64, w2: i64, w3: i64, w4: i64, w5: i64, w6: i64, w7: i64,

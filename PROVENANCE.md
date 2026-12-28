@@ -82,3 +82,10 @@ and nothing but the fact is carried across.
 - **P1c attention v5 mask carry-over (8.91)** — no new external technique: the -1e30 dead-cell
   mask is our own shipped `kv_attn_partial` rule (8.72) and the 8.90 fix (PR #34) re-applied to
   the v5 cp.async kernel after its rebase onto 8.87 dropped it; the `s7v2b` dead-cell arm is ours.
+- **P1 chunk-64 wire (8.87)** — `forward_prefill64` / `Res64` and the 18 flat-row twin kernels of
+  the b8 family (`gen_chunk64.py`, `BI_CHUNK64_SRC`), wired into `batch_step_duty` as
+  `CHUNK64 = 64` and `kv_attend_dev64` through the 8.86 H32 kernel. Design only: the shape of a
+  fixed-width prefill chunk dispatched as one batched pass of the weights is vLLM's chunked
+  prefill (`vllm/v1/core/sched/scheduler.py`, Apache-2.0) and llama.cpp's prompt batch (MIT); the
+  `[rows][n]` flat layout, the row-per-block twins and the wire are written here, and the
+  arithmetic is this repository's own 8-position path (`layer_res8`) unchanged.

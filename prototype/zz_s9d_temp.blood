@@ -60,7 +60,7 @@ priv fn deep_arm(
     let it_pf = 0u64
     let t_pf = std.sys.Clock.now()
     while slots[0u64].pos < pr_len && it_pf < 40000u64 {
-        let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, 1u64,
+        let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, 1u64,
             ChunkPick.MostRemaining, move pace, mut r0, mut r1, mut r2, mut r3, mut r4,
             mut r5, mut r6, mut r7, move slots, spec, k)?
         slots = stepped.slots
@@ -72,7 +72,7 @@ priv fn deep_arm(
     let iters = 0u64
     let t = std.sys.Clock.now()
     while !all_done(slots.view_of()) && iters < 2000u64 {
-        let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, 1u64,
+        let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, 1u64,
             ChunkPick.MostRemaining, move pace, mut r0, mut r1, mut r2, mut r3, mut r4,
             mut r5, mut r6, mut r7, move slots, spec, k)?
         slots = stepped.slots
