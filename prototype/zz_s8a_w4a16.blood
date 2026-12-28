@@ -12,8 +12,12 @@
 /// wait_group<3> + one __syncthreads per chunk (8.76 ordering).
 ///
 /// 8.77 ran this gate: parity 1.64e-4 / 4 of 4 argmax lanes, rate 163 GB/s cold ffn gate
-/// (457 us) vs k4t 71 us -> the plain ld.global staging + if-chain decode. 8.78 rebuilds the
-/// staging (cp.async ring) and decode (branchless): re-run this gate for parity and >= 1.4 TB/s.
+/// (457 us) vs k4t 71 us -> the plain ld.global staging + if-chain decode. 8.78 rebuilt the
+/// staging (cp.async ring) and decode (branchless): parity still 1.64e-4 / 4/4, rate 409 GB/s
+/// (181 us) -- the lead's ablation put the whole remaining gap on the activation loads inside
+/// the group loop (staging alone 1.404 TB/s, full minus x 1.31 TB/s, x prefetched 869 GB/s).
+/// 8.79 moves the whole chunk's activations into registers at the chunk top (float2 loads,
+/// double-buffered) -- re-run this gate: parity <= 0.05 / >= 3 of 4 argmax, rate >= 1.4 TB/s.
 ///
 /// Two arms:
 ///   1. parity: the product against the f16-mma reference `gemm_nvfp4_k4t` on a real-width

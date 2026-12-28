@@ -23,6 +23,17 @@
 //     lanes as the N=8 tile (4 pad); thread (g4, t4) reads the two swizzled code
 //     bytes at positions 2*t4, 2*t4+1 (one u16 shared load, 8.61 swizzle inverse).
 //   * epilogue: 16 rows x 8 token columns per warp in f32, multiply by ts.
+// 8.79 rebuilds the activation path -- the lead's ablation of 8.78 put the whole
+// gap there (staging alone 1.404 TB/s, full minus x 1.31 TB/s, full 323 GB/s;
+// x loads hoisted to the chunk top 869 GB/s): lane (g4, t4) needs four of a
+// group's 16 activations (k 2t4, 2t4+1 and 8+2t4, 8+2t4+1 of token column g4);
+// 8.78 issued the 64 scalar loads a chunk inside the group loop, four
+// instructions before the mma that consumes them, so every group paid DRAM
+// latency.  Now the whole chunk's x is loaded as float2 (8 B, table wide) into
+// a register array BEFORE the group loop -- every load issued before the first
+// cvt, one latency for all 32 -- and the next chunk is prefetched into a second
+// array while this one computes (two chunk bodies per loop turn: ping-pong).
+// Weights, decode and mma order are untouched (same values, same mma order).
 //
 // Technique credit: basalt src/kernels/cuda/window_gemm.cuh (cp_async/cp_commit/
 // cp_wait/swz, MIT), cutlass examples/79a block-scaled GEMM (BSD-3), vLLM Marlin fp4
@@ -174,14 +185,46 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
   // a lane's activation row (no pointer array: it spilled to local memory)
   const float * xp = (g4 == 0) ? x0 : (g4 == 1) ? x1 : (g4 == 2) ? x2 : (g4 == 3) ? x3 : x0;
 
-  for (int c = 0; c < nchunk; ++c) {
+  // ---- activation path (8.79) ------------------------------------------------
+  // mma.m16n8k16, 16 rows x 16 K: lane (g4, t4) holds weight rows g4 / g4+8 at
+  // K slots {2t4, 2t4+1} and {8+2t4, 8+2t4+1} of the group, so its B fragment is
+  // x[k0+2t4], x[k0+2t4+1], x[k0+8+2t4], x[k0+8+2t4+1] of token column g4 (the
+  // four live g4 < 4; the rest are pad).  A CH=256 chunk = 16 groups = 64 floats
+  // a lane = 32 float2 loads.  Loaded whole at the chunk top -- every load is
+  // issued before the first cvt, so the 32 loads are one DRAM latency -- and the
+  // next chunk is prefetched into the other buffer while this one computes.
+  auto w4_loadx = [&](float2 * qa, float2 * qb, int cc) {
+    #pragma unroll
+    for (int g = 0; g < 16; ++g) {
+      qa[g] = make_float2(0.0f, 0.0f);
+      qb[g] = make_float2(0.0f, 0.0f);
+    }
+    if (g4 < 4) {
+      #pragma unroll
+      for (int g = 0; g < 16; ++g) {
+        const int k0 = ((cc << 4) + g) * 16;
+        if (k0 + 2 * t4 + 1 < cols) {
+          qa[g] = *(const float2 *) (xp + k0 + 2 * t4);
+          if (k0 + 8 + 2 * t4 + 1 < cols) qb[g] = *(const float2 *) (xp + k0 + 8 + 2 * t4);
+        }
+      }
+    }
+  };
+
+  float2 xA0[16], xA1[16], xB0[16], xB1[16];
+  if (nchunk > 0) w4_loadx(xA0, xA1, 0);
+
+  // chunk c computing on (x0, x1) while chunk nc's x prefetches into (n0, n1)
+  auto w4_chunk = [&](int c, const float2 * xa, const float2 * xb,
+                      float2 * n0, float2 * n1, int nc) {
     const int slot = c % W4_ST;
     // 8.76 ordering: wait for chunk c, barrier, compute it, barrier, then issue
-    // chunk c + ST - 1 into the freed stage and commit.  The trailing barrier is
+    // chunk c + ST into the freed stage and commit.  The trailing barrier is
     // what guarantees no thread is still reading the stage being overwritten.
     if (c + W4_ST <= nchunk) w4_wait<W4_ST - 1>();
     else w4_wait<0>();
     __syncthreads();
+    if (nc < nchunk) w4_loadx(n0, n1, nc);
 
     // per group g in this chunk (16 groups): one mma m16n8k16 over the 16-value
     // window.
@@ -212,17 +255,10 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
       asm("mul.f16x2 %0, %1, %2;" : "=r"(a1) : "r"(u0), "r"(sc2b));
       asm("mul.f16x2 %0, %1, %2;" : "=r"(a3) : "r"(u1), "r"(sc2b));
 
-      // activation: token column g4 (4 live), k-pairs (2t4, 2t4+1) and (8+2t4, 8+2t4+1)
-      unsigned b0 = 0u, b1 = 0u;
-      if (g4 < 4) {
-        const int k0 = gi * 16;
-        const float xa = (k0 + 2 * t4 < cols) ? __ldg(xp + k0 + 2 * t4) : 0.0f;
-        const float xb = (k0 + 2 * t4 + 1 < cols) ? __ldg(xp + k0 + 2 * t4 + 1) : 0.0f;
-        const float xc = (k0 + 8 + 2 * t4 < cols) ? __ldg(xp + k0 + 8 + 2 * t4) : 0.0f;
-        const float xd = (k0 + 8 + 2 * t4 + 1 < cols) ? __ldg(xp + k0 + 8 + 2 * t4 + 1) : 0.0f;
-        b0 = (unsigned) w4_f16(xa) | (((unsigned) w4_f16(xb)) << 16);
-        b1 = (unsigned) w4_f16(xc) | (((unsigned) w4_f16(xd)) << 16);
-      }
+      // activation: the lane's four floats of this group, prefetched one chunk
+      // ahead; converted to f16x2 here
+      const unsigned b0 = (unsigned) w4_f16(xa[g].x) | (((unsigned) w4_f16(xa[g].y)) << 16);
+      const unsigned b1 = (unsigned) w4_f16(xb[g].x) | (((unsigned) w4_f16(xb[g].y)) << 16);
       asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
@@ -232,7 +268,15 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
     const int cnext = c + W4_ST;
     if (cnext < nchunk) w4_stage(cnext, cnext % W4_ST);
     else w4_commit();                         // positional group count stays ST ahead
+  };
+
+  int c = 0;
+  while (c + 1 < nchunk) {
+    w4_chunk(c, xA0, xA1, xB0, xB1, c + 1);
+    w4_chunk(c + 1, xB0, xB1, xA0, xA1, c + 2);
+    c += 2;
   }
+  if (c < nchunk) w4_chunk(c, xA0, xA1, xB0, xB1, nchunk);
   w4_wait<0>();
 
   // epilogue: D fragment layout for m16n8k16: lane (g4, t4) holds
