@@ -3979,6 +3979,54 @@ block-scaled MMA is a GEMM route, not attention; SGLang `model_runner.py` /
 `cuda_graph_config.py` -- nothing new for this slice. The warp-per-slice shape itself is
 this engine's own 8.49 `m4` (occupancy diagnosis after the design study 4.1).
 
+### 8.75 The warp-per-slice prefill attention built: m8 is the m4 geometry at the prefill call, and the 8.74 price corrected to 8-9 ms (CPU-only, kernel built, GPU gate written, not run)
+
+8.74 priced carrying the 8.49 m4 decode geometry to the prefill full-span call at 10.8-11.8 ms
+a chunk. This iteration built that kernel -- `kv_attn_partial_m8`, CPU-only (port 8011 was
+serving on the 5090, ~25.7 GB used) -- and corrected the price. `kv_attn_partial_m8` is the
+m4 decode body at the prefill call's batch: one (batch position, kv head, group) block of
+256 threads, its eight warps each walk every-eighth 16-position tile of the group's union
+span with their own online-softmax state and their own shared slice, Q residency 8 KB (16
+head rows), **41,984 B static shared**. Each position's partials land in a `groups*8` table
+(slot `grp*8 + warp`), and the existing `kv_attn_combine` launched with `groups = groups*8`,
+`nbatch = 8` folds all eight positions -- the m4 convention (8.49), reused unchanged.
+
+ptxas for sm_120 puts `kv_attn_partial_m8` at **128 registers, 0 spills, 41984 B smem** --
+the m4 twin's exact profile, against the m batch kernel's 127 regs and 69,760 B dynamic smem
+(1 block/SM): 256 threads x 128 regs = 32768 regs and 41984 B smem, so **2 blocks/SM**.
+
+The corrected price. 8.74 priced the call at 134.2 MB read once -- the m batch kernel's byte
+count (its 8 warps share a staged tile). The m8 block is one position, so its eight position
+blocks of a group each walk the group's span: **8 x 134.2 MB a call**. The win turns on the
+L2: one group's span is 1543 positions x 512 B = 790 KB (0.9 % of the 92 MB L2), and the
+m8 grid x = 16 (8 positions x 2 kv heads) puts the eight position blocks of a group adjacent,
+so the L2 is asked to serve 7 of 8 reads.
+
+| basis (17 full-span calls a chunk) | us a call | 17 calls | vs m's 14.1 ms |
+|---|---|---|---|
+| 1 DRAM pass at the m4 rate + 7 L2 passes at 4.2 TB/s | 357 | 6.1 ms | **-8.0 ms (17.6 % of 45.3)** |
+| 1 DRAM pass at the 1690 GB/s ceiling + 7 L2 passes | 303 | 5.2 ms | -8.9 ms (19.7 %) |
+| if the L2 misses all seven re-reads | 1068 | 18.2 ms | a regression |
+
+The gate's rate test is the L2 question; only a measured m8 < m makes wiring the call site
+worth doing.
+
+**Not measured on the card.** No test ran: port 8011 was serving. The GPU gate is written:
+`prototype/zz_s7r_warpattn.blood` -- (1) parity of m8 against `kv_attn_batch_m` at 262136,
+8 positions, bound 0.05 (the 8.7j/8.7k attention-output bound); (2) rate m8 vs m at 262136,
+groups 85/170/256; (3) the batched chunk at 262144 against 45.3 ms (to add once 2 is green).
+The engine does not yet call m8: `forward_prefill` still uses `kv_attend_dev8`
+(`kv_attn_batch_m`); wiring the call site follows the gate.
+
+Verified CPU-only: `gcc -fsyntax-only vendor/cuda/shim.c` rc=0; NVRTC compile of the embedded
+kernel source `--gpu-architecture=sm_120 --std=c++17` rc=0 (m8 present); `blood check` ok;
+`blood build blood_inference.main --release` ok (`LIBRARY_PATH=/tmp`); `blood lint` 0 warnings
+from the new gate file; CPU test files green (glimmer_math 7/7, glimmer_http 9/9,
+glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine 1/1, zz_s7b_tokens 4/4). Evidence:
+`fourlane-s4-forward-evidence/prefill-attn-m8/` (`probe_m8.py`, `probe.log`, `resources.txt`,
+`gates.log`, README). The warp-per-slice shape is this engine's own 8.49 m4 (credited at
+8.74); no new source was read this iteration.
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
@@ -4047,6 +4095,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | the wrapped-ring batch arm: pre-batch snapshot of the eight overwritten ring slots, fused `kv_put_b8`, wrapped `kv_attn_batch_m` resolving a clobbered window slot to its snapshot row (§8.72) | the block-per-position exact-mapping invariance of `kv_put_b8` (§8.70) and `kv_attn_batch_m` (§8.25) applied across the ring-wrap correctness boundary (§8.6), plus the batch-of-tiny-launches shape of vLLM's piecewise capture / FlashInfer's plan-and-run already credited above; the snapshot index and the per-warp window bounds are the engine's own (the batch_m kernel had never been called through a wrapped window) |
 | sizing an attention launch's group count from the SM count so the grid fills the card (the wrap-batch call fills 0.376 wave at 32 groups, §8.73) | the fill-matched grid sizing of CUTLASS's context-phase FMHA tiling (`examples/77_blackwell_fmha`, Apache-2.0) and the `num_splits` = CTAs/SM x SM count shape of FlashInfer's plan/run split (`flashinfer/prefill.py`, Apache-2.0), the same shape 8.21's wave-derived global group already uses; the wrapped-span group-count arithmetic, the kernel's `per = ceil(span/groups)` tile walk and the 8.72 delta decomposition are ours (§8.73) |
 | carrying the m4 warp-per-slice geometry (8 warps walk every-eighth tile of the group, Q residency 8 KB, 2 blocks/SM) from the decode attention to the prefill full-span call (§8.74) | the shape is this engine's own 8.49 `kv_attn_partial_m4`, whose occupancy diagnosis followed the design study's section 4.1; the decode precedent measured it 696-1005 GB/s on the same int8 KV and split-f16 mma fragments. FlashInfer's plan/run split and CUTLASS's fill-matched FMHA tiling (Apache-2.0) are the general grid-shape credits already above; the prefill byte accounting and the served 170-group operating point are ours |
+| building that prefill warp-per-slice kernel as `kv_attn_partial_m8`: one (position, kv head, group) block per position, the m4 loop reused verbatim per slice, the existing `kv_attn_combine` at 8x the group count as the fold, and the L2 re-read / 8-9 ms corrected price (§8.75) | the block and loop are this engine's own 8.49 `kv_attn_partial_m4`; the 8x fold is the m4 convention (8.49). The corrected byte accounting (8 x 134 MB a call, L2-served) and the resource check (ptxas 128 regs / 41984 B smem / 2 blocks/SM) are ours |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.
