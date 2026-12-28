@@ -153,7 +153,7 @@ test "a speculative schedule answers the same schedule with nothing speculated" 
         let iters_a = 0u64
         let t_a = std.sys.Clock.now()
         while !all_done(eager.view_of()) && iters_a < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, kv0a, kv1a, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
                 ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
             eager = stepped.slots
@@ -179,7 +179,7 @@ test "a speculative schedule answers the same schedule with nothing speculated" 
         let iters_c = 0u64
         let t_c = std.sys.Clock.now()
         while !all_done(plain.view_of()) && iters_c < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, kv0c, kv1c, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0c, mut kv1c, w, lctx, 1u64,
                 ChunkPick.MostRemaining, move pace_c, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move plain, true, 1u64) catch { failure => { p.close()?; fail failure } }
             plain = stepped.slots
@@ -203,7 +203,7 @@ test "a speculative schedule answers the same schedule with nothing speculated" 
         let iters_b = 0u64
         let t_b = std.sys.Clock.now()
         while !all_done(spec.view_of()) && iters_b < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, kv0b, kv1b, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut kv1b, w, lctx, 1u64,
                 ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move spec, true, 8u64) catch { failure => { p.close()?; fail failure } }
             spec = stepped.slots
@@ -304,7 +304,7 @@ test "a repeated-token lane drafts, verifies and lands where it started" {
         let iters_a = 0u64
         let t_a = std.sys.Clock.now()
         while !all_done(eager.view_of()) && iters_a < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, kv0a, kv1a, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
                 ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
             eager = stepped.slots
@@ -325,7 +325,7 @@ test "a repeated-token lane drafts, verifies and lands where it started" {
         let iters_b = 0u64
         let t_b = std.sys.Clock.now()
         while !all_done(spec.view_of()) && iters_b < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, kv0b, kv1b, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut kv1b, w, lctx, 1u64,
                 ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move spec, true, 8u64) catch { failure => { p.close()?; fail failure } }
             spec = stepped.slots

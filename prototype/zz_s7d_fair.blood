@@ -126,8 +126,8 @@ priv fn fair_warm(
     dev: Dev,
     p: pack.Pack,
     g: pack.Section,
-    kv0: KvCache,
-    kv1: KvCache,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
     w: RunW,
     lctx: LoopDev,
     mut r0: Res,
@@ -149,7 +149,7 @@ priv fn fair_warm(
     }
     let k = 0u64
     while k < 3u64 && !all_done(slots.view_of()) {
-        let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, 1u64, ChunkPick.MostRemaining,
+        let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, 1u64, ChunkPick.MostRemaining,
             pace, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
         slots = stepped.slots
         pace = stepped.pace
@@ -163,8 +163,8 @@ priv fn run_arm(
     dev: Dev,
     p: pack.Pack,
     g: pack.Section,
-    kv0: KvCache,
-    kv1: KvCache,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
     w: RunW,
     lctx: LoopDev,
     mut r0: Res,
@@ -227,7 +227,7 @@ priv fn run_arm(
         // what the launch queue took to accept it.
         cuda.Gpu.sync() catch { failure => { fail failure } }
         let t0 = std.sys.Clock.now()
-        let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, duty, pick_by, pace, mut r0,
+        let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, duty, pick_by, pace, mut r0,
             mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
         cuda.Gpu.sync() catch { failure => { fail failure } }
         let t1 = std.sys.Clock.now()
@@ -403,21 +403,21 @@ test "the prefill duty cycle stops one long prompt starving the other lanes" {
         std.sys.Stdio.write_out("  order is fixed, each arm warms its own caches first: before, rate, after\n") catch { _ => () }
 
         std.sys.Stdio.write_out("  before: duty 1, most remaining -- the schedule as it was, chunk in every iteration it can\n") catch { _ => () }
-        fair_warm(dev, p, g, ka0, ka1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
+        fair_warm(dev, p, g, mut ka0, mut ka1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
             mut r6, mut r7) catch { failure => { p.close()?; fail failure } }
-        let before = run_arm(dev, p, g, ka0, ka1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+        let before = run_arm(dev, p, g, mut ka0, mut ka1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
             mut r5, mut r6, mut r7, long, s1, s2, s3, 1u64, ChunkPick.MostRemaining) catch { failure => { p.close()?; fail failure } }
 
         std.sys.Stdio.write_out("  rate: duty ${PREFILL_DUTY}, most remaining -- the rate alone, to attribute the gain\n") catch { _ => () }
-        fair_warm(dev, p, g, kb0, kb1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
+        fair_warm(dev, p, g, mut kb0, mut kb1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
             mut r6, mut r7) catch { failure => { p.close()?; fail failure } }
-        let rate = run_arm(dev, p, g, kb0, kb1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+        let rate = run_arm(dev, p, g, mut kb0, mut kb1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
             mut r5, mut r6, mut r7, long, s1, s2, s3, PREFILL_DUTY, ChunkPick.MostRemaining) catch { failure => { p.close()?; fail failure } }
 
         std.sys.Stdio.write_out("  after: duty ${PREFILL_DUTY}, least recently served -- the policy, and the only arm that bounds a wait\n") catch { _ => () }
-        fair_warm(dev, p, g, kc0, kc1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
+        fair_warm(dev, p, g, mut kc0, mut kc1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
             mut r6, mut r7) catch { failure => { p.close()?; fail failure } }
-        let after = run_arm(dev, p, g, kc0, kc1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+        let after = run_arm(dev, p, g, mut kc0, mut kc1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
             mut r5, mut r6, mut r7, long, s1, s2, s3, PREFILL_DUTY, ChunkPick.LeastRecent) catch { failure => { p.close()?; fail failure } }
 
         // The fault first: before the policy nearly every step carried a chunk, which is the starvation.

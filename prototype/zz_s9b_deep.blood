@@ -73,7 +73,7 @@ test "speculative decoding at a deep context: eager against spec over 32768 posi
         let it_pf_a = 0u64
         let t_pf_a = std.sys.Clock.now()
         while eager[0u64].pos < pr_len && it_pf_a < 40000u64 {
-            let stepped = batch_step_duty(dev, p, g, kv0a, kv1a, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
                 ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
             eager = stepped.slots
@@ -84,7 +84,7 @@ test "speculative decoding at a deep context: eager against spec over 32768 posi
         let iters_a = 0u64
         let t_a = std.sys.Clock.now()
         while !all_done(eager.view_of()) && iters_a < 2000u64 {
-            let stepped = batch_step_duty(dev, p, g, kv0a, kv1a, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
                 ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
             eager = stepped.slots
@@ -107,7 +107,7 @@ test "speculative decoding at a deep context: eager against spec over 32768 posi
         let it_pf_b = 0u64
         let t_pf_b = std.sys.Clock.now()
         while spec[0u64].pos < pr_len && it_pf_b < 40000u64 {
-            let stepped = batch_step_duty(dev, p, g, kv0b, kv1b, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut kv1b, w, lctx, 1u64,
                 ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move spec, true, 8u64) catch { failure => { p.close()?; fail failure } }
             spec = stepped.slots
@@ -118,7 +118,7 @@ test "speculative decoding at a deep context: eager against spec over 32768 posi
         let iters_b = 0u64
         let t_b = std.sys.Clock.now()
         while !all_done(spec.view_of()) && iters_b < 2000u64 {
-            let stepped = batch_step_duty(dev, p, g, kv0b, kv1b, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut kv1b, w, lctx, 1u64,
                 ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move spec, true, 8u64) catch { failure => { p.close()?; fail failure } }
             spec = stepped.slots
