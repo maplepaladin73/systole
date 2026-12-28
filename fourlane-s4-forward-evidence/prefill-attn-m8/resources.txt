@@ -1,0 +1,11 @@
+ptxas info    : Compiling entry function 'kv_attn_partial_m8' for 'sm_120'
+ptxas info    : Function properties for kv_attn_partial_m8
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+--
+ptxas info    : Compiling entry function 'kv_attn_partial_m4' for 'sm_120'
+ptxas info    : Function properties for kv_attn_partial_m4
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+--
+ptxas info    : Compiling entry function 'kv_attn_partial_m' for 'sm_120'
+ptxas info    : Function properties for kv_attn_partial_m
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
