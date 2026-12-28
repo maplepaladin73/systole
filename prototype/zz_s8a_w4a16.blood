@@ -118,8 +118,8 @@ test "W4A16 decode weight kernel: parity against the f16-mma reference, and rate
             cuda.Gpu.alloc(w_round_up(202112u64 * 4u64, W_CHUNK_BYTES))?,
         ]
         // The parity rectangle: both kernels into separate destinations.
-        let par_codes = cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * (W_PAR_COLS / 2u64), W_CHUNK_BYTES))?
-        let par_scales = cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * (W_PAR_COLS / 16u64), W_CHUNK_BYTES))?
+        let par_codes = cuda.Gpu.alloc(W_PAR_ROWS * (W_PAR_COLS / 2u64))?
+        let par_scales = cuda.Gpu.alloc(W_PAR_ROWS * (W_PAR_COLS / 16u64))?
         let py_ref: [cuda.Buffer; 4] = [
             cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * 4u64, W_CHUNK_BYTES))?,
             cuda.Gpu.alloc(w_round_up(W_PAR_ROWS * 4u64, W_CHUNK_BYTES))?,
@@ -156,7 +156,7 @@ test "W4A16 decode weight kernel: parity against the f16-mma reference, and rate
         let w_cpu_dequant = pack.dequant(par_codes_host, par_scales_host, W_PAR_COLS, W_PAR_ROWS, ts)?
         let w_cpu_xpat = zeros(W_PAR_COLS)
         for c in 0..W_PAR_COLS {
-            w_cpu_xpat[c] = ((c * 37u64 + 11u64) % 251u64).to_f32() * 0.0625f32 - 7.0f32
+            w_cpu_xpat[c] = (((c % W_CHUNK_FLOATS) * 37u64 + 11u64) % 251u64).to_f32() * 0.0625f32 - 7.0f32
         }
 
         let failed: Option<cuda.Error> = .None
