@@ -61,3 +61,13 @@ after the design study section 4.1); 8.74 carried it to the prefill call. The fo
 engine's own `kv_attn_combine` at 8x the group count (the m4 convention). No new source was
 read this iteration beyond the 8.74 survey (FlashInfer plan/run split, vLLM FlashInfer backend,
 TileLang sm_120 GEMM, SGLang model_runner) already credited in the section 9 table.
+
+## Measured on the card (2026-12-27 21:04) -- negative
+
+- parity: exact (worst abs d 0.0 vs `kv_attn_batch_m`, bound 0.05).
+- rate at 262136: groups 85: m 784.5 us, m8 1179.5 us (0.665x); 170: 807.4 vs 1414.2 (0.571x);
+  256: 1073.5 vs 1641.9 (0.654x).
+- The 8x KV re-read is not served by L2 as the corrected price assumed; the m geometry's
+  sharing of a staged tile across the eight batch positions beats the extra occupancy.
+- The kernel, its launcher/FFI and `zz_s7r_warpattn.blood` were removed from the tree; this
+  directory and PERFORMANCE.md 8.75 are the record of the negative.

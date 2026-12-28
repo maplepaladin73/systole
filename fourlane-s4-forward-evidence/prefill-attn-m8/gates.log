@@ -34,3 +34,10 @@ NOT yet run (needs a GPU window with 8011 stopped):
 
 The engine does NOT yet call kv_attn_partial_m8: forward_prefill still uses kv_attend_dev8
 (kv_attn_batch_m).  Wiring the call site is the follow-up once the gate's rate test is green.
+GPU window 2026-12-27 21:04 on the 5090 (serving on :8011 stopped), blood test zz_s7r_warpattn.blood --release --show-output:
+  s7r parity: pass, S7R_PARITY m8-vs-m worst=0.0 (bound 0.05)
+  s7r rate: pass (printed), S7R_RATE groups=85 m=784.502 us m8=1179.497 us ratio=0.6651
+            S7R_RATE groups=170 m=807.415 us m8=1414.19 us ratio=0.5709
+            S7R_RATE groups=256 m=1073.518 us m8=1641.85 us ratio=0.6538
+  -> measured negative: m8 is 1.5-1.75x slower than m (the 8x KV re-read is not L2-served).
+  kernel, FFI and gate removed from the tree; this PR is the record.
