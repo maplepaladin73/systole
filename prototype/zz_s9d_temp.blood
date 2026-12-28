@@ -44,7 +44,7 @@ priv fn deep_arm(
     spec: bool,
     k: u64,
 ) -> DeepOut
-    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let pr_len = pr.len()
     let (kv0, kv1) = kv_new_four_lane(pr_len + 256u64)?

@@ -1,0 +1,29 @@
+slice: kv_attn_partial_m at 262136, 8 positions, groups 170
+  per group 1542 positions -> 97 tiles a block; 340 blocks = 2.00 waves
+  measured 826.8 us a call -> 4.26 us a tile
+  340 blocks x 4096 B = 1.39 MB in flight today -> covers 0.78 us at 1.79 TB/s
+  KV read a call 134.2 MB -> rate today 162 GB/s
+
+depth sweep (cp.async ring; +STAGE a stage, sm_120 100 KB shared cap, still 1 block/SM):
+ depth  smem B  in flight MB  covers us  us/call@814  us/call@696  chunk ms@814  chunk ms@696
+     1   69888         1.39      0.78          165          193        34.0         34.5
+     2   74112         2.79      1.56          165          193        34.0         34.5
+     4   82560         5.57      3.11          165          193        34.0         34.5
+     8   99456        11.14      6.22          165          193        34.0         34.5
+
+rate -> chunk, 17 calls:
+   1790 GB/s ->     75 us a call, 17 calls  1.27 ms, chunk  32.5 ms (+12.8 ms, +28.2 %)
+   1005 GB/s ->    134 us a call, 17 calls  2.27 ms, chunk  33.5 ms (+11.8 ms, +26.0 %)
+    814 GB/s ->    165 us a call, 17 calls  2.80 ms, chunk  34.0 ms (+11.3 ms, +24.8 %)
+    696 GB/s ->    193 us a call, 17 calls  3.28 ms, chunk  34.5 ms (+10.8 ms, +23.8 %)
+    500 GB/s ->    268 us a call, 17 calls  4.56 ms, chunk  35.8 ms (+9.5 ms, +21.0 %)
+    350 GB/s ->    383 us a call, 17 calls  6.52 ms, chunk  37.8 ms (+7.5 ms, +16.6 %)
+    162 GB/s ->    828 us a call, 17 calls 14.08 ms, chunk  45.3 ms (-0.0 ms, -0.1 %)
+
+what the price assumes:
+  - the ring hides the DRAM latency the tile currently waits out (the 8.48 diagnosis:
+    'the wall is latency at 8 warps per SM')
+  - the arithmetic (mma.sync split f16 hi/lo, online softmax) is unchanged; a 4-stage
+    pipeline's epilogue and prologue costs are ~DEPTH tiles over ~97: < 1 %
+  - the 2nd __syncthreads() per tile is kept (stage reuse must wait for all warps);
+    the 1st becomes the cp.async wait + barrier

@@ -139,7 +139,7 @@ priv fn fair_warm(
     mut r6: Res,
     mut r7: Res,
 )
-    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let pace = pace_new()
     let s: [u32; 12] = fair_short_prompt(9u64)
@@ -182,7 +182,7 @@ priv fn run_arm(
     duty: u64,
     pick_by: ChunkPick,
 ) -> FairArm
-    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let long_len = long.len()
     let slots: Vec<Slot> = Vec.with_capacity(4u64)

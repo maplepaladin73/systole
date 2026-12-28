@@ -4038,6 +4038,94 @@ glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine 1/1, zz_s7b_tokens 4/4). E
 `fourlane-s4-forward-evidence/prefill-attn-m8/` (`probe_m8.py`, `probe.log`, `resources.txt`,
 `gates.log`, README). The warp-per-slice shape is this engine's own 8.49 m4 (credited at
 8.74); no new source was read this iteration.
+### 8.76 The full-span prefill attention stages a DEPTH-stage cp.async tile ring (parity bit-identical; rate + chunk gate written, GPU run pending)
+
+8.75 built the warp-per-slice (m8) geometry and measured it a negative: 1.5-1.75x slower
+than the shipped `kv_attn_partial_m`, because its eight position blocks re-read a group's
+KV eight times and the 134 MB does not fit L2. The shipped m geometry reads each KV cell
+once (all eight warps share one staged 16-position tile), so the slice stays the same
+kernel and the wall is the one 8.48 diagnosed: **latency at 8 warps a SM**.
+
+`kv_attn_partial_m` stages ONE 16-position tile per step with plain `uint4` loads (4,096 B
+of cells + 128 B of scales), then two `__syncthreads()` around the mma/softmax block.
+Nothing is in flight while the block computes: 340 blocks x 4,096 B = **1.39 MB**, 0.78 us
+at the 1.79 TB/s card ceiling, against a measured **4.26 us a tile** (826.8 us a call /
+2 waves / 97 tiles). The slice: 17 full-span layer calls a chunk x 826.8 us = **14.1 ms**
+of the 45.3 ms chunk.
+
+`kv_attn_partial_mp2 / mp4 / mp8` are the same walk with a DEPTH-stage cp.async ring; one
+stage = 16 positions x 256 B of cells + ksf[16] + vsf[16] = **4,224 B**, so the dynamic
+shared is 65,536 B of split-f16 Q + DEPTH x 4,224 = **73,984 / 82,560 / 99,328 B** against
+sm_120's 100 KB per-SM cap (1 block/SM, like the shipped kernel). The prologue issues up
+to DEPTH tiles (`cp.async.cg` 16 B cells, `cp.async.ca` 4 B scales) with one
+`commit_group` a tile; the walk waits `cp.async.wait_group(DEPTH-1)` + one
+`__syncthreads()`, computes the tile on stage `t % DEPTH` with the shipped body's own
+arithmetic, then after the end-of-tile `__syncthreads()` issues tile `t + DEPTH` into the
+freed stage. Same two barriers a tile; the 8.72 snapshot resolution, the 8.72 `my_lo` /
+`my_live` masks and the tail clamp are the shipped staging text. ptxas (sm_120): mp2
+125 regs, mp4 121, mp8 120, 0 spills (shipped m: 127).
+
+The generator (`fourlane-s4-forward-evidence/prefill-attn-pipeline/gen_pipeline_kernel.py`)
+emits the twin CUDA source as a C string literal from the shipped kernel body verbatim, so
+the arithmetic is literally the shipped source; `--apply` splices it into `shim.c` before
+`BI_KV_M4_SRC`. The Blood side is one new FFI pair (`kv_attn_batch_mp`, `bi_kv_attn_batch_mp`
++ `bi_kv_attn_launch_mp`) with the shipped launcher's validation and fold, a `depth`
+parameter on `kv_attend_dev8` / `kv_attend_dev8_wrap` (default 0 = shipped), and
+`BLOOD_ATTN_DEPTH` read once per chunk in `forward_prefill` (0/absent = shipped). `std.sys.Env`
+was added to the `needs` rows of the prefill call chain (`forward_prefill`, `batch_step`,
+`batch_step_duty`, `run_slots`) and to the three test helpers that call `batch_step_duty`
+(no behaviour change with the variable unset).
+
+Price (CPU probe, `probe_pipeline.py` / `probe.log`):
+
+| depth | smem B | in flight MB | covers us | us a call @814 GB/s | @696 GB/s | chunk ms @814 / @696 |
+|---|---|---|---|---|---|---|
+| 1 (shipped) | 69,760 | 1.39 | 0.78 | 828 (measured) | 828 | 45.3 |
+| 2 | 73,984 | 2.79 | 1.56 | 165 | 193 | 34.0 / 34.5 |
+| 4 | 82,560 | 5.57 | 3.11 | 165 | 193 | 34.0 / 34.5 |
+| 8 | 99,328 | 11.14 | 6.22 | 165 | 193 | 34.0 / 34.5 |
+
+At the 500 GB/s a third of the way down the sweep: 268 us a call -> 17 calls 4.6 ms ->
+chunk **35.8 ms (-21 %)**; at 350 GB/s: 383 us -> chunk 37.8 ms (-16.6 %). The slice is
+worth **9.5-12.8 ms (21-28 % of the chunk)**, the biggest single lever in the chunk after
+8.72.
+
+**Parity measured** (the short parity arm ran on the card during the CPU-only iteration;
+port 8011 was serving, so only those short kernels ran): depth 2/4/8 against the shipped
+`kv_attn_batch_m` at 262136 positions, 8 positions, 170 groups -- **worst |d| = 0.0 at all
+three depths** (bit-identical: same source, same arithmetic, same partials). The wrapped
+ring snapshot arm and the non-multiple-of-16 tail arm of `zz_s7s_attnpipeline.blood` are
+written and not yet run (their first run hit a gate bug, `wl.windowed` vs `l.windowed`,
+fixed). **The depth sweep (85/170/256 groups) and the chunk at 262144 with
+`BLOOD_ATTN_DEPTH=2/4/8` are pending the GPU gate window** -- on the serving card:
+`ss -ltn | grep 8011` (must be free), `nvidia-smi` (< 20 GB used), stop
+`systole-serve-guard.timer` first if free.
+
+Gate: `prototype/zz_s7s_attnpipeline.blood` -- parity of depths 2/4/8 vs shipped (262136 /
+170 groups, wrapped-ring snapshot with the 32-slot ring at pos0 30, tail span 32 groups 8,
+all exact 0.0), rate sweep at 262136 groups 85/170/256, and the chunk at 262144 (head_all)
+with `BLOOD_ATTN_DEPTH` selected, against 45.3 ms (assert chunk < 45.3 ms x 1.05). Kernel
+tightness: bytes in flight a block 4 KB -> 32 KB at depth 8 (11.14 MB a call, 6.22 us of
+latency covered vs the 4.26 us tile); 16 B `cp.async.cg` cells + 4 B `cp.async.ca`
+scales; same shared layout (bank conflicts unchanged); 0 spills; no warp specialisation (all
+256 threads stage 1 uint4 each per stage); same launches (partial + combine, no host sync
+inside); the two barriers a tile are kept (stage reuse needs the end-of-tile barrier).
+
+Verified CPU-only: `gcc -fsyntax-only vendor/cuda/shim.c` rc=0; NVRTC sm_120
+(`nvrtc_check.py`) rc=0 with mp2/mp4/mp8 present; `ptxas -v` 125/121/120 regs, 0 spills;
+`blood check` ok; `blood build blood_inference.main --release` ok (`LIBRARY_PATH=/tmp`);
+`blood lint` unwarned on the new file; CPU tests green (glimmer_math 7/7, glimmer_http 9/9,
+glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine 1/1, zz_s7b_tokens 4/4). Evidence:
+`fourlane-s4-forward-evidence/prefill-attn-pipeline/` (`probe_pipeline.py`, `probe.log`,
+`gen_pipeline_kernel.py`, `nvrtc_check.py`, `parity.log`, README). Survey (8.74 added no
+new source; this iteration read FlashInfer `csrc/cake_fmha/cuda/context_bf16/default.cu`
+:44-47 NUM_Q_STAGES 2 / NUM_KV_STAGES 3, :1191-1195 kv_full/kv_empty mbarrier init, :2639
+mbarrier_wait on the staged smem B, :2754-2769 stage rotation and phase flip; CUTLASS
+`examples/77_blackwell_fmha/collective/sm100_fmha_fwd_mainloop_tma_warpspecialized.hpp`
+:76-77 StageCountQ 2 / StageCountKV 3-4 and :151-152 `PipelineTmaUmmaAsync`;
+`.../sm100_fmha_load_cpasync_warpspecialized.hpp`:208-210 `cp_async_zfill<16>` -- the
+multi-stage async staging ring is the same idea; the ring in this kernel is ours, without
+warpspecialisation because the 8 warps here are the 8 batch positions).
 
 ## 8bis. The roadmap this work now follows
 
@@ -4067,6 +4155,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | four positions a shuffle, and four positions of the value pass in flight | the same idea as FlashAttention's head-dimension tiling and llama.cpp's `mul_mat` inner loops: a short key row wastes the reduction, not the multiply |
 | a fused NVFP4 GEMV that dequantises in registers instead of materialising f32 | llama.cpp's `mul_mat_vec_q` design; the NVFP4 format itself is NVIDIA's |
 | bulk-async tile staging with hardware completion tracking (`cp.async.bulk` + mbarrier) | Basalt's TMA-based staging on sm_120 (MIT); the instruction set is NVIDIA's |
+| a DEPTH-stage `cp.async` KV tile ring in attention (stages of cells + scales, prologue + `wait_group(DEPTH-1)` + stage rotation) | FlashInfer `csrc/cake_fmha/cuda/context_bf16/default.cu` (`NUM_KV_STAGES` 3, kv_full/kv_empty mbarriers, stage-indexed smem); CUTLASS `sm100_fmha_fwd_mainloop_tma_warpspecialized.hpp` (`StageCountKV`, `PipelineTmaUmmaAsync`) and `sm100_fmha_load_cpasync_warpspecialized.hpp` (`cp_async_zfill<16>`), both Apache-2.0; the instruction `cp.async.{cg,ca}.shared.global` is NVIDIA's |
 | one read of the codes serving four sequences, with the small operand resident in registers and the big one streamed | vLLM's Marlin split-k row blocks and SGLang's w8a8 Triton tiles are the same idea; llama.cpp's `mul_mat_q` publishes a warp-tiled variant of it |
 | rejoining a row's group windows through shared memory in fixed warp order rather than with atomics | the deterministic split-k join in vLLM's Marlin and in Triton's split-k reduction kernels |
 | fused residual, norm, gate and LoRA launches grouped per layer | the launch-grouping practice in llama.cpp's CUDA graph work and vLLM's CUDA-graph capture, applied by hand here because the loop shape is fixed |
