@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""CPU-only NVRTC check of the shim translation unit including BI_ATTN_P64_SRC
-(the same concatenation bi_kernels_init compiles), for sm_120."""
+"""CPU-only NVRTC check of the shim translation unit (the exact bi_src_parts
+concatenation bi_kernels_init compiles, including BI_P64_SRC), for sm_120."""
 import ctypes, os, re, sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
