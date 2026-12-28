@@ -8,13 +8,20 @@
 /// ~2,700 at the current 814 GB/s rate, ~4,650 at the 1.4 TB/s W4A16 gate
 /// (probe: fourlane-s4-forward-evidence/prefill-chunk64/probe_chunk64.py).
 ///
-/// `gemm_nvfp4_p64` is the shipped 8.82 `gemm_nvfp4_w4a16` body generalized from
-/// 4 live + 4 pad token columns (NT=1) to NT token tiles of 8 (`P64_NT=2` ->
-/// 16 tokens a block): one decoded weight fragment feeds NT mma m16n8k16 f16 f32
-/// tiles into `d[NT][4]`, activations staged as f16 in shared, 3-stage cp.async
-/// ring (16 B codes + 8 B scale half-rows), 128 threads, 64-row blocks, grid
-/// (row tiles, token tiles). ptxas sm_120 (CPU-only): 77 regs, 0 spills, 46,080 B
-/// smem, 32 HMMA (NT=2 x 16 groups), 32 LDGSTS.128 + 8 LDGSTS.64.
+/// `gemm_nvfp4_p64` is the shipped 8.82 `gemm_nvfp4_w4a16` body generalized to
+/// geometry E (STUDY.md 2026-12-28 07:55, basalt `nvfp4_wide(nt)` RS=128 CS=2):
+/// 128-row block x CS=2 column halves = 16 warps (512 threads), all <= 64 tokens
+/// in one block (one weight pass per row tile), 4-stage cp.async ring over
+/// CH=128 (8 groups), f16 activations staged in a double-buffered shared tile
+/// (x converted once per call by `p64_cvt_x`), NT=4 n-tiles of 8 tokens a warp.
+/// ptxas sm_120 (CPU-only): 96 regs, 0 spills, 71,680 B dynamic smem, 32 HMMA
+/// (NT=4 x 8 groups), 32 LDGSTS (16 B codes + 8 B scale rows per chunk).
+///
+/// The 8.84 gate shape (64 x 6656, 16 tokens) stays as the parity arm; the rate
+/// arm is the ffn gate shape (19968 x 6656, 74.76 MB) at 8 and 64 tokens: the
+/// 8.84 kernel took 396.5 us at 64 tokens (4.0x the 8-token time, 4 weight
+/// passes) and the claim is that geometry E's one weight pass puts the 64-token
+/// time <= 1.5x the 8-token time.
 ///
 /// Two arms (GPU window; BLOOD_PACK set):
 ///   1. parity: `gemm_nvfp4_p64` (16 tokens) against 16 per-token references, each a
@@ -94,7 +101,7 @@ test "s7t chunk-64 wide weight kernel: parity against the shipped w4a16 and rate
         let cols = S7T_COLS
         let tokens = S7T_TOKENS
 
-        std.sys.Stdio.write_out("the P1 wide-chunk prefill weight kernel (gemm_nvfp4_p64, NT=2 -> 16 tokens)\n")?
+        std.sys.Stdio.write_out("the P1 wide-chunk prefill weight kernel (gemm_nvfp4_p64, geometry E: 128 rows, <= 64 tokens a block)\n")?
         std.sys.Stdio.write_out("  parity against gemm_nvfp4_w4a16 (the shipped 4-lane kernel), 16 per-token references\n")?
 
         let codes = cuda.Gpu.alloc(s7t_round(rows * (cols / 2u64), S7T_CH_B))?
