@@ -1,0 +1,86 @@
+slice: decode weights, 18.0 GB a step = 22.1 ms of the 42.62 ms step at 814 GB/s
+  floor 10.06 ms at 1.79 TB/s; gate 1.4 TB/s = 12.86 ms -> step 33.36 ms
+  8.79 gate (ffn gate 19968x6656): 64.54 us = 1,158 GB/s; k4t 1,114 GB/s
+  block slots: 170 SMs x 2 blocks/SM = 340 (smem 36864 B)
+
+attn q|gate|k|v 8704 x 6656: 32.6 MB, 136 tiles, 26 chunks, 8.79 51.2 us at 637 GB/s, wave 0.40
+    ks  1:  136 blocks (0.40 wave), slice 26 chunks, partial ws  0.14 MB
+    ks  2:  272 blocks (0.80 wave), slice 13 chunks, partial ws  0.28 MB
+    ks  3:  408 blocks (1.20 wave), slice  9 chunks, partial ws  0.42 MB
+    ks  4:  544 blocks (1.60 wave), slice  7 chunks, partial ws  0.56 MB
+    ks  5:  680 blocks (2.00 wave), slice  6 chunks, partial ws  0.70 MB
+    ks  8: 1088 blocks (3.20 wave), slice  4 chunks, partial ws  1.11 MB
+    ks 10: 1360 blocks (4.00 wave), slice  3 chunks, partial ws  1.39 MB
+attn output     6656 x 4096: 15.3 MB, 104 tiles, 16 chunks, 8.79 29.7 us at 517 GB/s, wave 0.31
+    ks  1:  104 blocks (0.31 wave), slice 16 chunks, partial ws  0.11 MB
+    ks  2:  208 blocks (0.61 wave), slice  8 chunks, partial ws  0.21 MB
+    ks  3:  312 blocks (0.92 wave), slice  6 chunks, partial ws  0.32 MB
+    ks  4:  416 blocks (1.22 wave), slice  4 chunks, partial ws  0.43 MB
+    ks  5:  520 blocks (1.53 wave), slice  4 chunks, partial ws  0.53 MB
+    ks  8:  832 blocks (2.45 wave), slice  2 chunks, partial ws  0.85 MB
+ffn gate        19968 x 6656: 74.8 MB, 312 tiles, 26 chunks, 8.79 64.6 us at 1158 GB/s, wave 0.92
+    ks  1:  312 blocks (0.92 wave), slice 26 chunks, partial ws  0.32 MB
+    ks  2:  624 blocks (1.84 wave), slice 13 chunks, partial ws  0.64 MB
+    ks  3:  936 blocks (2.75 wave), slice  9 chunks, partial ws  0.96 MB
+    ks  4: 1248 blocks (3.67 wave), slice  7 chunks, partial ws  1.28 MB
+    ks  5: 1560 blocks (4.59 wave), slice  6 chunks, partial ws  1.60 MB
+    ks  8: 2496 blocks (7.34 wave), slice  4 chunks, partial ws  2.56 MB
+    ks 10: 3120 blocks (9.18 wave), slice  3 chunks, partial ws  3.19 MB
+ffn up          19968 x 6656: 74.8 MB, 312 tiles, 26 chunks, 8.79 64.6 us at 1158 GB/s, wave 0.92
+    ks  1:  312 blocks (0.92 wave), slice 26 chunks, partial ws  0.32 MB
+    ks  2:  624 blocks (1.84 wave), slice 13 chunks, partial ws  0.64 MB
+    ks  3:  936 blocks (2.75 wave), slice  9 chunks, partial ws  0.96 MB
+    ks  4: 1248 blocks (3.67 wave), slice  7 chunks, partial ws  1.28 MB
+    ks  5: 1560 blocks (4.59 wave), slice  6 chunks, partial ws  1.60 MB
+    ks  8: 2496 blocks (7.34 wave), slice  4 chunks, partial ws  2.56 MB
+    ks 10: 3120 blocks (9.18 wave), slice  3 chunks, partial ws  3.19 MB
+ffn down        6656 x 19968: 74.8 MB, 104 tiles, 78 chunks, 8.79 167.2 us at 447 GB/s, wave 0.31
+    ks  1:  104 blocks (0.31 wave), slice 78 chunks, partial ws  0.11 MB
+    ks  2:  208 blocks (0.61 wave), slice 39 chunks, partial ws  0.21 MB
+    ks  3:  312 blocks (0.92 wave), slice 26 chunks, partial ws  0.32 MB
+    ks  4:  416 blocks (1.22 wave), slice 20 chunks, partial ws  0.43 MB
+    ks  5:  520 blocks (1.53 wave), slice 16 chunks, partial ws  0.53 MB
+    ks  8:  832 blocks (2.45 wave), slice 10 chunks, partial ws  0.85 MB
+    ks 10: 1040 blocks (3.06 wave), slice  8 chunks, partial ws  1.06 MB
+
+8.79 five-shape total: 377 us for 272 MB = 721 GB/s; k4t 273 us = 995 GB/s
+
+Design (all CPU-side, no card needed):
+  * kernel: add `int ks` (default 1 = byte-identical to 8.79: the chunk loop and
+    the epilogue are the shipped text, the compute is untouched).
+  * grid.x = tiles * ks; tile = blockIdx.x / ks, slice = blockIdx.x % ks
+    (ks = gridDim.x / tiles; tile-major so the blocks that run together read
+    the same row tile's K slices when the grid is a single wave).
+  * slice s owns chunks [s*cps, min((s+1)*cps, nchunk)), cps = ceil(nchunk/ks).
+  * ks > 1 epilogue writes the slice's d0..d3 (rows x 4 lanes x f32) into a
+    per-slice partial workspace at slice * rows * 4 * 4; then one global
+    ticket per row tile (atomicAdd on a zeroed int per shape) -- the last
+    slice (old == ks-1) sums partials slice 0..ks-1 in K order with __ldcg
+    (basalt window_gemm.cuh:473-540) and writes * ts into the real outputs.
+  * the ticket counter is reset by the last slice to 0 (reusable workspace).
+  * launcher picks ks in {1,2,3,4,5,6,8,10} minimizing
+    waves * (chunks a slice + 1 fixed chunk) -- waves = ceil(tiles*ks/SLOTS),
+    ties keep the smaller ks.  Picks:
+     attn q|gate|k|v  tiles 136 -> ks 2: 272 blocks, cps 13 chunks, predicted 14 chunk-times (ks1 = 27)
+     attn output      tiles 104 -> ks 3: 312 blocks, cps 6 chunks, predicted 7 chunk-times (ks1 = 17)
+     ffn gate         tiles 312 -> ks 1: 312 blocks, cps 26 chunks, predicted 27 chunk-times (ks1 = 27)
+     ffn up           tiles 312 -> ks 1: 312 blocks, cps 26 chunks, predicted 27 chunk-times (ks1 = 27)
+     ffn down         tiles 104 -> ks 3: 312 blocks, cps 26 chunks, predicted 27 chunk-times (ks1 = 79)
+  * note: splitting never raises utilization when tiles >= SLOTS/2: the
+    wave-chunks product is unchanged at 0.92 wave (312 tiles = 26 chunk-times,
+    ks 2 = 2 waves x 13 = 26), so the 19968-row ffn shape stays ks 1.
+  * partial workspace: max ks 10 x 19968 rows x 4 x 4 B = 3.2 MB, allocated once
+    in the launcher like the k4t x-split workspace (g_xh_ws pattern), zeroed
+    ticket block once per call (one 8-byte cudaMemsetAsync on the stream).
+  * register/occupancy budget: identical body -> 176 regs, 36,864 B smem,
+    2 blocks/SM; the epilogue adds ~12 regs and one reduction loop, no smem.
+  * price: with the same per-block rate, wave fill 0.31 -> 1.22 raises the small
+    shapes' effective rate; if a 1.2 wave slice keeps 1,158 GB/s the shapes go
+     637 -> ~1,150 (attn q), 517 -> ~1,050 (attn out), 447 -> ~1,000 (ffn down)
+    five-shape total 377 -> ~250 us (~1,090 GB/s), beating k4t's 273 us.
+  * parity: partials are the f32 mma accumulators, summed slice 0..ks-1 in
+    K order -- NOT bit-identical to ks=1 (the unsplit loop keeps one running
+    mma accumulator across the whole K; split = sum of independent partial
+    sums, a different f32 association), but the same rounding class as the
+    k4t reference (|d| 1.64e-4 measured at ks=1).  Gate the ks=3 parity arm
+    against k4t and ks=1 at |d| <= 0.05 and >= 3/4 argmax lanes.
