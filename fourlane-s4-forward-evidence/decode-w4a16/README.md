@@ -163,3 +163,66 @@ Port 8011 is listening and the 5090 holds another process's memory, so no GPU ga
 - vLLM `marlin_utils_fp4.py` (Apache-2.0): the NVFP4 group-16 scale layout and permuted
   weight packing (S0E5M3 scale format).
 - llama.cpp `mmvq.cu` (MIT): the NVFP4 GEMV reference used for the E2M1 nibble order.
+
+## 8.80 — split-K for the underfilled grids (CPU-only iteration)
+
+The 8.79 GPU gate (`zz_s8a_w4a16`, 2026-12-28, port 8011 free) kept parity 1.64e-4 / 4-4
+argmax and moved the rate to **1,158 GB/s on the ffn gate** (19968 x 6656, 64.54 us) — 2.8x
+of 8.78, ahead of k4t's 1,114 GB/s there — but the small-row shapes lag: attn q|gate|k|v
+8704x6656 **637 GB/s**, attn output 6656x4096 **517 GB/s**, ffn down 6656x19968 **447 GB/s**;
+five-shape total 377 us vs k4t 273 us for 272 MB.
+
+Why (probe_splitk.py / probe_splitk.log): grid = ceil(rows/64) blocks against 340 block
+slots (170 SMs x 2 blocks/SM by the 36,864 B shared ring) — 0.40 / 0.31 / 0.31 wave on the
+three small-row shapes, leaving most of the card idle.
+
+What 8.80 changes (own code; credit: basalt `window_gemm.cuh:194-217,473-540` for K-slice
+work items, per-slice f32 partials, the per-tile ticket writer and the slice-order `__ldcg`
+sum; llama.cpp `ggml-cuda/conv3d.cu:237-260,343-356` for the two-phase split-K bounds):
+
+* kernel `gemm_nvfp4_w4a16` gains `int ks, float *partial, int *tickets`. grid.x =
+  tiles * ks; `tile = blockIdx.x % tiles`, `slice = blockIdx.x / tiles` (tile-major so
+  neighbouring blocks share a row tile's codes in L2). Slice s owns chunks
+  `[s*cps, min((s+1)*cps, nchunk))` with `cps = ceil(nchunk/ks)`; the 8.79 chunk loop,
+  staging and decode are untouched (the local chunk index adds `c_lo` to the global chunk
+  for the group/byte offsets). `ks == 1` keeps the shipped 8.79 epilogue byte-for-byte.
+* `ks > 1` epilogue: the slice's f32 accumulators go to `partial[slice][lane][row]`
+  (four contiguous `rows` runs a slice — coalesced stores), `__syncthreads()`,
+  `__threadfence()`, one `atomicAdd(tickets + tile, 1)`; the last slice
+  (`old == ks - 1`) `__threadfence()`s, sums partials 0..ks-1 in slice order with
+  `__ldcg` (K order, but a different f32 association from the unsplit running accumulator —
+  same rounding class as k4t's 1.64e-4), writes `acc * ts` into y0..y3 and resets the
+  ticket to 0 for reuse.
+* launcher `bi_gemm_nvfp4_w4a16` owns a persistent partial workspace (max 3.2 MB) and
+  ticket array (max 312 ints), grows them on demand like k4t's x-split workspace, zeroes
+  the tickets with one host->device `cudaMemcpyAsync` on the stream (1.2 KB), passes
+  `[ks, partial, tickets]` through the `cuLaunchKernel` extra array, and picks ks to
+  minimize `ceil(tiles*ks/340) * (ceil(nchunk/ks) + 1)` over {1,2,3,4,5,6,8,10}:
+  8704x6656 -> 2, 6656x4096 -> 3, 6656x19968 -> 3, 19968x6656 -> 1 (a 0.92-wave shape cannot
+  improve: the wave-chunks product is unchanged). A host-side `BLOOD_W4A16_KS` override
+  (absent/0 = auto) exists only for the gate; the engine never sets it.
+* ptxas sm_120: **188 regs** (8.79: 176), 0 spills, 0 stack, 36,868 B smem (one extra
+  4-byte `w4_last` shared int) -> still 2 blocks/SM by smem; 188 x 128 x 2 = 48,128 <
+  65,536 regs. The kernel body and 6.27 MB in flight are unchanged.
+
+Gate `prototype/zz_s8a_w4a16.blood` gains a **split-K parity arm** (forced ks = 3 on the
+48 x 6656 rectangle, worst |d| vs k4t and vs ks = 1 <= 0.05, >= 3/4 argmax lanes) and a
+**ks sweep** (1, 2, 3, 4, 8) on the three underfilled shapes; the rate arms now go through
+the launcher's auto-ks. Same rate claim: ffn gate >= 1.4 TB/s (8.79: 1,158 GB/s).
+
+Exact command (GPU window, BLOOD_PACK set):
+```
+cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+BLOOD_PACK=<pack> blood test zz_s8a_w4a16.blood --release --show-output
+```
+Expected: parity arms <= 0.05; the three small-row shapes up from 637 / 517 / 447 GB/s
+toward ~1.0-1.15 TB/s (ks 2 / 3 / 3), five-shape total 377 -> ~250 us (~1,090 GB/s, past
+k4t's 273 us). After it passes: `zz_s5_262k`, `zz_s3_gemv_k4m`, `zz_s7h_pipe`,
+`zz_s6_prefill_parity`, full suite, `blood build --release`.
+
+CPU gates (all green): NVRTC sm_120 rc=0; ptxas 188 regs / 36,868 B smem / 0 spills / 0
+stack; decode verifier 256/256 + 255/255; gcc `-fsyntax-only` of the shim; `blood check`;
+`blood build blood_inference.main --release` with `LIBRARY_PATH=/tmp`; `blood lint` clean;
+glimmer_math 7/7, glimmer_http 9/9, glimmer_sample 4/4, glimmer_serve4 20/20,
+pack_engine 1/1, zz_s7b_tokens 4/4.  GPU NOT FREE (port 8011 serving) -> PR open, not
+merged, no tag.
