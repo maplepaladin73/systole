@@ -180,7 +180,7 @@ pub service Gpu {
     fn elem_silu64(d: Buffer, g: Buffer, u: Buffer, n: u64, rows: u64) fails { Error }
     fn res_gate64(o: Buffer, s: Buffer, goff: u64, n: u64, qrows: u64, rows: u64) fails { Error }
     fn res_copy64(d: Buffer, doff: u64, s: Buffer, soff: u64, n: u64, drows: u64, srows: u64, rows: u64) fails { Error }
-    fn res_qk64(q: Buffer, k: Buffer, src: Buffer, src_rows: u64, koff: u64,
+    fn res_qk64(q: Buffer, k: Buffer, src: Buffer, src_rows: u64, koff: u64, krows: u64,
         qscale: f32, cos: Buffer, sin: Buffer, dim: u64, nq: u64, nk: u64, rope: bool,
         eps: f32, rows: u64) fails { Error }
     /// The 64-position batch KV write and the wrapped-ring snapshot: one launch for rows positions.
@@ -1198,7 +1198,7 @@ pub layer Live: Gpu needs { Sys } {
         fail_for(rc, Error.CopyFailed { code: rc })?
     }
 
-    fn res_qk64(q: Buffer, k: Buffer, src: Buffer, src_rows: u64, koff: u64,
+    fn res_qk64(q: Buffer, k: Buffer, src: Buffer, src_rows: u64, koff: u64, krows: u64,
         qscale: f32, cos: Buffer, sin: Buffer, dim: u64, nq: u64, nk: u64, rope: bool,
         eps: f32, rows: u64) fails { Error } {
         if dim % 2u64 != 0u64 || nq == 0u64 || nk == 0u64 || rows == 0u64 || rows > 64u64 {
@@ -1207,8 +1207,8 @@ pub layer Live: Gpu needs { Sys } {
         if q.bytes < rows * nq * dim * 4u64 {
             fail Error.SizeMismatch { expected: rows * nq * dim * 4u64, actual: q.bytes }
         }
-        if k.bytes < rows * nk * dim * 4u64 {
-            fail Error.SizeMismatch { expected: rows * nk * dim * 4u64, actual: k.bytes }
+        if krows < nk * dim || k.bytes < rows * krows * 4u64 {
+            fail Error.SizeMismatch { expected: rows * krows * 4u64, actual: k.bytes }
         }
         if src.bytes < rows * src_rows * 4u64 {
             fail Error.SizeMismatch { expected: rows * src_rows * 4u64, actual: src.bytes }
@@ -1218,8 +1218,8 @@ pub layer Live: Gpu needs { Sys } {
         }
         let r = if rope { 1i64 } else { 0i64 }
         let rc = Sys.bi_res_qk64(q.handle.to_i64(), k.handle.to_i64(), src.handle.to_i64(),
-            src_rows.to_i64(), koff.to_i64(), qscale.to_bits().to_i64(), cos.handle.to_i64(),
-            sin.handle.to_i64(), dim.to_i64(), nq.to_i64(), nk.to_i64(), r,
+            src_rows.to_i64(), koff.to_i64(), krows.to_i64(), qscale.to_bits().to_i64(),
+            cos.handle.to_i64(), sin.handle.to_i64(), dim.to_i64(), nq.to_i64(), nk.to_i64(), r,
             eps.to_bits().to_i64(), rows.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }

@@ -127,7 +127,8 @@ def res_copy64():
 def res_qk64():
     # per-row cos/sin tables: [rows][dim/2]
     return """extern "C" __global__ void res_qk64(float * __restrict__ q, float * __restrict__ k,
-    const float * __restrict__ src, long long src_rows, long long koff, float qscale,
+    const float * __restrict__ src, long long src_rows, long long koff, long long krows,
+    float qscale,
     const float * __restrict__ cos, const float * __restrict__ sin,
     int dim, int nq, int nk, int rope, float eps, int rows) {
   __shared__ float red[32];
@@ -141,7 +142,7 @@ def res_qk64():
   const float * srow = src + (long long) row * src_rows;
   const float * pr = srow + (isq ? 0 : koff) + (long long) h * dim;
   float * qd = q + (long long) row * nq * dim + (long long) h * dim;
-  float * kd = k + (long long) row * nk * dim + (long long) h * dim;
+  float * kd = k + (long long) row * krows + (long long) h * dim;
   float * dst = isq ? qd : kd;
   float sumsq = 0.0f;
   for (int i = threadIdx.x; i < dim; i += blockDim.x) sumsq += pr[i] * pr[i];
