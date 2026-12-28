@@ -72,3 +72,13 @@ and nothing but the fact is carried across.
   is the FlashAttention-2/3, FlashInfer, vLLM and TensorRT-LLM attention precision; the
   edit is ours (removing the Q/P hi/lo split from our own kernel), no external code
   copied. The live-cache parity gate (zz_s7v2) and the k16 row-stride fix are ours.
+
+- **P1c attention v5 cp.async staging (8.89)** — technique level: the raw-int8 tile issued
+  with `cp.async` into a stage and the `wait_group 0; __syncthreads(); issue next` loop are
+  basalt `src/kernels/cuda/gqa_prompt_i8.cuh` (MIT, `issue_tile` :281-295, loop :344-350,
+  credit in PERFORMANCE.md 8.89); the XOR-swizzled 16-byte piece layout is the reference's
+  prompt-i8 swizzle. The k16/v16t padded dequant, the double-buffered scales and the
+  single-f16 inner body are this repository's own v4 kernel unchanged.
+- **P1c attention v5 mask carry-over (8.91)** — no new external technique: the -1e30 dead-cell
+  mask is our own shipped `kv_attn_partial` rule (8.72) and the 8.90 fix (PR #34) re-applied to
+  the v5 cp.async kernel after its rebase onto 8.87 dropped it; the `s7v2b` dead-cell arm is ours.
