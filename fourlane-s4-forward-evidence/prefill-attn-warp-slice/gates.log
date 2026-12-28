@@ -1,0 +1,16 @@
+CPU-only gates (port 8011 serving on the 5090, ~25.7 GB used -> no GPU run):
+
+blood check                                 ok: check
+blood build blood_inference.main --release  ok: built blood_inference.main -> blood_inference
+glimmer_math     7/7
+glimmer_http     9/9
+glimmer_sample   4/4
+glimmer_serve4  20/20
+pack_engine      1/1
+zz_s7b_tokens    4/4
+
+GPU gate (NOT run; needs a free window): prototype/zz_s7r_warpattn.blood
+  parity: the warp-per-slice m8 fold against the shipped m answer at the s7j fixture
+    span (0.05 attention-output bound, as zz_s7j_bign uses)
+  rate: kv_attn_partial_m at 262136 vs the warp-per-slice block (same 134 MB), then the
+    batched chunk at 262144 against 45.3 ms (head_all)
