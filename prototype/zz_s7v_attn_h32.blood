@@ -48,7 +48,7 @@ test "s7v the 32-cell attention kernel (H32): parity + rate" {
 
         // the p64 call answers all 64 positions
         cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q64, out64, part64,
-            npos64, 64u64, l.cap, 170u64, false, none, none)?
+            npos64 + 1u64, 64u64, l.cap, 170u64, false, none, none)?
         cuda.Gpu.sync()?
         let got = blood_inference.zeros(64u64 * n)
         cuda.Gpu.download(out64, mut got.view_of_mut())?
@@ -70,7 +70,7 @@ test "s7v the 32-cell attention kernel (H32): parity + rate" {
                 c.lanes[0u64].scratch.part8,
                 os[0u64], os[1u64], os[2u64], os[3u64],
                 os[4u64], os[5u64], os[6u64], os[7u64],
-                npos64 + g * 8u64, 8u64, l.cap, 170u64, false)?
+                npos64 + g * 8u64 + 1u64, 8u64, l.cap, 170u64, false)?
             cuda.Gpu.sync()?
             for j in 0..8u64 {
                 let tmp = blood_inference.zeros(n)
@@ -92,12 +92,12 @@ test "s7v the 32-cell attention kernel (H32): parity + rate" {
 
         // rate: 3 p64 calls vs 3 x 8 shipped calls
         cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q64, out64, part64,
-            npos64, 64u64, l.cap, 170u64, false, none, none)?
+            npos64 + 1u64, 64u64, l.cap, 170u64, false, none, none)?
         cuda.Gpu.sync()?
         let t0 = std.sys.Clock.now()
         for _ in 0..3u64 {
             cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q64, out64, part64,
-                npos64, 64u64, l.cap, 170u64, false, none, none)?
+                npos64 + 1u64, 64u64, l.cap, 170u64, false, none, none)?
             cuda.Gpu.sync()?
         }
         let t64 = (std.sys.Clock.now() - t0).to_f32() / 1.0e3f32 / 3.0f32
@@ -117,7 +117,7 @@ test "s7v the 32-cell attention kernel (H32): parity + rate" {
                     c.lanes[0u64].scratch.part8,
                     os[0u64], os[1u64], os[2u64], os[3u64],
                     os[4u64], os[5u64], os[6u64], os[7u64],
-                    npos64 + g * 8u64, 8u64, l.cap, 170u64, false)?
+                    npos64 + g * 8u64 + 1u64, 8u64, l.cap, 170u64, false)?
             }
             cuda.Gpu.sync()?
         }
