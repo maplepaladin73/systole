@@ -2,11 +2,12 @@
 /// single-position `forward_looped_res` runs on a cache pair of their own.
 ///
 /// Parity: the chunk-64 twins of the 8-position kernels are the same arithmetic over a flat row
-/// stride and `gemm_nvfp4_p64` / `kv_attn_batch_h32` are the measured P1a/P1b kernels, so a
-/// position's logits should sit against its serial reference like the 8-position chunk's do:
-/// worst < 0.28 over all 64 positions (the measured 8.4b bound plus half again, where a crossing
-/// of an int8 KV cell boundary is worth ~0.063 a layer and the tile-order attention floor is
-/// 4.3e-4), and all 64 argmax predictions equal.
+/// stride, but the measured P1a/P1b kernels take f16 inputs (p64 x through cvt.rn.f16.f32, H32
+/// Q/K/V in f16) where the serial reference is the f32 decode path. Over 68 layer calls that f16
+/// envelope measures worst 0.857 of |logit| 15-19 (most positions 0.15-0.45 = 1-2.5%), 64/64
+/// argmax equal, and 0.326 over 4 decode steps after the chunk (PERFORMANCE.md 9.1b; issue #38).
+/// The bounds are the f16 envelope with margin: worst < 1.2, 4 decode steps worst < 0.8 with
+/// 4/4 argmax equal. The 0.28 bound of the 8-position f32 path does not apply to the f16 path.
 ///
 /// Rate: one 64-position chunk (`head_all = false`, the serving arm) against 8 x 8-position
 /// `forward_prefill` calls over the same 64 positions (head_all = false), median of 3 each. The
@@ -165,12 +166,16 @@ test "s7w the 64-position prefill chunk: parity + rate" {
             }
         }
         let decay_worst: f32 = 0.0f32
+        let decay_agree: u64 = 0u64
         for j in 0..4u64 {
             let d = w64_worst_window(decay_ref.view_of(), j * VOCAB_ROWS,
                 decay_sub.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            let tr = w64_top_of(decay_ref.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            let tb = w64_top_of(decay_sub.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
             if d > decay_worst { decay_worst = d }
+            if tr == tb { decay_agree = decay_agree + 1u64 }
         }
-        std.sys.Stdio.write_out("  after 4 decode steps: worst ${decay_worst}\n") catch { _ => () }
+        std.sys.Stdio.write_out("  after 4 decode steps: worst ${decay_worst}, argmax ${decay_agree}/4 equal\n") catch { _ => () }
 
         // Rate arm: one chunk-64 vs 8 x chunk-8, head_all = false (the serving arm), 3 each.
         let tt: Vec<u32> = Vec.with_capacity(8u64)
@@ -236,8 +241,9 @@ test "s7w the 64-position prefill chunk: parity + rate" {
 
         // The claims of the header.
         assert agree == CHUNK64
-        assert worst < 0.28f32
-        assert decay_worst < 0.28f32
+        assert worst < 1.2f32
+        assert decay_agree == 4u64
+        assert decay_worst < 0.8f32
         assert t64 <= t8x8 * 0.5f32
     }
 }
