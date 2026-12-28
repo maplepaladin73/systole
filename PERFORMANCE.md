@@ -5222,3 +5222,82 @@ by main's serving code until the chunk-64 wiring lands).
 
 Credits: single-f16 QK/PV attention precision is the FlashAttention-2/3, FlashInfer, vLLM
 and TensorRT-LLM convention; the 68-word row padding is ours.
+
+### 8.89 P1c attention v5: cp.async raw-tile staging for the 32-cell prefill attention (CPU-only; GPU gate pending)
+
+CPU-only iteration (port 8011 serving, 25.7 GB of the 5090 in use -> no GPU window).
+
+**Slice.** After 8.87, chunk-64 prefill ~69 ms: weights 29.7 ms, the 17 full-span H32
+attention calls 27.0 ms (1,589.7 us a call) = 39 %, the largest remaining term. Per call
+the split reads 170 x 2 kv heads x 1,542 cells x 256 B = 134 MB int8 codes -> ~75 us at
+1.79 TB/s; PV 2.1 GFLOP -> ~5 us at 400 TFLOPS; 1,589.7 us is ~21x the floor. v4's block
+staging is synchronous (`__syncthreads(); ldg 2 uint4 -> h32_pack16 -> shared store;
+__syncthreads(); compute`): nothing in flight during the mma body, two barriers a tile.
+
+**Reference (credit).** basalt `src/kernels/cuda/gqa_prompt_i8.cuh:281-295` (`issue_tile`:
+16 B `cp16` into a parity stage, `cp.async.commit_group`) and `:344-350` (`wait_group 0;
+__syncthreads(); if (kb+1 < kb_end) issue_tile(kb+1)`): the next tile's copy runs during
+the whole mma body (basalt, MIT, design-level port). FlashInfer fmha cp.async same shape.
+
+**Change.** `attn_h32_kernel.cu` (regenerated into the shim by `gen_attn_h32.py`):
+- raw int8 stage `rawt` (32 cells x 256 B: K | V, 16-byte pieces XOR-swizzled by the cell
+  row, the reference prompt-i8 swizzle) filled by `cp.async.cg` 16 B copies, 128 threads x
+  4 pieces (2 K + 2 V);
+- loader for tile ti+1 issued right after the barrier that publishes tile ti, so the whole
+  next tile is in flight during the mma body; `wait_group 0` + one barrier a tile;
+- block-cooperative dequant reads the raw tile from shared into v4's padded k16/v16t (the
+  f16 values are bit-identical to v4's direct staging, CPU index simulation over 32 cells
+  x 128 dims for K and V, both kv heads);
+- scales double-buffered (`ksf/vsf` 2 x 256 B) so the next tile's loader cannot overwrite
+  the current tile's scales while the mma body reads them.
+- inner mma body unchanged (single-f16 Q/P, 64 HMMA a tile, rescale skip, ex2.approx.ftz).
+Shared 17,664 -> 26,368 B, still 3 blocks/SM (79,104 B < 100 KB), 128 threads, 168 regs
+(v4 164). Census: 1,656 SASS (v4 1,552), HMMA span 478 (v4 473), 8 LDGSTS, 117 LDS, 16 B
+stack / 12 B spill st / 12 B ld (v4 0; v5 at (128,2) would be 200 regs, 0 spills, 2
+blocks/SM).
+
+**Gate.** `zz_s7v_attn_h32.blood` and `zz_s7v2_attn_parity.blood` (live cache: every cell of
+a 1,024-cell cache, windowed layer 0 + global layer 3, 64 queries vs 8 shipped calls, bound
+0.05) headers updated for v5; arms unchanged (zz_s7v: parity bound 0.05, rate h32 <= 0.5 x 8
+shipped calls = 4.08x in 8.87).
+CPU gates: NVRTC H32 standalone sm_120, 14-part shim TU NVRTC sm_120 0 errors,
+`gcc -fsyntax-only`, `blood check`, `blood build blood_inference.main --release`;
+`gen_attn_h32.py --apply` idempotent.
+**GPU gates pending a free window** (`GPU REQUESTED` in STATUS.md). Served path untouched
+(H32 is not called by main's serving code until the chunk-64 wiring lands).
+
+### 8.91 v5 attention: carry the 8.90 dead-cell mask into the cp.async H32 kernel (CPU-only; inherits 8.89's GPU gate)
+
+The 8.89 v5 kernel was rebased onto 8.87 (`33b41dd`), **before** 8.90 (`b5810ad`, PR #34) added
+the live-cell mask, so it carried the same missing-mask defect the merged 8.87 v4 kernel has:
+`kv_attn_partial_h32` took the tile max `mx0/mx1` over all 32 staged cells, applying the
+`liv0/liv1` predicate only at P-pack time. In the chunk-64 path every cell is written before
+attention, so a dead (future / wrapped / out-of-window) cell with a large score wins the
+running max, every live P = exp(s - m_dead) underflows in the f16 P fragment, and the row
+collapses to a/l ~ 0. `zz_s7w` measured worst 23.21 before 8.90; the 8.87 live-cache parity
+gate could not see it because its random KV pattern gives score std ~3.8 (dead-live max gap
+< 5 -> no f16 underflow -> 0.00098).
+
+**Change.** `fourlane-s4-forward-evidence/prefill-attn64/attn_h32_kernel.cu` (regenerated into
+the shim literal by `gen_attn_h32.py --apply`): the score loop masks each of the four
+fragments' cells to -1.0e30f when `!(n0 >= my_lo_off && n0 < my_live && n0 < live)` before
+`mx0/mx1`, the same predicate and value the P stage and the shipped `kv_attn_partial` use
+(`mine[pi] = pi < np ? dot * scale : -1.0e30f`). Arithmetic, the single-f16 Q/P, the tile
+geometry, the cp.async ring and the shared layout are unchanged.
+
+**Census.** 168 regs unchanged, 16 B stack / 12 B spill st / 12 B ld unchanged; total SASS
+1,656 -> 1,680, HMMA span 478 -> 510 (the per-f liveness predicates), 3 blocks/SM unchanged
+(`fourlane-s4-forward-evidence/prefill-attn64/sass_census_v5_mask.log`).
+
+**Gate.** `zz_s7v2_attn_parity.blood` gains arm (b) `s7v2b`: future cells (p > pos0) carry a K
+row equal to query row 0's kv-head-0 block, so a max over dead cells is ~42.9 against a live
+max ~10.1 (CPU simulation of the pattern) -> exp(-32) underflows to 0 in f16 and the parity
+arm fails by ~1.0 without the mask; passes with it. The original live-cache arm is unchanged.
+
+CPU gates: NVRTC H32 standalone sm_120 0 errors (168 regs, 12 B spills), 14-part shim TU
+NVRTC sm_120 0 errors, `gcc -fsyntax-only`, `blood check`, `blood build blood_inference.main
+--release` (LIBRARY_PATH=/tmp), `gen_attn_h32.py --apply` idempotent, `blood lint` no new
+warnings, glimmer_math 7/7, glimmer_http 9/9, glimmer_sample 4/4, glimmer_serve4 20/20,
+pack_engine 1/1, zz_s7b_tokens 4/4.
+**GPU gates pending a free window** (port 8011 serving, ~25.7 GB held): `zz_s7v2_attn_parity`
+(both arms), `zz_s7v_attn_h32` (rate + parity); `GPU REQUESTED` in STATUS.md.

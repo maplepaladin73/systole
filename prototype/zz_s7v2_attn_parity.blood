@@ -1,8 +1,13 @@
-/// H32 parity on a live cache: every cell holds its own pattern, so all 64 queries read real
-/// data (the s7v gate writes one cell at the very end of a 262k cache and calls with npos one
+/// H32 parity on a live cache (v5: cp.async raw-tile staging, 26,368 B shared, 3 blocks/SM):
+/// every cell holds its own pattern, so all 64 queries read real data (the s7v gate writes one cell at the very end of a 262k cache and calls with npos one
 /// short of it, so its outputs are all zero and its parity is vacuous -- that gate now also uses
 /// npos + 1). Covers the linear (global-layer) read; the wrapped windowed ring is exercised
 /// end to end by the prefill chunk gate.
+///
+/// Two arms: (a) the live-cache parity above; (b) s7v2b dead-cell sensitivity -- future cells
+/// carry keys parallel to query 0 so a score max over dead cells would exceed the live max by
+/// ~30 and underflow every live P in the f16 P fragment (the 8.90 zz_s7w divergence). Arm (b)
+/// fails without the -1e30 dead-cell mask in the score stage and passes with it.
 ///
 /// Command:
 ///   BLOOD_PACK=~/.basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt \
@@ -92,6 +97,110 @@ test "s7v2 h32 parity on a live cache: 64 queries against 8 shipped calls" {
             assert most <= 0.05f32
             cuda.Gpu.release(part64)?
         }
+        for j in 0..8u64 {
+            cuda.Gpu.release(qs[j])?
+            cuda.Gpu.release(os[j])?
+        }
+        cuda.Gpu.release(q64)?
+        cuda.Gpu.release(out64)?
+        kv_free(c)
+    }
+}
+
+/// Dead-cell sensitivity: the 8.90 bug (the zz_s7w chunk-64 divergence) was a score max taken
+/// over dead (future / out-of-window) cells: a dead cell whose score exceeds the live max by
+/// enough underflows every live P in the f16 P fragment and the row collapses. That needs
+/// scores of O(10), which the random KV pattern above never reaches -- this arm writes keys
+/// parallel to the queries for the positions a query has not seen yet, so without the
+/// -1e30 mask the dead max is ~40 above the live max and the parity arm fails loudly.
+test "s7v2b dead-cell scores must not win the tile max (H32)" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cap = 128u64
+        let c = kv_new_ranged_split(1u64, cap, cap, 128u64, 64u64, 0u64, 4u64)?
+        let n = 32u64 * 128u64
+        let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+        let pos0 = 64u64
+        let layer = 3u64
+        let q64 = cuda.Gpu.alloc(64u64 * n * 4u64)?
+        let out64 = cuda.Gpu.alloc(64u64 * n * 4u64)?
+        let q64v = blood_inference.zeros(64u64 * n)
+        for j in 0..64u64 {
+            let qp = blood_inference.pattern(n, 11u64 + j * 29u64)
+            for i in 0..n {
+                q64v[j * n + i] = qp[i]
+            }
+        }
+        cuda.Gpu.upload(q64, q64v.view_of())?
+        // Full-height keys: for p >= pos0 + 1 (future for query 0) the K row is the query
+        // row 0's kv-head-0 block, so query 0 has score ~|q|^2 ~ 42 there and ~11 live.
+        let l = kv_layer_at(c, 0u64, layer)?
+        let g = l.groups
+        let part64 = cuda.Gpu.alloc(64u64 * 32u64 * g * 130u64 * 4u64)?
+        for p in 0..cap - 1u64 {
+            let kw = blood_inference.pattern(KV_ROWS, 3u64 + p * 7u64)
+            let vw = blood_inference.pattern(KV_ROWS, 5u64 + p * 11u64)
+            if p > pos0 {
+                // the future cells: 128 dims = q64v[0..128], duplicated into both kv heads
+                for i in 0..128u64 {
+                    kw[i] = q64v[i]
+                    kw[128u64 + i] = q64v[i]
+                }
+            }
+            kv_write(c, 0u64, layer, p, kw.view_of(), vw.view_of())?
+        }
+        cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q64, out64, part64,
+            pos0 + 1u64, 64u64, l.cap, g, false, none, none)?
+        cuda.Gpu.sync()?
+        let got = blood_inference.zeros(64u64 * n)
+        cuda.Gpu.download(out64, mut got.view_of_mut())?
+        // reference: 8 shipped calls (kv_attn_batch_m, masked)
+        let qs: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let os: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for _j in 0..8u64 {
+            qs.push(cuda.Gpu.alloc(n * 4u64)?)
+            os.push(cuda.Gpu.alloc(n * 4u64)?)
+        }
+        let ref64 = blood_inference.zeros(64u64 * n)
+        for g8 in 0..8u64 {
+            for j in 0..8u64 {
+                let s0 = (g8 * 8u64 + j) * n
+                let qrow = blood_inference.zeros(n)
+                for i in 0..n {
+                    qrow[i] = q64v[s0 + i]
+                }
+                cuda.Gpu.upload(qs[j], qrow.view_of())?
+            }
+            cuda.Gpu.kv_attn_batch_m(l.cells, l.scales,
+                qs[0u64], qs[1u64], qs[2u64], qs[3u64],
+                qs[4u64], qs[5u64], qs[6u64], qs[7u64],
+                c.lanes[0u64].scratch.part8,
+                os[0u64], os[1u64], os[2u64], os[3u64],
+                os[4u64], os[5u64], os[6u64], os[7u64],
+                pos0 + g8 * 8u64 + 1u64, 8u64, l.cap, g, false)?
+            cuda.Gpu.sync()?
+            for j in 0..8u64 {
+                let tmp = blood_inference.zeros(n)
+                cuda.Gpu.download(os[j], mut tmp.view_of_mut())?
+                for i in 0..n {
+                    ref64[(g8 * 8u64 + j) * n + i] = tmp[i]
+                }
+            }
+        }
+        let most: f32 = 0.0f32
+        let mag: f32 = 0.0f32
+        for i in 0..64u64 * n {
+            let dd = (ref64[i] - got[i]).abs()
+            if dd > most {
+                most = dd
+            }
+            if ref64[i].abs() > mag {
+                mag = ref64[i].abs()
+            }
+        }
+        std.sys.Stdio.write_out("  dead-cell arm: worst |d| = ${most}, max |ref| = ${mag}\n")?
+        assert mag > 0.001f32
+        assert most <= 0.05f32
+        cuda.Gpu.release(part64)?
         for j in 0..8u64 {
             cuda.Gpu.release(qs[j])?
             cuda.Gpu.release(os[j])?
