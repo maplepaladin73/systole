@@ -5222,3 +5222,46 @@ by main's serving code until the chunk-64 wiring lands).
 
 Credits: single-f16 QK/PV attention precision is the FlashAttention-2/3, FlashInfer, vLLM
 and TensorRT-LLM convention; the 68-word row padding is ours.
+
+### 8.89 P1c attention v5: cp.async raw-tile staging for the 32-cell prefill attention (CPU-only; GPU gate pending)
+
+CPU-only iteration (port 8011 serving, 25.7 GB of the 5090 in use -> no GPU window).
+
+**Slice.** After 8.87, chunk-64 prefill ~69 ms: weights 29.7 ms, the 17 full-span H32
+attention calls 27.0 ms (1,589.7 us a call) = 39 %, the largest remaining term. Per call
+the split reads 170 x 2 kv heads x 1,542 cells x 256 B = 134 MB int8 codes -> ~75 us at
+1.79 TB/s; PV 2.1 GFLOP -> ~5 us at 400 TFLOPS; 1,589.7 us is ~21x the floor. v4's block
+staging is synchronous (`__syncthreads(); ldg 2 uint4 -> h32_pack16 -> shared store;
+__syncthreads(); compute`): nothing in flight during the mma body, two barriers a tile.
+
+**Reference (credit).** basalt `src/kernels/cuda/gqa_prompt_i8.cuh:281-295` (`issue_tile`:
+16 B `cp16` into a parity stage, `cp.async.commit_group`) and `:344-350` (`wait_group 0;
+__syncthreads(); if (kb+1 < kb_end) issue_tile(kb+1)`): the next tile's copy runs during
+the whole mma body (basalt, MIT, design-level port). FlashInfer fmha cp.async same shape.
+
+**Change.** `attn_h32_kernel.cu` (regenerated into the shim by `gen_attn_h32.py`):
+- raw int8 stage `rawt` (32 cells x 256 B: K | V, 16-byte pieces XOR-swizzled by the cell
+  row, the reference prompt-i8 swizzle) filled by `cp.async.cg` 16 B copies, 128 threads x
+  4 pieces (2 K + 2 V);
+- loader for tile ti+1 issued right after the barrier that publishes tile ti, so the whole
+  next tile is in flight during the mma body; `wait_group 0` + one barrier a tile;
+- block-cooperative dequant reads the raw tile from shared into v4's padded k16/v16t (the
+  f16 values are bit-identical to v4's direct staging, CPU index simulation over 32 cells
+  x 128 dims for K and V, both kv heads);
+- scales double-buffered (`ksf/vsf` 2 x 256 B) so the next tile's loader cannot overwrite
+  the current tile's scales while the mma body reads them.
+- inner mma body unchanged (single-f16 Q/P, 64 HMMA a tile, rescale skip, ex2.approx.ftz).
+Shared 17,664 -> 26,368 B, still 3 blocks/SM (79,104 B < 100 KB), 128 threads, 168 regs
+(v4 164). Census: 1,656 SASS (v4 1,552), HMMA span 478 (v4 473), 8 LDGSTS, 117 LDS, 16 B
+stack / 12 B spill st / 12 B ld (v4 0; v5 at (128,2) would be 200 regs, 0 spills, 2
+blocks/SM).
+
+**Gate.** `zz_s7v_attn_h32.blood` and `zz_s7v2_attn_parity.blood` (live cache: every cell of
+a 1,024-cell cache, windowed layer 0 + global layer 3, 64 queries vs 8 shipped calls, bound
+0.05) headers updated for v5; arms unchanged (zz_s7v: parity bound 0.05, rate h32 <= 0.5 x 8
+shipped calls = 4.08x in 8.87).
+CPU gates: NVRTC H32 standalone sm_120, 14-part shim TU NVRTC sm_120 0 errors,
+`gcc -fsyntax-only`, `blood check`, `blood build blood_inference.main --release`;
+`gen_attn_h32.py --apply` idempotent.
+**GPU gates pending a free window** (`GPU REQUESTED` in STATUS.md). Served path untouched
+(H32 is not called by main's serving code until the chunk-64 wiring lands).
