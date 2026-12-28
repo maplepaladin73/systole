@@ -580,15 +580,27 @@ pub fn kv_attend_dev8(
     o6: cuda.Buffer,
     o7: cuda.Buffer,
     npos0: u64,
+    depth: u64 = 0u64,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
     // `kv_batch_ok` has already refused a batch whose spans split into different counts, so the
     // first position's count serves all eight.
     let span = if npos0 < l.cap { npos0 } else { l.cap }
     let groups = kv_span_groups(l.groups, span)
-    cuda.Gpu.kv_attn_batch_m(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
-        c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
-        npos0, PREFILL_K, l.cap, groups, l.windowed)?
+    // 8.76: depth 2, 4 or 8 selects the cp.async staging-ring twin of the shipped kernel; 0
+    // (the default) is the shipped single-stage kernel.
+    if depth == 2u64 || depth == 4u64 || depth == 8u64 {
+        // 8.76: the unwrapped batch has no pre-batch snapshot; a zero-handle pair is the
+        // shim's "no snapshot" (the shipped kernel's own path).
+        let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+        cuda.Gpu.kv_attn_batch_mp(depth, l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
+            c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
+            npos0, PREFILL_K, l.cap, groups, l.windowed, none, none)?
+    } else {
+        cuda.Gpu.kv_attn_batch_m(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
+            c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
+            npos0, PREFILL_K, l.cap, groups, l.windowed)?
+    }
 }
 
 /// 8.72: the wrapped-ring form of `kv_attend_dev8`: the same launch, with the pre-batch snapshot
@@ -617,6 +629,7 @@ pub fn kv_attend_dev8_wrap(
     o6: cuda.Buffer,
     o7: cuda.Buffer,
     npos0: u64,
+    depth: u64 = 0u64,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
     // A wrapped ringed layer's eight positions all have span cap (all past the ring), so one group
@@ -624,9 +637,15 @@ pub fn kv_attend_dev8_wrap(
     let span = if npos0 < l.cap { npos0 } else { l.cap }
     let groups = kv_span_groups(l.groups, span)
     let sc = c.lanes[lane].scratch
-    cuda.Gpu.kv_attn_batch_m_wrap(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
-        sc.part8, o0, o1, o2, o3, o4, o5, o6, o7,
-        npos0, PREFILL_K, l.cap, groups, l.windowed, sc.snap_cells, sc.snap_scales)?
+    if depth == 2u64 || depth == 4u64 || depth == 8u64 {
+        cuda.Gpu.kv_attn_batch_mp(depth, l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
+            sc.part8, o0, o1, o2, o3, o4, o5, o6, o7,
+            npos0, PREFILL_K, l.cap, groups, l.windowed, sc.snap_cells, sc.snap_scales)?
+    } else {
+        cuda.Gpu.kv_attn_batch_m_wrap(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
+            sc.part8, o0, o1, o2, o3, o4, o5, o6, o7,
+            npos0, PREFILL_K, l.cap, groups, l.windowed, sc.snap_cells, sc.snap_scales)?
+    }
 }
 
 /// 8.72: snapshot the eight ring slots a wrapped batch is about to overwrite (one launch).

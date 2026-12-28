@@ -364,6 +364,10 @@ pub service Gpu {
     fn kv_attn_batch_f(cells: Buffer, scales: Buffer, q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer, q4: Buffer, q5: Buffer, q6: Buffer, q7: Buffer, part: Buffer, o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer, o4: Buffer, o5: Buffer, o6: Buffer, o7: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool) fails { Error }
     /// The tensor-core spelling of the same call: one block a position group, the batch in M.
     fn kv_attn_batch_m(cells: Buffer, scales: Buffer, q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer, q4: Buffer, q5: Buffer, q6: Buffer, q7: Buffer, part: Buffer, o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer, o4: Buffer, o5: Buffer, o6: Buffer, o7: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool) fails { Error }
+    /// 8.76: the multi-stage cp.async twin of `kv_attn_batch_m_wrap`: `depth` selects 2, 4 or
+    /// 8 shared-memory tile stages (a stage 4,224 B; Q 65,536 B fixed), the shipped single-stage
+    /// kernel being depth 1.  Same partials, same fold, bit-identical arithmetic.
+    fn kv_attn_batch_mp(depth: u64, cells: Buffer, scales: Buffer, q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer, q4: Buffer, q5: Buffer, q6: Buffer, q7: Buffer, part: Buffer, o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer, o4: Buffer, o5: Buffer, o6: Buffer, o7: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool, snap_cells: Buffer, snap_scales: Buffer) fails { Error }
     /// 8.72: the wrapped-ring form of `kv_attn_batch_m`: same as it, with the pre-batch snapshot
     /// of the eight ring slots (`snap_cells` holds 8 x 512 bytes, `snap_scales` 8 x 4 floats, row k
     /// the slot of `npos + k`). A window position whose slot a later batch write overwrote resolves
@@ -2210,6 +2214,75 @@ pub layer Live: Gpu needs { Sys } {
         }
         let flag = if windowed { 1i64 } else { 0i64 }
         let rc = Sys.bi_kv_attn_batch_m_wrap(cells.handle.to_i64(), scales.handle.to_i64(),
+            q0.handle.to_i64(), q1.handle.to_i64(), q2.handle.to_i64(), q3.handle.to_i64(),
+            q4.handle.to_i64(), q5.handle.to_i64(), q6.handle.to_i64(), q7.handle.to_i64(),
+            part.handle.to_i64(),
+            o0.handle.to_i64(), o1.handle.to_i64(), o2.handle.to_i64(), o3.handle.to_i64(),
+            o4.handle.to_i64(), o5.handle.to_i64(), o6.handle.to_i64(), o7.handle.to_i64(),
+            npos.to_i64(), nbatch.to_i64(), cap.to_i64(), groups.to_i64(), flag,
+            snap_cells.handle.to_i64(), snap_scales.handle.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn kv_attn_batch_mp(depth: u64, cells: Buffer, scales: Buffer,
+                        q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                        q4: Buffer, q5: Buffer, q6: Buffer, q7: Buffer, part: Buffer,
+                        o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                        o4: Buffer, o5: Buffer, o6: Buffer, o7: Buffer,
+                        npos: u64, nbatch: u64, cap: u64, groups: u64,
+                        windowed: bool, snap_cells: Buffer, snap_scales: Buffer) fails { Error } {
+        let need = 32u64 * 128u64 * 4u64
+        let qs: Vec<Buffer> = Vec.with_capacity(8u64)
+        qs.push(q0)
+        qs.push(q1)
+        qs.push(q2)
+        qs.push(q3)
+        qs.push(q4)
+        qs.push(q5)
+        qs.push(q6)
+        qs.push(q7)
+        let os: Vec<Buffer> = Vec.with_capacity(8u64)
+        os.push(o0)
+        os.push(o1)
+        os.push(o2)
+        os.push(o3)
+        os.push(o4)
+        os.push(o5)
+        os.push(o6)
+        os.push(o7)
+        for i in 0..8u64 {
+            if qs[i].bytes < need {
+                fail Error.SizeMismatch { expected: need, actual: qs[i].bytes }
+            }
+            if os[i].bytes < need {
+                fail Error.SizeMismatch { expected: need, actual: os[i].bytes }
+            }
+        }
+        let part_need = nbatch * 32u64 * groups * 130u64 * 4u64
+        if part.bytes < part_need {
+            fail Error.SizeMismatch { expected: part_need, actual: part.bytes }
+        }
+        if cells.bytes < cap * 512u64 {
+            fail Error.SizeMismatch { expected: cap * 512u64, actual: cells.bytes }
+        }
+        if scales.bytes < cap * 16u64 {
+            fail Error.SizeMismatch { expected: cap * 16u64, actual: scales.bytes }
+        }
+        // 8.76: a zero-handle snapshot pair means "no snapshot" (the unwrapped batch); the
+        // shim's launcher takes the shipped path when both snapshot handles are zero.
+        if snap_cells.handle != 0u64 {
+            if snap_cells.bytes < 8u64 * 512u64 {
+                fail Error.SizeMismatch { expected: 8u64 * 512u64, actual: snap_cells.bytes }
+            }
+            if snap_scales.bytes < 8u64 * 16u64 {
+                fail Error.SizeMismatch { expected: 8u64 * 16u64, actual: snap_scales.bytes }
+            }
+        }
+        let flag = if windowed { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_attn_batch_mp(depth.to_i64(), cells.handle.to_i64(), scales.handle.to_i64(),
             q0.handle.to_i64(), q1.handle.to_i64(), q2.handle.to_i64(), q3.handle.to_i64(),
             q4.handle.to_i64(), q5.handle.to_i64(), q6.handle.to_i64(), q7.handle.to_i64(),
             part.handle.to_i64(),

@@ -403,7 +403,7 @@ pub fn batch_step(
     mut r7: Res,
     move slots: Vec<Slot>,
 ) -> Vec<Slot>
-    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, 1u64, ChunkPick.MostRemaining,
         pace_new(), mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
@@ -454,7 +454,7 @@ pub fn batch_step_duty(
     spec: bool = false,
     spec_k: u64 = 8u64,
 ) -> StepOut
-    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     if slots.len() != 4u64 {
         // Four slots is the width the four-lane forward has. A narrower engine is a different kernel.
@@ -680,7 +680,7 @@ pub fn run_slots(
     mut r7: Res,
     move slots: Vec<Slot>,
 ) -> Vec<Slot>
-    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let guard = 0u64
     let slot_cap = 1000000u64
