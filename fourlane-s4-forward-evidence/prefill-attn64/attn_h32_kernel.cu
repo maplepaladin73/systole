@@ -278,16 +278,25 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
       }
 
       // ---- scores (K scale applied to the score), tile max, one rescale ----
+      // Mask non-live cells to -1e30 BEFORE the max, as the shipped kv_attn_partial does
+      // (mine[pi] = pi < np ? dot*scale : -1.0e30f): a dead cell (a future chunk position, a
+      // slot past `end` wrapped to `begin`, or a window `lo` cell) must never win the running
+      // max, or every live P = exp(s_live - m_dead) * vs underflows in the f16 P fragment and
+      // the row's output collapses to a/l ~ 0. The same predicate the P stage applies below.
+      // (8.90 parity fix carried into v5; the v4 kernel merged as 8.87 lacked it and its
+      // live-cache gate passed only because the random KV pattern never lets a dead cell win.)
       float mx0 = -1.0e30f, mx1 = -1.0e30f;
 #pragma unroll
       for (int f = 0; f < 4; ++f) {
         const int n0 = f * 8 + t4 * 2;
+        const bool lv0 = (n0     >= my_lo_off) && (n0     < my_live) && (n0     < live);
+        const bool lv1 = (n0 + 1 >= my_lo_off) && (n0 + 1 < my_live) && (n0 + 1 < live);
         const float k0 = ksf[n0];
         const float k1 = ksf[n0 + 1];
-        sf[f][0] *= k0;
-        sf[f][1] *= k1;
-        sf[f][2] *= k0;
-        sf[f][3] *= k1;
+        sf[f][0] = lv0 ? sf[f][0] * k0 : -1.0e30f;
+        sf[f][1] = lv1 ? sf[f][1] * k1 : -1.0e30f;
+        sf[f][2] = lv0 ? sf[f][2] * k0 : -1.0e30f;
+        sf[f][3] = lv1 ? sf[f][3] * k1 : -1.0e30f;
         mx0 = fmaxf(mx0, fmaxf(sf[f][0], sf[f][1]));
         mx1 = fmaxf(mx1, fmaxf(sf[f][2], sf[f][3]));
       }
