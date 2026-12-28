@@ -226,3 +226,46 @@ stack; decode verifier 256/256 + 255/255; gcc `-fsyntax-only` of the shim; `bloo
 glimmer_math 7/7, glimmer_http 9/9, glimmer_sample 4/4, glimmer_serve4 20/20,
 pack_engine 1/1, zz_s7b_tokens 4/4.  GPU NOT FREE (port 8011 serving) -> PR open, not
 merged, no tag.
+
+## 8.81 — the group loop's decoders become 256-entry shared lookups (CPU-only)
+
+8.80's GPU gate (five layer shapes 929.6 / 910.2 / 1145.5 / 1147.1 / 1123.4 GB/s, >= k4t
+everywhere, total 248.9 us vs k4t 273.5 us) left the 1.4 TB/s ffn-gate claim failing at
+1,145.5 GB/s (82 %). The lead's ablation put the remaining gap on the group-loop
+instructions, not the memory ring: staging only 53.25 us = **1.404 TB/s**, full minus x
+57.09 us = 1.31 TB/s, shipped kernel 64.54 us = 1,158 GB/s.
+
+Measured SASS of the shipped kernel (ptxas sm_120, `cuobjdump -sass`): the steady-state
+group body is **82 instructions** between consecutive `HMMA.16816` — 26 LOP3, 18
+IMAD.SHL, 8 PRMT, 6 MOV, 6 IMAD, 4 F2F, 4 HMUL2, 2 LDS.U16, 2 LDS.U8, 2 SHF, 1 IADD3,
+1 ISETP. Two pure byte functions dominate: `w4_e4m3_f16` (~13 ALU ops a row, 2 rows a
+group) and `w4_byte_f16x2` (PRMT + shift/mask, 4 bytes a group).
+
+8.81 (own code; credit vLLM Marlin `marlin_utils_fp4.py:10-100`, basalt
+`nvfp4_grouped_mma.cuh:177-187` for the LUT-style decompress):
+* `s_tab[256]` = f16x2 broadcast of `w4_e4m3_f16(b)` and `c_tab[256]` = `w4_byte_f16x2(b)`,
+  1 KB each, initialized once per block by the 128 threads (2 entries a thread) + one
+  `__syncthreads`; both bit-identical for all 256 bytes (CPU verifier in `nvrtc_check.py`);
+* group loop: `s_tab[scb]`, `c_tab[pair & 0xffu]`, `c_tab[pair >> 8]`; mma order,
+  activation path, staging ring, split-K epilogue and weight values untouched;
+* ptxas sm_120: **192 regs** (8.80: 188), 0 spills, 0 stack, **38,916 B** smem
+  (36,864 + 2,048) -> 2 blocks/SM preserved (77,832 B <= sm_120's 100 KB per-SM cap);
+* SASS: group body **82 -> 38 instructions** (53.7 % fewer); scale LUT alone gave 64.
+
+`probe_lut.py` / `probe_lut.log` count the SASS (reads the cubin from `nvrtc_check.py`).
+Risk: the lookups are random-indexed per lane — shared-memory bank conflicts could give
+back part of the instruction saving; the gate's rate arm decides.
+
+CPU gates (all green): NVRTC sm_120 rc=0 (kernel alone + combined shim source); ptxas
+192 regs / 38,916 B smem / 0 spills / 0 stack; decode verifier 256/256 + 255/255; gcc
+`-fsyntax-only` shim.c; `blood check`; `blood build blood_inference.main --release`
+(`LIBRARY_PATH=/tmp`); `blood lint` clean; glimmer_math 7/7, glimmer_http 9/9,
+glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine 1/1, zz_s7b_tokens 4/4.
+GPU NOT FREE (port 8011 serving) -> PR open, not merged, no tag.
+
+GPU gate (same command as 8.80):
+```
+cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+BLOOD_PACK=<pack> blood test zz_s8a_w4a16.blood --release --show-output
+```
+Expected: parity <= 0.05 / >= 3 of 4 argmax; ffn gate from 1,145.5 GB/s toward >= 1.4 TB/s.

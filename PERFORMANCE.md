@@ -4243,6 +4243,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | building and measuring the prefill warp-per-slice kernel as `kv_attn_partial_m8` (m4 geometry at the 8-position call): exposure corrected to 8x 134 MB a call, ptxas 128 regs / 41984 B smem / 2 blocks/SM, measured parity 0.0 and a 1.5-1.75x rate regression at 85/170/256 groups, kernel removed (§8.75) | the block and loop were this engine's own 8.49 `kv_attn_partial_m4`; the 8x fold is the m4 convention (8.49). The corrected byte accounting, the resource check and the measured negative are ours |
 | the W4A16 decode kernel's activation path: the whole CH=256 chunk's activations loaded at the chunk top as 32 `float2` `ld.global.nc.v2.f32` into `float2[16]` buffers, double-buffered across chunks (two chunk bodies per loop turn, ping-pong), converted to f16x2 in the group loop; weight decode and mma order untouched (§8.79) | basalt `src/kernels/cuda/window_gemm.cuh` (MIT) for the activation window held in registers for a K-chunk and prefetched across chunks (`ld_nc32` / `load_x`, `kAhead`, `kSlide`); the lead's 8.78 ablation on the 5090 as the measurement that chose this slice |
 | split-K for the W4A16 decode kernel: K-slice work items `(row tile, K slice)` with the tile-major grid `tiles * ks`, per-slice f32 partials in a persistent workspace, a per-tile `atomicAdd` ticket, the last slice summing partials in slice order (`__ldcg`) x ts and resetting the ticket; launcher ks by `waves * (chunks + 1)` over the 340 block slots (§8.80) | basalt `src/kernels/cuda/window_gemm.cuh` (MIT) lines 194-217 and 473-540 for the `ks`/`cps` slice item, workspace partials, ticket writer and slice-order sums; llama.cpp `ggml-cuda/conv3d.cu` (MIT) lines 237-260, 343-356 for the two-phase split-K slice bounds; the 340-slot wave arithmetic and the launcher cost model are ours |
+| the W4A16 decode kernel's per-group decoders as 256-entry shared tables (`s_tab` f16x2 scale broadcast, `c_tab` f16x2 code byte), bit-identical to the arithmetic decoders, group body 82 -> 38 SASS instructions (§8.81) | vLLM `marlin_utils_fp4.py` (Apache-2.0) for the Marlin-lineage LUT/permuted decompress that keeps the inner loop to a table read per value; basalt `nvfp4_grouped_mma.cuh` (MIT) lines 177-187 for the E2M1/E4M3 decode tables; the 256-entry f16x2 tables, block-init scheme and SASS count are ours |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.
@@ -4717,4 +4718,77 @@ stack; decode verifier 256/256 + 255/255; gcc `-fsyntax-only` of the shim; `bloo
 `blood build blood_inference.main --release` with `LIBRARY_PATH=/tmp`; `blood lint` clean;
 glimmer_math 7/7, glimmer_http 9/9, glimmer_sample 4/4, glimmer_serve4 20/20,
 pack_engine 1/1, zz_s7b_tokens 4/4.  GPU NOT FREE (port 8011 serving) -> PR open, not
+merged, no tag.
+
+### 8.81 P0 rate fix, fourth pass: the group loop's decoders become shared lookups (CPU-only)
+
+The 8.80 GPU gate (`zz_s8a_w4a16`, 2026-12-28) ran parity **ks=1 6.9e-5, forced ks=3
+5.5e-5 (4/4 argmax lanes)** and the five layer shapes at **929.6 / 910.2 / 1145.5 /
+1147.1 / 1123.4 GB/s** -- `gemm_nvfp4_w4a16` is now >= k4t on every shape (five-shape
+total 248.9 us vs k4t's 273.5 us, -9 %), but the 1.4 TB/s ffn-gate claim still fails at
+1,145.5 GB/s (82 % of it).
+
+The lead's ablation of the 8.79 kernel (STATUS 2026-12-28 03:00) put the remaining gap
+on the group loop's instructions, not the memory ring:
+
+| ablation (ffn gate 19968 x 6656, 74.76 MB, cold) | time | rate |
+|---|---|---|
+| staging only (cp.async ring, no compute) | 53.25 us | 1.404 TB/s |
+| full minus the x loads | 57.09 us | 1.31 TB/s |
+| full 8.79 kernel (shipped) | 64.54 us | 1,158 GB/s |
+| gate claim | 53.4 us | 1.4 TB/s |
+
+Committing the kernel (ptxas sm_120, `cuobjdump -sass`) gave the steady-state group
+body as **82 instructions** between consecutive `HMMA.16816` -- 26 LOP3, 18 IMAD.SHL,
+8 PRMT, 6 MOV, 6 IMAD, 4 F2F, 4 HMUL2, 2 LDS.U16, 2 LDS.U8, 2 SHF, 1 IADD3, 1 ISETP.
+Most of that is the two per-byte decoders: `w4_e4m3_f16` for the scale (~13 ALU ops a
+row, two rows a group) and `w4_byte_f16x2` for the code byte (PRMT + shift/mask chain,
+four bytes a group). Both are pure functions of a byte -- 256 possible inputs each --
+
+What 8.81 changes (own code; technique credit: vLLM Marlin
+`marlin_utils_fp4.py:10-100` / basalt `nvfp4_grouped_mma.cuh:177-187` for the
+permuted/LUT-style decompress keeping the inner loop to a table read per value):
+* two 256-entry shared tables, **1 KB each**, initialized once per block by the 128
+  threads (2 entries a thread, then one `__syncthreads`):
+  `s_tab[256]` = f16x2 broadcast of `w4_e4m3_f16(b)`, `c_tab[256]` =
+  `w4_byte_f16x2(b)`. Both bit-identical to the arithmetic decoders for all 256 bytes
+  (`nvrtc_check.py` CPU verifier: e2m1 256/256, e4m3 255/255);
+* group loop: `w4_sc_f16x2((unsigned char) scb)` -> `s_tab[scb]`,
+  `w4_byte_f16x2(pair & 0xffu)` -> `c_tab[pair & 0xffu]` (and `>> 8`); the mma order,
+  the activation path, the staging ring, the split-K epilogue and the weight values
+  are untouched (same f16x2 values -> parity carries over from 8.80);
+* ptxas sm_120: **192 regs** (8.80: 188), 0 spills, 0 stack, **38,916 B** smem
+  (36,864 + 2,048) -> 2 blocks/SM still (2 x 38,916 = 77,832 B <= sm_120's 100 KB
+  per-SM cap; 192 x 128 x 2 = 49,152 < 65,536 regs);
+* SASS: group body **82 -> 38 instructions** (53.7 % fewer: 6 LDS, 4 MOV, 4 F2F,
+  4 LEA, 4 HMUL2, 2 LDS.U16, 2 LDS.U8, 2 PRMT, 2 IMAD.SHL, 2 SHF, 2 LOP3, 2 IADD.64,
+  1 IADD3, 1 ISETP, 1 HMMA).
+
+Price (CPU-only: port 8011 serving -> no GPU run): the issue-bound share of the group
+loop drops from ~34 us to ~16 us at 4 schedulers/SM; if the loop is issue/stall bound
+the ffn gate moves from 64.54 us (1,158 GB/s) toward the 57.09 us full-minus-x ceiling
+(1.31 TB/s) and the 53.25 us staging-only floor (1.404 TB/s, the claim). Risk not
+visible CPU-side: the shared-memory lookups are random-indexed per lane -- bank
+conflicts could give back part of the instruction saving (the gate's rate arm is the
+arbiter). The small-row shapes and the split-K sweep are unchanged code and stay in
+the same gate.
+
+Evidence: `fourlane-s4-forward-evidence/decode-w4a16/probe_lut.py` + `probe_lut.log`
+(instrs/group before/after, smem/regs), `nvrtc_check.py` (ptxas + decode verifier).
+
+Gate (GPU window, `BLOOD_PACK` set):
+```
+cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+BLOOD_PACK=<pack> blood test zz_s8a_w4a16.blood --release --show-output
+```
+Expected: parity <= 0.05 / >= 3 of 4 argmax (8.80: 6.9e-5 / 5.5e-5); ffn gate from
+1,145.5 GB/s toward >= 1.4 TB/s. After it passes: `zz_s5_262k` (step), `zz_s3_gemv_k4m`,
+`zz_s7h_pipe`, `zz_s6_prefill_parity`, full suite, `blood build --release`.
+
+CPU gates (all green): NVRTC sm_120 rc=0 (kernel alone and combined shim source);
+ptxas 192 regs / 38,916 B smem / 0 spills / 0 stack; decode verifier 256/256 + 255/255;
+gcc `-fsyntax-only` of the shim; `blood check`; `blood build blood_inference.main
+--release` with `LIBRARY_PATH=/tmp`; `blood lint` clean; glimmer_math 7/7,
+glimmer_http 9/9, glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine 1/1,
+zz_s7b_tokens 4/4.  GPU NOT FREE (port 8011 serving, ~25.7 GB held) -> PR open, not
 merged, no tag.

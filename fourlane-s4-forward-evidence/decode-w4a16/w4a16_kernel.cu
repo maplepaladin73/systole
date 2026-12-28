@@ -83,6 +83,22 @@ __device__ __forceinline__ unsigned w4_sc_f16x2(unsigned char b) {
   return h | (h << 16);
 }
 
+// 8.81: the same mapping as a 256-entry shared table (f16x2 broadcast, 1 KB).
+// Initialized once per block by the 128 threads (2 entries each); the group loop
+// then does one LDS.U32 per row instead of ~13 ALU ops per scale decode. The
+// table is bit-identical to w4_e4m3_f16 for all 256 bytes.
+__device__ __forceinline__ unsigned w4_sc_table_entry(unsigned b) {
+  const unsigned h = w4_e4m3_f16((unsigned char) b) & 0xFFFFu;
+  return h | (h << 16);
+}
+
+// 8.81b: the code-byte -> f16x2 table (256 entries, 1 KB), bit-identical to
+// w4_byte_f16x2 over all 256 byte values: replaces the PRMT + shift/mask chain
+// in the group loop with one LDS.U32.
+__device__ __forceinline__ unsigned w4_byte_table_entry(unsigned b) {
+  return w4_byte_f16x2(b & 0xFFu);
+}
+
 // cp.async with a bounded source: 16 bytes codes (cg) or 8 bytes scales (ca); src=0
 // zero-fills (the PTX src-size argument), so a tail chunk needs no branch in the
 // consumer and no extra commit accounting.
@@ -157,6 +173,17 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
   // odd half-length at cols % 32 != 0 -- the pack's cols are multiples of 256).
   __shared__ __align__(16) unsigned char scode[W4_ST][W4_RS * W4_CB];
   __shared__ __align__(16) unsigned char sscale[W4_ST][W4_RS * W4_SC];
+  // 8.81: scale-byte -> f16x2 table (1 KB), bit-identical to w4_sc_f16x2.
+  __shared__ __align__(16) unsigned s_tab[256];
+  // 8.81b: code-byte -> f16x2 table (1 KB), bit-identical to w4_byte_f16x2.
+  __shared__ __align__(16) unsigned c_tab[256];
+  #pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    const unsigned idx = (unsigned) (tid + k * 128);
+    s_tab[idx] = w4_sc_table_entry(idx);
+    c_tab[idx] = w4_byte_table_entry(idx);
+  }
+  __syncthreads();
 
   // ---- staging: 128 threads copy 8192 B codes + 1024 B scales a stage ---------
   // codes: p = tid + 128*i over the block's 512 16-byte pieces, piece p row p>>3,
@@ -259,9 +286,9 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
       const unsigned short pair =
           *(const unsigned short *) (&scode[slot][r0 * W4_CB + g * 8 + 2 * t4]);
       const unsigned scb = sscale[slot][r0 * W4_SC + g];
-      const unsigned w0 = w4_byte_f16x2(pair & 0xffu);
-      const unsigned w1 = w4_byte_f16x2(pair >> 8);
-      const unsigned sc2 = w4_sc_f16x2((unsigned char) scb);
+      const unsigned w0 = c_tab[pair & 0xffu];
+      const unsigned w1 = c_tab[pair >> 8];
+      const unsigned sc2 = s_tab[scb];
       unsigned a0, a2;
       asm("mul.f16x2 %0, %1, %2;" : "=r"(a0) : "r"(w0), "r"(sc2));
       asm("mul.f16x2 %0, %1, %2;" : "=r"(a2) : "r"(w1), "r"(sc2));
@@ -269,9 +296,9 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
       const unsigned short pair1 =
           *(const unsigned short *) (&scode[slot][r1 * W4_CB + g * 8 + 2 * t4]);
       const unsigned scb1 = sscale[slot][r1 * W4_SC + g];
-      const unsigned u0 = w4_byte_f16x2(pair1 & 0xffu);
-      const unsigned u1 = w4_byte_f16x2(pair1 >> 8);
-      const unsigned sc2b = w4_sc_f16x2((unsigned char) scb1);
+      const unsigned u0 = c_tab[pair1 & 0xffu];
+      const unsigned u1 = c_tab[pair1 >> 8];
+      const unsigned sc2b = s_tab[scb1];
       unsigned a1, a3;
       asm("mul.f16x2 %0, %1, %2;" : "=r"(a1) : "r"(u0), "r"(sc2b));
       asm("mul.f16x2 %0, %1, %2;" : "=r"(a3) : "r"(u1), "r"(sc2b));

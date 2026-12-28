@@ -6407,6 +6407,22 @@ static const char * BI_W4A16_SRC =
     "  return h | (h << 16);\n"
     "}\n"
     "\n"
+    "// 8.81: the same mapping as a 256-entry shared table (f16x2 broadcast, 1 KB).\n"
+    "// Initialized once per block by the 128 threads (2 entries each); the group loop\n"
+    "// then does one LDS.U32 per row instead of ~13 ALU ops per scale decode. The\n"
+    "// table is bit-identical to w4_e4m3_f16 for all 256 bytes.\n"
+    "__device__ __forceinline__ unsigned w4_sc_table_entry(unsigned b) {\n"
+    "  const unsigned h = w4_e4m3_f16((unsigned char) b) & 0xFFFFu;\n"
+    "  return h | (h << 16);\n"
+    "}\n"
+    "\n"
+    "// 8.81b: the code-byte -> f16x2 table (256 entries, 1 KB), bit-identical to\n"
+    "// w4_byte_f16x2 over all 256 byte values: replaces the PRMT + shift/mask chain\n"
+    "// in the group loop with one LDS.U32.\n"
+    "__device__ __forceinline__ unsigned w4_byte_table_entry(unsigned b) {\n"
+    "  return w4_byte_f16x2(b & 0xFFu);\n"
+    "}\n"
+    "\n"
     "// cp.async with a bounded source: 16 bytes codes (cg) or 8 bytes scales (ca); src=0\n"
     "// zero-fills (the PTX src-size argument), so a tail chunk needs no branch in the\n"
     "// consumer and no extra commit accounting.\n"
@@ -6481,6 +6497,17 @@ static const char * BI_W4A16_SRC =
     "  // odd half-length at cols % 32 != 0 -- the pack's cols are multiples of 256).\n"
     "  __shared__ __align__(16) unsigned char scode[W4_ST][W4_RS * W4_CB];\n"
     "  __shared__ __align__(16) unsigned char sscale[W4_ST][W4_RS * W4_SC];\n"
+    "  // 8.81: scale-byte -> f16x2 table (1 KB), bit-identical to w4_sc_f16x2.\n"
+    "  __shared__ __align__(16) unsigned s_tab[256];\n"
+    "  // 8.81b: code-byte -> f16x2 table (1 KB), bit-identical to w4_byte_f16x2.\n"
+    "  __shared__ __align__(16) unsigned c_tab[256];\n"
+    "  #pragma unroll\n"
+    "  for (int k = 0; k < 2; ++k) {\n"
+    "    const unsigned idx = (unsigned) (tid + k * 128);\n"
+    "    s_tab[idx] = w4_sc_table_entry(idx);\n"
+    "    c_tab[idx] = w4_byte_table_entry(idx);\n"
+    "  }\n"
+    "  __syncthreads();\n"
     "\n"
     "  // ---- staging: 128 threads copy 8192 B codes + 1024 B scales a stage ---------\n"
     "  // codes: p = tid + 128*i over the block's 512 16-byte pieces, piece p row p>>3,\n"
@@ -6583,9 +6610,9 @@ static const char * BI_W4A16_SRC =
     "      const unsigned short pair =\n"
     "          *(const unsigned short *) (&scode[slot][r0 * W4_CB + g * 8 + 2 * t4]);\n"
     "      const unsigned scb = sscale[slot][r0 * W4_SC + g];\n"
-    "      const unsigned w0 = w4_byte_f16x2(pair & 0xffu);\n"
-    "      const unsigned w1 = w4_byte_f16x2(pair >> 8);\n"
-    "      const unsigned sc2 = w4_sc_f16x2((unsigned char) scb);\n"
+    "      const unsigned w0 = c_tab[pair & 0xffu];\n"
+    "      const unsigned w1 = c_tab[pair >> 8];\n"
+    "      const unsigned sc2 = s_tab[scb];\n"
     "      unsigned a0, a2;\n"
     "      asm(\"mul.f16x2 %0, %1, %2;\" : \"=r\"(a0) : \"r\"(w0), \"r\"(sc2));\n"
     "      asm(\"mul.f16x2 %0, %1, %2;\" : \"=r\"(a2) : \"r\"(w1), \"r\"(sc2));\n"
@@ -6593,9 +6620,9 @@ static const char * BI_W4A16_SRC =
     "      const unsigned short pair1 =\n"
     "          *(const unsigned short *) (&scode[slot][r1 * W4_CB + g * 8 + 2 * t4]);\n"
     "      const unsigned scb1 = sscale[slot][r1 * W4_SC + g];\n"
-    "      const unsigned u0 = w4_byte_f16x2(pair1 & 0xffu);\n"
-    "      const unsigned u1 = w4_byte_f16x2(pair1 >> 8);\n"
-    "      const unsigned sc2b = w4_sc_f16x2((unsigned char) scb1);\n"
+    "      const unsigned u0 = c_tab[pair1 & 0xffu];\n"
+    "      const unsigned u1 = c_tab[pair1 >> 8];\n"
+    "      const unsigned sc2b = s_tab[scb1];\n"
     "      unsigned a1, a3;\n"
     "      asm(\"mul.f16x2 %0, %1, %2;\" : \"=r\"(a1) : \"r\"(u0), \"r\"(sc2b));\n"
     "      asm(\"mul.f16x2 %0, %1, %2;\" : \"=r\"(a3) : \"r\"(u1), \"r\"(sc2b));\n"
@@ -9936,10 +9963,10 @@ int32_t bi_gemm_nvfp4_w4a16(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int6
     void * args[] = {&codes_addr, &scales_addr,
                      &xa0, &xa1, &xa2, &xa3,
                      &ya0, &ya1, &ya2, &ya3,
-                     &i_rows, &i_cols, &ts,
-                     &i_ks, &partial_addr, &tickets_addr};
+                     &i_rows, &i_cols, &ts};
+    void * extra[] = {&i_ks, &partial_addr, &tickets_addr};
     unsigned blocks = (unsigned) (tiles * ks);
-    int rc = launch(g_kernel_gemm_w4a16, blocks, 1, 1, 128, 1, 1, 0, (void *) stream(), args, 0);
+    int rc = launch(g_kernel_gemm_w4a16, blocks, 1, 1, 128, 1, 1, 0, (void *) stream(), args, extra);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }
