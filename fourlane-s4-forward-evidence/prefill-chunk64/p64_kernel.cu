@@ -178,18 +178,25 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_p64(
           if (kb + 7 < cols) b.w = xp[kb + 7];
         }
         uint4 pack;
-        pack.x = (unsigned) __half_as_ushort(__float2half_rn(a.x)) |
-                 (((unsigned) __half_as_ushort(__float2half_rn(a.y))) << 16);
-        pack.y = (unsigned) __half_as_ushort(__float2half_rn(a.z)) |
-                 (((unsigned) __half_as_ushort(__float2half_rn(a.w))) << 16);
-        pack.z = (unsigned) __half_as_ushort(__float2half_rn(b.x)) |
-                 (((unsigned) __half_as_ushort(__float2half_rn(b.y))) << 16);
-        pack.w = (unsigned) __half_as_ushort(__float2half_rn(b.z)) |
-                 (((unsigned) __half_as_ushort(__float2half_rn(b.w))) << 16);
+        // raw PTX cvt (the shim's NVRTC TU is headerless: no cuda_fp16.h intrinsics)
+        unsigned short ha, hb, hc, hd, he, hf, hg, hh;
+        asm("cvt.rn.f16.f32 %0, %2;\ncvt.rn.f16.f32 %1, %3;" : "=h"(ha), "=h"(hb) : "f"(a.x), "f"(a.y));
+        asm("cvt.rn.f16.f32 %0, %2;\ncvt.rn.f16.f32 %1, %3;" : "=h"(hc), "=h"(hd) : "f"(a.z), "f"(a.w));
+        asm("cvt.rn.f16.f32 %0, %2;\ncvt.rn.f16.f32 %1, %3;" : "=h"(he), "=h"(hf) : "f"(b.x), "f"(b.y));
+        asm("cvt.rn.f16.f32 %0, %2;\ncvt.rn.f16.f32 %1, %3;" : "=h"(hg), "=h"(hh) : "f"(b.z), "f"(b.w));
+        pack.x = ((unsigned) ha) | (((unsigned) hb) << 16);
+        pack.y = ((unsigned) hc) | (((unsigned) hd) << 16);
+        pack.z = ((unsigned) he) | (((unsigned) hf) << 16);
+        pack.w = ((unsigned) hg) | (((unsigned) hh) << 16);
         *(uint4 *) &sxf[parity][t][col * P64_CH + xoff] = pack;
       }
     }
   };
+
+  // chunk 0 activation tile: the ring prologue staged only the weights, so the
+  // parity-0 f16 tile the first chunk computes on is converted here (the
+  // top-of-chunk syncthreads orders it before the first compute).
+  p64_putx(0, 0);
 
   float d[P64_NT][4];
   #pragma unroll
