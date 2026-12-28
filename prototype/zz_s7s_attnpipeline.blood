@@ -114,33 +114,65 @@ test "s7s the staging ring answers the shipped kernel bit-for-bit" {
         let sc = c.lanes[0u64].scratch
         let npos0 = S7S_CAP - 8u64
         let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
-        // the shipped kernel's answer for the same span, into a copy of the scratch output
+        let n = 32u64 * 128u64
+        // one output buffer per position: kv_attn_combine launches nbatch blocks and the batch
+        // shares one output only if the caller aliases it, which races the eight folds
+        let mo: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let mm: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        // eight different queries so the eight positions' outputs are distinguishable
+        let mq: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for j in 0..8u64 {
+            let qb = cuda.Gpu.alloc(n * 4u64)?
+            let qp = blood_inference.pattern(n, 11u64 + j * 29u64)
+            cuda.Gpu.upload(qb, qp.view_of())?
+            mq.push(qb)
+            mo.push(cuda.Gpu.alloc(n * 4u64)?)
+            mm.push(cuda.Gpu.alloc(n * 4u64)?)
+        }
+        // the shipped kernel's answer for the same span
         cuda.Gpu.kv_attn_batch_m(l.cells, l.scales,
-            sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.part8,
-            sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out,
+            mq[0u64], mq[1u64], mq[2u64], mq[3u64],
+            mq[4u64], mq[5u64], mq[6u64], mq[7u64], sc.part8,
+            mo[0u64], mo[1u64], mo[2u64], mo[3u64],
+            mo[4u64], mo[5u64], mo[6u64], mo[7u64],
             npos0, 8u64, l.cap, 170u64, false)?
         cuda.Gpu.sync()?
-        let ref = blood_inference.zeros(32u64 * 128u64)
-        cuda.Gpu.download(sc.out, mut ref.view_of_mut())?
+        let ref: Vec<f32> = Vec.with_capacity(8u64 * n)
+        for j in 0..8u64 {
+            let tmp = blood_inference.zeros(n)
+            cuda.Gpu.download(mo[j], mut tmp.view_of_mut())?
+            for i in 0..n {
+                ref.push(tmp[i])
+            }
+        }
         let depths: [u64; 3] = [2u64, 4u64, 8u64]
         for di in 0..3u64 {
             let d = depths[di]
             cuda.Gpu.kv_attn_batch_mp(d, l.cells, l.scales,
-                sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.part8,
-                sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out,
+                mq[0u64], mq[1u64], mq[2u64], mq[3u64],
+                mq[4u64], mq[5u64], mq[6u64], mq[7u64], sc.part8,
+                mm[0u64], mm[1u64], mm[2u64], mm[3u64],
+                mm[4u64], mm[5u64], mm[6u64], mm[7u64],
                 npos0, 8u64, l.cap, 170u64, false, none, none)?
             cuda.Gpu.sync()?
-            let got = blood_inference.zeros(32u64 * 128u64)
-            cuda.Gpu.download(sc.out, mut got.view_of_mut())?
             let most: f32 = 0.0f32
-            for i in 0..ref.len() {
-                let dd = (ref[i] - got[i]).abs()
-                if dd > most {
-                    most = dd
+            for j in 0..8u64 {
+                let got = blood_inference.zeros(n)
+                cuda.Gpu.download(mm[j], mut got.view_of_mut())?
+                for i in 0..n {
+                    let dd = (ref[j * n + i] - got[i]).abs()
+                    if dd > most {
+                        most = dd
+                    }
                 }
             }
             std.sys.Stdio.write_out("  depth ${d}: worst |d| vs shipped = ${most}\n")?
             assert most == 0.0f32
+        }
+        for j in 0..8u64 {
+            cuda.Gpu.release(mo[j])?
+            cuda.Gpu.release(mm[j])?
+            cuda.Gpu.release(mq[j])?
         }
 
         // Wrapped-ring snapshot path: a 32-slot window ring with the 8.72 snapshot, at a start
@@ -166,35 +198,57 @@ test "s7s the staging ring answers the shipped kernel bit-for-bit" {
         kv_put_dev8(one, 0u64, 0u64, 29u64,
             kvs[0u64], kvs[1u64], kvs[2u64], kvs[3u64],
             kvs[4u64], kvs[5u64], kvs[6u64], kvs[7u64])?
+        // eight distinct outputs (the eight positions of this batch differ once the window
+        // masks bind, so one shared output buffer would race the eight combine blocks)
+        let wo: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let wm: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for _j in 0..8u64 {
+            wo.push(cuda.Gpu.alloc(n * 4u64)?)
+            wm.push(cuda.Gpu.alloc(n * 4u64)?)
+        }
         cuda.Gpu.kv_attn_batch_m_wrap(wl.cells, wl.scales,
             wsc.q, wsc.q, wsc.q, wsc.q, wsc.q, wsc.q, wsc.q, wsc.q, wsc.part8,
-            wsc.out, wsc.out, wsc.out, wsc.out, wsc.out, wsc.out, wsc.out, wsc.out,
+            wo[0u64], wo[1u64], wo[2u64], wo[3u64],
+            wo[4u64], wo[5u64], wo[6u64], wo[7u64],
             30u64, 8u64, wl.cap, 64u64, wl.windowed, wsc.snap_cells, wsc.snap_scales)?
         cuda.Gpu.sync()?
-        let wref = blood_inference.zeros(32u64 * 128u64)
-        cuda.Gpu.download(wsc.out, mut wref.view_of_mut())?
+        let wref: Vec<f32> = Vec.with_capacity(8u64 * n)
+        for j in 0..8u64 {
+            let tmp = blood_inference.zeros(n)
+            cuda.Gpu.download(wo[j], mut tmp.view_of_mut())?
+            for i in 0..n {
+                wref.push(tmp[i])
+            }
+        }
         for di in 0..3u64 {
             let d = depths[di]
             cuda.Gpu.kv_attn_batch_mp(d, wl.cells, wl.scales,
                 wsc.q, wsc.q, wsc.q, wsc.q, wsc.q, wsc.q, wsc.q, wsc.q, wsc.part8,
-                wsc.out, wsc.out, wsc.out, wsc.out, wsc.out, wsc.out, wsc.out, wsc.out,
+                wm[0u64], wm[1u64], wm[2u64], wm[3u64],
+                wm[4u64], wm[5u64], wm[6u64], wm[7u64],
                 30u64, 8u64, wl.cap, 64u64, wl.windowed, wsc.snap_cells, wsc.snap_scales)?
             cuda.Gpu.sync()?
-            let wgot = blood_inference.zeros(32u64 * 128u64)
-            cuda.Gpu.download(wsc.out, mut wgot.view_of_mut())?
             let most: f32 = 0.0f32
-            for i in 0..wref.len() {
-                let dd = (wref[i] - wgot[i]).abs()
-                if dd > most {
-                    most = dd
+            for j in 0..8u64 {
+                let wgot = blood_inference.zeros(n)
+                cuda.Gpu.download(wm[j], mut wgot.view_of_mut())?
+                for i in 0..n {
+                    let dd = (wref[j * n + i] - wgot[i]).abs()
+                    if dd > most {
+                        most = dd
+                    }
                 }
             }
             std.sys.Stdio.write_out("  wrap depth ${d}: worst |d| vs shipped = ${most}\n")?
             assert most == 0.0f32
         }
+        for j in 0..8u64 {
+            cuda.Gpu.release(wo[j])?
+            cuda.Gpu.release(wm[j])?
+        }
 
         // Tail tile: a span that is not a multiple of 16 (10 positions over 1 group) exercises the
-        // clamp branch and an ntiles (1) smaller than DEPTH (8) -- the empty-commit prologue.
+        // clamp branch and an ntiles (1) smaller than DEPTH (8) -- the wait_group 0 tail arm.
         let tw = kv_new_ranged_split(1u64, 64u64, 32u64, 64u64, 64u64, 1u64, 4u64)?
         for p in 0..40u64 {
             kv_write(tw, 0u64, 3u64, p, kw.view_of(), vw.view_of())?

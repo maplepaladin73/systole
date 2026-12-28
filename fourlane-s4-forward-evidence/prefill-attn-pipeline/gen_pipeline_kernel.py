@@ -18,7 +18,9 @@ This generator emits DEPTH-stage cp.async ring twins of the SAME walk:
   * prologue: issue up to DEPTH tiles with cp.async.cg 16 B for the cells and
     cp.async.ca 4 B for the two scales, one commit_group a tile (empty groups when
     fewer tiles exist, so the group count is always DEPTH);
-  * the walk: wait_group(DEPTH-1) + one __syncthreads() makes tile t's stage visible,
+  * the walk: wait_group(DEPTH-1) (or wait_group 0 once fewer than DEPTH tiles are still
+    ahead, so the wait never leans on the empty tail commits) + one __syncthreads() makes
+    tile t's stage visible,
     computes on stage t % DEPTH (identical arithmetic, casts and order), then after
     the end-of-tile __syncthreads() issues tile t+DEPTH into the freed stage and
     commits.  Same two barriers a tile; same arithmetic; so every partial is
@@ -162,7 +164,14 @@ def make_ring_body(body):
         '  for (long long ti = 0; ti < ntiles; ++ti) {',
         '    const long long p0 = begin + ti * 16;',
         '    const int st = (int) (ti % DEPTH);',
-        '    asm volatile("cp.async.wait_group %0;" :: "n"(DEPTH - 1) : "memory");',
+        '    // 8.76: only wait DEPTH-1 when DEPTH real tiles are still ahead; an empty commit',
+        '    // (fewer tiles than DEPTH) cannot be relied on to hold the wait back, so the tail',
+        '    // waits for everything (there is nothing left to overlap there anyway).',
+        '    if (ti + DEPTH < ntiles) {',
+        '      asm volatile("cp.async.wait_group %0;" :: "n"(DEPTH - 1) : "memory");',
+        '    } else {',
+        '      asm volatile("cp.async.wait_group 0;" ::: "memory");',
+        '    }',
         '__syncthreads();',
         '    ktile = (signed char *) (mring + st * BI_MP_STAGE);',
         '    ksf = (float *) (mring + st * BI_MP_STAGE + 4096);',
@@ -231,12 +240,19 @@ def main():
     if not args.apply:
         print(frag)
         return
-    assert "BI_KV_MP_SRC" not in src
+    head = "static const char * BI_KV_MP_SRC =\n"
     anchor = "static const char * BI_KV_M4_SRC ="
-    i = src.index(anchor)
-    src = src[:i] + frag + src[i:]
+    if head in src:
+        # replace the existing block (idempotent re-generation)
+        i = src.index(head)
+        j = src.index(anchor, i)
+        src = src[:i] + frag + src[j:]
+        print("replaced BI_KV_MP_SRC in shim.c")
+    else:
+        i = src.index(anchor)
+        src = src[:i] + frag + src[i:]
+        print("spliced BI_KV_MP_SRC before BI_KV_M4_SRC")
     open(SHIM, "w").write(src)
-    print("spliced BI_KV_MP_SRC before BI_KV_M4_SRC")
 
 
 if __name__ == "__main__":
