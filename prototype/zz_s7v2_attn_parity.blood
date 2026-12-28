@@ -1,5 +1,5 @@
-/// H32 parity on a live cache: every cell holds its own pattern, so all 64 queries read real
-/// data (the s7v gate writes one cell at the very end of a 262k cache and calls with npos one
+/// H32 parity on a live cache (v5: cp.async raw-tile staging, 26,368 B shared, 3 blocks/SM):
+/// every cell holds its own pattern, so all 64 queries read real data (the s7v gate writes one cell at the very end of a 262k cache and calls with npos one
 /// short of it, so its outputs are all zero and its parity is vacuous -- that gate now also uses
 /// npos + 1). Covers the linear (global-layer) read; the wrapped windowed ring is exercised
 /// end to end by the prefill chunk gate.

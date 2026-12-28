@@ -1,13 +1,20 @@
-/// The 32-cell prefill attention kernel (P1b, H32 v3): kv_attn_batch_h32 serves 64 query
-/// positions in ONE call, cells streamed in tiles of 32; K/V codes dequantised once a tile
-/// block-cooperatively into shared f16 (k16 [32][18 u32 words] padded, v16t [128][34 halves]
-/// padded) and the Q split hi/lo pair kept in 64 registers, 11,264 B dynamic shared ->
-/// 3 blocks/SM = 12 warps/SM (128 threads x 168 regs); v3 also skips the online-softmax
-/// rescale exactly when the tile max does not raise a row's anchor and uses ex2.approx.ftz.
+/// The 32-cell prefill attention kernel (P1b, H32 v5): kv_attn_batch_h32 serves 64 query
+/// positions in ONE call, cells streamed in tiles of 32; K/V int8 codes are staged RAW into
+/// shared by cp.async (32 cells x 256 B K|V, 16-byte pieces XOR-swizzled by the row) and
+/// dequantised block-cooperatively into shared f16 (k16 [32][68 u32 words] padded, v16t
+/// [128][34 halves] padded); Q and P are single f16 in registers (the v4 H16 inner body,
+/// 64 HMMA a tile).  26,368 B dynamic shared -> 3 blocks/SM = 12 warps/SM (128 threads x
+/// 168 regs); rescale skip on the anchor, ex2.approx.ftz.
+/// (8.88 fix: the k16 row stride is 68 u32 words -- an 18-word row holds only 64 of K's 128
+/// dims and the staging threads wrote across the next cells' rows.)
 ///
 /// Parity: the staged f16 codes are the shipped unscaled int8 -> f16 values and the K scale
 /// (score) / V scale (P) are applied where the shipped body applies them, so the folded
 /// output against 8 calls of the shipped kernel should be identical (gate bound 0.05).
+/// v5 stages the tile with cp.async into the raw swizzled buffer and dequantises into
+/// k16/v16t with double-buffered scales; the staged f16 values are bit-identical to v4's
+/// (verified CPU-side), so the parity bound is unchanged.  Note: this file's parity arm is
+/// weak (one cell); zz_s7v2_attn_parity.blood is the live-cache parity gate.
 /// The rate arm takes the median of 3 h32 calls vs 3 x 8 shipped calls at 262136 / 170
 /// groups; the SSE-chunk-64 arithmetic needs h32 <= 8 shipped * 0.5.
 namespace glimmer
