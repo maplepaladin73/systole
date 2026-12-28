@@ -4290,6 +4290,75 @@ for 9 tokens = 111 tok/s; skipping it when no lane decodes gives 185 tok/s (1.7-
 Evidence: `fourlane-s4-forward-evidence/prefill-chunk64/README.md` (probe.py, probe.log,
 p64_kernel.cu, gen_p64.py). Study: `STUDY.md` 2026-12-28 05:20 entry.
 
+
+### 8.85 P1b: the 64-position prefill attention kernel `kv_attn_partial_p64` built (CPU-only)
+
+The slice (STUDY 2026-12-28 05:55): the shipped full-span prefill attention
+(`kv_attn_partial_mp4`, the default depth) serves 8 query rows a call (8 warps, warp w =
+position w x 16 heads of one kv head), 698 us a call at 262136 positions / 170 groups. At
+chunk 64 a full-span layer needs 8 calls (8 x 8 positions) = 5.58 ms, and 17 full-span
+layers = 94.9 ms of a chunk-64, twice the 64-token weight pass. The chunk-64 gate >= 600
+tok/s is unreachable without serving all 64 positions in one KV walk.
+
+**Built this iteration (CPU-only; port 8011 serving, 25.7 GB of the 5090 in use).**
+`fourlane-s4-forward-evidence/prefill-attn64/attn_p64_kernel.cu` =
+`kv_attn_partial_p64` + `kv_attn_combine_p64`. One block serves a 4-position x 16-head
+query tile of one kv head (warp w = position tile*4+w, rows 16w..16w+15), so Q in shared
+is 64 rows x 128 dims x 2 halves x 2 B = 32,768 B (half the shipped 65,536 B), plus the
+shipped DEPTH-4 cp.async ring of 16-cell tiles (4 x 4,224 B) = 49,664 B dynamic shared ->
+2 blocks/SM on sm_120's 100 KB cap, 8 warps/SM, 128 threads, 128 regs, 0 spills (ptxas
+sm_120); grid (2 kv heads x 16 query tiles, groups) = 32 x groups blocks a layer call
+(5,440 at 170 groups), one call a layer instead of 8. The arithmetic is the shipped
+`kv_attn_mp_body<DEPTH>`'s own in its own order (split-f16 Q, 8 k-chunks of 16 dims, two
+n-tiles of 8 cells, cell-scale multiply, `__expf` online softmax with quad shuffles,
+split-f16 P.V), the shipped raw partials [position][head][group][130] folded by a
+contiguous-output combine (nbatch up to 64), and the 8.72 wrapped-ring snapshot + my_lo
+masks extended to the 64-position batch (`end_max = npos + 63`, `pb = tile*4 + warp`).
+Spliced by `gen_attn_p64.py` (`cuda.Gpu.kv_attn_batch_p64(cells, scales, q, o, part, npos,
+nbatch, cap, groups, windowed, snap_cells, snap_scales)`; q/o contiguous [nbatch][32][128]
+f32, part [nbatch][32][groups][130] f32). NOT wired into `forward_prefill`: the 64-position
+loop (`PREFILL_K` 8 -> 64, 64 `Res`, part8 8x = 181 MB at 170 groups) stays the next
+iteration's work, and the shipped 8-position path is unchanged.
+
+Also fixed in this iteration: the open PR #29 p64 kernel used CUDA half intrinsics
+(`__half_as_ushort`/`__float2half_rn`) with no `cuda_fp16.h` and no include path in the
+shim's headerless NVRTC TU -- the TU would have failed to load. Replaced by the raw PTX
+`cvt.rn.f16.f32` the rest of the shim uses; the full 13-part shim TU now compiles under
+NVRTC for sm_120 (0 errors).
+
+New GPU gate `prototype/zz_s7u_attn_p64.blood` (written before the window):
+* parity: `kv_attn_batch_p64` over 64 distinct queries against 8 calls of the shipped
+  `kv_attn_batch_m` (8 positions each) at 262136 / 170 groups, folded-output worst |d| <=
+  0.05 (the kernel runs the shipped body's arithmetic in its order);
+* rate: median of 3 p64 calls vs 3 x 8 shipped calls; gate p64 <= 8 shipped x 0.5
+  (the chunk-64 arithmetic needs the 94.9 ms attention slice halved);
+* the 8.72 wrapped-ring snapshot arm at 64 positions is the follow-up arm the chunk-64
+  wiring needs (not in this gate: it depends on the 64-position kv_put/snap path).
+
+Gate (GPU window, `BLOOD_PACK` set):
+```
+cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+BLOOD_PACK=<pack> blood test zz_s7u_attn_p64.blood --release --show-output
+```
+CPU gates this iteration: `blood check` ok; `blood build blood_inference.main --release`
+ok; gcc -fsyntax-only on the shim ok; NVRTC full shim TU sm_120 0 errors; glimmer_math
+7/7, glimmer_http 9/9, glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine 1/1,
+zz_s7b_tokens 4/4.
+
+**The remaining chunk-64 catch, priced.** p64 reads the span once a layer instead of 8x
+and doubles blocks/SM in smem terms, but a 128-thread block at 2 blocks/SM is the same
+8 warps/SM as today's 256-thread block at 1 block/SM -- the 128-position (or 16-head-row
+wider Q precision trade) geometry is what puts 16 warps/SM in flight; the 8.76c census
+(791 SASS/warp/tile, 0.56 us issue floor vs 4.26 us measured = 13 % issue efficiency)
+says the wall is warps in flight, not bytes. So `zz_s7u`'s rate arm tests the actual
+instruction count of the ported call; if it comes in at ~1x the shipped 8-call total the
+next lever is the STUDY 05:55 list: K/V dequantised to f16 once per tile in shared, 32-cell
+tiles, then occupancy.
+
+Evidence: `fourlane-s4-forward-evidence/prefill-attn64/README.md` (probe_attn64.py,
+probe.log, attn_p64_kernel.cu, gen_attn_p64.py, nvrtc_check.py, nvrtc_shim_check.py).
+Study: `STUDY.md` 2026-12-28 06:10 entry.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
@@ -4354,6 +4423,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | the W4A16 decode kernel wired into the four-lane decode path (`dev_matvec_into4` -> `gemm_nvfp4_w4a16`, auto split-K per shape), the split-K ticket zeroing as a stream `cudaMemsetAsync` so the decode-graph capture stays legal (§8.83) | kernel credit as §8.78-8.82 (basalt `window_gemm.cuh`, vLLM Marlin, CUTLASS 79, llama.cpp `mmvq.cu`); the stream-memset-vs-pageable-memcpy capture constraint is the CUDA stream-capture rule, not borrowed code |
 
 | the wide-chunk prefill weight kernel (NT token tiles: one decoded weight fragment feeding NT 8-column mma tiles, 64-row blocks, 128 threads, 3-stage cp.async ring, grid over row tiles x token tiles) for prefill chunk 8 -> 64 (§8.84, `gemm_nvfp4_p64`) | basalt `src/kernels/cuda/window_gemm_nvfp4.cu` (MIT) for the per-warp token-column base and NT-wide accumulator shape and `window_gemm.cuh` (MIT) for the wider-tile register budget and kHoldB rules; CUTLASS `examples/79_blackwell_geforce_gemm` (BSD-3) for the sm_120 block-scaled GEMM geometry; the token-column = mma n-axis mapping and the 8-token-per-mma-tile layout (replacing the shipped decode kernel's 4-live/4-pad columns) are ours |
+| the 64-position prefill attention kernel: one call serves 64 query rows (16 4-position x 16-head tiles a kv head, 128-thread blocks, 32,768 B Q + 4x 4,224 B ring -> 2 blocks/SM), reusing the shipped split-f16 mma body's arithmetic and partial layout with a contiguous 64-position combine (§8.85, `kv_attn_batch_p64`) | basalt `gqa_prompt_f16.cuh` / `gqa_prompt_i8.cuh` (MIT) prompt geometry for the 16-head query tile; the warp-per-position mapping, the ring port and the 64-position combine are ours |
 | the chunk-64 attention scaling check: `kv_attn_partial_m` serves 8 query rows a call, so chunk 64 would issue 8x the full-span calls at 698 us each (94.9 ms, 2x the 64-token weight pass) unless the prompt attention also takes a 96-row query tile (6 positions x 16 heads, PROWS-the-basalt-way) (§8.84) | basalt `gqa_prompt_f16.cuh` (MIT) `PNW=6, PROWS=96, PBN=32`, GQA group-16 head packing; the pricing against this engine's measured 698 us call is ours |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
