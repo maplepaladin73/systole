@@ -19,6 +19,14 @@
 /// 8.79 moves the whole chunk's activations into registers at the chunk top (float2 loads,
 /// double-buffered) -- re-run this gate: parity <= 0.05 / >= 3 of 4 argmax, rate >= 1.4 TB/s.
 ///
+/// 8.80 ran this gate: parity ks=1 6.9e-5 / ks=3 5.5e-5 (4/4 argmax), five layer shapes
+/// 929.6 / 910.2 / 1145.5 / 1147.1 / 1123.4 GB/s (>= k4t everywhere; five-shape total
+/// 248.9 us vs k4t's 273.5 us) -- the 1.4 TB/s ffn-gate claim still fails (82 % of it).
+/// 8.81 replaces both per-group decoders with 256-entry shared lookups (scale byte ->
+/// f16x2 and code byte -> f16x2, bit-identical): group body 82 -> 38 instructions
+/// (53.7 % fewer), smem 36,864 -> 38,916 B (2 blocks/SM preserved), 192 regs, 0 spills.
+/// Re-run this gate: parity <= 0.05 / >= 3 of 4 argmax, ffn gate >= 1.4 TB/s.
+///
 /// Two arms:
 ///   1. parity: the product against the f16-mma reference `gemm_nvfp4_k4t` on a real-width
 ///      rectangle (48 x 6656), worst |d| <= 0.05 and 4/4 lanes agree on the argmax. Not
