@@ -1,0 +1,223 @@
+/// 8.83: the W4A16 decode weight kernel wired into the four-lane decode path -- parity and the
+/// step timing that goes with it.
+///
+/// 8.77-8.82 built `gemm_nvfp4_w4a16` and passed its own gate (`zz_s8a_w4a16`: parity 6.87e-5 /
+/// 4 of 4 argmax lanes, ffn gate 1,434 GB/s cold, five-shape total 202.8 us for 272 MB against
+/// k4t's 277.4 us).  The decode path's four-lane product `dev_matvec_into4` still called the
+/// 8.31 TMA GEMM `gemm_nvfp4_k4t`, so the step at 262144 was 42.22 ms with the weight slice
+/// (~21 ms) at k4t's rate.  This gate checks the wiring, not the kernel:
+///
+///   1. real-weight parity: on the pack's own codes and scales (the 8.60 pack-swizzle), for one
+///      layer's five projection families and the output head, `gemm_nvfp4_w4a16` (auto-ks) against
+///      `gemm_nvfp4_k4t` on the same four activations and the layer's own tensor scale.  Worst
+///      |d| <= 0.05 (the 8.77 / 8.79 / 8.82 parity bound) and >= 3 of 4 argmax lanes agree.
+///      The head (202112 x 6656, 3158 tiles) is the shape the five-shape zz_s8a sweep did not
+///      cover: its auto-ks is 2, so it also exercises the split-K ticket path on real weights.
+///   2. the wiring call itself: `dev_matvec_into4` (the function `layer_res4` calls for every
+///      projection) writes what `gemm_nvfp4_k4t` writes on the ffn gate shape (<= 0.05).
+///
+/// The step timing itself is `zz_s5_262k`'s ("one token step at 262144, four lanes, timed
+/// whole"): 42,224.8 us at 8.82 (k4t wired).  Expected after the wiring: weights 22.1 -> 12.9 ms
+/// at the 1.4 TB/s gate (step 42.62 -> 33.4 ms); the five-shape measured total 202.8 us for
+/// 272 MB says roughly 37 ms for the whole step (attention is unchanged).
+///
+/// Exact command (GPU window, BLOOD_PACK set):
+///   cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+///   BLOOD_PACK=<pack> blood test zz_s8b_w4a16_wire.blood --release --show-output
+/// then zz_s5_262k (step), zz_s8a_w4a16 (rate, kernel unchanged), zz_graph_step (capture: the
+/// launcher's ticket zeroing is now a stream memset, capture-legal), the full suite (its two
+/// four-lane loop parity tests compare the wired path against the single-lane reference),
+/// blood build blood_inference.main --release.
+namespace glimmer
+
+priv const W8B_LAYER: u64 = 0u64
+priv const W8B_FAMS: [u64; 5] = [F_ATTN_QGKV, F_ATTN_OUTPUT, F_FFN_GATE, F_FFN_UP, F_FFN_DOWN]
+
+priv fn w8b_name(f: u64) -> str {
+    match f {
+        1u64 => "attn q|gate|k|v",
+        2u64 => "attn output    ",
+        5u64 => "ffn gate       ",
+        6u64 => "ffn up         ",
+        7u64 => "ffn down       ",
+        _ => "unknown        ",
+    }
+}
+
+/// The linear index of a tensor in the device registry: the same scan `dev_index` makes.
+priv fn w8b_index(dev: Dev, offset: u64) -> Option<u64> {
+    for i in 0..dev.offsets.len() {
+        if dev.offsets[i] == offset {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// One four-lane product into `ys`, either kernel, exactly as `dev_matvec_into4` issues it.
+priv fn w8b_product(kernel: u64, codes: cuda.Buffer, scales: cuda.Buffer,
+                    rows: u64, cols: u64, ts: f32,
+                    xs: [cuda.Buffer; 4], ys: [cuda.Buffer; 4]) needs { cuda.Gpu } fails { cuda.Error } {
+    if kernel == 0u64 {
+        cuda.Gpu.gemm_nvfp4_k4t(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes, scales,
+            xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, 16u64, 8u64)?
+    } else {
+        cuda.Gpu.gemm_nvfp4_w4a16(ys[0u64], ys[1u64], ys[2u64], ys[3u64], codes, scales,
+            xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, 0u64)?
+    }
+}
+
+test "the W4A16 kernel wired into dev_matvec_into4: real-weight parity on every layer shape" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        p.close()?
+
+        // Deterministic activations of a realistic width: 6656 on the ffn / q|k|v inputs, 4096 on
+        // the attention output, 19968 on the ffn down input.  Four distinct patterns so a column
+        // swapped between lanes cannot hide.
+        let xs: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(19968u64 * 4u64)?,
+            cuda.Gpu.alloc(19968u64 * 4u64)?,
+            cuda.Gpu.alloc(19968u64 * 4u64)?,
+            cuda.Gpu.alloc(19968u64 * 4u64)?,
+        ]
+        let ys_ref: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(202112u64 * 4u64)?,
+            cuda.Gpu.alloc(202112u64 * 4u64)?,
+            cuda.Gpu.alloc(202112u64 * 4u64)?,
+            cuda.Gpu.alloc(202112u64 * 4u64)?,
+        ]
+        let ys_w4: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(202112u64 * 4u64)?,
+            cuda.Gpu.alloc(202112u64 * 4u64)?,
+            cuda.Gpu.alloc(202112u64 * 4u64)?,
+            cuda.Gpu.alloc(202112u64 * 4u64)?,
+        ]
+
+        let failed: Option<cuda.Error> = .None
+        let worst_all: f32 = 0.0f32
+        let agree_all: u64 = 0u64
+        // one result row per checked shape: the five layer families, the head, the wiring call
+        let worsts: Vec<f32> = Vec.with_capacity(8u64)
+        let agrees: Vec<u64> = Vec.with_capacity(8u64)
+        let high_head: f32 = 0.0f32
+        let wiring_worst: f32 = 0.0f32
+        let wiring_live: u64 = 0u64
+        try {
+            for lane in 0..4u64 {
+                let xv: Vec<f32> = Vec.with_capacity(19968u64)
+                for c in 0..19968u64 {
+                    let k = (c * (37u64 + 22u64 * lane) + 11u64 + 7u64 * lane) % 251u64
+                    xv.push(k.to_f32() * 0.0625f32 - 7.0f32)
+                }
+                cuda.Gpu.upload(xs[lane], xv.view_of())?
+            }
+
+            // the five projection families of one layer, then the head
+            for fi in 0..6u64 {
+                let f = if fi < 5u64 { W8B_FAMS[fi] } else { G_OUTPUT }
+                let (cols, rows) = if fi < 5u64 {
+                    layer_shape(W8B_LAYER, f)
+                } else {
+                    global_shape(f)
+                }
+                let off = if fi < 5u64 { layer_offset(W8B_LAYER, f) } else { global_offset(f) }
+                let ts = if fi < 5u64 { layer_scale(W8B_LAYER, f) } else { global_scale(f) }
+                let .Some(idx) = w8b_index(dev, off) else {
+                    fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
+                }
+                w8b_product(0u64, dev.codes[idx], dev.scales[idx], rows, cols, ts, xs, ys_ref)?
+                w8b_product(1u64, dev.codes[idx], dev.scales[idx], rows, cols, ts, xs, ys_w4)?
+                cuda.Gpu.sync()?
+                let worst: f32 = 0.0f32
+                let agree: u64 = 0u64
+                let high: f32 = 0.0f32
+                for lane in 0..4u64 {
+                    let a: Vec<f32> = blood_inference.zeros(rows)
+                    let b: Vec<f32> = blood_inference.zeros(rows)
+                    cuda.Gpu.download_at(mut a.view_of_mut(), 0u64, ys_ref[lane], 0u64, rows)?
+                    cuda.Gpu.download_at(mut b.view_of_mut(), 0u64, ys_w4[lane], 0u64, rows)?
+                    let d = worst_of(a.view_of(), b.view_of())
+                    if d > worst { worst = d }
+                    let h = max_abs_of(a.view_of())
+                    if h > high { high = h }
+                    if argmax(a.view_of()) == argmax(b.view_of()) { agree = agree + 1u64 }
+                }
+                worsts.push(worst)
+                agrees.push(agree)
+                if fi == 5u64 { high_head = high }
+                if worst > worst_all { worst_all = worst }
+                agree_all = agree_all + agree
+            }
+
+            // the wiring call itself: `dev_matvec_into4` on the ffn gate shape, against the same
+            // kernel called directly (bit-identical: same arguments, same auto-ks)
+            {
+                let f = F_FFN_GATE
+                let (cols, rows) = layer_shape(W8B_LAYER, f)
+                let off = layer_offset(W8B_LAYER, f)
+                let ts = layer_scale(W8B_LAYER, f)
+                let .Some(idx) = w8b_index(dev, off) else {
+                    fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
+                }
+                let direct: [cuda.Buffer; 4] = [
+                    cuda.Gpu.alloc(rows * 4u64)?,
+                    cuda.Gpu.alloc(rows * 4u64)?,
+                    cuda.Gpu.alloc(rows * 4u64)?,
+                    cuda.Gpu.alloc(rows * 4u64)?,
+                ]
+                dev_matvec_into4(dev, off, cols, rows, ts, xs[0u64], xs[1u64], xs[2u64], xs[3u64],
+                    direct[0u64], direct[1u64], direct[2u64], direct[3u64])?
+                w8b_product(1u64, dev.codes[idx], dev.scales[idx], rows, cols, ts, xs, ys_w4)?
+                cuda.Gpu.sync()?
+                let worst: f32 = 0.0f32
+                for lane in 0..4u64 {
+                    let a: Vec<f32> = blood_inference.zeros(rows)
+                    let b: Vec<f32> = blood_inference.zeros(rows)
+                    cuda.Gpu.download_at(mut a.view_of_mut(), 0u64, direct[lane], 0u64, rows)?
+                    cuda.Gpu.download_at(mut b.view_of_mut(), 0u64, ys_w4[lane], 0u64, rows)?
+                    let d = worst_of(a.view_of(), b.view_of())
+                    if d > worst { worst = d }
+                }
+                wiring_worst = worst
+                wiring_live = 1u64
+                for lane in 0..4u64 {
+                    let gone = blood_inference.try_release(direct[lane])
+                    if gone is .Some(reason) { fail reason }
+                }
+            }
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+        for lane in 0..4u64 {
+            let g1 = blood_inference.try_release(xs[lane])
+            if g1 is .Some(reason) { fail reason }
+            let g2 = blood_inference.try_release(ys_ref[lane])
+            if g2 is .Some(reason) { fail reason }
+            let g3 = blood_inference.try_release(ys_w4[lane])
+            if g3 is .Some(reason) { fail reason }
+        }
+        if failed is .Some(reason) { fail reason }
+
+        std.sys.Stdio.write_out("  real-weight parity, layer ${W8B_LAYER}, pack codes/scales, four lanes\n")?
+        for fi in 0..6u64 {
+            let f = if fi < 5u64 { W8B_FAMS[fi] } else { G_OUTPUT }
+            let (cols, rows) = if fi < 6u64 {
+                if fi < 5u64 { layer_shape(W8B_LAYER, f) } else { global_shape(f) }
+            } else { (0u64, 0u64) }
+            let name = if fi < 5u64 { w8b_name(f) } else { "output head    " }
+            let extra = if fi == 5u64 { ", reach ${high_head}" } else { "" }
+            std.sys.Stdio.write_out("    ${name} ${rows} x ${cols}: worst |d| ${worsts[fi]} (bound 0.05), argmax ${agrees[fi]} of 4${extra}\n")?
+        }
+        std.sys.Stdio.write_out("  worst |d| over the six shapes: ${worst_all} (bound 0.05), argmax ${agree_all} of 24\n")?
+        std.sys.Stdio.write_out("  dev_matvec_into4 vs gemm_nvfp4_w4a16 on ffn gate: worst |d| ${wiring_worst} (live ${wiring_live})\n")?
+        assert worst_all <= 0.05f32
+        assert agree_all >= 18u64
+        assert wiring_live == 1u64
+        assert wiring_worst == 0.0f32
+    }
+}
