@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CPU-side price of the tensor-core W4A16 decode weight kernel (8.77 / P0).
+"""CPU-side price of the tensor-core W4A16 decode weight kernel (8.77 / 8.78 / 8.79, P0).
 
 Slice: the decode weight read of the 4-lane step at 262144 -- 18.0 GB of NVFP4
 weights per step (68 layer calls + head), measured 22.1 ms of the 42.62 ms step
@@ -90,5 +90,27 @@ def main():
     print("  (k4t 71 us for 74.76 MB = 1.05 TB/s at its 1024-thread 2-stage TMA shape)")
 
 
+def eight79():
+    print()
+    print("8.79 (CPU-built, GPU gate pending): the activation path")
+    print("  8.78 GPU gate: 409 GB/s (Blood) / 323 GB/s (standalone) vs k4t 1053 GB/s; lead ablation:")
+    print("    staging only 53.25 us = 1.404 TB/s; full minus x 57.09 us = 1.31 TB/s;")
+    print("    full as committed 231 us = 323 GB/s; x L1-resident 75.8 us = 986 GB/s;")
+    print("    chunk-level x prefetch 86 us = 869 GB/s; x pre-packed f16x2 84 us = 890 GB/s")
+    print("  cause: the group loop read x as 4 scalar __ldg (4 B) per group, 4 instructions")
+    print("    before the HMMA -> every group paid DRAM latency (x 106 KB, cold after the")
+    print("    150 MB flush; 8 warps/SM under 2 blocks/SM by 36,864 B shared)")
+    print("  8.79: whole chunk x loaded at the chunk top as float2 (8 B, 32 loads a lane),")
+    print("    issued before the first cvt; next chunk prefetched into a second float2[16]x2")
+    print("    buffer while this one computes (2 chunk bodies per loop turn, ping-pong)")
+    print("  ptxas: 176 regs, 0 spills, 0 stack; smem 36,864 B -> 2 blocks/SM (8 warps);")
+    print("    176 regs x 32 x 4 warps = 22,528 of 65,536 -> not register limited")
+    print("  96 LDG.E.64.CONSTANT (32 a chunk x 3 chunk bodies), 48 HMMA, staging 40+10 LDGSTS")
+    print("  expected per the ablation: ~86 us ffn gate = 869 GB/s (2.7x today's 323), ~84 us")
+    print("    pre-packed = 890 GB/s; gate 1.4 TB/s remains the target (shipped k4t = 1.05)")
+    print("  parity: the weight decode and mma order are byte-identical to 8.78 (1.64e-4),")
+
+
 if __name__ == "__main__":
     main()
+    eight79()

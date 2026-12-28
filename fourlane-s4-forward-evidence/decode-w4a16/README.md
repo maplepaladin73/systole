@@ -33,6 +33,44 @@ BLOOD_PACK=<pack> blood test zz_s8a_w4a16.blood --release --show-output
 Expected: parity <= 0.05 (8.77: 1.64e-4), ffn gate >= 1.4 TB/s; then zz_s5_262k, zz_s3_gemv_k4m,
 zz_s7h_pipe, zz_s6_prefill_parity, full suite, `blood build --release`.
 
+## 8.79 — the activation path (CPU-only iteration)
+
+The 8.78 GPU gate (`zz_s8a_w4a16`) kept parity at **1.64e-4, 4/4 lanes** and moved the rate
+to **409 GB/s** (Blood gate) / **323 GB/s** (standalone) from 163 — still 3.4x below the
+1.4 TB/s claim. The lead's ablation of the committed 8.78 kernel on the ffn gate shape
+(19968 x 6656, cold 150 MB flush) isolated the rest:
+
+| ablation | time | rate |
+|---|---|---|
+| staging only (no compute) | 53.25 us | 1.404 TB/s (the cp.async ring meets the claim) |
+| full minus the x loads | 57.09 us | 1.31 TB/s |
+| full kernel as committed | 231 us | 323 GB/s |
+| x loads L1-resident | 75.8 us | 986 GB/s |
+| chunk-level x prefetch in registers | 86 us | 869 GB/s |
+| x pre-packed f16x2 | 84 us | 890 GB/s |
+
+* cause: the group loop read the lane's four activation floats as 4 scalar `__ldg`
+  (4 B, table-wide `LDG.E.CONSTANT`), four instructions before the mma that consumes them.
+  x is 106 KB (4 lanes x 6656 f32) and the 150 MB flush makes it cold, so every group paid
+  DRAM latency with only 8 warps/SM (2 blocks/SM by 36,864 B static shared).
+* 8.79: the whole chunk's x (16 groups x 4 floats a lane = 32 `float2` loads) is loaded at
+  the top of the chunk loop, every load issued before the first cvt (one latency), and the
+  next chunk is prefetched into a second `float2[16] x 2` buffer while this one computes —
+  two chunk bodies per loop turn (ping-pong).  Weights, decode and mma order are untouched
+  (same values, same order): the 8.78 parity result carries over.
+* ptxas sm_120: **176 regs, 0 spills, 0 stack**, 36,864 B smem -> 2 blocks/SM (8 warps/SM);
+  176 regs x 32 x 4 warps = 22,528 of 65,536 registers -> not register-limited.  `launch_bounds(128,3)`
+  = 166 regs, `(128,4)` = 128 regs but 308 B spills (rejected).  SASS: 96
+  `LDG.E.64.CONSTANT` (32 a chunk x 3 chunk bodies: 2 ping-pong + tail), 48 `HMMA`, staging
+  40 + 10 `LDGSTS` unchanged.
+* expected on the card, per the ablation: ~86 us ffn gate = **869 GB/s** (~84 us = 890 GB/s if
+  the f16x2 conversion is free) vs **323 GB/s** today = 2.7x; gate 1.4 TB/s stays the target
+  (shipped k4t = 1.05 TB/s at 71 us).
+* CPU gates green this iteration: NVRTC sm_120 rc=0, ptxas 176 regs / 0 spills, decode
+  verifier 256/256 + 255/255 exact, `blood check`, `blood build blood_inference.main --release`
+  (`LIBRARY_PATH=/tmp`), gcc `-fsyntax-only` shim.c, CPU tests green.  GPU NOT FREE (port 8011
+  serving) -> PR open, no merge, no tag.
+
 # 8.77 — P0: tensor-core W4A16 decode weight kernel
 
 The slice: the 18.0 GB of NVFP4 weights a four-lane decode step reads (68 layer calls + the head),
