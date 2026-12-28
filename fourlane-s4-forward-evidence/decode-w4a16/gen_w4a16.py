@@ -38,16 +38,52 @@ def kernel_literal():
     src = open(KERNEL).read()
     return (
         "// --- W4A16 decode weight kernel (PERFORMANCE.md 8.77, P0): in-register e2m1 decode ---\n"
+        "// --- 8.78: cp.async.cg 16 B / cp.async.ca 8 B 4-stage ring, ST-1 stages in flight ---\n"
         "static const char * " + MARKER + " =\n" + c_literal(src) + ";\n"
     )
 
 
+def find_literal_end(text, start):
+    """Return the index just past the C statement (literal list + ';') opened at start."""
+    i = text.index("=", start) + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                if text[i] == "\\":
+                    i += 2
+                else:
+                    i += 1
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            j = text.find("\n", i)
+            i = n if j < 0 else j + 1
+        elif ch == ";":
+            return i + 1
+        else:
+            i += 1
+    raise ValueError("unterminated literal")
+
+
 def splice_shim(text):
-    if ("static const char * " + MARKER + " =") not in text:
-        lit = kernel_literal()
+    lit = kernel_literal()
+    # the statement owns the two comment lines above it (kernel_literal emits them)
+    head = lit.split("static const char * " + MARKER, 1)[0]
+    marker_at = text.find(head + "static const char * " + MARKER + " =")
+    if marker_at < 0:
+        marker_at = text.find("static const char * " + MARKER + " =")
+    if marker_at < 0:
         anchor = "static int32_t bi_kernels_init(void) {"
         assert anchor in text
         text = text.replace(anchor, lit + "\n" + anchor, 1)
+    else:
+        end = find_literal_end(text, marker_at)
+        old_block = text[marker_at:end]
+        if old_block != lit.rstrip("\n"):
+            text = text[:marker_at] + lit.rstrip("\n") + text[end:]
+            print("replaced BI_W4A16_SRC literal")
 
     old = "BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, 0};"
     if old in text:

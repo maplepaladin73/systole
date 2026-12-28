@@ -1,37 +1,32 @@
-// gemm_nvfp4_w4a16: the tensor-core W4A16 decode weight kernel (8.77, P0).
+// gemm_nvfp4_w4a16: the tensor-core W4A16 decode weight kernel (8.77, P0; 8.78 cp.async ring).
 //
 // The slice: 18.0 GB of NVFP4 weights per decode step, 22.1 ms of the 42.62 ms
 // four-lane step at 814 GB/s through gemm_nvfp4_tma / gemm_nvfp4_k4t.  Floor
 // 10.1 ms at 1.79 TB/s; target 1.4 TB/s (12.86 ms).
 //
-// Design (own code; technique credit: basalt window_gemm_nvfp4.cu, MIT; cutlass
-// examples/79a sm120 block-scaled GEMM, BSD-3; vLLM Marlin fp4, Apache-2.0):
-//   * one block = 64 weight rows, 128 threads (4 warps, each warp one 16-row
-//     m-tile); a 4-stage shared ring stages a CH=256-dim chunk of the raw
-//     swizzled codes (64 rows x 128 B = 8192 B) and the scales (16 groups x
-//     64 rows = 1024 B) -> 9216 B a stage, 36864 B static shared.  (First cut:
-//     plain ld.global + st.shared, one stage issued ahead of the mma; the
-//     cp.async.cg ring is the next step if the rate falls short.)
-//   * the weight fragment is decoded IN REGISTERS per thread: one code byte
-//     holds two E2M1 nibbles (dims 2k, 2k+1); the 16-value group's scale is one
-//     E4M3 byte.  e2m1(code) * e4m3(scale) is a finite f16 (basalt says exact:
-//     e2m1 magnitude <= 6 and e4m3 <= 448 -> 2688 fits f16), so the nibble pair
-//     is decoded to f16x2 and multiplied by the broadcast scale with mul.f16x2.
-//   * mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 with the weights as
-//     the A operand (16 rows x 16 K) and the token columns as the N=8 tile
-//     (4 live lanes, 4 pad).  Thread (g4, t4) holds weight rows g4, g4+8 at
-//     k-slots 2t4,2t4+1 and 2t4+8,2t4+9: the two swizzled code bytes of the
-//     group at device positions 2*t4 and 2*t4+1 (one u16 load).
-//   * the activation is loaded as f32 from global and converted to f16 (w_f16)
-//     and assembled to f16x2: B fragment, lane column g4 (token), k-pairs
-//     (2t4, 2t4+1) and (2t4+8, 2t4+9).  Not quantised; f16 rounding is what the
-//     0.05 parity bound allows.
-//   * K loop: chunks of CH=256 = 16 groups; 16 groups -> 16 mma k-steps, one a
-//     group.  One m16n8k16 consumes a 16-K window = one group; the lane's 4 A
-//     regs hold the 8 values it owns in that window (rows g4/g4+8, k-pairs
-//     t4/t4+4).  4-stage ring of chunks so the next chunk's loads overlap the
-//     mma of the current one.
-//   * epilogue: 16 rows x 8 token columns per warp in f32; multiply by ts.
+// 8.77 built the arithmetic (parity 1.64e-4, 4/4 lanes) but its staging was plain
+// 4-byte loads + st.shared + byte-at-a-time scales and its decode was if-chains:
+// 163 GB/s cold on the ffn gate (5432 SASS instructions a chunk, 390 branches).
+// 8.78 keeps the fragment order and the 8.77 arithmetic's exact values, and rebuilds:
+//   * staging as a 4-stage cp.async ring, 128 threads in the strided piece pattern
+//     (p = tid + k*128 over 512 pieces: row = p >> 3, piece = p & 7) with
+//     cp.async.cg 16 B for codes and cp.async.ca 8 B for a scale half-row (one a
+//     thread); a bounded tail uses the PTX src-size 0 zero-fill.
+//   * prologue issues ST=4 stages with one cp.async.commit_group each; the loop
+//     waits wait_group<3> (wait_group 0 in the tail), __syncthreads(), computes
+//     chunk c, __syncthreads(), then issues chunk c+ST into the freed stage and
+//     commits -- the 8.76 ordering (wait, sync, compute, sync, issue).
+//   * decode IN REGISTERS, branchless: an E2M1 pair -> f16x2 via a PRMT magnitude
+//     table, an E4M3 scale -> f16 via f16 bit arithmetic + selp for e=0, then
+//     mul.f16x2 (e2m1 * e4m3 is a finite f16); no shared LUT.
+//   * mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, weights as A, four token
+//     lanes as the N=8 tile (4 pad); thread (g4, t4) reads the two swizzled code
+//     bytes at positions 2*t4, 2*t4+1 (one u16 shared load, 8.61 swizzle inverse).
+//   * epilogue: 16 rows x 8 token columns per warp in f32, multiply by ts.
+//
+// Technique credit: basalt src/kernels/cuda/window_gemm.cuh (cp_async/cp_commit/
+// cp_wait/swz, MIT), cutlass examples/79a block-scaled GEMM (BSD-3), vLLM Marlin fp4
+// (Apache-2.0), llama.cpp mmvq.cu (MIT).
 
 __device__ __forceinline__ unsigned short w4_f16(float v) {
   unsigned short h;
@@ -39,33 +34,67 @@ __device__ __forceinline__ unsigned short w4_f16(float v) {
   return h;
 }
 
-// One E2M1 nibble -> its exact f16 bit pattern.  The 8 magnitudes
-// {0,.5,1,1.5,2,3,4,6}; the sign is bit 3 of the nibble.
-__device__ __forceinline__ unsigned short w4_e2m1_f16(unsigned nib) {
-  const unsigned m = nib & 7u;
-  const float mag = (m == 0u) ? 0.0f : (m == 1u) ? 0.5f : (m == 2u) ? 1.0f
-                  : (m == 3u) ? 1.5f : (m == 4u) ? 2.0f : (m == 5u) ? 3.0f
-                  : (m == 6u) ? 4.0f : 6.0f;
-  const float v = (nib & 8u) ? -mag : mag;
-  return w4_f16(v);
+// Branchless E2M1 pair -> f16x2 (the PRMT-table technique: basalt
+// nvfp4_grouped_mma.cuh e2m1x2_half2, vLLM Marlin fp4, llama.cpp mmvq.cu; the
+// magnitude table is the 8 f16 high bytes {0, 38, 3C, 3E, 40, 42, 44, 46}x100).
+// Two E2M1 codes in the low nibbles of w: result half0 = code in bits 0..3,
+// half1 = code in bits 4..7; sign is bit 3 (half0) / bit 7 (half1).
+__device__ __forceinline__ unsigned w4_e2m1x2_f16x2(unsigned w) {
+  // select the two high bytes of the f16 values; the f16 low byte is always 0
+  const unsigned hi = __byte_perm(0x3E3C3800u, 0x46444240u,
+                                  ((w & 7u) << 4) | (((w >> 4) & 7u) << 12));
+  // place the two high bytes in bits 8..15 of each half; sign bits at 15 / 31
+  const unsigned out = (hi & 0xFF00FF00u);
+  return out | ((w & 8u) << 12) | ((w & 0x80u) << 24);
+}
+
+// E4M3 byte -> exact f16 bits, branchless (bit arithmetic: f16 = (s<<15) |
+// ((e+8)<<10) | (m<<7); subnormal e=0 is a high-byte table, low byte 0).
+__device__ __forceinline__ unsigned w4_e4m3_f16(unsigned char b) {
+  const unsigned u = (unsigned) b;
+  const unsigned s = (u & 0x80u) << 8;
+  const unsigned norm = ((u & 0x7Fu) << 7) + 0x2000u;
+  // subnormal high-byte table: 00 18 1c 1e 20 21 22 23 for m = 0..7 (low byte 0)
+  const unsigned subhi = __byte_perm(0x1E1C1800u, 0x23222120u, u & 7u);
+  const unsigned sub = (subhi & 0xFFu) << 8;
+  const unsigned bits = ((u & 0x78u) != 0u) ? norm : sub;   // selp
+  return bits | s;
 }
 
 // A code byte -> two f16 values as one f16x2 (low nibble = dim 2k, high = 2k+1).
 __device__ __forceinline__ unsigned w4_byte_f16x2(unsigned byte) {
-  const unsigned short lo = w4_e2m1_f16(byte & 0x0fu);
-  const unsigned short hi = w4_e2m1_f16(byte >> 4);
-  return ((unsigned) lo) | (((unsigned) hi) << 16);
+  return w4_e2m1x2_f16x2(byte & 0xFFu);
 }
 
 // The E4M3 scale byte -> its exact value as f16, broadcast to both halves.
 __device__ __forceinline__ unsigned w4_sc_f16x2(unsigned char b) {
-  const unsigned e = (unsigned) (b >> 3) & 15u;
-  const unsigned m = (unsigned) b & 7u;
-  const float mag = (e == 0u) ? ((float) m * 0.001953125f)
-                              : __int_as_float((int) (((e + 120u) << 23) | (m << 20)));
-  const float v = (b & 0x80u) ? -mag : mag;
-  const unsigned short h = w4_f16(v);
-  return ((unsigned) h) | (((unsigned) h) << 16);
+  const unsigned h = w4_e4m3_f16(b) & 0xFFFFu;
+  return h | (h << 16);
+}
+
+// cp.async with a bounded source: 16 bytes codes (cg) or 8 bytes scales (ca); src=0
+// zero-fills (the PTX src-size argument), so a tail chunk needs no branch in the
+// consumer and no extra commit accounting.
+__device__ __forceinline__ void w4_cp16(unsigned smem, const void * gmem, bool live) {
+  if (live) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem), "l"(gmem));
+  } else {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 0;\n" ::"r"(smem), "l"(gmem));
+  }
+}
+__device__ __forceinline__ void w4_cp8(unsigned smem, const void * gmem, bool live) {
+  if (live) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(smem), "l"(gmem));
+  } else {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, 0;\n" ::"r"(smem), "l"(gmem));
+  }
+}
+__device__ __forceinline__ void w4_commit(void) {
+  asm volatile("cp.async.commit_group;\n" ::);
+}
+template <int N>
+__device__ __forceinline__ void w4_wait(void) {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
 }
 
 #define W4_RS 64
@@ -93,73 +122,73 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
   const int nchunk = (groups + 15) >> 4;
   const long long halfcols = (long long) (cols >> 1);
 
-  __shared__ unsigned char scode[W4_ST][W4_RS * W4_CB];
-  __shared__ unsigned char sscale[W4_ST][W4_RS * W4_SC];
+  // 16-byte aligned code rows (the swizzle groups are 8 bytes; a row may have an
+  // odd half-length at cols % 32 != 0 -- the pack's cols are multiples of 256).
+  __shared__ __align__(16) unsigned char scode[W4_ST][W4_RS * W4_CB];
+  __shared__ __align__(16) unsigned char sscale[W4_ST][W4_RS * W4_SC];
 
-  // ---- staging: 128 threads copy 8192 B codes + 1024 B scales per stage -----
-  // codes: tid -> row tid>>1 (0..63), half (tid&1) of the 128 B row (64 B = 4 uint4)
-  // scales: tid -> row tid>>1, 8 scales half (tid&1): 2 u32 = 8 B a thread -> 64*16 B
-  const int s_r = tid >> 1;
-  const int s_half = tid & 1;
+  // ---- staging: 128 threads copy 8192 B codes + 1024 B scales a stage ---------
+  // codes: p = tid + 128*i over the block's 512 16-byte pieces, piece p row p>>3,
+  //        byte offset (p&7)*16 within the 128 B chunk; the destination is the
+  //        same row-major linear address the consumer reads (scode[slot][r*128+off]).
+  // scales: tid < 64 -> rows 0..63 both halves? 64 rows x 16 B = 1024 B = 128 x 8 B:
+  //        p = tid: row p>>1, half p&1 (8 B each) -> one 8 B cp.async.ca a thread.
+  const int s_p = tid;                     // 0..127
   auto w4_stage = [&](int c, int slot) {
     const long long cb = (long long) c * W4_CB;
-    const int row = first + s_r;
-    const bool rl = row < rows;
-    const unsigned char * cs = codes + (long long) (rl ? row : 0) * halfcols + cb + s_half * 64;
-    unsigned char * cd = &scode[slot][s_r * W4_CB + s_half * 64];
-    // 4 x 16 B: the loop is unrolled by the compiler
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      const bool live = rl && (cb + s_half * 64 + k * 16 < halfcols);
-      unsigned a = 0, b = 0, cc = 0, d = 0;
-      if (live) {
-        const unsigned char * p = cs + k * 16;
-        a = *(const unsigned *) p; b = *(const unsigned *) (p + 4);
-        cc = *(const unsigned *) (p + 8); d = *(const unsigned *) (p + 12);
-      }
-      const unsigned long long dst = (unsigned long long) __cvta_generic_to_shared(cd + k * 16);
-      asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};"
-                   :: "l"(dst), "r"(a), "r"(b), "r"(cc), "r"(d));
+      const int p = s_p + k * 128;         // 0..511
+      const int r = p >> 3;                // 0..63
+      const int q = p & 7;                 // 0..7 16-byte piece in the 128 B row
+      const int row = first + r;
+      const long long off = cb + (long long) (q << 4);
+      const bool live = (row < rows) && (off + 16 <= halfcols);
+      const unsigned char * src = codes + (long long) (live ? row : 0) * halfcols + (live ? off : 0);
+      const unsigned dst = (unsigned) __cvta_generic_to_shared(&scode[slot][r * W4_CB + (q << 4)]);
+      w4_cp16(dst, src, live);
     }
-    // scales: 16 bytes a row; thread s_half copies 8 bytes (2 u32)
-    const long long gb = (long long) c * W4_SC + s_half * 8;
-    const unsigned sc0 = (rl && gb < groups) ? (unsigned) scales[(long long) row * groups + gb] : 0u;
-    const unsigned sc1 = (rl && gb + 1 < groups) ? (unsigned) scales[(long long) row * groups + gb + 1] : 0u;
-    const unsigned sc2 = (rl && gb + 2 < groups) ? (unsigned) scales[(long long) row * groups + gb + 2] : 0u;
-    const unsigned sc3 = (rl && gb + 3 < groups) ? (unsigned) scales[(long long) row * groups + gb + 3] : 0u;
-    const unsigned sc4 = (rl && gb + 4 < groups) ? (unsigned) scales[(long long) row * groups + gb + 4] : 0u;
-    const unsigned sc5 = (rl && gb + 5 < groups) ? (unsigned) scales[(long long) row * groups + gb + 5] : 0u;
-    const unsigned sc6 = (rl && gb + 6 < groups) ? (unsigned) scales[(long long) row * groups + gb + 6] : 0u;
-    const unsigned sc7 = (rl && gb + 7 < groups) ? (unsigned) scales[(long long) row * groups + gb + 7] : 0u;
-    unsigned char * sd = &sscale[slot][s_r * W4_SC + s_half * 8];
-    const unsigned long long sdst = (unsigned long long) __cvta_generic_to_shared(sd);
-    const unsigned p0 = sc0 | (sc1 << 8) | (sc2 << 16) | (sc3 << 24);
-    const unsigned p1 = sc4 | (sc5 << 8) | (sc6 << 16) | (sc7 << 24);
-    asm volatile("st.shared.v2.u32 [%0], {%1,%2};" :: "l"(sdst), "r"(p0), "r"(p1));
+    {
+      const int r = s_p >> 1;              // 0..63
+      const int h = s_p & 1;               // 0..1: 8-byte half
+      const int row = first + r;
+      const long long goff = (long long) c * W4_SC + (long long) (h << 3);
+      const bool live = (row < rows) && (goff + 8 <= groups);
+      const unsigned char * src = scales + (long long) (live ? row : 0) * groups + (live ? goff : 0);
+      const unsigned dst = (unsigned) __cvta_generic_to_shared(&sscale[slot][r * W4_SC + (h << 3)]);
+      w4_cp8(dst, src, live);
+    }
+    w4_commit();
   };
 
-  // synchronous staging for the first version (4 stages of plain loads, then
-  // one __syncthreads a chunk; the cp.async ring is the next step if the rate
-  // needs it: the 8.76 ring bought 17% on a latency-bound walk)
-  w4_stage(0, 0);
-  __syncthreads();
+  // prologue: ST stages in flight (each its own commit group), as the 8.76 ring:
+  // chunk c's group is the oldest of ST pending at the top of iteration c, so
+  // wait_group(ST-1) leaves ST-1 newer groups in flight and retires chunk c.
+  #pragma unroll
+  for (int i = 0; i < W4_ST; ++i) {
+    if (i < nchunk) w4_stage(i, i);
+    else w4_commit();                         // keep the positional group count
+  }
 
   float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-  const float * xk[4] = {x0, x1, x2, x3};
+  // a lane's activation row (no pointer array: it spilled to local memory)
+  const float * xp = (g4 == 0) ? x0 : (g4 == 1) ? x1 : (g4 == 2) ? x2 : (g4 == 3) ? x3 : x0;
 
   for (int c = 0; c < nchunk; ++c) {
     const int slot = c % W4_ST;
-    // stage the next chunk into the next slot while we compute this one
-    const int cnext = c + 1;
-    if (cnext < nchunk) w4_stage(cnext, cnext % W4_ST);
+    // 8.76 ordering: wait for chunk c, barrier, compute it, barrier, then issue
+    // chunk c + ST - 1 into the freed stage and commit.  The trailing barrier is
+    // what guarantees no thread is still reading the stage being overwritten.
+    if (c + W4_ST <= nchunk) w4_wait<W4_ST - 1>();
+    else w4_wait<0>();
+    __syncthreads();
 
-    // per group g in this chunk (16 groups): one mma m16n8k16 over the
-    // 16-value window.
+    // per group g in this chunk (16 groups): one mma m16n8k16 over the 16-value
+    // window.
     #pragma unroll
     for (int g = 0; g < 16; ++g) {
       const int gi = (c << 4) + g;          // global group index
       if (gi >= groups) break;
-      // weight rows for this warp's tile: row_in_tile = warp*16 + g4 (+8)
       const int r0 = warp * 16 + g4;
       const int r1 = r0 + 8;
       // the lane's two code bytes in the group: device positions 2*t4, 2*t4+1
@@ -186,7 +215,6 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
       // activation: token column g4 (4 live), k-pairs (2t4, 2t4+1) and (8+2t4, 8+2t4+1)
       unsigned b0 = 0u, b1 = 0u;
       if (g4 < 4) {
-        const float * xp = xk[g4];
         const int k0 = gi * 16;
         const float xa = (k0 + 2 * t4 < cols) ? __ldg(xp + k0 + 2 * t4) : 0.0f;
         const float xb = (k0 + 2 * t4 + 1 < cols) ? __ldg(xp + k0 + 2 * t4 + 1) : 0.0f;
@@ -201,24 +229,28 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w4a16(
                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
     }
     __syncthreads();
+    const int cnext = c + W4_ST;
+    if (cnext < nchunk) w4_stage(cnext, cnext % W4_ST);
+    else w4_commit();                         // positional group count stays ST ahead
   }
+  w4_wait<0>();
 
   // epilogue: D fragment layout for m16n8k16: lane (g4, t4) holds
   //   d0 = D[row g4][col 2t4], d1 = D[row g4][col 2t4+1]
   //   d2 = D[row g4+8][col 2t4], d3 = D[row g4+8][col 2t4+1]
-  // with the weight row = warp*16 + (g4 or g4+8) and the token column = 2t4 or 2t4+1.
   const int row0 = first + warp * 16 + g4;
   const int row1 = row0 + 8;
-  float * yp[4] = {y0, y1, y2, y3};
   if (t4 < 2) {               // token columns 0..3 = the four live lanes
     const int tok0 = 2 * t4;
+    float * ya = (tok0 == 0) ? y0 : y2;
+    float * yb = (tok0 == 0) ? y1 : y3;
     if (row0 < rows) {
-      yp[tok0][row0] = d0 * ts;
-      yp[tok0 + 1][row0] = d1 * ts;
+      ya[row0] = d0 * ts;
+      yb[row0] = d1 * ts;
     }
     if (row1 < rows) {
-      yp[tok0][row1] = d2 * ts;
-      yp[tok0 + 1][row1] = d3 * ts;
+      ya[row1] = d2 * ts;
+      yb[row1] = d3 * ts;
     }
   }
 }

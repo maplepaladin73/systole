@@ -5,10 +5,15 @@
 /// The card ceiling is 1.79 TB/s (10.1 ms), basalt sustains 1.6 TB/s; the claim here is
 /// 1.4 TB/s (12.86 ms weight slice, step 33.4 ms).
 ///
-/// `gemm_nvfp4_w4a16` decodes the weight fragment IN REGISTERS (E2M1 nibble pair -> f16x2,
-/// one E4M3 group scale -> f16x2) and feeds `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`
+/// `gemm_nvfp4_w4a16` decodes the weight fragment IN REGISTERS (branchless PRMT E2M1 pair ->
+/// f16x2, bit-math E4M3 group scale -> f16x2) and feeds `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`
 /// with the weights as A, four token columns as the N=8 tile (4 pad), 64-row blocks, 128
-/// threads, 4-stage cp.async ring of raw swizzled codes (128 B a row a chunk) and scales.
+/// threads, 4-stage cp.async.cg/ca ring of raw swizzled codes (128 B a row a chunk) and scales,
+/// wait_group<3> + one __syncthreads per chunk (8.76 ordering).
+///
+/// 8.77 ran this gate: parity 1.64e-4 / 4 of 4 argmax lanes, rate 163 GB/s cold ffn gate
+/// (457 us) vs k4t 71 us -> the plain ld.global staging + if-chain decode. 8.78 rebuilds the
+/// staging (cp.async ring) and decode (branchless): re-run this gate for parity and >= 1.4 TB/s.
 ///
 /// Two arms:
 ///   1. parity: the product against the f16-mma reference `gemm_nvfp4_k4t` on a real-width
