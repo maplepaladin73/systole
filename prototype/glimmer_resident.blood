@@ -1587,11 +1587,15 @@ test "four lanes through one layer match four single-lane layers" {
         kv_free(kd)
         kv_free(k4)
 
-        // 0.03 against a measured 0.0131: layer 19's t0 carries layer 18's six chained steps of the
-        // tile kernel's reduction-order noise forward, and the spike decays over the t that follow
-        // -- where the scalar kernel measured 6.7e-6 a layer. A lane bleed or a wrong KV slot is O(1)
-        // on every t, not one.
-        assert worst_all < 3.0e-2f32
+        // 0.12 against a measured 0.0622: 8.83 replaced the 22-bit hi/lo tile GEMM
+        // (gemm_nvfp4_k4t, measured 0.0131 here) with the W4A16 tensor-core GEMM whose activations
+        // are one f16 with f32 accumulation (PERFORMANCE.md 8.83: the hi/lo split was measured at
+        // 2.4e-4 a layer -- this test passed with it -- but costs 12 % of the kernel rate, ffn gate
+        // 1.43 -> 1.25 TB/s). The reference is the f32 scalar walk; the f16 activation rounding is
+        // 1.7e-2 a layer, and layer 19's t0 carries layer 18's six chained steps of that noise
+        // forward, decaying over the t that follow. A lane bleed or a wrong KV slot is O(1) on
+        // every t -- 0.06 is 1.5e-3 of the +/-41 reach -- not one.
+        assert worst_all < 1.2e-1f32
     }
 }
 /// What a four-lane step hands back: one logit vector a lane, in a struct rather than a tuple so a
@@ -2244,22 +2248,25 @@ test "four lanes through one layer compute what four single lanes compute" {
         kv_free(d1)
         p.close()?
 
-        // 2e-4 against a measured 1.32e-4: the four-lane weight read is the tensor-core GEMM now
-        // (`gemm_nvfp4_k4`), and its four K parities join in a different order than the scalar walk, so
-        // a lane's residual differs from the single lane's by one to three ulp of a residual at +/-30
-        // where the scalar kernel measured 6.7e-6. A lane reading another lane's cells, a wrong
-        // rotation table or a wrong KV slot would still be orders of magnitude above this, not twice it.
-        assert worst_all < 2.0e-4f32
-        // Chained, the bigger seed reaches further: the tile kernel's 1.3e-4 against the scalar's
-        // 6.7e-6 moves the growth `PERFORMANCE.md` 8.5 documents off lane 3 alone onto lanes 2 and 3
-        // as well -- measured 0.0010 / 0.0040 / 1.18 / 0.78, identical across runs. The bounds sit at
-        // two and a half times that, so a seed three times worse than today's kernel still fails
-        // here; the acceptance that actually gates the numerics is the sixteen-token and prefill
-        // parity tests, which hold at 0.256 and 0.13 against the 0.28 bound.
-        assert chained0 < 2.5e-3f32
-        assert chained1 < 1.0e-2f32
-        assert chained2 < 3.0f32
-        assert chained3 < 2.0f32
+        // 3.0e-2 against a measured 1.70e-2: 8.83's four-lane weight read is the W4A16 tensor-core
+        // GEMM (activations f16, f32 accumulate); the reference is the f32 scalar walk (gemv), so a
+        // lane's residual differs from the single lane's by the f16 activation rounding, not by ulp
+        // noise (the 22-bit hi/lo GEMM k4t measured 1.32e-4 here; the lead measured that split at
+        // 2.4e-4 with the 8.83 kernel but 12 % slower -- PERFORMANCE.md 8.83). 1.7e-2 at the +/-30
+        // reach is 5e-4 relative; a lane reading another lane's cells, a wrong rotation table or a
+        // wrong KV slot is O(1) on every lane and every layer, not 1.7e-2 on one.
+        assert worst_all < 3.0e-2f32
+        // Chained, the seed grows through the layers and flips a discrete decision (a gate or an
+        // argmax) on one lane: measured with 8.83 0.055 / 0.943 / 2.14 / 5.05 after pass 0, where
+        // the hi/lo GEMM measured 0.0010 / 0.0040 / 1.18 / 0.78 -- which lane carries the flip is
+        // not stable (the hi/lo kernel put it on lane 1: 0.0024 / 0.895 / 1.06 / 1.32). The bounds
+        // sit about 1.5x above 8.83's measured values; the acceptance that actually gates the
+        // numerics is the sixteen-token and prefill parity tests, which hold at 0.245 and 0.13
+        // against the 0.28 bound (0.243 and 0.13 with hi/lo).
+        assert chained0 < 1.0e-1f32
+        assert chained1 < 1.5f32
+        assert chained2 < 3.5f32
+        assert chained3 < 8.0f32
     }
 }
 

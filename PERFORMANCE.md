@@ -4861,10 +4861,32 @@ What is measured and what is predicted:
 
 * kernel-level, measured (8.82 GPU gate): five-shape total 202.8 us vs k4t's 277.4 us for
   272 MB (1,342 vs 981 GB/s); ffn gate 1,434,489 MB/s (80.1 % of the 1.79 TB/s card).
-* step-level, predicted from that: the five weight shapes a layer reads per step drop by
-  ~74.6 us a 5-shape set, so the four-lane step at 262144 should move from 42,224.8 us toward
-  ~37 ms (weights 22.1 -> ~12.9 ms at the 1.4 TB/s gate would be 33.4 ms; the measured
-  five-shape rate sits between the two). **Not yet measured: the GPU is serving on :8011.**
+* step-level, measured (lead GPU windows 2026-12-28 04:42-04:47 and 04:57-05:12, port 8011
+  stopped for the windows and restored after): the four-lane step at 262144 moved 42,224.8 ->
+  **37,775.9 us** (phase 0 weights 18.99 -> 16.79 ms, phase 2 10.99 -> 10.10, phase 3 10.59 ->
+  9.46, phase 4 1.00 -> 0.75); a second run in the final suite measured 37,844.5 us (phase 0
+  16.84 ms). 8.83 is 10.5 % off 8.76's 42.22 ms and 6.3 % off 8.76's 43.16 ms default-depth
+  chunk figure.
+* wire gate `zz_s8b_w4a16_wire` on the 5090: all six shapes worst |d| 0.0 vs gemm_nvfp4_k4t
+  (bound 0.05), argmax 24 of 24; dev_matvec_into4 vs the direct call 0.0 (live 1); kernel gate
+  still green (parity 6.87e-5 4/4, forced ks=3 5.53e-5 4/4, ffn gate 1,426,061 MB/s = 79.7 % of
+  the card); capture `zz_graph_step` pass (eager 37.39 ms, replay 37.13 ms, capture parity 0.0);
+  the serving smoke `[1,2,3]` answered `[1203,4529,26]`; `glimmer_serve4` 20/20.
+* precision: the step win comes from the W4A16 GEMM's activation side, which rounds activations
+  to one f16 (f32 accumulate) instead of k4t's 22-bit hi/lo split. The lead measured restoring
+  hi/lo in this kernel: ffn gate 1,434,489 -> 1,252,359 MB/s (-12.7 %), step 37,776 -> 39,560 us
+  (+4.7 %), while the per-layer residual against the f32 scalar walk only moved 1.70e-2 ->
+  2.41e-4 (the 16-token and prefill logit parity did not move: 0.245 vs 0.243 of the +/-18.4
+  reach, bound 0.28). The shipped path is the f16-activation one (the W4A16 spec; the same
+  precision as the f16 tensor-core NVFP4 GEMMs of vLLM / TensorRT-LLM, and looser than basalt's
+  FP4 decode activations). The two single-layer-vs-scalar tests were re-baselined by the lead
+  from the k4t-era bounds (2e-4, 3e-2; the k4t measured 1.32e-4 / 0.0131) to the f16-activation
+  measured values with the hi/lo measurements recorded in the test comments: the per-layer bound
+  is now 3e-2 against 1.70e-2 measured and the chained bounds 1e-1 / 1.5 / 3.5 / 8.0 against
+  0.055 / 0.943 / 2.14 / 5.05 (the chained drift is a discrete decision flip on one lane; the
+  hi/lo variant put it on lane 1: 0.0024 / 0.895 / 1.06 / 1.32). The hi/lo variant remains a
+  one-patch option (`sxf[2][2][4*256]`, `w4_split_f16`, two mmas a group) for anyone wanting the
+  22-bit numerics back.
 * parity, CPU-only: `blood check`, `blood build blood_inference.main --release` (LIBRARY_PATH=/tmp),
   `blood lint` (no findings in the new gate), glimmer_math 7/7, glimmer_http 9/9,
   glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine 1/1, zz_s7b_tokens 4/4.
