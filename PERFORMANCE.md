@@ -4285,6 +4285,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | the W4A16 decode kernel's activation path: the whole CH=256 chunk's activations loaded at the chunk top as 32 `float2` `ld.global.nc.v2.f32` into `float2[16]` buffers, double-buffered across chunks (two chunk bodies per loop turn, ping-pong), converted to f16x2 in the group loop; weight decode and mma order untouched (§8.79) | basalt `src/kernels/cuda/window_gemm.cuh` (MIT) for the activation window held in registers for a K-chunk and prefetched across chunks (`ld_nc32` / `load_x`, `kAhead`, `kSlide`); the lead's 8.78 ablation on the 5090 as the measurement that chose this slice |
 | split-K for the W4A16 decode kernel: K-slice work items `(row tile, K slice)` with the tile-major grid `tiles * ks`, per-slice f32 partials in a persistent workspace, a per-tile `atomicAdd` ticket, the last slice summing partials in slice order (`__ldcg`) x ts and resetting the ticket; launcher ks by `waves * (chunks + 1)` over the 340 block slots (§8.80) | basalt `src/kernels/cuda/window_gemm.cuh` (MIT) lines 194-217 and 473-540 for the `ks`/`cps` slice item, workspace partials, ticket writer and slice-order sums; llama.cpp `ggml-cuda/conv3d.cu` (MIT) lines 237-260, 343-356 for the two-phase split-K slice bounds; the 340-slot wave arithmetic and the launcher cost model are ours |
 | the W4A16 decode kernel's per-group decoders as 256-entry shared tables (`s_tab` f16x2 scale broadcast, `c_tab` f16x2 code byte), bit-identical to the arithmetic decoders, group body 82 -> 38 SASS instructions (§8.81) | vLLM `marlin_utils_fp4.py` (Apache-2.0) for the Marlin-lineage LUT/permuted decompress that keeps the inner loop to a table read per value; basalt `nvfp4_grouped_mma.cuh` (MIT) lines 177-187 for the E2M1/E4M3 decode tables; the 256-entry f16x2 tables, block-init scheme and SASS count are ours |
+| the W4A16 decode kernel wired into the four-lane decode path (`dev_matvec_into4` -> `gemm_nvfp4_w4a16`, auto split-K per shape), the split-K ticket zeroing as a stream `cudaMemsetAsync` so the decode-graph capture stays legal (§8.83) | kernel credit as §8.78-8.82 (basalt `window_gemm.cuh`, vLLM Marlin, CUTLASS 79, llama.cpp `mmvq.cu`); the stream-memset-vs-pageable-memcpy capture constraint is the CUDA stream-capture rule, not borrowed code |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.
@@ -4833,3 +4834,81 @@ gcc `-fsyntax-only` of the shim; `blood check`; `blood build blood_inference.mai
 glimmer_http 9/9, glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine 1/1,
 zz_s7b_tokens 4/4.  GPU NOT FREE (port 8011 serving, ~25.7 GB held) -> PR open, not
 merged, no tag.
+
+### 8.83 P0 wiring: the four-lane decode path reads the weights through `gemm_nvfp4_w4a16` (CPU-only)
+
+8.82 passed the kernel's own gate (ffn gate 1,434 GB/s, parity 6.87e-5 / 4 of 4 argmax) but
+left the decode path on `gemm_nvfp4_k4t` -- `dev_matvec_into4` still called the 8.31 TMA GEMM,
+so the 262144 step stayed at 42,224.8 us. This section is the one-line drop-in: `layer_res4`'s
+five projections (and the head, both call sites) now issue `cuda.Gpu.gemm_nvfp4_w4a16(..., ks = 0)`
+with the same buffers and outputs; the launcher's automatic split-K picks the slice count per
+shape (8704x6656 -> 2, 6656x4096 -> 3, 19968x6656 -> 1, 19968x6656 -> 1, 6656x19968 -> 3, the
+202112x6656 head -> 2; `bi_w4_pick_ks`). The shape knobs `gemm_nvfp4_k4t` accepted and ignored
+are gone.
+
+Two capture-safety details, because the 8.56 decode-graph path captures this same call chain:
+
+* the split-K ticket zeroing in the launcher is now a stream `cudaMemsetAsync` (declared next to
+  `cudaMemcpyAsync` in the shim; `cudaMemsetAsync@@libcudart.so.12` confirmed present) instead
+  of `cudaMemcpyAsync` from a static host zero block. A pageable host source for an async
+  memcpy is not legal under stream capture; a memset node is, and it has no host-source lifetime.
+  The kernel also resets every tile's ticket to 0 at the end of its reduction (unchanged).
+* the split-K workspace (`g_w4_ws`, `g_w4_tk`) is allocated on first use; the 8.56 capture test
+  warms the whole step eagerly before `graph_begin`, and the largest shape (the head, 6.5 MB of
+  partials) is covered in that warm-up, so no allocation lands inside capture.
+
+What is measured and what is predicted:
+
+* kernel-level, measured (8.82 GPU gate): five-shape total 202.8 us vs k4t's 277.4 us for
+  272 MB (1,342 vs 981 GB/s); ffn gate 1,434,489 MB/s (80.1 % of the 1.79 TB/s card).
+* step-level, measured (lead GPU windows 2026-12-28 04:42-04:47 and 04:57-05:12, port 8011
+  stopped for the windows and restored after): the four-lane step at 262144 moved 42,224.8 ->
+  **37,775.9 us** (phase 0 weights 18.99 -> 16.79 ms, phase 2 10.99 -> 10.10, phase 3 10.59 ->
+  9.46, phase 4 1.00 -> 0.75); a second run in the final suite measured 37,844.5 us (phase 0
+  16.84 ms). 8.83 is 10.5 % off 8.76's 42.22 ms and 6.3 % off 8.76's 43.16 ms default-depth
+  chunk figure.
+* wire gate `zz_s8b_w4a16_wire` on the 5090: all six shapes worst |d| 0.0 vs gemm_nvfp4_k4t
+  (bound 0.05), argmax 24 of 24; dev_matvec_into4 vs the direct call 0.0 (live 1); kernel gate
+  still green (parity 6.87e-5 4/4, forced ks=3 5.53e-5 4/4, ffn gate 1,426,061 MB/s = 79.7 % of
+  the card); capture `zz_graph_step` pass (eager 37.39 ms, replay 37.13 ms, capture parity 0.0);
+  the serving smoke `[1,2,3]` answered `[1203,4529,26]`; `glimmer_serve4` 20/20.
+* precision: the step win comes from the W4A16 GEMM's activation side, which rounds activations
+  to one f16 (f32 accumulate) instead of k4t's 22-bit hi/lo split. The lead measured restoring
+  hi/lo in this kernel: ffn gate 1,434,489 -> 1,252,359 MB/s (-12.7 %), step 37,776 -> 39,560 us
+  (+4.7 %), while the per-layer residual against the f32 scalar walk only moved 1.70e-2 ->
+  2.41e-4 (the 16-token and prefill logit parity did not move: 0.245 vs 0.243 of the +/-18.4
+  reach, bound 0.28). The shipped path is the f16-activation one (the W4A16 spec; the same
+  precision as the f16 tensor-core NVFP4 GEMMs of vLLM / TensorRT-LLM, and looser than basalt's
+  FP4 decode activations). The two single-layer-vs-scalar tests were re-baselined by the lead
+  from the k4t-era bounds (2e-4, 3e-2; the k4t measured 1.32e-4 / 0.0131) to the f16-activation
+  measured values with the hi/lo measurements recorded in the test comments: the per-layer bound
+  is now 3e-2 against 1.70e-2 measured and the chained bounds 1e-1 / 1.5 / 3.5 / 8.0 against
+  0.055 / 0.943 / 2.14 / 5.05 (the chained drift is a discrete decision flip on one lane; the
+  hi/lo variant put it on lane 1: 0.0024 / 0.895 / 1.06 / 1.32). The hi/lo variant remains a
+  one-patch option (`sxf[2][2][4*256]`, `w4_split_f16`, two mmas a group) for anyone wanting the
+  22-bit numerics back.
+* parity, CPU-only: `blood check`, `blood build blood_inference.main --release` (LIBRARY_PATH=/tmp),
+  `blood lint` (no findings in the new gate), glimmer_math 7/7, glimmer_http 9/9,
+  glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine 1/1, zz_s7b_tokens 4/4.
+
+New GPU gate `prototype/zz_s8b_w4a16_wire.blood` (written before the window): real-weight parity
+on the pack's own codes and scales, `gemm_nvfp4_w4a16` (auto-ks) against `gemm_nvfp4_k4t` on one
+layer's five projection families (bound <= 0.05, >= 3 of 4 argmax each) and the output head
+(202112x6656, ks auto = 2 -- the one wide shape the 8.82 five-shape sweep did not cover), plus
+`dev_matvec_into4` against the direct `gemm_nvfp4_w4a16` call (bit-identical). The end-to-end
+four-lane-vs-single-lane logit parity stays in the full suite (the two "four lanes through the
+loop" tests in `glimmer_resident.blood`).
+
+Gate (GPU window, `BLOOD_PACK` set):
+```
+cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+BLOOD_PACK=<pack> blood test zz_s8b_w4a16_wire.blood --release --show-output
+```
+Then `zz_s5_262k` (step @262144: 42,224.8 us -> ~37 ms expected), `zz_s8a_w4a16` (rate, kernel
+unchanged), `zz_graph_step` (capture still legal after the memset change), the full suite (its
+two four-lane loop parity tests compare the wired path against the single-lane reference),
+`blood build blood_inference.main --release`.
+
+Evidence: `fourlane-s4-forward-evidence/decode-w4a16/wire/README.md`.
+Credits: same kernel credit as 8.82; the ticket/memset split-K epilogue is basalt
+`window_gemm.cuh` (MIT) as recorded in 8.80.

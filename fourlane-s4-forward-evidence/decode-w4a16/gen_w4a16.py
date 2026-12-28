@@ -91,6 +91,14 @@ def splice_shim(text):
 
     # g_kernel global
     old = "static void * g_kernel_gemm_tma = 0;\n"
+    if "cudaMemsetAsync" not in text:
+        decl_anchor = "extern int cudaMemcpyAsync(void * dst, const void * src, bi_size_t count, int kind, bi_stream stream);\n"
+        assert decl_anchor in text
+        text = text.replace(
+            decl_anchor,
+            decl_anchor + "extern int cudaMemsetAsync(void * dev_ptr, int value, bi_size_t count, bi_stream stream);\n",
+            1,
+        )
     if "g_kernel_gemm_w4a16" not in text:
         assert old in text
         text = text.replace(old, old + "static void * g_kernel_gemm_w4a16 = 0;\n", 1)
@@ -125,9 +133,10 @@ def splice_shim(text):
 // ticket) sums the f32 partials in slice order -- the unsplit K order -- x ts into the
 // outputs. sum(ks) and partial/ticket are not Blood parameters: the launcher owns one
 // persistent workspace (g_w4_ws/g_w4_tk, grown on demand), zeroes the tickets with one
-// cudaMemcpyAsync of a host zero block on the stream, and passes [ks, partial, tickets]
-// through the cuLaunchKernel extra array. A host-side BLOOD_W4A16_KS override (absent
-// or 0 = auto) exists for the gate; the engine never sets it.
+// cudaMemsetAsync on the stream (a memset node under capture, so the 8.56 decode-graph
+// capture stays legal), and passes [ks, partial, tickets] as kernel arguments. A
+// host-side BLOOD_W4A16_KS override (absent or 0 = auto) exists for the gate; the engine
+// never sets it.
 static void * g_w4_ws = 0;
 static bi_size_t g_w4_ws_bytes = 0;
 static void * g_w4_tk = 0;
@@ -238,14 +247,12 @@ int32_t bi_gemm_nvfp4_w4a16(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int6
             }
             g_w4_tk_bytes = tbytes;
         }
-        // tickets back to zero on the stream (the kernels reset them too; this covers
-        // a first use after a failed call)
-        static int zero_block[1024];
-        if ((bi_size_t) tiles * 4 <= (bi_size_t) sizeof(zero_block)) {
-            if (cudaMemcpyAsync(g_w4_tk, zero_block, (bi_size_t) tiles * 4, 1 /*memcpy H2D*/,
-                                stream()) != 0) {
-                return BI_ERR_REGISTRY_FULL;
-            }
+        // tickets back to zero on the stream: a stream memset (a memset node under
+        // capture, so the 8.56 decode-graph capture stays legal -- a pageable host
+        // source for cudaMemcpyAsync would fail capture). The kernels reset them too;
+        // this covers a first use after a failed call or a fresh allocation.
+        if (cudaMemsetAsync(g_w4_tk, 0, (bi_size_t) tiles * 4, stream()) != 0) {
+            return BI_ERR_REGISTRY_FULL;
         }
         partial_addr = (int64_t) (intptr_t) g_w4_ws;
         tickets_addr = (int64_t) (intptr_t) g_w4_tk;

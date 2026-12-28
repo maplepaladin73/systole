@@ -1,0 +1,32 @@
+== blood check
+ok: check
+== blood build blood_inference.main --release
+ok: built blood_inference.main -> blood_inference
+== blood lint (new files only)
+0
+== CPU tests
+-- glimmer_math
+ok listed=0 picked=7 executed=5 passed=7 failed=0 skipped=0 refused=0 cached=2
+-- glimmer_http
+ok listed=0 picked=9 executed=3 passed=9 failed=0 skipped=0 refused=0 cached=6
+-- glimmer_sample
+ok listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0
+-- glimmer_serve4
+ok listed=0 picked=20 executed=12 passed=20 failed=0 skipped=0 refused=0 cached=8
+-- pack_engine
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+-- zz_s7b_tokens
+ok listed=0 picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0
+== nvrtc_check (CPU-only compile, no device)
+nvrtcCompileProgram(sm_120) rc=0
+ptxas rc=0
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function 'gemm_nvfp4_w4a16' for 'sm_120'
+ptxas info    : Function properties for gemm_nvfp4_w4a16
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 70 registers, used 1 barriers, 41988 bytes smem
+ptxas info    : Compile time = 42.320 ms
+cpu decode check: e2m1x2 byte table 256/256 exact
+cpu decode check: e4m3 scale table 255/255 exact
+== gcc -fsyntax-only vendor/cuda/shim.c
+rc=0
