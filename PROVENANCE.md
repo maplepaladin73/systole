@@ -62,8 +62,8 @@ and nothing but the fact is carried across.
   the exact-equality rescale skip (no_correction path / `softmax_rescale_threshold_log2`) from
   FlashInfer `batch_invariant/mla/kernel/mla_decode/throughput_2cta/resources.py` (Apache-2.0,
   lines 3205-3225) and `helpers/ops.py` (lines 129-145). The block-cooperative K/V dequant,
-  the register Q A-fragment layout, the 18-u32 / 34-half bank padding and the 32-cell tile
-  geometry are ours; no code was copied.
+  the register Q A-fragment layout, the bank padding (68-u32 / 34-half after the 8.88 stride
+  fix -- see PERFORMANCE.md 8.88) and the 32-cell tile geometry are ours; no code was copied.
 - **P1a weight kernel v3 (8.86d)** — the bank-padded code/x tiles, the hardware e4m3 scale
   conversion with the shipped LUT's NaN value, the prefetched x double buffer and the 5-slot
   ring are tuning of our own kernel; no new external technique. The ablations that located the

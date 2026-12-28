@@ -5352,3 +5352,49 @@ warnings, glimmer_math 7/7, glimmer_http 9/9, glimmer_sample 4/4, glimmer_serve4
 pack_engine 1/1, zz_s7b_tokens 4/4.
 **GPU gates pending a free window** (port 8011 serving, ~25.7 GB held): `zz_s7v2_attn_parity`
 (both arms), `zz_s7v_attn_h32` (rate + parity); `GPU REQUESTED` in STATUS.md.
+## 8.88 P0 — H32 v3 k16 row stride regression: fix + gate that can see it
+
+**Bug.** 8.86c's bank-padding change switched the shared K tile pointer from
+`unsigned short *` to `unsigned *` and set `H32_SK` to 18. 18 was derived as "16 + 2 pad",
+i.e. one 16-dim k-chunk, but a k16 cell row holds all 128 dims = **64 u32 code words**
+(+ pad). v2's `H32_SK 132` (halves) = 66 u32 words was the correct row length. With 18, the
+staging loop wrote words `cell*18 + dblk*8 + q` up to 64 words into an 18-word row and the
+QK B-fragment reads `krow[kc*8 + t4(+4)]` read another cell's rows (and past the 32-row k16
+block into v16t). An index simulation of the tile: 576 of 2048 B-fragment word reads land
+on the right word, the rest are wrong or out of the 32*18 block.
+
+**Why the 8.86c GPU gate reported 0.0.** `zz_s7v` wrote only ONE position
+(`kv_write(..., cap-1, ...)`) and the cells buffer is a fresh `cudaMalloc` (zero pages).
+The 262,143 zero cells make every staged tile zero (misreads read zeros = correct), and
+the single nonzero cell is the last cell of the last tile (index 31): its read addresses
+`31*18 + 0..63 = 558..621` are exactly that row's own 64 words, so even the buggy stride
+reads it correctly (64/64 by simulation). The 2,776.6 us timing measured on the broken
+kernel is still a valid instruction count (the address arithmetic is the same shape) but
+the parity claim was vacuous.
+
+**Fix.**
+* `H32_SK 68` (64 code words + 4 pad) and `H32_SMEM 17664` (32*68*4 + 128*34*2 + 256);
+  68 mod 32 = 4 gives the 8-lane mma B load banks `4*g4 + t4` = 0..31 distinct (1-way) and
+  keeps 16-byte row alignment. Staging writes become 8-way (the 16 stores/thread a tile vs
+  128 LDS/warp a tile: total bank-cycles 512*1 + 64*8 = 1024 vs v2 66-word 1280).
+  Occupancy unchanged: 168 regs, 16 B spills (census 669-instruction HMMA span identical),
+  3 blocks/SM (3 x 17,664 B = 52,992 B < 100 KB).
+* `gen_attn_h32.py`: the launcher smem refresh now matches any stale value by regex (it
+  only knew the v1 16896 literal, so a --apply after the v3 11264 change left 11264 in
+  the launcher); the `bi_src_parts` check tolerates an entry already followed by
+  `BI_CHUNK64_SRC`.
+* `prototype/zz_s7v_attn_h32.blood`: the last 64 positions are now filled with DISTINCT
+  K/V patterns (64 `kv_write` calls), so the final two 32-cell tiles hold 32 different
+  cells. Simulated on the buggy stride: only 622/2048 reads right -> the gate FAILS on the
+  v3 kernel and passes on the fixed one. The gate header states the new geometry.
+
+**Status.** CPU gates: NVRTC standalone sm_120 + ptxas (168 regs, 16 B spills, span 669),
+full 15-part shim TU NVRTC sm_120 0 errors, `gcc -fsyntax-only` shim.c rc 0, `blood check`
+ok, `blood build blood_inference.main --release` ok (the built binary embeds H32_SK 68),
+`gen_attn_h32.py --apply` idempotent. **GPU re-gate of `zz_s7v` (fixed kernel + strengthened
+gate) is requested in a free window; the 8.86c v3 measurement is superseded for parity and
+the 2,776.6 us rate needs re-confirmation on the fixed kernel.**
+
+**Incident note.** During this check the port-8011 seat was found running the unmerged
+branch tree (84fdf1d) instead of the seats file's validated commit (3f7380c); it was not
+touched while the port was serving. The lead should re-point the seat.
