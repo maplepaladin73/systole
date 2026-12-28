@@ -1,0 +1,140 @@
+/// Chunk-64 stage diagnostic: one layer-0 (windowed, with rope) and one layer-3 (global, no
+/// rope) residual for 64 positions, `layer_res64` against 64 single-position `layer_res` runs.
+///
+/// The full chunk-64 gate (`zz_s7w_chunk64`) compares final logits and failed at every position
+/// past 0.  This gate compares the residual directly after a single layer, so its output says
+/// whether the divergence is inside the layer kernels (norm / p64 / qk+rope / H32 / gate / ffns)
+/// or in the loop schedule around them (entry, mixers, adapters).
+///
+/// Command (GPU window; BLOOD_PACK set):
+///   BLOOD_PACK=~/.basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt \
+///     blood test zz_s7w2_chunk64_stage.blood --release --show-output
+namespace glimmer
+
+priv fn w64s_worst(a: [f32], aoff: u64, b: [f32], boff: u64, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (a[aoff + i] - b[boff + i]).abs()
+        if d > most {
+            most = d
+        }
+    }
+    most
+}
+
+priv fn w64s_most(a: [f32], off: u64, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = a[off + i].abs()
+        if d > most {
+            most = d
+        }
+    }
+    most
+}
+
+/// One layer: the chunk-64 residual rows against 64 single-position layer residuals.
+priv fn w64s_layer(
+    mut r64: Res64,
+    mut rr: Res,
+    mut ra: KvCache,
+    mut ba: KvCache,
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    w: RunW,
+    l: u64,
+    toks: [u32],
+    r0: Res,
+) -> f32
+    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError } {
+    let rows = toks.len()
+    let zero = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+    let refs: Vec<f32> = Vec.with_capacity(rows * EMBED)
+    for j in 0..rows {
+        let row = row_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS,
+            toks[j].to_u64(), global_scale(G_TOKEN_EMBD))?
+        cuda.Gpu.upload(rr.resid, row.view_of())?
+        cuda.Gpu.res_norm(rr.resid, rr.resid, zero, 0u64, EMBED, RMS_EPS)?
+        layer_res(mut rr, dev, l, j, ra, 0u64, w, 0u64, false, j + 1u64)?
+        let got = blood_inference.zeros(EMBED)
+        cuda.Gpu.download_at(mut got.view_of_mut(), 0u64, rr.resid, 0u64, EMBED)?
+        for i in 0..EMBED {
+            refs.push(got[i])
+        }
+    }
+
+    for j in 0..rows {
+        let row = row_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS,
+            toks[j].to_u64(), global_scale(G_TOKEN_EMBD))?
+        cuda.Gpu.upload_at(r64.resid, j * EMBED, row.view_of())?
+    }
+    cuda.Gpu.res_norm64(r64.resid, r64.resid, zero, 0u64, EMBED, rows, RMS_EPS)?
+    layer_res64(mut r64, mut ba, dev, l, 0u64, rows, 0u64, w, 0u64, false, r0.norms,
+        r0.gates)?
+    let sub = blood_inference.zeros(rows * EMBED)
+    cuda.Gpu.download_at(mut sub.view_of_mut(), 0u64, r64.resid, 0u64, rows * EMBED)?
+
+    let worst: f32 = 0.0f32
+    for j in 0..rows {
+        let d = w64s_worst(refs.view_of(), j * EMBED, sub.view_of(), j * EMBED, EMBED)
+        if d > worst { worst = d }
+        if j < 8u64 || j == rows - 1u64 {
+            let m = w64s_most(refs.view_of(), j * EMBED, EMBED)
+            std.sys.Stdio.write_out("  layer ${l} row ${j}: residual worst ${d} of ${m}\n") catch { _ => () }
+        }
+    }
+    std.sys.Stdio.write_out("  layer ${l}: residual worst ${worst} over ${rows} rows\n") catch { _ => () }
+    worst
+}
+
+test "s7w2 chunk-64 stage: one-layer residual parity, windowed (rope) and global (no rope)" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let rr = res_new() catch { failure => { p.close()?; fail failure } }
+        let rr = res_load_norms(mut rr, p, g) catch { failure => { p.close()?; fail failure } }
+        let rr = res_load_gates(mut rr, w) catch { failure => { p.close()?; fail failure } }
+
+        let toks64: Vec<u32> = Vec.with_capacity(CHUNK64)
+        let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
+            4242u32, 279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32]
+        for i in 0..CHUNK64 {
+            toks64.push(base[i % 16u64])
+        }
+
+        let ra = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ba = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let w0 = w64s_layer(mut r64, mut rr, mut ra, mut ba, dev, p, g, w, 0u64, toks64.view_of(), r0) catch {
+            failure => { p.close()?; fail failure } }
+        kv_free(ra)
+        kv_free(ba)
+
+        let ra2 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ba2 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let w3 = w64s_layer(mut r64, mut rr, mut ra2, mut ba2, dev, p, g, w, 3u64, toks64.view_of(), r0) catch {
+            failure => { p.close()?; fail failure } }
+        kv_free(ra2)
+        kv_free(ba2)
+
+        res64_free(r64)
+        res_free(r0)
+        res_free(rr)
+        p.close()?
+
+        assert w0 < 0.28f32
+        assert w3 < 0.28f32
+    }
+}
