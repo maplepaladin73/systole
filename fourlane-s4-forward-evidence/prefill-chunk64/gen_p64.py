@@ -28,7 +28,7 @@ PKG = os.path.join(PROTO, "vendor", "cuda", "package.blood")
 KERNEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "p64_kernel.cu")
 MARKER = "BI_P64_SRC"
 
-P64_SMEM = 71680
+P64_SMEM = 92160
 P64_THREADS = 512
 P64_RS = 128
 
@@ -157,19 +157,19 @@ int32_t bi_gemm_nvfp4_p64(int64_t codes, int64_t scales, int64_t x, int64_t y,
     void * args[] = {&codes_addr, &scales_addr, &xh_addr, &y_addr,
                      &i_rows, &i_cols, &ts, &i_tokens};
     unsigned gx = (unsigned) ((rows + 127) / 128);
-    // dynamic smem 71,680 B > 48 KB: one-time opt-in (attribute 8 = MAX_DYNAMIC_SHARED)
+    // dynamic smem 92,160 B > 48 KB: one-time opt-in (attribute 8 = MAX_DYNAMIC_SHARED)
     static int smem_ready_p64 = 0;
     if (smem_ready_p64 == 0) {
         static const char * const attr_drv_names[] = {"libcuda.so.1", "libcuda.so", 0};
         void * attr_drv = bi_dlopen_first(attr_drv_names);
         typedef int (*bi_fn_cufattr)(void *, int, int, void *);
         bi_fn_cufattr cu_fattr = (bi_fn_cufattr) dlsym(attr_drv, "cuFuncSetAttribute");
-        if (cu_fattr == 0 || cu_fattr(g_kernel_gemm_p64, 8, 71680, 0) != 0) {
+        if (cu_fattr == 0 || cu_fattr(g_kernel_gemm_p64, 8, 92160, 0) != 0) {
             return BI_ERR_KERNEL_LAUNCH;
         }
         smem_ready_p64 = 1;
     }
-    rc = launch(g_kernel_gemm_p64, gx, 1, 1, 512, 1, 1, 71680, (void *) stream(), args, 0);
+    rc = launch(g_kernel_gemm_p64, gx, 1, 1, 512, 1, 1, 92160, (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }
