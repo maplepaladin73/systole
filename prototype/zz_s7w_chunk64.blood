@@ -105,10 +105,14 @@ test "s7w the 64-position prefill chunk: parity + rate" {
             toks64.push(base[i % 16u64])
         }
 
-        let ra0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let ra1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let ba0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let ba1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        // The global cap is 256, not 64: the decay arm writes positions 64..67 after the
+        // 64-position parity arm, and a linear layer's cache refuses a position past its cap.
+        // Both caps still group at one (`ceil(256 / KV_GROUP) == 1`), so the kernel geometry
+        // the parity arm exercises is unchanged.
+        let ra0 = kv_new_sized(1u64, 256u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ra1 = kv_new_sized(1u64, 256u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ba0 = kv_new_sized(1u64, 256u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ba1 = kv_new_sized(1u64, 256u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let sink: Vec<f32> = Vec.with_capacity(0u64)
         let tail: Vec<f32> = Vec.with_capacity(0u64)
 

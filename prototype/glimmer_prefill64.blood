@@ -338,12 +338,19 @@ pub fn forward_prefill64(
     }
     let out = blood_inference.zeros(rows * VOCAB_ROWS)
 
-    // the token rows, normed on the card, outside the timed region as the 8-position path has it
+    // the token rows, normed on the card, outside the timed region as the 8-position path has it.
+    // Held in one host vector until this function returns (the 8-position path's `row0..row7`
+    // convention): `upload_at_async` copies from a host pointer and the source must outlive the
+    // call sequence, so a per-iteration loop-local Vec would be dropped underneath it.
+    let rows_host: Vec<f32> = blood_inference.zeros(rows * EMBED)
     for j in 0..rows {
         let row = row_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS,
             tokens[j].to_u64(), global_scale(G_TOKEN_EMBD))?
-        cuda.Gpu.upload_at_async(r.resid, j * EMBED, row.view_of())?
+        for i in 0..EMBED {
+            rows_host[j * EMBED + i] = row[i]
+        }
     }
+    cuda.Gpu.upload_at_async(r.resid, 0u64, rows_host.view_of())?
     cuda.Gpu.res_norm64(r.resid, r.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64,
         EMBED, rows, RMS_EPS)?
 
