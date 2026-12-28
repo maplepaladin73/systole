@@ -1,0 +1,216 @@
+/// P1: the wide-chunk prefill weight kernel (gemm_nvfp4_p64) -- parity and rate.
+///
+/// STUDY.md 2026-12-28: the 8-position chunk at 262144 is 43.15 ms (5.39 ms/pos,
+/// 185 tok/s). 18.51 GB of NVFP4 weights are read once per chunk through
+/// gemm_nvfp4_tma at ~814 GB/s = 23.7 ms (54.9 %; floor 10.76 ms at 1.79 TB/s).
+/// One weight pass is per CHUNK, not per position, so chunk 64 amortises the
+/// same read over 8x the tokens: ceiling ~5,950 tok/s at the 1.79 TB/s floor,
+/// ~2,700 at the current 814 GB/s rate, ~4,650 at the 1.4 TB/s W4A16 gate
+/// (probe: fourlane-s4-forward-evidence/prefill-chunk64/probe_chunk64.py).
+///
+/// `gemm_nvfp4_p64` is the shipped 8.82 `gemm_nvfp4_w4a16` body generalized to
+/// geometry E (STUDY.md 2026-12-28 07:55, basalt `nvfp4_wide(nt)` RS=128 CS=2):
+/// 128-row block x CS=2 column halves = 16 warps (512 threads), all <= 64 tokens
+/// in one block (one weight pass per row tile), 4-stage cp.async ring over
+/// CH=128 (8 groups), f16 activations staged in a double-buffered shared tile
+/// (x converted once per call by `p64_cvt_x`), NT=4 n-tiles of 8 tokens a warp.
+/// ptxas sm_120 (CPU-only): 96 regs, 0 spills, 71,680 B dynamic smem, 32 HMMA
+/// (NT=4 x 8 groups), 32 LDGSTS (16 B codes + 8 B scale rows per chunk).
+///
+/// The 8.84 gate shape (64 x 6656, 16 tokens) stays as the parity arm; the rate
+/// arm is the ffn gate shape (19968 x 6656, 74.76 MB) at 8 and 64 tokens: the
+/// 8.84 kernel took 396.5 us at 64 tokens (4.0x the 8-token time, 4 weight
+/// passes) and the claim is that geometry E's one weight pass puts the 64-token
+/// time <= 1.5x the 8-token time.
+///
+/// Two arms (GPU window; BLOOD_PACK set):
+///   1. parity: `gemm_nvfp4_p64` (16 tokens) against 16 per-token references, each a
+///      `gemm_nvfp4_w4a16` call with that token's x row in lane 0 (its other three
+///      lanes zero, unused): worst |d| <= 0.05 and every token's argmax row agrees.
+///      A token-tail arm (tokens=13) checks the odd-column guard leaves tokens 13..15
+///      untouched (p64 launched with 16 and 13 tokens must agree on 0..12).
+///   2. rate: the ffn gate shape (rows 19968 x cols 6656, 74.76 MB) for 8 tokens and
+///      for 64 tokens: the claim is that the 64-token call costs <= 1.5x the 8-token
+///      call at the same weight read -> >= 4-5x the tok/s, i.e. the weight pass is
+///      amortised over the chunk width.
+///
+/// Exact command (GPU window; BLOOD_PACK set):
+///   cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+///   BLOOD_PACK=<pack> blood test zz_s7t_chunk64_gemm.blood --release --show-output
+namespace glimmer
+
+priv const S7T_ROWS: u64 = 64u64
+priv const S7T_COLS: u64 = 6656u64
+priv const S7T_TOKENS: u64 = 16u64
+priv const S7T_TOK_ODD: u64 = 13u64
+priv const S7T_CH: u64 = 4096u64
+priv const S7T_CH_B: u64 = S7T_CH * 4u64
+priv const S7T_REPS: u64 = 3u64
+priv const S7T_RATE_ROWS: u64 = 19968u64
+priv const S7T_RATE_COLS: u64 = 6656u64
+priv const S7T_BOUND: f32 = 0.05f32
+
+priv fn s7t_round(n: u64, m: u64) -> u64 {
+    ((n + m - 1u64) / m) * m
+}
+
+priv fn s7t_median(v: Vec<f32>) -> f32 {
+    let pick: f32 = v[0u64]
+    for i in 0..v.len() {
+        let lo: u64 = 0u64
+        let hi: u64 = 0u64
+        for j in 0..v.len() {
+            if v[j] < v[i] { lo = lo + 1u64 }
+            if v[j] > v[i] { hi = hi + 1u64 }
+        }
+        if lo < 3u64 && hi < 3u64 { pick = v[i] }
+    }
+    pick
+}
+
+/// Fill a device buffer with a repeating chunk (so a large tensor costs no host copy).
+priv fn s7t_fill(dev: cuda.Buffer, chunk: [f32]) needs { cuda.Gpu } fails { cuda.Error } {
+    let total = dev.bytes / 4u64
+    let at: u64 = 0u64
+    while at < total {
+        cuda.Gpu.upload_at(dev, at, chunk)?
+        at = at + chunk.len()
+    }
+}
+
+/// Median us of `gemm_nvfp4_p64` on (rows x cols, tokens) after a warm call.
+priv fn s7t_time_p64(codes: cuda.Buffer, scales: cuda.Buffer, x: cuda.Buffer, y: cuda.Buffer,
+                     rows: u64, cols: u64, ts: f32, tokens: u64) -> f32
+    needs { cuda.Gpu, std.sys.Clock } fails { cuda.Error } {
+    cuda.Gpu.gemm_nvfp4_p64(codes, scales, x, y, rows, cols, ts, tokens)?
+    cuda.Gpu.sync()?
+    let reps: Vec<f32> = Vec.with_capacity(S7T_REPS)
+    for _ in 0..S7T_REPS {
+        let t0 = std.sys.Clock.now()
+        cuda.Gpu.gemm_nvfp4_p64(codes, scales, x, y, rows, cols, ts, tokens)?
+        cuda.Gpu.sync()?
+        reps.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+    }
+    s7t_median(reps)
+}
+
+test "s7t chunk-64 wide weight kernel: parity against the shipped w4a16 and rate on the ffn gate" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        let ts: f32 = 0.00016421f32
+        let rows = S7T_ROWS
+        let cols = S7T_COLS
+        let tokens = S7T_TOKENS
+
+        std.sys.Stdio.write_out("the P1 wide-chunk prefill weight kernel (gemm_nvfp4_p64, geometry E: 128 rows, <= 64 tokens a block)\n")?
+        std.sys.Stdio.write_out("  parity against gemm_nvfp4_w4a16 (the shipped 4-lane kernel), 16 per-token references\n")?
+
+        let codes = cuda.Gpu.alloc(s7t_round(rows * (cols / 2u64), S7T_CH_B))?
+        let scales = cuda.Gpu.alloc(s7t_round(rows * (cols / 16u64), S7T_CH_B))?
+        let x = cuda.Gpu.alloc(s7t_round(tokens * cols * 4u64, S7T_CH_B))?
+        let y = cuda.Gpu.alloc(s7t_round(tokens * rows * 4u64, S7T_CH_B))?
+        s7t_fill(codes, blood_inference.pattern(4096u64, 7u64))?
+        s7t_fill(scales, blood_inference.pattern(4096u64, 13u64))?
+        s7t_fill(x, blood_inference.pattern(4096u64, 3u64))?
+        cuda.Gpu.sync()?
+
+        // p64: 16 tokens at once
+        cuda.Gpu.gemm_nvfp4_p64(codes, scales, x, y, rows, cols, ts, tokens)?
+        cuda.Gpu.sync()?
+
+        // per-token reference: x token t's row -> lane 0 of a 4-lane w4a16 call (other lanes zero)
+        let xr: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?,
+        ]
+        let yr: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?,
+        ]
+        let row: Vec<f32> = Vec.with_capacity(cols)
+        for _ in 0..cols { row.push(0.0f32) }
+        // lanes 1..3 stay zero (the comment above); cudaMalloc memory is not zeroed
+        cuda.Gpu.upload(xr[1u64], row.view_of())?
+        cuda.Gpu.upload(xr[2u64], row.view_of())?
+        cuda.Gpu.upload(xr[3u64], row.view_of())?
+        let worst: f32 = 0.0f32
+        let bad: u64 = 0u64
+        let agree: u64 = 0u64
+        let got: Vec<f32> = Vec.with_capacity(rows)
+        let refv: Vec<f32> = Vec.with_capacity(rows)
+        for _ in 0..rows { got.push(0.0f32); refv.push(0.0f32) }
+        for t in 0..tokens {
+            // token t's x row (cols floats) -> host, then into lane 0's x buffer
+            cuda.Gpu.download_at(mut row, 0u64, x, t * cols, cols)?
+            cuda.Gpu.upload(xr[0u64], row.view_of())?
+            cuda.Gpu.gemm_nvfp4_w4a16(yr[0u64], yr[1u64], yr[2u64], yr[3u64],
+                codes, scales, xr[0u64], xr[1u64], xr[2u64], xr[3u64],
+                rows, cols, ts, 1u64)?
+            cuda.Gpu.sync()?
+            cuda.Gpu.download_at(mut got, 0u64, y, t * rows, rows)?
+            cuda.Gpu.download_at(mut refv, 0u64, yr[0u64], 0u64, rows)?
+            let imax_g: u64 = 0u64
+            let imax_r: u64 = 0u64
+            for r in 0..rows {
+                let d = got[r] - refv[r]
+                let ad: f32 = if d < 0.0f32 { -d } else { d }
+                if ad > worst { worst = ad }
+                if ad > S7T_BOUND { bad = bad + 1u64 }
+                if got[r] > got[imax_g] { imax_g = r }
+                if refv[r] > refv[imax_r] { imax_r = r }
+            }
+            if imax_g == imax_r { agree = agree + 1u64 }
+        }
+        std.sys.Stdio.write_out("  parity: worst |d| ${worst} (bound ${S7T_BOUND}), tokens > bound ${bad}, argmax ${agree}/${tokens}\n")?
+        assert worst <= S7T_BOUND
+        assert bad == 0u64
+        assert agree == tokens
+
+        // tail arm: p64 with 13 tokens must agree with the 16-token run on tokens 0..12
+        let y13 = cuda.Gpu.alloc(s7t_round(S7T_TOK_ODD * rows * 4u64, S7T_CH_B))?
+        cuda.Gpu.gemm_nvfp4_p64(codes, scales, x, y13, rows, cols, ts, S7T_TOK_ODD)?
+        cuda.Gpu.sync()?
+        let g13: Vec<f32> = Vec.with_capacity(rows)
+        let g16: Vec<f32> = Vec.with_capacity(rows)
+        for _ in 0..rows { g13.push(0.0f32); g16.push(0.0f32) }
+        let wtail: f32 = 0.0f32
+        for t in 0..S7T_TOK_ODD {
+            cuda.Gpu.download_at(mut g13, 0u64, y13, t * rows, rows)?
+            cuda.Gpu.download_at(mut g16, 0u64, y, t * rows, rows)?
+            for r in 0..rows {
+                let d = g13[r] - g16[r]
+                let ad: f32 = if d < 0.0f32 { -d } else { d }
+                if ad > wtail { wtail = ad }
+            }
+        }
+        std.sys.Stdio.write_out("  tail arm (13 tokens): worst |d| vs the 16-token run ${wtail}\n")?
+        assert wtail <= S7T_BOUND
+
+        // arm 2: rate -- ffn gate shape (19968 x 6656, 74.76 MB), 8 tokens vs 64 tokens
+        let rrows = S7T_RATE_ROWS
+        let rcols = S7T_RATE_COLS
+        let rcodes = cuda.Gpu.alloc(s7t_round(rrows * (rcols / 2u64), S7T_CH_B))?
+        let rscales = cuda.Gpu.alloc(s7t_round(rrows * (rcols / 16u64), S7T_CH_B))?
+        s7t_fill(rcodes, blood_inference.pattern(4096u64, 11u64))?
+        s7t_fill(rscales, blood_inference.pattern(4096u64, 17u64))?
+        let x8 = cuda.Gpu.alloc(s7t_round(8u64 * rcols * 4u64, S7T_CH_B))?
+        let y8 = cuda.Gpu.alloc(s7t_round(8u64 * rrows * 4u64, S7T_CH_B))?
+        let x64 = cuda.Gpu.alloc(s7t_round(64u64 * rcols * 4u64, S7T_CH_B))?
+        let y64 = cuda.Gpu.alloc(s7t_round(64u64 * rrows * 4u64, S7T_CH_B))?
+        s7t_fill(x8, blood_inference.pattern(4096u64, 5u64))?
+        s7t_fill(x64, blood_inference.pattern(4096u64, 5u64))?
+        cuda.Gpu.sync()?
+
+        let t8 = s7t_time_p64(rcodes, rscales, x8, y8, rrows, rcols, ts, 8u64)?
+        let t64 = s7t_time_p64(rcodes, rscales, x64, y64, rrows, rcols, ts, 64u64)?
+        let mb = (rrows * (rcols / 2u64) + rrows * (rcols / 16u64)).to_f32() / 1.0e6f32
+        std.sys.Stdio.write_out("  ffn gate (19968x6656, ${mb} MB): p64 8 tokens ${t8} us, 64 tokens ${t64} us\n")?
+        std.sys.Stdio.write_out("  tok/s on the weight pass: 8 tokens ${8000.0f32 / t8}, 64 tokens ${64000.0f32 / t64}\n")?
+        // the claim: one weight pass serves 64 tokens at <= 1.5x the 8-token time
+        assert t64 <= t8 * 1.5f32
+        std.sys.Stdio.write_out("  rate arm PASS: 64-token time <= 1.5x 8-token time (weight read amortized)\n")?
+    }
+}

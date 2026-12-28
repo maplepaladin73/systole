@@ -4224,6 +4224,103 @@ section 8.23's measurements rule out. Item 1 is delivered as section 8.24. The b
 takes `-I` not `--include-paths`; wmma needs the 4-arg `mma_sync` on this header) are recorded so
 the port does not rediscover them.
 
+
+### 8.84 P1 prefill chunk 8 -> 64: the wide-chunk weight kernel `gemm_nvfp4_p64` built (CPU-only)
+
+The 8-position chunk at 262144, head_all, depth 4 (8.76c) is 43.15 ms = 5.39 ms/pos =
+185 tok/s (the 8.72 wrap-batch took a chunk from 53.32 to 45.3 ms; the ring took it to
+43.15). Its slices, priced from the measured numbers (`fourlane-s4-forward-evidence/
+prefill-chunk64/probe_chunk64.py`):
+
+| slice | measured | floor (1.79 TB/s) | gap | what to port |
+|---|---|---|---|---|
+| weights, 68 layer calls, 18.51 GB through `gemm_nvfp4_tma` | 23.67 ms (814 GB/s) | 10.76 ms | 12.9 ms | NT-wide mma tiles (`gemm_nvfp4_p64`) |
+| full-span attn, 17 calls x 698 us | 11.87 ms | 1.4 ms | 10.5 ms | 96-row query tile (PROWS=96, PBN=32) |
+| wrapped window, 51 calls x 38.6 us | 1.97 ms | - | - | share the KV tile across query rows |
+| six elementwise families (8.66 trace 6.9 %) | 2.98 ms | - | - | already fused to one launch a family |
+| rest (kv_put, loop, head 0.757 GB, sync) | 2.67 ms | 0.42 ms | 2.25 ms | - |
+
+**The chunk-size lever.** One weight pass is per CHUNK, not per position: 18.51 GB is read
+once whatever the width. Chunk 64 would amortise that same 23.7 ms read over 8x the tokens
+-> ceiling ~2,700 tok/s at the current 814 GB/s rate, ~4,650 at the 1.4 TB/s W4A16 gate,
+~5,950 at the 1.79 TB/s floor (bar: >= 600 tok/s, 3.2x today).
+
+**What attention does at chunk 64 (the catch).** `kv_attn_partial_m` serves 8 query rows a
+call (8 warps = 8 positions), so chunk 64 would issue 8x the full-span calls = 136 x 698 us
+= 94.9 ms, twice the 64-token weight pass, unless the prompt attention also gets a wider
+query tile. Basalt's prompt geometry is the model: `PNW=6, PROWS=96` (6 positions x 16
+heads, G=32/2), `PBN=32` KV cells; a 96-row tile reads a 32-cell KV tile once per 16 query
+heads. So P1 has two halves: the wide GEMM (this iteration) and the 96-row prompt attention.
+
+**Built this iteration (CPU-only; port 8011 serving, 25.7 GB of the 5090 in use).**
+`fourlane-s4-forward-evidence/prefill-chunk64/p64_kernel.cu` =
+`gemm_nvfp4_p64`, the 8.82 `gemm_nvfp4_w4a16` body generalized from 4 live + 4 pad token
+columns (NT=1) to NT token tiles of 8 (`P64_NT=2` -> 16 tokens a block): one decoded weight
+fragment feeds NT mma m16n8k16 f16 f32 tiles into `d[NT][4]`, activations staged as f16 in
+shared, 3-stage cp.async ring, 128 threads, 64-row blocks, grid (row tiles, token tiles).
+ptxas sm_120: 77 regs, 0 spills, 46,080 B static smem (<= 48 KB, 2 blocks/SM possible),
+32 HMMA (NT=2 x 16 groups), 32 LDGSTS.128 + 8 LDGSTS.64. Spliced into the shim + FFI by
+`gen_p64.py` (`cuda.Gpu.gemm_nvfp4_p64(codes, scales, x, y, rows, cols, ts, tokens)`):
+`blood check`, `blood build blood_inference.main --release` (LIBRARY_PATH=/tmp) green;
+gcc -fsyntax-only on the shim green. NOT wired into `forward_prefill` (the 64-position
+loop and the 96-row attention are the next iteration's work).
+
+New GPU gate `prototype/zz_s7t_chunk64_gemm.blood` (written before the window):
+* parity: `gemm_nvfp4_p64` (16 tokens) against 16 per-token `gemm_nvfp4_w4a16` references
+  (each token's x row in lane 0, other lanes zero) on a 64 x 6656 real-width rectangle:
+  worst |d| <= 0.05, every token's argmax agrees; tail arm (13 tokens vs 16) leaves the
+  odd columns untouched;
+* rate: ffn gate shape (19968 x 6656, 74.76 MB) 8 tokens vs 64 tokens: the 64-token call
+  must cost <= 1.5x the 8-token call (same weight read, 8x tokens).
+
+Gate (GPU window, `BLOOD_PACK` set):
+```
+cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+BLOOD_PACK=<pack> blood test zz_s7t_chunk64_gemm.blood --release --show-output
+```
+CPU gates this iteration: `blood check` ok; `blood build blood_inference.main --release` ok;
+`blood test glimmer_serve4.blood --release` 20/20; glimmer_math 5/7 (the 2 failures are
+`glimmer_elem.blood` / `glimmer_resident.blood` GPU tests: `cuda.Live` unavailable with
+8011 serving, expected in a CPU-only window).
+
+Also priced, independently of P1: the 9th-token step (`batch_step_duty` always calls
+`forward_looped_res4` after a chunk) costs 37.78 ms at 262144, so one iteration is ~81 ms
+for 9 tokens = 111 tok/s; skipping it when no lane decodes gives 185 tok/s (1.7-1.9x at 262K).
+
+Evidence: `fourlane-s4-forward-evidence/prefill-chunk64/README.md` (probe.py, probe.log,
+p64_kernel.cu, gen_p64.py). Study: `STUDY.md` 2026-12-28 05:20 entry.
+
+### 8.84c P1a weight kernel geometry E: one weight pass for a 64-token chunk (CPU-only)
+
+The 8.84 kernel generalized `gemm_nvfp4_w4a16` to NT token tiles, but with NT=2 (16 tokens
+a block) a 64-token chunk still made 4 token-tile blocks per row tile, each re-reading the
+whole weight (the 74.76 MB ffn shape moves 2,600 blocks apart, so the re-reads go to DRAM),
+and f32 x was read by every row-tile block (532 MB a call, 7x the weight bytes). The 07:22
+window measured the consequence: 99.3 us at 8 tokens, 396.5 us at 64 = 4.0x (gate 1.5x).
+
+Geometry E is the shape basalt's wide instance already uses (`nvfp4_wide(nt)`: RS=128,
+CS=2, CH=256, ST=4, NT; CUTLASS examples/79 for the block-scaled sm_120 tile):
+128 weight rows x CS=2 column halves = 16 warps = 512 threads, one block per row tile
+holding all <= 64 tokens (grid `(ceil(rows/128), 1)`), a 4-stage cp.async ring over CH=128
+(stage 128 rows x 64 B codes + 8 B scales = 9,216 B), NT=4 n-tiles of 8 tokens per warp,
+and f16 activations: a one-launch `p64_cvt_x` (raw PTX `cvt.rn.f16.f32`, the w4a16 rounding)
+converts the whole x [tokens][cols] once per call into a lazily grown scratch, and the
+kernel stages a double-buffered 64 x 128 shared f16 tile. Dynamic smem 71,680 B -> 1
+block/SM at 16 warps/SM; ptxas sm_120 96 registers, 0 spills, 0 stack, 32 HMMA, 32 LDGSTS.
+
+Also fixed in the same commit: the 8.84/8.85 kernel's dynamic shared array was named
+`smem`, which the earlier kernels concatenated into the same NVRTC TU already declare; the
+combined TU failed with `declaration is incompatible with previous "smem"` (the standalone
+compile never saw it). It is `p64_smem` now and `nvrtc_shim_check.py` (the real 12-part
+concatenation) compiles 0 errors on sm_120; the 512 threads fill all 256 entries of both
+LUTs. CPU gates green: NVRTC standalone + shim TU rc=0, gcc -fsyntax-only shim rc=0,
+`blood check`, `blood build blood_inference.main --release`, `blood lint` no findings in
+zz_s7t, glimmer_serve4 20/20, glimmer_http 9/9, glimmer_sample 4/4, pack_engine 1/1,
+zz_s7b_tokens 4/4. **GPU not free** (port 8011 serving, 25.7 GB used): `zz_s7t` parity +
+rate (8 vs 64 tokens <= 1.5x), expected 64-token ~100-150 us, not yet measured.
+
+Evidence: `fourlane-s4-forward-evidence/prefill-chunk64/README-geomE.md`.
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
@@ -4286,6 +4383,10 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | split-K for the W4A16 decode kernel: K-slice work items `(row tile, K slice)` with the tile-major grid `tiles * ks`, per-slice f32 partials in a persistent workspace, a per-tile `atomicAdd` ticket, the last slice summing partials in slice order (`__ldcg`) x ts and resetting the ticket; launcher ks by `waves * (chunks + 1)` over the 340 block slots (§8.80) | basalt `src/kernels/cuda/window_gemm.cuh` (MIT) lines 194-217 and 473-540 for the `ks`/`cps` slice item, workspace partials, ticket writer and slice-order sums; llama.cpp `ggml-cuda/conv3d.cu` (MIT) lines 237-260, 343-356 for the two-phase split-K slice bounds; the 340-slot wave arithmetic and the launcher cost model are ours |
 | the W4A16 decode kernel's per-group decoders as 256-entry shared tables (`s_tab` f16x2 scale broadcast, `c_tab` f16x2 code byte), bit-identical to the arithmetic decoders, group body 82 -> 38 SASS instructions (§8.81) | vLLM `marlin_utils_fp4.py` (Apache-2.0) for the Marlin-lineage LUT/permuted decompress that keeps the inner loop to a table read per value; basalt `nvfp4_grouped_mma.cuh` (MIT) lines 177-187 for the E2M1/E4M3 decode tables; the 256-entry f16x2 tables, block-init scheme and SASS count are ours |
 | the W4A16 decode kernel wired into the four-lane decode path (`dev_matvec_into4` -> `gemm_nvfp4_w4a16`, auto split-K per shape), the split-K ticket zeroing as a stream `cudaMemsetAsync` so the decode-graph capture stays legal (§8.83) | kernel credit as §8.78-8.82 (basalt `window_gemm.cuh`, vLLM Marlin, CUTLASS 79, llama.cpp `mmvq.cu`); the stream-memset-vs-pageable-memcpy capture constraint is the CUDA stream-capture rule, not borrowed code |
+
+| the wide-chunk prefill weight kernel (NT token tiles: one decoded weight fragment feeding NT 8-column mma tiles, 64-row blocks, 128 threads, 3-stage cp.async ring, grid over row tiles x token tiles) for prefill chunk 8 -> 64 (§8.84, `gemm_nvfp4_p64`) | basalt `src/kernels/cuda/window_gemm_nvfp4.cu` (MIT) for the per-warp token-column base and NT-wide accumulator shape and `window_gemm.cuh` (MIT) for the wider-tile register budget and kHoldB rules; CUTLASS `examples/79_blackwell_geforce_gemm` (BSD-3) for the sm_120 block-scaled GEMM geometry; the token-column = mma n-axis mapping and the 8-token-per-mma-tile layout (replacing the shipped decode kernel's 4-live/4-pad columns) are ours |
+| the chunk-64 attention scaling check: `kv_attn_partial_m` serves 8 query rows a call, so chunk 64 would issue 8x the full-span calls at 698 us each (94.9 ms, 2x the 64-token weight pass) unless the prompt attention also takes a 96-row query tile (6 positions x 16 heads, PROWS-the-basalt-way) (§8.84) | basalt `gqa_prompt_f16.cuh` (MIT) `PNW=6, PROWS=96, PBN=32`, GQA group-16 head packing; the pricing against this engine's measured 698 us call is ours |
+| the geometry E wide-chunk weight kernel: 128-row block x CS=2 column halves (16 warps/512 threads), all <= 64 tokens in one block so each row tile's codes+scales are read once, 4-stage cp.async ring over CH=128, f16 x staged double-buffered in shared (`gemm_nvfp4_p64` §8.84c) | basalt `src/kernels/cuda/window_gemm_nvfp4.cu` (MIT) `nvfp4_wide(nt)` RS=128 / CS=2 / CH / ST / NT instance and `window_gemm.cuh` (MIT) per-warp token-column base + acc[NT][4]; CUTLASS `examples/79_blackwell_geforce_gemm` (BSD-3) block-scaled tile; the p64_cvt_x one-launch f16 x scratch is the `bi_gemm_nvfp4_tma` `g_xh_ws` pattern |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.
