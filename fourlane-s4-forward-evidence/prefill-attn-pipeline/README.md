@@ -23,9 +23,12 @@ staging block replaced by a DEPTH-stage `cp.async` ring:
   (sm_120 100 KB per-SM cap; 1 block/SM, like the shipped kernel);
 - prologue: up to DEPTH tiles issued with `cp.async.cg` 16 B (cells) and `cp.async.ca` 4 B
   (scales), one `commit_group` a tile (empty groups when fewer tiles exist);
-- walk: `cp.async.wait_group(DEPTH-1)` + one `__syncthreads()`, compute on stage `t % DEPTH`
-  with the shipped body, then after the end-of-tile `__syncthreads()` issue tile `t + DEPTH`
-  into the freed stage and commit. Same two barriers a tile.
+- walk: `cp.async.wait_group(DEPTH-1)` while `ti + DEPTH < ntiles` (all DEPTH most recent
+  groups are real tiles) and `cp.async.wait_group 0` in the tail (8.76b: the wait no longer
+  leans on an empty `commit_group` counting as a pending group), + one `__syncthreads()`,
+  compute on stage `t % DEPTH` with the shipped body, then after the end-of-tile
+  `__syncthreads()` issue tile `t + DEPTH` into the freed stage and commit. Same two
+  barriers a tile.
 
 `gen_pipeline_kernel.py` extracts the shipped kernel body from `vendor/cuda/shim.c` and emits
 the twin CUDA source as a C string literal (`BI_KV_MP_SRC`, spliced before `BI_KV_M4_SRC`); the
@@ -59,13 +62,39 @@ Rate -> chunk (17 calls): 1790 GB/s -> 75 us -> 32.5 ms; 814 GB/s -> 165 us -> 3
 2. rate at 262136, groups 85 / 170 / 256, median of 5, depth 1 (shipped) vs 2 / 4 / 8;
 3. chunk at 262144 (`head_all`) with `BLOOD_ATTN_DEPTH=2/4/8` against 45.3 ms.
 
-## Status
+## Status (8.76a: measured, then 8.76b: gate + tail-wait fix; GPU rerun pending)
 
-The iteration ran with port 8011 serving on the 5090 (~25.7 GB used): **CPU-only**. The short
-parity arm did run during the check (only those kernels): depths 2/4/8 gave worst |d| 0.0 at
-262136 / 170 groups (`parity.log`). The wrapped-ring and tail arms hit one gate bug on the
-first run (`wl.windowed` vs `l.windowed`, fixed) and are not yet run; the rate sweep and the
-chunk arm are deferred to a free GPU window:
+The first GPU run (a free window) measured the ring at 262136 / 170 groups, median of 5:
+shipped **810.2 us** a call -> depth 2 **689.9 us (1.174x)**, depth 4 694.8, depth 8 704.8;
+groups 85: 784.5 -> 660.5 us (1.188x), groups 256: 1075.0 -> 917.4 us (1.172x). Chunk at
+262144 (head_all): **45.32 ms -> 43.25 ms at depth 2** (-4.6 %; depth 4 43.33, depth 8
+43.52). Full-span parity: worst |d| 0.0 at all three depths. The wrapped-ring snapshot arm
+failed its assert (`worst |d| = 1.524` at depth 2) and the tail arm did not run.
+
+8.76b (CPU-only; port 8011 listening, ~25.7 GB used) fixed what that failure exposed:
+
+1. the gate aliased the batch's eight outputs into one buffer (`sc.out` x 8, `wsc.out` x 8)
+   while `kv_attn_combine` launches one block per position and writes the same 32 x 128
+   floats from all eight -- a race that is invisible when all eight outputs are equal (the
+   full-span arm: same Q, no mask) but decides the answer on the wrapped arm, where the
+   eight `my_lo` offsets differ. The gate now allocates eight output buffers per arm; the
+   main arm also uses eight different queries so the `part8` fold is checked per batch;
+2. the ring's wait is now `wait_group(DEPTH-1)` only while `ti + DEPTH < ntiles`, else
+   `wait_group 0`, so a tail with fewer than DEPTH real tiles cannot lean on an empty
+   `commit_group` (FlashInfer's `msa_sparse_decode_fp8kv_sm103/c12.cuh` `ISSUE` macro and
+   CUTLASS `sm80_mma_multistage.hpp` prologue both commit empty groups positionally, so
+   the old wait was probably fine, but the new one is correct either way and costs a few
+   microseconds at the end of a long span).
+
+CPU gates after the fix: `gcc -fsyntax-only vendor/cuda/shim.c` rc=0; NVRTC sm_120
+(`nvrtc_check.py`) rc=0; `ptxas -v` mp2 125 / mp4 119 / mp8 120 regs, 0 spills (shipped m
+127); `gen_pipeline_kernel.py` output == the `BI_KV_MP_SRC` block in `shim.c`; `blood
+check` ok; `blood build blood_inference.main --release` ok (`LIBRARY_PATH=/tmp`); `blood
+lint` no findings on the gate; CPU tests green (glimmer_math 7/7, glimmer_http 9/9,
+glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine 1/1, zz_s7b_tokens 4/4).
+
+Pending on a free GPU window: the wrap/tail parity arms, the rate sweep, and the chunk
+with `BLOOD_ATTN_DEPTH=2/4/8`:
 
 ```sh
 # card free (ss -ltn | grep 8011 empty, nvidia-smi < 20 GB used)
@@ -73,7 +102,7 @@ cd prototype
 BLOOD_PACK=~/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt \
   blood test zz_s7s_attnpipeline.blood --release --show-output
 BLOOD_PACK=~/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt BLOOD_ATTN_DEPTH=2 \
-  blood test zz_s7s_attnpipeline.blood --release --show-output -k chunk
+  blood test zz_s7s_attnpipeline.blood --release --show-output -k 262144
 # ... 4 and 8; then the regression suite (zz_s6_prefill_parity, zz_s6_prefill_batch,
 # zz_s5_262k, zz_s7p_wrapbatch, zz_s7n_prefill_sync, zz_s7j_bign)
 ```

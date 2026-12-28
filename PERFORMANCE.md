@@ -4058,7 +4058,8 @@ stage = 16 positions x 256 B of cells + ksf[16] + vsf[16] = **4,224 B**, so the 
 shared is 65,536 B of split-f16 Q + DEPTH x 4,224 = **73,984 / 82,560 / 99,328 B** against
 sm_120's 100 KB per-SM cap (1 block/SM, like the shipped kernel). The prologue issues up
 to DEPTH tiles (`cp.async.cg` 16 B cells, `cp.async.ca` 4 B scales) with one
-`commit_group` a tile; the walk waits `cp.async.wait_group(DEPTH-1)` + one
+`commit_group` a tile; the walk waits `cp.async.wait_group(DEPTH-1)` while
+`ti + DEPTH < ntiles` and `cp.async.wait_group 0` in the tail (8.76b), then one
 `__syncthreads()`, computes the tile on stage `t % DEPTH` with the shipped body's own
 arithmetic, then after the end-of-tile `__syncthreads()` issues tile `t + DEPTH` into the
 freed stage. Same two barriers a tile; the 8.72 snapshot resolution, the 8.72 `my_lo` /
@@ -4068,7 +4069,8 @@ freed stage. Same two barriers a tile; the 8.72 snapshot resolution, the 8.72 `m
 The generator (`fourlane-s4-forward-evidence/prefill-attn-pipeline/gen_pipeline_kernel.py`)
 emits the twin CUDA source as a C string literal from the shipped kernel body verbatim, so
 the arithmetic is literally the shipped source; `--apply` splices it into `shim.c` before
-`BI_KV_M4_SRC`. The Blood side is one new FFI pair (`kv_attn_batch_mp`, `bi_kv_attn_batch_mp`
+`BI_KV_M4_SRC` (and replaces the block on a re-run, so the generator stays the single
+source). The Blood side is one new FFI pair (`kv_attn_batch_mp`, `bi_kv_attn_batch_mp`
 + `bi_kv_attn_launch_mp`) with the shipped launcher's validation and fold, a `depth`
 parameter on `kv_attend_dev8` / `kv_attend_dev8_wrap` (default 0 = shipped), and
 `BLOOD_ATTN_DEPTH` read once per chunk in `forward_prefill` (0/absent = shipped). `std.sys.Env`
@@ -4094,12 +4096,12 @@ worth **9.5-12.8 ms (21-28 % of the chunk)**, the biggest single lever in the ch
 port 8011 was serving, so only those short kernels ran): depth 2/4/8 against the shipped
 `kv_attn_batch_m` at 262136 positions, 8 positions, 170 groups -- **worst |d| = 0.0 at all
 three depths** (bit-identical: same source, same arithmetic, same partials). The wrapped
-ring snapshot arm and the non-multiple-of-16 tail arm of `zz_s7s_attnpipeline.blood` are
-written and not yet run (their first run hit a gate bug, `wl.windowed` vs `l.windowed`,
-fixed). **The depth sweep (85/170/256 groups) and the chunk at 262144 with
-`BLOOD_ATTN_DEPTH=2/4/8` are pending the GPU gate window** -- on the serving card:
-`ss -ltn | grep 8011` (must be free), `nvidia-smi` (< 20 GB used), stop
-`systole-serve-guard.timer` first if free.
+ring snapshot arm failed its assert on that run (`worst |d| = 1.524` at depth 2) and the
+tail arm never ran; see **8.76b** for the cause (the gate aliased the batch's eight
+outputs into one buffer) and the hardening of the tail wait. **The rerun (wrap/tail arms,
+the depth sweep 85/170/256 groups, and the chunk at 262144 with `BLOOD_ATTN_DEPTH=2/4/8`)
+is pending the GPU gate window** -- on the serving card: `ss -ltn | grep 8011` (must be
+free), `nvidia-smi` (< 20 GB used), stop `systole-serve-guard.timer` first if free.
 
 Gate: `prototype/zz_s7s_attnpipeline.blood` -- parity of depths 2/4/8 vs shipped (262136 /
 170 groups, wrapped-ring snapshot with the 32-slot ring at pos0 30, tail span 32 groups 8,
@@ -4126,6 +4128,47 @@ mbarrier_wait on the staged smem B, :2754-2769 stage rotation and phase flip; CU
 `.../sm100_fmha_load_cpasync_warpspecialized.hpp`:208-210 `cp_async_zfill<16>` -- the
 multi-stage async staging ring is the same idea; the ring in this kernel is ours, without
 warpspecialisation because the 8 warps here are the 8 batch positions).
+
+### 8.76b The ring's tail wait no longer leans on empty commits, and the parity gate stops aliasing outputs
+
+The first GPU run of the 8.76 ring (depth 2, 4, 8) measured **+17-19 % a call and -4.6 % a
+chunk at depth 2** (262136 / 170 groups: 810.2 -> 689.9 us; chunk 45.32 -> 43.25 ms; depth
+4/8 no better), and the full-span arm was **bit-identical** (worst |d| 0.0 at all three
+depths). The wrapped-ring snapshot arm failed its parity assert (`worst |d| = 1.524` at
+depth 2). Two things were wrong there:
+
+* **The gate aliased all eight output buffers of a batch into one scratch output**
+  (`sc.out` x 8, `wsc.out` x 8 in `zz_s7s_attnpipeline.blood`). `kv_attn_combine` launches
+  `nbatch` blocks (one per position, `ctaid.x >> 5`) that all write the same 32 x 128
+  floats, so the "reference" and the "got" were whichever block finished last. On the
+  full-span arm that was harmless because all eight positions' outputs are identical
+  (same Q, no mask binds); on the wrapped arm the eight positions differ (their `my_lo`
+  offsets differ: 0/0/0/1/2/3/4/5), so a change in winner reads as a parity failure. The
+  gate now allocates one output buffer per position for both the shipped and the depth
+  calls, and the main arm also gives the eight positions eight different queries so the
+  fold of `part8` is actually checked per batch. (The production helpers
+  `kv_attend_dev8`/`kv_attend_dev8_wrap` already pass eight distinct outputs.)
+* **The ring's `cp.async.wait_group(DEPTH-1)` assumed an empty `commit_group` counts as a
+  pending group.** That reading is the one FlashInfer's `ISSUE` macro and CUTLASS's
+  `sm80_mma_multistage` prologue (`if (k_tile_count <= 0) clear(...)` + `cp_async_fence()`,
+  then `cp_async_wait<Stages-2>`) both rely on, so it is probably right -- but it does not
+  have to be leaned on. The ring now waits with `wait_group(DEPTH-1)` only while
+  `ti + DEPTH < ntiles` (all DEPTH most recent groups are real tiles); once fewer than
+  DEPTH tiles are still ahead (the tail of a long span, and any `ntiles < DEPTH` span like
+  the wrapped arm's `ntiles = 1`), it waits `wait_group 0`. Under positional semantics this
+  is a no-op (the result is bit-identical); under a count-based reading it removes the
+  hazard. Full-span cost: the last DEPTH of ~97 iterations wait for the tile just issued
+  (a copy that was issued an iteration earlier), a few microseconds a call.
+
+CPU-only again (port 8011 listening, 25.7 GB used): `gcc -fsyntax-only`, NVRTC sm_120
+(`mp2/mp4/mp8` present), `ptxas -v` 125/119/120 regs 0 spills, `blood check`,
+`blood build blood_inference.main --release`, CPU tests all green. The wrap/tail arms, the
+rate sweep and the chunk gate still need a free GPU window. Sources read for the
+empty-group question: FlashInfer `attention/msa_sparse_decode_fp8kv_sm103/c12.cuh` (the
+`ISSUE` macro's `else { cpcommit(); cpcommit(); }` keeps the K/V group count at
+`2 * NSTAGE`, the consumer waits `cpwait<2 * NSTAGE - 1>`), CUTLASS
+`include/cutlass/gemm/collective/sm80_mma_multistage.hpp` (prologue `cp_async_fence()`,
+consumer `cp_async_wait<Stages-2>()`), and `include/cutlass/arch/memory_sm80.h`.
 
 ## 8bis. The roadmap this work now follows
 
