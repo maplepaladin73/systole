@@ -54,3 +54,13 @@ and nothing but the fact is carried across.
   base and NT-wide accumulator) and CUTLASS `examples/79_blackwell_geforce_gemm` (BSD-3,
   block-scaled sm_120 tile). The kernel, launcher and `p64_cvt_x` are written here; the one-launch
   f16 x scratch copies the existing `bi_gemm_nvfp4_tma` `g_xh_ws` pattern in this repository.
+- **P1b 32-cell prefill attention H32 (8.86b) and its inner-loop tightening (8.86c)** —
+  `kv_attn_partial_h32` + `kv_attn_combine_p64` in
+  `fourlane-s4-forward-evidence/prefill-attn64/attn_h32_kernel.cu` / `attn_combine_kernel.cu`.
+  Technique level: the staged f16 K/V tile, `ldsm` B-fragments, `pack_h2` P fragments and
+  `exp2` online softmax from basalt `src/kernels/cuda/gqa_prompt_i8.cuh` (MIT, lines 160-215);
+  the exact-equality rescale skip (no_correction path / `softmax_rescale_threshold_log2`) from
+  FlashInfer `batch_invariant/mla/kernel/mla_decode/throughput_2cta/resources.py` (Apache-2.0,
+  lines 3205-3225) and `helpers/ops.py` (lines 129-145). The block-cooperative K/V dequant,
+  the register Q A-fragment layout, the 18-u32 / 34-half bank padding and the 32-cell tile
+  geometry are ours; no code was copied.
