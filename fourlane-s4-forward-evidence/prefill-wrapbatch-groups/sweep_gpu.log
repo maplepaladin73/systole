@@ -1,0 +1,18 @@
+GPU window run on the 5090 (lead, 2026-12-27 19:09-19:37, serving on :8011 stopped, main 7be1d56)
+command: BLOOD_TEST_COHORT=0 BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_TIMEOUT_MS=900000 blood test zz_s7q_wingroups.blood --release --show-output
+
+glimmer.s7q the wrapped windowed batch attention swept over its group count (depth 0, Direct) release
+  pass cases=1
+s7q wrapped windowed batch_m: cap 2048 groups_alloc 32 npos0 100001, one lane
+WING_GROUPS groups=32 blocks=64 us=38.573
+WING_GROUPS groups=64 blocks=128 us=37.531 worst_vs_32=5.90086e-6
+WING_GROUPS groups=85 blocks=170 us=39.214 worst_vs_32=7.748604e-6
+WING_GROUPS groups=128 blocks=256 us=61.346 worst_vs_32=1.0609627e-5
+WING_GROUPS groups=170 blocks=340 us=63.891 worst_vs_32=1.1265278e-5
+WING_GROUPS groups=256 blocks=512 us=89.279 worst_vs_32=1.2099743e-5
+WING_GROUPS worst_vs_32 over the sweep: 1.2099743e-5 (bound 0.05)
+s7q done
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+
+conclusion: the wrapped windowed call is ~38.6 us at the shipped 32 groups; 64 is a 1.0 us rounding,
+85 is worse, 128+ doubles (second wave / per-block fixed cost). The group raise is a measured negative.
