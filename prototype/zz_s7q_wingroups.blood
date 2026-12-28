@@ -1,0 +1,119 @@
+/// The wrapped windowed batch attention swept over its group count (8.73 probe).
+///
+/// 8.72's `kv_attend_dev8_wrap` takes its count from `kv_span_groups(l.groups, cap)`, where a
+/// windowed layer allocates `l.groups = kv_wave_group_window(2048) = 32` (KV_WINDOW_POSITIONS
+/// is 32, not 64), so the wrapped windowed attention launches 2 kv heads x 32 groups = 64
+/// blocks of 256 threads on 170 SMs -- 0.38 wave. This times the same
+/// `kv_attn_batch_m_wrap` call at a 2048-position ring, fully wrapped (npos0 = 100001, one
+/// lane), over groups 32..256 and checks every answer against the shipped 32-group answer
+/// within the attention parity bound (0.05). It changes no engine code; the gate for the
+/// group-raise change is a separate file. The stored 2048-window sweep (8.21) puts the
+/// split kernel's optimum at 64 groups, and its fold pays that gain back (8.73); this measures
+/// the m kernel's own 2048 curve before any raise is built.
+namespace glimmer
+
+priv const WING_CAP: u64 = 262144u64
+priv const WING_RING: u64 = 2048u64
+priv const WING_NPOS0: u64 = 100001u64
+priv const WING_REPS: u64 = 7u64
+
+priv fn wing_median(v: Vec<f32>) -> f32 {
+    let pick: f32 = v[0u64]
+    for i in 0..v.len() {
+        let lo: u64 = 0u64
+        let hi: u64 = 0u64
+        for j in 0..v.len() {
+            if v[j] < v[i] {
+                lo = lo + 1u64
+            }
+            if v[j] > v[i] {
+                hi = hi + 1u64
+            }
+        }
+        if lo < 3u64 && hi < 3u64 {
+            pick = v[i]
+        }
+    }
+    pick
+}
+
+test "s7q the wrapped windowed batch attention swept over its group count" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let c = kv_new_ranged_split(1u64, WING_CAP, WING_RING, 128u64, 64u64, 0u64, 4u64)?
+        let l = kv_layer_at(c, 0u64, 0u64)?
+        std.sys.Stdio.write_out("s7q wrapped windowed batch_m: cap ${l.cap} groups_alloc ${l.groups} npos0 ${WING_NPOS0}, one lane\n")?
+        let q = blood_inference.pattern(32u64 * 128u64, 11u64)
+        cuda.Gpu.upload(c.lanes[0u64].scratch.q, q.view_of())?
+        let kw = blood_inference.pattern(KV_ROWS, 3u64)
+        let vw = blood_inference.pattern(KV_ROWS, 5u64)
+        for p in 0..WING_RING {
+            kv_write(c, 0u64, 0u64, p, kw.view_of(), vw.view_of())?
+        }
+        cuda.Gpu.sync()?
+        let outs: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for _j in 0..8u64 {
+            outs.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+        }
+        let refs: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+        let counts: [u64; 6] = [32u64, 64u64, 85u64, 128u64, 170u64, 256u64]
+        let worst_all: f32 = 0.0f32
+        for i in 0..6u64 {
+            let g = counts[i]
+            cuda.Gpu.kv_attn_batch_m_wrap(l.cells, l.scales,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                c.lanes[0u64].scratch.part8,
+                outs[0u64], outs[1u64], outs[2u64], outs[3u64],
+                outs[4u64], outs[5u64], outs[6u64], outs[7u64],
+                WING_NPOS0, 8u64, l.cap, g, true,
+                c.lanes[0u64].scratch.snap_cells, c.lanes[0u64].scratch.snap_scales)?
+            cuda.Gpu.sync()?
+            let reps: Vec<f32> = Vec.with_capacity(WING_REPS)
+            for _r in 0..WING_REPS {
+                let t0 = std.sys.Clock.now()
+                cuda.Gpu.kv_attn_batch_m_wrap(l.cells, l.scales,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.q, c.lanes[0u64].scratch.q,
+                    c.lanes[0u64].scratch.part8,
+                    outs[0u64], outs[1u64], outs[2u64], outs[3u64],
+                    outs[4u64], outs[5u64], outs[6u64], outs[7u64],
+                    WING_NPOS0, 8u64, l.cap, g, true,
+                    c.lanes[0u64].scratch.snap_cells, c.lanes[0u64].scratch.snap_scales)?
+                cuda.Gpu.sync()?
+                reps.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+            }
+            let us = wing_median(reps)
+            let got = blood_inference.zeros(32u64 * 128u64)
+            cuda.Gpu.download(outs[0u64], mut got.view_of_mut())?
+            if i == 0u64 {
+                for j in 0..got.len() {
+                    refs.push(got[j])
+                }
+                std.sys.Stdio.write_out("WING_GROUPS groups=${g} blocks=${2u64 * g} us=${us}\n")?
+            } else {
+                let worst: f32 = 0.0f32
+                for j in 0..got.len() {
+                    let d = (got[j] - refs[j]).abs()
+                    if d > worst {
+                        worst = d
+                    }
+                }
+                if worst > worst_all {
+                    worst_all = worst
+                }
+                std.sys.Stdio.write_out("WING_GROUPS groups=${g} blocks=${2u64 * g} us=${us} worst_vs_32=${worst}\n")?
+            }
+        }
+        std.sys.Stdio.write_out("WING_GROUPS worst_vs_32 over the sweep: ${worst_all} (bound 0.05)\n")?
+        assert worst_all < 0.05f32
+        for j in 0..8u64 {
+            cuda.Gpu.release(outs[j])?
+        }
+        kv_free(c)
+        std.sys.Stdio.write_out("s7q done\n")?
+    }
+}
