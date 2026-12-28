@@ -161,12 +161,15 @@ fn dev_matvec_into(
     cuda.Gpu.gemv_nvfp4(dst, dev.codes[i], dev.scales[i], xs, rows, k, ts)?
 }
 
-/// Four products against one weight read, through the tensor-core GEMM `gemm_nvfp4_k4`: lanes
+/// Four products against one weight read, through the tensor-core GEMM `gemm_nvfp4_w4a16`: lanes
 /// 0..3 each get their own activation in and their own vector out, and the kernel reads the
-/// weights once as mma.sync f16 tiles with the decode in registers. The scalar kernel this
-/// replaced (`gemv_nvfp4_k4r`, 2.05x the four single-lane passes) was issue-bound; the tiles
-/// run the same read at memory speed. The two shape knobs it passes are the scalar kernel's
-/// and are ignored here.
+/// weights once as mma.sync f16 tiles with the E2M1 decode in registers (8.77-8.82, P0: the
+/// rate gate passed at 1,434 GB/s on the ffn gate shape, parity 6.87e-5 / 4 of 4 argmax lanes;
+/// PERFORMANCE.md 8.82). Same buffers and outputs as `gemm_nvfp4_k4t` (the 8.31 TMA GEMM the
+/// path ran before): the kernel is a drop-in, with the launcher's automatic split-K picking
+/// ks = 1 on the wide shapes and 2-3 on the 8704/6656-row ones (8.80: five-shape total
+/// 202.8 us for 272 MB vs k4t's 277.4 us). The shape knobs `gemm_nvfp4_k4t` accepted and
+/// ignored are gone.
 fn dev_matvec_into4(
     dev: Dev,
     offset: u64,
@@ -185,8 +188,8 @@ fn dev_matvec_into4(
     let .Some(i) = dev_index(dev, offset) else {
         fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
     }
-    cuda.Gpu.gemm_nvfp4_k4t(y0, y1, y2, y3, dev.codes[i], dev.scales[i], x0, x1, x2, x3, rows, k, ts,
-        16u64, 8u64)?
+    cuda.Gpu.gemm_nvfp4_w4a16(y0, y1, y2, y3, dev.codes[i], dev.scales[i], x0, x1, x2, x3, rows, k,
+        ts, 0u64)?
 }
 
 /// One projection's LoRA delta added into `y` at `yoff`, in a single launch.
