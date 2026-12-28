@@ -103,3 +103,6 @@ Not built (CPU-only iteration; no engine code changed).
 - `probe_fill.py` / `probe.log` — the tree arithmetic, the kernel walk table, the stored sweep
   and the fold, and the corrected price.
 - `gates.log` — CPU-only gate transcript (blood check, blood build, CPU test files).
+- `sweep_gpu.log` — the GPU run of the gate in a free window on the card: `zz_s7q_wingroups`
+  1/1 pass, groups 32 = 38.57 us, 64 = 37.53, 85 = 39.21, 128 = 61.35, 170 = 63.89,
+  256 = 89.28, worst abs d vs 32 groups 1.2e-5. The group raise is a negative.

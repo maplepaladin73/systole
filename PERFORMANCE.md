@@ -3866,24 +3866,44 @@ At the measured 2048-window optimum the fold pays the group gain back to a round
 kernel at one position, not `kv_attn_partial_m` at eight, so the m kernel's own 2048 curve is
 unmeasured (8.47's `BIGN_M` sweep is 262136 span and flat once one wave is filled, so it does
 not settle 2048); and the wrapped attention is only a slice of the 157 us a layer call.
-The m kernel's 2048 sweep is the gate: `prototype/zz_s7q_wingroups.blood` times
-`kv_attn_batch_m_wrap` at a 2048 ring, fully wrapped (`npos0 = 100001`), over groups 32..256
-and checks every answer against the 32-group answer within the 0.05 attention parity bound.
-It must be run in a free GPU window (the 5090 was serving on port 8011 at the time).
+**The m kernel's own 2048 sweep (GPU window on the 5090, `prototype/zz_s7q_wingroups.blood`,
+one lane, cap 2048 ring, `npos0 = 100001` fully wrapped, `kv_attn_batch_m_wrap`, 7 reps median
+with a sync inside each):**
 
-The change, if the sweep justifies it: allocate a larger `group_window` (candidate: 64, the
-8.21 2048-window optimum) and have `kv_attend_dev8_wrap` use the subject count for the wrapped
-span. `kv_batch_wrap_ok` requires all eight positions' counts to agree, and a wrapped
-windowed layer's spans are all `cap`, so one count serves the batch. `part8` is sized for
-`gmax = max(group_global, group_window) = 1543`, so up to 128 fits with no allocation change.
-Not built (CPU-only iteration; no engine code changed).
+| groups | blocks | wave | us | worst abs d vs the 32-group answer |
+|---|---|---|---|---|
+| **32 (shipped)** | 64 | 0.38 | **38.57** | -- |
+| 64 | 128 | 0.75 | **37.53** | 5.9e-6 |
+| 85 | 170 | 1.00 | 39.21 | 7.7e-6 |
+| 128 | 256 | 1.51 | 61.35 | 1.1e-5 |
+| 170 | 340 | 2.00 | 63.89 | 1.1e-5 |
+| 256 | 512 | 3.01 | 89.28 | 1.2e-5 |
+
+The raise is a **measured negative**: the wrapped windowed call is ~38.6 us at the shipped
+32 groups, 64 buys 1.0 us (a rounding), 85 is worse than 32, and 128 and up more than double.
+The call is not tile-count-bound: `per = ceil(2055/g)` gives 2 tiles a block at 85 and 128,
+and 256+ blocks spill past the one-block-an-SM shared-memory limit into a second wave; the
+shipped 4-tile block is no slower than the 2-tile one (38.6 vs 39.2 us), so the fixed
+per-block cost dominates. The windowed-attention slice of the 45.3 ms chunk is therefore
+51 x 38.6 us = **2.0 ms (4.3 %)**, not the 9.4 ms the first cut assumed, and the 157 us a
+layer call that 8.72 saved is the whole swap (`8 x (kv_put 2.1 + kv_attend 41.9)` against
+`kv_snap + kv_put_b8 + kv_attend_dev8_wrap`), not an expensive wrapped call.
+
+The change the sweep rules out: allocating a larger `group_window` (64, the 8.21 2048-window
+optimum of the split scalar kernel, or 128) and having `kv_attend_dev8_wrap` take the raised
+count for the wrapped span. With the m kernel's measured curve flat at 38-39 us through 85
+groups, the 64 raise is -1.0 us a call and the fold (0.262 us a group, 8.47) adds +8.4 us on
+top: a rounding at best, a 1.15 ms-a-chunk loss at 128. Not built; this PR is the recorded
+negative (no engine code changed).
 
 What was verified CPU-only (the 5090 was serving on port 8011, ~25.7 GB used): `blood check`
 ok, `blood build blood_inference.main --release` ok (`LIBRARY_PATH=/tmp`), CPU test files
 glimmer_math 7/7, glimmer_http 9/9, glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine
 1/1, zz_s7b_tokens 4/4. Evidence:
 `fourlane-s4-forward-evidence/prefill-wrapbatch-groups/` (README, `probe_fill.py`,
-`probe.log`, `gates.log`).
+`probe.log`, `gates.log`, `sweep_gpu.log`). The GPU gate on the card: `blood test
+zz_s7q_wingroups.blood --release --show-output` -> 1/1 pass (worst abs d vs the 32-group
+answer 1.2e-5, bound 0.05).
 
 Survey (technique level, credited in section 9): CUTLASS `examples/77_blackwell_fmha`
 (Apache-2.0) -- context-phase FMHA tiles Q/K per threadblock, the fill-matching lesson;

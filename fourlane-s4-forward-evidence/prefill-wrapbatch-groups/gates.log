@@ -3,4 +3,6 @@ CPU-only gates for 8.73 (port 8011 serving, ~25.7 GB used -> no GPU run)
   blood build blood_inference.main --release (LIBRARY_PATH=/tmp): ok
   CPU test files: glimmer_math 7/7, glimmer_http 9/9, glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine 1/1, zz_s7b_tokens 4/4
   probe_fill.py (corrected): ran, probe.log
-  zz_s7q_wingroups.blood: present, not run (GPU gate, needs a free card window)
+  zz_s7q_wingroups.blood: run in the lead's GPU window on the 5090 (2026-12-27 19:09-19:37):
+    blood test zz_s7q_wingroups.blood --release --show-output -> 1/1 pass, worst abs d vs 32 groups 1.2e-5 (bound 0.05)
+    groups 32=38.57us 64=37.53 85=39.21 128=61.35 170=63.89 256=89.28 -> the group raise is a negative (see sweep_gpu.log)
