@@ -1,0 +1,79 @@
+== 1. the shipped m kernel at 262136 positions (2 kv heads, 170 groups allocated; group size 1543) ==
+   dynamic shared 69760 B -> 1 block/SM at ~123 regs (8.24); 256 threads, warp = one batch position
+   grid: x = 2 kv heads, y = groups -> 2*groups blocks
+  groups        per    tiles   blocks    waves  wave(170)
+      85       3084      193      170     1.00      bench
+     170       1542       97      340     2.00     served
+     256       1024       64      512     3.01      bench
+     170       1542       97      340     2.00     served
+   stored: groups 85 -> 797.1 us; 170 -> 826.8 us; 128 -> 1054.5; 256 -> 1088.4
+
+== 2. the m4 geometry (8.49, decode) ===========================================
+   static shared: 41984 B (Q 2 x 16x128 u16 = 8 KB, 8 tile slices 32 KB, scales 1 KB)
+   -> 2 blocks/SM at 256 threads (41984 B x 2 = 83968 B <= 100 KB sm_120)
+   grid: x = 8 (4 lanes x 2 kv heads), y = widest groups; a warp walks every-eighth tile
+   -> tiles a warp = ceil(per/16/8) = ceil(per/128)
+  groups        per tiles a warp   blocks      waves  blocks/SM
+      85       3085           25      680       4.00       2.00
+     170       1543           13     1360       8.00       4.00
+     340        772            7     2720      16.00       8.00
+   stored sweep: 85 -> 534.1 us, 170 -> 553.6, 340 -> 600.2 (4 x 262144 positions = 537 MB)
+   -> 1005-895 GB/s; through the engine (partial+fold) 771.1 us = 696 GB/s
+
+== 3. the warp-per-slice block carried to the prefill call (8 positions) ======
+   the m block:     8 warps = the 8 batch positions; 1 warp walks every tile of the group
+   the m4 block:    8 warps = 8 slices of the group's span; every-eighth tile a warp
+   -> a prefill warp-per-slice call (m8): grid (2 kv heads, groups), 256 threads,
+      8 warps walk every-eighth 16-position tile of the union span; Q is 16 head rows
+      in shared (8 KB), the eight positions share the tile (the m staging's own layout)
+      so the read is 134 MB a call, unchanged.
+
+   the walk per warp at the shipped group counts:
+  groups        per      tiles (m)     tiles (m8)    speedup
+      85       3084            193             25        7.7 x
+     170       1542             97             13        7.5 x
+     256       1024             64              8        8.0 x
+
+== 4. price against the 8.72 measured chunk: 45.3 ms at 262144 =================
+   the served global layer allocates group_global = ceil(262144/170) = 1543 positions ->
+   g_global = 170 groups; kv_span_groups(170, 262136) = 170 (past 12288 the table returns
+   the allocation).  So the served full-span call runs at 170 groups = 340 blocks = 2.00
+   waves, the stored 826.8 us: 17 x 826.8 us = 14.1 ms (31 % of the chunk).
+   the 85-group 797.1 us is the bench's best point (s7j allocates 2048 groups); a
+   served-shape reading is the 826.8 us above.
+   the data floor: 134.2 MB a call / 1690 GB/s = 79 us; 17 calls = 1.4 ms
+   the m kernel's measured rate: 134.2 MB / 826.8 us = 162 GB/s; / 797.1 us = 168 GB/s
+   the m4 kernel's measured rate on the same int8 KV and the same split-f16 mma fragments:
+     bench best  1005 GB/s (534 us for 4 lanes x 262144 = 537 MB)
+     engine pair 696 GB/s (771 us for 537 MB, partial+fold)
+   at the m4 measured rates a 134.2 MB prefill call would cost:
+     bench best   1005 GB/s -> 134 us a call, 17 calls = 2.3 ms, saving 11.8 ms = 26.0 % of the chunk
+     engine pair  696 GB/s -> 193 us a call, 17 calls = 3.3 ms, saving 10.8 ms = 23.8 % of the chunk
+   the conservative bracket is the engine pair at the served 170-group m: 826.8 -> 193 us
+   = 10.8 ms saved = 23.8 % of the 45.3 ms chunk.
+
+== 5. the fold the m4 shape carries (part8 grows a slot a warp) ===============
+   groups  85: shipped part8 (per lane) 1.4 MB; 8-slice part8 11.3 MB
+   groups 170: shipped part8 (per lane) 2.8 MB; 8-slice part8 22.6 MB
+   groups 256: shipped part8 (per lane) 4.3 MB; 8-slice part8 34.1 MB
+   Note part8 is already 8x the single-position table (PREFILL_K slots, one a position);
+   the m4 shape needs 8 slots a group a position = 64 slots, a further 8x (11-23 MB).
+   The 8.49 clamp sweep measured the engine pair (partial+fold) FLAT 770-777 us across
+   clamp 21..256, so the fold does not eat the win at these counts; the m call's own
+   combine is one launch (32*8 blocks) in the same 826.8 us.
+
+== 6. the wrapped windowed call (8.73 lead sweep, measured) ===================
+   kv_attn_batch_m_wrap, 2048 ring, 32 groups: 38.6 us a call; 51 calls = 2.0 ms (4.3 % of the chunk)
+   the same warp-per-slice shape at 2055 span, 32 groups -> per 65, tiles a warp 1
+   (against the m block's 5); but 64 blocks is 0.376 wave, so occupancy, not the walk,
+   is the constraint there. The whole windowed slice is 2.0 ms; even a 4x cut is
+   at most 2.0 ms (4.3 % of the chunk) -- a ceiling, not a promise.
+
+== 7. the GPU gate (zz_s7r_warpattn.blood) ===================================
+   parity: the m8 slice-fold against the shipped m answer at the s7j fixture span,
+     against the 0.05 attention-output bound zz_s7j_bign uses (the m4 precedent:
+     bench worst 0.00893, zz_s7k fixture worst 1.2e-07).
+   rate: kv_attn_partial_m at 262136 vs the warp-per-slice block (same bytes, 134 MB);
+     then through the engine: the batched chunk at 262144 against 45.3 ms (head_all).
+   shape to gate: grid (2, groups) 256 threads, 8 warps a block, each warp every-eighth
+     tile, Q 8 KB a block, static shared ~42 KB -> 2 blocks/SM.

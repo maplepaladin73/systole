@@ -3911,6 +3911,74 @@ FlashInfer `flashinfer/prefill.py` (Apache-2.0) -- plan/run split and `num_split
 count x CTAs/SM, the shape of a wave-derived group count; vLLM, SGLang, llama.cpp and
 TileLang surveyed in 8.65-8.72, no new mechanism for this slice.
 
+### 8.74 The full-span prefill attention is still the m geometry at 162 GB/s: the m4 warp-per-slice shape priced at 10.8-11.8 ms a chunk (CPU probe, no GPU run)
+
+8.72 put the wrapped windowed arm at 187 launches a chunk and the 45.3 ms batched chunk
+(8.72 measured: 45.09 / 45.11 / 45.32 / 45.35 ms at 262144, head_all). The next slice
+in that chunk is the 17 full-span layer calls of `kv_attn_partial_m`
+(`kv_attend_dev8` / `kv_attend_dev8_wrap`). 8.48 diagnosed the kernel as latency-bound
+at 8 warps a SM: its block is one (kv head, group) of 256 threads whose **eight warps
+are the eight batch positions**, the 64 KB Q tile (8 positions x 16 heads x 128 dims,
+split f16 high/low) staged into dynamic shared -- 69,760 B, 1 block/SM at ~123
+registers -- and, the probe showed, the suspects (Q reloads, cvt chains) are not the
+wall. 8.49 then built the decode twin `m4` on the same int8 KV and the same split-f16
+`mma.sync` fragments: one position a lane, eight warps walk *every-eighth* 16-position
+tile with their own online-softmax state and their own shared slice, `__syncwarp` only,
+Q residency 8 KB a block, 41,984 B static shared, 2 blocks/SM.
+
+That geometry was never carried to the prefill call. What it measured on the decode
+shape (8.49, 4 lanes x 262144 = 537 MB read):
+
+| | m (prefill, 8 positions, 134.2 MB) | m4 (decode, 4 lanes, 537 MB) |
+|---|---|---|
+| shared | 69,760 B dynamic | 41,984 B static |
+| blocks/SM | 1 | 2 |
+| walk a warp | every tile of the group | every-eighth tile (`ceil(per/128)`) |
+| measured | **826.8 us at the served 170 groups** (797.1 at the bench's 85) | 534.1 / 553.6 / 600.2 us bench; 771.1 us engine pair |
+| rate | **162 GB/s** | 1005 GB/s bench, 696 GB/s engine pair |
+
+The served global layer allocates `group_global = ceil(262144/170) = 1543` positions ->
+`g_global = 170` groups, and `kv_span_groups(170, 262136)` returns the allocation (past
+12288), so the served full-span call is **170 groups = 340 blocks = 2.00 waves**: 17
+calls x 826.8 us = **14.1 ms = 31 % of the chunk**. Carried to the prefill call's bytes,
+the m4 rate gives 134.2 MB / 696-1005 GB/s = 134-193 us a call:
+
+| basis | us a call | 17 calls | saving | share of 45.3 ms |
+|---|---|---|---|---|
+| m4 engine pair (696 GB/s) | 193 | 3.3 ms | **10.8 ms** | **23.8 %** |
+| m4 bench best (1005 GB/s) | 134 | 2.3 ms | **11.8 ms** | **26.0 %** |
+| data floor (1690 GB/s) | 79 | 1.4 ms | 12.7 ms | 28.1 % |
+
+The fold grows with the m4 shape (`part8` a slot a warp: 22.6 MB at 170 groups per
+lane), and the combine walks 8x the group slots; 8.49's clamp sweep measured the engine
+pair flat 770-777 us across clamp 21..256, so the fold does not eat the win. The
+windowed arm (51 calls x 38.6 us = 2.0 ms, the 8.73 lead sweep) is a separate slice and
+not priced here (a warp-per-slice walk at span 2055 would be one tile a warp against
+five, but 64 blocks is 0.376 wave, so occupancy is the constraint there).
+
+**Not measured.** No kernel was built: port 8011 was serving on the 5090 (~25.7 GB
+used), so this is a CPU-only probe (tree arithmetic + the stored 8.47/8.48/8.49
+calibrations). The GPU gate is `prototype/zz_s7r_warpattn.blood` (to write before the
+window): parity of the warp-per-slice slice-fold against the shipped m answer at the
+s7j fixture span (bound 0.05, the 8.7j attention-output bound; the m4 precedent
+measured 0.00893 bench / 1.2e-07 on its fixture), the rate at 262136 (same 134 MB), then
+the batched chunk at 262144 against 45.3 ms, then the regression suite and
+`blood build blood_inference.main --release`.
+
+Verified CPU-only: `blood check` ok, `blood build blood_inference.main --release` ok
+(`LIBRARY_PATH=/tmp`), CPU test files green (glimmer_math 7/7, glimmer_http 9/9,
+glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine 1/1, zz_s7b_tokens 4/4). No
+engine code changed. Evidence: `fourlane-s4-forward-evidence/prefill-attn-warp-slice/`
+(`probe_warp_slice.py`, `probe.log`, `gates.log`, README).
+
+Survey (technique level, credited in section 9): FlashInfer `flashinfer/prefill.py`
+(Apache-2.0) -- split-K/prefill planning, `num_splits` shape; vLLM
+`vllm/v1/attention/backends/flashinfer.py` (Apache-2.0) -- context-phase FMHA tiling;
+TileLang (Apache-2.0) `examples/gemm_sm120/sm120_nvfp4_blockscaled_gemm.py` -- the
+block-scaled MMA is a GEMM route, not attention; SGLang `model_runner.py` /
+`cuda_graph_config.py` -- nothing new for this slice. The warp-per-slice shape itself is
+this engine's own 8.49 `m4` (occupancy diagnosis after the design study 4.1).
+
 ## 8bis. The roadmap this work now follows
 
 `DESIGN-STUDY.md` at the engine root is the design study of December 2026 (sub-agent research,
@@ -3978,6 +4046,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | the ring-wrap serial windowed arm priced at 714 removable launches a chunk (§8.71; corrected from 546 by the schedule census) | the correctness boundary is the engine's own (§8.6: the wrapped ring makes the batch a different computation, so write and read stay interleaved a position at a time); the snapshot-and-resolve shape follows the same block-per-position exact-mapping invariance as `kv_put_b8` (§8.70) and the tensored `kv_attn_batch_m` geometry (§8.25). The survey of TileLang (Apache-2.0, sm_120 NVFP4 tiled block-scaled GEMM), vLLM token-budget chunked prefill, SGLang overlap scheduling, FlashInfer plan/run and llama.cpp CUDA graphs found no new mechanism for this slice (§8.71) |
 | the wrapped-ring batch arm: pre-batch snapshot of the eight overwritten ring slots, fused `kv_put_b8`, wrapped `kv_attn_batch_m` resolving a clobbered window slot to its snapshot row (§8.72) | the block-per-position exact-mapping invariance of `kv_put_b8` (§8.70) and `kv_attn_batch_m` (§8.25) applied across the ring-wrap correctness boundary (§8.6), plus the batch-of-tiny-launches shape of vLLM's piecewise capture / FlashInfer's plan-and-run already credited above; the snapshot index and the per-warp window bounds are the engine's own (the batch_m kernel had never been called through a wrapped window) |
 | sizing an attention launch's group count from the SM count so the grid fills the card (the wrap-batch call fills 0.376 wave at 32 groups, §8.73) | the fill-matched grid sizing of CUTLASS's context-phase FMHA tiling (`examples/77_blackwell_fmha`, Apache-2.0) and the `num_splits` = CTAs/SM x SM count shape of FlashInfer's plan/run split (`flashinfer/prefill.py`, Apache-2.0), the same shape 8.21's wave-derived global group already uses; the wrapped-span group-count arithmetic, the kernel's `per = ceil(span/groups)` tile walk and the 8.72 delta decomposition are ours (§8.73) |
+| carrying the m4 warp-per-slice geometry (8 warps walk every-eighth tile of the group, Q residency 8 KB, 2 blocks/SM) from the decode attention to the prefill full-span call (§8.74) | the shape is this engine's own 8.49 `kv_attn_partial_m4`, whose occupancy diagnosis followed the design study's section 4.1; the decode precedent measured it 696-1005 GB/s on the same int8 KV and split-f16 mma fragments. FlashInfer's plan/run split and CUTLASS's fill-matched FMHA tiling (Apache-2.0) are the general grid-shape credits already above; the prefill byte accounting and the served 170-group operating point are ours |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.
