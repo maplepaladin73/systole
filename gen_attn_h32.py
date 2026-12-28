@@ -167,7 +167,7 @@ def splice_shim(text):
             text = text[:ls] + fresh + text[last:]
             print("updated", name, "literal")
     # 2. source part list
-    if "BI_ATTN_H32_SRC, 0};" not in text and "BI_ATTN_H32_SRC, BI_CHUNK64_SRC, 0};" not in text:
+    if "BI_ATTN_H32_SRC" not in text:
         old = "BI_P64_SRC, 0};"
         assert old in text
         text = text.replace(old, "BI_P64_SRC, BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, 0};", 1)
@@ -209,14 +209,16 @@ def splice_shim(text):
         text = text.replace(anchor, LAUNCHER.replace("11264", str(h32_smem())) + anchor, 1)
         print("inserted bi_kv_attn_batch_h32 launcher")
     else:
+        import re
         s = text.index("int32_t bi_kv_attn_batch_h32(")
         e = text.index("\n}\n", s) + 3
         fn = text[s:e]
-        import re as _re
-        fn2 = _re.sub(r"g_kernel_kv_partial_h32, 8, \d+, 0",
-                      f"g_kernel_kv_partial_h32, 8, {h32_smem()}, 0", fn)
-        fn2 = _re.sub(r"g_kernel_kv_partial_h32, 32, \(unsigned\) groups, 1, 128, 1, 1, \d+,",
-                      f"g_kernel_kv_partial_h32, 32, (unsigned) groups, 1, 128, 1, 1, {h32_smem()},", fn2)
+        # Refresh from any stale value (v1 16896, v3 11264, ...) so a kernel shared-size
+        # change only needs the kernel edit + --apply.
+        fn2 = re.sub(r"g_kernel_kv_partial_h32, 8, \d+, 0",
+                     f"g_kernel_kv_partial_h32, 8, {h32_smem()}, 0", fn)
+        fn2 = re.sub(r"g_kernel_kv_partial_h32, 32, \(unsigned\) groups, 1, 128, 1, 1, \d+,",
+                     f"g_kernel_kv_partial_h32, 32, (unsigned) groups, 1, 128, 1, 1, {h32_smem()},", fn2)
         if fn2 != fn:
             text = text[:s] + fn2 + text[e:]
             print("updated the h32 launcher smem")

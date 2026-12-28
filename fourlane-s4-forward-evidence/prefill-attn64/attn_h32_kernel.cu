@@ -1,14 +1,8 @@
-// P1b 32-cell prefill attention kernel (H32, v4: single-f16 Q and P -- 64 HMMA a tile instead of 128).
-//
-// v4 (H16): the v3 kernel is at the f16 tensor-core roofline (198 of ~209 TFLOP/s): 128 HMMA a tile,
-// half of them the split hi/lo correction of Q (QK) and P (PV).  This revision drops the split and
-// keeps Q and P as single f16 (the industry FlashAttention / FlashInfer / vLLM precisions; the same
-// trade the shipped W4A16 decode took for activations in 8.83): 64 HMMA a tile, Q and P rounded once
-// by cvt.rn.f16.f32.  K/V codes are exact int8 -> f16 either way; the scales are f32 (unchanged).
+// P1b 32-cell prefill attention kernel (H32, v3: Q fragments in registers + fast exp + rescale skip).
 //
 // Block: 128 threads (4 warps) = 4 query positions x 16 heads of one kv head; warp w owns
 // position tile*4 + w; cells stream in tiles of 32.  Q stays the shipped split f16 hi/lo pair
-// but is held in registers (32 u32 a lane: qh[8][4] for 8 k-chunks x 4 A-fragment
+// but is held in registers (64 u32 a lane: qh[8][4] + ql[8][4] for 8 k-chunks x 4 A-fragment
 // regs), loaded once at kernel start, so there is no Q shared memory and no Q LDS in the loop.
 // K/V int8 codes are dequantised block-cooperatively once a tile into shared f16 (k16 row-major
 // [32 cells][68 u32 words], v16t transposed [128 dims][34 halves]); the codes are unscaled int8 ->
@@ -20,31 +14,21 @@
 //   (FlashInfer's no_correction path); (2) ex2.approx.ftz via a single MUFU.EX2 for the P
 //   and rescale exponentials (base-e * LOG2E, basalt's exp2 path); (3) the shared k16/v16t
 //   rows are padded (68 u32 words / 34 halves) so the 8-lane mma B-fragment loads hit distinct
-//   banks (v2's stride 132h/32h gave 4-way conflicts); (4) dead my_end warning gone;
-//   (5) v4: k16 row stride 68 words -- v3's 18 words hold only 64 of K's 128 dims, so the
-//   staging threads wrote across the next cells' rows and the QK scores were garbage;
-//   zz_s7v2 (live cache) catches it, the old zz_s7v parity was vacuous (all-zero outputs).
+//   banks (v2's stride 132h/32h gave 4-way conflicts); (4) dead my_end warning gone.
 //
 // Shared: k16 32*68*4 = 8,704 B | v16t 128*34*2 = 8,704 B | ksf 128 | vsf 128 -> 17,664 B.
+// (8.88 fix: v3 wrongly set the u32-word row stride to 18, a 16-dim row; a 128-dim cell row is
+//  64 u32 words, so v3's staging wrote/read up to 64 words into an 18-word row -- out of bounds
+//  into the next cells and into v16t. 68 = 64 + 4 pad is the conflict-free 8-lane stride, still
+//  3 blocks/SM: 3 x 17,664 = 52,992 B < 100 KB, 128 x 168 regs.)
 // __launch_bounds__(128, 3): 3 blocks/SM = 12 warps/SM (128 threads x 168 regs = 64,512 of
 // 65,536).  v2 was 16,896 B (k16 padded rows) and 168 regs.
 //
-// v5 (8.89): the per-tile global load moves to cp.async on a raw int8 staging buffer
-// (32 cells x 256 B: K | V, 16-byte pieces XOR-swizzled by the cell row, the reference
-// prompt-i8 swizzle), issued right after the barrier publishing tile ti so the whole next
-// tile is in flight during the mma body.  The block-cooperative dequant then reads the raw
-// tile from shared (no global latency in the dequant; the f16 values are bit-identical to
-// v4's staged ones, verified CPU-side).  Scales are double-buffered (2 x 256 B) so the next
-// tile's loader cannot overwrite the current tile's ksf/vsf during the mma body.  Shared:
-// 8,704 + 8,704 + 512 + 8,192 = 26,368 B -> 3 blocks/SM (79,104 B < 100 KB), 128 threads
-// x 168 regs: same occupancy.  The inner mma body is v4 unchanged.
-//
 // Standalone for NVRTC (raw PTX only); the shim embeds this same file.
 
-#define H32_SK 68    // u32 words a k row: 64 + 4 pad -> bank step 4 mod 32, 8 g4 x 4 t4 distinct
+#define H32_SK 68    // u32 words a k row: 64 (128 dims) + 4 pad -> bank step 4 (8-lane B load distinct)
 #define H32_SV 34    // halves a v dim row: 32 + 2 pad -> bank step 17 words
-#define H32_RAW 8192    // 32 cells x 256 B raw int8 (K | V), XOR-swizzled 16-byte pieces
-#define H32_SMEM 26368  // 32*68*4 (k16) + 128*34*2 (v16t) + 512 (scales x2) + 8192 (raw tile)
+#define H32_SMEM 17664
 
 // v3: base-e -> ex2 (single MUFU.EX2 instruction, ftz); LOG2E constant folded by ptxas.
 #define H32_LOG2E 1.4426950408889634f
@@ -66,11 +50,26 @@ __device__ __forceinline__ float h32_wsum(float v) {
   return v;
 }
 
-__device__ __forceinline__ unsigned h32_pack2(float a, float b) {
-  unsigned short ha, hb;
-  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(ha) : "f"(a));
-  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hb) : "f"(b));
-  return ((unsigned) ha) | (((unsigned) hb) << 16);
+__device__ __forceinline__ void h32_split_f16(float v, unsigned short * hi, unsigned short * lo) {
+  unsigned short h;
+  float f;
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(v));
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+  *hi = h;
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(*lo) : "f"(v - f));
+}
+
+__device__ __forceinline__ void h32_pack2(float a, float b, unsigned * hi, unsigned * lo) {
+  unsigned short ha, hb, la, lb;
+  float fa, fb;
+  asm("cvt.rn.f16.f32 %0, %2;\n"
+      "cvt.f32.f16 %1, %0;" : "=h"(ha), "=f"(fa) : "f"(a));
+  asm("cvt.rn.f16.f32 %0, %2;\n"
+      "cvt.f32.f16 %1, %0;" : "=h"(hb), "=f"(fb) : "f"(b));
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(la) : "f"(a - fa));
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(lb) : "f"(b - fb));
+  *hi = ((unsigned) ha) | (((unsigned) hb) << 16);
+  *lo = ((unsigned) la) | (((unsigned) lb) << 16);
 }
 
 __device__ __forceinline__ unsigned short h32_i2h(int v) {
@@ -93,14 +92,6 @@ __device__ __forceinline__ void h32_pack16(const uint4 q, unsigned w[8]) {
     w[k * 2 + 1] = ((unsigned) h2) | (((unsigned) h3) << 16);
   }
 }
-
-// cp.async 16 byte global -> shared (16-byte aligned source and destination)
-__device__ __forceinline__ void h32_cp16(void * dst, const void * src) {
-  const unsigned d = (unsigned) __cvta_generic_to_shared(dst);
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(d), "l"(src) : "memory");
-}
-__device__ __forceinline__ void h32_cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
-__device__ __forceinline__ void h32_cp_wait0() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
 
 // byte b of a 16-byte code chunk, sign extended
 __device__ __forceinline__ int h32_byte(const uint4 q, int b) {
@@ -141,12 +132,13 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
   extern __shared__ char dynsm[];
   unsigned * k16 = (unsigned *) (dynsm);                       // 32 cells x 68 words (64 code words + 4 pad)
   unsigned short * v16t = (unsigned short *) (dynsm + 32 * H32_SK * 4);   // 128 dims x 34 halves (32 + 2 pad)
-  float * ksfb = (float *) (dynsm + 32 * H32_SK * 4 + 128 * H32_SV * 2);       // 2 slots x 32 k scales + 2 x 32 v scales
-  signed char * rawt = (signed char *) (dynsm + 32 * H32_SK * 4 + 128 * H32_SV * 2 + 512);  // 32 x 256 B raw K|V
+  float * ksf = (float *) (dynsm + 32 * H32_SK * 4 + 128 * H32_SV * 2);
+  float * vsf = ksf + 32;
 
   // ---- Q A-fragments into registers: lane (g4, t4) holds the m16n8k16 A layout of rows g4 and
   // g4+8 over all 8 k-chunks, hi and lo (same split as the shipped Q staging) ----
   unsigned qh[8][4];
+  unsigned ql[8][4];
   {
     const int qpos = tile * 4 + warp;
     const float * row0 = q + ((long long) qpos * 32 + (kvh * 16 + g4)) * 128;
@@ -154,10 +146,10 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
 #pragma unroll
     for (int kc = 0; kc < 8; ++kc) {
       const int k0 = kc * 16 + t4 * 2;
-      qh[kc][0] = h32_pack2(row0[k0], row0[k0 + 1]);
-      qh[kc][1] = h32_pack2(row1[k0], row1[k0 + 1]);
-      qh[kc][2] = h32_pack2(row0[k0 + 8], row0[k0 + 9]);
-      qh[kc][3] = h32_pack2(row1[k0 + 8], row1[k0 + 9]);
+      h32_pack2(row0[k0], row0[k0 + 1], &qh[kc][0], &ql[kc][0]);
+      h32_pack2(row1[k0], row1[k0 + 1], &qh[kc][1], &ql[kc][1]);
+      h32_pack2(row0[k0 + 8], row0[k0 + 9], &qh[kc][2], &ql[kc][2]);
+      h32_pack2(row1[k0 + 8], row1[k0 + 9], &qh[kc][3], &ql[kc][3]);
     }
   }
 
@@ -172,81 +164,67 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
   const int dblk = tid & 7;
   const int d0 = dblk * 16;
 
-  // ---- tile loader: 128 threads x 4 pieces of 16 B = 512 pieces = 32 cells x (8 K + 8 V) ----
-  // piece p of a cell's 256-byte row: K pieces 0..7, V pieces 8..15; stored at
-  // (kind << 3) | (chunk ^ (cell & 7)) -- pieces XOR-swizzled by the row, so both the copy
-  // and the dequant piece reads are conflict-free.
-  const long long snap_base = (windowed != 0) ? ((npos - 1) % cap) : 0;
-  const int lr = tid >> 2;      // cell 0..31 (4 threads a cell)
-  const int lq = tid & 3;       // piece slot 0..3 -> pieces lq, lq+4, lq+8, lq+12
-  auto issue_tile = [&](long long ti, int sl) {
-    const long long p0s = begin + ti * 32;
-    long long pis = p0s + lr;
-    if (pis >= end) pis = begin;
-    const long long slots = (windowed != 0) ? (pis % cap) : pis;
-    const signed char * cps = cells + slots * 512;
-    const float * sps = scales + slots * 4;
-    if (snap_cells != 0 && windowed != 0 && pis < npos - 1) {
-      const long long ks = (slots - snap_base + cap) % cap;
-      if (ks < nbatch) { cps = snap_cells + ks * 512; sps = snap_scales + ks * 4; }
-    }
-#pragma unroll
-    for (int pi = 0; pi < 4; ++pi) {
-      const int piece = lq + pi * 4;
-      const int kind = piece >> 3;
-      const int ch = piece & 7;
-      const signed char * gsrc = cps + (kind ? (256 + kvh * 128) : (kvh * 128)) + ch * 16;
-      const int dstp = (kind << 3) + (ch ^ (lr & 7));
-      h32_cp16(rawt + lr * 256 + dstp * 16, gsrc);
-    }
-    if (lq == 0) {
-      ksfb[sl * 64 + lr] = sps[kvh];
-      ksfb[sl * 64 + 32 + lr] = sps[2 + kvh];
-    }
-    h32_cp_commit();
-  };
-
   const long long ntiles = (end > begin) ? ((end - begin + 31) >> 5) : 0;
-  if (ntiles > 0) issue_tile(0, 0);
-  #pragma unroll 1
   for (long long ti = 0; ti < ntiles; ++ti) {
     const long long p0 = begin + ti * 32;
-    const int cur = (int) (ti & 1);
-    const float * ksf = ksfb + cur * 64;
-    const float * vsf = ksf + 32;
-    h32_cp_wait0();
-    __syncthreads();   // raw tile ti + scales in; every warp done with tile ti-1
-    // dequant raw -> padded k16 / v16t (same f16 values, same padded strides as v4):
-    // thread (c0, dblk) owns cells c0, c0+1 and dims d0..d0+15.  The K piece ch = dblk lands
-    // at k16[c][d0/2 .. d0/2+7] (16 codes = 8 u32 f16-pair words), the V piece 8+ch enters
-    // v16t[d0..d0+15][c].
+    __syncthreads();
+
+    // ---- cooperative staging of the tile's 32 cells: codes -> k16 / v16t, scales -> ksf / vsf ----
     {
-      const int ch = d0 >> 4;
-      const int krow0 = ch ^ (c0 & 7);
-      const int krow1 = ch ^ ((c0 + 1) & 7);
-      const signed char * rk = rawt + c0 * 256;
-      const uint4 ku0 = *(const uint4 *) (rk + krow0 * 16);
-      const uint4 ku1 = *(const uint4 *) (rk + 256 + krow1 * 16);
-      unsigned wk[8];
-      h32_pack16(ku0, wk);
-      unsigned * kd0 = k16 + (size_t) c0 * H32_SK + (d0 >> 1);
-      for (int q = 0; q < 8; ++q) kd0[q] = wk[q];
-      h32_pack16(ku1, wk);
-      unsigned * kd1 = k16 + (size_t) (c0 + 1) * H32_SK + (d0 >> 1);
-      for (int q = 0; q < 8; ++q) kd1[q] = wk[q];
-      /* V: the same 16 dims of cells c0, c0+1 from V piece 8+ch -> v16t[d][c] */
-      const uint4 kv0 = *(const uint4 *) (rk + (8 + krow0) * 16);
-      const uint4 kv1 = *(const uint4 *) (rk + 256 + (8 + krow1) * 16);
+      long long pi0 = p0 + c0;
+      if (pi0 >= end) pi0 = begin;
+      long long pi1 = pi0 + 1;
+      if (pi1 >= end) pi1 = begin;
+      const long long slot0 = (windowed != 0) ? (pi0 % cap) : pi0;
+      const long long slot1 = (windowed != 0) ? (pi1 % cap) : pi1;
+      const signed char * cp0 = cells + slot0 * 512;
+      const signed char * cp1 = cells + slot1 * 512;
+      const float * sp0 = scales + slot0 * 4;
+      const float * sp1 = scales + slot1 * 4;
+      if (snap_cells != 0 && windowed != 0 && pi0 < npos - 1) {
+        const long long k0 = (slot0 - ((npos - 1) % cap) + cap) % cap;
+        if (k0 < nbatch) {
+          cp0 = snap_cells + k0 * 512;
+          sp0 = snap_scales + k0 * 4;
+        }
+      }
+      if (snap_cells != 0 && windowed != 0 && pi1 < npos - 1) {
+        const long long k1 = (slot1 - ((npos - 1) % cap) + cap) % cap;
+        if (k1 < nbatch) {
+          cp1 = snap_cells + k1 * 512;
+          sp1 = snap_scales + k1 * 4;
+        }
+      }
+      if (dblk == 0) {
+        ksf[c0] = sp0[kvh];
+        ksf[c0 + 1] = sp1[kvh];
+        vsf[c0] = sp0[2 + kvh];
+        vsf[c0 + 1] = sp1[2 + kvh];
+      }
+      {
+        const uint4 ku0 = *(const uint4 *) (cp0 + kvh * 128 + d0);
+        const uint4 ku1 = *(const uint4 *) (cp1 + kvh * 128 + d0);
+        unsigned wk[8];
+        h32_pack16(ku0, wk);
+        unsigned * kd0 = k16 + (size_t) c0 * H32_SK + (d0 >> 1);
+        for (int q = 0; q < 8; ++q) kd0[q] = wk[q];
+        h32_pack16(ku1, wk);
+        unsigned * kd1 = k16 + (size_t) (c0 + 1) * H32_SK + (d0 >> 1);
+        for (int q = 0; q < 8; ++q) kd1[q] = wk[q];
+      }
+      {
+        const uint4 kv0 = *(const uint4 *) (cp0 + 256 + kvh * 128 + d0);
+        const uint4 kv1 = *(const uint4 *) (cp1 + 256 + kvh * 128 + d0);
 #pragma unroll
-      for (int di = 0; di < 16; ++di) {
-        const unsigned a = h32_i2h(h32_byte(kv0, di));
-        const unsigned b = h32_i2h(h32_byte(kv1, di));
-        unsigned * dst = (unsigned *) (v16t + (size_t) (d0 + di) * H32_SV + c0);
-        *dst = a | (b << 16);
+        for (int di = 0; di < 16; ++di) {
+          const unsigned a = h32_i2h(h32_byte(kv0, di));
+          const unsigned b = h32_i2h(h32_byte(kv1, di));
+          unsigned * dst = (unsigned *) (v16t + (size_t) (d0 + di) * H32_SV + c0);
+          *dst = a | (b << 16);
+        }
       }
     }
-    __syncthreads();   // k16 / v16t ready
-    if (ti + 1 < ntiles) issue_tile(ti + 1, cur ^ 1);   // in flight during this tile's mma body
+    __syncthreads();
 
     const int live = (int) (end - p0 < 32 ? end - p0 : 32);
     const int my_live = (int) (my_end - p0 < 32 ? my_end - p0 : 32);
@@ -264,6 +242,10 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
         const unsigned ah1 = qh[kc][1];
         const unsigned ah2 = qh[kc][2];
         const unsigned ah3 = qh[kc][3];
+        const unsigned al0 = ql[kc][0];
+        const unsigned al1 = ql[kc][1];
+        const unsigned al2 = ql[kc][2];
+        const unsigned al3 = ql[kc][3];
 #pragma unroll
         for (int f = 0; f < 4; ++f) {
           const int ncell = f * 8 + g4;
@@ -274,6 +256,10 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                        : "+f"(sf[f][0]), "+f"(sf[f][1]), "+f"(sf[f][2]), "+f"(sf[f][3])
                        : "r"(ah0), "r"(ah1), "r"(ah2), "r"(ah3), "r"(b0), "r"(b1));
+          asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                       : "+f"(sf[f][0]), "+f"(sf[f][1]), "+f"(sf[f][2]), "+f"(sf[f][3])
+                       : "r"(al0), "r"(al1), "r"(al2), "r"(al3), "r"(b0), "r"(b1));
         }
       }
 
@@ -283,8 +269,6 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
       // slot past `end` wrapped to `begin`, or a window `lo` cell) must never win the running
       // max, or every live P = exp(s_live - m_dead) * vs underflows in the f16 P fragment and
       // the row's output collapses to a/l ~ 0. The same predicate the P stage applies below.
-      // (8.90 parity fix carried into v5; the v4 kernel merged as 8.87 lacked it and its
-      // live-cache gate passed only because the random KV pattern never lets a dead cell win.)
       float mx0 = -1.0e30f, mx1 = -1.0e30f;
 #pragma unroll
       for (int f = 0; f < 4; ++f) {
@@ -324,10 +308,11 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
         m1 = mn1;
       }
 
-      // ---- P (value scale folded in, single f16) + PV, two 16-cell k-steps ----
+      // ---- P (value scale folded in, split hi/lo) + PV, two 16-cell k-steps ----
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         unsigned pa0 = 0u, pa1 = 0u, pa2 = 0u, pa3 = 0u;
+        unsigned pl0 = 0u, pl1 = 0u, pl2 = 0u, pl3 = 0u;
         float lsum0 = 0.0f, lsum1 = 0.0f;
 #pragma unroll
         for (int fi = 0; fi < 2; ++fi) {
@@ -347,14 +332,19 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
           const float p01 = e01 * vs1;
           const float p10 = e10 * vs0;
           const float p11 = e11 * vs1;
-          const unsigned ha = h32_pack2(p00, p01);
-          const unsigned hb = h32_pack2(p10, p11);
+          unsigned ha, la, hb, lb;
+          h32_pack2(p00, p01, &ha, &la);
+          h32_pack2(p10, p11, &hb, &lb);
           if (fi == 0) {
             pa0 = ha;
             pa1 = hb;
+            pl0 = la;
+            pl1 = lb;
           } else {
             pa2 = ha;
             pa3 = hb;
+            pl2 = la;
+            pl3 = lb;
           }
         }
         l0 += h32_wsum(lsum0);
@@ -370,6 +360,11 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
                        : "+f"(dreg[nt * 4 + 0]), "+f"(dreg[nt * 4 + 1]),
                          "+f"(dreg[nt * 4 + 2]), "+f"(dreg[nt * 4 + 3])
                        : "r"(pa0), "r"(pa1), "r"(pa2), "r"(pa3), "r"(bb0), "r"(bb1));
+          asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                       : "+f"(dreg[nt * 4 + 0]), "+f"(dreg[nt * 4 + 1]),
+                         "+f"(dreg[nt * 4 + 2]), "+f"(dreg[nt * 4 + 3])
+                       : "r"(pl0), "r"(pl1), "r"(pl2), "r"(pl3), "r"(bb0), "r"(bb1));
         }
       }
     }
