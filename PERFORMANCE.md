@@ -4321,6 +4321,90 @@ rate (8 vs 64 tokens <= 1.5x), expected 64-token ~100-150 us, not yet measured.
 
 Evidence: `fourlane-s4-forward-evidence/prefill-chunk64/README-geomE.md`.
 
+
+### 8.86 P1b: the 32-cell prefill attention kernel (H32) -- K/V staged once a tile, Q in registers, 3 blocks/SM; v3 adds the rescale skip, ex2, and bank-conflict-free padding (CPU-only; GPU gate written, not run)
+
+The 8.85 p64 kernel served 64 positions in one call (5,037 us vs 6,493 us for 8 shipped
+calls, lead 07:22 = 1.29x), but it still runs the shipped body's per-warp instruction
+census per 16-cell tile: ~791 SASS per warp (64 K + 64 V codes dequantised in the loop,
+64 Q LDS, 128 mma with the hi/lo Q pair, 64 __expf + 64 dreg rescales). The 600 tok/s
+chunk-64 arithmetic (weights <= ~25 ms, attention <= ~40 ms: 17 calls x <= 2.3 ms) needs
+~2x more than p64. This iteration (CPU-only; port 8011 serving, 25.7 GB of the 5090 in
+use) builds the H32 redesign and then tightens it.
+
+**What H32 does (v1 -> v2 -> v3).** Block = 4 query positions x 16 heads of one kv head
+(128 threads, warp w = position tile*4+w), cells streamed in 32-cell tiles. K/V int8
+codes are dequantised **block-cooperatively once a tile** into shared f16 (each of the
+128 threads unpacks 2 cells x 16 dims of K and V: 32 values a thread), so the per-warp
+dequant of the shipped body disappears from the inner loop; the per-cell K scale stays on
+the score (`ksf[n]`) and the V scale is folded into P (`vsf[n]`), so the mma arithmetic
+is the shipped one (bit-identical claim 0.0 -- the gate still bounds 0.05). v1 kept the
+Q hi/lo pair in 32,768 B shared (2 blocks/SM, 49,664 B); v2 moved the Q A-fragments into
+64 registers (qh[8][4] + ql[8][4]), dropping Q shared entirely: 16,896 B shared -> 3
+blocks/SM = 12 warps/SM. v3 (this commit):
+
+* **exact-equality rescale skip** (FlashInfer's `no_correction` path): when the tile max
+  raises neither row's anchor the correction scale is exactly 1 -- skip both exps and
+  the 64 dreg rescales. The combined predicate `mn0 != m0 || mn1 != m1` is false on
+  almost every tile once the running max is set (first few hundred cells), so the hot
+  path pays one FSETP + BRA; measured SASS in the HMMA span 788 (v2) -> 669 (v3), the
+  152 FMUL of v2's unconditional rescale drops to 116, the 18 FSETP.GEU + 32 PLOP3 go
+  away;
+* **`ex2.approx.ftz`** (raw PTX, x * LOG2E folded) replacing the `__expf` lowering: the
+  18 exponentials a tile are the same count, but v2's `__expf` emitted an FSETP.GEU
+  range clamp + select around each (18 FSETP.GEU + 32 PLOP3 gone in v3) and an extra
+  FMUL/FADD pair; basalt's prompt kernel uses the same exp2 path;
+* **bank-conflict-free shared padding**: v2's k16 [32][132] halves (264 B stride = 8.25
+  words) and v16t [128][32] halves (64 B stride = 16 words) make the 8-lane mma
+  B-fragment loads hit 4-8 banks the same; k16 rows are now 18 u32 words (72 B, bank
+  step 18) and v16t dim rows 34 halves (68 B, step 17 words: 0,17,2,19,4,21,6,23 across
+  the 8 fragment rows), 2,304 + 8,704 + 256 = 11,264 B;
+* ptxas sm_120: 168 regs, 16 B stack / 16 B spill stores + 16 B spill loads (9 LDL/STL
+  ops; v2: 168 regs, 40 B stack / 64 B spill stores / 56 B spill loads, 21 ops -- both
+  measured on the standalone NVRTC compile), 3 blocks/SM = 12 warps/SM; 128 threads
+  (128 x 168 x 3 = 64,512 of 65,536 regs).
+
+**Priced (STUDY 2026-12-28 11:40).** v2's 400 instrs/warp/tile were the lead's estimate;
+the compiled loop (HMMA span) is 669 SASS for v3 and 788 for v2 against 788 for the
+shipped body at 8 warps/SM (and 12 warps/SM for H32): the instruction-per-warp cut is
+15 % v2 -> v3 on top of the staging win, and the warps/SM is 12 vs 8. Rate gate
+(zz_s7v, written before the window): median of 3 h32 calls vs 3 x 8 shipped calls at
+262136 / 170 groups, gate `h32 <= 8 shipped * 0.5` (<= 2.5 ms a call at the lead's
+6,493 us 8-call baseline; p64 measured 5,037 us). Not measured on the card: port 8011
+serving.
+
+**Also fixed:** `gen_attn_h32.py` was not idempotent -- a second `--apply` appended a
+`;` and a duplicate `// --- P1b ...` marker to the literal every run (the literal span
+scan stopped before the closing `"
+";` line); the replacement now finds the last quoted
+continuation line and the file is byte-identical on re-apply (verified). The gate file
+header now states H32 v3's 11,264 B / 3 blocks/SM geometry (it still said v1's 49,664 B).
+
+**Files.** `fourlane-s4-forward-evidence/prefill-attn64/attn_h32_kernel.cu` (kernel),
+`gen_attn_h32.py` (splice), `prototype/vendor/cuda/{shim.c,sys.blood,package.blood,cuda.blood}`
+(spliced launcher `bi_kv_attn_batch_h32`, FFI `cuda.Gpu.kv_attn_batch_h32`),
+`prototype/zz_s7v_attn_h32.blood` (gate: parity vs 8 shipped calls folded, bound 0.05;
+rate arm as above).
+
+Gate (GPU window, `BLOOD_PACK` set):
+```
+cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+BLOOD_PACK=<pack> blood test zz_s7v_attn_h32.blood --release --show-output
+```
+CPU gates this iteration: NVRTC standalone sm_120 compile (168 regs, 16 B spills, 11,264
+B smem), full 14-part shim TU NVRTC sm_120 0 errors, gcc -fsyntax-only on shim.c,
+`blood check`, `blood build blood_inference.main --release` (LIBRARY_PATH=/tmp), generator
+idempotency (byte-identical on re-apply), glimmer_math 7/7, glimmer_http 9/9,
+glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine 1/1, zz_s7b_tokens 4/4.
+
+Credits: K/V staged once a tile as f16 and the `exp2`/`ldsm`/`pack_h2` prompt-attention
+shape from basalt `gqa_prompt_i8.cuh` (MIT) lines 160-215; the rescale-skip
+(`softmax_rescale_threshold_log2` / no_correction exact-equality path) from FlashInfer
+`batch_invariant/mla/kernel/mla_decode/throughput_2cta/resources.py` (Apache-2.0) lines
+3205-3225 and `helpers/ops.py` lines 129-145; the bank-padded stride and the register
+Q-fragment layout are ours.
+
+
 ## 9. Credits: where the ideas came from
 
 The code here is ours; the ideas are borrowed and named. No file was copied from another engine, and
@@ -4384,6 +4468,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | the W4A16 decode kernel's per-group decoders as 256-entry shared tables (`s_tab` f16x2 scale broadcast, `c_tab` f16x2 code byte), bit-identical to the arithmetic decoders, group body 82 -> 38 SASS instructions (§8.81) | vLLM `marlin_utils_fp4.py` (Apache-2.0) for the Marlin-lineage LUT/permuted decompress that keeps the inner loop to a table read per value; basalt `nvfp4_grouped_mma.cuh` (MIT) lines 177-187 for the E2M1/E4M3 decode tables; the 256-entry f16x2 tables, block-init scheme and SASS count are ours |
 | the W4A16 decode kernel wired into the four-lane decode path (`dev_matvec_into4` -> `gemm_nvfp4_w4a16`, auto split-K per shape), the split-K ticket zeroing as a stream `cudaMemsetAsync` so the decode-graph capture stays legal (§8.83) | kernel credit as §8.78-8.82 (basalt `window_gemm.cuh`, vLLM Marlin, CUTLASS 79, llama.cpp `mmvq.cu`); the stream-memset-vs-pageable-memcpy capture constraint is the CUDA stream-capture rule, not borrowed code |
 
+| the 32-cell prefill attention kernel substitution geometry (H32): K/V int8 codes dequantised once a tile into bank-padded shared f16, Q hi/lo A-fragments held in 64 registers, 3 blocks/SM (12 warps/SM), exact-equality online-softmax rescale skip, ex2.approx.ftz (§8.86, `kv_attn_batch_h32`) | basalt `src/kernels/cuda/gqa_prompt_i8.cuh` (MIT) lines 160-215 for the staged f16 K/V tile, ldsm B-fragments, pack_h2 P fragments and exp2 online softmax; FlashInfer `batch_invariant/mla/kernel/mla_decode/throughput_2cta/resources.py` (Apache-2.0) lines 3205-3225 + `helpers/ops.py` lines 129-145 for the softmax rescale-skip threshold / exact-equality no-correction path; flashinfer prefill fmha staging pattern for the block-cooperative dequant (only the technique, no code) |
 | the wide-chunk prefill weight kernel (NT token tiles: one decoded weight fragment feeding NT 8-column mma tiles, 64-row blocks, 128 threads, 3-stage cp.async ring, grid over row tiles x token tiles) for prefill chunk 8 -> 64 (§8.84, `gemm_nvfp4_p64`) | basalt `src/kernels/cuda/window_gemm_nvfp4.cu` (MIT) for the per-warp token-column base and NT-wide accumulator shape and `window_gemm.cuh` (MIT) for the wider-tile register budget and kHoldB rules; CUTLASS `examples/79_blackwell_geforce_gemm` (BSD-3) for the sm_120 block-scaled GEMM geometry; the token-column = mma n-axis mapping and the 8-token-per-mma-tile layout (replacing the shipped decode kernel's 4-live/4-pad columns) are ours |
 | the chunk-64 attention scaling check: `kv_attn_partial_m` serves 8 query rows a call, so chunk 64 would issue 8x the full-span calls at 698 us each (94.9 ms, 2x the 64-token weight pass) unless the prompt attention also takes a 96-row query tile (6 positions x 16 heads, PROWS-the-basalt-way) (§8.84) | basalt `gqa_prompt_f16.cuh` (MIT) `PNW=6, PROWS=96, PBN=32`, GQA group-16 head packing; the pricing against this engine's measured 698 us call is ours |
 | the geometry E wide-chunk weight kernel: 128-row block x CS=2 column halves (16 warps/512 threads), all <= 64 tokens in one block so each row tile's codes+scales are read once, 4-stage cp.async ring over CH=128, f16 x staged double-buffered in shared (`gemm_nvfp4_p64` §8.84c) | basalt `src/kernels/cuda/window_gemm_nvfp4.cu` (MIT) `nvfp4_wide(nt)` RS=128 / CS=2 / CH / ST / NT instance and `window_gemm.cuh` (MIT) per-warp token-column base + acc[NT][4]; CUTLASS `examples/79_blackwell_geforce_gemm` (BSD-3) block-scaled tile; the p64_cvt_x one-launch f16 x scratch is the `bi_gemm_nvfp4_tma` `g_xh_ws` pattern |

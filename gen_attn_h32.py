@@ -20,6 +20,12 @@ def c_literal(text):
     return "\n".join("    \"" + l.replace("\\", "\\\\").replace('"', '\\"') + "\\n\"" for l in text.split("\n"))
 
 
+def h32_smem():
+    import re
+    m = re.search(r"#define H32_SMEM (\d+)", open(KERNEL).read())
+    return int(m.group(1)) if m else 11264
+
+
 def lit(name, path, marker):
     src = open(path).read()
     return "// --- " + marker + " ---\nstatic const char * " + name + " =\n" + c_literal(src) + ";\n"
@@ -95,7 +101,7 @@ int32_t bi_kv_attn_batch_h32(int64_t cells, int64_t scales, int64_t q, int64_t o
         void * attr_drv = bi_dlopen_first(attr_drv_names);
         typedef int (*bi_fn_cufattr)(void *, int, int, void *);
         bi_fn_cufattr cu_fattr = (bi_fn_cufattr) dlsym(attr_drv, "cuFuncSetAttribute");
-        if (cu_fattr == 0 || cu_fattr(g_kernel_kv_partial_h32, 8, 16896, 0) != 0) {
+        if (cu_fattr == 0 || cu_fattr(g_kernel_kv_partial_h32, 8, 11264, 0) != 0) {
             return BI_ERR_KERNEL_LAUNCH;
         }
         smem_ready_h32 = 1;
@@ -103,7 +109,7 @@ int32_t bi_kv_attn_batch_h32(int64_t cells, int64_t scales, int64_t q, int64_t o
     void * pargs[] = {&cells_addr, &scales_addr, &q_addr, &part_addr,
                       &npos, &cap, &groups, &windowed, &nbatch,
                       &snap_c_addr, &snap_s_addr};
-    int rc = launch(g_kernel_kv_partial_h32, 32, (unsigned) groups, 1, 128, 1, 1, 16896,
+    int rc = launch(g_kernel_kv_partial_h32, 32, (unsigned) groups, 1, 128, 1, 1, 11264,
                     (void *) stream(), pargs, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
@@ -134,11 +140,31 @@ def splice_shim(text):
         else:
             i = text.index(mark)
             # the literal block starts at its leading comment line if present
-            j = text.index(";", i)
-            # find the terminating line: the literal is line-per-string, ending with ";\n"
-            k = text.index('";', i) + 2
             ls = text.rfind("\n", 0, i) + 1
-            text = text[:ls] + fresh + text[k:]
+            # skip back over blank lines to the leading `// --- marker ---` comment if present
+            t = ls
+            while t > 0:
+                prev = text.rfind("\n", 0, t - 1) + 1
+                pl = text[prev:t].strip()
+                if pl == "":
+                    t = prev
+                elif pl.startswith("// --- "):
+                    ls = prev
+                    t = prev
+                else:
+                    break
+            # the literal is a run of quoted lines after the assignment line; the loop
+            # consumes them through the `    "\n";` terminator (also a quoted line) and
+            # stops at the first non-quoted line, so [ls, last) is the whole block.
+            j = text.index("\n", i) + 1
+            last = j
+            while True:
+                k = text.index("\n", j)
+                if not text[j:k].lstrip().startswith('"'):
+                    break
+                j = k + 1
+                last = j
+            text = text[:ls] + fresh + text[last:]
             print("updated", name, "literal")
     # 2. source part list
     if "BI_ATTN_H32_SRC, 0};" not in text:
@@ -175,12 +201,23 @@ def splice_shim(text):
                             "    g_kernel_kv_combine_p64 = fn_kv_combine_p64;\n"
                             "    g_kernel_kv_partial_h32 = fn_kv_partial_h32;\n", 1)
         print("assigned the h32 kernel globals")
-    # 5. launcher
+    # 5. launcher (insert once; refresh its smem size in place afterwards so a kernel
+    #    shared-size change does not need a hand edit)
     if "bi_kv_attn_batch_h32(" not in text:
         anchor = "int32_t bi_kv_attn_batch_m("
         assert anchor in text
-        text = text.replace(anchor, LAUNCHER + anchor, 1)
+        text = text.replace(anchor, LAUNCHER.replace("11264", str(h32_smem())) + anchor, 1)
         print("inserted bi_kv_attn_batch_h32 launcher")
+    else:
+        s = text.index("int32_t bi_kv_attn_batch_h32(")
+        e = text.index("\n}\n", s) + 3
+        fn = text[s:e]
+        fn2 = fn.replace("g_kernel_kv_partial_h32, 8, 16896, 0", f"g_kernel_kv_partial_h32, 8, {h32_smem()}, 0")
+        fn2 = fn2.replace("g_kernel_kv_partial_h32, 32, (unsigned) groups, 1, 128, 1, 1, 16896,",
+                          f"g_kernel_kv_partial_h32, 32, (unsigned) groups, 1, 128, 1, 1, {h32_smem()},")
+        if fn2 != fn:
+            text = text[:s] + fn2 + text[e:]
+            print("updated the h32 launcher smem")
     return text
 
 

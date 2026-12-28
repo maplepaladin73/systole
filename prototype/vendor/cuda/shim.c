@@ -7078,7 +7078,6 @@ static const char * BI_P64_SRC =
     "\n";
 
 // --- contiguous-output attention combine ---
-// --- contiguous-output attention combine ---
 static const char * BI_ATTN_COMBINE_SRC =
     "// Contiguous-output attention combine kernel (P1b): folds the [groups] online-softmax\n"
     "// partials of one (position, head) into out[npos][32][128]; 32 blocks a position,\n"
@@ -7115,28 +7114,42 @@ static const char * BI_ATTN_COMBINE_SRC =
 
 
 // --- P1b 32-cell prefill attention (kv_attn_partial_h32) ---
-// --- P1b 32-cell prefill attention (kv_attn_partial_h32) ---
 static const char * BI_ATTN_H32_SRC =
-    "// P1b 32-cell prefill attention kernel (H32, v2: Q fragments in registers).\n"
+    "// P1b 32-cell prefill attention kernel (H32, v3: Q fragments in registers + fast exp + rescale skip).\n"
     "//\n"
     "// Block: 128 threads (4 warps) = 4 query positions x 16 heads of one kv head; warp w owns\n"
     "// position tile*4 + w; cells stream in tiles of 32.  Q stays the shipped split f16 hi/lo pair\n"
     "// but is held in registers (64 u32 a lane: qh[8][4] + ql[8][4] for 8 k-chunks x 4 A-fragment\n"
     "// regs), loaded once at kernel start, so there is no Q shared memory and no Q LDS in the loop.\n"
     "// K/V int8 codes are dequantised block-cooperatively once a tile into shared f16 (k16 row-major\n"
-    "// [32 cells][132 halves], v16t transposed [128 dims][32 cells]); the codes are unscaled int8 ->\n"
+    "// [32 cells][18 u32 words], v16t transposed [128 dims][34 halves]); the codes are unscaled int8 ->\n"
     "// f16 (exact in f16), the per-cell K scale is applied to the score and the V scale folded into\n"
     "// P, exactly like the shipped kv_attn_mp_body, so the mma arithmetic is the shipped one.\n"
     "//\n"
-    "// Shared: k16 32*132*2 = 8,448 | v16t 128*32*2 = 8,192 | ksf 128 | vsf 128 -> 16,896 B.\n"
-    "// __launch_bounds__(128, 3): occupancy register limited at 3 blocks/SM = 12 warps/SM\n"
-    "// (v1: 8 warps/SM, 49,664 B and 128 regs).\n"
+    "// v3 (this revision): (1) exact-equality rescale skip -- when the tile max does not raise a\n"
+    "//   row's anchor the correction scale is exactly 1, so skip the exp and the 64 dreg rescales\n"
+    "//   (FlashInfer's no_correction path); (2) ex2.approx.ftz via a single MUFU.EX2 for the P\n"
+    "//   and rescale exponentials (base-e * LOG2E, basalt's exp2 path); (3) the shared k16/v16t\n"
+    "//   rows are padded (18 u32 words / 34 halves) so the 8-lane mma B-fragment loads hit distinct\n"
+    "//   banks (v2's stride 132h/32h gave 4-way conflicts); (4) dead my_end warning gone.\n"
+    "//\n"
+    "// Shared: k16 32*18*4 = 2,304 B | v16t 128*34*2 = 8,704 B | ksf 128 | vsf 128 -> 11,264 B.\n"
+    "// __launch_bounds__(128, 3): 3 blocks/SM = 12 warps/SM (128 threads x 168 regs = 64,512 of\n"
+    "// 65,536).  v2 was 16,896 B (k16 padded rows) and 168 regs.\n"
     "//\n"
     "// Standalone for NVRTC (raw PTX only); the shim embeds this same file.\n"
     "\n"
-    "#define H32_SK 132\n"
-    "#define H32_SV 32\n"
-    "#define H32_SMEM 16896\n"
+    "#define H32_SK 18    // u32 words a k row: 16 + 2 pad -> bank step 18 (8 lanes distinct)\n"
+    "#define H32_SV 34    // halves a v dim row: 32 + 2 pad -> bank step 17 words\n"
+    "#define H32_SMEM 11264\n"
+    "\n"
+    "// v3: base-e -> ex2 (single MUFU.EX2 instruction, ftz); LOG2E constant folded by ptxas.\n"
+    "#define H32_LOG2E 1.4426950408889634f\n"
+    "__device__ __forceinline__ float h32_exp(float x) {\n"
+    "  float r;\n"
+    "  asm(\"ex2.approx.ftz.f32 %0, %1;\" : \"=f\"(r) : \"f\"(x * H32_LOG2E));\n"
+    "  return r;\n"
+    "}\n"
     "\n"
     "__device__ __forceinline__ float h32_wmax(float v) {\n"
     "  v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));\n"
@@ -7230,9 +7243,9 @@ static const char * BI_ATTN_H32_SRC =
     "  const long long my_lo = (windowed != 0 && my_end > cap) ? (my_end - cap) : 0;\n"
     "\n"
     "  extern __shared__ char dynsm[];\n"
-    "  unsigned short * k16 = (unsigned short *) (dynsm);\n"
-    "  unsigned short * v16t = (unsigned short *) (dynsm + 32 * H32_SK * 2);\n"
-    "  float * ksf = (float *) (dynsm + 32 * H32_SK * 2 + 128 * H32_SV * 2);\n"
+    "  unsigned * k16 = (unsigned *) (dynsm);                       // 32 cells x 18 words (16 code words + 2 pad)\n"
+    "  unsigned short * v16t = (unsigned short *) (dynsm + 32 * H32_SK * 4);   // 128 dims x 34 halves (32 + 2 pad)\n"
+    "  float * ksf = (float *) (dynsm + 32 * H32_SK * 4 + 128 * H32_SV * 2);\n"
     "  float * vsf = ksf + 32;\n"
     "\n"
     "  // ---- Q A-fragments into registers: lane (g4, t4) holds the m16n8k16 A layout of rows g4 and\n"
@@ -7306,15 +7319,11 @@ static const char * BI_ATTN_H32_SRC =
     "        const uint4 ku1 = *(const uint4 *) (cp1 + kvh * 128 + d0);\n"
     "        unsigned wk[8];\n"
     "        h32_pack16(ku0, wk);\n"
-    "        unsigned long long * kd0 = (unsigned long long *) (k16 + (size_t) c0 * H32_SK + d0);\n"
-    "        for (int q = 0; q < 4; ++q) {\n"
-    "          kd0[q] = ((unsigned long long) wk[q * 2]) | (((unsigned long long) wk[q * 2 + 1]) << 32);\n"
-    "        }\n"
+    "        unsigned * kd0 = k16 + (size_t) c0 * H32_SK + (d0 >> 1);\n"
+    "        for (int q = 0; q < 8; ++q) kd0[q] = wk[q];\n"
     "        h32_pack16(ku1, wk);\n"
-    "        unsigned long long * kd1 = (unsigned long long *) (k16 + (size_t) (c0 + 1) * H32_SK + d0);\n"
-    "        for (int q = 0; q < 4; ++q) {\n"
-    "          kd1[q] = ((unsigned long long) wk[q * 2]) | (((unsigned long long) wk[q * 2 + 1]) << 32);\n"
-    "        }\n"
+    "        unsigned * kd1 = k16 + (size_t) (c0 + 1) * H32_SK + (d0 >> 1);\n"
+    "        for (int q = 0; q < 8; ++q) kd1[q] = wk[q];\n"
     "      }\n"
     "      {\n"
     "        const uint4 kv0 = *(const uint4 *) (cp0 + 256 + kvh * 128 + d0);\n"
@@ -7353,8 +7362,9 @@ static const char * BI_ATTN_H32_SRC =
     "#pragma unroll\n"
     "        for (int f = 0; f < 4; ++f) {\n"
     "          const int ncell = f * 8 + g4;\n"
-    "          const unsigned b0 = *(const unsigned *) (k16 + (size_t) ncell * H32_SK + kc * 16 + t4 * 2);\n"
-    "          const unsigned b1 = *(const unsigned *) (k16 + (size_t) ncell * H32_SK + kc * 16 + t4 * 2 + 8);\n"
+    "          const unsigned * krow = k16 + (size_t) ncell * H32_SK;\n"
+    "          const unsigned b0 = krow[kc * 8 + t4];\n"
+    "          const unsigned b1 = krow[kc * 8 + t4 + 4];\n"
     "          asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 \"\n"
     "                       \"{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\"\n"
     "                       : \"+f\"(sf[f][0]), \"+f\"(sf[f][1]), \"+f\"(sf[f][2]), \"+f\"(sf[f][3])\n"
@@ -7384,19 +7394,25 @@ static const char * BI_ATTN_H32_SRC =
     "      mx1 = h32_wmax(mx1);\n"
     "      const float mn0 = fmaxf(m0, mx0);\n"
     "      const float mn1 = fmaxf(m1, mx1);\n"
-    "      const float rc0 = __expf(m0 - mn0);\n"
-    "      const float rc1 = __expf(m1 - mn1);\n"
-    "      l0 *= rc0;\n"
-    "      l1 *= rc1;\n"
+    "      // v3: exact-equality skip (FlashInfer no_correction path).  When the tile max raises\n"
+    "      // neither row's anchor the correction scale is exactly 1: skip both exps and all 64 dreg\n"
+    "      // rescales.  The combined predicate is false on almost every tile once the running max\n"
+    "      // has been set (the first few hundred cells), so the hot path pays one FSETP + BRA.\n"
+    "      if (mn0 != m0 || mn1 != m1) {\n"
+    "        const float rc0 = h32_exp(m0 - mn0);\n"
+    "        const float rc1 = h32_exp(m1 - mn1);\n"
+    "        l0 *= rc0;\n"
+    "        l1 *= rc1;\n"
     "#pragma unroll\n"
-    "      for (int nt = 0; nt < 16; ++nt) {\n"
-    "        dreg[nt * 4 + 0] *= rc0;\n"
-    "        dreg[nt * 4 + 1] *= rc0;\n"
-    "        dreg[nt * 4 + 2] *= rc1;\n"
-    "        dreg[nt * 4 + 3] *= rc1;\n"
+    "        for (int nt = 0; nt < 16; ++nt) {\n"
+    "          dreg[nt * 4 + 0] *= rc0;\n"
+    "          dreg[nt * 4 + 1] *= rc0;\n"
+    "          dreg[nt * 4 + 2] *= rc1;\n"
+    "          dreg[nt * 4 + 3] *= rc1;\n"
+    "        }\n"
+    "        m0 = mn0;\n"
+    "        m1 = mn1;\n"
     "      }\n"
-    "      m0 = mn0;\n"
-    "      m1 = mn1;\n"
     "\n"
     "      // ---- P (value scale folded in, split hi/lo) + PV, two 16-cell k-steps ----\n"
     "#pragma unroll\n"
@@ -7410,10 +7426,10 @@ static const char * BI_ATTN_H32_SRC =
     "          const int n0 = f * 8 + t4 * 2;\n"
     "          const bool liv0 = (n0 >= my_lo_off) && (n0 < my_live) && (n0 < live);\n"
     "          const bool liv1 = (n0 + 1 >= my_lo_off) && (n0 + 1 < my_live) && (n0 + 1 < live);\n"
-    "          const float e00 = liv0 ? __expf(sf[f][0] - m0) : 0.0f;\n"
-    "          const float e01 = liv1 ? __expf(sf[f][1] - m0) : 0.0f;\n"
-    "          const float e10 = liv0 ? __expf(sf[f][2] - m1) : 0.0f;\n"
-    "          const float e11 = liv1 ? __expf(sf[f][3] - m1) : 0.0f;\n"
+    "          const float e00 = liv0 ? h32_exp(sf[f][0] - m0) : 0.0f;\n"
+    "          const float e01 = liv1 ? h32_exp(sf[f][1] - m0) : 0.0f;\n"
+    "          const float e10 = liv0 ? h32_exp(sf[f][2] - m1) : 0.0f;\n"
+    "          const float e11 = liv1 ? h32_exp(sf[f][3] - m1) : 0.0f;\n"
     "          lsum0 += e00 + e01;\n"
     "          lsum1 += e10 + e11;\n"
     "          const float vs0 = vsf[n0];\n"
@@ -9246,7 +9262,7 @@ int32_t bi_kv_attn_batch_h32(int64_t cells, int64_t scales, int64_t q, int64_t o
         void * attr_drv = bi_dlopen_first(attr_drv_names);
         typedef int (*bi_fn_cufattr)(void *, int, int, void *);
         bi_fn_cufattr cu_fattr = (bi_fn_cufattr) dlsym(attr_drv, "cuFuncSetAttribute");
-        if (cu_fattr == 0 || cu_fattr(g_kernel_kv_partial_h32, 8, 16896, 0) != 0) {
+        if (cu_fattr == 0 || cu_fattr(g_kernel_kv_partial_h32, 8, 11264, 0) != 0) {
             return BI_ERR_KERNEL_LAUNCH;
         }
         smem_ready_h32 = 1;
@@ -9254,7 +9270,7 @@ int32_t bi_kv_attn_batch_h32(int64_t cells, int64_t scales, int64_t q, int64_t o
     void * pargs[] = {&cells_addr, &scales_addr, &q_addr, &part_addr,
                       &npos, &cap, &groups, &windowed, &nbatch,
                       &snap_c_addr, &snap_s_addr};
-    int rc = launch(g_kernel_kv_partial_h32, 32, (unsigned) groups, 1, 128, 1, 1, 16896,
+    int rc = launch(g_kernel_kv_partial_h32, 32, (unsigned) groups, 1, 128, 1, 1, 11264,
                     (void *) stream(), pargs, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
