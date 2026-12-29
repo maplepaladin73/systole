@@ -332,6 +332,14 @@ pub service Gpu {
     /// as f16 (the scale is one E4M3 a 16-value group). Same buffers and results as
     /// `gemm_nvfp4_k4t`; the shape knobs are accepted and ignored.
     fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, ks: u64) fails { Error }
+    /// P3 W4A4 prefill: quantize one block of f32 rows to E2M1 codes + UE4M3
+    /// group scales + one f32 per-token scale (`fixed_g` 0 = dynamic amax).
+    fn a4_quantize(x: Buffer, codes: Buffer, scales: Buffer, gs: Buffer, cols: u64, tokens: u64) fails { Error }
+    /// P3 W4A4 prefill GEMM: y[t][r] = ts*gs[t] * sum_k dequant_w[r,k] * dequant_x[t,k]
+    /// through mma mxf4nvf4 m16n8k64 block-scale (128 weight rows x 64 tokens a block).
+    fn gemm_nvfp4_a4(wcodes: Buffer, wscales: Buffer, acodes: Buffer, ascales: Buffer, gs: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64) fails { Error }
+    /// The scalar reference of `gemm_nvfp4_a4` (reads the same device planes).
+    fn a4_ref(wcodes: Buffer, wscales: Buffer, acodes: Buffer, ascales: Buffer, gs: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64) fails { Error }
     /// P1 wide-chunk prefill weight kernel (gemm_nvfp4_p64): NT token tiles of 8
     /// tokens through one weight read (`tokens` 1..64, NT=2 -> 16 a block).
     fn gemm_nvfp4_p64(codes: Buffer, scales: Buffer, x: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64) fails { Error }
@@ -2108,7 +2116,74 @@ pub layer Live: Gpu needs { Sys } {
         /// P1 wide-chunk prefill weight kernel (gemm_nvfp4_p64): one weight fragment feeds
     /// P64_NT (2, 16 tokens) 8-column mma tiles.  x is [tokens][cols] f32, y is
     /// [tokens][rows] f32, both row-major.
-    fn gemm_nvfp4_p64(codes: Buffer, scales: Buffer, x: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64) fails { Error } {
+        /// P3 W4A4 prefill: the per-token activation quantizer (one block a token
+    /// row, 256 threads).  `codes` [tokens][cols/2] in the device code order,
+    /// `scales` [tokens][cols/16], `gs` [tokens] (dynamic amax scale).
+    fn a4_quantize(x: Buffer, codes: Buffer, scales: Buffer, gs: Buffer, cols: u64, tokens: u64) fails { Error } {
+        if cols % 128u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 128u64 }
+        }
+        if tokens == 0u64 {
+            fail Error.SizeMismatch { expected: tokens, actual: 1u64 }
+        }
+        if tokens * cols * 4u64 > x.bytes || tokens * (cols / 2u64) > codes.bytes
+            || tokens * (cols / 16u64) > scales.bytes || tokens * 4u64 > gs.bytes {
+            fail Error.SizeMismatch { expected: tokens * cols * 4u64, actual: x.bytes }
+        }
+        let rc = Sys.bi_a4_quantize(x.handle.to_i64(), codes.handle.to_i64(),
+            scales.handle.to_i64(), gs.handle.to_i64(), cols.to_i64(), tokens.to_i64(), 0i64)
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// P3 W4A4 prefill GEMM (see `a4_kernel.cu`): x arrives already quantized
+    /// (`a4_quantize`), y is [tokens][rows] f32.
+    fn gemm_nvfp4_a4(wcodes: Buffer, wscales: Buffer, acodes: Buffer, ascales: Buffer, gs: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64) fails { Error } {
+        if cols % 128u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 128u64 }
+        }
+        if rows == 0u64 || tokens == 0u64 {
+            fail Error.SizeMismatch { expected: tokens, actual: 1u64 }
+        }
+        if rows * (cols / 2u64) > wcodes.bytes || rows * (cols / 16u64) > wscales.bytes
+            || tokens * (cols / 2u64) > acodes.bytes || tokens * (cols / 16u64) > ascales.bytes
+            || tokens * 4u64 > gs.bytes || tokens * rows * 4u64 > y.bytes {
+            fail Error.SizeMismatch { expected: tokens * rows * 4u64, actual: y.bytes }
+        }
+        let rc = Sys.bi_gemm_nvfp4_a4(wcodes.handle.to_i64(), wscales.handle.to_i64(),
+            acodes.handle.to_i64(), ascales.handle.to_i64(), gs.handle.to_i64(), y.handle.to_i64(),
+            rows.to_i64(), cols.to_i64(), ts.to_bits().to_i64(), tokens.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// The scalar reference of `gemm_nvfp4_a4` (one block a token, 128 threads).
+    fn a4_ref(wcodes: Buffer, wscales: Buffer, acodes: Buffer, ascales: Buffer, gs: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64) fails { Error } {
+        if cols % 128u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 128u64 }
+        }
+        if rows == 0u64 || tokens == 0u64 {
+            fail Error.SizeMismatch { expected: tokens, actual: 1u64 }
+        }
+        if rows * (cols / 2u64) > wcodes.bytes || rows * (cols / 16u64) > wscales.bytes
+            || tokens * (cols / 2u64) > acodes.bytes || tokens * (cols / 16u64) > ascales.bytes
+            || tokens * 4u64 > gs.bytes || tokens * rows * 4u64 > y.bytes {
+            fail Error.SizeMismatch { expected: tokens * rows * 4u64, actual: y.bytes }
+        }
+        let rc = Sys.bi_a4_ref(wcodes.handle.to_i64(), wscales.handle.to_i64(),
+            acodes.handle.to_i64(), ascales.handle.to_i64(), gs.handle.to_i64(), y.handle.to_i64(),
+            rows.to_i64(), cols.to_i64(), ts.to_bits().to_i64(), tokens.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+fn gemm_nvfp4_p64(codes: Buffer, scales: Buffer, x: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64) fails { Error } {
         if cols % 16u64 != 0u64 {
             fail Error.SizeMismatch { expected: cols, actual: 16u64 }
         }
