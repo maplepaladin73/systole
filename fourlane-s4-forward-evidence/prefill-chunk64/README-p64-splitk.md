@@ -120,6 +120,16 @@ build blood_inference.main --release`, then promote.
 
 `main-v0.1.0+9.8` = merge `55305ae` (#44 + #46 on top of P2) serves :8011: live prefill 64+1
 83.1-86.1 ms (9.6 seat: 100.2-102.3), prefill 200+1 406-411 ms (460.8-463.0), decode unchanged
-427.9 ms, same tokens. Log: `seat-9.8-smoke.log`. Note: the split-K partial workspace allocates
-`tiles*ks*tokens*rows*4` (757.6 MB for qgkv) though only ~11.1 MB is touched; a 128-row tile stride
-would shrink it ~68x.
+427.9 ms, same tokens. Log: `seat-9.8-smoke.log`.
+
+## 9.8b: tile-local partial workspace
+
+The split-K partial workspace was sized `tiles*ks*tokens*rows*4` (the kernel indexed
+`partial[tile][slice][token][row]` with a full-`rows` stride): 757,596,160 B for qgkv (68 tiles,
+ks 5, rows 8704), 265,814,016 B for attn output and ffn down (52 tiles, ks 3), held in one
+persistent `g_p64_ws` grown to the max. Only a 128-row slice of each tile's array is ever touched.
+`p64_kernel.cu` now indexes `partial[tile][slice][token][row - tile*128]` with a `P64_RS = 128`
+stride and the launcher sizes the workspace `tiles*ks*tokens*128*4`: qgkv **11,141,120 B**
+(68x smaller), attn output / ffn down 5,111,808 B. Gate `zz_s17` PASS (window 2026-12-29 08:00):
+parity unchanged (worst 4.60e-5..5.67e-5, argmax 16/16 0 values out of bound), rates auto 65.103 /
+35.968 / 124.747 us (500.6 / 426.4 / 599.3 GB/s) vs ks=1 1.70x / 1.96x / 2.54x.

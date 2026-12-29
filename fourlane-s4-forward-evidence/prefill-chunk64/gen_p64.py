@@ -162,7 +162,8 @@ int32_t bi_gemm_nvfp4_p64(int64_t codes, int64_t scales, int64_t x, int64_t y,
     int64_t partial_addr = 0;
     int64_t tickets_addr = 0;
     if (ks > 1) {
-        bi_size_t pbytes = (bi_size_t) tiles * (bi_size_t) ks * (bi_size_t) tokens * (bi_size_t) rows * 4;
+        // partial[tile][slice][token][row - tile*128]: tile-local 128-row stride
+        bi_size_t pbytes = (bi_size_t) tiles * (bi_size_t) ks * (bi_size_t) tokens * 128 * 4;
         if (g_p64_ws_bytes < pbytes) {
             if (g_p64_ws != 0) {
                 cudaFree(g_p64_ws);
