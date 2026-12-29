@@ -68,9 +68,13 @@ pub struct KvScratch {
     pub part8: cuda.Buffer
     /// One position's keys and values, 512 floats, going up.
     pub kv: cuda.Buffer
+    /// chunk-64 (P1): the group partials of a 64-position H32 call, `64 * 32 * groups * 130` floats
+    /// at the widest allocation, one buffer a lane (181 MB at 170 groups).
+    pub part64: cuda.Buffer
     /// 8.72: the pre-batch snapshot of a wrapped windowed ring: the eight slots a batch's
     /// `kv_put_b8` overwrites, `8 * 512` bytes of cells and `8 * 16` bytes of scales, indexed by the
     /// batch offset k. Only the wrapped-ring arm fills and reads these.
+    /// chunk-64 grows them to the 64 slots a 64-position batch's wrapped arm needs.
     pub snap_cells: cuda.Buffer
     pub snap_scales: cuda.Buffer
 }
@@ -88,6 +92,11 @@ pub struct KvCache {
     pub lanes: Vec<KvLane>
     /// Positions a group covers, so the caller does not carry the constant.
     pub group: u64
+    /// chunk-64 (P1): the 64-position H32 group partials, `64 * 32 * groups * 130` floats; one per
+    /// cache, allocated lazily by the first chunk-64 attention call (`kv_attend_dev64`), because a
+    /// cache built for a single-position or 8-position pass never needs it and a test's group
+    /// count can put this in the gigabytes.
+    pub part64: cuda.Buffer
 }
 
 /// Bytes one layer of one lane takes.
@@ -155,6 +164,7 @@ pub fn kv_new_ranged_split(
     let cache = KvCache {
         lanes: Vec.with_capacity(lanes),
         group: group_global,
+        part64: cuda.Buffer { handle: 0u64, bytes: 0u64 },
     }
     for _ in 0..lanes {
         // This lane's own scratch, allocated before its layers in the order the shared scratch used
@@ -164,9 +174,10 @@ pub fn kv_new_ranged_split(
             out: cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
             part: cuda.Gpu.alloc(32u64 * gmax * 130u64 * 4u64)?,
             part8: cuda.Gpu.alloc(PREFILL_K * 32u64 * gmax * 130u64 * 4u64)?,
+            part64: cuda.Buffer { handle: 0u64, bytes: 0u64 },
             kv: cuda.Gpu.alloc(512u64 * 4u64)?,
-            snap_cells: cuda.Gpu.alloc(PREFILL_K * 512u64)?,
-            snap_scales: cuda.Gpu.alloc(PREFILL_K * 16u64)?,
+            snap_cells: cuda.Gpu.alloc(64u64 * 512u64)?,
+            snap_scales: cuda.Gpu.alloc(64u64 * 16u64)?,
         }
         let layers: Vec<KvLayer> = Vec.with_capacity(N_LAYER)
         for l in 0..N_LAYER {
@@ -304,6 +315,7 @@ pub fn kv_empty() -> KvCache needs { cuda.Gpu } fails { cuda.Error } {
     KvCache {
         lanes: Vec.with_capacity(0u64),
         group: KV_GROUP,
+        part64: cuda.Buffer { handle: 0u64, bytes: 0u64 },
     }
 }
 
@@ -404,7 +416,13 @@ pub fn kv_free(c: KvCache) -> () needs { cuda.Gpu } {
         let _ = cuda.Gpu.release(c.lanes[lane].scratch.out) catch { _ => () }
         let _ = cuda.Gpu.release(c.lanes[lane].scratch.part) catch { _ => () }
         let _ = cuda.Gpu.release(c.lanes[lane].scratch.part8) catch { _ => () }
+        let _ = cuda.Gpu.release(c.lanes[lane].scratch.part64) catch { _ => () }
         let _ = cuda.Gpu.release(c.lanes[lane].scratch.kv) catch { _ => () }
+        let _ = cuda.Gpu.release(c.lanes[lane].scratch.snap_cells) catch { _ => () }
+        let _ = cuda.Gpu.release(c.lanes[lane].scratch.snap_scales) catch { _ => () }
+    }
+    if c.part64.handle.to_i64() != 0i64 {
+        let _ = cuda.Gpu.release(c.part64) catch { _ => () }
     }
 }
 
@@ -658,6 +676,83 @@ pub fn kv_snap_dev8(
     let l = kv_layer_at(c, lane, layer)?
     let sc = c.lanes[lane].scratch
     cuda.Gpu.kv_snap_b8(l.cells, l.scales, sc.snap_cells, sc.snap_scales, pos0, l.cap)?
+}
+
+/// chunk-64 (P1): write `rows` consecutive positions of one layer in one launch (the kv_put_b64
+/// twin of `kv_put_dev8`): `both` is [rows][512] f32 (k | v a row), positions `pos0 .. pos0+rows-1`.
+pub fn kv_put_dev64(
+    c: KvCache,
+    lane: u64,
+    layer: u64,
+    pos0: u64,
+    rows: u64,
+    both: cuda.Buffer,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l = kv_layer_at(c, lane, layer)?
+    if rows == 0u64 || rows > 64u64 {
+        fail KvError.BadGroup { group: rows }
+    }
+    if !l.windowed && pos0 + rows > l.cap {
+        fail KvError.PastCapacity { pos: pos0 + rows - 1u64, cap: l.cap }
+    }
+    cuda.Gpu.kv_put_b64(l.cells, l.scales, both, pos0, l.cap, rows)?
+}
+
+/// chunk-64 (P1): snapshot the `rows` ring slots a wrapped 64-position batch is about to overwrite.
+pub fn kv_snap_dev64(
+    c: KvCache,
+    lane: u64,
+    layer: u64,
+    pos0: u64,
+    rows: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l = kv_layer_at(c, lane, layer)?
+    let sc = c.lanes[lane].scratch
+    if rows == 0u64 || rows > 64u64 {
+        fail KvError.BadGroup { group: rows }
+    }
+    cuda.Gpu.kv_snap_b64(l.cells, l.scales, sc.snap_cells, sc.snap_scales, pos0, l.cap, rows)?
+}
+
+/// chunk-64 (P1): attention over 64 consecutive positions in ONE call (`kv_attn_batch_h32`):
+/// the query rows `[64][32][128]` f32 (row j the position `pos0 + j`) and the answer in the
+/// caller's `[64][32][128]` output buffer. H32 always runs 64 query rows, so there is no shorter
+/// form; the caller's buffers hold 64 rows.
+///
+/// `pos0` is the position of row 0 (`npos = pos0 + 1` is the count the kernel masks against,
+/// its H32/batch_m convention). The group split is the batch's widest span, `kv_span_groups` of
+/// `min(pos0 + 64, cap)` -- one count for the whole call, which the kernel takes as one launch.
+/// `wrapped` selects the wrapped-ring arm: the snapshot `kv_snap_dev64` took before `kv_put_dev64`
+/// is read for positions the batch overwrote.
+///
+/// `mut c` is for the lazily allocated 64-position partials (`c.part64`), sized on first use to
+/// `64 * 32 * groups * 130 * 4` bytes and kept for the cache's lifetime.
+pub fn kv_attend_dev64(
+    mut c: KvCache,
+    lane: u64,
+    layer: u64,
+    q: cuda.Buffer,
+    out: cuda.Buffer,
+    pos0: u64,
+    wrapped: bool,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l = kv_layer_at(c, lane, layer)?
+    let sc = c.lanes[lane].scratch
+    let npos = pos0 + 1u64
+    let span0 = if pos0 + 64u64 < l.cap { pos0 + 64u64 } else { l.cap }
+    let groups = kv_span_groups(l.groups, span0)
+    let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+    let snap_c = if wrapped { sc.snap_cells } else { none }
+    let snap_s = if wrapped { sc.snap_scales } else { none }
+    let need = 64u64 * 32u64 * groups * 130u64 * 4u64
+    if c.part64.bytes < need {
+        if c.part64.handle.to_i64() != 0i64 {
+            let _ = cuda.Gpu.release(c.part64) catch { _ => () }
+        }
+        c.part64 = cuda.Gpu.alloc(need)?
+    }
+    cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q, out, c.part64, npos, 64u64, l.cap, groups,
+        l.windowed, snap_c, snap_s)?
 }
 
 /// Attention over `npos` positions of one layer with the query and the answer both on the card: the weighted

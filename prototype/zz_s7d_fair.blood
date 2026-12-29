@@ -6,6 +6,9 @@
 /// prompts done. The cause is that a chunk and a step ran in every iteration and a chunk costs about three
 /// steps. A chunk is indivisible at eight positions (§8.4b), so the fix is a rate, not a smaller chunk.
 ///
+/// On the chunk-64 wire (P1, 8.87) a chunk is 64 positions, so the long prompt below is 1536 positions
+/// to keep the chunking in flight across the short lanes' decode window; see `FAIR_LONG`.
+///
 /// Three arms, one process, the same prompts and seeds, each on caches of its own in a fixed order:
 ///
 ///   * **before** -- `duty = 1`, `ChunkPick.MostRemaining`: the schedule as it was, a chunk in every
@@ -35,8 +38,15 @@
 /// show at least `PREFILL_DUTY`.
 namespace glimmer
 
-/// The long prompt: 200 positions, the length §8.8's starvation was measured with, and 25 chunks.
-priv const FAIR_LONG: u64 = 200u64
+/// The long prompt: 1536 positions. §8.8's starvation was measured with 200 positions = 25 chunk-8
+/// chunks; the chunk-64 wire takes 64 positions a chunk (the p64 weight kernel / H32 attention), so
+/// 200 positions is only 3 x 64 + 8 = 4 chunks and finishes in the first 9 steps -- before the three
+/// short lanes have emitted their 12 tokens, so the 'before' arm is no longer given the chance to
+/// starve anyone (window 19:19: before 1 chunk-under-decode vs after 3, assertion 1 <= 6 failed).
+/// 1536 = 24 x 64 keeps the long prompt chunking across the whole short-lane window, which is the
+/// fault the test exists to catch (CPU schedule model, 2026-12-28 19:35: before 12 chunk-under-
+/// decode chunks, before.min_chunk_gap 1; after 3, min gap 4, gain 1.97x).
+priv const FAIR_LONG: u64 = 1536u64
 
 /// The three short requests: 12 positions each, so one chunk of eight and four stepped positions, then
 /// enough tokens that the measurement window covers several chunk opportunities.
@@ -52,8 +62,9 @@ priv const FAIR_LONG_WANT: u64 = 2u64
 /// predicts, so this is the smallest window that measures both arms fairly.
 priv const FAIR_SHORT_WANT: u64 = 12u64
 
-/// Cells a lane's cache needs: 200 positions and 2 tokens is 202, 12 and 24 is 36.
-priv const FAIR_CAP: u64 = 256u64
+/// Cells a lane's cache needs: 1536 positions and 2 tokens is 1538, 12 and 24 is 36. Rounded up to
+/// the next power of two (2048) the same way 200 rounded to 256.
+priv const FAIR_CAP: u64 = 2048u64
 
 /// Iterations before an arm gives up. The gated arms need about a hundred; a schedule that never finishes
 /// is the failure this catches, so it is set well above the honest count rather than at it.
@@ -64,9 +75,9 @@ priv const FAIR_GUARD: u64 = 4000u64
 priv const FAIR_FACTOR: f32 = 1.5f32
 
 /// A prompt of `FAIR_LONG` token ids, built rather than typed, and in vocabulary range.
-priv fn fair_long_prompt() -> [u32; 200] {
-    let a: [u32; 200] = [0u32; 200]
-    for i in 0..200u64 {
+priv fn fair_long_prompt() -> [u32; 1536] {
+    let a: [u32; 1536] = [0u32; 1536]
+    for i in 0..1536u64 {
         a[i] = 200u32 + ((i * 977u64) % 12000u64).to_u32()
     }
     a
@@ -126,8 +137,8 @@ priv fn fair_warm(
     dev: Dev,
     p: pack.Pack,
     g: pack.Section,
-    kv0: KvCache,
-    kv1: KvCache,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
     w: RunW,
     lctx: LoopDev,
     mut r0: Res,
@@ -149,7 +160,7 @@ priv fn fair_warm(
     }
     let k = 0u64
     while k < 3u64 && !all_done(slots.view_of()) {
-        let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, 1u64, ChunkPick.MostRemaining,
+        let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, 1u64, ChunkPick.MostRemaining,
             pace, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
         slots = stepped.slots
         pace = stepped.pace
@@ -163,8 +174,8 @@ priv fn run_arm(
     dev: Dev,
     p: pack.Pack,
     g: pack.Section,
-    kv0: KvCache,
-    kv1: KvCache,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
     w: RunW,
     lctx: LoopDev,
     mut r0: Res,
@@ -227,7 +238,7 @@ priv fn run_arm(
         // what the launch queue took to accept it.
         cuda.Gpu.sync() catch { failure => { fail failure } }
         let t0 = std.sys.Clock.now()
-        let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, duty, pick_by, pace, mut r0,
+        let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, duty, pick_by, pace, mut r0,
             mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
         cuda.Gpu.sync() catch { failure => { fail failure } }
         let t1 = std.sys.Clock.now()
@@ -403,21 +414,21 @@ test "the prefill duty cycle stops one long prompt starving the other lanes" {
         std.sys.Stdio.write_out("  order is fixed, each arm warms its own caches first: before, rate, after\n") catch { _ => () }
 
         std.sys.Stdio.write_out("  before: duty 1, most remaining -- the schedule as it was, chunk in every iteration it can\n") catch { _ => () }
-        fair_warm(dev, p, g, ka0, ka1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
+        fair_warm(dev, p, g, mut ka0, mut ka1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
             mut r6, mut r7) catch { failure => { p.close()?; fail failure } }
-        let before = run_arm(dev, p, g, ka0, ka1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+        let before = run_arm(dev, p, g, mut ka0, mut ka1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
             mut r5, mut r6, mut r7, long, s1, s2, s3, 1u64, ChunkPick.MostRemaining) catch { failure => { p.close()?; fail failure } }
 
         std.sys.Stdio.write_out("  rate: duty ${PREFILL_DUTY}, most remaining -- the rate alone, to attribute the gain\n") catch { _ => () }
-        fair_warm(dev, p, g, kb0, kb1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
+        fair_warm(dev, p, g, mut kb0, mut kb1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
             mut r6, mut r7) catch { failure => { p.close()?; fail failure } }
-        let rate = run_arm(dev, p, g, kb0, kb1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+        let rate = run_arm(dev, p, g, mut kb0, mut kb1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
             mut r5, mut r6, mut r7, long, s1, s2, s3, PREFILL_DUTY, ChunkPick.MostRemaining) catch { failure => { p.close()?; fail failure } }
 
         std.sys.Stdio.write_out("  after: duty ${PREFILL_DUTY}, least recently served -- the policy, and the only arm that bounds a wait\n") catch { _ => () }
-        fair_warm(dev, p, g, kc0, kc1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
+        fair_warm(dev, p, g, mut kc0, mut kc1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
             mut r6, mut r7) catch { failure => { p.close()?; fail failure } }
-        let after = run_arm(dev, p, g, kc0, kc1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
+        let after = run_arm(dev, p, g, mut kc0, mut kc1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
             mut r5, mut r6, mut r7, long, s1, s2, s3, PREFILL_DUTY, ChunkPick.LeastRecent) catch { failure => { p.close()?; fail failure } }
 
         // The fault first: before the policy nearly every step carried a chunk, which is the starvation.

@@ -62,8 +62,8 @@ and nothing but the fact is carried across.
   the exact-equality rescale skip (no_correction path / `softmax_rescale_threshold_log2`) from
   FlashInfer `batch_invariant/mla/kernel/mla_decode/throughput_2cta/resources.py` (Apache-2.0,
   lines 3205-3225) and `helpers/ops.py` (lines 129-145). The block-cooperative K/V dequant,
-  the register Q A-fragment layout, the 18-u32 / 34-half bank padding and the 32-cell tile
-  geometry are ours; no code was copied.
+  the register Q A-fragment layout, the bank padding (68-u32 / 34-half after the 8.88 stride
+  fix -- see PERFORMANCE.md 8.88) and the 32-cell tile geometry are ours; no code was copied.
 - **P1a weight kernel v3 (8.86d)** — the bank-padded code/x tiles, the hardware e4m3 scale
   conversion with the shipped LUT's NaN value, the prefetched x double buffer and the 5-slot
   ring are tuning of our own kernel; no new external technique. The ablations that located the
@@ -82,3 +82,21 @@ and nothing but the fact is carried across.
 - **P1c attention v5 mask carry-over (8.91)** — no new external technique: the -1e30 dead-cell
   mask is our own shipped `kv_attn_partial` rule (8.72) and the 8.90 fix (PR #34) re-applied to
   the v5 cp.async kernel after its rebase onto 8.87 dropped it; the `s7v2b` dead-cell arm is ours.
+- **P1 chunk-64 wire (8.87)** — `forward_prefill64` / `Res64` and the 18 flat-row twin kernels of
+  the b8 family (`gen_chunk64.py`, `BI_CHUNK64_SRC`), wired into `batch_step_duty` as
+  `CHUNK64 = 64` and `kv_attend_dev64` through the 8.86 H32 kernel. Design only: the shape of a
+  fixed-width prefill chunk dispatched as one batched pass of the weights is vLLM's chunked
+  prefill (`vllm/v1/core/sched/scheduler.py`, Apache-2.0) and llama.cpp's prompt batch (MIT); the
+  `[rows][n]` flat layout, the row-per-block twins and the wire are written here, and the
+  arithmetic is this repository's own 8-position path (`layer_res8`) unchanged.
+- **Chunk-64 wire fixes (9.0, 9.1, 9.1b)** — the non-live mask in the H32 score stage mirrors the
+  shipped `kv_attn_partial` predicate (own kernel); `res_qk64`'s explicit `krows` row stride is a
+  correction of our own generator; the debug probes (`zz_dbg64b/c`, cross-row diff matrices) and
+  the rate-arm unit fix are ours. No external technique added.
+- **9.3 attention-precision probe + gate extensions** — no new external technique: the probe
+  emulates our own H32 v3 (split hi/lo Q/P) vs v4/v5 (single-f16) attention arithmetic on the
+  pack's real layer-0 data; the `zz_s7w2` tail-row print and the `zz_s7v2` `s7v2c` one-group
+  arm are ours (the single-f16 precision itself is credited in the 8.87 v4 entry above).
+- **9.4 zz_s7d_fair chunk-64 recalibration** — no external technique added: the long-prompt
+  length and the CPU schedule model are ours (model of our own `batch_step_duty`); the duty-cycle
+  idea and its credit are §8.16's.
