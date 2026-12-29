@@ -5611,3 +5611,12 @@ chunk at 262144 44.05 ms (44.12 before; bound 53.46), `zz_s8_prefix` mechanics +
 Files: `prototype/zz_p2d_groups.blood` (p2d_a sweep, p2d_b wrapper gate),
 `prototype/glimmer_kv.blood` (`KV_SPAN_DEEP`, `KV_H32_DEEP_GROUPS`, `kv_span_groups_h32`,
 `kv_attend_dev64`).
+
+Seat promotion (2026-12-29 07:05): `main-v0.1.0+9.6` = merge `8221924` serves :8011. Live smoke
+(`p2_smoke.py`, `fourlane-s4-forward-evidence/kv-fp4/seat_live_smoke.log`): health ok, listener
+cwd is the seat worktree, `kv bytes: full 4094558208, core only 1259864064` (was 7,366,115,328 +
+2,266,497,024), GPU 25,909-25,991 MiB serving (was 28,665-29,977). Requests: prefill 64+1
+100.2-102.3 ms (seat 9.5: 99.0-99.5), prefill 200+1 463.0 ms (455.4), decode from 8 of 16
+427.2 ms (426.4, tok/s 42.74 vs 42.79) -- within ~1.7 % of the int8 seat; first token identical
+on the prefill prompts, the 16-token greedy decode matches the int8 seat for two tokens then
+differs (the documented lossy-KV effect).
