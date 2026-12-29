@@ -361,18 +361,23 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
     // window_gemm.cuh:473-540 protocol: __syncthreads publish, threadfence,
     // one atomicAdd ticket, the last slice reads the partials with __ldcg and
     // resets the ticket for reuse).
-    const long long ptile = (long long) tile * ks * tokens * rows;
+    // Layout: partial[tile][slice][token][row - tile*128]; tile-local 128-row
+    // stride, so the workspace is tiles*ks*tokens*128 f32 (11.1 MB for the
+    // 68-tile qgkv shape) rather than the rows-strided matrix (757.6 MB).
+    const long long ptile = (long long) tile * ks * tokens * P64_RS;
+    const int lr0 = row0 - first;
+    const int lr1 = row1 - first;
     #pragma unroll
     for (int t = 0; t < P64_NT; ++t) {
       const int col0 = ct0 + t * 8 + 2 * t4;
       const int col1 = col0 + 1;
       if (row0 < rows) {
-        if (col0 < tokens) partial[ptile + ((long long) slice * tokens + col0) * rows + row0] = d[t][0];
-        if (col1 < tokens) partial[ptile + ((long long) slice * tokens + col1) * rows + row0] = d[t][1];
+        if (col0 < tokens) partial[ptile + ((long long) slice * tokens + col0) * P64_RS + lr0] = d[t][0];
+        if (col1 < tokens) partial[ptile + ((long long) slice * tokens + col1) * P64_RS + lr0] = d[t][1];
       }
       if (row1 < rows) {
-        if (col0 < tokens) partial[ptile + ((long long) slice * tokens + col0) * rows + row1] = d[t][2];
-        if (col1 < tokens) partial[ptile + ((long long) slice * tokens + col1) * rows + row1] = d[t][3];
+        if (col0 < tokens) partial[ptile + ((long long) slice * tokens + col0) * P64_RS + lr1] = d[t][2];
+        if (col1 < tokens) partial[ptile + ((long long) slice * tokens + col1) * P64_RS + lr1] = d[t][3];
       }
     }
     __syncthreads();
@@ -394,18 +399,18 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
         d[t][0] = 0.0f; d[t][1] = 0.0f; d[t][2] = 0.0f; d[t][3] = 0.0f;
       }
       for (int k = 0; k < ks; ++k) {
-        const float * bk = partial + ptile + (long long) k * tokens * rows;
+        const float * bk = partial + ptile + (long long) k * tokens * P64_RS;
         #pragma unroll
         for (int t = 0; t < P64_NT; ++t) {
           const int col0 = ct0 + t * 8 + 2 * t4;
           const int col1 = col0 + 1;
           if (row0 < rows) {
-            if (col0 < tokens) d[t][0] += __ldcg(bk + (long long) col0 * rows + row0);
-            if (col1 < tokens) d[t][1] += __ldcg(bk + (long long) col1 * rows + row0);
+            if (col0 < tokens) d[t][0] += __ldcg(bk + (long long) col0 * P64_RS + lr0);
+            if (col1 < tokens) d[t][1] += __ldcg(bk + (long long) col1 * P64_RS + lr0);
           }
           if (row1 < rows) {
-            if (col0 < tokens) d[t][2] += __ldcg(bk + (long long) col0 * rows + row1);
-            if (col1 < tokens) d[t][3] += __ldcg(bk + (long long) col1 * rows + row1);
+            if (col0 < tokens) d[t][2] += __ldcg(bk + (long long) col0 * P64_RS + lr1);
+            if (col1 < tokens) d[t][3] += __ldcg(bk + (long long) col1 * P64_RS + lr1);
           }
         }
       }
