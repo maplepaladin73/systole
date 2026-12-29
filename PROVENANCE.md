@@ -97,3 +97,6 @@ and nothing but the fact is carried across.
   emulates our own H32 v3 (split hi/lo Q/P) vs v4/v5 (single-f16) attention arithmetic on the
   pack's real layer-0 data; the `zz_s7w2` tail-row print and the `zz_s7v2` `s7v2c` one-group
   arm are ours (the single-f16 precision itself is credited in the 8.87 v4 entry above).
+- **9.4 zz_s7d_fair chunk-64 recalibration** — no external technique added: the long-prompt
+  length and the CPU schedule model are ours (model of our own `batch_step_duty`); the duty-cycle
+  idea and its credit are §8.16's.

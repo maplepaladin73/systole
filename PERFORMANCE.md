@@ -5473,3 +5473,28 @@ int8 KV cell and the group fold; this iteration isolates the remaining tree diff
 Gates (CPU): `blood check`, `blood build blood_inference.main --release` (LIBRARY_PATH=/tmp),
 glimmer_math 7/7, glimmer_http 9/9, glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine 1/1,
 zz_s7b_tokens 4/4.  GPU gates remain the batched window requested in STATUS.md.
+
+### 9.4 `zz_s7d_fair` re-calibrated for the chunk-64 wire: 200-position long prompt is 4 chunks (CPU-only; GPU gate pending)
+
+The 19:19–19:30 window (PR #34, `aed9a32`) turned `zz_s7d_fair` red (line 429): on the chunk-64
+wire the 200-position long prompt is 3 x 64 + 8 = 4 chunks and finishes in 9 steps, before the
+three 12-token co-resident lanes emit their tokens, so `before` (duty 1, MostRemaining) showed
+**1** chunk-under-a-decoding-lane against `after`'s **3** (`1 <= 6`), and the `rate` arm ran **0**
+chunks under decode (its `min_chunk_gap >= PREFILL_DUTY` would compare 0 >= 4). The gate was
+calibrated for the chunk-8 schedule (§8.16: 200 positions = 25 chunks).
+
+`fourlane-s4-forward-evidence/sched-duty-chunk64/probe_duty_schedule.py` is a CPU shape model of
+`batch_step_duty` (pick, rate gate, chunk width 64/8, and the per-step lane advance from
+`lane_apply`). It reproduces the measured 200-position shape exactly (before 24 steps / 5
+chunked / 1 decoding chunk, mean 1.00 cheap steps; after 26 / 11 / 3, min gap 4, mean 1.57 vs
+measured 1.618) and fails the same assertions. At **FAIR_LONG = 1536** (24 x 64 positions, the
+long prompt chunks across the whole 12-token decode window; FAIR_CAP 2048): before 12 decoding
+chunks / min gap 1 / mean 3.10, rate 3 / 4 / 1.57, after 3 / 4 / 1.57, worst 3.10 (unchanged),
+long prompt step 33 vs 41 — every assertion holds (gain 1.97x).
+
+`prototype/zz_s7d_fair.blood` now carries FAIR_LONG 1536 / FAIR_CAP 2048 / a 1536-element prompt
+array; schedule semantics and the duty cycle are unchanged. CPU gates: `blood check`, `blood
+build blood_inference.main --release` (LIBRARY_PATH=/tmp), `blood test zz_s7d_fair.blood --list`
+(type-check), `python3 probe_duty_schedule.py`. **GPU gate pending** (port 8011 serving, ~25.7 GB
+used): `BLOOD_PACK=<pack> blood test zz_s7d_fair.blood --release --show-output` in a free window;
+expect the table above and PASS. Evidence: `fourlane-s4-forward-evidence/sched-duty-chunk64/`.
