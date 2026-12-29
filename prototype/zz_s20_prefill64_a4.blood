@@ -89,7 +89,6 @@ test "s20 chunk-64 prefill via W4A4: parity + rate vs p64" {
             if tr == tb { agree = agree + 1u64 }
         }
         std.sys.Stdio.write_out("  a4 vs p64 chunk-64: worst ${worst}, argmax ${agree}/64 equal\n") catch { _ => () }
-        p.close()?
         assert agree == CHUNK64
         assert worst < 10.0f32
 
