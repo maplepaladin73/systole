@@ -1,0 +1,150 @@
+/// The 64-cell prefill attention kernel (P3a, H64): kv_attn_batch_h64 serves 64 query
+/// positions in ONE call with R=8 query positions a block (8 warps x 16 heads of one kv
+/// head; grid (16, groups) vs H32's (32, groups)).  The arithmetic, staging, swizzle and
+/// shared layout are H32 v5's exactly (single-f16 Q/P, 64 HMMA a tile, rescale skip,
+/// ex2.approx.ftz, cp.async raw tile in flight during the mma body, padded k16/v16t);
+/// only the query-tile mapping differs, and the dequant/loader are re-split over the
+/// 256 threads (cell = tid>>3, dim block = tid&7; loader cell = tid>>3, piece = tid&7,
+/// 2 pieces a thread -> 512 pieces).  26,112 B dynamic shared, 196 regs, __launch_bounds__
+/// (256, 1) -> 1 block/SM = 8 warps/SM (H32 v5: 3 blocks/SM x 4 warps = 12).
+///
+/// Parity: same staged f16 values and same K/V scale application as H32 v5, so the folded
+/// 64-position output against the SHIPPED 8-position path (8 calls of kv_attn_batch_m)
+/// should sit at the H32 class (bound 0.05).  The kernel is exercised over the whole
+/// first/only chunk geometry: cap 262144, npos 262081, groups 170, nbatch 64.
+/// The rate arm takes the median of 3 h64 calls vs 3 h32 calls at that geometry; the
+/// P3a lever predicts ~0.5x (half the query tiles -> half the KV reads); bound 0.6x.
+namespace glimmer
+
+test "s13 the 64-cell attention kernel (H64, R=8): parity + rate vs H32" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cap = 262144u64
+        let ring = 2048u64
+        let c = kv_new_ranged_split(1u64, cap, ring, 128u64, 64u64, 0u64, 4u64)?
+        let kw = blood_inference.pattern(KV_ROWS, 3u64)
+        let vw = blood_inference.pattern(KV_ROWS, 5u64)
+        kv_write(c, 0u64, 3u64, cap - 1u64, kw.view_of(), vw.view_of())?
+        let l = kv_layer_at(c, 0u64, 3u64)?
+        let n = 32u64 * 128u64
+        let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+        let npos64 = cap - 64u64
+
+        // 64 distinct queries contiguous [64][32][128] f32
+        let q64 = cuda.Gpu.alloc(64u64 * n * 4u64)?
+        let out64 = cuda.Gpu.alloc(64u64 * n * 4u64)?
+        let part64 = cuda.Gpu.alloc(64u64 * 32u64 * 170u64 * 130u64 * 4u64)?
+        let q64v = blood_inference.zeros(64u64 * n)
+        for j in 0..64u64 {
+            let qp = blood_inference.pattern(n, 11u64 + j * 29u64)
+            for i in 0..n {
+                q64v[j * n + i] = qp[i]
+            }
+        }
+        cuda.Gpu.upload(q64, q64v.view_of())?
+
+        // eight 8-position buffers for the shipped kernel's reference calls
+        let qs: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let os: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for _j in 0..8u64 {
+            qs.push(cuda.Gpu.alloc(n * 4u64)?)
+            os.push(cuda.Gpu.alloc(n * 4u64)?)
+        }
+
+        // the H64 call answers all 64 positions (grid 16 x groups, 256 threads)
+        cuda.Gpu.kv_attn_batch_h64(l.cells, l.scales, q64, out64, part64,
+            npos64 + 1u64, 64u64, l.cap, 170u64, false, none, none)?
+        cuda.Gpu.sync()?
+        let got = blood_inference.zeros(64u64 * n)
+        cuda.Gpu.download(out64, mut got.view_of_mut())?
+
+        // reference: 8 shipped calls of 8 positions each (cap-64 .. cap-1)
+        let ref64 = blood_inference.zeros(64u64 * n)
+        for g in 0..8u64 {
+            for j in 0..8u64 {
+                let s0 = (g * 8u64 + j) * n
+                let qrow = blood_inference.zeros(n)
+                for i in 0..n {
+                    qrow[i] = q64v[s0 + i]
+                }
+                cuda.Gpu.upload(qs[j], qrow.view_of())?
+            }
+            cuda.Gpu.kv_attn_batch_m(l.cells, l.scales,
+                qs[0u64], qs[1u64], qs[2u64], qs[3u64],
+                qs[4u64], qs[5u64], qs[6u64], qs[7u64],
+                c.lanes[0u64].scratch.part8,
+                os[0u64], os[1u64], os[2u64], os[3u64],
+                os[4u64], os[5u64], os[6u64], os[7u64],
+                npos64 + g * 8u64 + 1u64, 8u64, l.cap, 170u64, false)?
+            cuda.Gpu.sync()?
+            for j in 0..8u64 {
+                let tmp = blood_inference.zeros(n)
+                cuda.Gpu.download(os[j], mut tmp.view_of_mut())?
+                for i in 0..n {
+                    ref64[(g * 8u64 + j) * n + i] = tmp[i]
+                }
+            }
+        }
+        let most: f32 = 0.0f32
+        for i in 0..64u64 * n {
+            let dd = (ref64[i] - got[i]).abs()
+            if dd > most {
+                most = dd
+            }
+        }
+        std.sys.Stdio.write_out("  H64 vs 8 shipped calls: worst |d| = ${most}\n")?
+        assert most <= 0.05f32
+
+        // H64 vs H32: same staging/arithmetic, only the query-tile width differs, so
+        // the two single-f16 paths should agree closely (bound 0.05)
+        let out32 = cuda.Gpu.alloc(64u64 * n * 4u64)?
+        cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q64, out32, part64,
+            npos64 + 1u64, 64u64, l.cap, 170u64, false, none, none)?
+        cuda.Gpu.sync()?
+        let got32 = blood_inference.zeros(64u64 * n)
+        cuda.Gpu.download(out32, mut got32.view_of_mut())?
+        let most32: f32 = 0.0f32
+        for i in 0..64u64 * n {
+            let dd = (got32[i] - got[i]).abs()
+            if dd > most32 {
+                most32 = dd
+            }
+        }
+        std.sys.Stdio.write_out("  H64 vs H32: worst |d| = ${most32}\n")?
+        assert most32 <= 0.05f32
+
+        // rate: median of 3 H64 calls vs 3 H32 calls at the same geometry
+        cuda.Gpu.kv_attn_batch_h64(l.cells, l.scales, q64, out64, part64,
+            npos64 + 1u64, 64u64, l.cap, 170u64, false, none, none)?
+        cuda.Gpu.sync()?
+        let t0 = std.sys.Clock.now()
+        for _ in 0..3u64 {
+            cuda.Gpu.kv_attn_batch_h64(l.cells, l.scales, q64, out64, part64,
+                npos64 + 1u64, 64u64, l.cap, 170u64, false, none, none)?
+            cuda.Gpu.sync()?
+        }
+        let t64 = (std.sys.Clock.now() - t0).to_f32() / 1.0e3f32 / 3.0f32
+        cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q64, out32, part64,
+            npos64 + 1u64, 64u64, l.cap, 170u64, false, none, none)?
+        cuda.Gpu.sync()?
+        let t1 = std.sys.Clock.now()
+        for _ in 0..3u64 {
+            cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q64, out32, part64,
+                npos64 + 1u64, 64u64, l.cap, 170u64, false, none, none)?
+            cuda.Gpu.sync()?
+        }
+        let t32 = (std.sys.Clock.now() - t1).to_f32() / 1.0e3f32 / 3.0f32
+        std.sys.Stdio.write_out("  rate: h64 ${t64} us vs h32 ${t32} us (ratio ${t32 / t64})\n")?
+        assert t64 <= t32 * 0.6f32
+
+        for j in 0..8u64 {
+            cuda.Gpu.release(qs[j])?
+            cuda.Gpu.release(os[j])?
+        }
+        cuda.Gpu.release(q64)?
+        cuda.Gpu.release(out64)?
+        cuda.Gpu.release(out32)?
+        cuda.Gpu.release(part64)?
+        kv_free(c)
+        std.sys.Stdio.write_out("  H64 parity + rate ok\n")?
+    }
+}

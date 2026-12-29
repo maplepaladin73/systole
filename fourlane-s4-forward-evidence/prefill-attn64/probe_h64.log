@@ -1,0 +1,37 @@
+== P3a probe: H64 (R=8 query positions a block) vs H32 v5 (R=4) ==
+(CPU only; no GPU run)
+
+H32 v5: tiles 16, blocks/call 32 x groups, read 2.147 GB/call
+H64   : tiles 8, blocks/call 16 x groups, read 1.074 GB/call
+  ratio 2.00x  (a chunk-64: 17 x 2.15 = 36.5 GB -> 17 x 1.07 = 18.3 GB)
+  H32 v5 rate 1.351 TB/s = 75 % of the 1.79 TB/s floor
+  H64 predicted call at the same 1.35 TB/s: 795 us (the 1.79 TB/s floor is 600 us)
+  chunk-64 attention: 17 x 1589.7 us = 27.0 ms -> 17 x 795 us = 13.5 ms (saves 13.5 ms)
+
+== mapping checks (from attn_h64_kernel.cu) ==
+  OK   kvh = blockIdx.x >> 3 (16 x grid -> 2 kvh x 8 tiles)
+  OK   tile = blockIdx.x & 7 (8 query tiles)
+  OK   pb = tile*8 + warp (8 warps = 8 positions a tile)
+  OK   Q row = pb
+  OK   launch bounds 256 threads, 1 block/SM
+  OK   dequant cell = tid >> 3 (0..31)
+  OK   dequant dim block = tid & 7 (0..7)
+  OK   loader cell = tid >> 3 (0..31)
+  OK   loader piece slot = tid & 7
+  OK   loader 2 pieces a thread (256 x 2 = 512)
+  OK   grid (16, groups) x 8 warps covers 64 positions x 2 kv heads (128 pairs)
+  OK   dequant covers 32 cells x 64 K words and 32 x 128 V dims, each once
+  OK   loader moves 512 distinct pieces to the 32 x 16 swizzled slots
+  OK   H64_SMEM 26112 == layout 26112 B
+  256 thr x 196 regs = 50176 <= 65536 -> 1 block/SM = 8 warps/SM
+  (H32 v5: 128 thr x 168 regs = 21504, 3 blocks/SM = 12 warps/SM)
+  OK   H64 occupancy = 1 block/SM
+
+== conclusion ==
+* H64 halves the KV read volume of one H32 call (2.15 -> 1.07 GB) by halving
+  the query tiles (16 -> 8 a kv head): the same 1.35 TB/s rate predicts a 1.59 ->
+  ~0.79 ms call, 27.0 -> ~13.5 ms a chunk-64 (-13.5 ms, -18 % of the 75.7 ms chunk).
+* R=16 would quarter it again; this iteration lands R=8 (2 blocks/SM worth of warps
+  is not reachable at 196 regs x 256, so R=16 needs the per-warp position loop).
+* GPU gate (zz_s13_h32r8.blood): parity vs 8 shipped calls <= 0.05 and rate <= 0.6x
+  the H32 call. CPU checks above: PASS.

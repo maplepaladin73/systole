@@ -4527,6 +4527,8 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | the geometry E wide-chunk weight kernel: 128-row block x CS=2 column halves (16 warps/512 threads), all <= 64 tokens in one block so each row tile's codes+scales are read once, 4-stage cp.async ring over CH=128, f16 x staged double-buffered in shared (`gemm_nvfp4_p64` §8.84c) | basalt `src/kernels/cuda/window_gemm_nvfp4.cu` (MIT) `nvfp4_wide(nt)` RS=128 / CS=2 / CH / ST / NT instance and `window_gemm.cuh` (MIT) per-warp token-column base + acc[NT][4]; CUTLASS `examples/79_blackwell_geforce_gemm` (BSD-3) block-scaled tile; the p64_cvt_x one-launch f16 x scratch is the `bi_gemm_nvfp4_tma` `g_xh_ws` pattern |
 | the 64-position prefill chunk wired through the loop (`forward_prefill64`, `Res64`, 18 flat-row [`rows`][n] twin kernels of the b8 family, `kv_attend_dev64` per layer via the 8.86 H32 kernel, `CHUNK64 = 64` dispatch in `batch_step_duty`) (§8.87) | the chunked-prefill shape of vLLM (`vllm/v1/core/sched/scheduler.py`, Apache-2.0) and llama.cpp's prompt batch; the flat `[rows][n]` activation layout, the row-per-block twin kernels and the wire are this repository's own, and the arithmetic is the 8-position path's (`layer_res8`) exactly |
 
+| the wider query tile of the prefill attention (H64: 8 query positions x 16 heads a block, 256 threads, grid (16, groups) -> half the KV reads a call; the dequant/loader re-split over 256 threads; the same v5 arithmetic) (§9.10, `kv_attn_partial_h64`) | basalt `src/kernels/cuda/gqa_prompt_f16.cuh:24,33-40` (`PNW=6, PROWS=96, PBN=32`: warp w owns 16 positions of one head, PB = PROWS/G positions a tile) and `gqa_prompt_i8.cuh:43-56` (the int8 twin), MIT; the H32 v5 block geometry and the R=4 query-tile read volume it prices are this repository's own (8.87-8.89, 9.9) |
+
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.
 
@@ -5590,3 +5592,37 @@ Kernel-tightness note for the eventual port: H32 v5 holds 168 regs/thread (`qh[8
 u32 + `dreg[64]` f32 + softmax state), so R>4 is more warps a block (R=8 -> 256 threads, 168
 x 256 = 43,008 <= 65,536 -> 1 block/SM, 8 warps/SM against today's 3 x 4 = 12) or a
 per-warp position loop re-using the same registers (no extra registers, no extra shared).
+
+### 9.10 P3a: the wider query tile (H64, R=8 query positions a block) — ported, CPU-only (port 8011 serving, ~28.7 GB used)
+
+The 9.9 study priced the chunk-64 attention's 27.0 ms (17 global-layer H32 calls x 1,589.7 us) as a
+read-volume problem: one call reads 2.147 GB (16 query tiles x 2 kv heads x 262136 cells x 256 B)
+at 1.35 TB/s = 75 % of the 1.79 TB/s floor, and every 4-position tile re-reads the whole span. This
+iteration lands the first lever: a **64-cell / 8-position-block prefill attention kernel** (`H64`,
+`kv_attn_partial_h64`, launcher `bi_kv_attn_batch_h64`, Blood wrapper `kv_attn_batch_h64`), derived
+from the shipped H32 v5 by re-mapping the query tile only.
+
+- Block 256 threads (8 warps) = 8 positions x 16 heads of one kv head, grid (16, groups) instead
+  of (32, groups): query tiles a call 16 -> 8, KV bytes a call 2.147 -> **1.074 GB** (2.00x).
+- Loader and dequant re-split over 256 threads (cell = tid>>3, dim block = tid&7; loader 2 pieces a
+  thread = the same 512 pieces, same XOR-swizzled slots); k16/v16t, the single-f16 inner body, the
+  -1e30 dead-cell mask and the double-buffered scales are H32 v5 unchanged.
+- ptxas sm_120: **196 regs, 0 spills** (H32 v5: 168 regs, 16 B stack); 26,112 B shared ->
+  1 block/SM = 8 warps/SM (H32: 3 blocks/SM = 12 warps/SM). SASS 1528 (H32 v5 1680), 64 HMMA a tile.
+- Predicted at the measured 1.35 TB/s: **0.795 ms** a call vs 1.5897 ms; chunk-64 attention
+  27.0 -> **13.5 ms** (-13.5 ms, -18 % of the 75.7 ms chunk). See `prefill-attn64/probe_h64.py`.
+
+**What is NOT done.** The H64 launcher/wrapper is standalone: `kv_attend_dev64` still calls
+`kv_attn_batch_h32`, so this does not change the serving engine until a GPU window validates the
+gate and the wire is switched. The gate `prototype/zz_s13_h64_attn.blood` (parity vs 8 shipped
+calls <= 0.05, H64 vs H32 <= 0.05, rate <= 0.6x H32 at cap 262144 / npos 262081 / groups 170 /
+nbatch 64) is CPU-written and **GPU pending** (port 8011 serving, ~28.7 GB used).
+
+CPU gates green: `blood check`, `blood build blood_inference.main --release` (LIBRARY_PATH=/tmp),
+generator idempotent, `gcc -fsyntax-only` shim ok, `nvrtc_shim_check.py` sm_120 0 errors (15
+parts), standalone H64 NVRTC + ptxas 196 regs 0 spills, `sass_census.py`,
+`blood lint` 0 findings, `blood test zz_s13_h64_attn.blood --list` 1 listed, glimmer_http 9/9,
+glimmer_sample 4/4, pack_engine 1/1, zz_s7b_tokens 4/4 (glimmer_math 5/7: 2 GPU tests NoDevice).
+Evidence: `fourlane-s4-forward-evidence/prefill-attn64/{attn_h64_kernel.cu,probe_h64.py,
+probe_h64.log,README-h64-v6.md,sass_census_v6_h64.log}`. Next: R=16 (per-warp position loop)
+after this gate, then the wider W4A16 weight token tile and chunk width (9.9 order).

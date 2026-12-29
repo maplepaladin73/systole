@@ -105,3 +105,10 @@ and nothing but the fact is carried across.
   `gqa_prompt_f16.cuh:24` (`PROWS=96`) / `gqa_prompt_i8.cuh:43-56` (MIT), credited in
   PERFORMANCE.md 9.9 alongside 8.87's v4 entry; the 256-token weight block is
   `fp4_dense.cu:37-47` (Apache-2.0, the W4A4 path §8.38 measured numerically dead).
+- **P3a wider query tile (9.10, H64)** — ported from the same basalt prompt kernels already
+  credited in 9.9 (MIT, `gqa_prompt_f16.cuh:24,33-40`, `gqa_prompt_i8.cuh:43-56`): the block
+  geometry of a warp-owns-16-rows tile over a query block. The kernel itself
+  (`fourlane-s4-forward-evidence/prefill-attn64/attn_h64_kernel.cu`) is our own H32 v5 body
+  re-mapped to 8 positions a block (256 threads), with the dequant and loader re-split over the
+  wider block; no reference source was transcribed. The H32 v5 arithmetic (single-f16 Q/P,
+  rescale skip, padded k16/v16t, cp.async raw tile) is this repository's own 8.87-8.89 work.
