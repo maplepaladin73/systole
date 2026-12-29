@@ -1,0 +1,33 @@
+== chunk-64 elementwise: shipped *64 geometry vs a block-per-row float4 twin ==
+(CPU only -- geometry arithmetic from the stored launchers; no GPU run)
+
+kernel       calls  blocks   warps  thr/blk  warps/SM elem/thr     ld B | twin: blocks  warps  thr/blk warps/SM elem/thr
+res_norm64       4      64    2048     1024     12.05      6.5        4 |    64    512      256     3.01      6.5
+elem_add64       2    2048   16384      256     96.38     26.0        4 |    64    512      256     3.01      6.5
+elem_silu64      1    4096   32768      256    192.75     78.0        4 |    64    512      256     3.01     19.5
+res_gate64       1    2048   16384      256     96.38     16.0        4 |    64    512      256     3.01      4.0
+res_copy64       1    2048   16384      256     96.38      1.0        4 |    64    512      256     3.01      0.2
+
+DRAM floor per call (read + write; silu/read g,u + write d; gate/copy read x2/write 1):
+  res_norm64        5.1 MB  floor 2.86 us a call, x 4 calls a layer call = 11.42 us
+  elem_add64        5.1 MB  floor 2.86 us a call, x 2 calls a layer call = 5.71 us
+  elem_silu64      15.3 MB  floor 8.57 us a call, x 1 calls a layer call = 8.57 us
+  res_gate64        3.1 MB  floor 1.76 us a call, x 1 calls a layer call = 1.76 us
+  res_copy64        0.1 MB  floor 0.07 us a call, x 1 calls a layer call = 0.07 us
+  layer call: 49.28 MB of elementwise DRAM traffic, floor 27.53 us at 1.79 TB/s
+  x 68 layer calls = 3.35 GB -> 1.87 ms floor
+
+measured (9.7a, contended seat serving): res_norm64 7.975 us for 64 x 6656 (3.41 MB)
+  -> 427 GB/s, 24 %% of the 1.90 us floor.  The 4-byte scalar loop issues
+  n/1024 = 6.5 loads a thread; the sum tree's red[32] fold is done by one thread.
+
+twin geometry: rows blocks (64 = 0.38 blocks/SM, 3.0 warps/SM at 256 thr) with
+  float4 (16 B) loads: each thread issues 26 float4 for a 6656 row (3 elements a
+  thread after the vector), a warp tree then an 8-entry shared fold, ONE barrier.
+  Blocks = rows, so the block count is the shipped res_norm64's (64) at 1/4 the
+  threads and 4x the load width: 8 warps against 32 warps, 16 B against 4 B per
+  lane.  For the 3-buffer kernels the shipped launch is 32 blocks x rows = 2048
+  blocks (12.05 blocks/SM); a block-per-row twin is 64 blocks (0.38 blocks/SM).
+  The probe's verdict: the norm twin keeps 64 blocks (it is already a block-a-row
+  kernel) and only vectorizes; the 3-buffer kernels must keep their 32-blocks-a-row
+  grid (a block-per-row twin would starve the card at 64 rows) and only vectorize.

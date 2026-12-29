@@ -585,6 +585,163 @@ def res_lora_b_64():
 }
 """
 
+def res_norm_bpr():
+    # Block per row (grid (1, rows), rows blocks -- the shipped *64 grid), 256 threads a block
+    # (8 warps), 16-byte float4 loads of src and w and stores of dst, one red[8] fold and ONE
+    # __syncthreads (the shipped res_norm64 has 1024 threads, 32 warps, 2 barriers and 4-byte
+    # scalar loads; the warp-per-row U32 twin lost at 64 rows because it launched 16 blocks).
+    # Sum order: per-thread f32 sum over its strided float4 elements, warp shfl tree, then
+    # red[0..7] folded in warp order -- the same shape as the shipped tree, smaller.
+    return """extern "C" __global__ void res_norm_bpr(const float * __restrict__ src, const float * __restrict__ w,
+    float * __restrict__ dst, long long woff, long long n, long long rows, float eps) {
+  __shared__ float red[8];
+  __shared__ float total;
+  const int row = blockIdx.y;
+  if (row >= (int) rows) return;
+  const float * s = src + (long long) row * n;
+  float * d = dst + (long long) row * n;
+  const float * wp = (w == 0) ? 0 : (w + woff);
+  const int tid = threadIdx.x;
+  const long long nv = n >> 2;
+  const float4 * sv = (const float4 *) s;
+  const float4 * wv = (const float4 *) wp;
+  float4 * dv = (float4 *) d;
+  float sumsq = 0.0f;
+  for (long long i = tid; i < nv; i += blockDim.x) {
+    const float4 v = sv[i];
+    sumsq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+  }
+  for (long long i = (nv << 2) + tid; i < n; i += blockDim.x) sumsq += s[i] * s[i];
+  for (int off = 16; off > 0; off >>= 1) sumsq += __shfl_down_sync(0xffffffffu, sumsq, off);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  if (lane == 0) red[warp] = sumsq;
+  __syncthreads();
+  if (tid == 0) {
+    float t = 0.0f;
+    for (int k = 0; k < (int) (blockDim.x >> 5); ++k) t += red[k];
+    total = t;
+  }
+  __syncthreads();
+  const float inv = rsqrtf(total / (float) n + eps);
+  for (long long i = tid; i < nv; i += blockDim.x) {
+    float4 v = sv[i];
+    if (wp != 0) { const float4 g = wv[i]; v.x *= g.x; v.y *= g.y; v.z *= g.z; v.w *= g.w; }
+    v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
+    dv[i] = v;
+  }
+  for (long long i = (nv << 2) + tid; i < n; i += blockDim.x) {
+    d[i] = s[i] * inv * (wp == 0 ? 1.0f : wp[i]);
+  }
+}
+"""
+
+
+def elem_add_bpr():
+    # The shipped grid (32, rows) x 256 threads, 16-byte float4: keeps the card fill (2048
+    # blocks at 64 rows) and widens the scalar 4-byte loop to float4 (2.6 loads a thread).
+    return """extern "C" __global__ void elem_add_bpr(float * __restrict__ x, const float * __restrict__ y,
+    long long n, long long rows) {
+  const int row = blockIdx.y;
+  if (row >= (int) rows) return;
+  float * xr = x + (long long) row * n;
+  const float * yr = y + (long long) row * n;
+  const long long nv = n >> 2;
+  float4 * xv = (float4 *) xr;
+  const float4 * yv = (const float4 *) yr;
+  const int stride = blockDim.x * gridDim.x;
+  for (long long i = blockIdx.x * blockDim.x + threadIdx.x; i < nv; i += stride) {
+    const float4 b = yv[i];
+    float4 a = xv[i];
+    a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+    xv[i] = a;
+  }
+  for (long long i = (nv << 2) + blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+    xr[i] += yr[i];
+}
+"""
+
+
+def elem_silu_bpr():
+    # The shipped grid (64, rows) x 256 threads, 16-byte float4: dst = silu(g) * u.
+    return """extern "C" __global__ void elem_silu_bpr(const float * __restrict__ g, const float * __restrict__ u,
+    float * __restrict__ dst, long long n, long long rows) {
+  const int row = blockIdx.y;
+  if (row >= (int) rows) return;
+  const float * gr = g + (long long) row * n;
+  const float * ur = u + (long long) row * n;
+  float * dr = dst + (long long) row * n;
+  const long long nv = n >> 2;
+  const float4 * gv = (const float4 *) gr;
+  const float4 * uv = (const float4 *) ur;
+  float4 * dv = (float4 *) dr;
+  const int stride = blockDim.x * gridDim.x;
+  for (long long i = blockIdx.x * blockDim.x + threadIdx.x; i < nv; i += stride) {
+    const float4 a = gv[i];
+    const float4 b = uv[i];
+    float4 r;
+    r.x = (a.x / (1.0f + __expf(-a.x))) * b.x;
+    r.y = (a.y / (1.0f + __expf(-a.y))) * b.y;
+    r.z = (a.z / (1.0f + __expf(-a.z))) * b.z;
+    r.w = (a.w / (1.0f + __expf(-a.w))) * b.w;
+    dv[i] = r;
+  }
+  for (long long i = (nv << 2) + blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+    const float v = gr[i];
+    dr[i] = (v / (1.0f + __expf(-v))) * ur[i];
+  }
+}
+"""
+
+
+def res_gate_bpr():
+    # The shipped grid (32, rows) x 256 threads, float4: out *= sigmoid(src[goff + i]).
+    return """extern "C" __global__ void res_gate_bpr(float * __restrict__ out, const float * __restrict__ src,
+    long long goff, long long n, long long qrows, long long rows) {
+  const int row = blockIdx.y;
+  if (row >= (int) rows) return;
+  float * o = out + (long long) row * n;
+  const float * s = src + (long long) row * qrows + goff;
+  const long long nv = n >> 2;
+  float4 * ov = (float4 *) o;
+  const float4 * sv = (const float4 *) s;
+  const int stride = blockDim.x * gridDim.x;
+  for (long long i = blockIdx.x * blockDim.x + threadIdx.x; i < nv; i += stride) {
+    const float4 g = sv[i];
+    float4 a = ov[i];
+    a.x *= 1.0f / (1.0f + __expf(-g.x));
+    a.y *= 1.0f / (1.0f + __expf(-g.y));
+    a.z *= 1.0f / (1.0f + __expf(-g.z));
+    a.w *= 1.0f / (1.0f + __expf(-g.w));
+    ov[i] = a;
+  }
+  for (long long i = (nv << 2) + blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+    o[i] = o[i] * (1.0f / (1.0f + __expf(-s[i])));
+}
+"""
+
+
+def res_copy_bpr():
+    # The shipped grid (32, rows) x 256 threads, float4: dst[doff + i] = src[soff + i].
+    # n = 256 (KV_ROWS): 64 float4 a row, 2 a thread with the 32-blocks-a-row grid.
+    return """extern "C" __global__ void res_copy_bpr(float * __restrict__ dst, long long doff,
+    const float * __restrict__ src, long long soff, long long n, long long drows,
+    long long srows, long long rows) {
+  const int row = blockIdx.y;
+  if (row >= (int) rows) return;
+  float * d = dst + (long long) row * drows + doff;
+  const float * s = src + (long long) row * srows + soff;
+  const long long nv = n >> 2;
+  float4 * dv = (float4 *) d;
+  const float4 * sv = (const float4 *) s;
+  const int stride = blockDim.x * gridDim.x;
+  for (long long i = blockIdx.x * blockDim.x + threadIdx.x; i < nv; i += stride) dv[i] = sv[i];
+  for (long long i = (nv << 2) + blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+    d[i] = s[i];
+}
+"""
+
+
 KERNELS = [
     ("res_norm64", res_norm64),
     ("elem_add64", elem_add64),
@@ -592,6 +749,11 @@ KERNELS = [
     ("res_gate64", res_gate64),
     ("res_copy64", res_copy64),
     ("res_qk64", res_qk64),
+    ("res_norm_bpr", res_norm_bpr),
+    ("elem_add_bpr", elem_add_bpr),
+    ("elem_silu_bpr", elem_silu_bpr),
+    ("res_gate_bpr", res_gate_bpr),
+    ("res_copy_bpr", res_copy_bpr),
     ("kv_put_b64", kv_put_b64),
     ("kv_snap_b64", kv_snap_b64),
     ("kv_attn_combine_p64b", kv_attn_combine_p64b),

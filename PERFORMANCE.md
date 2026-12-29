@@ -5519,3 +5519,29 @@ Live prefill measurement (smoke): 64-token prompt request -> 100.07 ms (~640 tok
 Remaining prefill roofline: weights ~30 ms, H32 attention ~20 ms, elementwise/launch ~33 ms. Next levers: H32 v6 wider query tile (cut KV re-reads), chunk 256/512, W4A4, nvfp4 KV.
 
 Pending: glimmer_kv.blood (13 tests, >17 min) needs its own window; not required for PR #34 merge.
+
+### 9.7b chunk-64 elementwise: block-per-row float4 twins (CPU-only; port 8011 serving)
+
+Iteration decision from 9.7a's probe: the warp-per-row U32 twins lost (64 rows -> 16 blocks,
+0.09 blocks/SM, 32x fewer warps, 0.557x rate).  The slice is the elementwise/launch part of the
+75.7 ms chunk-64 (9.6: 17.8 ms at the chunk-64 shapes) — 49.3 MB of DRAM traffic a layer call
+(EMBED 6656 x4, FFN 19968 x1, Q_ROWS 4096 x1, KV_ROWS 256 x1), 3.35 GB a chunk, **1.87 ms
+DRAM floor** at 1.79 TB/s.  The shipped `res_norm64` measured 7.975 us for 64 x 6656 (3.41 MB,
+24 % of its 1.90 us floor, contended).
+
+Roofline of the slice (PERFORMANCE 9.6 numbers): slice 17.8 ms | measured | floor: DRAM 1.87
+ms + launch floor (5 launches a layer call x ~1.6 us, 9.5 launch diet) | gap ~9x | what the
+industry kernel does: the elementwise pass is memory-bound and vectorized to 16 B (llama.cpp
+`norm_f32`/`scale_f32` float4; basalt `rms_norm_weighted` one warp a row for large row counts)
+| what to port: float4 loads inside the shipped grid.
+
+Built the five BPR twins (grid unchanged: `res_norm_bpr` one block a row x 256 thr, `red[8]`,
+ONE barrier — the shipped 1024 thr / 32 warps / 2 barriers; the 3-buffer kernels keep the
+32/64-blocks-a-row grid, float4); `BLOOD_ELEM_BPR` switch (default off), FFI `cuda.Gpu.*_bpr`,
+gate `prototype/zz_s18_elem_bpr.blood` (5 parity + 5 rate arms, bounds 2e-6 / 0 / 1e-6 / 1e-6 /
+0; rate `<= 0.9x *64`).  CPU gates green: NVRTC sm_120 full TU 0 errors, ptxas 56/40/28/30/36
+regs 0 spills (shipped 26/14/20/17/12), `gcc -fsyntax-only` rc 0, `nm` exports all five
+launchers, gen idempotent, `blood check`, `blood build blood_inference.main --release`
+(`LIBRARY_PATH=/tmp`), CPU suites 7/7, 9/9, 4/4, 20/20, 1/1, 4/4.  **GPU NOT FREE (port 8011
+serving, ~29 GB used) -> CPU-only, PR open, not merged, no tag.**  Evidence:
+`fourlane-s4-forward-evidence/prefill-chunk64/elem-bpr/` (README, probe_bpr_geometry.py/.log).
