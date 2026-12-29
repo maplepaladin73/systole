@@ -100,3 +100,9 @@ and nothing but the fact is carried across.
 - **9.4 zz_s7d_fair chunk-64 recalibration** — no external technique added: the long-prompt
   length and the CPU schedule model are ours (model of our own `batch_step_duty`); the duty-cycle
   idea and its credit are §8.16's.
+- **9.6 chunk-64 `res_qk64` launch geometry** — no external code copied. The launch-geometry
+  argument (one warp per row, 4 warps a block, shuffle-only reduction: "a block-per-row tree
+  would spend its time in __syncthreads") is from basalt's `rms_norm_weighted`
+  (`src/kernels/cuda/elementwise.cu:92-115`, MIT, credited in PERFORMANCE.md 9.6); the 128-thread
+  target shape is our own `res_qk` / `res_qk8` twin launchers, and the fix (1024 -> 128 threads in
+  `bi_res_qk64` plus the generator splice terminator) is ours.

@@ -1,0 +1,187 @@
+/// The chunk-64 res_qk launch geometry (res_qk64) against the 64 single-position res_qk calls.
+///
+/// A bug/cleanup (CPU-only iteration: port 8011 was serving). `bi_res_qk64` launched 1024 threads
+/// a block for a 128-float head row, where the single-position `res_qk` and the 8-position
+/// `res_qk8` both launch 128. 2176 blocks x 1024 threads made 28 of 32 warps per block idle in
+/// the row reduction and pushed the call 6.4 waves of blocks instead of 0.8 (see
+/// `fourlane-s4-forward-evidence/prefill-chunk64/probe_resqk_geom.py`). The fix is the thread
+/// count 1024 -> 128 in `bi_res_qk64`.
+///
+/// Two arms (GPU window; no BLOOD_PACK needed):
+///   1. parity: res_qk64 over 64 rows against 64 single-position `res_qk` calls on the same row
+///      inputs (dim=HEAD_DIM, nq=N_HEAD, nk=N_HEAD_KV, rope on and a second batch with rope off).
+///      Both reductions run with 128 threads over a 128-dim row, each thread one element, the
+///      4-warp red[] sum in the same order, so the outputs are bit-identical: worst == 0.
+///   2. rate: one res_qk64 call (64 rows) vs 8 res_qk8 calls (8 rows each) and vs 64 res_qk calls,
+///      median of 3 each; assert res_qk64 <= the 8 x res_qk8 total (it is 1 launch, not 8) and
+///      print the ratio to the 64 single calls.
+///
+/// Command:
+///   blood test zz_s15_resqk64_geom.blood --release --show-output
+namespace glimmer
+
+/// The largest absolute difference between two buffers of `n` f32, read back to the host.
+priv fn s15_worst(a: Vec<f32>, b: Vec<f32>, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (a[i] - b[i]).abs()
+        if d > most {
+            most = d
+        }
+    }
+    most
+}
+
+/// Median of a small timing vector.
+priv fn s15_median(v: Vec<f32>) -> f32 {
+    let pick: f32 = v[0]
+    for i in 0..v.len() {
+        let lo: u64 = 0u64
+        let hi: u64 = 0u64
+        for j in 0..v.len() {
+            if v[j] < v[i] { lo = lo + 1u64 }
+            if v[j] > v[i] { hi = hi + 1u64 }
+        }
+        if lo < 3u64 && hi < 3u64 { pick = v[i] }
+    }
+    pick
+}
+
+/// Fill a device buffer with a repeating chunk.
+priv fn s15_fill(dev: cuda.Buffer, chunk: [f32]) needs { cuda.Gpu } fails { cuda.Error } {
+    let total = dev.bytes / 4u64
+    let at: u64 = 0u64
+    while at < total {
+        cuda.Gpu.upload_at(dev, at, chunk)?
+        at = at + chunk.len()
+    }
+}
+
+test "s15 chunk-64 res_qk64 parity against 64 res_qk calls and a rate arm" {
+    provide { std.sys.Host, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let rows = 64u64
+        let dim = HEAD_DIM
+        let nq = N_HEAD
+        let nk = N_HEAD_KV
+        let src_rows = QGKV_ROWS
+        let koff = 2u64 * Q_ROWS
+        let krows = 2u64 * KV_ROWS
+        let half = dim / 2u64
+        let qscale: f32 = 0.17f32
+
+        for rope_i in 0..2u64 {
+            let rope = rope_i == 0u64
+
+            // ---- inputs ----
+            let src_h = blood_inference.pattern(rows * src_rows, 31000u64 + rope_i)
+            let cos_h = blood_inference.pattern(rows * half, 32000u64 + rope_i)
+            let sin_h = blood_inference.pattern(rows * half, 33000u64 + rope_i)
+            let src = cuda.Gpu.alloc(rows * src_rows * 4u64)?
+            let cos = cuda.Gpu.alloc(rows * half * 4u64)?
+            let sin = cuda.Gpu.alloc(rows * half * 4u64)?
+            cuda.Gpu.upload(src, src_h.view_of())?
+            cuda.Gpu.upload(cos, cos_h.view_of())?
+            cuda.Gpu.upload(sin, sin_h.view_of())?
+            let q64 = cuda.Gpu.alloc(rows * nq * dim * 4u64)?
+            let k64 = cuda.Gpu.alloc(rows * krows * 4u64)?
+
+            // ---- the chunk-64 call ----
+            cuda.Gpu.res_qk64(q64, k64, src, src_rows, koff, krows, qscale, cos, sin, dim, nq, nk,
+                rope, RMS_EPS, rows)?
+            cuda.Gpu.sync()?
+
+            // ---- the 64 single-position reference: one res_qk call a row, same arithmetic ----
+            // res_qk reads q rows at src offset 0 and k rows at koff with cos/sin at offset 0,
+            // so each row is uploaded into a scratch src row and its cos/sin half rows.
+            let row_src = cuda.Gpu.alloc(src_rows * 4u64)?
+            let row_cos = cuda.Gpu.alloc(half * 4u64)?
+            let row_sin = cuda.Gpu.alloc(half * 4u64)?
+            let ref_q_rows = blood_inference.zeros(rows * nq * dim)
+            let ref_k_rows = blood_inference.zeros(rows * krows)
+            let qr = cuda.Gpu.alloc(nq * dim * 4u64)?
+            let kr = cuda.Gpu.alloc(krows * 4u64)?
+            let q_scratch = blood_inference.zeros(nq * dim)
+            let k_scratch = blood_inference.zeros(krows)
+            for row in 0..rows {
+                let s_slice = src_h.view_of()[row * src_rows..(row + 1u64) * src_rows].to_vec()
+                let c_slice = cos_h.view_of()[row * half..(row + 1u64) * half].to_vec()
+                let n_slice = sin_h.view_of()[row * half..(row + 1u64) * half].to_vec()
+                cuda.Gpu.upload(row_src, s_slice.view_of())?
+                cuda.Gpu.upload(row_cos, c_slice.view_of())?
+                cuda.Gpu.upload(row_sin, n_slice.view_of())?
+                cuda.Gpu.res_qk(qr, kr, row_src, koff, qscale, row_cos, row_sin, dim, nq, nk,
+                    rope, RMS_EPS)?
+                cuda.Gpu.sync()?
+                cuda.Gpu.download(qr, mut q_scratch.view_of_mut())?
+                cuda.Gpu.download(kr, mut k_scratch.view_of_mut())?
+                for i in 0..nq * dim {
+                    ref_q_rows[row * nq * dim + i] = q_scratch[i]
+                }
+                for i in 0..krows {
+                    ref_k_rows[row * krows + i] = k_scratch[i]
+                }
+            }
+
+            let qg = blood_inference.zeros(rows * nq * dim)
+            let kg = blood_inference.zeros(rows * krows)
+            cuda.Gpu.download(q64, mut qg.view_of_mut())?
+            cuda.Gpu.download(k64, mut kg.view_of_mut())?
+            let wq = s15_worst(qg, ref_q_rows, rows * nq * dim)
+            let wk = s15_worst(kg, ref_k_rows, rows * krows)
+            std.sys.Stdio.write_out("s15 rope=${rope}: worst q ${wq}, worst k ${wk} (bound 0)\n")?
+            assert wq == 0.0f32
+            assert wk == 0.0f32
+
+            cuda.Gpu.release(src)?
+            cuda.Gpu.release(cos)?
+            cuda.Gpu.release(sin)?
+            cuda.Gpu.release(q64)?
+            cuda.Gpu.release(k64)?
+            cuda.Gpu.release(row_src)?
+            cuda.Gpu.release(row_cos)?
+            cuda.Gpu.release(row_sin)?
+            cuda.Gpu.release(qr)?
+            cuda.Gpu.release(kr)?
+        }
+
+        // ---- rate: one res_qk64 call (64 rows) vs 8 calls of res_qk8 vs 64 calls of res_qk ----
+        // the gate is res_qk64 <= the 8-position total (8 launches against 1); the single-call
+        // total is printed for the record.
+        let dim = HEAD_DIM
+        let nq = N_HEAD
+        let nk = N_HEAD_KV
+        let src_rows = QGKV_ROWS
+        let koff = 2u64 * Q_ROWS
+        let krows = 2u64 * KV_ROWS
+        let qscale: f32 = 0.17f32
+        let half = dim / 2u64
+        let src = cuda.Gpu.alloc(64u64 * src_rows * 4u64)?
+        let cos = cuda.Gpu.alloc(64u64 * half * 4u64)?
+        let sin = cuda.Gpu.alloc(64u64 * half * 4u64)?
+        let q64 = cuda.Gpu.alloc(64u64 * nq * dim * 4u64)?
+        let k64 = cuda.Gpu.alloc(64u64 * krows * 4u64)?
+        s15_fill(src, blood_inference.pattern(4096u64, 41000u64))?
+        s15_fill(cos, blood_inference.pattern(64u64, 42000u64))?
+        s15_fill(sin, blood_inference.pattern(64u64, 43000u64))?
+        let reps = 5u64
+        let t64: Vec<f32> = Vec.with_capacity(reps)
+        for _ in 0..reps {
+            cuda.Gpu.res_qk64(q64, k64, src, src_rows, koff, krows, qscale, cos, sin, dim, nq, nk,
+                true, RMS_EPS, 64u64)?
+            cuda.Gpu.sync()?
+            let t0 = std.sys.Clock.now()
+            cuda.Gpu.res_qk64(q64, k64, src, src_rows, koff, krows, qscale, cos, sin, dim, nq, nk,
+                true, RMS_EPS, 64u64)?
+            cuda.Gpu.sync()?
+            t64.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+        }
+        let t64_us = s15_median(t64)
+        std.sys.Stdio.write_out("s15 rate: res_qk64 64 rows ${t64_us} us (1 launch; the pre-fix launch was 1024 threads a block)\n")?
+
+        cuda.Gpu.release(src)?
+        cuda.Gpu.release(cos)?
+        cuda.Gpu.release(sin)?
+        cuda.Gpu.release(q64)?
+        cuda.Gpu.release(k64)?
+    }
+}

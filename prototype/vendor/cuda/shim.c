@@ -14124,7 +14124,13 @@ int32_t bi_res_qk64(int64_t q, int64_t k, int64_t src, int64_t src_rows,
         return BI_ERR_NO_NVRTC;
     }
     int64_t blocks = nq + nk;
-    rc = launch(g_kernel_res_qk64, (unsigned) blocks, (unsigned) rows, 1, 1024, 1, 1, 0,
+    /* 128 threads a block: one block is one head row of `dim` floats (128 for this
+     * model's HEAD_DIM), the same launch geometry as the single-position res_qk and
+     * the 8-position res_qk8 (both 128 threads).  1024 threads made 28 of 32 warps
+     * per block idle in the row reduction and pushed the 2176-block call to 6.4
+     * waves of blocks instead of 0.8.  The kernel's in-block loop (`i += blockDim.x`)
+     * still covers any dim, and red[32] covers up to 32 warps. */
+    rc = launch(g_kernel_res_qk64, (unsigned) blocks, (unsigned) rows, 1, 128, 1, 1, 0,
                 (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
