@@ -1,0 +1,64 @@
+$ blood test rc=0
+  layer 0: residual worst 0.007533908 at row 11 over 64 rows
+  layer 3 row 0: residual worst 0.0023517609 of 29.751425
+  layer 3 row 1: residual worst 0.016397 of 24.025902
+  layer 3 row 2: residual worst 0.01277101 of 29.360863
+  layer 3 row 3: residual worst 0.019344568 of 15.799642
+  layer 3 row 4: residual worst 0.012193322 of 29.118162
+  layer 3 row 5: residual worst 0.019192696 of 10.502996
+  layer 3 row 6: residual worst 0.023678303 of 27.059303
+  layer 3 row 7: residual worst 0.011142731 of 35.929337
+  layer 3 row 52: residual worst 0.010792077 of 28.199892
+  layer 3 row 53: residual worst 0.018297672 of 11.129097
+  layer 3 row 54: residual worst 0.013003111 of 23.900269
+  layer 3 row 55: residual worst 0.014167011 of 36.92045
+  layer 3 row 56: residual worst 0.03960514 of 32.26835
+  layer 3 row 57: residual worst 0.0122385025 of 23.84237
+  layer 3 row 58: residual worst 0.025981426 of 19.080807
+  layer 3 row 59: residual worst 0.019329071 of 34.759956
+  layer 3 row 63: residual worst 0.01905632 of 28.922495
+  layer 3: residual worst 0.03974533 at row 24 over 64 rows
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+$ blood test rc=0
+query-v2 test scope=local release=true
+glimmer.s7o kv_put_dev8 is bit-identical to eight kv_put_dev calls (depth 0, Direct) release
+  pass cases=1
+  kv_put_dev8 vs 8 calls: window cells 0.0 scales 0.0; linear cells 0.0 scales 0.0
+()
+
+systole: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.s7o the fused prefill chunk at 262144 costs what 8.69 measured (depth 0, Direct) release
+  pass cases=1
+  kvput8 batched chunk at 262144 (head_all): 44119.566 us, 5514.946 us a position
+  against the 8.69 batched chunk: 53460 us (8.68: 65220; 8.64: 64880)
+()
+
+systole: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
+$ blood test rc=0
+    short lanes pooled: worst 136.0934 ms = 2.7794788 steps, mean 73.93188 ms = 1.5099342 steps
+  after: duty 4, least recently served -- the policy, and the only arm that bounds a wait
+    short lane 1: 12 tokens, 11 gaps, worst 109.03124 ms = 4.4683757 steps, mean 48.78436 ms = 1.9993062 steps
+    short lane 2: 12 tokens, 11 gaps, worst 109.03124 ms = 4.4683757 steps, mean 48.78436 ms = 1.9993062 steps
+    short lane 3: 12 tokens, 11 gaps, worst 109.03124 ms = 4.4683757 steps, mean 48.78436 ms = 1.9993062 steps
+  duty 4: 42 steps, 29 chunked, cheapest chunk-free step 24.400644 ms
+    chunks with a lane decoding: 3, smallest gap between two of them 4 steps
+    schedule step counter 42, last chunk on step 38
+    long prompt read to 1536 positions: true, on step 40, 3890.4348 ms
+    short lanes pooled: worst 109.03124 ms = 4.4683757 steps, mean 48.78436 ms = 1.9993062 steps
+  chunked steps: 27 of 34 before, 26 of 42 rate, 29 of 42 after
+  chunks under a waiting lane: 12 before, 3 rate, 3 after
+  smallest gap between two chunks under a decoding lane: 1 steps before, 4 rate, 4 after
+  a co-resident lane's mean gap: 141.30994 ms before, 73.93188 ms with the rate alone, 48.78436 ms after -- 2.8966238x, asserted at 1.5x
+  in steps: 1.8979608 before, 1.5099342 rate, 1.9993062 after -- 0.9493097x after, 1.9113532x from the rate alone
+  worst single gap: 154.47464 ms (2.0747783 steps) before, 109.03124 ms (4.4683757 steps) after -- bounded by one chunk, and not claimed to improve
+  long prompt fill: 32 steps / 3788.2095 ms before, 40 / 4163.0977 ms rate, 40 / 3890.4348 ms after -- the trade
+()
+
+systole: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
