@@ -46,6 +46,13 @@ pub const FIRST_CONTROL: u32 = 200000u32
 pub const ID_BOS: u32 = 200000u32
 pub const ID_EOS: u32 = 200001u32
 pub const ID_PAD: u32 = 200018u32
+/// The Muse Glimmer message framing tokens used by `chat_template.jinja`.
+pub const ID_EOM: u32 = 200007u32
+pub const ID_EOT: u32 = 200008u32
+pub const ID_VIDEO: u32 = 200091u32
+pub const ID_PATCH: u32 = 200092u32
+pub const ID_START: u32 = 200022u32
+pub const ID_MESSAGE: u32 = 200023u32
 
 /// The deepest rank a merge can carry, so the search for the cheapest pair can start above every one.
 priv const NO_RANK: u64 = 18446744073709551615u64
