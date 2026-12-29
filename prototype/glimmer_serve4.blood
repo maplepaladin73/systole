@@ -177,7 +177,7 @@ pub enum TextField4 {
 
 fn is_ws4(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
 
-priv fn skip_ws4(b: [u8], from: u64) -> u64 {
+pub fn skip_ws4(b: [u8], from: u64) -> u64 {
     let at = from
     while at < b.len() && is_ws4(b[at]) { at = at + 1u64 }
     at
@@ -186,7 +186,7 @@ priv fn skip_ws4(b: [u8], from: u64) -> u64 {
 /// The contents span of the JSON string that opens at `quote`: `start` is its first byte and `stop` is the
 /// offset of its closing quote. Two bytes are consumed for a backslash, so the closing quote of `"a\"b"`
 /// is not read as the end of the string at the `\"`.
-priv fn string_span4(body: [u8], quote: u64) -> Option<(u64, u64)> {
+pub fn string_span4(body: [u8], quote: u64) -> Option<(u64, u64)> {
     let i = quote + 1u64
     while i < body.len() {
         let c = body[i]
@@ -201,7 +201,7 @@ priv fn string_span4(body: [u8], quote: u64) -> Option<(u64, u64)> {
     Option.None
 }
 
-priv fn bytes_equal4(body: [u8], start: u64, stop: u64, key: [u8]) -> bool {
+pub fn bytes_equal4(body: [u8], start: u64, stop: u64, key: [u8]) -> bool {
     if stop < start || stop - start != key.len() { return false }
     for k in 0..key.len() {
         if body[start + k] != key[k] { return false }
@@ -209,28 +209,34 @@ priv fn bytes_equal4(body: [u8], start: u64, stop: u64, key: [u8]) -> bool {
     true
 }
 
-/// The offset of the value of `key` in the JSON object `body`, or `None` when the key is not there.
+/// The offset of the value of the top-level `key` in the JSON object `body`, or `None`.
 ///
-/// The scan walks strings it is not looking for all the way to their closing quote, which is the whole
-/// reason this is not the one-liner `glimmer_http`'s private `find_key` is: a prompt may legitimately
-/// contain the bytes `"tokens":[1]`, and a key read out of the *inside* of a prompt would refuse a
-/// request that is fine. Only a key found outside every string counts here.
-priv fn value_at4(body: [u8], key: [u8]) -> Option<u64> {
+/// Strings are walked to their closing quote and object/array nesting is tracked, so neither a
+/// prompt that contains `"tokens":[1]` nor a nested tool schema's `max_tokens` can stand in for the
+/// request's own field. The caller passes one complete JSON object.
+pub fn value_at4(body: [u8], key: [u8]) -> Option<u64> {
+    let depth = 0u64
     let i = 0u64
     while i < body.len() {
-        if body[i] != 34u8 {
-            i = i + 1u64
-        } else {
+        let c = body[i]
+        if c == 34u8 {
             let .Some(span) = string_span4(body, i) else { return Option.None }
             let (start, stop) = span
             let after = stop + 1u64
-            if bytes_equal4(body, start, stop, key) {
+            if depth == 1u64 && bytes_equal4(body, start, stop, key) {
                 let colon = skip_ws4(body, after)
                 if colon < body.len() && body[colon] == 58u8 {
                     return Option.Some(skip_ws4(body, colon + 1u64))
                 }
             }
             i = after
+        } else {
+            if c == 123u8 || c == 91u8 {
+                depth = depth + 1u64
+            } else if c == 125u8 || c == 93u8 {
+                if depth > 0u64 { depth = depth - 1u64 }
+            }
+            i = i + 1u64
         }
     }
     Option.None
@@ -281,7 +287,7 @@ priv fn push_scalar4(mut out: Vec<u8>, cp: u32) {
 ///
 /// `\u` is not optional politeness: Python's `json.dumps` escapes every non-ASCII character by default, so
 /// a client sending `café` sends `caf\u00e9` and a decoder without `\u` would refuse real text.
-priv fn unescape4(body: [u8], start: u64, stop: u64, mut out: Vec<u8>) -> bool {
+pub fn unescape4(body: [u8], start: u64, stop: u64, mut out: Vec<u8>) -> bool {
     let i = start
     while i < stop {
         let c = body[i]
@@ -349,7 +355,7 @@ priv fn unescape4(body: [u8], start: u64, stop: u64, mut out: Vec<u8>) -> bool {
 /// Walks the bytes with strings skipped, because a `}` inside a message's content is content and not the
 /// end of anything. The depth counter is what makes a message holding a nested object -- a tool call, say
 /// -- one message and not a parse error.
-priv fn object_end4(body: [u8], open: u64) -> Option<u64> {
+pub fn object_end4(body: [u8], open: u64) -> Option<u64> {
     if open >= body.len() || body[open] != 123u8 {
         return Option.None
     }
@@ -434,67 +440,6 @@ priv fn stop_field4(body: [u8]) -> StopField4 {
     StopField4.NotString
 }
 
-/// The `messages` of a chat request, joined into the one prompt the engine runs.
-///
-/// Each message's `content` is taken and the rest of the message -- its role above all -- is skipped,
-/// and one newline is put between contents. No chat template is applied beyond that, and this function
-/// says so by returning the joined text rather than token ids: what a client sends is what the model
-/// reads, and a client that wants a template can put it in its own messages. Stops, sampling and streaming
-/// are the same knobs the plain route already reads, because the body is parsed by the same `admit4`.
-priv fn chat_join4(body: [u8]) -> TextField4 {
-    let key = text_bytes("messages")
-    let .Some(at) = value_at4(body, key.view_of()) else { return TextField4.Absent }
-    if at >= body.len() || body[at] != 91u8 {
-        return TextField4.NotString
-    }
-    let joined: Vec<u8> = Vec.with_capacity(256u64)
-    let n_messages = 0u64
-    let i = skip_ws4(body, at + 1u64)
-    while i < body.len() {
-        if body[i] == 93u8 {
-            if n_messages == 0u64 {
-                return TextField4.BadValue
-            }
-            let decoded: Option<str> = try {
-                Option.Some(std.text.from_utf8_slice(joined.view_of())?)
-            } catch {
-                _ => Option.None,
-            }
-            let .Some(value) = decoded else { return TextField4.BadValue }
-            return TextField4.Got { value: value }
-        }
-        if body[i] != 123u8 {
-            return TextField4.NotString
-        }
-        let .Some(close) = object_end4(body, i) else { return TextField4.BadValue }
-        let inner: [u8] = body[i..close + 1u64]
-        let ckey = text_bytes("content")
-        let .Some(c_at) = value_at4(inner, ckey.view_of()) else { return TextField4.BadValue }
-        if c_at >= inner.len() || inner[c_at] != 34u8 {
-            return TextField4.BadValue
-        }
-        let .Some(span) = string_span4(inner, c_at) else { return TextField4.BadValue }
-        let (start, stop) = span
-        if n_messages > 0u64 {
-            joined.push(10u8)
-        }
-        if !unescape4(inner, start, stop, mut joined) {
-            return TextField4.BadValue
-        }
-        n_messages = n_messages + 1u64
-        let after = skip_ws4(body, close + 1u64)
-        if after >= body.len() {
-            return TextField4.BadValue
-        }
-        if body[after] == 44u8 {
-            i = skip_ws4(body, after + 1u64)
-        } else {
-            i = after
-        }
-    }
-    TextField4.BadValue
-}
-
 /// The `text` field of a request body, decoded.
 priv fn text_field4(body: [u8]) -> TextField4 {
     let key = text_bytes("text")
@@ -524,7 +469,7 @@ fn hex_digit4(n: u32) -> u8 {
 /// `text` as the contents of a JSON string: quotes, backslashes and the control bytes escaped, everything
 /// else passed through, because the text a model produces routinely contains newlines and quotes and a
 /// body that is not valid JSON is worse than no text at all.
-priv fn json_escape4(text: str) -> str {
+pub fn json_escape4(text: str) -> str {
     let n = std.text.len(text)
     let out: Vec<u8> = Vec.with_capacity(n + 16u64)
     let i = 0u64
@@ -689,30 +634,6 @@ priv fn completion_json4(
     std.text.push(mut s, ",\"finish_reason\":\"${reason}\"")
     std.text.push(mut s, ",\"usage\":{\"prompt_tokens\":${prompt_len},\"completion_tokens\":${completion_len},\"total_tokens\":${total}}")
     std.text.push(mut s, "}")
-    s
-}
-
-/// The whole-body reply for the chat route: the same tokens, the same text, the same reason and the same
-/// usage, in the envelope a chat client reads. The streaming frames need no envelope of their own -- a
-/// plain frame and a chat chunk are the same bytes, which is why nothing in the frame path changed.
-priv fn chat_json4(
-    tokens: [u32],
-    prompt_len: u64,
-    ms: f64,
-    tok_per_s: f64,
-    cut: u64,
-    stopped: bool,
-    tok: Option<Tok>,
-) -> str {
-    let s = std.text.with_capacity(256u64 + tokens.len() * 8u64)
-    std.text.push(mut s, "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"")
-    std.text.push(mut s, json_escape4(cut_text4(decoded4(tokens, tok), cut)))
-    let reason = if stopped { "stop" } else { "length" }
-    std.text.push(mut s, "\"},\"finish_reason\":\"${reason}\"}],\"model\":\"glummer-looped\"")
-    let completion_len = tokens.len()
-    let total = prompt_len + completion_len
-    std.text.push(mut s, ",\"usage\":{\"prompt_tokens\":${prompt_len},\"completion_tokens\":${completion_len},\"total_tokens\":${total}}")
-    std.text.push(mut s, ",\"ms\":${ms},\"tok_per_s\":${tok_per_s}}")
     s
 }
 
@@ -961,35 +882,31 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>) -> Dec
             }
         }
         let body = raw[h.body_start..h.body_start + h.content_length]
-        return match chat_join4(body) {
+        return match chat_render4(body, tok) {
             .Absent => Decision.Reply {
                 status: "400 Bad Request",
                 body: "{\"error\":\"the request names no messages: send a messages array of {role, content} objects\"}",
             },
-            .NotString => Decision.Reply {
+            .NotArray => Decision.Reply {
                 status: "400 Bad Request",
                 body: "{\"error\":\"messages must be an array of objects\"}",
             },
             .BadValue => Decision.Reply {
                 status: "400 Bad Request",
-                body: "{\"error\":\"a message is not readable: an undefined escape, a lone surrogate, content that is not a string, or bytes that are not UTF-8\"}",
+                body: "{\"error\":\"a message or tool definition is not readable: a non-string message field, an undefined escape, a lone surrogate, or bytes that are not UTF-8\"}",
             },
-            .Got { value } => {
-                let .Some(t) = tok else {
-                    // No tokenizer, no chat: the messages are text and this process cannot read text.
-                    return Decision.Reply {
-                        status: "501 Not Implemented",
-                        body: "{\"error\":\"this server started without a tokenizer, so it cannot read messages: send a tokens array of ids\"}",
-                    }
-                }
-                let prompt = t.encode(value)
-                if prompt.len() == 0u64 {
+            .NeedsTokenizer => Decision.Reply {
+                status: "501 Not Implemented",
+                body: "{\"error\":\"this server started without a tokenizer, so it cannot render chat messages into token ids\"}",
+            },
+            .Got { tokens } => {
+                if tokens.len() == 0u64 {
                     return Decision.Reply {
                         status: "400 Bad Request",
-                        body: "{\"error\":\"the messages encode to zero tokens: send at least one character, a single space is one id\"}",
+                        body: "{\"error\":\"the messages render to zero tokens\"}",
                     }
                 }
-                admit4(body, move prompt, true)
+                admit4(body, move tokens, true)
             },
         }
     }
@@ -1015,7 +932,8 @@ priv fn clamp_penalty4(x: f64) -> f32 {
 }
 
 priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool) -> Decision {
-    let want = json_u64(body, text_bytes("max_tokens").view_of()) ?? 16u64
+    let want = json_u64(body, text_bytes("max_tokens").view_of())
+        ?? (json_u64(body, text_bytes("max_completion_tokens").view_of()) ?? 16u64)
     if prompt.len() + want > KV_CONTEXT {
         return Decision.Reply {
             status: "400 Bad Request",
@@ -1042,6 +960,16 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool) -> Decision {
     let spec = json_true4(body, text_bytes("spec").view_of())
     let no_ids: Vec<u32> = Vec.with_capacity(0u64)
     let stop_ids = json_u32_list(body, text_bytes("stop_token_ids").view_of()) ?? no_ids
+    if chat {
+        let has_eot = false
+        let has_eos = false
+        for i in 0..stop_ids.len() {
+            if stop_ids[i] == ID_EOT { has_eot = true }
+            if stop_ids[i] == ID_EOS { has_eos = true }
+        }
+        if !has_eot { stop_ids.push(ID_EOT) }
+        if !has_eos { stop_ids.push(ID_EOS) }
+    }
     match stop_field4(body) {
         .NotString => Decision.Reply {
             status: "400 Bad Request",
@@ -1087,46 +1015,10 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool) -> Decision {
 /// `"stream": true` turns a completion into frames. `true` is what a client sends; `1` is accepted too
 /// because some Python clients send it, and a missing key is the whole-body reply every benchmark speaks.
 priv fn json_true4(body: [u8], key: [u8]) -> bool {
-    // Walks the object rather than searching for the key as bytes: a prompt that contains the word
-    // stream, or a string value shaped like a field, must not decide how the reply is delivered.
-    let n = body.len()
-    let i = 0u64
-    let in_string = false
-    while i < n {
-        let c = body[i]
-        if in_string {
-            if c == 92u8 {
-                i = i + 2u64
-            } else {
-                if c == 34u8 { in_string = false }
-                i = i + 1u64
-            }
-        } else {
-            if c == 34u8 {
-                let at = i + 1u64
-                let same = at + key.len() < n
-                let k = 0u64
-                while same && k < key.len() {
-                    if body[at + k] != key[k] { same = false }
-                    k = k + 1u64
-                }
-                if same && body[at + key.len()] == 34u8 {
-                    let v = at + key.len() + 1u64
-                    while v < n && (body[v] == 32u8 || body[v] == 9u8) { v = v + 1u64 }
-                    if v < n && body[v] == 58u8 {
-                        v = v + 1u64
-                        while v < n && (body[v] == 32u8 || body[v] == 9u8) { v = v + 1u64 }
-                        if v < n && (body[v] == 116u8 || body[v] == 49u8) { return true }
-                    }
-                }
-                in_string = true
-                i = i + 1u64
-            } else {
-                i = i + 1u64
-            }
-        }
-    }
-    false
+    let .Some(at) = value_at4(body, key) else { return false }
+    if at >= body.len() { return false }
+    // `true` and `1`; the walk is top-level, so a tool schema's property cannot arm a mode.
+    body[at] == 116u8 || body[at] == 49u8
 }
 
 /// How much of `b` decodes to whole characters. A frame that ends mid-character makes a client render a
@@ -1195,12 +1087,48 @@ priv fn stream_frame4(fd: i64, delta: [u8]) -> bool needs { net.Sys } {
     }
 }
 
+/// One SSE frame whose delta field is named by `key` (`content` or `reasoning_content`).
+priv fn stream_frame_key4(fd: i64, delta: [u8], key: str) -> bool needs { net.Sys } {
+    let c = net.Conn { fd: fd }
+    let head = std.text.concat("data: {\"choices\":[{\"index\":0,\"delta\":{\"", key)
+    let head2 = std.text.concat(head, "\":\"")
+    let esc: Vec<u8> = Vec.with_capacity(delta.len() + 8u64)
+    for i in 0..delta.len() {
+        let b = delta[i]
+        if b == 34u8 || b == 92u8 {
+            esc.push(92u8)
+            esc.push(b)
+        } else {
+            if b < 32u8 {
+                esc.push(92u8); esc.push(117u8); esc.push(48u8); esc.push(48u8)
+                esc.push(hex_digit4((b / 16u8).to_u32()))
+                esc.push(hex_digit4((b % 16u8).to_u32()))
+            } else {
+                esc.push(b)
+            }
+        }
+    }
+    let tail = text_bytes("\"}}]}\n\n")
+    try {
+        net.write_all(c, text_bytes(head2).view_of())?
+        net.write_all(c, esc.view_of())?
+        net.write_all(c, tail.view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
 /// The end of a streamed reply: the frame that says why it stopped, then the sentinel every client reads.
 /// `length` is the only reason this engine can give: it stops when `max_tokens` runs out because the pack
 /// carries no end-of-text id to stop on.
+priv fn sse_end_reason4(reason: str) -> str {
+    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"${reason}\"}]}\n\ndata: [DONE]\n\n"
+}
+
 priv fn sse_end4(stopped: bool) -> str {
     let reason = if stopped { "stop" } else { "length" }
-    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"${reason}\"}]}\n\ndata: [DONE]\n\n"
+    sse_end_reason4(reason)
 }
 
 /// Writes whatever text a lane has gained since `sent`, and returns the number of bytes now sent.
@@ -1226,6 +1154,33 @@ priv fn stream_lane4(fd: i64, out: [u32], sent: u64, cap: u64, tok: Option<Tok>)
     }
 }
 
+/// The streaming chat path: parse the lane's frames and send only the visible reasoning and content
+/// deltas. Returns the new byte counters, or `None` when the client is gone.
+priv fn chat_stream_lane4(
+    fd: i64,
+    out: [u32],
+    sent: u64,
+    sent_reason: u64,
+    tok: Option<Tok>,
+) -> Option<(u64, u64)> needs { net.Sys } {
+    let parsed = chat_parse4(out, tok, false)
+    let rbytes = text_bytes(parsed.reasoning)
+    let rwhole = utf8_whole4(rbytes.view_of())
+    if rwhole > sent_reason {
+        if !stream_frame_key4(fd, rbytes.view_of()[sent_reason..rwhole], "reasoning_content") {
+            return Option.None
+        }
+    }
+    let cbytes = text_bytes(parsed.content)
+    let cwhole = utf8_whole4(cbytes.view_of())
+    if cwhole > sent {
+        if !stream_frame_key4(fd, cbytes.view_of()[sent..cwhole], "content") {
+            return Option.None
+        }
+    }
+    Option.Some((cwhole, rwhole))
+}
+
 /// Writes one lane's completion and closes the connection that asked for it.
 ///
 /// A write that fails means the client went away between the request and the answer. That is not
@@ -1244,7 +1199,8 @@ priv fn finish_lane(
 ) needs { net.Sys } {
     let c = net.Conn { fd: fd }
     let body = if chat {
-        chat_json4(tokens, prompt_len, ms, tok_per_s, cut, stopped, tok)
+        let parsed = chat_parse4(tokens, tok, true)
+        chat_parsed_json4(parsed, prompt_len, ms, tok_per_s, tokens.len(), stopped)
     } else {
         completion_json4(tokens, prompt_len, ms, tok_per_s, cut, stopped, tok)
     }
@@ -1351,6 +1307,7 @@ pub fn serve4(port: i32)
         // is not streaming touches neither, so the whole-body path is the one it was.
         let streaming: Vec<bool> = Vec.with_capacity(LANES4)
         let sent: Vec<u64> = Vec.with_capacity(LANES4)
+        let sent_reason: Vec<u64> = Vec.with_capacity(LANES4)
         // Stop state, one entry a lane: the strings and ids the request armed it with, whether one has
         // fired, where the text is cut when it was a string, and whether the last token is not part of the
         // reply because it was a named id.
@@ -1375,6 +1332,7 @@ pub fn serve4(port: i32)
             decode_at.push(0u64)
             streaming.push(false)
             sent.push(0u64)
+            sent_reason.push(0u64)
             stops4.push(Vec.with_capacity(0u64))
             stop_ids4.push(Vec.with_capacity(0u64))
             stopped4.push(false)
@@ -1475,6 +1433,7 @@ pub fn serve4(port: i32)
                             // no client can render, so that request is answered whole instead.
                             streaming[at] = stream && maybe_tok is .Some(_)
                             sent[at] = 0u64
+                            sent_reason[at] = 0u64
                             if streaming[at] {
                                 net.nodelay(got) catch { _ => () }
                                 let head = text_bytes(sse_head4())
@@ -1603,28 +1562,47 @@ pub fn serve4(port: i32)
                         let held = slots[i].out.len()
                         let minus = if stopped4[i] && drop4[i] { 1u64 } else { 0u64 }
                         let shown: [u32] = slots[i].out.view_of()[0u64..held - minus]
-                        match stream_lane4(fds[i], shown, sent[i], cut4[i], maybe_tok) {
-                            .Some(n) => sent[i] = n,
-                            .None => {
-                                // A client that hung up mid-reply. The lane is freed here rather than at the
-                                // end of a completion it will never read, so a disconnect costs one step and
-                                // not a full reply at this lane's context.
-                                let c = net.Conn { fd: fds[i] }
-                                net.close(c) catch { _ => () }
-                                std.sys.Stdio.write_out("  lane ${i}: client gone mid-stream, lane freed\n") catch { _ => () }
-                                fds[i] = -1i64
-                                started[i] = 0u64
-                                decode_at[i] = 0u64
-                                streaming[i] = false
-                                sent[i] = 0u64
-                                stopped4[i] = false
-                                cut4[i] = 0u64
-                                drop4[i] = false
-                                chat4[i] = false
-                                stops4[i] = Vec.with_capacity(0u64)
-                                stop_ids4[i] = Vec.with_capacity(0u64)
-                                slots[i] = slot_retire()
+                        let went = if chat4[i] {
+                            // The chat frames carry only visible text; the role headers, to=self
+                            // reasoning and <atem:...> framing are parsed out, not streamed raw.
+                            match chat_stream_lane4(fds[i], shown, sent[i], sent_reason[i], maybe_tok) {
+                                .Some(pair) => {
+                                    let (ns, nr) = pair
+                                    sent[i] = ns
+                                    sent_reason[i] = nr
+                                    true
+                                },
+                                .None => false,
                             }
+                        } else {
+                            match stream_lane4(fds[i], shown, sent[i], cut4[i], maybe_tok) {
+                                .Some(n) => {
+                                    sent[i] = n
+                                    true
+                                },
+                                .None => false,
+                            }
+                        }
+                        if !went {
+                            // A client that hung up mid-reply. The lane is freed here rather than at the
+                            // end of a completion it will never read, so a disconnect costs one step and
+                            // not a full reply at this lane's context.
+                            let c = net.Conn { fd: fds[i] }
+                            net.close(c) catch { _ => () }
+                            std.sys.Stdio.write_out("  lane ${i}: client gone mid-stream, lane freed\n") catch { _ => () }
+                            fds[i] = -1i64
+                            started[i] = 0u64
+                            decode_at[i] = 0u64
+                            streaming[i] = false
+                            sent[i] = 0u64
+                            sent_reason[i] = 0u64
+                            stopped4[i] = false
+                            cut4[i] = 0u64
+                            drop4[i] = false
+                            chat4[i] = false
+                            stops4[i] = Vec.with_capacity(0u64)
+                            stop_ids4[i] = Vec.with_capacity(0u64)
+                            slots[i] = slot_retire()
                         }
                     }
                 }
@@ -1656,15 +1634,26 @@ pub fn serve4(port: i32)
                                 0.0f64
                             }
                             let ms = total_ns.to_f64() / 1.0e6f64
+                            let held = out_len
+                            let minus = if stopped4[i] && drop4[i] { 1u64 } else { 0u64 }
+                            let shown: [u32] = slots[i].out.view_of()[0u64..held - minus]
                             if streaming[i] {
                                 let c = net.Conn { fd: fds[i] }
-                                let end = text_bytes(sse_end4(stopped4[i]))
-                                net.write_all(c, end.view_of()) catch { _ => () }
+                                if chat4[i] {
+                                    let parsed = chat_parse4(shown, maybe_tok, false)
+                                    if parsed.tool_calls.len() > 0u64 {
+                                        let tf = text_bytes(chat_tool_frame4(parsed))
+                                        net.write_all(c, tf.view_of()) catch { _ => () }
+                                    }
+                                    let reason = chat_finish_reason4(parsed, stopped4[i])
+                                    let end = text_bytes(sse_end_reason4(reason))
+                                    net.write_all(c, end.view_of()) catch { _ => () }
+                                } else {
+                                    let end = text_bytes(sse_end4(stopped4[i]))
+                                    net.write_all(c, end.view_of()) catch { _ => () }
+                                }
                                 net.close(c) catch { _ => () }
                             } else {
-                                let held = out_len
-                                let minus = if stopped4[i] && drop4[i] { 1u64 } else { 0u64 }
-                                let shown: [u32] = slots[i].out.view_of()[0u64..held - minus]
                                 // The prompt was fully read by the time a lane retires, so its length is
                                 // what the request cost to read and the usage block reports it.
                                 let prompt_len = slots[i].prompt.len()
@@ -1676,6 +1665,7 @@ pub fn serve4(port: i32)
                             decode_at[i] = 0u64
                             streaming[i] = false
                             sent[i] = 0u64
+                            sent_reason[i] = 0u64
                             stopped4[i] = false
                             cut4[i] = 0u64
                             drop4[i] = false
@@ -1787,48 +1777,6 @@ test "a body past the cap is refused before it is parsed" {
     }
 }
 
-test "chat messages join into one prompt, and nothing else in them is read" {
-    let body = completions_request("{\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital\"},{\"role\":\"assistant\",\"content\":\"a } brace { inside\"},{\"role\":\"user\",\"content\":\"of Alberta?\"}]}")
-    match chat_join4(body.view_of()) {
-        .Absent => assert false,
-        .NotString => assert false,
-        .BadValue => assert false,
-        .Got { value } => {
-            // One newline between contents, roles and every other key skipped, and a brace inside a
-            // message's content is content and not the end of anything.
-            assert value == "What is the capital\na } brace { inside\nof Alberta?"
-        },
-    }
-    // A content that is not a string is not a prompt this server can guess.
-    let bad = completions_request("{\"messages\":[{\"role\":\"user\",\"content\":5}]}")
-    match chat_join4(bad.view_of()) {
-        .BadValue => (),
-        _ => assert false,
-    }
-    // Not an array, an empty array, an undefined escape: three different refusals of the same fact -- no
-    // readable prompt was named.
-    let notarr = completions_request("{\"messages\":{\"a\":1}}")
-    match chat_join4(notarr.view_of()) {
-        .NotString => (),
-        _ => assert false,
-    }
-    let empty = completions_request("{\"messages\":[]}")
-    match chat_join4(empty.view_of()) {
-        .BadValue => (),
-        _ => assert false,
-    }
-    let esc = completions_request("{\"messages\":[{\"content\":\"a\\x\"}]}")
-    match chat_join4(esc.view_of()) {
-        .BadValue => (),
-        _ => assert false,
-    }
-    let absent = completions_request("{\"max_tokens\":4}")
-    match chat_join4(absent.view_of()) {
-        .Absent => (),
-        _ => assert false,
-    }
-}
-
 test "the chat route answers, and without a tokenizer it says so" {
     // The route is reached and the messages are read: without a tokenizer the join cannot be encoded, and
     // the answer says which route refused and why.
@@ -1853,7 +1801,7 @@ test "the chat route answers, and without a tokenizer it says so" {
     }
     // The chat envelope, pinned: the same tokens, text and reason as the plain body, in the shape a chat
     // client reads, with the usage both routes now carry.
-    let chat = chat_json4([11u32, 12u32], 3u64, 1.0f64, 2.0f64, 0u64, false, Option.None)
+    let chat = chat_parsed_json4(chat_parse4([11u32, 12u32], Option.None, true), 3u64, 1.0f64, 2.0f64, 2u64, false)
     assert chat == "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"length\"}],\"model\":\"glummer-looped\",\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5},\"ms\":1.0,\"tok_per_s\":2.0}"
 }
 
@@ -2041,6 +1989,25 @@ test "the spec flag reaches the lane the request is admitted to" {
             assert status == "a spec request must be admitted"
         }
         .Admit { spec, .. } => assert spec,
+    }
+}
+
+test "a max_tokens property inside tools does not shadow the request's max_tokens" {
+    // The bug that capped chat replies at 16: OpenClaw serializes its tools array, which includes
+    // web_search.max_tokens, before the top-level max_tokens. A whole-body key scan read the schema.
+    let raw = completions_request("{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"parameters\":{\"type\":\"object\",\"properties\":{\"max_tokens\":{\"type\":\"number\"}}}}}],\"tokens\":[1,2],\"max_tokens\":24}")
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+        .Admit { want, .. } => assert want == 24u64,
+        .Reply { status, .. } => {
+            assert status == "200 OK"
+            assert false
+        }
+    }
+    // max_completion_tokens is accepted as the alias some clients send.
+    let alias = completions_request("{\"tokens\":[1,2],\"max_completion_tokens\":32}")
+    match decide4(alias.view_of(), 0u64, 0u64, Option.None) {
+        .Admit { want, .. } => assert want == 32u64,
+        .Reply { .. } => assert false,
     }
 }
 
