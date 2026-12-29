@@ -5519,3 +5519,53 @@ Live prefill measurement (smoke): 64-token prompt request -> 100.07 ms (~640 tok
 Remaining prefill roofline: weights ~30 ms, H32 attention ~20 ms, elementwise/launch ~33 ms. Next levers: H32 v6 wider query tile (cut KV re-reads), chunk 256/512, W4A4, nvfp4 KV.
 
 Pending: glimmer_kv.blood (13 tests, >17 min) needs its own window; not required for PR #34 merge.
+
+### 9.6 chunk-64 `res_qk64` launch geometry: 1024 -> 128 threads a block (CPU-only; GPU gate pending)
+
+CPU-only iteration (port 8011 serving, the 5090 held 28.7 GB). The chunk-64 elementwise / launch
+slice is 17.8 ms of the 75.7 ms chunk-64 (9.1b), 18 launches a layer call, 1064 a chunk at 68 layer
+calls. The six `*64` elementwise twins were compared with their 8-position twins from the tree
+(`fourlane-s4-forward-evidence/prefill-chunk64/probe_resqk_geom.py`): five match, **`res_qk64`
+launched 1024 threads a block for a 128-dim head row**.
+
+| kernel | 8-position twin launch | chunk-64 launch | row width | verdict |
+|---|---|---|---|---|
+| `res_norm64` | (1, 1, 8) x 1024 | (1, rows) x 1024 | EMBED 6656 | OK |
+| `elem_add64` | (32, 1, 8) x 256 | (32, rows) x 256 | EMBED 6656 | OK |
+| `elem_silu64` | (64, 1, 8) x 256 | (64, rows) x 256 | FFN 19968 | OK |
+| `res_gate64` | (32, 1, 8) x 256 | (32, rows) x 256 | Q_ROWS 4096 | OK |
+| `res_copy64` | (32, 1, 8) x 256 | (32, rows) x 256 | KV_ROWS 256 | OK |
+| **`res_qk64`** | **(`blocks`, 1, 8) x 128** | **(blocks, rows) x 1024** | **HEAD_DIM 128** | **8x threads** |
+
+`res_qk64` is 34 blocks (32 q + 2 kv heads) x 64 rows = 2176 blocks x 1024 threads = 2.23M threads
+for 278,528 elements; 28 of 32 warps a block are idle in the row reduction (`i = tid; i < 128` does
+nothing for tid >= 128) and the 2176-block call takes 6.40 waves of blocks (2 blocks/SM) instead
+of 0.80 (16 blocks/SM at 128 threads). The reduction is still numerically correct (all 32 `red[]`
+entries are written). The single-position `res_qk` and the 8-position `res_qk8` both launch 128.
+The reference shape is basalt's `rms_norm_weighted` (one warp per row, 4 warps a block,
+shuffle-only, `elementwise.cu:92-115` — "a block-per-row tree would spend its time in __syncthreads").
+
+**Fix.** `bi_res_qk64`'s thread count 1024 -> 128 (one block = one 128-dim head row); the kernel's
+`i += blockDim.x` loop still covers any dim and `red[32]` covers up to 32 warps. Also fixed the
+chunk-64 generator's splice terminator (`gen_chunk64.py`) so repeated `--apply` is a no-op (it had
+been eating the comment line above `BI_ATTN_H32_SRC`).
+
+**Gate (`prototype/zz_s15_resqk64_geom.blood`, GPU pending).** Parity: `res_qk64` over 64 rows
+against 64 single-position `res_qk` calls (rope on and off), bit-identical (`worst == 0`: the
+128-thread reduction is the same 4-warp sum as the single call); rate arm prints the 64-row call's
+median time. Command:
+
+```
+blood test zz_s15_resqk64_geom.blood --release --show-output
+```
+
+**CPU gates (all green).** `probe_resqk_geom.py` (DEFECT before, clean after: 1 mismatch -> 0);
+`blood check`; `blood build blood_inference.main --release` (`LIBRARY_PATH=/tmp`); shim TU NVRTC
+`sm_120` 0 errors (15 parts); `gcc -fsyntax-only` shim.c; `gen_chunk64.py --apply` idempotent
+(md5 stable); CPU suites `glimmer_http` 9/9, `glimmer_sample` 4/4, `pack_engine` 1/1,
+`zz_s7b_tokens` 4/4. **GPU gate pending a free window** (the H48 gate from 9.12 is still the
+first GPU-requested step; this one runs after it).
+
+Evidence: `fourlane-s4-forward-evidence/prefill-chunk64/{probe_resqk_geom.py,probe_resqk_geom.log}`.
+Credits: basalt `src/kernels/cuda/elementwise.cu` (`rms_norm_weighted`, one-warp-per-row, MIT)
+for the launch-geometry argument; our own `bi_res_qk` / `bi_res_qk8` 128-thread twins for the shape.

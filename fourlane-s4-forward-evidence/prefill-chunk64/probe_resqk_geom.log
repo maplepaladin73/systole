@@ -1,0 +1,22 @@
+== chunk-64 elementwise launch geometry vs the 8-position twins ==
+(CPU only; no GPU run)
+
+res_norm64     twin res_norm8  8-pos launch=(1, 1, 8, 1024)  64-row launch=(1, 'rows', 1, 1024)  row width=6656
+  OK
+elem_add64     twin elem_add8  8-pos launch=(32, 1, 8, 256)  64-row launch=(32, 'rows', 1, 256)  row width=6656
+  OK
+elem_silu64    twin elem_silu8 8-pos launch=(64, 1, 8, 256)  64-row launch=(64, 'rows', 1, 256)  row width=19968
+  OK
+res_gate64     twin res_gate8  8-pos launch=(32, 1, 8, 256)  64-row launch=(32, 'rows', 1, 256)  row width=4096
+  OK
+res_copy64     twin res_copy8  8-pos launch=(32, 1, 8, 256)  64-row launch=(32, 'rows', 1, 256)  row width=256
+  OK
+res_qk64       twin res_qk8    8-pos launch=('blocks', 1, 8, 128)  64-row launch=('blocks', 'rows', 1, 128)  row width=128
+  OK
+
+res_qk64: 2176 blocks x 128 thr = 278528 threads for 278528 elements
+  16 blocks/SM -> 0.80 waves of blocks (170 SM; a 1024-thread launch was 2 blocks/SM -> 6.40 waves)
+  68 calls a chunk; the elementwise/launch slice is 17.8 ms of 75.7 ms
+  res_qk64 is 1 of 18 launches a layer call; the fix removes 8x thread oversubscription (28 of 32 warps per block were idle)
+
+verdict: clean (0 mismatched launcher(s))
