@@ -106,3 +106,11 @@ and nothing but the fact is carried across.
   (`src/kernels/cuda/elementwise.cu:92-115`, MIT, credited in PERFORMANCE.md 9.6); the 128-thread
   target shape is our own `res_qk` / `res_qk8` twin launchers, and the fix (1024 -> 128 threads in
   `bi_res_qk64` plus the generator splice terminator) is ours.
+- **9.7 chunk-64 elementwise U32 twins** — no external code copied. The one-warp-per-row
+  shuffle-only reduction shape (no shared memory, no barrier, row guard) is from basalt's
+  `rms_norm_weighted_kernel` (`src/kernels/cuda/elementwise.cu:92-119`, MIT, credited in
+  PERFORMANCE.md 9.7); the `float4` vectorized norm/mul/add shape is llama.cpp `norm_f32`'s
+  (`ggml/src/ggml-cuda/norm.cu`, MIT); the one-block-per-row FP32 baseline is FlashInfer
+  `norm_wo_cross` (`csrc/norm.cu`, Apache-2.0). The five kernels, their signatures, the
+  `BLOOD_ELEM_U32` switch and the gate are ours; the arithmetic is the shipped `*64` twins'
+  unchanged (the row sum order is the single documented difference).

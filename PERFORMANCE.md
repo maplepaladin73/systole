@@ -5569,3 +5569,70 @@ first GPU-requested step; this one runs after it).
 Evidence: `fourlane-s4-forward-evidence/prefill-chunk64/{probe_resqk_geom.py,probe_resqk_geom.log}`.
 Credits: basalt `src/kernels/cuda/elementwise.cu` (`rms_norm_weighted`, one-warp-per-row, MIT)
 for the launch-geometry argument; our own `bi_res_qk` / `bi_res_qk8` 128-thread twins for the shape.
+
+### 9.7 chunk-64 elementwise U32 twins: one warp a row, float4, no shared memory, no barrier (CPU-only; GPU gate pending)
+
+CPU-only iteration (port 8011 serving, the 5090 held ~28.7 GB): probe, kernels, wiring switch,
+gate, docs. No GPU number is claimed; the rate claims below are the gate's assertions.
+
+**The slice.** The chunk-64 prefill's remaining 49.4 ms above the 26.3 ms of weight+attention
+work (75.7 ms chunk, 9.5) is the elementwise/launch slice, priced at **17.8 ms** (9.1b). Its
+DRAM volume is 43.36 MB a layer call = 2.95 GB a chunk (68 layer calls) → **1.65 ms floor** at
+the 5090's 1.79 TB/s; the slice is at **9 % of its bandwidth floor**, which by the kernel rule is
+a geometry/launch bug. `fourlane-s4-forward-evidence/prefill-chunk64/probe_norm_geom.py`
+(CPU-only) counts it: 10 launches a layer call, 680 a chunk; `res_norm64` (4 calls) is
+64 blocks × **1024 threads** = 32 warps over a 6656-element row (6.5 elements a thread, 2 warps
+on the tail) with **2 `__syncthreads()`** + a 32-entry `red[]` tree per row; `elem_add64` /
+`res_gate64` are grid (32, 64) × 256 threads = 2048 blocks a call; **2816 block barriers a layer
+call**; all loads are scalar 4-byte (`ld.global.f32`); ptxas sm_120: `res_norm64` 26 regs,
+`res_qk64` 40 regs, 0 spills.
+
+**What the reference engines do.** basalt's `rms_norm_weighted_kernel`
+(`src/kernels/cuda/elementwise.cu:92-119`, MIT) is **one warp a row**, `for (c = lane; c < cols;
+c += 32)`, a single `__shfl_down_sync` tree, lane 0 `rsqrtf` + `__shfl_sync` broadcast, **no
+shared memory and no barrier** ("a block-per-row tree would spend its time in `__syncthreads` for
+8 warps of 32"); its launcher is 4 warps a block, grid `ceil(rows/4)`, with a hard row guard. The
+same one-block-a-row + vectorized shape is llama.cpp `norm_f32` (`ggml/src/ggml-cuda/norm.cu`,
+MIT, `float4` loads) and FlashInfer `norm_wo_cross` (`csrc/norm.cu`, Apache-2.0, one block a row,
+FP32 truncated). Our `*64` kernels are the 8-position twins with `blockIdx.y` the row (8.69) — the
+block-per-row tree the reference comment warns against, at 32 warps a block.
+
+**Ported (in our own text, `gen_chunk64.py` → `BI_CHUNK64_SRC`).** Five U32 twins —
+`res_norm_u32`, `elem_add_u32`, `elem_silu_u32`, `res_gate_u32`, `res_copy_u32` — one warp a row,
+**4 rows a block (128 threads)**, `float4` (16 B) loads/stores of src, w, dst, shuffle-only
+reduction, no shared memory, no barrier, row guard `row >= rows`. Same arithmetic and same
+signatures as the `*64` twins; the only numerical difference is the row sum: a single 32-lane
+tree over 208 float4 steps instead of a 32-warp block tree (rel. ~1e-6). Wiring is a switch:
+`BLOOD_ELEM_U32=1` makes the `*64` launchers early-return into the U32 twin, so the engine path is
+one flag away and both arms run in one process for the gate. Launchers `bi_*_u32` + FFI
+(`sys.blood`, `cuda.blood`, `package.blood`).
+
+**Kernel-tightness.** Occupancy 1024 → 128 thr (4 warps a block → 16 blocks/SM at 128 threads);
+warps/SM 64 → 64 (the same warps, but 4 rows a block not 1 and no block-wide barrier); bytes in
+flight a warp 32 lanes × 4 B = 128 B a step → 512 B (float4, 4×), SASS confirms `LDG.E.128` /
+`STG.E.128`; shared memory 132 B → 0 (no `red[]`); barriers 2/row → 0; spills 0 (regs 36-46,
+`ptxas -arch=sm_120 -v`); launch count unchanged (10 a layer call — the same kernels, new
+geometry); no cp.async/TMA needed (each element loaded once); bank conflicts N/A (no shared);
+epilogue fusion not this iteration (the norm-into-GEMM epilogue is the next lever, needs normal
+scale — a reduction, so 8.88 showed a TMA hazard only if staged off one stream; p64 is 512
+threads and its epilogue is per fragment, so a row reduction there needs a new shape); no host
+syncs added.
+
+**Gate `prototype/zz_s16_elem_u32.blood`** (GPU pending a free window; no BLOOD_PACK):
+parity each twin vs the shipped `*64` kernel at the layer widths — `res_norm` bound 2e-6,
+`elem_add` 0, `res_gate` 1e-6, `elem_silu` 1e-6, `res_copy` 0 — and a rate arm each,
+`assert u32 <= 0.5 × *64`, median of 5. Expected if the geometry holds: the slice 17.8 → ≤ 9 ms
+(−8.8 ms = −12 % of the chunk, claim `res_norm` and `elem_add` each ≤ 0.5×).
+
+CPU gates green: `probe_norm_geom.py` (launcher drift none); NVRTC sm_120 0 errors (u32 twins
+and full shim TU, 15 parts); `ptxas` 0 spills for all five (36/36/36/40/46 regs); `gcc
+-fsyntax-only` shim.c rc 0; `gen_chunk64.py --apply` idempotent; `blood check`; `blood build
+blood_inference.main --release` (`LIBRARY_PATH=/tmp`); `zz_s16_elem_u32.blood --list`; CPU
+suites `glimmer_http` 9/9, `glimmer_sample` 4/4, `pack_engine` 1/1, `zz_s7b_tokens` 4/4.
+
+Evidence: `fourlane-s4-forward-evidence/prefill-chunk64/{probe_norm_geom.py,README-elem-u32.md}`.
+Credits: basalt `src/kernels/cuda/elementwise.cu:92-119` (`rms_norm_weighted_kernel`, MIT) for
+the one-warp-per-row shuffle-only norm shape and the row-guard warning; llama.cpp
+`ggml/src/ggml-cuda/norm.cu` (MIT) for `float4` vectorized norm loads; FlashInfer `csrc/norm.cu`
+`norm_wo_cross` (Apache-2.0) for the one-block-per-row baseline; our own 8-position twins for the
+arithmetic.

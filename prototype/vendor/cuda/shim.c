@@ -3739,6 +3739,11 @@ static void * g_kernel_elem_silu64 = 0;
 static void * g_kernel_res_gate64 = 0;
 static void * g_kernel_res_copy64 = 0;
 static void * g_kernel_res_qk64 = 0;
+static void * g_kernel_res_norm_u32 = 0;
+static void * g_kernel_elem_add_u32 = 0;
+static void * g_kernel_elem_silu_u32 = 0;
+static void * g_kernel_res_gate_u32 = 0;
+static void * g_kernel_res_copy_u32 = 0;
 static void * g_kernel_copy_flat64 = 0;
 static void * g_kernel_loop_mixer_64 = 0;
 static void * g_kernel_loop_entry_64 = 0;
@@ -7307,6 +7312,128 @@ static const char * BI_CHUNK64_SRC =
     "  }\n"
     "}\n"
     "\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void res_norm_u32(\n"
+    "    const float * __restrict__ src, const float * __restrict__ w, float * __restrict__ dst,\n"
+    "    long long woff, long long n, long long rows, float eps) {\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int row = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 5);\n"
+    "  if (row >= (int) rows) return;\n"
+    "  const float * s = src + (long long) row * n;\n"
+    "  float * d = dst + (long long) row * n;\n"
+    "  const float * wp = (w == 0) ? 0 : (w + woff);\n"
+    "  const long long nv = n >> 2;\n"
+    "  const float4 * sv = (const float4 *) s;\n"
+    "  const float4 * wv = (const float4 *) wp;\n"
+    "  float4 * dv = (float4 *) d;\n"
+    "  float sumsq = 0.0f;\n"
+    "  for (long long i = lane; i < nv; i += 32) {\n"
+    "    const float4 v = sv[i];\n"
+    "    sumsq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;\n"
+    "  }\n"
+    "  for (long long i = (nv << 2) + lane; i < n; i += 32) sumsq += s[i] * s[i];\n"
+    "  for (int off = 16; off > 0; off >>= 1) sumsq += __shfl_down_sync(0xffffffffu, sumsq, off);\n"
+    "  float inv = 0.0f;\n"
+    "  if (lane == 0) inv = rsqrtf(sumsq / (float) n + eps);\n"
+    "  inv = __shfl_sync(0xffffffffu, inv, 0);\n"
+    "  for (long long i = lane; i < nv; i += 32) {\n"
+    "    float4 v = sv[i];\n"
+    "    if (wp != 0) { const float4 g = wv[i]; v.x *= g.x; v.y *= g.y; v.z *= g.z; v.w *= g.w; }\n"
+    "    v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;\n"
+    "    dv[i] = v;\n"
+    "  }\n"
+    "  for (long long i = (nv << 2) + lane; i < n; i += 32) {\n"
+    "    d[i] = s[i] * inv * (wp == 0 ? 1.0f : wp[i]);\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void elem_add_u32(\n"
+    "    float * __restrict__ x, const float * __restrict__ y, long long n, long long rows) {\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int row = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 5);\n"
+    "  if (row >= (int) rows) return;\n"
+    "  float * xr = x + (long long) row * n;\n"
+    "  const float * yr = y + (long long) row * n;\n"
+    "  const long long nv = n >> 2;\n"
+    "  float4 * xv = (float4 *) xr;\n"
+    "  const float4 * yv = (const float4 *) yr;\n"
+    "  for (long long i = lane; i < nv; i += 32) {\n"
+    "    const float4 b = yv[i];\n"
+    "    float4 a = xv[i];\n"
+    "    a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;\n"
+    "    xv[i] = a;\n"
+    "  }\n"
+    "  for (long long i = (nv << 2) + lane; i < n; i += 32) xr[i] += yr[i];\n"
+    "}\n"
+    "\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void elem_silu_u32(\n"
+    "    const float * __restrict__ g, const float * __restrict__ u, float * __restrict__ dst,\n"
+    "    long long n, long long rows) {\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int row = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 5);\n"
+    "  if (row >= (int) rows) return;\n"
+    "  const float * gr = g + (long long) row * n;\n"
+    "  const float * ur = u + (long long) row * n;\n"
+    "  float * dr = dst + (long long) row * n;\n"
+    "  const long long nv = n >> 2;\n"
+    "  const float4 * gv = (const float4 *) gr;\n"
+    "  const float4 * uv = (const float4 *) ur;\n"
+    "  float4 * dv = (float4 *) dr;\n"
+    "  for (long long i = lane; i < nv; i += 32) {\n"
+    "    const float4 a = gv[i];\n"
+    "    const float4 b = uv[i];\n"
+    "    float4 r;\n"
+    "    r.x = (a.x / (1.0f + __expf(-a.x))) * b.x;\n"
+    "    r.y = (a.y / (1.0f + __expf(-a.y))) * b.y;\n"
+    "    r.z = (a.z / (1.0f + __expf(-a.z))) * b.z;\n"
+    "    r.w = (a.w / (1.0f + __expf(-a.w))) * b.w;\n"
+    "    dv[i] = r;\n"
+    "  }\n"
+    "  for (long long i = (nv << 2) + lane; i < n; i += 32) {\n"
+    "    const float v = gr[i];\n"
+    "    dr[i] = (v / (1.0f + __expf(-v))) * ur[i];\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void res_gate_u32(\n"
+    "    float * __restrict__ out, const float * __restrict__ src, long long goff, long long n,\n"
+    "    long long qrows, long long rows) {\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int row = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 5);\n"
+    "  if (row >= (int) rows) return;\n"
+    "  float * o = out + (long long) row * n;\n"
+    "  const float * s = src + (long long) row * qrows + goff;\n"
+    "  const long long nv = n >> 2;\n"
+    "  float4 * ov = (float4 *) o;\n"
+    "  const float4 * sv = (const float4 *) s;\n"
+    "  for (long long i = lane; i < nv; i += 32) {\n"
+    "    const float4 g = sv[i];\n"
+    "    float4 a = ov[i];\n"
+    "    a.x *= 1.0f / (1.0f + __expf(-g.x));\n"
+    "    a.y *= 1.0f / (1.0f + __expf(-g.y));\n"
+    "    a.z *= 1.0f / (1.0f + __expf(-g.z));\n"
+    "    a.w *= 1.0f / (1.0f + __expf(-g.w));\n"
+    "    ov[i] = a;\n"
+    "  }\n"
+    "  for (long long i = (nv << 2) + lane; i < n; i += 32) {\n"
+    "    o[i] = o[i] * (1.0f / (1.0f + __expf(-s[i])));\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void res_copy_u32(\n"
+    "    float * __restrict__ dst, long long doff, const float * __restrict__ src, long long soff,\n"
+    "    long long n, long long drows, long long srows, long long rows) {\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int row = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 5);\n"
+    "  if (row >= (int) rows) return;\n"
+    "  float * d = dst + (long long) row * drows + doff;\n"
+    "  const float * s = src + (long long) row * srows + soff;\n"
+    "  const long long nv = n >> 2;\n"
+    "  float4 * dv = (float4 *) d;\n"
+    "  const float4 * sv = (const float4 *) s;\n"
+    "  for (long long i = lane; i < nv; i += 32) dv[i] = sv[i];\n"
+    "  for (long long i = (nv << 2) + lane; i < n; i += 32) d[i] = s[i];\n"
+    "}\n"
+    "\n"
     "extern \"C\" __global__ __launch_bounds__(128) void kv_put_b64(\n"
     "    signed char * __restrict__ cells, float * __restrict__ scales,\n"
     "    const float * __restrict__ kv, long long pos0, long long cap, long long rows) {\n"
@@ -8289,6 +8416,11 @@ static int32_t bi_kernels_init(void) {
     void * fn_res_gate64 = 0;
     void * fn_res_copy64 = 0;
     void * fn_res_qk64 = 0;
+    void * fn_res_norm_u32 = 0;
+    void * fn_elem_add_u32 = 0;
+    void * fn_elem_silu_u32 = 0;
+    void * fn_res_gate_u32 = 0;
+    void * fn_res_copy_u32 = 0;
     void * fn_copy_flat64 = 0;
     void * fn_loop_mixer_64 = 0;
     void * fn_loop_entry_64 = 0;
@@ -8380,6 +8512,11 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_res_gate64, mod, "res_gate64") != 0
         || cu_fn(&fn_res_copy64, mod, "res_copy64") != 0
         || cu_fn(&fn_res_qk64, mod, "res_qk64") != 0
+        || cu_fn(&fn_res_norm_u32, mod, "res_norm_u32") != 0
+        || cu_fn(&fn_elem_add_u32, mod, "elem_add_u32") != 0
+        || cu_fn(&fn_elem_silu_u32, mod, "elem_silu_u32") != 0
+        || cu_fn(&fn_res_gate_u32, mod, "res_gate_u32") != 0
+        || cu_fn(&fn_res_copy_u32, mod, "res_copy_u32") != 0
         || cu_fn(&fn_copy_flat64, mod, "copy_flat64") != 0
         || cu_fn(&fn_loop_mixer_64, mod, "loop_mixer_64") != 0
         || cu_fn(&fn_loop_entry_64, mod, "loop_entry_64") != 0
@@ -8483,6 +8620,11 @@ static int32_t bi_kernels_init(void) {
     g_kernel_res_gate64 = fn_res_gate64;
     g_kernel_res_copy64 = fn_res_copy64;
     g_kernel_res_qk64 = fn_res_qk64;
+    g_kernel_res_norm_u32 = fn_res_norm_u32;
+    g_kernel_elem_add_u32 = fn_elem_add_u32;
+    g_kernel_elem_silu_u32 = fn_elem_silu_u32;
+    g_kernel_res_gate_u32 = fn_res_gate_u32;
+    g_kernel_res_copy_u32 = fn_res_copy_u32;
     g_kernel_copy_flat64 = fn_copy_flat64;
     g_kernel_loop_mixer_64 = fn_loop_mixer_64;
     g_kernel_loop_entry_64 = fn_loop_entry_64;
@@ -13931,6 +14073,26 @@ int32_t bi_kv_attn_m4_pos(int64_t cells0, int64_t cells1, int64_t cells2, int64_
 // Every kernel indexes row `blockIdx.y` (or `blockIdx.x` for the block-a-row kernels) of one
 // base pointer, so a 64-position chunk is one launch a layer point instead of eight.
 // --------------------------------------------------------------------------------------------
+// chunk-64 elementwise U32 family switch: BLOOD_ELEM_U32=1 routes the *64 launchers to the
+// warp-per-row float4 twins (default 0 = the shipped one-block-a-row kernels).  Read once.
+static int32_t bi_res_norm_u32(int64_t d, int64_t s, int64_t w, int64_t woff, int64_t n,
+                               int64_t rows, int64_t eps_bits);
+static int32_t bi_elem_add_u32(int64_t x, int64_t y, int64_t n, int64_t rows);
+static int32_t bi_elem_silu_u32(int64_t d, int64_t g, int64_t u, int64_t n, int64_t rows);
+static int32_t bi_res_gate_u32(int64_t o, int64_t s, int64_t goff, int64_t n, int64_t qrows,
+                               int64_t rows);
+static int32_t bi_res_copy_u32(int64_t d, int64_t doff, int64_t s, int64_t soff, int64_t n,
+                               int64_t drows, int64_t srows, int64_t rows);
+
+static int bi_elem_u32_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("BLOOD_ELEM_U32");
+        v = (e != 0 && *e != 0 && e[0] != '0') ? 1 : 0;
+    }
+    return v;
+}
+
 int32_t bi_res_norm64(int64_t d, int64_t s, int64_t w, int64_t woff, int64_t n, int64_t rows,
                       int64_t eps_bits) {
     int32_t ready = bi_kernels_init();
@@ -13957,6 +14119,7 @@ int32_t bi_res_norm64(int64_t d, int64_t s, int64_t w, int64_t woff, int64_t n, 
     int64_t eb = eps_bits;
     memcpy(&eps, &eb, sizeof(float));
     void * args[] = {&s_addr, &w_addr, &d_addr, &i_woff, &i_n, &i_rows, &eps};
+    if (bi_elem_u32_on()) return bi_res_norm_u32(d, s, w, woff, n, rows, eps_bits);
     bi_fn_culaunch launch = bi_launch();
     if (launch == 0) {
         return BI_ERR_NO_NVRTC;
@@ -13984,6 +14147,7 @@ int32_t bi_elem_add64(int64_t x, int64_t y, int64_t n, int64_t rows) {
     if (rc != 0) return rc;
     int64_t x_addr = sx->address, y_addr = sy->address, i_n = n, i_rows = rows;
     void * args[] = {&x_addr, &y_addr, &i_n, &i_rows};
+    if (bi_elem_u32_on()) return bi_elem_add_u32(x, y, n, rows);
     bi_fn_culaunch launch = bi_launch();
     if (launch == 0) {
         return BI_ERR_NO_NVRTC;
@@ -14015,6 +14179,7 @@ int32_t bi_elem_silu64(int64_t d, int64_t g, int64_t u, int64_t n, int64_t rows)
     int64_t d_addr = sd->address, g_addr = sg->address, u_addr = su->address;
     int64_t i_n = n, i_rows = rows;
     void * args[] = {&g_addr, &u_addr, &d_addr, &i_n, &i_rows};
+    if (bi_elem_u32_on()) return bi_elem_silu_u32(d, g, u, n, rows);
     bi_fn_culaunch launch = bi_launch();
     if (launch == 0) {
         return BI_ERR_NO_NVRTC;
@@ -14043,6 +14208,7 @@ int32_t bi_res_gate64(int64_t o, int64_t s, int64_t goff, int64_t n, int64_t qro
     int64_t o_addr = so->address, s_addr = ss->address;
     int64_t i_n = n, i_rows = rows, i_qrows = qrows;
     void * args[] = {&o_addr, &s_addr, &goff, &i_n, &i_qrows, &i_rows};
+    if (bi_elem_u32_on()) return bi_res_gate_u32(o, s, goff, n, qrows, rows);
     bi_fn_culaunch launch = bi_launch();
     if (launch == 0) {
         return BI_ERR_NO_NVRTC;
@@ -14072,6 +14238,7 @@ int32_t bi_res_copy64(int64_t d, int64_t doff, int64_t s, int64_t soff, int64_t 
     int64_t d_addr = sd->address, s_addr = ss->address;
     int64_t i_n = n, i_drows = drows, i_srows = srows, i_rows = rows;
     void * args[] = {&d_addr, &doff, &s_addr, &soff, &i_n, &i_drows, &i_srows, &i_rows};
+    if (bi_elem_u32_on()) return bi_res_copy_u32(d, doff, s, soff, n, drows, srows, rows);
     bi_fn_culaunch launch = bi_launch();
     if (launch == 0) {
         return BI_ERR_NO_NVRTC;
@@ -14136,6 +14303,120 @@ int32_t bi_res_qk64(int64_t q, int64_t k, int64_t src, int64_t src_rows,
         return BI_ERR_KERNEL_LAUNCH;
     }
     return 0;
+}
+
+// --- chunk-64 elementwise U32 family: one warp a row, 4 rows a block (128 threads), float4 ---
+// Same arithmetic as the *64 twins (res_norm64 etc.), different reduction/block geometry:
+// the row is reduced by one 32-lane shuffle tree instead of a 1024-thread block tree, so the
+// sumsq/inv differ by f32 rounding only.  Launched from the *64 launchers (see the switch in
+// bi_res_norm64 etc.), or callable directly through the same FFI names via the *_u32 entries.
+int32_t bi_res_norm_u32(int64_t d, int64_t s, int64_t w, int64_t woff, int64_t n,
+                        int64_t rows, int64_t eps_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) return ready;
+    if (n <= 0 || rows <= 0 || rows > 64 || (n & 3) != 0) return BI_ERR_SIZE_MISMATCH;
+    bi_slot * sd = 0, * ss = 0, * sw = 0;
+    int32_t rc = res_size(d, &sd, rows * n * 4);
+    if (rc != 0) return rc;
+    rc = res_size(s, &ss, rows * n * 4);
+    if (rc != 0) return rc;
+    if (w != 0) {
+        rc = res_size(w, &sw, (woff + n) * 4);
+        if (rc != 0) return rc;
+    }
+    int64_t d_addr = sd->address, s_addr = ss->address, w_addr = (w != 0) ? sw->address : 0;
+    int64_t i_rows = rows;
+    float eps;
+    int64_t eb = eps_bits;
+    memcpy(&eps, &eb, sizeof(float));
+    void * args[] = {&s_addr, &w_addr, &d_addr, &woff, &n, &i_rows, &eps};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) return BI_ERR_NO_NVRTC;
+    rc = launch(g_kernel_res_norm_u32, (unsigned) ((rows + 3) / 4), 1, 1, 128, 1, 1, 0,
+                (void *) stream(), args, 0);
+    return rc != 0 ? BI_ERR_KERNEL_LAUNCH : 0;
+}
+
+int32_t bi_elem_add_u32(int64_t x, int64_t y, int64_t n, int64_t rows) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) return ready;
+    if (n <= 0 || rows <= 0 || rows > 64 || (n & 3) != 0) return BI_ERR_SIZE_MISMATCH;
+    bi_slot * sx = 0, * sy = 0;
+    int32_t rc = res_size(x, &sx, rows * n * 4);
+    if (rc != 0) return rc;
+    rc = res_size(y, &sy, rows * n * 4);
+    if (rc != 0) return rc;
+    int64_t x_addr = sx->address, y_addr = sy->address, i_n = n, i_rows = rows;
+    void * args[] = {&x_addr, &y_addr, &i_n, &i_rows};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) return BI_ERR_NO_NVRTC;
+    rc = launch(g_kernel_elem_add_u32, (unsigned) ((rows + 3) / 4), 1, 1, 128, 1, 1, 0,
+                (void *) stream(), args, 0);
+    return rc != 0 ? BI_ERR_KERNEL_LAUNCH : 0;
+}
+
+int32_t bi_elem_silu_u32(int64_t d, int64_t g, int64_t u, int64_t n, int64_t rows) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) return ready;
+    if (n <= 0 || rows <= 0 || rows > 64 || (n & 3) != 0) return BI_ERR_SIZE_MISMATCH;
+    bi_slot * sd = 0, * sg = 0, * su = 0;
+    int32_t rc = res_size(d, &sd, rows * n * 4);
+    if (rc != 0) return rc;
+    rc = res_size(g, &sg, rows * n * 4);
+    if (rc != 0) return rc;
+    rc = res_size(u, &su, rows * n * 4);
+    if (rc != 0) return rc;
+    int64_t d_addr = sd->address, g_addr = sg->address, u_addr = su->address;
+    int64_t i_n = n, i_rows = rows;
+    void * args[] = {&g_addr, &u_addr, &d_addr, &i_n, &i_rows};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) return BI_ERR_NO_NVRTC;
+    rc = launch(g_kernel_elem_silu_u32, (unsigned) ((rows + 3) / 4), 1, 1, 128, 1, 1, 0,
+                (void *) stream(), args, 0);
+    return rc != 0 ? BI_ERR_KERNEL_LAUNCH : 0;
+}
+
+int32_t bi_res_gate_u32(int64_t o, int64_t s, int64_t goff, int64_t n, int64_t qrows,
+                        int64_t rows) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) return ready;
+    if (n <= 0 || rows <= 0 || rows > 64 || (n & 3) != 0 || qrows < goff + n)
+        return BI_ERR_SIZE_MISMATCH;
+    bi_slot * so = 0, * ss = 0;
+    int32_t rc = res_size(o, &so, rows * n * 4);
+    if (rc != 0) return rc;
+    rc = res_size(s, &ss, rows * qrows * 4);
+    if (rc != 0) return rc;
+    int64_t o_addr = so->address, s_addr = ss->address;
+    int64_t i_n = n, i_rows = rows, i_qrows = qrows;
+    void * args[] = {&o_addr, &s_addr, &goff, &i_n, &i_qrows, &i_rows};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) return BI_ERR_NO_NVRTC;
+    rc = launch(g_kernel_res_gate_u32, (unsigned) ((rows + 3) / 4), 1, 1, 128, 1, 1, 0,
+                (void *) stream(), args, 0);
+    return rc != 0 ? BI_ERR_KERNEL_LAUNCH : 0;
+}
+
+int32_t bi_res_copy_u32(int64_t d, int64_t doff, int64_t s, int64_t soff, int64_t n,
+                        int64_t drows, int64_t srows, int64_t rows) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) return ready;
+    if (n <= 0 || rows <= 0 || rows > 64 || (n & 3) != 0 || doff < 0 || soff < 0 ||
+        drows < doff + n || srows < soff + n)
+        return BI_ERR_SIZE_MISMATCH;
+    bi_slot * sd = 0, * ss = 0;
+    int32_t rc = res_size(d, &sd, rows * drows * 4);
+    if (rc != 0) return rc;
+    rc = res_size(s, &ss, rows * srows * 4);
+    if (rc != 0) return rc;
+    int64_t d_addr = sd->address, s_addr = ss->address;
+    int64_t i_n = n, i_drows = drows, i_srows = srows, i_rows = rows;
+    void * args[] = {&d_addr, &doff, &s_addr, &soff, &i_n, &i_drows, &i_srows, &i_rows};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) return BI_ERR_NO_NVRTC;
+    rc = launch(g_kernel_res_copy_u32, (unsigned) ((rows + 3) / 4), 1, 1, 128, 1, 1, 0,
+                (void *) stream(), args, 0);
+    return rc != 0 ? BI_ERR_KERNEL_LAUNCH : 0;
 }
 
 int32_t bi_kv_put_b64(int64_t cells, int64_t scales, int64_t kv, int64_t pos0, int64_t cap,

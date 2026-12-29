@@ -585,6 +585,150 @@ def res_lora_b_64():
 }
 """
 
+def res_norm_u32():
+    # One warp a row, 4 rows a block (128 threads), shuffle-only reduction, no shared memory,
+    # no barrier; 16-byte (float4) loads of src and w and stores of dst (basalt
+    # rms_norm_weighted_kernel one-warp-a-row shape; llama.cpp norm_f32 float4 loads).
+    return """extern "C" __global__ __launch_bounds__(128) void res_norm_u32(
+    const float * __restrict__ src, const float * __restrict__ w, float * __restrict__ dst,
+    long long woff, long long n, long long rows, float eps) {
+  const int lane = threadIdx.x & 31;
+  const int row = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 5);
+  if (row >= (int) rows) return;
+  const float * s = src + (long long) row * n;
+  float * d = dst + (long long) row * n;
+  const float * wp = (w == 0) ? 0 : (w + woff);
+  const long long nv = n >> 2;
+  const float4 * sv = (const float4 *) s;
+  const float4 * wv = (const float4 *) wp;
+  float4 * dv = (float4 *) d;
+  float sumsq = 0.0f;
+  for (long long i = lane; i < nv; i += 32) {
+    const float4 v = sv[i];
+    sumsq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+  }
+  for (long long i = (nv << 2) + lane; i < n; i += 32) sumsq += s[i] * s[i];
+  for (int off = 16; off > 0; off >>= 1) sumsq += __shfl_down_sync(0xffffffffu, sumsq, off);
+  float inv = 0.0f;
+  if (lane == 0) inv = rsqrtf(sumsq / (float) n + eps);
+  inv = __shfl_sync(0xffffffffu, inv, 0);
+  for (long long i = lane; i < nv; i += 32) {
+    float4 v = sv[i];
+    if (wp != 0) { const float4 g = wv[i]; v.x *= g.x; v.y *= g.y; v.z *= g.z; v.w *= g.w; }
+    v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
+    dv[i] = v;
+  }
+  for (long long i = (nv << 2) + lane; i < n; i += 32) {
+    d[i] = s[i] * inv * (wp == 0 ? 1.0f : wp[i]);
+  }
+}
+"""
+
+
+def elem_add_u32():
+    # one warp a row, 4 rows a block, float4: x[i] += y[i]
+    return """extern "C" __global__ __launch_bounds__(128) void elem_add_u32(
+    float * __restrict__ x, const float * __restrict__ y, long long n, long long rows) {
+  const int lane = threadIdx.x & 31;
+  const int row = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 5);
+  if (row >= (int) rows) return;
+  float * xr = x + (long long) row * n;
+  const float * yr = y + (long long) row * n;
+  const long long nv = n >> 2;
+  float4 * xv = (float4 *) xr;
+  const float4 * yv = (const float4 *) yr;
+  for (long long i = lane; i < nv; i += 32) {
+    const float4 b = yv[i];
+    float4 a = xv[i];
+    a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+    xv[i] = a;
+  }
+  for (long long i = (nv << 2) + lane; i < n; i += 32) xr[i] += yr[i];
+}
+"""
+
+
+def elem_silu_u32():
+    # one warp a row, 4 rows a block, float4: dst = silu(g) * u
+    return """extern "C" __global__ __launch_bounds__(128) void elem_silu_u32(
+    const float * __restrict__ g, const float * __restrict__ u, float * __restrict__ dst,
+    long long n, long long rows) {
+  const int lane = threadIdx.x & 31;
+  const int row = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 5);
+  if (row >= (int) rows) return;
+  const float * gr = g + (long long) row * n;
+  const float * ur = u + (long long) row * n;
+  float * dr = dst + (long long) row * n;
+  const long long nv = n >> 2;
+  const float4 * gv = (const float4 *) gr;
+  const float4 * uv = (const float4 *) ur;
+  float4 * dv = (float4 *) dr;
+  for (long long i = lane; i < nv; i += 32) {
+    const float4 a = gv[i];
+    const float4 b = uv[i];
+    float4 r;
+    r.x = (a.x / (1.0f + __expf(-a.x))) * b.x;
+    r.y = (a.y / (1.0f + __expf(-a.y))) * b.y;
+    r.z = (a.z / (1.0f + __expf(-a.z))) * b.z;
+    r.w = (a.w / (1.0f + __expf(-a.w))) * b.w;
+    dv[i] = r;
+  }
+  for (long long i = (nv << 2) + lane; i < n; i += 32) {
+    const float v = gr[i];
+    dr[i] = (v / (1.0f + __expf(-v))) * ur[i];
+  }
+}
+"""
+
+
+def res_gate_u32():
+    # one warp a row, 4 rows a block, float4: out *= sigmoid(src[goff + i])
+    return """extern "C" __global__ __launch_bounds__(128) void res_gate_u32(
+    float * __restrict__ out, const float * __restrict__ src, long long goff, long long n,
+    long long qrows, long long rows) {
+  const int lane = threadIdx.x & 31;
+  const int row = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 5);
+  if (row >= (int) rows) return;
+  float * o = out + (long long) row * n;
+  const float * s = src + (long long) row * qrows + goff;
+  const long long nv = n >> 2;
+  float4 * ov = (float4 *) o;
+  const float4 * sv = (const float4 *) s;
+  for (long long i = lane; i < nv; i += 32) {
+    const float4 g = sv[i];
+    float4 a = ov[i];
+    a.x *= 1.0f / (1.0f + __expf(-g.x));
+    a.y *= 1.0f / (1.0f + __expf(-g.y));
+    a.z *= 1.0f / (1.0f + __expf(-g.z));
+    a.w *= 1.0f / (1.0f + __expf(-g.w));
+    ov[i] = a;
+  }
+  for (long long i = (nv << 2) + lane; i < n; i += 32) {
+    o[i] = o[i] * (1.0f / (1.0f + __expf(-s[i])));
+  }
+}
+"""
+
+
+def res_copy_u32():
+    # one warp a row, 4 rows a block, float4: dst[doff + i] = src[soff + i]
+    return """extern "C" __global__ __launch_bounds__(128) void res_copy_u32(
+    float * __restrict__ dst, long long doff, const float * __restrict__ src, long long soff,
+    long long n, long long drows, long long srows, long long rows) {
+  const int lane = threadIdx.x & 31;
+  const int row = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 5);
+  if (row >= (int) rows) return;
+  float * d = dst + (long long) row * drows + doff;
+  const float * s = src + (long long) row * srows + soff;
+  const long long nv = n >> 2;
+  float4 * dv = (float4 *) d;
+  const float4 * sv = (const float4 *) s;
+  for (long long i = lane; i < nv; i += 32) dv[i] = sv[i];
+  for (long long i = (nv << 2) + lane; i < n; i += 32) d[i] = s[i];
+}
+"""
+
+
 KERNELS = [
     ("res_norm64", res_norm64),
     ("elem_add64", elem_add64),
@@ -592,6 +736,11 @@ KERNELS = [
     ("res_gate64", res_gate64),
     ("res_copy64", res_copy64),
     ("res_qk64", res_qk64),
+    ("res_norm_u32", res_norm_u32),
+    ("elem_add_u32", elem_add_u32),
+    ("elem_silu_u32", elem_silu_u32),
+    ("res_gate_u32", res_gate_u32),
+    ("res_copy_u32", res_copy_u32),
     ("kv_put_b64", kv_put_b64),
     ("kv_snap_b64", kv_snap_b64),
     ("kv_attn_combine_p64b", kv_attn_combine_p64b),
