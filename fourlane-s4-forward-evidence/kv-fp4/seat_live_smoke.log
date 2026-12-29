@@ -1,0 +1,12 @@
+# seat live smoke: main-v0.1.0+9.6 (merge 8221924, P2 NVFP4 KV) serving 8011 with the real pack
+# requests: p2_smoke.py 8011 (prefill 64+1 x2, prefill 200+1, decode from 8 of 16; temperature 0, seed 1)
+# baseline: seat_baseline.log (main-v0.1.0+9.5 @ 7410326)
+# serving GPU after promotion: 25,909-25,991 MiB (was 28,665-29,977 MiB)
+# kv bytes: full 4094558208, core only 1259864064 (was 7366115328 + 2266497024)
+# wave: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+== health: {"ok":true,"engine":"blood","loop":"on","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":22.323705}
+== prefill64+1: status=200 wall=0.114s ms=113.351691 tok_per_s=0.0 usage={'prompt_tokens': 64, 'completion_tokens': 1, 'total_tokens': 65} finish=length first=[198]
+== prefill64+1-again: status=200 wall=0.101s ms=100.399638 tok_per_s=0.0 usage={'prompt_tokens': 64, 'completion_tokens': 1, 'total_tokens': 65} finish=length first=[198]
+== prefill200+1: status=200 wall=0.461s ms=460.808498 tok_per_s=39.92469085413566 usage={'prompt_tokens': 200, 'completion_tokens': 1, 'total_tokens': 201} finish=length first=[272]
+== decode_from8+16: status=200 wall=0.427s ms=427.110187 tok_per_s=42.6845275803874 usage={'prompt_tokens': 8, 'completion_tokens': 16, 'total_tokens': 24} finish=length first=[8446, 290, 51110, 4336, 26, 589, 198, 4
+== health after: {"ok":true,"engine":"blood","loop":"on","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":22.39257}
