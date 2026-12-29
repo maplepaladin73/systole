@@ -1,0 +1,10 @@
+# seat live smoke: main-v0.1.0+9.8b (merge 901fe58 = 9.8 + tile-local split-K partial workspace) serving 8011
+# baseline: 9.8 seat (55305ae): prefill64+1 83.1-86.1 ms, prefill200+1 406-411 ms, decode 427.9-428.0 ms; seat after smoke 24,186 MiB, fresh 21,668
+# kv bytes: full 4094558208, core only 1259864064
+== health: {"ok":true,"engine":"blood","loop":"on","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":0.0}
+== prefill64+1: status=200 wall=0.083s ms=82.79715 tok_per_s=0.0 usage={'prompt_tokens': 64, 'completion_tokens': 1, 'total_tokens': 65} finish=length first=[198]
+== prefill64+1-again: status=200 wall=0.082s ms=81.807596 tok_per_s=0.0 usage={'prompt_tokens': 64, 'completion_tokens': 1, 'total_tokens': 65} finish=length first=[198]
+== prefill200+1: status=200 wall=0.404s ms=403.886096 tok_per_s=39.89381702086459 usage={'prompt_tokens': 200, 'completion_tokens': 1, 'total_tokens': 201} finish=length first=[272]
+== decode_from8+16: status=200 wall=0.428s ms=428.079334 tok_per_s=42.663917062539824 usage={'prompt_tokens': 8, 'completion_tokens': 16, 'total_tokens': 24} finish=length first=[8446, 290, 51110, 4336, 26, 589, 198, 4
+== health after: {"ok":true,"engine":"blood","loop":"on","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":22.39865}
+# seat after smoke: 21,762 MiB (was 24,186 MiB on 9.8); total card 25,958 MiB incl. ComfyUI 4,196
