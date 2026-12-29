@@ -316,13 +316,22 @@ test "P3 W4A4 prefill: quantizer bound, GEMM parity and the chunk-512/2048 rate 
             // ---- arm 3: rate -----------------------------------------------------------------
             a4_p64_launch(dev_codes[0u64], dev_scales[0u64], x_big, y_big,
                 s_rows[0u64], s_cols[0u64], ts, A4_T0)?
-            let t_fb = std.sys.Clock.now()
+            // Warm the flush kernel, then take the MINIMUM per-rep flush time: the first launches
+            // of a kernel JIT and inflate an average (measured here: 313 us vs ~260 us steady),
+            // which made every subtracted arm print negative times.
+            a4_p64_launch(dev_codes[A4_FLUSH], dev_scales[A4_FLUSH], x_big, y_big,
+                s_rows[A4_FLUSH], s_cols[A4_FLUSH], ts, A4_T0)?
+            let fmin: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
             for _ in 0..A4_COLD_REPS {
+                cuda.Gpu.sync()?
+                let t_fb = std.sys.Clock.now()
                 a4_p64_launch(dev_codes[A4_FLUSH], dev_scales[A4_FLUSH], x_big, y_big,
                     s_rows[A4_FLUSH], s_cols[A4_FLUSH], ts, A4_T0)?
+                cuda.Gpu.sync()?
+                let dt = std.sys.Clock.now() - t_fb
+                if dt < fmin { fmin = dt }
             }
-            cuda.Gpu.sync()?
-            f_before = std.sys.Clock.now() - t_fb
+            f_before = fmin
 
             let toks: [u64; 3] = [A4_T0, A4_T1, A4_T2]
             for i in 0..5u64 {
@@ -339,7 +348,7 @@ test "P3 W4A4 prefill: quantizer bound, GEMM parity and the chunk-512/2048 rate 
                     }
                     cuda.Gpu.sync()?
                     let pair_ns = std.sys.Clock.now() - t0
-                    us_q.push((pair_ns.to_f32() - f_before.to_f32()) / A4_COLD_REPS.to_f32() / 1000.0f32)
+                    us_q.push((pair_ns.to_f32() / A4_COLD_REPS.to_f32() - f_before.to_f32()) / 1000.0f32)
                     // GEMM alone (the activation planes hold the last quantizer output)
                     let t1 = std.sys.Clock.now()
                     for _ in 0..A4_COLD_REPS {
@@ -350,7 +359,7 @@ test "P3 W4A4 prefill: quantizer bound, GEMM parity and the chunk-512/2048 rate 
                     }
                     cuda.Gpu.sync()?
                     let pair_ns1 = std.sys.Clock.now() - t1
-                    us_g.push((pair_ns1.to_f32() - f_before.to_f32()) / A4_COLD_REPS.to_f32() / 1000.0f32)
+                    us_g.push((pair_ns1.to_f32() / A4_COLD_REPS.to_f32() - f_before.to_f32()) / 1000.0f32)
                 }
             }
             for i in 0..5u64 {
@@ -366,7 +375,7 @@ test "P3 W4A4 prefill: quantizer bound, GEMM parity and the chunk-512/2048 rate 
                 }
                 cuda.Gpu.sync()?
                 let pair_ns = std.sys.Clock.now() - t0
-                us_p64.push((pair_ns.to_f32() - f_before.to_f32()) / A4_COLD_REPS.to_f32() / 1000.0f32)
+                us_p64.push((pair_ns.to_f32() / A4_COLD_REPS.to_f32() - f_before.to_f32()) / 1000.0f32)
             }
         } catch {
             failure => { failed = .Some(failure) }
@@ -421,7 +430,7 @@ test "P3 W4A4 prefill: quantizer bound, GEMM parity and the chunk-512/2048 rate 
         released = released + 25u64
         if failed is .Some(reason) { fail reason }
 
-        let f_before_us = f_before.to_f32() / A4_COLD_REPS.to_f32() / 1000.0f32
+        let f_before_us = f_before.to_f32() / 1000.0f32
         std.sys.Stdio.write_out("  flush alone: ${f_before_us} us\n")?
         std.sys.Stdio.write_out("  handles held: ${released} of 37\n")?
         std.sys.Stdio.write_out("  quantizer: worst reconstruction error ${qworst}, violations ${qviol} (bound 0.18*amax+1e-6)\n")?
