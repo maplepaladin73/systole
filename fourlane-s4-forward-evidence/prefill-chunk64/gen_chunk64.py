@@ -633,10 +633,16 @@ def apply(path):
     body = emit_all()
     lit = to_c_literal(body)
     if start >= 0:
-        end = src.find(";", src.find('    "', src.rfind('BI_CHUNK64_SRC'))) + 2
-        # replace from marker to the next 'static ' after it
-        nxt = src.find("\nstatic ", start + len(marker))
-        src = src[:start] + lit + src[nxt:]
+        # The literal is a list of C string lines; the terminating ';' is on its own
+        # line ("    ;") after the marker (a ';' inside a kernel body is part of a
+        # string line and must not end the splice).  Stop after that line so the
+        # comment that follows (the P1b header above BI_ATTN_H32_SRC) is left alone
+        # and a repeated --apply is a no-op.
+        semi = src.find("\n    ;\n", start)
+        if semi < 0:
+            raise SystemExit("BI_CHUNK64_SRC terminator not found")
+        end = semi + len("\n    ;\n")
+        src = src[:start] + lit + src[end:]
     else:
         anchor = "static const char * BI_ATTN_H32_SRC ="
         idx = src.find(anchor)
