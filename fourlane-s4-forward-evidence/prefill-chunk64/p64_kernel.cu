@@ -152,7 +152,8 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
     const unsigned char * __restrict__ scales,
     const unsigned short * __restrict__ x,   // [tokens][cols] f16, row-major
     float * __restrict__ y,                   // [tokens][rows] f32, row-major
-    int rows, int cols, float ts, int tokens) {
+    int rows, int cols, float ts, int tokens,
+    int ks, float * __restrict__ partial, int * __restrict__ tickets) {
   const int tid = threadIdx.x;
   const int warp = tid >> 5;              // 0..15
   const int lane = tid & 31;
@@ -162,10 +163,20 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
   const int wc = warp >> 3;               // 0..1: column half (32 tokens)
   const int ct0 = wc * P64_NT * 8;        // this warp's first token column
 
-  const int tile = blockIdx.x;            // row tile (all tokens in this block)
+  // split-K (8.80's decode technique on this kernel): the grid is
+  // tiles * ks blocks; blockIdx.x is tile-major so neighbouring blocks share
+  // a row tile's codes in L2.  A slice owns the chunk range [c_lo, c_hi).
+  const int tiles = (rows + P64_RS - 1) / P64_RS;
+  const int tile = blockIdx.x % tiles;    // row tile (all tokens in this block)
+  const int slice = blockIdx.x / tiles;   // K slice, 0..ks-1
   const int first = tile * P64_RS;
   const int groups = cols >> 4;
   const int nchunk = (groups + 7) >> 3;   // ceil(groups / 8)
+  const int cps = (nchunk + ks - 1) / ks; // chunks a slice
+  const int c_lo = slice * cps;
+  const int c_hi = (c_lo + cps < nchunk) ? c_lo + cps : nchunk;
+  // the chunk loop runs local index lc = 0 cp_count-1 over global chunk
+  // c = c_lo + lc; the staging offsets and the ring slot still use c.
 
   // dynamic smem: [codes ST][scales ST][x f16 2][c_tab 256]
   extern __shared__ __align__(16) unsigned char p64_smem[];
@@ -204,7 +215,8 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
 
   #pragma unroll
   for (int i = 0; i < P64_PF; ++i) {
-    if (i < nchunk) p64_stage(i, i);
+    const int c = c_lo + i;
+    if (c < c_hi) p64_stage(c, i);
     else p64_commit();
   }
 
@@ -245,7 +257,7 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
   // chunk 0 activation tile (the weight prologue staged only weights).
   {
     uint4 v0[2];
-    p64_loadx(0, v0);
+    p64_loadx(c_lo, v0);
     p64_storex(0, v0);
   }
 
@@ -262,12 +274,13 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
   // 5-slot weight ring delays the stage of chunk c+PF to the end of chunk c:
   // its slot (c+PF)%5 differs from the slot being read (c%5) and was last read
   // three chunks ago, so no barrier is needed between the reads and the stage.
-  auto p64_chunk = [&](int c) {
-    const int slot = c % P64_ST;
-    const int parity = c & 1;
+  auto p64_chunk = [&](int lc) {
+    const int c = c_lo + lc;                // global chunk
+    const int slot = lc % P64_ST;           // ring slot over this slice's chunks
+    const int parity = lc & 1;
     p64_wait<P64_PF - 1>();
     __syncthreads();
-    const bool hasx = (c + 1 < nchunk);
+    const bool hasx = (lc + 1 < (c_hi - c_lo));
     uint4 xn[2];
     if (hasx) p64_loadx(c + 1, xn);
 
@@ -313,11 +326,12 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
     }
     if (hasx) p64_storex(parity ^ 1, xn);
     const int cnext = c + P64_PF;
-    if (cnext < nchunk) p64_stage(cnext, cnext % P64_ST);
+    if (cnext < c_hi) p64_stage(cnext, (lc + P64_PF) % P64_ST);
     else p64_commit();
   };
 
-  for (int c = 0; c < nchunk; ++c) p64_chunk(c);
+  const int ns = c_hi - c_lo;
+  for (int lc = 0; lc < ns; ++lc) p64_chunk(lc);
   p64_wait<0>();
 
   // epilogue: D fragment layout for m16n8k16 exactly as 8.84:
@@ -326,17 +340,81 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
   // token column = ct0 + t*8 + 2*t4 (+1) of this block's token range.
   const int row0 = first + wm * 16 + g4;
   const int row1 = row0 + 8;
-  #pragma unroll
-  for (int t = 0; t < P64_NT; ++t) {
-    const int col0 = ct0 + t * 8 + 2 * t4;
-    const int col1 = col0 + 1;
-    if (row0 < rows) {
-      if (col0 < tokens) y[(long long) col0 * rows + row0] = d[t][0] * ts;
-      if (col1 < tokens) y[(long long) col1 * rows + row0] = d[t][1] * ts;
+  if (ks == 1) {
+    // shipped path (byte-for-byte the 8.86d epilogue)
+    #pragma unroll
+    for (int t = 0; t < P64_NT; ++t) {
+      const int col0 = ct0 + t * 8 + 2 * t4;
+      const int col1 = col0 + 1;
+      if (row0 < rows) {
+        if (col0 < tokens) y[(long long) col0 * rows + row0] = d[t][0] * ts;
+        if (col1 < tokens) y[(long long) col1 * rows + row0] = d[t][1] * ts;
+      }
+      if (row1 < rows) {
+        if (col0 < tokens) y[(long long) col0 * rows + row1] = d[t][2] * ts;
+        if (col1 < tokens) y[(long long) col1 * rows + row1] = d[t][3] * ts;
+      }
     }
-    if (row1 < rows) {
-      if (col0 < tokens) y[(long long) col0 * rows + row1] = d[t][2] * ts;
-      if (col1 < tokens) y[(long long) col1 * rows + row1] = d[t][3] * ts;
+  } else {
+    // split-K: this slice's f32 accumulators go to partial[slice][token][row];
+    // the last slice of the tile sums slices 0..ks-1 in order (basalt
+    // window_gemm.cuh:473-540 protocol: __syncthreads publish, threadfence,
+    // one atomicAdd ticket, the last slice reads the partials with __ldcg and
+    // resets the ticket for reuse).
+    const long long ptile = (long long) tile * ks * tokens * rows;
+    #pragma unroll
+    for (int t = 0; t < P64_NT; ++t) {
+      const int col0 = ct0 + t * 8 + 2 * t4;
+      const int col1 = col0 + 1;
+      if (row0 < rows) {
+        if (col0 < tokens) partial[ptile + ((long long) slice * tokens + col0) * rows + row0] = d[t][0];
+        if (col1 < tokens) partial[ptile + ((long long) slice * tokens + col1) * rows + row0] = d[t][1];
+      }
+      if (row1 < rows) {
+        if (col0 < tokens) partial[ptile + ((long long) slice * tokens + col0) * rows + row1] = d[t][2];
+        if (col1 < tokens) partial[ptile + ((long long) slice * tokens + col1) * rows + row1] = d[t][3];
+      }
+    }
+    __syncthreads();
+    __threadfence();
+    __shared__ int p64_last;
+    if (tid == 0) {
+      // device-scope acquire-release ticket, as basalt's __NV_ATOMIC_ACQ_REL
+      const int old = atomicAdd(tickets + tile, 1);
+      p64_last = (old == ks - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (p64_last) {
+      for (int k = 0; k < ks; ++k) {
+        const float * bk = partial + ptile + (long long) k * tokens * rows;
+        #pragma unroll
+        for (int t = 0; t < P64_NT; ++t) {
+          const int col0 = ct0 + t * 8 + 2 * t4;
+          const int col1 = col0 + 1;
+          if (row0 < rows) {
+            if (col0 < tokens) d[t][0] += __ldcg(bk + (long long) col0 * rows + row0);
+            if (col1 < tokens) d[t][1] += __ldcg(bk + (long long) col1 * rows + row0);
+          }
+          if (row1 < rows) {
+            if (col0 < tokens) d[t][2] += __ldcg(bk + (long long) col0 * rows + row1);
+            if (col1 < tokens) d[t][3] += __ldcg(bk + (long long) col1 * rows + row1);
+          }
+        }
+      }
+      if (tid == 0) tickets[tile] = 0;
+      #pragma unroll
+      for (int t = 0; t < P64_NT; ++t) {
+        const int col0 = ct0 + t * 8 + 2 * t4;
+        const int col1 = col0 + 1;
+        if (row0 < rows) {
+          if (col0 < tokens) y[(long long) col0 * rows + row0] = d[t][0] * ts;
+          if (col1 < tokens) y[(long long) col1 * rows + row0] = d[t][1] * ts;
+        }
+        if (row1 < rows) {
+          if (col0 < tokens) y[(long long) col0 * rows + row1] = d[t][2] * ts;
+          if (col1 < tokens) y[(long long) col1 * rows + row1] = d[t][3] * ts;
+        }
+      }
     }
   }
 }

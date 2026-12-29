@@ -335,6 +335,9 @@ pub service Gpu {
     /// P1 wide-chunk prefill weight kernel (gemm_nvfp4_p64): NT token tiles of 8
     /// tokens through one weight read (`tokens` 1..64, NT=2 -> 16 a block).
     fn gemm_nvfp4_p64(codes: Buffer, scales: Buffer, x: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64) fails { Error }
+    /// The same with an explicit split-K pick: `ks` 0 = the launcher's auto choice
+    /// (bi_p64_pick_ks), 1 = the unsplit kernel, >1 = forced (the gate's arm).
+    fn gemm_nvfp4_p64_ks(codes: Buffer, scales: Buffer, x: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64, ks: u64) fails { Error }
     /// Eight activations through one pass of the codes: `d{j}[r] = dequant(row r) * x{j} * ts`, the
     /// prefill mirror of `gemv_nvfp4_k4m`.
     fn gemv_nvfp4_k8m(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, d4: Buffer, d5: Buffer, d6: Buffer, d7: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, x4: Buffer, x5: Buffer, x6: Buffer, x7: Buffer, rows: u64, cols: u64, ts: f32, rows_per: u64, warps: u64) fails { Error }
@@ -2120,7 +2123,29 @@ pub layer Live: Gpu needs { Sys } {
         }
         let rc = Sys.bi_gemm_nvfp4_p64(codes.handle.to_i64(), scales.handle.to_i64(),
             x.handle.to_i64(), y.handle.to_i64(), rows.to_i64(), cols.to_i64(),
-            ts.to_bits().to_i64(), tokens.to_i64())
+            ts.to_bits().to_i64(), tokens.to_i64(), 0i64)
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn gemm_nvfp4_p64_ks(codes: Buffer, scales: Buffer, x: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64, ks: u64) fails { Error } {
+        if cols % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 16u64 }
+        }
+        if tokens == 0u64 || tokens > 64u64 {
+            fail Error.SizeMismatch { expected: tokens, actual: 64u64 }
+        }
+        if rows * (cols / 2u64) > codes.bytes || rows * (cols / 16u64) > scales.bytes {
+            fail Error.SizeMismatch { expected: rows * (cols / 2u64), actual: codes.bytes }
+        }
+        if tokens * cols * 4u64 > x.bytes || tokens * rows * 4u64 > y.bytes {
+            fail Error.SizeMismatch { expected: tokens * rows * 4u64, actual: y.bytes }
+        }
+        let rc = Sys.bi_gemm_nvfp4_p64(codes.handle.to_i64(), scales.handle.to_i64(),
+            x.handle.to_i64(), y.handle.to_i64(), rows.to_i64(), cols.to_i64(),
+            ts.to_bits().to_i64(), tokens.to_i64(), ks.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }

@@ -119,3 +119,12 @@ and nothing but the fact is carried across.
   (`src/kernels/cuda/elementwise.cu:92-115`, MIT, credited in PERFORMANCE.md 9.6); the 128-thread
   target shape is our own `res_qk` / `res_qk8` twin launchers, and the fix (1024 -> 128 threads in
   `bi_res_qk64` plus the generator splice terminator) is ours.
+- **9.8 p64 split-K** — no external code copied. The technique is the split-K work item
+  (row tile, K slice) with per-slice f32 partials, a per-tile device-scope acquire-release
+  ticket, the last slice summing in slice order with `__ldcg`, and the ticket reset: basalt
+  `src/kernels/cuda/window_gemm.cuh:194-217,473-540` (MIT) and llama.cpp
+  `ggml/src/ggml-cuda/conv3d.cu:237-260,343-356` (MIT) for the two-phase slice bounds, both
+  credited in PERFORMANCE.md 9.8; the same technique is already this repository's own
+  `gemm_nvfp4_w4a16` split-K (8.80, `bi_w4_pick_ks`).  The p64 `ks`/partial/ticket arguments,
+  the slice-local ring index, the `ks == 1` unchanged epilogue, the launcher's workspace and
+  `bi_p64_pick_ks` are ours; the arithmetic is the shipped p64 kernel's.

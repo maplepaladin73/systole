@@ -7306,7 +7306,8 @@ static const char * BI_P64_SRC =
     "    const unsigned char * __restrict__ scales,\n"
     "    const unsigned short * __restrict__ x,   // [tokens][cols] f16, row-major\n"
     "    float * __restrict__ y,                   // [tokens][rows] f32, row-major\n"
-    "    int rows, int cols, float ts, int tokens) {\n"
+    "    int rows, int cols, float ts, int tokens,\n"
+    "    int ks, float * __restrict__ partial, int * __restrict__ tickets) {\n"
     "  const int tid = threadIdx.x;\n"
     "  const int warp = tid >> 5;              // 0..15\n"
     "  const int lane = tid & 31;\n"
@@ -7316,10 +7317,20 @@ static const char * BI_P64_SRC =
     "  const int wc = warp >> 3;               // 0..1: column half (32 tokens)\n"
     "  const int ct0 = wc * P64_NT * 8;        // this warp's first token column\n"
     "\n"
-    "  const int tile = blockIdx.x;            // row tile (all tokens in this block)\n"
+    "  // split-K (8.80's decode technique on this kernel): the grid is\n"
+    "  // tiles * ks blocks; blockIdx.x is tile-major so neighbouring blocks share\n"
+    "  // a row tile's codes in L2.  A slice owns the chunk range [c_lo, c_hi).\n"
+    "  const int tiles = (rows + P64_RS - 1) / P64_RS;\n"
+    "  const int tile = blockIdx.x % tiles;    // row tile (all tokens in this block)\n"
+    "  const int slice = blockIdx.x / tiles;   // K slice, 0..ks-1\n"
     "  const int first = tile * P64_RS;\n"
     "  const int groups = cols >> 4;\n"
     "  const int nchunk = (groups + 7) >> 3;   // ceil(groups / 8)\n"
+    "  const int cps = (nchunk + ks - 1) / ks; // chunks a slice\n"
+    "  const int c_lo = slice * cps;\n"
+    "  const int c_hi = (c_lo + cps < nchunk) ? c_lo + cps : nchunk;\n"
+    "  // the chunk loop runs local index lc = 0 cp_count-1 over global chunk\n"
+    "  // c = c_lo + lc; the staging offsets and the ring slot still use c.\n"
     "\n"
     "  // dynamic smem: [codes ST][scales ST][x f16 2][c_tab 256]\n"
     "  extern __shared__ __align__(16) unsigned char p64_smem[];\n"
@@ -7358,7 +7369,8 @@ static const char * BI_P64_SRC =
     "\n"
     "  #pragma unroll\n"
     "  for (int i = 0; i < P64_PF; ++i) {\n"
-    "    if (i < nchunk) p64_stage(i, i);\n"
+    "    const int c = c_lo + i;\n"
+    "    if (c < c_hi) p64_stage(c, i);\n"
     "    else p64_commit();\n"
     "  }\n"
     "\n"
@@ -7399,7 +7411,7 @@ static const char * BI_P64_SRC =
     "  // chunk 0 activation tile (the weight prologue staged only weights).\n"
     "  {\n"
     "    uint4 v0[2];\n"
-    "    p64_loadx(0, v0);\n"
+    "    p64_loadx(c_lo, v0);\n"
     "    p64_storex(0, v0);\n"
     "  }\n"
     "\n"
@@ -7416,12 +7428,13 @@ static const char * BI_P64_SRC =
     "  // 5-slot weight ring delays the stage of chunk c+PF to the end of chunk c:\n"
     "  // its slot (c+PF)%5 differs from the slot being read (c%5) and was last read\n"
     "  // three chunks ago, so no barrier is needed between the reads and the stage.\n"
-    "  auto p64_chunk = [&](int c) {\n"
-    "    const int slot = c % P64_ST;\n"
-    "    const int parity = c & 1;\n"
+    "  auto p64_chunk = [&](int lc) {\n"
+    "    const int c = c_lo + lc;                // global chunk\n"
+    "    const int slot = lc % P64_ST;           // ring slot over this slice's chunks\n"
+    "    const int parity = lc & 1;\n"
     "    p64_wait<P64_PF - 1>();\n"
     "    __syncthreads();\n"
-    "    const bool hasx = (c + 1 < nchunk);\n"
+    "    const bool hasx = (lc + 1 < (c_hi - c_lo));\n"
     "    uint4 xn[2];\n"
     "    if (hasx) p64_loadx(c + 1, xn);\n"
     "\n"
@@ -7467,11 +7480,12 @@ static const char * BI_P64_SRC =
     "    }\n"
     "    if (hasx) p64_storex(parity ^ 1, xn);\n"
     "    const int cnext = c + P64_PF;\n"
-    "    if (cnext < nchunk) p64_stage(cnext, cnext % P64_ST);\n"
+    "    if (cnext < c_hi) p64_stage(cnext, (lc + P64_PF) % P64_ST);\n"
     "    else p64_commit();\n"
     "  };\n"
     "\n"
-    "  for (int c = 0; c < nchunk; ++c) p64_chunk(c);\n"
+    "  const int ns = c_hi - c_lo;\n"
+    "  for (int lc = 0; lc < ns; ++lc) p64_chunk(lc);\n"
     "  p64_wait<0>();\n"
     "\n"
     "  // epilogue: D fragment layout for m16n8k16 exactly as 8.84:\n"
@@ -7480,17 +7494,81 @@ static const char * BI_P64_SRC =
     "  // token column = ct0 + t*8 + 2*t4 (+1) of this block's token range.\n"
     "  const int row0 = first + wm * 16 + g4;\n"
     "  const int row1 = row0 + 8;\n"
-    "  #pragma unroll\n"
-    "  for (int t = 0; t < P64_NT; ++t) {\n"
-    "    const int col0 = ct0 + t * 8 + 2 * t4;\n"
-    "    const int col1 = col0 + 1;\n"
-    "    if (row0 < rows) {\n"
-    "      if (col0 < tokens) y[(long long) col0 * rows + row0] = d[t][0] * ts;\n"
-    "      if (col1 < tokens) y[(long long) col1 * rows + row0] = d[t][1] * ts;\n"
+    "  if (ks == 1) {\n"
+    "    // shipped path (byte-for-byte the 8.86d epilogue)\n"
+    "    #pragma unroll\n"
+    "    for (int t = 0; t < P64_NT; ++t) {\n"
+    "      const int col0 = ct0 + t * 8 + 2 * t4;\n"
+    "      const int col1 = col0 + 1;\n"
+    "      if (row0 < rows) {\n"
+    "        if (col0 < tokens) y[(long long) col0 * rows + row0] = d[t][0] * ts;\n"
+    "        if (col1 < tokens) y[(long long) col1 * rows + row0] = d[t][1] * ts;\n"
+    "      }\n"
+    "      if (row1 < rows) {\n"
+    "        if (col0 < tokens) y[(long long) col0 * rows + row1] = d[t][2] * ts;\n"
+    "        if (col1 < tokens) y[(long long) col1 * rows + row1] = d[t][3] * ts;\n"
+    "      }\n"
     "    }\n"
-    "    if (row1 < rows) {\n"
-    "      if (col0 < tokens) y[(long long) col0 * rows + row1] = d[t][2] * ts;\n"
-    "      if (col1 < tokens) y[(long long) col1 * rows + row1] = d[t][3] * ts;\n"
+    "  } else {\n"
+    "    // split-K: this slice's f32 accumulators go to partial[slice][token][row];\n"
+    "    // the last slice of the tile sums slices 0..ks-1 in order (basalt\n"
+    "    // window_gemm.cuh:473-540 protocol: __syncthreads publish, threadfence,\n"
+    "    // one atomicAdd ticket, the last slice reads the partials with __ldcg and\n"
+    "    // resets the ticket for reuse).\n"
+    "    const long long ptile = (long long) tile * ks * tokens * rows;\n"
+    "    #pragma unroll\n"
+    "    for (int t = 0; t < P64_NT; ++t) {\n"
+    "      const int col0 = ct0 + t * 8 + 2 * t4;\n"
+    "      const int col1 = col0 + 1;\n"
+    "      if (row0 < rows) {\n"
+    "        if (col0 < tokens) partial[ptile + ((long long) slice * tokens + col0) * rows + row0] = d[t][0];\n"
+    "        if (col1 < tokens) partial[ptile + ((long long) slice * tokens + col1) * rows + row0] = d[t][1];\n"
+    "      }\n"
+    "      if (row1 < rows) {\n"
+    "        if (col0 < tokens) partial[ptile + ((long long) slice * tokens + col0) * rows + row1] = d[t][2];\n"
+    "        if (col1 < tokens) partial[ptile + ((long long) slice * tokens + col1) * rows + row1] = d[t][3];\n"
+    "      }\n"
+    "    }\n"
+    "    __syncthreads();\n"
+    "    __threadfence();\n"
+    "    __shared__ int p64_last;\n"
+    "    if (tid == 0) {\n"
+    "      // device-scope acquire-release ticket, as basalt's __NV_ATOMIC_ACQ_REL\n"
+    "      const int old = atomicAdd(tickets + tile, 1);\n"
+    "      p64_last = (old == ks - 1) ? 1 : 0;\n"
+    "    }\n"
+    "    __syncthreads();\n"
+    "    if (p64_last) {\n"
+    "      for (int k = 0; k < ks; ++k) {\n"
+    "        const float * bk = partial + ptile + (long long) k * tokens * rows;\n"
+    "        #pragma unroll\n"
+    "        for (int t = 0; t < P64_NT; ++t) {\n"
+    "          const int col0 = ct0 + t * 8 + 2 * t4;\n"
+    "          const int col1 = col0 + 1;\n"
+    "          if (row0 < rows) {\n"
+    "            if (col0 < tokens) d[t][0] += __ldcg(bk + (long long) col0 * rows + row0);\n"
+    "            if (col1 < tokens) d[t][1] += __ldcg(bk + (long long) col1 * rows + row0);\n"
+    "          }\n"
+    "          if (row1 < rows) {\n"
+    "            if (col0 < tokens) d[t][2] += __ldcg(bk + (long long) col0 * rows + row1);\n"
+    "            if (col1 < tokens) d[t][3] += __ldcg(bk + (long long) col1 * rows + row1);\n"
+    "          }\n"
+    "        }\n"
+    "      }\n"
+    "      if (tid == 0) tickets[tile] = 0;\n"
+    "      #pragma unroll\n"
+    "      for (int t = 0; t < P64_NT; ++t) {\n"
+    "        const int col0 = ct0 + t * 8 + 2 * t4;\n"
+    "        const int col1 = col0 + 1;\n"
+    "        if (row0 < rows) {\n"
+    "          if (col0 < tokens) y[(long long) col0 * rows + row0] = d[t][0] * ts;\n"
+    "          if (col1 < tokens) y[(long long) col1 * rows + row0] = d[t][1] * ts;\n"
+    "        }\n"
+    "        if (row1 < rows) {\n"
+    "          if (col0 < tokens) y[(long long) col0 * rows + row1] = d[t][2] * ts;\n"
+    "          if (col1 < tokens) y[(long long) col1 * rows + row1] = d[t][3] * ts;\n"
+    "        }\n"
+    "      }\n"
     "    }\n"
     "  }\n"
     "}\n"
@@ -11798,16 +11876,51 @@ static bi_size_t g_w4_tk_bytes = 0;
 
 // P1 wide-chunk prefill weight kernel (gemm_nvfp4_p64, geometry E): 128-row block x
 // CS=2 column halves = 16 warps (512 threads), all <= 64 tokens in one block, one
-// weight pass per row tile.  Buffers: codes/scales the pack's [rows][cols/2] /
-// [rows][cols/16]; x is [tokens][cols] f32 and y is [tokens][rows] f32, row-major.
+// weight pass per row tile.  Split-K (8.80's decode technique): the grid is
+// tiles * ks blocks (tile-major) and a slice owns a chunk range, the partials and
+// the ticket protocol are the p64 kernel's; the launcher picks ks to fill the
+// card (bi_p64_pick_ks) and owns the persistent partial + ticket workspace.
+// Buffers: codes/scales the pack's [rows][cols/2] / [rows][cols/16]; x is
+// [tokens][cols] f32 and y is [tokens][rows] f32, row-major.
 // x is first converted to f16 into a lazily grown scratch (bi_gemm_nvfp4_tma's
 // g_xh_ws pattern): x traffic per row-tile block halves and the kernel stages
 // f16 straight into shared.
 static void * g_p64_xh = 0;
 static bi_size_t g_p64_xh_bytes = 0;
+static void * g_p64_ws = 0;
+static bi_size_t g_p64_ws_bytes = 0;
+static void * g_p64_tk = 0;
+static bi_size_t g_p64_tk_bytes = 0;
+
+// ks over {1,2,3,4,5,6,8,10}: minimise ceil(blocks*ks / 170) * ceil(nchunk/ks)
+// (170 SMs, 1 block/SM for the 512-thread x 98-reg 92,160 B block).
+static int64_t bi_p64_pick_ks(int64_t rows, int64_t cols, int64_t want) {
+    int64_t blocks = (rows + 127) / 128;
+    int64_t nchunk = ((cols / 16) + 7) / 8;
+    if (want >= 1) {
+        if (want > nchunk) want = nchunk;
+        return want;
+    }
+    static const int64_t cand[8] = {1, 2, 3, 4, 5, 6, 8, 10};
+    int64_t best_ks = 1;
+    int64_t best_cost = ((blocks + 169) / 170) * nchunk;
+    for (int c = 1; c < 8; c++) {
+        int64_t ks = cand[c];
+        if (ks > nchunk) break;
+        int64_t cps = (nchunk + ks - 1) / ks;
+        int64_t waves = (blocks * ks + 169) / 170;
+        int64_t cost = waves * cps;
+        if (cost < best_cost) {
+            best_cost = cost;
+            best_ks = ks;
+        }
+    }
+    return best_ks;
+}
 
 int32_t bi_gemm_nvfp4_p64(int64_t codes, int64_t scales, int64_t x, int64_t y,
-                          int64_t rows, int64_t cols, int64_t ts_bits, int64_t tokens) {
+                          int64_t rows, int64_t cols, int64_t ts_bits, int64_t tokens,
+                          int64_t want) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) {
         return ready;
@@ -11834,6 +11947,41 @@ int32_t bi_gemm_nvfp4_p64(int64_t codes, int64_t scales, int64_t x, int64_t y,
     bi_fn_culaunch launch = bi_launch();
     if (launch == 0) {
         return BI_ERR_NO_NVRTC;
+    }
+    int64_t ks = bi_p64_pick_ks(rows, cols, want);
+    int64_t tiles = (rows + 127) / 128;
+    int64_t partial_addr = 0;
+    int64_t tickets_addr = 0;
+    if (ks > 1) {
+        bi_size_t pbytes = (bi_size_t) tiles * (bi_size_t) ks * (bi_size_t) tokens * (bi_size_t) rows * 4;
+        if (g_p64_ws_bytes < pbytes) {
+            if (g_p64_ws != 0) {
+                cudaFree(g_p64_ws);
+            }
+            g_p64_ws = 0;
+            g_p64_ws_bytes = 0;
+            if (cudaMalloc(&g_p64_ws, pbytes) != 0) {
+                return BI_ERR_REGISTRY_FULL;
+            }
+            g_p64_ws_bytes = pbytes;
+        }
+        bi_size_t tbytes = (bi_size_t) tiles * 4 + 16;
+        if (g_p64_tk_bytes < tbytes) {
+            if (g_p64_tk != 0) {
+                cudaFree(g_p64_tk);
+            }
+            g_p64_tk = 0;
+            g_p64_tk_bytes = 0;
+            if (cudaMalloc(&g_p64_tk, tbytes) != 0) {
+                return BI_ERR_REGISTRY_FULL;
+            }
+            g_p64_tk_bytes = tbytes;
+        }
+        if (cudaMemsetAsync(g_p64_tk, 0, (bi_size_t) tiles * 4, stream()) != 0) {
+            return BI_ERR_REGISTRY_FULL;
+        }
+        partial_addr = (int64_t) (intptr_t) g_p64_ws;
+        tickets_addr = (int64_t) (intptr_t) g_p64_tk;
     }
     // f16 activation scratch, grown lazily (a stream-ordered path: the cvt launch
     // and the gemm launch are ordered on the shim stream, capture-safe).
@@ -11865,11 +12013,15 @@ int32_t bi_gemm_nvfp4_p64(int64_t codes, int64_t scales, int64_t x, int64_t y,
     int i_rows = (int) rows;
     int i_cols = (int) cols;
     int i_tokens = (int) tokens;
+    int i_ks = (int) ks;
     float ts;
     memcpy(&ts, &ts_bits, sizeof(float));
+    // all 12 parameters in args[] and extra = 0 (8.80b: cuLaunchKernel's `extra`
+    // is a parameter buffer, NOT merged with kernelParams)
     void * args[] = {&codes_addr, &scales_addr, &xh_addr, &y_addr,
-                     &i_rows, &i_cols, &ts, &i_tokens};
-    unsigned gx = (unsigned) ((rows + 127) / 128);
+                     &i_rows, &i_cols, &ts, &i_tokens,
+                     &i_ks, &partial_addr, &tickets_addr};
+    unsigned gx = (unsigned) (tiles * ks);
     // dynamic smem 92,160 B > 48 KB: one-time opt-in (attribute 8 = MAX_DYNAMIC_SHARED)
     static int smem_ready_p64 = 0;
     if (smem_ready_p64 == 0) {
@@ -11888,7 +12040,6 @@ int32_t bi_gemm_nvfp4_p64(int64_t codes, int64_t scales, int64_t x, int64_t y,
     }
     return 0;
 }
-
 static int64_t bi_w4_pick_ks(int64_t rows, int64_t cols, int64_t want) {
     int64_t tiles = (rows + 63) / 64;
     int64_t nchunk = ((cols / 16) + 15) / 16;
