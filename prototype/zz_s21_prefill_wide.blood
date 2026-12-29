@@ -1,0 +1,177 @@
+/// The wide-chunk prefill (P3): `forward_prefill64` over 512/2048 positions in ONE call -- the
+/// a4 GEMM at any token count, and the generalized H32 attention (`kv_attn_batch_h32` with
+/// `nbatch` = rows, grid 2 x ceil(rows/4) query tiles; at 64 rows the decode is the old
+/// `>>4`/`&15`, so the serving chunk is bit-identical).
+///
+/// Parity arm 1 (unwrapped, pos0 = 0): one 512-position wide chunk against eight chunk-64 calls
+/// on identical caches, all 512 positions' logits (`head_all = true`). Same envelope as
+/// zz_s20 (worst < 10, the adjudicated f16 bound), with the argmax allowance scaled to 512 rows.
+/// Parity arm 2 (wrapped windowed ring, pos0 = 2048): a wide 512-chunk against eight chunk-64
+/// calls, last position's logits -- this exercises the wide snapshot (`kv_snap_dev64` with
+/// 512 rows) that a wrapped windowed ring needs.
+///
+/// Rate arm: one 2048-position wide chunk against thirty-two chunk-64 calls, `head_all = false`
+/// (the serving arm), median of 3. The isolated GEMM gate (zz_s19_w4a4) projected ~12,860 tok/s on
+/// the 2048-token slice; end-to-end at a 2048 span the attention and elementwise slices stay, so
+/// the gate reports the measured ratio and asserts the wide chunk is not slower.
+///
+/// Command (GPU window, BLOOD_PACK set):
+///   blood test zz_s21_prefill_wide.blood --release --show-output
+namespace glimmer
+
+priv fn s21_worst_window(a: [f32], aoff: u64, b: [f32], boff: u64, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (a[aoff + i] - b[boff + i]).abs()
+        if d > most { most = d }
+    }
+    most
+}
+
+priv fn s21_top_of(a: [f32], off: u64, n: u64) -> u64 {
+    let best: u64 = 0u64
+    let bestv: f32 = a[off]
+    for i in 1..n {
+        if a[off + i] > bestv { bestv = a[off + i]; best = i }
+    }
+    best
+}
+
+priv fn s21_median3(a: u64, b: u64, c: u64) -> u64 {
+    if a <= b && b <= c || c <= b && b <= a { return b }
+    if b <= a && a <= c || c <= a && a <= b { return a }
+    return c
+}
+
+test "s21 wide-chunk prefill (512/2048): parity vs chunk-64, wrapped-ring arm, rate" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+
+        let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
+            4242u32, 279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32]
+        let toks: Vec<u32> = Vec.with_capacity(CHUNK_WIDE)
+        for i in 0..CHUNK_WIDE { toks.push(base[i % 16u64]) }
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+
+        // ------------------------------------------------------------------ parity arm 1
+        // 512 wide (one call, head_all) vs 8 x 64 chunk-64, unwrapped, pos0 = 0, cap 4096.
+        let rw = res64_new_sized(512u64, 512u64) catch { failure => { p.close()?; fail failure } }
+        let wa0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let wa1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let wide = forward_prefill64(mut rw, mut wa0, mut wa1, dev, p, g,
+            toks[0u64..512u64], 0u64, w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail,
+            0u64, true) catch { failure => { p.close()?; fail failure } }
+        let ra0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ra1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let worst: f32 = 0.0f32
+        let agree: u64 = 0u64
+        for c in 0..8u64 {
+            let rchunk = forward_prefill64(mut r64, mut ra0, mut ra1, dev, p, g,
+                toks[c * 64u64..(c + 1u64) * 64u64], c * 64u64, w, lctx, r0.norms, r0.onorm,
+                r0.gates, false, true, mut tail, 0u64, true) catch {
+                failure => { p.close()?; fail failure } }
+            for j in 0..64u64 {
+                let roff = (c * 64u64 + j) * VOCAB_ROWS
+                let d = s21_worst_window(rchunk.view_of(), j * VOCAB_ROWS, wide.view_of(),
+                    roff, VOCAB_ROWS)
+                let tr = s21_top_of(rchunk.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+                let tb = s21_top_of(wide.view_of(), roff, VOCAB_ROWS)
+                if d > worst { worst = d }
+                if tr == tb { agree = agree + 1u64 }
+            }
+        }
+        std.sys.Stdio.write_out("  parity unwrapped 512 vs 8x64: worst ${worst}, argmax ${agree}/512 equal\n") catch { _ => () }
+        assert agree >= 500u64
+        assert worst < 10.0f32
+
+        // ------------------------------------------------------------------ parity arm 2
+        // Wrapped windowed ring: pos0 = 2048 = KV_RING, so the windowed layers wrap mid-chunk and
+        // take the wide snapshot; global layers cap 8192 stay unwrapped. Last position's logits.
+        let rw2 = res64_new_sized(512u64, CHUNK64) catch { failure => { p.close()?; fail failure } }
+        let wb0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let wb1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let wlast = forward_prefill64(mut rw2, mut wb0, mut wb1, dev, p, g,
+            toks[0u64..512u64], 2048u64, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail,
+            0u64, true) catch { failure => { p.close()?; fail failure } }
+        let rc0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let rc1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let rlast: Vec<f32> = Vec.with_capacity(0u64)
+        for c in 0..8u64 {
+            rlast = forward_prefill64(mut r64, mut rc0, mut rc1, dev, p, g,
+                toks[c * 64u64..(c + 1u64) * 64u64], 2048u64 + c * 64u64, w, lctx, r0.norms,
+                r0.onorm, r0.gates, false, false, mut tail, 0u64, true) catch {
+                failure => { p.close()?; fail failure } }
+        }
+        let woff = 511u64 * VOCAB_ROWS
+        let d2 = s21_worst_window(wlast.view_of(), woff, rlast.view_of(), woff, VOCAB_ROWS)
+        let t2w = s21_top_of(wlast.view_of(), woff, VOCAB_ROWS)
+        let t2r = s21_top_of(rlast.view_of(), woff, VOCAB_ROWS)
+        std.sys.Stdio.write_out("  parity wrapped 512 vs 8x64 (pos0 2048): worst ${d2}, argmax equal ${t2w == t2r}\n") catch { _ => () }
+        assert d2 < 10.0f32
+        assert t2w == t2r
+
+        // ------------------------------------------------------------------ rate arm
+        // One 2048-wide chunk vs 32 x 64 chunks, head_all = false, cap 4096, median of 3.
+        let rbig = res64_new_sized(CHUNK_WIDE, CHUNK64) catch { failure => { p.close()?; fail failure } }
+        let wr: [u64; 3] = [0u64, 0u64, 0u64]
+        let cr: [u64; 3] = [0u64, 0u64, 0u64]
+        for k in 0..3u64 {
+            let x0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+            let x1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+            let y0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+            let y1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+            if k == 0u64 {
+                // warm both arms once (the first kernel launch in a process is the JIT artifact)
+                let _ = forward_prefill64(mut rbig, mut x0, mut x1, dev, p, g, toks[0u64..64u64],
+                    0u64, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, 0u64, true) catch {
+                    failure => { p.close()?; fail failure } }
+                let _ = forward_prefill64(mut r64, mut y0, mut y1, dev, p, g, toks[0u64..64u64],
+                    0u64, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, 0u64, true) catch {
+                    failure => { p.close()?; fail failure } }
+                cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+            }
+            let phases: Vec<f32> = Vec.with_capacity(0u64)
+            let t0 = std.sys.Clock.now()
+            let _ = forward_prefill64(mut rbig, mut x0, mut x1, dev, p, g, toks.view_of(), 0u64, w,
+                lctx, r0.norms, r0.onorm, r0.gates, k == 0u64, false, mut phases, 0u64, true) catch {
+                failure => { p.close()?; fail failure } }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+            wr[k] = std.sys.Clock.now() - t0
+            if k == 0u64 {
+                for i in 0..phases.len() {
+                    std.sys.Stdio.write_out("  wide 2048 phase ${i}: ${phases[i]} ms\n") catch { _ => () }
+                }
+            }
+            let t1 = std.sys.Clock.now()
+            for c in 0..32u64 {
+                let _ = forward_prefill64(mut r64, mut y0, mut y1, dev, p, g,
+                    toks[c * 64u64..(c + 1u64) * 64u64], c * 64u64, w, lctx, r0.norms, r0.onorm,
+                    r0.gates, false, false, mut tail, 0u64, true) catch {
+                    failure => { p.close()?; fail failure } }
+            }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+            cr[k] = std.sys.Clock.now() - t1
+        }
+        let wmed = s21_median3(wr[0u64], wr[1u64], wr[2u64])
+        let cmed = s21_median3(cr[0u64], cr[1u64], cr[2u64])
+        let wms = wmed.to_f32() / 1.0e6f32
+        let cms = cmed.to_f32() / 1.0e6f32
+        std.sys.Stdio.write_out("  rate 2048: wide median ${wms} ms (${2048000.0f32 / wms} tok/s), 32x64 median ${cms} ms (${2048000.0f32 / cms} tok/s), ratio ${(cmed.to_f32() / wmed.to_f32())}\n") catch { _ => () }
+        p.close()?
+        // the wide chunk must not be slower than the loop it replaces; the measured ratio is
+        // recorded in PERFORMANCE.md 9.5
+        assert wmed <= cmed
+    }
+}

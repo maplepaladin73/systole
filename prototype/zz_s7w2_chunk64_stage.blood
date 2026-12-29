@@ -48,7 +48,7 @@ priv fn w64s_layer(
     r0: Res,
 ) -> f32
     needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math }
-    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError } {
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let rows = toks.len()
     let zero = cuda.Buffer { handle: 0u64, bytes: 0u64 }
     let refs: Vec<f32> = Vec.with_capacity(rows * EMBED)
