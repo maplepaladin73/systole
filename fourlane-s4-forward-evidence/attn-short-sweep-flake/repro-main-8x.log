@@ -1,0 +1,180 @@
+=== run 1 12:54:59
+  pass cases=1
+ATTN_SHORT_GLOBAL npos=64 groups=170 policy=auto median_ns=25378 min_ns=25138 max_abs_diff=6.556511e-7 mean_abs_diff=1.7831917e-7 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=static median_ns=10700 min_ns=10581 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=table median_ns=10700 min_ns=10610 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=170 policy=auto median_ns=30628 min_ns=30388 max_abs_diff=1.9073486e-6 mean_abs_diff=3.927853e-7 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=16 policy=static median_ns=17634 min_ns=17523 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=32 policy=table median_ns=15018 min_ns=14979 max_abs_diff=4.172325e-7 mean_abs_diff=1.4028046e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=170 policy=auto median_ns=33293 min_ns=33013 max_abs_diff=2.0861626e-6 mean_abs_diff=4.906906e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=16 policy=static median_ns=32512 min_ns=32311 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=64 policy=table median_ns=20179 min_ns=20138 max_abs_diff=6.556511e-7 mean_abs_diff=2.7753413e-7 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=64 policy=auto median_ns=17082 min_ns=17062 max_abs_diff=1.7881393e-7 mean_abs_diff=1.14087015e-8 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=1 policy=static median_ns=27112 min_ns=27022 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=16 policy=table median_ns=11592 min_ns=11582 max_abs_diff=6.556511e-7 mean_abs_diff=1.8646824e-7 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=64 policy=auto median_ns=19417 min_ns=19347 max_abs_diff=4.1127205e-6 mean_abs_diff=1.4111283e-6 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=1 policy=static median_ns=231129 min_ns=230849 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=32 policy=table median_ns=18595 min_ns=18526 max_abs_diff=4.4107437e-6 mean_abs_diff=1.5435508e-6 calls=5
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== run 2 12:55:00
+  pass cases=1
+ATTN_SHORT_GLOBAL npos=64 groups=170 policy=auto median_ns=25328 min_ns=25227 max_abs_diff=6.556511e-7 mean_abs_diff=1.7831917e-7 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=static median_ns=10741 min_ns=10670 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=table median_ns=10701 min_ns=10640 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=170 policy=auto median_ns=30568 min_ns=30407 max_abs_diff=1.9073486e-6 mean_abs_diff=3.927853e-7 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=16 policy=static median_ns=17644 min_ns=17593 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=32 policy=table median_ns=15078 min_ns=14958 max_abs_diff=4.172325e-7 mean_abs_diff=1.4028046e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=170 policy=auto median_ns=33233 min_ns=33053 max_abs_diff=2.0861626e-6 mean_abs_diff=4.906906e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=16 policy=static median_ns=32361 min_ns=32321 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=64 policy=table median_ns=20168 min_ns=20138 max_abs_diff=6.556511e-7 mean_abs_diff=2.7753413e-7 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=64 policy=auto median_ns=17193 min_ns=17163 max_abs_diff=1.7881393e-7 mean_abs_diff=1.14087015e-8 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=1 policy=static median_ns=27082 min_ns=26981 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=16 policy=table median_ns=11692 min_ns=11592 max_abs_diff=6.556511e-7 mean_abs_diff=1.8646824e-7 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=64 policy=auto median_ns=19437 min_ns=19397 max_abs_diff=4.1127205e-6 mean_abs_diff=1.4111283e-6 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=1 policy=static median_ns=231159 min_ns=230888 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=32 policy=table median_ns=18515 min_ns=18445 max_abs_diff=4.4107437e-6 mean_abs_diff=1.5435508e-6 calls=5
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== run 3 12:55:01
+  pass cases=1
+ATTN_SHORT_GLOBAL npos=64 groups=170 policy=auto median_ns=25258 min_ns=25158 max_abs_diff=6.556511e-7 mean_abs_diff=1.7831917e-7 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=static median_ns=10701 min_ns=10610 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=table median_ns=10660 min_ns=10630 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=170 policy=auto median_ns=30498 min_ns=30377 max_abs_diff=1.9073486e-6 mean_abs_diff=3.927853e-7 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=16 policy=static median_ns=17764 min_ns=17573 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=32 policy=table median_ns=15068 min_ns=15038 max_abs_diff=4.172325e-7 mean_abs_diff=1.4028046e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=170 policy=auto median_ns=33273 min_ns=33122 max_abs_diff=2.0861626e-6 mean_abs_diff=4.906906e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=16 policy=static median_ns=32541 min_ns=32141 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=64 policy=table median_ns=20148 min_ns=20088 max_abs_diff=6.556511e-7 mean_abs_diff=2.7753413e-7 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=64 policy=auto median_ns=17073 min_ns=17042 max_abs_diff=1.7881393e-7 mean_abs_diff=1.14087015e-8 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=1 policy=static median_ns=27122 min_ns=27002 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=16 policy=table median_ns=11642 min_ns=11542 max_abs_diff=6.556511e-7 mean_abs_diff=1.8646824e-7 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=64 policy=auto median_ns=19487 min_ns=19397 max_abs_diff=4.1127205e-6 mean_abs_diff=1.4111283e-6 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=1 policy=static median_ns=231219 min_ns=231120 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=32 policy=table median_ns=18525 min_ns=18455 max_abs_diff=4.4107437e-6 mean_abs_diff=1.5435508e-6 calls=5
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== run 4 12:55:02
+  fail cases=1: ATTN_SHORT_GLOBAL npos=64 groups=170 policy=auto median_ns=25228 min_ns=25068 max_abs_diff=6.556511e-7 mean_abs_diff=1.7831917e-7 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=static median_ns=10680 min_ns=10640 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=table median_ns=10710 min_ns=10640 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=170 policy=auto median_ns=30488 min_ns=30358 max_abs_diff=1.9073486e-6 mean_abs_diff=3.927853e-7 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=16 policy=static median_ns=17564 min_ns=17463 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=32 policy=table median_ns=15149 min_ns=14998 max_abs_diff=4.172325e-7 mean_abs_diff=1.4028046e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=170 policy=auto median_ns=33323 min_ns=33173 max_abs_diff=2.0861626e-6 mean_abs_diff=4.906906e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=16 policy=static median_ns=32511 min_ns=32272 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=64 policy=table median_ns=20178 min_ns=20088 max_abs_diff=6.556511e-7 mean_abs_diff=2.7753413e-7 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=64 policy=auto median_ns=17123 min_ns=17022 max_abs_diff=1.7881393e-7 mean_abs_diff=1.14087015e-8 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=1 policy=static median_ns=27082 min_ns=27001 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=16 policy=table median_ns=11623 min_ns=11542 max_abs_diff=6.556511e-7 mean_abs_diff=1.8646824e-7 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=64 policy=auto median_ns=19377 min_ns=19366 max_abs_diff=4.1127205e-6 mean_abs_diff=1.4111283e-6 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=1 policy=static median_ns=231049 min_ns=231019 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=32 policy=table median_ns=18485 min_ns=18425 max_abs_diff=4.4107437e-6 mean_abs_diff=1.5435508e-6 calls=5
+blood failure: assert failed in blood_inference:glimmer.s2 short-context attention policy sweep#cd74edb0e934 (zz_s2_short_sweep.blood:224)
+10710 > 10680
+ATTN_SHORT_GLOBAL npos=64 groups=170 policy=auto median_ns=25228 min_ns=25068 max_abs_diff=6.556511e-7 mean_abs_diff=1.7831917e-7 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=static median_ns=10680 min_ns=10640 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=table median_ns=10710 min_ns=10640 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=170 policy=auto median_ns=30488 min_ns=30358 max_abs_diff=1.9073486e-6 mean_abs_diff=3.927853e-7 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=16 policy=static median_ns=17564 min_ns=17463 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=32 policy=table median_ns=15149 min_ns=14998 max_abs_diff=4.172325e-7 mean_abs_diff=1.4028046e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=170 policy=auto median_ns=33323 min_ns=33173 max_abs_diff=2.0861626e-6 mean_abs_diff=4.906906e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=16 policy=static median_ns=32511 min_ns=32272 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=64 policy=table median_ns=20178 min_ns=20088 max_abs_diff=6.556511e-7 mean_abs_diff=2.7753413e-7 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=64 policy=auto median_ns=17123 min_ns=17022 max_abs_diff=1.7881393e-7 mean_abs_diff=1.14087015e-8 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=1 policy=static median_ns=27082 min_ns=27001 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=16 policy=table median_ns=11623 min_ns=11542 max_abs_diff=6.556511e-7 mean_abs_diff=1.8646824e-7 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=64 policy=auto median_ns=19377 min_ns=19366 max_abs_diff=4.1127205e-6 mean_abs_diff=1.4111283e-6 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=1 policy=static median_ns=231049 min_ns=231019 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=32 policy=table median_ns=18485 min_ns=18425 max_abs_diff=4.4107437e-6 mean_abs_diff=1.5435508e-6 calls=5
+blood failure: assert failed in blood_inference:glimmer.s2 short-context attention policy sweep#cd74edb0e934 (zz_s2_short_sweep.blood:224)
+10710 > 10680
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+=== run 5 12:55:03
+  pass cases=1
+ATTN_SHORT_GLOBAL npos=64 groups=170 policy=auto median_ns=25268 min_ns=25118 max_abs_diff=6.556511e-7 mean_abs_diff=1.7831917e-7 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=static median_ns=10861 min_ns=10771 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=table median_ns=10810 min_ns=10640 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=170 policy=auto median_ns=30558 min_ns=30438 max_abs_diff=1.9073486e-6 mean_abs_diff=3.927853e-7 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=16 policy=static median_ns=17594 min_ns=17584 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=32 policy=table median_ns=15229 min_ns=15119 max_abs_diff=4.172325e-7 mean_abs_diff=1.4028046e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=170 policy=auto median_ns=33323 min_ns=33223 max_abs_diff=2.0861626e-6 mean_abs_diff=4.906906e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=16 policy=static median_ns=32521 min_ns=32231 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=64 policy=table median_ns=20128 min_ns=20079 max_abs_diff=6.556511e-7 mean_abs_diff=2.7753413e-7 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=64 policy=auto median_ns=17103 min_ns=17012 max_abs_diff=1.7881393e-7 mean_abs_diff=1.14087015e-8 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=1 policy=static median_ns=27152 min_ns=27092 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=16 policy=table median_ns=11692 min_ns=11642 max_abs_diff=6.556511e-7 mean_abs_diff=1.8646824e-7 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=64 policy=auto median_ns=19437 min_ns=19407 max_abs_diff=4.1127205e-6 mean_abs_diff=1.4111283e-6 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=1 policy=static median_ns=231209 min_ns=230968 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=32 policy=table median_ns=18545 min_ns=18476 max_abs_diff=4.4107437e-6 mean_abs_diff=1.5435508e-6 calls=5
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== run 6 12:55:04
+  pass cases=1
+ATTN_SHORT_GLOBAL npos=64 groups=170 policy=auto median_ns=25188 min_ns=25148 max_abs_diff=6.556511e-7 mean_abs_diff=1.7831917e-7 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=static median_ns=10731 min_ns=10601 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=table median_ns=10730 min_ns=10610 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=170 policy=auto median_ns=30859 min_ns=30498 max_abs_diff=1.9073486e-6 mean_abs_diff=3.927853e-7 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=16 policy=static median_ns=17624 min_ns=17533 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=32 policy=table median_ns=15088 min_ns=14998 max_abs_diff=4.172325e-7 mean_abs_diff=1.4028046e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=170 policy=auto median_ns=33313 min_ns=33023 max_abs_diff=2.0861626e-6 mean_abs_diff=4.906906e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=16 policy=static median_ns=32341 min_ns=32221 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=64 policy=table median_ns=20218 min_ns=20048 max_abs_diff=6.556511e-7 mean_abs_diff=2.7753413e-7 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=64 policy=auto median_ns=17123 min_ns=17053 max_abs_diff=1.7881393e-7 mean_abs_diff=1.14087015e-8 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=1 policy=static median_ns=27052 min_ns=26941 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=16 policy=table median_ns=11612 min_ns=11612 max_abs_diff=6.556511e-7 mean_abs_diff=1.8646824e-7 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=64 policy=auto median_ns=19417 min_ns=19377 max_abs_diff=4.1127205e-6 mean_abs_diff=1.4111283e-6 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=1 policy=static median_ns=231119 min_ns=230959 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=32 policy=table median_ns=18545 min_ns=18495 max_abs_diff=4.4107437e-6 mean_abs_diff=1.5435508e-6 calls=5
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== run 7 12:55:05
+  fail cases=1: ATTN_SHORT_GLOBAL npos=64 groups=170 policy=auto median_ns=25208 min_ns=25087 max_abs_diff=6.556511e-7 mean_abs_diff=1.7831917e-7 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=static median_ns=10700 min_ns=10640 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=table median_ns=10721 min_ns=10690 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=170 policy=auto median_ns=30518 min_ns=30488 max_abs_diff=1.9073486e-6 mean_abs_diff=3.927853e-7 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=16 policy=static median_ns=17643 min_ns=17503 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=32 policy=table median_ns=15188 min_ns=14988 max_abs_diff=4.172325e-7 mean_abs_diff=1.4028046e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=170 policy=auto median_ns=33303 min_ns=33233 max_abs_diff=2.0861626e-6 mean_abs_diff=4.906906e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=16 policy=static median_ns=32432 min_ns=32201 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=64 policy=table median_ns=20169 min_ns=20148 max_abs_diff=6.556511e-7 mean_abs_diff=2.7753413e-7 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=64 policy=auto median_ns=17093 min_ns=17022 max_abs_diff=1.7881393e-7 mean_abs_diff=1.14087015e-8 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=1 policy=static median_ns=27041 min_ns=27021 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=16 policy=table median_ns=11622 min_ns=11592 max_abs_diff=6.556511e-7 mean_abs_diff=1.8646824e-7 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=64 policy=auto median_ns=19397 min_ns=19367 max_abs_diff=4.1127205e-6 mean_abs_diff=1.4111283e-6 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=1 policy=static median_ns=231219 min_ns=230998 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=32 policy=table median_ns=18585 min_ns=18485 max_abs_diff=4.4107437e-6 mean_abs_diff=1.5435508e-6 calls=5
+blood failure: assert failed in blood_inference:glimmer.s2 short-context attention policy sweep#cd74edb0e934 (zz_s2_short_sweep.blood:224)
+10721 > 10700
+ATTN_SHORT_GLOBAL npos=64 groups=170 policy=auto median_ns=25208 min_ns=25087 max_abs_diff=6.556511e-7 mean_abs_diff=1.7831917e-7 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=static median_ns=10700 min_ns=10640 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=table median_ns=10721 min_ns=10690 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=170 policy=auto median_ns=30518 min_ns=30488 max_abs_diff=1.9073486e-6 mean_abs_diff=3.927853e-7 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=16 policy=static median_ns=17643 min_ns=17503 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=32 policy=table median_ns=15188 min_ns=14988 max_abs_diff=4.172325e-7 mean_abs_diff=1.4028046e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=170 policy=auto median_ns=33303 min_ns=33233 max_abs_diff=2.0861626e-6 mean_abs_diff=4.906906e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=16 policy=static median_ns=32432 min_ns=32201 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=64 policy=table median_ns=20169 min_ns=20148 max_abs_diff=6.556511e-7 mean_abs_diff=2.7753413e-7 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=64 policy=auto median_ns=17093 min_ns=17022 max_abs_diff=1.7881393e-7 mean_abs_diff=1.14087015e-8 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=1 policy=static median_ns=27041 min_ns=27021 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=16 policy=table median_ns=11622 min_ns=11592 max_abs_diff=6.556511e-7 mean_abs_diff=1.8646824e-7 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=64 policy=auto median_ns=19397 min_ns=19367 max_abs_diff=4.1127205e-6 mean_abs_diff=1.4111283e-6 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=1 policy=static median_ns=231219 min_ns=230998 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=32 policy=table median_ns=18585 min_ns=18485 max_abs_diff=4.4107437e-6 mean_abs_diff=1.5435508e-6 calls=5
+blood failure: assert failed in blood_inference:glimmer.s2 short-context attention policy sweep#cd74edb0e934 (zz_s2_short_sweep.blood:224)
+10721 > 10700
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+=== run 8 12:55:06
+  pass cases=1
+ATTN_SHORT_GLOBAL npos=64 groups=170 policy=auto median_ns=25237 min_ns=24106 max_abs_diff=6.556511e-7 mean_abs_diff=1.7831917e-7 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=static median_ns=10740 min_ns=10580 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=64 groups=16 policy=table median_ns=10710 min_ns=10590 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=170 policy=auto median_ns=30568 min_ns=30427 max_abs_diff=1.9073486e-6 mean_abs_diff=3.927853e-7 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=16 policy=static median_ns=17704 min_ns=17533 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=700 groups=32 policy=table median_ns=14998 min_ns=14908 max_abs_diff=4.172325e-7 mean_abs_diff=1.4028046e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=170 policy=auto median_ns=33244 min_ns=33062 max_abs_diff=2.0861626e-6 mean_abs_diff=4.906906e-7 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=16 policy=static median_ns=32371 min_ns=32191 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_GLOBAL npos=2048 groups=64 policy=table median_ns=20148 min_ns=19998 max_abs_diff=6.556511e-7 mean_abs_diff=2.7753413e-7 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=64 policy=auto median_ns=17192 min_ns=17072 max_abs_diff=1.7881393e-7 mean_abs_diff=1.14087015e-8 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=1 policy=static median_ns=27032 min_ns=26981 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=64 groups=16 policy=table median_ns=11602 min_ns=11562 max_abs_diff=6.556511e-7 mean_abs_diff=1.8646824e-7 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=64 policy=auto median_ns=19447 min_ns=19407 max_abs_diff=4.1127205e-6 mean_abs_diff=1.4111283e-6 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=1 policy=static median_ns=231109 min_ns=230878 max_abs_diff=0.0 mean_abs_diff=0.0 calls=5
+ATTN_SHORT_WINDOW npos=700 groups=32 policy=table median_ns=18515 min_ns=18495 max_abs_diff=4.4107437e-6 mean_abs_diff=1.5435508e-6 calls=5
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
