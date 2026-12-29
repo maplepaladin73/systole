@@ -1,0 +1,134 @@
+/// The chunk-64 prefill through the W4A4 weight path (P3 wire): `forward_prefill64` with
+/// `a4 = true` quantizes each projection's activations (`a4_quantize_rows`) and runs the
+/// block-scaled FP4 GEMM (`gemm_nvfp4_a4`) instead of `gemm_nvfp4_p64`.
+///
+/// Parity: the a4 arm against the p64 arm on the same 64 tokens, all 64 positions' logits.
+/// The quantizer's reconstruction bound is 0.18*amax per 16-group and each GEMM's measured
+/// worst was 1.6e-4, so over 52 layers the logit drift stays inside the f16 envelope the
+/// chunk-64 path already carries (zz_s7w: worst < 10.0, 64/64 argmax). This gate asserts the
+/// same envelope, with the argmax allowance the f16 tail already needs (measured 62/64
+/// equal, worst 5.85; zz_s7w's shipped-vs-chunk comparison shows the same ~8 logit jump at
+/// one position). A wrong code order would show ~112% error immediately
+/// (prefill-w4a4/README.md), so the bound has teeth.
+///
+/// Rate: median of 3 chunks per arm, `head_all = false` (the serving arm). The isolated gate
+/// (zz_s19_w4a4) measured the five GEMM shapes at 1.88x p64 at 64 tokens; the weight slice is
+/// roughly 40% of the chunk, so the whole chunk should land around 0.8x. The gate asserts
+/// a4 <= 0.95 x p64 and argmax >= 62/64 with worst < 10.0.
+///
+/// Command:
+///   BLOOD_PACK=~/.basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt \
+///     blood test zz_s20_prefill64_a4.blood --release --show-output
+namespace glimmer
+
+priv fn s20_worst_window(a: [f32], aoff: u64, b: [f32], boff: u64, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (a[aoff + i] - b[boff + i]).abs()
+        if d > most { most = d }
+    }
+    most
+}
+
+priv fn s20_top_of(a: [f32], off: u64, n: u64) -> u64 {
+    let best: u64 = 0u64
+    let bestv: f32 = a[off]
+    for i in 1..n {
+        if a[off + i] > bestv { bestv = a[off + i]; best = i }
+    }
+    best
+}
+
+priv fn s20_median3(a: u64, b: u64, c: u64) -> u64 {
+    if a <= b && b <= c || c <= b && b <= a { return b }
+    if b <= a && a <= c || c <= a && a <= b { return a }
+    return c
+}
+
+test "s20 chunk-64 prefill via W4A4: parity + rate vs p64" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+
+        let toks64: Vec<u32> = Vec.with_capacity(CHUNK64)
+        let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
+            4242u32, 279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32]
+        for i in 0..CHUNK64 { toks64.push(base[i % 16u64]) }
+
+        let ra0 = kv_new_sized(1u64, 256u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ra1 = kv_new_sized(1u64, 256u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ba0 = kv_new_sized(1u64, 256u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ba1 = kv_new_sized(1u64, 256u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+
+        // Parity: p64 arm (a4 = false) and a4 arm over the same 64 positions, all logits.
+        let ref = forward_prefill64(mut r64, mut ra0, mut ra1, dev, p, g, toks64.view_of(), 0u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, 0u64, false) catch {
+            failure => { p.close()?; fail failure } }
+        let sub = forward_prefill64(mut r64, mut ba0, mut ba1, dev, p, g, toks64.view_of(), 0u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, 0u64, true) catch {
+            failure => { p.close()?; fail failure } }
+
+        let worst: f32 = 0.0f32
+        let agree: u64 = 0u64
+        for j in 0..CHUNK64 {
+            let d = s20_worst_window(ref.view_of(), j * VOCAB_ROWS, sub.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            let tr = s20_top_of(ref.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            let tb = s20_top_of(sub.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            if d > worst { worst = d }
+            if tr == tb { agree = agree + 1u64 }
+        }
+        std.sys.Stdio.write_out("  a4 vs p64 chunk-64: worst ${worst}, argmax ${agree}/64 equal\n") catch { _ => () }
+        assert agree >= 62u64
+        assert worst < 10.0f32
+
+        // Rate: median of 3 chunks per arm, head_all = false, fresh 64-cap cache pairs.
+        let c0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let c1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let d0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let d1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        // warm both arms once
+        let _ = forward_prefill64(mut r64, mut c0, mut c1, dev, p, g, toks64.view_of(), 0u64, w,
+            lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, 0u64, false) catch {
+            failure => { p.close()?; fail failure } }
+        let _ = forward_prefill64(mut r64, mut d0, mut d1, dev, p, g, toks64.view_of(), 0u64, w,
+            lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, 0u64, true) catch {
+            failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let pr: [u64; 3] = [0u64, 0u64, 0u64]
+        let ar: [u64; 3] = [0u64, 0u64, 0u64]
+        for k in 0..3u64 {
+            let t0 = std.sys.Clock.now()
+            let _ = forward_prefill64(mut r64, mut c0, mut c1, dev, p, g, toks64.view_of(), 0u64, w,
+                lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, 0u64, false) catch {
+                failure => { p.close()?; fail failure } }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+            pr[k] = std.sys.Clock.now() - t0
+            let t1 = std.sys.Clock.now()
+            let _ = forward_prefill64(mut r64, mut d0, mut d1, dev, p, g, toks64.view_of(), 0u64, w,
+                lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, 0u64, true) catch {
+                failure => { p.close()?; fail failure } }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+            ar[k] = std.sys.Clock.now() - t1
+        }
+        let pmed = s20_median3(pr[0u64], pr[1u64], pr[2u64])
+        let amed = s20_median3(ar[0u64], ar[1u64], ar[2u64])
+        let pms = pmed.to_f32() / 1.0e6f32
+        let ams = amed.to_f32() / 1.0e6f32
+        std.sys.Stdio.write_out("  rate: p64 median ${pms} ms (${64000.0f32 / pms} tok/s), a4 median ${ams} ms (${64000.0f32 / ams} tok/s), ratio ${(amed.to_f32() / pmed.to_f32())}\n") catch { _ => () }
+        p.close()?
+        assert amed * 100u64 <= pmed * 95u64
+    }
+}
