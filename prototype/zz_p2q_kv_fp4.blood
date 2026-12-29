@@ -146,8 +146,9 @@ test "p2q NVFP4 KV drift: int8 caches vs fp4 global-layer caches, 128-token pref
                 mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
             let na = p2q_argmax(a.view_of(), 0u64)
             let nb = p2q_argmax(b.view_of(), 0u64)
+            let hit: u64 = if na == nb { 1u64 } else { 0u64 }
             if na == nb { geq = geq + 1u64 }
-            std.sys.Stdio.write_out("P2Q greedy step ${j}: int8 ${na} fp4 ${nb} agree ${na == nb}\n") catch { _ => () }
+            std.sys.Stdio.write_out("P2Q greedy step ${j}: int8 ${na} fp4 ${nb} agree ${hit}\n") catch { _ => () }
             ta = na
             tb = nb
         }
