@@ -5763,6 +5763,13 @@ ks 3), one persistent `g_p64_ws` at the max -- while only a 128-row slice per ti
 36.19 / 128.54). CPU gates: `blood check`, `blood build blood_inference.main --release`,
 `gen_p64.py --apply` idempotent. Evidence: `README-p64-splitk.md` 9.8b. Frees ~746 MB for P4.
 
+Seat promotion (2026-12-29 08:02): `main-v0.1.0+9.8b` = merge `901fe58` serves :8011
+(`seat-9.8b-smoke.log`): prefill 64+1 81.8-82.8 ms, prefill 200+1 403.9 ms, decode 8 x16 428.1 ms,
+same tokens as 9.8; **process memory after the smoke 21,762 MiB vs 24,186 MiB on 9.8** (fresh 21,668
+both) -- the measured drop (-2,424 MiB) exceeds the workspace arithmetic (-746.5 MB) because of
+allocator behaviour and is only claimed as measured. Card total 25,958 MiB including the 4,196 MiB
+ComfyUI process; ~4.8 GiB headroom.
+
 
 **Defect found by CPU review before the GPU window.** In the `ks > 1` epilogue, the last slice
 summed slices `0..ks-1` **onto its live accumulator `d`** — but `d` already holds that slice's
