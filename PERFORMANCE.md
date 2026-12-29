@@ -5803,3 +5803,23 @@ split-K p64 on top of P2) serves :8011. Live smoke (`p2_smoke.py`, two runs,
 (unchanged 42.6 tok/s); first tokens identical on the three prompts and the 16-token greedy decode
 matches the 9.6 seat token for token. GPU: 21,668 MiB fresh / 24,186 MiB after the first prefill
 (split-K workspace; ComfyUI 4,196 MiB also on the card).
+
+### 9.9 P4a: the eight-lane W4A16 decode weight kernel (`gemm_nvfp4_w8a16`)
+
+The decode weight kernel now serves eight lanes through one read of the
+weights: `gemm_nvfp4_w4a16`'s `mma.m16n8k16` N=8 column tile had four live
+columns (token `g4`, `g4 < 4`) and four pad; the new `gemm_nvfp4_w8a16`
+(`fourlane-s4-forward-evidence/decode-w8a16/w8a16_kernel.cu`, spliced as
+`BI_W8A16_SRC` by `gen_w8a16.py`, launcher `bi_gemm_nvfp4_w8a16`, FFI
+`cuda.Gpu.gemm_nvfp4_w8a16`) puts tokens 0..7 in all eight columns, stages two
+tokens a warp (`sxf[2][8*256]`) and writes eight outputs from the same D
+fragment pairs. The 8-lane path previously ran two w4a16 launches.
+
+Gate `zz_s18_w8a16` (window 2026-12-29 08:55, PASS; log
+`decode-w8a16/gate_20261229.log`): parity 48 x 6656 worst 6.87e-5 (bound 0.05)
+with 8/8 lanes agreeing, forced split-K ks=3 7.82e-5 / 8/8; cold rates on the
+five layer shapes 1,092 / 1,041 / 1,256 / 1,258 / 1,179 GB/s (ffn gate claim
+>= 1.2 TB/s PASS; 1.58x the two-w4a16-launch path at the ffn gate). CPU: NVRTC
+sm_120 rc=0 (98 regs, 0 spills, 46,084 B smem), `blood check` and
+`blood build blood_inference.main --release` ok. Not yet wired into the engine
+(needs an 8-lane decode step: attention lane batching, second KV pair, serve8).

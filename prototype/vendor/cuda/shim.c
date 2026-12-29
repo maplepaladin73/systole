@@ -3954,6 +3954,7 @@ static void * g_kernel_gemm_wm = 0;
 static void * g_kernel_gemm_k4 = 0;
 static void * g_kernel_gemm_tma = 0;
 static void * g_kernel_gemm_w4a16 = 0;
+static void * g_kernel_gemm_w8a16 = 0;
 static void * g_kernel_gemm_p64 = 0;
 static void * g_kernel_p64_cvt_x = 0;
 static void * g_kernel_x_split8 = 0;
@@ -7150,6 +7151,421 @@ static const char * BI_W4A16_SRC =
     "}\n"
     "\n";
 
+// --- W8A16 eight-lane decode weight kernel (P4): w4a16's mma tile with all 8 N columns live ---
+static const char * BI_W8A16_SRC =
+    "// gemm_nvfp4_w8a16: the tensor-core W4A16 decode weight kernel for EIGHT lanes (P4).\n"
+    "//\n"
+    "// The 8-lane twin of gemm_nvfp4_w4a16 (8.77-8.82, P0). The mma m16n8k16's N=8\n"
+    "// column tile already has eight columns; the w4 kernel only fills four of them\n"
+    "// (token column g4, g4 < 4) and pads the rest. Here all eight g4 < 8 are live:\n"
+    "// token column g4 = lane's activation, and the D fragment's columns 2*t4 and\n"
+    "// 2*t4+1 (t4 = 0..3) cover tokens 0..7 -- the same d0..d3 registers, so the\n"
+    "// weight read, the in-register E2M1/E4M3 decode and the mma order are\n"
+    "// byte-for-byte the w4 kernel's arithmetic for lane g4.\n"
+    "//\n"
+    "// What changes against w4a16_kernel.cu:\n"
+    "//   * eight activation vectors x0..x7 and eight outputs y0..y7;\n"
+    "//   * each of the four warps stages two tokens' chunks into shared f16 (warp w\n"
+    "//     handles tokens w and w+4: two float4 pairs a chunk, one chunk ahead);\n"
+    "//   * the group loop reads sxf[cb][g4 * CH] with no g4 < 4 guard;\n"
+    "//   * the epilogues (ks == 1 and split-K) write all four token pairs\n"
+    "//     (2*t4, 2*t4+1) through an eight-way y select, and the split-K partial is\n"
+    "//     [slice][lane][row] with pstride = rows * 8 (host pbytes rows*32*ks).\n"
+    "//\n"
+    "// Technique credit (unchanged from w4a16): basalt src/kernels/cuda/window_gemm.cuh\n"
+    "// (cp_async/cp_commit/cp_wait/swz, MIT), cutlass examples/79a block-scaled GEMM\n"
+    "// (BSD-3), vLLM Marlin fp4 (Apache-2.0), llama.cpp mmvq.cu (MIT).\n"
+    "\n"
+    "__device__ __forceinline__ unsigned short w8_f16(float v) {\n"
+    "  unsigned short h;\n"
+    "  asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(v));\n"
+    "  return h;\n"
+    "}\n"
+    "\n"
+    "// Branchless E2M1 pair -> f16x2 (the PRMT-table technique: basalt\n"
+    "// nvfp4_grouped_mma.cuh e2m1x2_half2, vLLM Marlin fp4, llama.cpp mmvq.cu; the\n"
+    "// magnitude table is the 8 f16 high bytes {0, 38, 3C, 3E, 40, 42, 44, 46}x100).\n"
+    "// Two E2M1 codes in the low nibbles of w: result half0 = code in bits 0..3,\n"
+    "// half1 = code in bits 4..7; sign is bit 3 (half0) / bit 7 (half1).\n"
+    "__device__ __forceinline__ unsigned w8_e2m1x2_f16x2(unsigned w) {\n"
+    "  // select the two high bytes of the f16 values; the f16 low byte is always 0\n"
+    "  const unsigned hi = __byte_perm(0x3E3C3800u, 0x46444240u,\n"
+    "                                  ((w & 7u) << 4) | (((w >> 4) & 7u) << 12));\n"
+    "  // place the two high bytes in bits 8..15 of each half; sign bits at 15 / 31\n"
+    "  const unsigned out = (hi & 0xFF00FF00u);\n"
+    "  return out | ((w & 8u) << 12) | ((w & 0x80u) << 24);\n"
+    "}\n"
+    "\n"
+    "// E4M3 byte -> exact f16 bits, branchless (bit arithmetic: f16 = (s<<15) |\n"
+    "// ((e+8)<<10) | (m<<7); subnormal e=0 is a high-byte table, low byte 0).\n"
+    "__device__ __forceinline__ unsigned w8_e4m3_f16(unsigned char b) {\n"
+    "  const unsigned u = (unsigned) b;\n"
+    "  const unsigned s = (u & 0x80u) << 8;\n"
+    "  const unsigned norm = ((u & 0x7Fu) << 7) + 0x2000u;\n"
+    "  // subnormal high-byte table: 00 18 1c 1e 20 21 22 23 for m = 0..7 (low byte 0)\n"
+    "  const unsigned subhi = __byte_perm(0x1E1C1800u, 0x23222120u, u & 7u);\n"
+    "  const unsigned sub = (subhi & 0xFFu) << 8;\n"
+    "  const unsigned bits = ((u & 0x78u) != 0u) ? norm : sub;   // selp\n"
+    "  return bits | s;\n"
+    "}\n"
+    "\n"
+    "// A code byte -> two f16 values as one f16x2 (low nibble = dim 2k, high = 2k+1).\n"
+    "__device__ __forceinline__ unsigned w8_byte_f16x2(unsigned byte) {\n"
+    "  return w8_e2m1x2_f16x2(byte & 0xFFu);\n"
+    "}\n"
+    "\n"
+    "// The E4M3 scale byte -> its exact value as f16, broadcast to both halves.\n"
+    "__device__ __forceinline__ unsigned w8_sc_f16x2(unsigned char b) {\n"
+    "  const unsigned h = w8_e4m3_f16(b) & 0xFFFFu;\n"
+    "  return h | (h << 16);\n"
+    "}\n"
+    "\n"
+    "// 8.81: the same mapping as a 256-entry shared table (f16x2 broadcast, 1 KB).\n"
+    "// Initialized once per block by the 128 threads (2 entries each); the group loop\n"
+    "// then does one LDS.U32 per row instead of ~13 ALU ops per scale decode. The\n"
+    "// table is bit-identical to w8_e4m3_f16 for all 256 bytes.\n"
+    "__device__ __forceinline__ unsigned w8_sc_table_entry(unsigned b) {\n"
+    "  const unsigned h = w8_e4m3_f16((unsigned char) b) & 0xFFFFu;\n"
+    "  return h | (h << 16);\n"
+    "}\n"
+    "\n"
+    "// 8.81b: the code-byte -> f16x2 table (256 entries, 1 KB), bit-identical to\n"
+    "// w8_byte_f16x2 over all 256 byte values: replaces the PRMT + shift/mask chain\n"
+    "// in the group loop with one LDS.U32.\n"
+    "__device__ __forceinline__ unsigned w8_byte_table_entry(unsigned b) {\n"
+    "  return w8_byte_f16x2(b & 0xFFu);\n"
+    "}\n"
+    "\n"
+    "// cp.async with a bounded source: 16 bytes codes (cg) or 8 bytes scales (ca); src=0\n"
+    "// zero-fills (the PTX src-size argument), so a tail chunk needs no branch in the\n"
+    "// consumer and no extra commit accounting.\n"
+    "__device__ __forceinline__ void w8_cp16(unsigned smem, const void * gmem, bool live) {\n"
+    "  if (live) {\n"
+    "    asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\\n\" ::\"r\"(smem), \"l\"(gmem));\n"
+    "  } else {\n"
+    "    asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16, 0;\\n\" ::\"r\"(smem), \"l\"(gmem));\n"
+    "  }\n"
+    "}\n"
+    "__device__ __forceinline__ void w8_cp8(unsigned smem, const void * gmem, bool live) {\n"
+    "  if (live) {\n"
+    "    asm volatile(\"cp.async.ca.shared.global [%0], [%1], 8;\\n\" ::\"r\"(smem), \"l\"(gmem));\n"
+    "  } else {\n"
+    "    asm volatile(\"cp.async.ca.shared.global [%0], [%1], 8, 0;\\n\" ::\"r\"(smem), \"l\"(gmem));\n"
+    "  }\n"
+    "}\n"
+    "__device__ __forceinline__ void w8_commit(void) {\n"
+    "  asm volatile(\"cp.async.commit_group;\\n\" ::);\n"
+    "}\n"
+    "template <int N>\n"
+    "__device__ __forceinline__ void w8_wait(void) {\n"
+    "  asm volatile(\"cp.async.wait_group %0;\\n\" ::\"n\"(N));\n"
+    "}\n"
+    "\n"
+    "#define W8_RS 64\n"
+    "#define W8_CH 256\n"
+    "#define W8_ST 4\n"
+    "#define W8_CB (W8_CH / 2)                 // 128 B of codes a row a chunk\n"
+    "#define W8_SC (W8_CH / 16)               // 16 scale bytes a row a chunk\n"
+    "\n"
+    "// 8.80: split-K. grid.x = tiles * ks (tile fast bit: tile = blockIdx.x % tiles,\n"
+    "// slice = blockIdx.x / tiles, so the blocks running together share one row\n"
+    "// tile's codes in L2). Slice s owns chunks [s*cps, min((s+1)*cps, nchunk)),\n"
+    "// cps = ceil(nchunk / ks). ks == 1 is the shipped 8.79 path (shipped epilogue).\n"
+    "// ks > 1: the slice's f32 accumulators go to partial[slice][lane][row], one\n"
+    "// ticket a row tile (atomicAdd); the last arriving slice sums partials\n"
+    "// 0..ks-1 in slice order (the unsplit K order) x ts into the real outputs and\n"
+    "// resets the ticket. Technique credit: basalt window_gemm.cuh:473-540 (ks/cps\n"
+    "// slices, workspace partials, ticket writer, __ldcg slice-order sums, MIT);\n"
+    "// llama.cpp ggml-cuda/conv3d.cu:237-260,343-356 (two-phase split-K bounds).\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void gemm_nvfp4_w8a16(\n"
+    "    const unsigned char * __restrict__ codes,\n"
+    "    const unsigned char * __restrict__ scales,\n"
+    "    const float * __restrict__ x0, const float * __restrict__ x1,\n"
+    "    const float * __restrict__ x2, const float * __restrict__ x3,\n"
+    "    const float * __restrict__ x4, const float * __restrict__ x5,\n"
+    "    const float * __restrict__ x6, const float * __restrict__ x7,\n"
+    "    float * __restrict__ y0, float * __restrict__ y1,\n"
+    "    float * __restrict__ y2, float * __restrict__ y3,\n"
+    "    float * __restrict__ y4, float * __restrict__ y5,\n"
+    "    float * __restrict__ y6, float * __restrict__ y7,\n"
+    "    int rows, int cols, float ts, int ks, float * __restrict__ partial,\n"
+    "    int * __restrict__ tickets) {\n"
+    "  const int tid = threadIdx.x;\n"
+    "  const int warp = tid >> 5;              // 0..3: m-tile of 16 rows\n"
+    "  const int lane = tid & 31;\n"
+    "  const int g4 = lane >> 2;               // 0..7: row-in-fragment / token column\n"
+    "  const int t4 = lane & 3;                // 0..3: k-pair index\n"
+    "\n"
+    "  const int tiles = (rows + W8_RS - 1) / W8_RS;\n"
+    "  const int tile = blockIdx.x % tiles;\n"
+    "  const int slice = blockIdx.x / tiles;   // 0..ks-1\n"
+    "  const int first = tile * W8_RS;\n"
+    "  const int groups = cols >> 4;\n"
+    "  const int nchunk = (groups + 15) >> 4;\n"
+    "  // this slice's chunk range [c_lo, c_hi) of the global chunk list\n"
+    "  const int cps = (nchunk + ks - 1) / ks;\n"
+    "  const int c_lo = slice * cps;\n"
+    "  int c_hi = c_lo + cps;\n"
+    "  if (c_hi > nchunk) c_hi = nchunk;\n"
+    "  const int nloc = (c_lo < c_hi) ? (c_hi - c_lo) : 0;\n"
+    "  const long long halfcols = (long long) (cols >> 1);\n"
+    "\n"
+    "  // 16-byte aligned code rows (the swizzle groups are 8 bytes; a row may have an\n"
+    "  // odd half-length at cols % 32 != 0 -- the pack's cols are multiples of 256).\n"
+    "  __shared__ __align__(16) unsigned char scode[W8_ST][W8_RS * W8_CB];\n"
+    "  __shared__ __align__(16) unsigned char sscale[W8_ST][W8_RS * W8_SC];\n"
+    "  // 8.81: scale-byte -> f16x2 table (1 KB), bit-identical to w8_sc_f16x2.\n"
+    "  __shared__ __align__(16) unsigned s_tab[256];\n"
+    "  // 8.82: the chunk's activations as f16, converted once per block (two float4\n"
+    "  // loads a thread) -- the group loop reads two LDS.U32 per group instead of\n"
+    "  // converting its own 64 values and 32 LDG.64 a thread a chunk.\n"
+    "  __shared__ __align__(16) unsigned short sxf[2][8 * W8_CH];\n"
+    "  #pragma unroll\n"
+    "  for (int k = 0; k < 2; ++k) {\n"
+    "    const unsigned idx = (unsigned) (tid + k * 128);\n"
+    "    s_tab[idx] = w8_sc_table_entry(idx);\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "\n"
+    "  // ---- staging: 128 threads copy 8192 B codes + 1024 B scales a stage ---------\n"
+    "  // codes: p = tid + 128*i over the block's 512 16-byte pieces, piece p row p>>3,\n"
+    "  //        byte offset (p&7)*16 within the 128 B chunk; the destination is the\n"
+    "  //        same row-major linear address the consumer reads (scode[slot][r*128+off]).\n"
+    "  // scales: tid < 64 -> rows 0..63 both halves? 64 rows x 16 B = 1024 B = 128 x 8 B:\n"
+    "  //        p = tid: row p>>1, half p&1 (8 B each) -> one 8 B cp.async.ca a thread.\n"
+    "  const int s_p = tid;                     // 0..127\n"
+    "  auto w8_stage = [&](int c, int slot) {\n"
+    "    const int gc = c_lo + c;               // global chunk of this slice-local chunk\n"
+    "    const long long cb = (long long) gc * W8_CB;\n"
+    "    #pragma unroll\n"
+    "    for (int k = 0; k < 4; ++k) {\n"
+    "      const int p = s_p + k * 128;         // 0..511\n"
+    "      const int r = p >> 3;                // 0..63\n"
+    "      const int q = p & 7;                 // 0..7 16-byte piece in the 128 B row\n"
+    "      const int row = first + r;\n"
+    "      const long long off = cb + (long long) (q << 4);\n"
+    "      const bool live = (row < rows) && (off + 16 <= halfcols);\n"
+    "      const unsigned char * src = codes + (long long) (live ? row : 0) * halfcols + (live ? off : 0);\n"
+    "      const unsigned dst = (unsigned) __cvta_generic_to_shared(&scode[slot][r * W8_CB + (q << 4)]);\n"
+    "      w8_cp16(dst, src, live);\n"
+    "    }\n"
+    "    {\n"
+    "      const int r = s_p >> 1;              // 0..63\n"
+    "      const int h = s_p & 1;               // 0..1: 8-byte half\n"
+    "      const int row = first + r;\n"
+    "      const long long goff = (long long) gc * W8_SC + (long long) (h << 3);\n"
+    "      const bool live = (row < rows) && (goff + 8 <= groups);\n"
+    "      const unsigned char * src = scales + (long long) (live ? row : 0) * groups + (live ? goff : 0);\n"
+    "      const unsigned dst = (unsigned) __cvta_generic_to_shared(&sscale[slot][r * W8_SC + (h << 3)]);\n"
+    "      w8_cp8(dst, src, live);\n"
+    "    }\n"
+    "    w8_commit();\n"
+    "  };\n"
+    "\n"
+    "  // prologue: ST stages in flight (each its own commit group), as the 8.76 ring:\n"
+    "  // chunk c's group is the oldest of ST pending at the top of iteration c, so\n"
+    "  // wait_group(ST-1) leaves ST-1 newer groups in flight and retires chunk c.\n"
+    "  #pragma unroll\n"
+    "  for (int i = 0; i < W8_ST; ++i) {\n"
+    "    if (i < nloc) w8_stage(i, i);\n"
+    "    else w8_commit();                         // keep the positional group count\n"
+    "  }\n"
+    "\n"
+    "  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;\n"
+    "\n"
+    "  // ---- activation path (8.82 shape, eight lanes) ---------------------------\n"
+    "  // mma.m16n8k16, 16 rows x 16 K: lane (g4, t4) holds weight rows g4 / g4+8 at\n"
+    "  // K slots {2t4, 2t4+1} and {8+2t4, 8+2t4+1}, so its B fragment is those four\n"
+    "  // activations of token column g4 -- here all eight columns 0..7 are live (in\n"
+    "  // w4a16 columns 4..7 were padding). A CH=256 chunk = 16 groups = 256 floats\n"
+    "  // a token; the block converts all 8 x 256 to f16 into shared memory at the\n"
+    "  // chunk top. Warp w (0..3) stages tokens w and w+4: 16 values a thread, four\n"
+    "  // float4 loads (two tokens), one chunk ahead in registers (8.82b), so the\n"
+    "  // chunk-top conversion never waits on DRAM.\n"
+    "  const int tkl = tid >> 5;               // warp 0..3: stages tokens tkl and tkl+4\n"
+    "  const int xoff = (tid & 31) * 8;        // 8 values a thread a token\n"
+    "  const float * xsA = (tkl == 0) ? x0 : (tkl == 1) ? x1 : (tkl == 2) ? x2 : x3;\n"
+    "  const float * xsB = (tkl == 0) ? x4 : (tkl == 1) ? x5 : (tkl == 2) ? x6 : x7;\n"
+    "  float4 xpa, xpb, xpc, xpd;\n"
+    "  auto w8_load8 = [&](const float * xsrc, int kbase, float4 & a, float4 & b) {\n"
+    "    a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n"
+    "    b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n"
+    "    if (kbase + 7 < cols) {\n"
+    "      a = *(const float4 *) (xsrc + kbase);\n"
+    "      b = *(const float4 *) (xsrc + kbase + 4);\n"
+    "    } else {\n"
+    "      if (kbase + 0 < cols) a.x = xsrc[kbase + 0];\n"
+    "      if (kbase + 1 < cols) a.y = xsrc[kbase + 1];\n"
+    "      if (kbase + 2 < cols) a.z = xsrc[kbase + 2];\n"
+    "      if (kbase + 3 < cols) a.w = xsrc[kbase + 3];\n"
+    "      if (kbase + 4 < cols) b.x = xsrc[kbase + 4];\n"
+    "      if (kbase + 5 < cols) b.y = xsrc[kbase + 5];\n"
+    "      if (kbase + 6 < cols) b.z = xsrc[kbase + 6];\n"
+    "      if (kbase + 7 < cols) b.w = xsrc[kbase + 7];\n"
+    "    }\n"
+    "  };\n"
+    "  auto w8_prefx = [&](int cc) {\n"
+    "    const int kbase = ((c_lo + cc) << 8) + xoff;\n"
+    "    w8_load8(xsA, kbase, xpa, xpb);\n"
+    "    w8_load8(xsB, kbase, xpc, xpd);\n"
+    "  };\n"
+    "  auto w8_putx = [&](int b, int cc) {\n"
+    "    uint4 pack, pack2;\n"
+    "    pack.x = (unsigned) w8_f16(xpa.x) | (((unsigned) w8_f16(xpa.y)) << 16);\n"
+    "    pack.y = (unsigned) w8_f16(xpa.z) | (((unsigned) w8_f16(xpa.w)) << 16);\n"
+    "    pack.z = (unsigned) w8_f16(xpb.x) | (((unsigned) w8_f16(xpb.y)) << 16);\n"
+    "    pack.w = (unsigned) w8_f16(xpb.z) | (((unsigned) w8_f16(xpb.w)) << 16);\n"
+    "    *(uint4 *) &sxf[b][tkl * W8_CH + xoff] = pack;\n"
+    "    pack2.x = (unsigned) w8_f16(xpc.x) | (((unsigned) w8_f16(xpc.y)) << 16);\n"
+    "    pack2.y = (unsigned) w8_f16(xpc.z) | (((unsigned) w8_f16(xpc.w)) << 16);\n"
+    "    pack2.z = (unsigned) w8_f16(xpd.x) | (((unsigned) w8_f16(xpd.y)) << 16);\n"
+    "    pack2.w = (unsigned) w8_f16(xpd.z) | (((unsigned) w8_f16(xpd.w)) << 16);\n"
+    "    *(uint4 *) &sxf[b][(tkl + 4) * W8_CH + xoff] = pack2;\n"
+    "  };\n"
+    "\n"
+    "  // chunk c computing on (x0, x1) while chunk nc's x prefetches into (n0, n1)\n"
+    "  auto w8_chunk = [&](int c, int cb) {\n"
+    "    const int slot = c % W8_ST;\n"
+    "    // 8.76 ordering: wait for chunk c, barrier, compute it, barrier, then issue\n"
+    "    // chunk c + ST into the freed stage and commit.  The trailing barrier is\n"
+    "    // what guarantees no thread is still reading the stage being overwritten.\n"
+    "    if (c + W8_ST <= nloc) w8_wait<W8_ST - 1>();\n"
+    "    else w8_wait<0>();\n"
+    "    __syncthreads();\n"
+    "    w8_putx(cb, c);\n"
+    "    if (c + 1 < nloc) w8_prefx(c + 1);\n"
+    "    __syncthreads();\n"
+    "\n"
+    "    // per group g in this chunk (16 groups): one mma m16n8k16 over the 16-value\n"
+    "    // window.\n"
+    "    #pragma unroll\n"
+    "    for (int g = 0; g < 16; ++g) {\n"
+    "      const int gi = ((c_lo + c) << 4) + g;  // global group index\n"
+    "      if (gi >= groups) break;\n"
+    "      const int r0 = warp * 16 + g4;\n"
+    "      const int r1 = r0 + 8;\n"
+    "      // the lane's two code bytes in the group: device positions 2*t4, 2*t4+1\n"
+    "      const unsigned short pair =\n"
+    "          *(const unsigned short *) (&scode[slot][r0 * W8_CB + g * 8 + 2 * t4]);\n"
+    "      const unsigned scb = sscale[slot][r0 * W8_SC + g];\n"
+    "      const unsigned w0 = w8_byte_f16x2(pair & 0xffu);\n"
+    "      const unsigned w1 = w8_byte_f16x2(pair >> 8);\n"
+    "      const unsigned sc2 = s_tab[scb];\n"
+    "      unsigned a0, a2;\n"
+    "      asm(\"mul.f16x2 %0, %1, %2;\" : \"=r\"(a0) : \"r\"(w0), \"r\"(sc2));\n"
+    "      asm(\"mul.f16x2 %0, %1, %2;\" : \"=r\"(a2) : \"r\"(w1), \"r\"(sc2));\n"
+    "\n"
+    "      const unsigned short pair1 =\n"
+    "          *(const unsigned short *) (&scode[slot][r1 * W8_CB + g * 8 + 2 * t4]);\n"
+    "      const unsigned scb1 = sscale[slot][r1 * W8_SC + g];\n"
+    "      const unsigned u0 = w8_byte_f16x2(pair1 & 0xffu);\n"
+    "      const unsigned u1 = w8_byte_f16x2(pair1 >> 8);\n"
+    "      const unsigned sc2b = s_tab[scb1];\n"
+    "      unsigned a1, a3;\n"
+    "      asm(\"mul.f16x2 %0, %1, %2;\" : \"=r\"(a1) : \"r\"(u0), \"r\"(sc2b));\n"
+    "      asm(\"mul.f16x2 %0, %1, %2;\" : \"=r\"(a3) : \"r\"(u1), \"r\"(sc2b));\n"
+    "\n"
+    "      // activation: this lane's two f16x2 pairs of the group from shared\n"
+    "      // (token column g4; all eight columns are live here)\n"
+    "      const unsigned short * xr = &sxf[cb][g4 * W8_CH + g * 16];\n"
+    "      const unsigned b0 = *(const unsigned *) (xr + 2 * t4);\n"
+    "      const unsigned b1 = *(const unsigned *) (xr + 8 + 2 * t4);\n"
+    "      asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 \"\n"
+    "                   \"{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\"\n"
+    "                   : \"+f\"(d0), \"+f\"(d1), \"+f\"(d2), \"+f\"(d3)\n"
+    "                   : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1));\n"
+    "    }\n"
+    "    __syncthreads();\n"
+    "    const int cnext = c + W8_ST;\n"
+    "    if (cnext < nloc) w8_stage(cnext, cnext % W8_ST);\n"
+    "    else w8_commit();                         // positional group count stays ST ahead\n"
+    "  };\n"
+    "\n"
+    "  if (nloc > 0) w8_prefx(0);\n"
+    "  for (int c = 0; c < nloc; ++c) w8_chunk(c, c & 1);\n"
+    "  w8_wait<0>();\n"
+    "\n"
+    "  // epilogue: D fragment layout for m16n8k16: lane (g4, t4) holds\n"
+    "  //   d0 = D[row g4][col 2t4], d1 = D[row g4][col 2t4+1]\n"
+    "  //   d2 = D[row g4+8][col 2t4], d3 = D[row g4+8][col 2t4+1]\n"
+    "  const int row0 = first + warp * 16 + g4;\n"
+    "  const int row1 = row0 + 8;\n"
+    "  // token columns 0..7: pair tok0 = 2*t4 (t4 = 0..3); column pairs are (0,1)..(6,7)\n"
+    "  const int tok0 = 2 * t4;\n"
+    "  float * const ya8 = (tok0 == 0) ? y0 : (tok0 == 2) ? y2 : (tok0 == 4) ? y4 : y6;\n"
+    "  float * const yb8 = (tok0 == 0) ? y1 : (tok0 == 2) ? y3 : (tok0 == 4) ? y5 : y7;\n"
+    "  if (ks == 1) {\n"
+    "    // unsplit epilogue: no partials, no tickets\n"
+    "    if (row0 < rows) {\n"
+    "      ya8[row0] = d0 * ts;\n"
+    "      yb8[row0] = d1 * ts;\n"
+    "    }\n"
+    "    if (row1 < rows) {\n"
+    "      ya8[row1] = d2 * ts;\n"
+    "      yb8[row1] = d3 * ts;\n"
+    "    }\n"
+    "    return;\n"
+    "  }\n"
+    "\n"
+    "  // split-K epilogue. partial is laid out [slice][lane][row] so a slice's\n"
+    "  // eight token columns are separate contiguous runs (coalesced 4-byte stores).\n"
+    "  const long long pstride = (long long) rows * 8;\n"
+    "  {\n"
+    "    float * pa = partial + (long long) slice * pstride + (long long) tok0 * rows;\n"
+    "    float * pb = pa + rows;\n"
+    "    if (row0 < rows) {\n"
+    "      pa[row0] = d0;\n"
+    "      pb[row0] = d1;\n"
+    "    }\n"
+    "    if (row1 < rows) {\n"
+    "      pa[row1] = d2;\n"
+    "      pb[row1] = d3;\n"
+    "    }\n"
+    "  }\n"
+    "  // Publish this slice's partials, then take the tile's ticket. The last slice\n"
+    "  // to arrive sums slices 0..ks-1 in K order (each slice's accumulators are the\n"
+    "  // f32 mma accumulators, so adding them in slice order reproduces the unsplit\n"
+    "  // K order) and writes * ts into the real outputs.\n"
+    "  __shared__ int w8_last;\n"
+    "  __syncthreads();\n"
+    "  if (tid == 0) {\n"
+    "    __threadfence();                        // publish this slice's partials (device scope)\n"
+    "    w8_last = (atomicAdd(tickets + tile, 1) == ks - 1) ? 1 : 0;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  if (w8_last) {\n"
+    "    __threadfence();                        // acquire the other slices' partials\n"
+    "  }\n"
+    "  if (w8_last) {\n"
+    "    {\n"
+    "      float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;\n"
+    "      for (int s = 0; s < ks; ++s) {\n"
+    "        const float * pa = partial + (long long) s * pstride + (long long) tok0 * rows;\n"
+    "        const float * pb = pa + rows;\n"
+    "        if (row0 < rows) {\n"
+    "          acc0 += __ldcg(pa + row0);\n"
+    "          acc1 += __ldcg(pb + row0);\n"
+    "        }\n"
+    "        if (row1 < rows) {\n"
+    "          acc2 += __ldcg(pa + row1);\n"
+    "          acc3 += __ldcg(pb + row1);\n"
+    "        }\n"
+    "      }\n"
+    "      if (row0 < rows) {\n"
+    "        ya8[row0] = acc0 * ts;\n"
+    "        yb8[row0] = acc1 * ts;\n"
+    "      }\n"
+    "      if (row1 < rows) {\n"
+    "        ya8[row1] = acc2 * ts;\n"
+    "        yb8[row1] = acc3 * ts;\n"
+    "      }\n"
+    "    }\n"
+    "    if (tid == 0) tickets[tile] = 0;          // reusable workspace (after our reads)\n"
+    "  }\n"
+    "}\n"
+    "\n";
+
+
 // --- P1 wide-chunk prefill weight kernel (gemm_nvfp4_p64, geometry E) ---
 static const char * BI_P64_SRC =
     "// gemm_nvfp4_p64: the wide-chunk (64 token) tensor-core W4A16 weight kernel\n"
@@ -8676,7 +9092,7 @@ static int32_t bi_kernels_init(void) {
     // pair, which needs KVC_DIM and the other defines.
     const char * const bi_src_parts[] = {BI_KERNEL_SRC, BI_LORA_L4_SRC, BI_KV_L4_SRC,
                                          BI_KV_F_SRC, BI_KV_M_SRC, BI_KV_MP_SRC, BI_KV_M4_SRC,
-                                         BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, BI_W4A16_SRC, BI_P64_SRC, BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, BI_CHUNK64_SRC, 0};
+                                         BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, BI_W4A16_SRC, BI_W8A16_SRC, BI_P64_SRC, BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, BI_CHUNK64_SRC, 0};
     size_t src_len = 1;
     for (int i = 0; bi_src_parts[i] != 0; ++i) {
         src_len += strlen(bi_src_parts[i]);
@@ -8810,6 +9226,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_gemm_k4 = 0;
     void * fn_gemm_tma = 0;
     void * fn_gemm_w4a16 = 0;
+    void * fn_gemm_w8a16 = 0;
     void * fn_gemm_p64 = 0;
     void * fn_p64_cvt_x = 0;
     void * fn_x_split8 = 0;
@@ -8904,6 +9321,7 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_gemm_k4, mod, "gemm_nvfp4_k4") != 0
         || cu_fn(&fn_gemm_tma, mod, "gemm_nvfp4_tma") != 0
         || cu_fn(&fn_gemm_w4a16, mod, "gemm_nvfp4_w4a16") != 0
+        || cu_fn(&fn_gemm_w8a16, mod, "gemm_nvfp4_w8a16") != 0
         || cu_fn(&fn_gemm_p64, mod, "gemm_nvfp4_p64") != 0
         || cu_fn(&fn_p64_cvt_x, mod, "p64_cvt_x") != 0
         || cu_fn(&fn_x_split8, mod, "x_split8i") != 0
@@ -9004,6 +9422,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_gemm_k4 = fn_gemm_k4;
     g_kernel_gemm_tma = fn_gemm_tma;
     g_kernel_gemm_w4a16 = fn_gemm_w4a16;
+    g_kernel_gemm_w8a16 = fn_gemm_w8a16;
     g_kernel_gemm_p64 = fn_gemm_p64;
     g_kernel_p64_cvt_x = fn_p64_cvt_x;
     g_kernel_x_split8 = fn_x_split8;
@@ -12192,6 +12611,123 @@ int32_t bi_gemm_nvfp4_w4a16(int64_t d0, int64_t d1, int64_t d2, int64_t d3, int6
                      &i_ks, &partial_addr, &tickets_addr};
     unsigned blocks = (unsigned) (tiles * ks);
     int rc = launch(g_kernel_gemm_w4a16, blocks, 1, 1, 128, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// The eight-lane W4A16 decode weight kernel (P4): eight decode lanes through one
+// read of the weights. Same arithmetic and split-K protocol as bi_gemm_nvfp4_w4a16
+// (8.80) with eight x/y pointers; `want` 0 = bi_w4_pick_ks auto, >= 1 = forced ks
+// (the gate's arm; the engine passes 0). One persistent workspace, laid out
+// partial[slice][lane][row] with 8 lanes (pbytes = ks * rows * 32).
+static void * g_w8_ws = 0;
+static bi_size_t g_w8_ws_bytes = 0;
+static void * g_w8_tk = 0;
+static bi_size_t g_w8_tk_bytes = 0;
+
+int32_t bi_gemm_nvfp4_w8a16(int64_t d0, int64_t d1, int64_t d2, int64_t d3,
+                            int64_t d4, int64_t d5, int64_t d6, int64_t d7,
+                            int64_t codes, int64_t scales,
+                            int64_t x0, int64_t x1, int64_t x2, int64_t x3,
+                            int64_t x4, int64_t x5, int64_t x6, int64_t x7,
+                            int64_t rows, int64_t cols, int64_t ts_bits, int64_t want) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_codes = resolve(codes);
+    bi_slot * s_scales = resolve(scales);
+    bi_slot * s_x[8];
+    bi_slot * s_d[8];
+    int64_t xa[8] = {x0, x1, x2, x3, x4, x5, x6, x7};
+    int64_t da[8] = {d0, d1, d2, d3, d4, d5, d6, d7};
+    for (int b = 0; b < 8; b++) {
+        s_x[b] = resolve(xa[b]);
+        s_d[b] = resolve(da[b]);
+        if (s_x[b] == 0 || s_d[b] == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+    }
+    if (s_codes == 0 || s_scales == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (rows <= 0 || cols <= 0 || cols % 16 != 0 || rows > 2147483647LL || cols > 2147483647LL) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t groups = cols / 16;
+    if (s_codes->bytes < (bi_size_t) (rows * (cols / 2)) ||
+        s_scales->bytes < (bi_size_t) (rows * groups)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    for (int b = 0; b < 8; b++) {
+        if (s_x[b]->bytes < (bi_size_t) (cols * 4) || s_d[b]->bytes < (bi_size_t) (rows * 4)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int64_t tiles = (rows + 63) / 64;
+    int64_t ks = bi_w4_pick_ks(rows, cols, want);
+    int64_t partial_addr = 0;
+    int64_t tickets_addr = 0;
+    if (ks > 1) {
+        // partial[slice][lane][row]: 8 lanes x 4 B a row a slice
+        bi_size_t pbytes = (bi_size_t) ks * (bi_size_t) rows * 32;
+        if (g_w8_ws_bytes < pbytes) {
+            if (g_w8_ws != 0) {
+                cudaFree(g_w8_ws);
+            }
+            g_w8_ws = 0;
+            g_w8_ws_bytes = 0;
+            if (cudaMalloc(&g_w8_ws, pbytes) != 0) {
+                return BI_ERR_REGISTRY_FULL;
+            }
+            g_w8_ws_bytes = pbytes;
+        }
+        bi_size_t tbytes = (bi_size_t) tiles * 4 + 16;
+        if (g_w8_tk_bytes < tbytes) {
+            if (g_w8_tk != 0) {
+                cudaFree(g_w8_tk);
+            }
+            g_w8_tk = 0;
+            g_w8_tk_bytes = 0;
+            if (cudaMalloc(&g_w8_tk, tbytes) != 0) {
+                return BI_ERR_REGISTRY_FULL;
+            }
+            g_w8_tk_bytes = tbytes;
+        }
+        if (cudaMemsetAsync(g_w8_tk, 0, (bi_size_t) tiles * 4, stream()) != 0) {
+            return BI_ERR_REGISTRY_FULL;
+        }
+        partial_addr = (int64_t) (intptr_t) g_w8_ws;
+        tickets_addr = (int64_t) (intptr_t) g_w8_tk;
+    }
+    int64_t codes_addr = s_codes->address;
+    int64_t scales_addr = s_scales->address;
+    int64_t xaddr[8];
+    int64_t yaddr[8];
+    for (int b = 0; b < 8; b++) {
+        xaddr[b] = s_x[b]->address;
+        yaddr[b] = s_d[b]->address;
+    }
+    int i_rows = (int) rows;
+    int i_cols = (int) cols;
+    int i_ks = (int) ks;
+    float ts;
+    memcpy(&ts, &ts_bits, sizeof(float));
+    void * args[] = {&codes_addr, &scales_addr,
+                     &xaddr[0], &xaddr[1], &xaddr[2], &xaddr[3],
+                     &xaddr[4], &xaddr[5], &xaddr[6], &xaddr[7],
+                     &yaddr[0], &yaddr[1], &yaddr[2], &yaddr[3],
+                     &yaddr[4], &yaddr[5], &yaddr[6], &yaddr[7],
+                     &i_rows, &i_cols, &ts,
+                     &i_ks, &partial_addr, &tickets_addr};
+    unsigned blocks = (unsigned) (tiles * ks);
+    int rc = launch(g_kernel_gemm_w8a16, blocks, 1, 1, 128, 1, 1, 0, (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }
