@@ -5301,3 +5301,25 @@ warnings, glimmer_math 7/7, glimmer_http 9/9, glimmer_sample 4/4, glimmer_serve4
 pack_engine 1/1, zz_s7b_tokens 4/4.
 **GPU gates pending a free window** (port 8011 serving, ~25.7 GB held): `zz_s7v2_attn_parity`
 (both arms), `zz_s7v_attn_h32` (rate + parity); `GPU REQUESTED` in STATUS.md.
+
+### 9.2 Parity-envelope probes: what f16 arithmetic predicts vs the measured chunk-64 stage table (CPU-only)
+
+The measured 9.1b drift (layer 0 windowed, `zz_dbg64c`: q 5.2e-4, kv 1.4e-3, attn 9.6e-3, o 1.5e-2,
+resid 2.75e-2; `zz_s7w` worst 0.857) was compared with a CPU emulation of the same arithmetic on
+real pack weights (`fourlane-s4-forward-evidence/chunk64-parity-envelope/`, issue #38):
+
+| probe | result |
+|---|---|
+| `probe_rounding.py --quick` (p64 f16 x, f16 weight, f32 acc vs serial f32) | qg worst 3.9e-4, attn_output 4.0e-4, ffn_gate 4.1e-4, ffn_down 4.6e-3 |
+| `probe_layer0_chain.py` (full layer-0 chain, token 954) | qg 4.8e-4, attn 2.8e-4, o 3.9e-4, resid after attn 3.0e-3, gu 8.7e-4, uu 7.6e-4, s 2.7e-3, mlp 1.85e-3, resid 3.35e-3 |
+| `probe_three_chains.py` S / P / T | T (8-position split-f16 x) - S = 1e-5 class; P - S = 5e-4 class at qg, 2.1e-3 at mlp; 5-15x smaller than the measured table |
+| `probe_kv_crossing.py` (int8 cell boundary crossings from the p64 q/k/v drift) | 0 / 512 cells crossed; attention through the int8 cell 3.1e-4 vs measured 9.6e-3 |
+| `probe_group_split.py` (fold order for 2..64 groups on one row) | 7.2e-7 worst |
+
+Conclusion: f16 input rounding alone is 5-15x smaller than the 9.1b stage table, so that table
+carried the other precision/geometry terms; the KV int8 quantiser and the group fold order are
+not the cause. The post-rebase stage gate `zz_s7w2_chunk64_stage` (v5 attention + mask, layer 0
+0.0075 / layer 3 0.0397 residual over 64 rows) sits at the f16 prediction, while the full
+68-layer logit drift on the rebased tree moved to worst 7.86 at positions 55-57 (64/64 argmax,
+4/4 decode argmax) — an unexplained outlier against the pre-rebase 0.857 (v3 attention). The
+probes are evidence only; no engine path changed in this commit.
