@@ -1,0 +1,23 @@
+$ blood test rc=0
+glimmer.p2a NVFP4 writers write the spec's cells and scales byte for byte (depth 0, Direct) release
+  pass cases=1
+  P2A bad words: write=0 dev=0 b8=0 b64=0 l4=0 tab=0
+()
+
+glimmer.p2b every attention reader agrees with the scalar path on NVFP4 cells (depth 0, Direct) release
+  pass cases=1
+  P2B rel worst: l4=0.0 l4_pos=0.0 m4=0.00048685062 m4_pos=0.00048685062 m8=0.0006060831 h32=0.02422881
+()
+
+systole: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.p2c NVFP4 rate: four-lane m4 decode and 64-row H32 prefill at 262144 (depth 0, Direct) release
+  pass cases=1
+  P2C KV bytes, four lanes, layer 3 only: int8=553648128 fp4=301989888 saved=251658240
+  P2_M4 int8 ms=0.569378
+  P2_M4 fp4 ms=0.580069
+  P2_H32 int8 ms=1.528593
+  P2_H32 fp4 ms=1.620808
+()
+
+ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0

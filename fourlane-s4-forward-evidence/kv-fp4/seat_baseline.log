@@ -1,0 +1,6 @@
+== health: {"ok":true,"engine":"blood","loop":"on","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":0.0}
+== prefill64+1: status=200 wall=0.100s ms=99.49529 tok_per_s=0.0 usage={'prompt_tokens': 64, 'completion_tokens': 1, 'total_tokens': 65} finish=length first=[198]
+== prefill64+1-again: status=200 wall=0.099s ms=99.0033 tok_per_s=0.0 usage={'prompt_tokens': 64, 'completion_tokens': 1, 'total_tokens': 65} finish=length first=[198]
+== prefill200+1: status=200 wall=0.456s ms=455.444433 tok_per_s=39.84536492018854 usage={'prompt_tokens': 200, 'completion_tokens': 1, 'total_tokens': 201} finish=length first=[272]
+== decode_from8+16: status=200 wall=0.427s ms=426.434556 tok_per_s=42.790892163999175 usage={'prompt_tokens': 8, 'completion_tokens': 16, 'total_tokens': 24} finish=length first=[8446, 290, 10855, 4311, 335, 1342, 854,
+== health after: {"ok":true,"engine":"blood","loop":"on","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":22.066587}
