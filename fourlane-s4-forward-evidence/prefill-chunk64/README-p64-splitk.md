@@ -114,3 +114,12 @@ build blood_inference.main --release`, then promote.
   split-K slice bounds;
 * our own `gemm_nvfp4_w4a16` split-K (8.80, `bi_w4_pick_ks`) — the same
   technique already shipped for decode on this card.
+
+
+## Seat promotion (2026-12-29 07:32)
+
+`main-v0.1.0+9.8` = merge `55305ae` (#44 + #46 on top of P2) serves :8011: live prefill 64+1
+83.1-86.1 ms (9.6 seat: 100.2-102.3), prefill 200+1 406-411 ms (460.8-463.0), decode unchanged
+427.9 ms, same tokens. Log: `seat-9.8-smoke.log`. Note: the split-K partial workspace allocates
+`tiles*ks*tokens*rows*4` (757.6 MB for qgkv) though only ~11.1 MB is touched; a 128-row tile stride
+would shrink it ~68x.

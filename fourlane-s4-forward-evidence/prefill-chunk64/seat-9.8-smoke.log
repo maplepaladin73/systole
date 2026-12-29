@@ -1,0 +1,16 @@
+# seat live smoke: main-v0.1.0+9.8 (merge 55305ae: 9.6c resqk64 launch + 9.8 p64 split-K + P2 NVFP4 KV) serving 8011 with the real pack
+# requests: p2_smoke.py 8011 (prefill 64+1 x2, prefill 200+1, decode from 8 of 16; temperature 0, seed 1), two runs
+# baseline: logs/seat-9.6-smoke.log (main-v0.1.0+9.6): prefill64+1 100.2-102.3 ms, prefill200+1 460.8-463.0 ms, decode 427.1-427.2 ms
+# kv bytes: full 4094558208, core only 1259864064; GPU 25,909 MiB serving
+== health: {"ok":true,"engine":"blood","loop":"on","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":0.0}
+== prefill64+1: status=200 wall=0.086s ms=86.127323 tok_per_s=0.0 usage={'prompt_tokens': 64, 'completion_tokens': 1, 'total_tokens': 65} finish=length first=[198]
+== prefill64+1-again: status=200 wall=0.082s ms=81.717875 tok_per_s=0.0 usage={'prompt_tokens': 64, 'completion_tokens': 1, 'total_tokens': 65} finish=length first=[198]
+== prefill200+1: status=200 wall=0.407s ms=406.239939 tok_per_s=39.867041820845806 usage={'prompt_tokens': 200, 'completion_tokens': 1, 'total_tokens': 201} finish=length first=[272]
+== decode_from8+16: status=200 wall=0.428s ms=428.000105 tok_per_s=42.64208253952876 usage={'prompt_tokens': 8, 'completion_tokens': 16, 'total_tokens': 24} finish=length first=[8446, 290, 51110, 4336, 26, 589, 198, 4
+== health after: {"ok":true,"engine":"blood","loop":"on","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":22.355994}
+== health: {"ok":true,"engine":"blood","loop":"on","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":22.355994}
+== prefill64+1: status=200 wall=0.083s ms=83.099621 tok_per_s=0.0 usage={'prompt_tokens': 64, 'completion_tokens': 1, 'total_tokens': 65} finish=length first=[198]
+== prefill64+1-again: status=200 wall=0.083s ms=82.279318 tok_per_s=0.0 usage={'prompt_tokens': 64, 'completion_tokens': 1, 'total_tokens': 65} finish=length first=[198]
+== prefill200+1: status=200 wall=0.411s ms=410.712116 tok_per_s=39.755456237591325 usage={'prompt_tokens': 200, 'completion_tokens': 1, 'total_tokens': 201} finish=length first=[272]
+== decode_from8+16: status=200 wall=0.428s ms=427.904844 tok_per_s=42.6072964100349 usage={'prompt_tokens': 8, 'completion_tokens': 16, 'total_tokens': 24} finish=length first=[8446, 290, 51110, 4336, 26, 589, 198, 4
+== health after: {"ok":true,"engine":"blood","loop":"on","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":22.340834}
