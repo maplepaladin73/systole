@@ -111,7 +111,11 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32_kv4(
   const int g4 = lane >> 2;
   const int t4 = lane & 3;
 
-  const long long end_max = npos + 63;
+  // P2 wire: the kernel is the 64-row H32 geometry but takes nbatch query rows (1..64), like
+  // the int8 batch_m kernel: the last live position is npos + nbatch - 1 and the tiles past
+  // nbatch write nothing. nbatch == 64 is exactly the prefill arm (end_max = npos + 63).
+  if (tile * 4 >= nbatch) return;
+  const long long end_max = npos + nbatch - 1;
   const long long lo = (windowed != 0 && npos > cap) ? (npos - cap) : 0;
   const long long span = end_max - lo;
   const long long per = (span + groups - 1) / groups;
@@ -379,21 +383,25 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32_kv4(
   }
 
   // ---- epilogue: the same partial layout as H32 v5 (combine p64 folds it) ----
-  const int qh0 = kvh * 16 + g4;
-  const int qh1 = kvh * 16 + g4 + 8;
-  float * out0 = part + (((long long) pb * 32 + qh0) * groups + grp) * 130;
-  float * out1 = part + (((long long) pb * 32 + qh1) * groups + grp) * 130;
-  if (t4 == 0) {
-    out0[0] = m0;
-    out0[1] = l0;
-    out1[0] = m1;
-    out1[1] = l1;
-  }
+  // P2 wire: a partial last tile (nbatch not a multiple of 4) has warps past nbatch; they
+  // took part in the tile staging's syncthreads but write no row into the partial.
+  if (pb < nbatch) {
+    const int qh0 = kvh * 16 + g4;
+    const int qh1 = kvh * 16 + g4 + 8;
+    float * out0 = part + (((long long) pb * 32 + qh0) * groups + grp) * 130;
+    float * out1 = part + (((long long) pb * 32 + qh1) * groups + grp) * 130;
+    if (t4 == 0) {
+      out0[0] = m0;
+      out0[1] = l0;
+      out1[0] = m1;
+      out1[1] = l1;
+    }
 #pragma unroll
-  for (int nt = 0; nt < 16; ++nt) {
-    out0[2 + nt * 8 + t4 * 2 + 0] = dreg[nt * 4 + 0];
-    out0[2 + nt * 8 + t4 * 2 + 1] = dreg[nt * 4 + 1];
-    out1[2 + nt * 8 + t4 * 2 + 0] = dreg[nt * 4 + 2];
-    out1[2 + nt * 8 + t4 * 2 + 1] = dreg[nt * 4 + 3];
+    for (int nt = 0; nt < 16; ++nt) {
+      out0[2 + nt * 8 + t4 * 2 + 0] = dreg[nt * 4 + 0];
+      out0[2 + nt * 8 + t4 * 2 + 1] = dreg[nt * 4 + 1];
+      out1[2 + nt * 8 + t4 * 2 + 0] = dreg[nt * 4 + 2];
+      out1[2 + nt * 8 + t4 * 2 + 1] = dreg[nt * 4 + 3];
+    }
   }
 }

@@ -59,8 +59,8 @@ pub fn prefix_pool_new() -> PrefixPool
         len: 0u64,
         tokens: Vec.with_capacity(0u64),
         hash: 0u64,
-        cache0: kv_new_ranged_auto(1u64, PREFIX_CAP, KV_RING, 0u64, N_LAYER)?,
-        cache1: kv_new_ranged_auto(1u64, PREFIX_CAP, KV_RING, CORE_START, CORE_END)?,
+        cache0: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, 0u64, N_LAYER)?,
+        cache1: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, CORE_START, CORE_END)?,
     }
 }
 
@@ -150,8 +150,14 @@ priv fn prefix_copy(dst: KvCache, src: KvCache, dl: u64, sl: u64, n: u64)
         if da.present && sa.present {
             let take = if n < da.cap { n } else { da.cap }
             if take > 0u64 {
-                cuda.Gpu.res_copy(da.cells, 0u64, sa.cells, 0u64, take * 128u64)?
-                cuda.Gpu.res_copy(da.scales, 0u64, sa.scales, 0u64, take * 4u64)?
+                if da.fp4 {
+                    // P2 wire: KV4 cells are 288 B a position (72 floats) and carry their own
+                    // E4M3 scales; there is no float scales buffer to copy.
+                    cuda.Gpu.res_copy(da.cells, 0u64, sa.cells, 0u64, take * 72u64)?
+                } else {
+                    cuda.Gpu.res_copy(da.cells, 0u64, sa.cells, 0u64, take * 128u64)?
+                    cuda.Gpu.res_copy(da.scales, 0u64, sa.scales, 0u64, take * 4u64)?
+                }
             }
         }
     }

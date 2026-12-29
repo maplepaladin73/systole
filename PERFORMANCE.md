@@ -5549,3 +5549,51 @@ sm_120 0 errors (17 parts), `gcc -fsyntax-only` ok, `glimmer_math` 7/7, `glimmer
 `glimmer_sample` 4/4, `pack_engine` 1/1, `zz_s7b_tokens` 4/4, generator idempotent.
 **GPU gate pending** (port 8011 serving, ~29 GB): `BLOOD_PACK=<pack> blood test
 zz_s11_kv4_h32.blood --release --show-output`.
+
+### 9.7 P2c: wire the NVFP4 KV cells into the engine (CPU-only; GPU gate pending)
+
+Port 8011 was serving, so this iteration is CPU-only: the `glimmer_kv` dispatch, three
+constructors the production paths call, two engine kernels (`gen_kv4_engine.py`) and the gate
+`prototype/zz_s12_kv4_engine.blood`.
+
+Slice (unchanged from §9.5/§9.6): the P2 kernels existed but no engine path reached them —
+decode attention 13.18 -> 7.41 ms a step (-5.77 ms, -15 %), prefill 27.0 -> 14.7 ms a chunk
+(-12.3 ms, -15 %), VRAM 4 lanes @262144 -4.28 GB (17 global) — **only once the engine's
+global layers hold KV4 cells**. This iteration is the wiring:
+
+- `KvLayer.fp4`; `kv_new_ranged_split_fp4` allocates 288-B cells (no scales buffer) for the
+  global layers and keeps the window rings int8 (2,048 positions each, slot-for-slot ring arm
+  stays the int8 one). `kv_layer_bytes_kind`, `kv_range_bytes_fp4`, `kv_bytes` count the kind
+  per layer. `kv_new_auto_fp4`, `kv_new_ranged_auto_fp4`, `kv_new_four_lane_fp4`, `kv_new_fp4`
+  call it; the server (`glimmer_serve4.blood` `kv_new_four_lane_fp4`), the prefix pool
+  (`glimmer_prefix.blood` x2) and the single-lane server (`glimmer_serve.blood`) switched.
+  The default constructors stay int8: 31 gates read `l.cells`/`l.scales` through int8 kernels.
+- put dispatch (`l.fp4`): `kv_write`, `kv_put_dev` -> `kv_put4_b64` (rows 1); `kv_put_dev4` ->
+  `kv_put4_l4`; `kv_put_dev4_tab` -> `kv_put4_l4_pos` (pos = span - 1); `kv_put_dev8` -> 8 x
+  `kv_put4_b64`; `kv_put_dev64` -> `kv_put4_b64` (rows).
+- attend dispatch: `kv_attend_dev4` / `kv_attend_dev4_tab` -> `kv_attn_m4_kv4` / `_pos`
+  (m4 shape at every span: there is no scalar l4 kernel for 288-B cells; same `part8` table,
+  groups clamped to `KV_M4_GROUPS_MAX`); `kv_attend_dev64` -> `kv_attn_batch_h32_kv4`
+  (nbatch 64); `kv_attend_dev` / `kv_attend` -> `kv_attn_batch_h32_kv4` (nbatch 1);
+  `kv_attend_dev8` -> 8 x `kv_attn_batch_h32_kv4` (nbatch 1, row j at `npos0 + j`).
+- `kv_attn_partial_h32_kv4` honours `nbatch` (1..64) like the int8 `batch_m` kernel:
+  `end_max = npos + nbatch - 1`, blocks whose tile starts at `>= nbatch` return before
+  staging, epilogue writes only `pb < nbatch`. `nbatch == 64` is the prefill arm unchanged.
+- `prefix_copy`: fp4 copies `take * 72` floats (288 B a position) and no scales.
+- `gen_kv4_engine.py` slices `BI_KV4E_SRC` into shim (`kv_put4_l4`, `kv_put4_l4_pos`,
+  `kv_attn_partial_m4_kv4_pos`), launchers + FFI + `cuda.blood` wrappers.
+- gates `zz_s10_kv4` / `zz_s11_kv4_h32`: the `cells_host` double-fill (a zero prefix before
+  the downloaded bytes) removed — it would have made the host reference all zeros.
+
+CPU gates green: `blood check`; `blood build blood_inference.main --release`
+(LIBRARY_PATH=/tmp); `gcc -fsyntax-only prototype/vendor/cuda/shim.c` exit 0; NVRTC shim TU
+sm_120 0 errors (18 parts); `blood test zz_s12_kv4_engine.blood --list` 1 listed / 0 refused;
+`blood test zz_s10_kv4.blood --list` 2 listed / 0 refused; `zz_s11_kv4_h32`, `zz_s7w_chunk64`,
+`zz_s7k_decode_attn`, `zz_s7g_attn`, `zz_s5_262k` listed ok; CPU suites `glimmer_math` 7/7,
+`glimmer_http` 9/9, `glimmer_sample` 4/4, `pack_engine` 1/1, `zz_s7b_tokens` 4/4;
+`gen_kv4.py --apply` + `gen_kv4_engine.py --apply` idempotent.
+
+**GPU gate pending** (port 8011 serving): `zz_s12_kv4_engine.blood` (structure, decode m4-kv4
+parity <= 0.05 vs dequantised host f32, table arm bit-identical, chunk-64 / row-8 / single
+parity <= 0.05), then `zz_s10_kv4.blood` and `zz_s11_kv4_h32.blood`, then the step-level gates
+and the full suite. Do not merge PR #41 before they run.

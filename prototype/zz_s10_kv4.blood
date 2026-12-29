@@ -141,7 +141,6 @@ test "s10 nvfp4 KV: format parity and rate" {
         // read the cells back and build the dequantised reference rows
         let ncell = cap * 288u64
         let cells_host: Vec<u8> = Vec.with_capacity(ncell)
-        for _ in 0..ncell { cells_host.push(0u8) }
         // download into a byte view: use a f32 staging buffer of the same byte count instead
         // (the FFI's download wants a f32 view); rebuild the bytes from the bit patterns.
         let staged: Vec<f32> = Vec.with_capacity(ncell / 4u64)

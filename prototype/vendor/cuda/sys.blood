@@ -317,6 +317,20 @@ pub extern service Sys {
     priv fn bi_kv_attn_batch_h32_kv4(cells: i64, q: i64, out: i64, part: i64,
                                      npos: i64, nbatch: i64, cap: i64, groups: i64,
                                      windowed: i64) -> i32 = "bi_kv_attn_batch_h32_kv4";
+
+    priv fn bi_kv_put4_l4(cells0: i64, cells1: i64, cells2: i64, cells3: i64,
+                          kv0: i64, kv1: i64, kv2: i64, kv3: i64,
+                          p0: i64, p1: i64, p2: i64, p3: i64, cap: i64) -> i32 = "bi_kv_put4_l4";
+    priv fn bi_kv_put4_l4_pos(cells0: i64, cells1: i64, cells2: i64, cells3: i64,
+                              kv0: i64, kv1: i64, kv2: i64, kv3: i64,
+                              table: i64, cap: i64) -> i32 = "bi_kv_put4_l4_pos";
+    priv fn bi_kv_attn_m4_kv4_pos(cells0: i64, cells1: i64, cells2: i64, cells3: i64,
+                                  q0: i64, q1: i64, q2: i64, q3: i64,
+                                  part0: i64, part1: i64, part2: i64, part3: i64,
+                                  o0: i64, o1: i64, o2: i64, o3: i64,
+                                  table: i64,
+                                  groups0: i64, groups1: i64, groups2: i64, groups3: i64,
+                                  cap: i64, windowed: i64) -> i32 = "bi_kv_attn_m4_kv4_pos";
     priv fn bi_kv_snap_b64(cells: i64, scales: i64, snap_cells: i64, snap_scales: i64,
                            pos0: i64, cap: i64, rows: i64) -> i32 = "bi_kv_snap_b64";
     priv fn bi_kv_attn_combine_p64b(part: i64, out: i64, groups: i64, npos: i64) -> i32 = "bi_kv_attn_combine_p64b";

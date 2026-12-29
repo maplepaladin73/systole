@@ -114,3 +114,10 @@ and nothing but the fact is carried across.
   single-f16 Q/P, ex2.approx.ftz, dead-cell mask) is the repository's own 8.89 kernel; the
   layout of the KV4 raw tile (160 B a position: K codes 64, V codes 64, K scales 16, V scales
   16) and the sub-byte dequant mapping are ours.
+- **P2c NVFP4 KV engine wiring (§9.7)** — the `glimmer_kv` dispatch on `KvLayer.fp4`, the
+  `kv_new_ranged_split_fp4` / `_auto_fp4` / `_four_lane_fp4` / `kv_new_fp4` constructors, the
+  `prefix_copy` 288-B branch, the `kv_attn_partial_h32_kv4` `nbatch` guard (1..64 rows, the
+  int8 `batch_m` convention), `gen_kv4_engine.py`'s `kv_put4_l4` (the PR #41 quantiser body a
+  block a lane), `kv_put4_l4_pos` and the verbatim `kv_attn_partial_m4_kv4_pos` twin, and the
+  gate `prototype/zz_s12_kv4_engine.blood` are ours; no new external technique — the cell
+  format and decode design are §9.5's basalt-credited ones.

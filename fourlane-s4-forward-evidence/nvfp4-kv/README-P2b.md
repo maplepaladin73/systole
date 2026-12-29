@@ -16,7 +16,8 @@ file and CPU gates. **GPU gate pending a free window; do not merge before it run
 - `kv4_h32_kernel.cu` — `kv_attn_partial_h32_kv4`: the 32-cell prefill attention on 288-B NVFP4 cells.
 - `nvrtc_check_kv4_h32.log` — NVRTC sm_120 compile check + ptxas (166 regs, 0 spills) + SASS histogram (64 HMMA, 12 LDGSTS).
 - `gen_kv4.py` (extended) — idempotent splice of the literal + launcher + FFI into shim/sys/package/cuda.
-- Gate: `prototype/zz_s11_kv4_h32.blood`.
+- Gate: `prototype/zz_s11_kv4_h32.blood` (its `cells_host` double-fill fixed in the P2c pass).
+- Engine wiring: `README-P2c.md`.
 
 ## Kernel notes (tightness checklist)
 
@@ -28,6 +29,10 @@ file and CPU gates. **GPU gate pending a free window; do not merge before it run
 - Group scale folded into the staged f16 values via `mul.rn.f16x2` (code*scale exact in f16), so
   ksf/vsf are 1.0 and the mma body is H32 v5 unchanged (no rescale regression).
 - Warp specialisation / double buffering / epilogue fusion: unchanged from H32 v5.
+- `nbatch` (P2c wiring): the kernel honours its `nbatch` argument like the int8 batch_m
+  kernel -- `end_max = npos + nbatch - 1`, blocks whose tile starts past `nbatch` return
+  before staging, the epilogue guards `pb < nbatch`. `nbatch == 64` is bit-identical to the
+  prefill arm; the 8-row tail arm (`kv_attend_dev8`) calls it with `nbatch = 1`.
 
 ## GPU request (when 8011 is free)
 
