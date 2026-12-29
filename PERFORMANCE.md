@@ -5803,3 +5803,26 @@ split-K p64 on top of P2) serves :8011. Live smoke (`p2_smoke.py`, two runs,
 (unchanged 42.6 tok/s); first tokens identical on the three prompts and the 16-token greedy decode
 matches the 9.6 seat token for token. GPU: 21,668 MiB fresh / 24,186 MiB after the first prefill
 (split-K workspace; ComfyUI 4,196 MiB also on the card).
+
+## 9.4 P3 wire: W4A4 block-scaled FP4 GEMM in the chunk-64 prefill (2026-12-29, PR #64)
+
+The kernels merged in PR #56 (`a4_quantize_rows` + `gemm_nvfp4_a4`, gate `zz_s19_w4a4`) are now
+wired into the serving prefill path: `forward_prefill64(a4 = true)` quantizes each projection's
+activation rows once and runs `gemm_nvfp4_a4` instead of `gemm_nvfp4_p64`, for all five
+per-layer projections and the LM head. `Res64` carries the a4 scratch; the lanes loop passes
+`a4 = true` on the 64-position chunk arm.
+
+Gate `zz_s20_prefill64_a4` (2/2 runs, GPU window, cap 64):
+
+| arm | chunk-64 median | rate |
+|---|---|---|
+| p64 (shipped) | 56.8 ms | 1127 tok/s |
+| a4 (wired) | 40.35 ms | **1586 tok/s (1.41x)** |
+
+Parity a4-vs-p64 over all 64 positions: worst logit diff 5.85 (bound 10, the adjudicated f16
+envelope), argmax 62/64 (bound 62). Suite on the branch: `zz_s7w_chunk64` 57.7 ms / 1108 tok/s
+(4.38x vs 8x8), `zz_s6_prefill_parity` 8/8, `zz_s6_prefill_batch` 3/3, `zz_s19_w4a4`,
+`zz_s5_262k` 2/2, release build ok. `zz_s7x` unchanged (known pre-existing pos-55 outlier).
+
+Next lever in this arc: the wide chunk (512/2048 positions) with chunk-wide attention — the
+isolated gate projected 12,860 tok/s on the 2048-token GEMM slice.
