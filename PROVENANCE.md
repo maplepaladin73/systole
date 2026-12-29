@@ -100,3 +100,13 @@ and nothing but the fact is carried across.
 - **9.4 zz_s7d_fair chunk-64 recalibration** — no external technique added: the long-prompt
   length and the CPU schedule model are ours (model of our own `batch_step_duty`); the duty-cycle
   idea and its credit are §8.16's.
+- **9.6 P2 NVFP4 KV for the global layers** — format level: the NVFP4 KV quantisation (one E4M3
+  scale per 16 channels at `amax/6`, E2M1 codes with RNE and the `6*2^-9` scale floor) is basalt's
+  `src/kernels/cuda/kv_fp4.cuh`, the same reference format as the NVFP4 weights credited in §8.83;
+  the host oracle was checked against `__nv_cvt_float_to_fp8(__NV_E4M3)` and CUDA's own rounding.
+  The 288-B cell layout (quadrant-major cells + per-head scales, described in
+  `fourlane-s4-forward-evidence/kv-fp4/README.md`), the shared-memory LUT decode (`kv4_lut16`,
+  `kv4_slut`, `kv4_h2mul` -- every fp4 value is exact in f16), the `kv4_same2` broadcast path, the
+  272-B padded M4 k-tile stride, the fp4 flag threading and the window-layers-stay-int8 policy are
+  ours; no external code was copied. The attention kernels and the int8 decode path are unchanged
+  from main.

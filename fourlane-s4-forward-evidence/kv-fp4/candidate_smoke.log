@@ -1,0 +1,23 @@
+# candidate server smoke: perf/kv-fp4 worktree on 8011 with the real pack (seat stopped for the window)
+# requests: p2_smoke.py 8011 (prefill 64+1 x2, prefill 200+1, decode from 8 of 16; temperature 0, seed 1)
+# seat baseline with the same requests: seat_baseline.log
+
+=== candidate up 03:46:54
+  opening ~/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt
+  uploaded 262 four-bit tensors
+# wave: systole: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+  kv bytes: full 4094558208, core only 1259864064
+  tokenizer loaded: a request may name its prompt as text
+== health: {"ok":true,"engine":"blood","loop":"on","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":0.0}
+== prefill64+1: status=200 wall=0.100s ms=99.324223 tok_per_s=0.0 usage={'prompt_tokens': 64, 'completion_tokens': 1, 'total_tokens': 65} finish=length first=[198]
+== prefill64+1-again: status=200 wall=0.099s ms=98.586767 tok_per_s=0.0 usage={'prompt_tokens': 64, 'completion_tokens': 1, 'total_tokens': 65} finish=length first=[198]
+== prefill200+1: status=200 wall=0.458s ms=457.478712 tok_per_s=39.810359372095085 usage={'prompt_tokens': 200, 'completion_tokens': 1, 'total_tokens': 201} finish=length first=[272]
+== decode_from8+16: status=200 wall=0.428s ms=428.038167 tok_per_s=42.6898930421539 usage={'prompt_tokens': 8, 'completion_tokens': 16, 'total_tokens': 24} finish=length first=[8446, 290, 51110, 4336, 26, 589, 198, 4
+== health after: {"ok":true,"engine":"blood","loop":"on","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":22.36469}
+gpu during serve: 24679 MiB
+  lane 0: 64 tokens in, 1 wanted
+  lane 0: 1 tokens, 98.586767 ms, 0.0 tok/s
+  lane 0: 200 tokens in, 1 wanted
+  lane 0: 1 tokens, 457.478712 ms, 39.810359372095085 tok/s
+  lane 0: 8 tokens in, 16 wanted
+  lane 0: 16 tokens, 428.038167 ms, 42.6898930421539 tok/s

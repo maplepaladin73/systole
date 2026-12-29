@@ -5519,3 +5519,43 @@ Live prefill measurement (smoke): 64-token prompt request -> 100.07 ms (~640 tok
 Remaining prefill roofline: weights ~30 ms, H32 attention ~20 ms, elementwise/launch ~33 ms. Next levers: H32 v6 wider query tile (cut KV re-reads), chunk 256/512, W4A4, nvfp4 KV.
 
 Pending: glimmer_kv.blood (13 tests, >17 min) needs its own window; not required for PR #34 merge.
+
+### 9.6 P2 NVFP4 KV for the 13 global layers: 4.0 GiB saved, end-to-end parity, parity + quality gates PASS
+
+GPU windows 2026-12-29 (03:30-04:08 on `perf/kv-fp4`, base 7410326):
+- `zz_p2_kv_fp4` p2a writers vs the spec: PASS, 0 bad words (write/dev/b8/b64/l4/tab)
+- `zz_p2_kv_fp4` p2b readers vs the scalar fp4 reference: PASS, rel worst l4 0.0, l4_pos 0.0, m4 4.87e-4, m4_pos 4.87e-4, m8 6.06e-4, h32 0.0242 (gate 0.05)
+- `zz_p2_kv_fp4` p2c bytes + rate, layer 3, four lanes at 262144: int8 553,648,128 B -> fp4 301,989,888 B (saved 251,658,240); M4 0.569 -> 0.580 ms (+1.9 %), H32 1.529 -> 1.621 ms (+6.0 %)
+- `zz_p2_engine_fp4` p2e constructors + dispatch: PASS, rel worst l4 0.0, m4 1.29e-8, m4_pos 1.29e-8 (13000 positions, 256 groups capped to 64)
+- `glimmer_kv.blood`: NVFP4 oracle worst 7.44e-5 (0 of 4096 values outside slack); budget fp4 full lane 1,023,639,552 B, core-only 314,966,016 B (int8 1,841,528,832 / 566,624,256)
+- `zz_s8_prefix.blood`: mechanics 0 differing words over 32 positions every layer, both streams; model reused prefix prefill bit-identical on fp4 caches, logits worst 0.0, 0 differing words with rings wrapped
+- int8 regressions: `zz_s7v2` 9.8e-4/9.8e-4/1.11e-3/1.23e-3, `zz_s7s` bit-identical 2/4/8, `zz_pos_probe` l4/m4 0.0, `zz_s7x` worst 0.527 64/64 argmax, `zz_s7k` M4 vs serial 1.32e-7 / batched global 569.7 us / window 36.4 us / step 11.54 ms — all PASS
+- candidate server on 8011 (real pack): `kv bytes: full 4094558208, core only 1259864064`; GPU 24,679 MiB vs seat 28,665 MiB (-3,986 MiB); prefill 64+1 99.3/98.6 ms vs seat 99.5/99.0; prefill 200+1 457.5 vs 455.4 ms; decode 8+16 428.0 vs 426.4 ms, step 22.36 vs 22.07 ms — parity within ~1 %
+- `zz_p2q_kv_fp4` quality (int8 vs fp4 caches, 128-token prompt): prefill chunk 1 worst 8.14, mean 0.34, argmax 60/64 (spread 19.2); chunk 2 worst 8.06, mean 0.46, argmax 64/64; 8 teacher-forced decode steps worst 2.36, argmax 8/8 — PASS
+
+Format (basalt `kv_fp4.cuh`, the NVFP4 format of the weights, 8.83): per 16-channel group one E4M3
+scale byte (amax/6 RNE satfinite, floor 6*2^-9) and E2M1 codes (magnitudes 0, .5, 1, 1.5, 2, 3, 4,
+6; sign bit; RNE); value = code x scale, exact in f16. Layout is ours, per position 288 B =
+int8's 528 / 1.83: cells 256 B quadrant-major `[K h0 64 | K h1 64 | V h0 64 | V h1 64]` (two
+codes a byte, even channel low nibble) plus scales 32 B `[K h0 8 | V h0 8 | K h1 8 | V h1 8]`.
+Window layers stay int8 (`fp4 = fp4_global && !windowed`), global layers never wrap so prefix
+snapshots stay int8-only. Everything (KvLayer.fp4, constructors, writers, readers, launchers,
+buffer sizes, copies) is described in `fourlane-s4-forward-evidence/kv-fp4/README.md`.
+
+Budget: full four-lane pair 4,094,558,208 + 1,259,864,064 B = 5,354,422,272 B (4.99 GiB) where
+int8 is 9,632,612,352 B (8.97 GiB); the 13 global layers alone 7,197,425,664 -> 3,925,868,544 B.
+Speed is not the win: the M4 call reads 302.0 MB in 0.580 ms (521 GB/s) where int8 reads 553.6 MB
+in 0.569 ms (973 GB/s) — latency/occupancy bound, not bandwidth bound — and end-to-end parity is
+within ~1 %. Quality: mean logit shift ~0.4 of a ~19 spread, worst tail 8.1 at rare positions,
+same order as the accepted chunk-64 f16 attention tail (7.86); 124/128 prefill argmaxes and 8/8
+decode argmaxes unchanged; a lossy format by design, window layers stay int8.
+
+Side effect: the scalar `kv_attn_partial` went 53 -> 40 registers (occ 3), so `kv_wave_groups()`
+prints 255 instead of 170; the wave-derived global group count at 262144 is 255 (window 64) and M4
+caps a lane at 64 groups.
+
+Files: `prototype/zz_p2_kv_fp4.blood`, `zz_p2_engine_fp4.blood`, `zz_p2q_kv_fp4.blood`,
+`zz_p2_prof.blood`; `glimmer_kv.blood`, `glimmer_prefix.blood`, `glimmer_serve.blood`,
+`glimmer_serve4.blood`; `prototype/vendor/cuda/{shim.c,cuda.blood,sys.blood}`; 8 older probes take
+the new trailing `fp4` argument. Evidence: `fourlane-s4-forward-evidence/kv-fp4/` (README + the
+gate logs).

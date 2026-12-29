@@ -1,0 +1,26 @@
+## mechanics
+$ blood test -k mechanics
+query-v2 test scope=local release=true
+glimmer.prefix pool: the mechanics without the model (depth 0, Direct) release
+  pass cases=1
+  copy differing words over 32 positions, every layer: 0
+  second stream copy differing words: 0
+()
+
+systole: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+
+## model (prefix reuse on fp4 caches)
+query-v2 test scope=local release=true
+glimmer.prefix pool: a reused prefix prefill is bit-identical, rings wrapping at the cut (depth 0, Direct) release
+  pass cases=1
+  arm A prefilled 2064 positions from empty
+  arm B prefilled 2048 from empty and 16 from the pool
+  logits worst over the vocabulary: 0.0
+  cells+scales differing words over every layer, rings wrapped: 0
+()
+
+systole: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

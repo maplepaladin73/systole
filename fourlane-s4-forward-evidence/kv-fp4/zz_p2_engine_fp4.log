@@ -1,0 +1,10 @@
+$ blood test rc=0
+query-v2 test scope=local release=true
+glimmer.p2e NVFP4 four-lane cache: constructors and the l4/m4 dispatch (depth 0, Direct) release
+  pass cases=1
+  P2E rel worst: l4=0.0 m4=1.2908022e-8 m4_pos=1.2908022e-8
+()
+
+systole: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

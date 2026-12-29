@@ -1,0 +1,20 @@
+$ blood test rc=0
+query-v2 test scope=local release=true
+glimmer.p2q NVFP4 KV drift: int8 caches vs fp4 global-layer caches, 128-token prefill and 8 decode steps (depth 0, Direct) release
+  pass cases=1
+P2Q prefill chunk1: worst 8.135967 mean 0.3414043 argmax 60/64 spread 19.183767
+P2Q prefill chunk2: worst 8.061653 mean 0.46457162 argmax 64/64 spread 18.003109
+P2Q decode step 0: worst 2.3582826 argmax 1/1
+P2Q decode step 1: worst 2.3184586 argmax 1/1
+P2Q decode step 2: worst 2.130938 argmax 1/1
+P2Q decode step 3: worst 1.5186958 argmax 1/1
+P2Q decode step 4: worst 1.7299523 argmax 1/1
+P2Q decode step 5: worst 1.7420933 argmax 1/1
+P2Q decode step 6: worst 1.9165559 argmax 1/1
+P2Q decode step 7: worst 1.8990157 argmax 1/1
+P2Q decode: worst 2.3582826, argmax 8/8
+()
+
+systole: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
