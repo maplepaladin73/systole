@@ -1,0 +1,14 @@
+P2 NVFP4 KV kernel: CPU-only compile check (sm_120, no GPU)
+format round-trip: 102400 values, worst abs err 0.6065
+code*scale exact in fp16: yes
+E4M3 encoder nearest-grid check: ok
+nvrtcCompileProgram(sm_120) rc=0
+ptxas rc=0
+  ptxas info    : Function properties for kv_attn_partial_m4_kv4
+  0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+  ptxas info    : Used 127 registers, used 1 barriers, 28672 bytes smem
+  ptxas info    : Function properties for kv_put4_b64
+  0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+  ptxas info    : Used 22 registers, used 1 barriers, 2560 bytes smem
+  SASS histogram (top): LOP3 744, IMAD 597, LDS 220, IADD3 190, PRMT 172, MOV 125, ISETP 116, SHF 114, HMUL2 96, BRA 87, FMUL 84, STG 76, HMMA 64, FADD 52
+verdict: PASS

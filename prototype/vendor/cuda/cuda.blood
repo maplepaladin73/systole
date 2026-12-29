@@ -185,6 +185,19 @@ pub service Gpu {
         eps: f32, rows: u64) fails { Error }
     /// The 64-position batch KV write and the wrapped-ring snapshot: one launch for rows positions.
     fn kv_put_b64(cells: Buffer, scales: Buffer, kv: Buffer, pos0: u64, cap: u64, rows: u64) fails { Error }
+
+    /// P2: write `rows` positions of a [rows][512] f32 K|V buffer as 288-B NVFP4 cells
+    /// (E2M1 codes + E4M3 scale per 16 channels, K 144 + V 144). `cells` holds `cap * 288` B.
+    fn kv_put4_b64(cells: Buffer, kv: Buffer, pos0: u64, cap: u64, rows: u64) fails { Error }
+    /// P2: the four-lane decode attention on NVFP4 cells (the kv_attn_m4 shape on the
+    /// 288-B cells, scale folded into the decoded fragments, folded by kv_attn_combine_l4).
+    fn kv_attn_m4_kv4(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                      q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                      part0: Buffer, part1: Buffer, part2: Buffer, part3: Buffer,
+                      o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                      npos0: u64, npos1: u64, npos2: u64, npos3: u64,
+                      groups0: u64, groups1: u64, groups2: u64, groups3: u64,
+                      cap: u64, windowed: bool) fails { Error }
     fn kv_snap_b64(cells: Buffer, scales: Buffer, snap_cells: Buffer, snap_scales: Buffer,
         pos0: u64, cap: u64, rows: u64) fails { Error }
     /// Fold the group partials of a chunk-64 H32 attention call: [npos][32][groups][130] -> [npos][32][128].
@@ -1252,6 +1265,43 @@ pub layer Live: Gpu needs { Sys } {
             fail Error.KernelLaunchFailed { code: rc }
         }
         fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+
+    fn kv_put4_b64(cells: Buffer, kv: Buffer, pos0: u64, cap: u64, rows: u64) fails { Error } {
+        if kv.bytes < rows * 512u64 * 4u64 {
+            fail Error.SizeMismatch { expected: rows * 512u64 * 4u64, actual: kv.bytes }
+        }
+        if cells.bytes < cap * 288u64 {
+            fail Error.SizeMismatch { expected: cap * 288u64, actual: cells.bytes }
+        }
+        let rc = Sys.bi_kv_put4_b64(cells.handle.to_i64(), kv.handle.to_i64(),
+            pos0.to_i64(), cap.to_i64(), rows.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn kv_attn_m4_kv4(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                      q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                      part0: Buffer, part1: Buffer, part2: Buffer, part3: Buffer,
+                      o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                      npos0: u64, npos1: u64, npos2: u64, npos3: u64,
+                      groups0: u64, groups1: u64, groups2: u64, groups3: u64,
+                      cap: u64, windowed: bool) fails { Error } {
+        let rc = Sys.bi_kv_attn_m4_kv4(
+            cells0.handle.to_i64(), cells1.handle.to_i64(), cells2.handle.to_i64(), cells3.handle.to_i64(),
+            q0.handle.to_i64(), q1.handle.to_i64(), q2.handle.to_i64(), q3.handle.to_i64(),
+            part0.handle.to_i64(), part1.handle.to_i64(), part2.handle.to_i64(), part3.handle.to_i64(),
+            o0.handle.to_i64(), o1.handle.to_i64(), o2.handle.to_i64(), o3.handle.to_i64(),
+            npos0.to_i64(), npos1.to_i64(), npos2.to_i64(), npos3.to_i64(),
+            groups0.to_i64(), groups1.to_i64(), groups2.to_i64(), groups3.to_i64(),
+            cap.to_i64(), if windowed { 1i64 } else { 0i64 })
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
 
     fn kv_snap_b64(cells: Buffer, scales: Buffer, snap_cells: Buffer, snap_scales: Buffer,

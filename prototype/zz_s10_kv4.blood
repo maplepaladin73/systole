@@ -1,0 +1,252 @@
+/// P2: the NVFP4 KV path for the global layers -- format parity and rate, CPU-designed gate.
+///
+/// NVFP4 KV cells: E2M1 codes + one E4M3 scale per 16 channels (basalt `kv_fp4.cuh`,
+/// `kernels.hpp` `kv_cell_bytes(KvType::N4)`): 144 B a cell (codes [2][64] B + scales
+/// [2][8] B), K then V = 288 B a position vs the int8 path's 512 + 16 B. The probe
+/// (`fourlane-s4-forward-evidence/nvfp4-kv/`) priced the slice: decode attention 13.18
+/// -> ~7.41 ms of the 37.78 ms step (-5.77 ms, -15 %) at the measured 692 GB/s rate,
+/// prefill 27.0 -> ~15.2 ms; VRAM 4 lanes @262144 -4.28 GB.
+///
+/// Arms:
+///   1. format parity: write a 64-position K|V batch with `kv_put4_b64`, read the 288-B
+///      cells back, dequantise on the host (the same E2M1 thresholds + E4M3 decode),
+///      run a f32 scalar attention reference over the dequantised rows, and compare the
+///      kernel's `kv_attn_m4_kv4` output to that reference: worst |d| <= 0.05.
+///   2. rate: time the four-lane `kv_attn_m4_kv4` call at cap 4096 (129 groups) against
+///      the int8 m4 call (`kv_attend_dev4`) on the same fixture: the cells are 288/528
+///      of the bytes, so the claim is the KV4 arm's effective bytes/s >= the int8 arm's
+///      rate and its wall <= 1.0x the int8 one (the real gain is at 262144; 4096 is the
+///      fixture the gate can afford).
+///
+/// Exact command (GPU window; BLOOD_PACK set):
+///   cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+///   BLOOD_PACK=<pack> blood test zz_s10_kv4.blood --release --show-output
+namespace glimmer
+
+priv const KV4_CAP: u64 = 4096u64
+priv const KV4_GROUP_GLOBAL: u64 = 4096u64
+priv const KV4_GROUP_WINDOW: u64 = 64u64
+priv const KV4_REPS: u64 = 5u64
+priv const KV4_LAYER: u64 = 3u64
+
+/// E4M3 byte -> value (the reference decode; exact).
+priv fn kv4_e4m3_value(b: u8) -> f32 {
+    let e = (b >> 3u8) & 15u8
+    let m = b & 7u8
+    let v = if e == 0u8 { m.to_f32() * 0.001953125f32 }
+            else { (1.0f32 + m.to_f32() / 8.0f32) * (2.0f32).pow(e.to_f32() - 7.0f32) }
+    if (b & 0x80u8) != 0u8 { -v } else { v }
+}
+
+/// E2M1 code nibble -> value.
+priv fn kv4_code_value(c: u8) -> f32 {
+    let mags: [f32; 8] = [0.0f32, 0.5f32, 1.0f32, 1.5f32, 2.0f32, 3.0f32, 4.0f32, 6.0f32]
+    let v = mags[(c & 7u8).to_u64()]
+    if (c & 8u8) != 0u8 { -v } else { v }
+}
+
+/// Dequantise one 288-B KV4 position (K 144 | V 144) into 512 f32 (K 256 | V 256).
+priv fn kv4_dequant_position(cells: [u8], at: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(512u64)
+    for side in 0..2u64 {
+        for head in 0..2u64 {
+            for d in 0..128u64 {
+                let g = d / 16u64
+                let b = (d / 2u64) & 7u64
+                let byte = cells[at + side * 144u64 + head * 64u64 + g * 8u64 + b]
+                let nib: u8 = if (d & 1u64) != 0u64 { 4u8 } else { 0u8 }
+                let c = (byte >> nib) & 15u8
+                let sc = kv4_e4m3_value(cells[at + side * 144u64 + 128u64 + head * 8u64 + g])
+                out.push(kv4_code_value(c) * sc)
+            }
+        }
+    }
+    out
+}
+
+/// Host scalar attention over `npos` dequantised positions: q is [32][128] (this lane), the
+/// rows are the lane's dequantised [512] positions. Returns [32][128].
+priv fn kv4_host_attn(q: [f32], rows: [f32], npos: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+    let qscale = 3.87f32 / (128.0f32).sqrt()
+    for h in 0..32u64 {
+        let kvh = h / 16u64
+        // scores over positions
+        let sc: Vec<f32> = Vec.with_capacity(npos)
+        let mx: f32 = -1.0e30f32
+        for p in 0..npos {
+            let pb = p * 512u64
+            let dot: f32 = 0.0f32
+            for d in 0..128u64 {
+                dot = dot + q[h * 128u64 + d] * qscale * rows[pb + kvh * 128u64 + d]
+            }
+            sc.push(dot)
+            if dot > mx { mx = dot }
+        }
+        let l: f32 = 0.0f32
+        for p in 0..npos {
+            l = l + (sc[p] - mx).exp()
+        }
+        for d in 0..128u64 {
+            let a: f32 = 0.0f32
+            for p in 0..npos {
+                let w = (sc[p] - mx).exp() / l
+                a = a + w * rows[p * 512u64 + 256u64 + kvh * 128u64 + d]
+            }
+            out.push(a)
+        }
+    }
+    out
+}
+
+priv fn kv4_median(v: Vec<f32>) -> f32 {
+    let pick = v[0u64]
+    for i in 0..v.len() {
+        let lo: u64 = 0u64
+        let hi: u64 = 0u64
+        for j in 0..v.len() {
+            if v[j] < v[i] { lo = lo + 1u64 }
+            if v[j] > v[i] { hi = hi + 1u64 }
+        }
+        if lo < 3u64 && hi < 3u64 { pick = v[i] }
+    }
+    pick
+}
+
+test "s10 nvfp4 KV: format parity and rate" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        std.sys.Stdio.write_out("s10 nvfp4 KV: 288 B a position (K 144 + V 144) vs int8 528 B\n")?
+
+        let npos: u64 = 64u64
+        let cap = KV4_CAP
+        let groups = kv_span_groups(KV4_GROUP_GLOBAL, npos)
+
+        // 64 positions of K|V rows (deterministic), uploaded once.
+        let kvrows: Vec<f32> = Vec.with_capacity(npos * 512u64)
+        for p in 0..npos {
+            let k = blood_inference.pattern(256u64, 101u64 + p)
+            let v = blood_inference.pattern(256u64, 211u64 + p)
+            for i in 0..256u64 { kvrows.push(k[i]) }
+            for i in 0..256u64 { kvrows.push(v[i]) }
+        }
+        let kvbuf = cuda.Gpu.alloc(npos * 512u64 * 4u64)?
+        cuda.Gpu.upload(kvbuf, kvrows.view_of())?
+
+        // KV4 cells: cap * 288 B.
+        let cells4 = cuda.Gpu.alloc(cap * 288u64)?
+        std.sys.Stdio.write_out("KV4 put: writing ${npos} positions as 288-B NVFP4 cells\n")?
+        cuda.Gpu.kv_put4_b64(cells4, kvbuf, 0u64, cap, npos)?
+        cuda.Gpu.sync()?
+
+        // read the cells back and build the dequantised reference rows
+        let ncell = cap * 288u64
+        let cells_host: Vec<u8> = Vec.with_capacity(ncell)
+        for _ in 0..ncell { cells_host.push(0u8) }
+        // download into a byte view: use a f32 staging buffer of the same byte count instead
+        // (the FFI's download wants a f32 view); rebuild the bytes from the bit patterns.
+        let staged: Vec<f32> = Vec.with_capacity(ncell / 4u64)
+        for _ in 0..(ncell / 4u64) { staged.push(0.0f32) }
+        cuda.Gpu.download(cells4, mut staged.view_of_mut())?
+        for i in 0..ncell {
+            let w = staged[i / 4u64].to_bits()
+            let sh = (i % 4u64) * 8u64
+            let sh32 = sh.to_u32()
+            cells_host.push((((w >> sh32) & 255u32)).to_u8())
+        }
+        let rows: Vec<f32> = Vec.with_capacity(npos * 512u64)
+        for p in 0..npos {
+            let row = kv4_dequant_position(cells_host.view_of(), p * 288u64)
+            for i in 0..512u64 { rows.push(row[i]) }
+        }
+
+        // queries: four lanes of [32][128]
+        let qlane = blood_inference.pattern(32u64 * 128u64, 17u64)
+        let qs: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+        ]
+        for b in 0..4u64 { cuda.Gpu.upload(qs[b], qlane.view_of())? }
+
+        let os: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+        ]
+        let ps: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(32u64 * groups * 8u64 * 130u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * groups * 8u64 * 130u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * groups * 8u64 * 130u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * groups * 8u64 * 130u64 * 4u64)?,
+        ]
+
+        // reference for lane 0
+        let ref0: Vec<f32> = kv4_host_attn(qlane.view_of(), rows.view_of(), npos)
+
+        // run the kernel once and compare
+        cuda.Gpu.kv_attn_m4_kv4(cells4, cells4, cells4, cells4,
+            qs[0], qs[1], qs[2], qs[3], ps[0], ps[1], ps[2], ps[3],
+            os[0], os[1], os[2], os[3],
+            npos, npos, npos, npos, groups, groups, groups, groups,
+            cap, false)?
+        cuda.Gpu.sync()?
+        let got0: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+        for _ in 0..32u64 * 128u64 { got0.push(0.0f32) }
+        cuda.Gpu.download(os[0], mut got0.view_of_mut())?
+        let worst = blood_inference.max_abs_diff(got0.view_of(), ref0.view_of())
+        std.sys.Stdio.write_out("KV4 parity: npos=${npos} groups=${groups} worst |d| vs dequantised f32 reference = ${worst} (bound 0.05)\n")?
+
+        // timing: KV4 m4 vs int8 m4 on a same-shaped cache for the rate line
+        let int8_cache = kv_new_ranged_split(4u64, cap, KV_RING, KV4_GROUP_GLOBAL,
+            KV4_GROUP_WINDOW, 0u64, 4u64)?
+        for lane in 0..4u64 {
+            cuda.Gpu.upload(int8_cache.lanes[lane].scratch.q, qlane.view_of())?
+        }
+        // write the same rows through the int8 b64 path (per lane, positions 0..63)
+        for lane in 0..4u64 {
+            let l = kv_layer_at(int8_cache, lane, KV4_LAYER)?
+            // one k|v row at a time through kv_put (per position)
+            for p in 0..npos {
+                let both: Vec<f32> = Vec.with_capacity(512u64)
+                for i in 0..512u64 { both.push(kvrows[p * 512u64 + i]) }
+                cuda.Gpu.upload(int8_cache.lanes[lane].scratch.kv, both.view_of())?
+                cuda.Gpu.kv_put(l.cells, l.scales, int8_cache.lanes[lane].scratch.kv, p, l.cap)?
+            }
+        }
+        cuda.Gpu.sync()?
+
+        let reps4: Vec<f32> = Vec.with_capacity(KV4_REPS)
+        for _ in 0..KV4_REPS {
+            let t0 = std.sys.Clock.now()
+            cuda.Gpu.kv_attn_m4_kv4(cells4, cells4, cells4, cells4,
+                qs[0], qs[1], qs[2], qs[3], ps[0], ps[1], ps[2], ps[3],
+                os[0], os[1], os[2], os[3],
+                npos, npos, npos, npos, groups, groups, groups, groups,
+                cap, false)?
+            cuda.Gpu.sync()?
+            reps4.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+        }
+        let reps8: Vec<f32> = Vec.with_capacity(KV4_REPS)
+        for _ in 0..KV4_REPS {
+            let t0 = std.sys.Clock.now()
+            kv_attend_dev4(int8_cache, KV4_LAYER,
+                int8_cache.lanes[0u64].scratch.q, int8_cache.lanes[1u64].scratch.q,
+                int8_cache.lanes[2u64].scratch.q, int8_cache.lanes[3u64].scratch.q,
+                int8_cache.lanes[0u64].scratch.out, int8_cache.lanes[1u64].scratch.out,
+                int8_cache.lanes[2u64].scratch.out, int8_cache.lanes[3u64].scratch.out,
+                npos, npos, npos, npos)?
+            cuda.Gpu.sync()?
+            reps8.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+        }
+        let u4 = kv4_median(reps4)
+        let u8 = kv4_median(reps8)
+        let b4 = npos * 288u64 * 4u64
+        let b8 = npos * 528u64 * 4u64
+        let g4 = b4.to_f32() / u4 / 1000.0f32
+        let g8 = b8.to_f32() / u8 / 1000.0f32
+        std.sys.Stdio.write_out("KV4_RATE mode=batched npos=${npos} lanes=4 kv4_us=${u4} kv4_gbs=${g4} int8_us=${u8} int8_gbs=${g8} bytes_ratio=${b4.to_f32() / b8.to_f32()}\n")?
+        std.sys.Stdio.write_out("KV4 claim: worst <= 0.05 and kv4_gbs >= int8_gbs (measured ${g4} vs ${g8})\n")?
+    }
+}

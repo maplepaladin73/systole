@@ -1,0 +1,44 @@
+P2 NVFP4 KV probe (CPU only; no GPU)
+
+1. cell sizes
+  per position per layer: int8 528 B | nvfp4 288 B | fp16 1024 B
+  nvfp4/int8 ratio 0.545x -> 55% of the int8 traffic
+
+2. traffic at the operating point (4 lanes, 262144, 17 global layers)
+  int8 : 9.41 GB for the 17 global layer calls (0.55 GB a layer)
+  nvfp4: 5.13 GB for the 17 global layer calls (0.30 GB a layer)
+  fp16 : 18.25 GB for the 17 global layer calls (1.07 GB a layer)
+
+3. decode attention slice (measured m4, 4 lanes @262144)
+  measured: 775.2 us a layer x 17 = 13.18 ms of the 37.78 ms step (34.9 %)
+  measured rate: 693 GB/s (cells only); int8 cells 9.13 GB
+  floor int8  5.10 ms @ 1790 GB/s | floor nvfp4 2.87 ms same rate -> save 2.23 ms
+  floor int8  6.52 ms @ 1400 GB/s | floor nvfp4 3.67 ms same rate -> save 2.85 ms
+  floor int8  13.18 ms @ 693 GB/s | floor nvfp4 7.41 ms same rate -> save 5.77 ms
+  projection at the measured 692 GB/s rate: 13.18 -> 7.41 ms (-5.77 ms, 15.3 % of step)
+
+4. prefill global attention slice (H32, chunk-64, 17 calls)
+  measured: 1589.7 us a call x 17 = 27.0 ms (8.89: 27.0 ms of the ~69-83 ms chunk)
+  per call 134 MB int8 codes -> nvfp4 75 MB (1.78x; 288/512 B per cell)
+  floor int8 74.9 us @ 1790 GB/s | floor nvfp4 42.1 us
+  floor int8 95.7 us @ 1400 GB/s | floor nvfp4 53.8 us
+  floor int8 193.6 us @ 692 GB/s | floor nvfp4 108.9 us
+  at the measured 692 GB/s rate: 1,589.7 us a call -> 894 us projected (no 17-call sum; whole 17-call slice 27.0 -> 15.2 ms)
+
+5. VRAM (13 global layers at 262144 a lane; 13 or 17 in the engine's 52-layer table)
+  17 non-window   : int8 9.56 GB -> nvfp4 5.29 GB (-4.28 GB, 44.7 %)
+  13 named global : int8 7.35 GB -> nvfp4 4.08 GB (-3.27 GB, 44.5 %)
+
+6. format round-trip (CPU emulation of the basalt quantiser)
+  2000 x 256-dim rows: worst abs err 0.5598, worst rel err 1.000
+  (expected worst abs err ~ amax/24: E2M1 half-step 0.25 at scale amax/6)
+
+7. fp16 exactness of code * scale
+  127 scales x 16 codes: all exact in fp16
+
+8. decision
+  nvfp4 cells are 1.83x smaller; decode attention 13.18 -> ~7.4 ms at the measured
+  692 GB/s rate (-5.8 ms = -15 % of the 37.78 ms step); prefill 27.0 -> ~15.2 ms of
+  the chunk at the same ratio; 4 lanes at 262144 save 4.28 GB (17 non-window layers)
+  or 3.27 GB (13 named global layers) of VRAM.
+  verdict: port the format (write + read paths); gate parity at 0.05 and rate.
