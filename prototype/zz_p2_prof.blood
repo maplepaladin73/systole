@@ -1,0 +1,41 @@
+/// P2 profiling arm: the same four-lane 262144-position m4 decode the rate probe times, one
+/// fp4 cache and one int8 cache, so a profiler sees exactly the two kernels the rate compares.
+namespace glimmer
+
+test "p2p four-lane m4 at 262144, int8 then fp4" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
+        let cap: u64 = 262144u64
+        let c8 = kv_new_ranged_split(4u64, cap, KV_RING, 1543u64, 64u64, 3u64, 4u64)?
+        let c4 = kv_new_ranged_split_fp4(4u64, cap, KV_RING, 1543u64, 64u64, 3u64, 4u64)?
+        let k: Vec<f32> = blood_inference.pattern(256u64, 3u64)
+        let v: Vec<f32> = blood_inference.pattern(256u64, 7u64)
+        for lane in 0..4u64 {
+            kv_write(c8, lane, 3u64, cap - 1u64, k.view_of(), v.view_of())?
+            kv_write(c4, lane, 3u64, cap - 1u64, k.view_of(), v.view_of())?
+        }
+        let qh = blood_inference.pattern(32u64 * 128u64, 11u64)
+        for lane in 0..4u64 {
+            cuda.Gpu.upload(c8.lanes[lane].scratch.q, qh.view_of())?
+            cuda.Gpu.upload(c4.lanes[lane].scratch.q, qh.view_of())?
+        }
+        cuda.Gpu.sync()?
+        for which in 0..2u64 {
+            let cx = if which == 0u64 { c8 } else { c4 }
+            let l0 = kv_layer_at(cx, 0u64, 3u64)?
+            let l1 = kv_layer_at(cx, 1u64, 3u64)?
+            let l2 = kv_layer_at(cx, 2u64, 3u64)?
+            let l3 = kv_layer_at(cx, 3u64, 3u64)?
+            cuda.Gpu.kv_attn_m4(l0.cells, l1.cells, l2.cells, l3.cells,
+                l0.scales, l1.scales, l2.scales, l3.scales,
+                cx.lanes[0u64].scratch.q, cx.lanes[1u64].scratch.q,
+                cx.lanes[2u64].scratch.q, cx.lanes[3u64].scratch.q,
+                cx.lanes[0u64].scratch.part8, cx.lanes[1u64].scratch.part8,
+                cx.lanes[2u64].scratch.part8, cx.lanes[3u64].scratch.part8,
+                cx.lanes[0u64].scratch.out, cx.lanes[1u64].scratch.out,
+                cx.lanes[2u64].scratch.out, cx.lanes[3u64].scratch.out,
+                cap, cap, cap, cap, 64u64, 64u64, 64u64, 64u64,
+                l0.cap, l0.windowed, l0.fp4)?
+            cuda.Gpu.sync()?
+        }
+    }
+}

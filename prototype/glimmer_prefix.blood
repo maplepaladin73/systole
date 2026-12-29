@@ -59,8 +59,8 @@ pub fn prefix_pool_new() -> PrefixPool
         len: 0u64,
         tokens: Vec.with_capacity(0u64),
         hash: 0u64,
-        cache0: kv_new_ranged_auto(1u64, PREFIX_CAP, KV_RING, 0u64, N_LAYER)?,
-        cache1: kv_new_ranged_auto(1u64, PREFIX_CAP, KV_RING, CORE_START, CORE_END)?,
+        cache0: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, 0u64, N_LAYER)?,
+        cache1: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, CORE_START, CORE_END)?,
     }
 }
 
@@ -150,8 +150,20 @@ priv fn prefix_copy(dst: KvCache, src: KvCache, dl: u64, sl: u64, n: u64)
         if da.present && sa.present {
             let take = if n < da.cap { n } else { da.cap }
             if take > 0u64 {
-                cuda.Gpu.res_copy(da.cells, 0u64, sa.cells, 0u64, take * 128u64)?
-                cuda.Gpu.res_copy(da.scales, 0u64, sa.scales, 0u64, take * 4u64)?
+                // Both sides come from the same constructor, so both are fp4 or both int8; a
+                // mismatched copy would be a silent layout error, so it is refused instead.
+                if da.fp4 != sa.fp4 {
+                    fail KvError.BadShape
+                }
+                // res_copy counts f32 words: an int8 position is 512 B cells + 16 B scales (128 + 4
+                // words), an NVFP4 one 256 B + 32 B (64 + 8 words).
+                if da.fp4 {
+                    cuda.Gpu.res_copy(da.cells, 0u64, sa.cells, 0u64, take * 64u64)?
+                    cuda.Gpu.res_copy(da.scales, 0u64, sa.scales, 0u64, take * 8u64)?
+                } else {
+                    cuda.Gpu.res_copy(da.cells, 0u64, sa.cells, 0u64, take * 128u64)?
+                    cuda.Gpu.res_copy(da.scales, 0u64, sa.scales, 0u64, take * 4u64)?
+                }
             }
         }
     }
