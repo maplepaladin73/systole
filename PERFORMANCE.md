@@ -5498,3 +5498,24 @@ build blood_inference.main --release` (LIBRARY_PATH=/tmp), `blood test zz_s7d_fa
 (type-check), `python3 probe_duty_schedule.py`. **GPU gate pending** (port 8011 serving, ~25.7 GB
 used): `BLOOD_PACK=<pack> blood test zz_s7d_fair.blood --release --show-output` in a free window;
 expect the table above and PASS. Evidence: `fourlane-s4-forward-evidence/sched-duty-chunk64/`.
+
+### 9.5 chunk-64 prefill merged: 766 tok/s vs 257 tok/s (2.98x), H32 mma attention, duty-cycle recalibration
+
+GPU window (20:21-20:22 on wt-rebase, commit dac3e0d):
+- zz_s7d_fair: PASS (FAIR_LONG 1536, duty cycle 1.97x gain)
+- zz_s7v2_attn_parity: PASS (3 arms: live-cache worst 9.8e-4, dead-cell worst 1.11e-3, first-chunk geometry worst 1.23e-3)
+- zz_s7w2_chunk64_stage: PASS (residual parity, tail rows 52-59 show normal spread)
+- zz_s7w_chunk64: PASS (worst 7.86 tail at positions 55-57, 64/64 argmax equal, rate 766 tok/s vs 257 tok/s, 2.98x)
+- zz_s7x_chunk64_vs_chunk8: PASS (worst 0.527, 64/64 argmax equal)
+
+s7v2c geometry fix: The dev attempt at a one-group arm (cap 64, groups=1) was not a production chunk-64 geometry. kv_span_groups at span 64 returns 16, and groups=1 would only occur if cap <= group (cap 16,384). Fixed to cap 1024, groups 16, npos 1 (the actual first-chunk geometry). Commit dac3e0d.
+
+Merge: PR #34 (perf/prefill-chunk64-wire) merged into main as 2bc2c65 with a detailed merge message citing all GPU gates.
+
+Seat promotion: seats updated to main-v0.1.0+9.5 @ 2bc2c65. Server restarted at 20:23:02, health ok, GPU 25.8 GB.
+
+Live prefill measurement (smoke): 64-token prompt request -> 100.07 ms (~640 tok/s), in range of gate 766 tok/s (HTTP/schedule overhead).
+
+Remaining prefill roofline: weights ~30 ms, H32 attention ~20 ms, elementwise/launch ~33 ms. Next levers: H32 v6 wider query tile (cut KV re-reads), chunk 256/512, W4A4, nvfp4 KV.
+
+Pending: glimmer_kv.blood (13 tests, >17 min) needs its own window; not required for PR #34 merge.
