@@ -485,6 +485,15 @@ pub extern service Sys {
                                 ts_bits: i64, ks: i64) -> i32 = "bi_gemm_nvfp4_w4a16";
     priv fn bi_gemm_nvfp4_p64(codes: i64, scales: i64, x: i64, y: i64,
                             rows: i64, cols: i64, ts_bits: i64, tokens: i64, ks: i64) -> i32 = "bi_gemm_nvfp4_p64";
+    /// P3 W4A4 prefill: activation quantizer, block-scaled FP4 GEMM, reference.
+    priv fn bi_a4_quantize(x: i64, codes: i64, scales: i64, gs: i64,
+                           cols: i64, tokens: i64, fixed_g: i64) -> i32 = "bi_a4_quantize";
+    priv fn bi_gemm_nvfp4_a4(wcodes: i64, wscales: i64, acodes: i64, ascales: i64,
+                             gs: i64, y: i64, rows: i64, cols: i64, ts_bits: i64,
+                             tokens: i64) -> i32 = "bi_gemm_nvfp4_a4";
+    priv fn bi_a4_ref(wcodes: i64, wscales: i64, acodes: i64, ascales: i64,
+                      gs: i64, y: i64, rows: i64, cols: i64, ts_bits: i64,
+                      tokens: i64) -> i32 = "bi_a4_ref";
 
     /// The same eight positions through the same one pass of the codes, with half the activation
     /// floats a lane and two rows in flight: same arguments, bit-identical outputs.

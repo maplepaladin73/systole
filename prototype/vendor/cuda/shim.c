@@ -3955,6 +3955,9 @@ static void * g_kernel_gemm_k4 = 0;
 static void * g_kernel_gemm_tma = 0;
 static void * g_kernel_gemm_w4a16 = 0;
 static void * g_kernel_gemm_p64 = 0;
+static void * g_kernel_a4_quant = 0;
+static void * g_kernel_gemm_a4 = 0;
+static void * g_kernel_a4_ref = 0;
 static void * g_kernel_p64_cvt_x = 0;
 static void * g_kernel_x_split8 = 0;
 static void * g_kernel_gemv_nv4_k8v = 0;
@@ -8630,6 +8633,403 @@ static const char * BI_ATTN_H32_SRC =
     ;
 
 
+// --- P3 W4A4 prefill: activation quantizer + block-scaled FP4 GEMM (a4) ---
+static const char * BI_A4_SRC =
+    "// fourlane-s4-forward-evidence/prefill-w4a4/a4_kernel.cu\n"
+    "//\n"
+    "// P3 (W4A4 prefill): a block-scaled FP4 x FP4 tensor-core GEMM for sm_120\n"
+    "// (mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col\n"
+    "// .f32.e2m1.e2m1.f32.ue4m3), plus the per-row activation quantizer and a\n"
+    "// scalar reference kernel.\n"
+    "//\n"
+    "// The design is the basalt fp4_dense.js tile (`~/refs/basalt/src/prefill/\n"
+    "// fp4_dense.cu`): 128 weight rows x 64 tokens a block, 8 warps, K chunk 128\n"
+    "// values (2 x k64), 4 stages of cp.async, ldmatrix.x4 fragments, the ull\n"
+    "// fragment/scale mapping copied from fp4_dense_tile.cuh:130-190 and the mma\n"
+    "// asm from fp4_dense.cu:112-120. What is not basalt: basalt feeds the tile\n"
+    "// through TMA + mbarrier and bf16 output slabs; this kernel runs a cp.async\n"
+    "// ring (the p64/w4a16 pattern) and a plain f32 [tokens][rows] epilogue.\n"
+    "//\n"
+    "// Code order convention (see the study in README.md): the pack's device codes\n"
+    "// are the pack-swizzle of the on-disk plain k order -- device byte j of an\n"
+    "// 8-byte (16-value) group holds plain pair q(j) with\n"
+    "//   q = {0, 4, 1, 5, 2, 6, 3, 7}  (j = 0..7; pair p = k values 2p, 2p+1).\n"
+    "// The m16n8k64 fragment reads fragment byte offset o as k' = 2o, 2o+1, so the\n"
+    "// weight device plane is read linearly (no byte shuffle) and the activation\n"
+    "// quantizer writes its 8 code bytes a group in the same order: byte j holds\n"
+    "// pair q(j). Both operands then meet at the same true k for every k' and the\n"
+    "// group scale (8 device bytes = 16 values) is the same group on both sides.\n"
+    "//\n"
+    "// Activation scales: one ue4m3 a 16-value group, and one f32 per token gs[t]:\n"
+    "//   g = amax/(6*448) (dynamic, or fixed_g[t] when supplied)\n"
+    "//   sb = e4m3_satfinite(m * (1/g) / 6),  sd = e4m3(sb), inv = 1/(sd*g)\n"
+    "//   code = e2m1(v * inv)    -- basalt fp4_dense_quant.cu:29-51.\n"
+    "// The product then is y[t][r] = ts * gs[t] * sum_k dequant_w * dequant_x.\n"
+    "\n"
+    "#define A4_BR 128\n"
+    "#define A4_BT 64\n"
+    "#define A4_THREADS 256\n"
+    "#define A4_ST 4\n"
+    "#define A4_PF 3\n"
+    "#define A4_CH 128\n"
+    "#define A4_GB 64\n"
+    "#define A4_SC 8\n"
+    "#define A4_SMEM (A4_ST * (A4_BR * A4_GB + A4_BR * A4_SC + A4_BT * A4_GB + A4_BT * A4_SC))\n"
+    "\n"
+    "__device__ __forceinline__ float a4_abs(float v) { return v < 0.0f ? -v : v; }\n"
+    "\n"
+    "// ---- activation quantizer: one block a token row, 256 threads -----------------\n"
+    "extern \"C\" __global__ __launch_bounds__(A4_THREADS) void a4_quantize_rows(\n"
+    "    const float * __restrict__ x,\n"
+    "    unsigned char * __restrict__ codes,\n"
+    "    unsigned char * __restrict__ scales,\n"
+    "    float * __restrict__ gs,\n"
+    "    int cols, int tokens, const float * __restrict__ fixed_g) {\n"
+    "  const int t = (int) blockIdx.x;\n"
+    "  if (t >= tokens) return;\n"
+    "  const int tid = (int) threadIdx.x;\n"
+    "  const int lane = tid & 31;\n"
+    "  const int warp = tid >> 5;\n"
+    "  const int nb = cols >> 4;\n"
+    "  const float * xr = x + (long long) t * cols;\n"
+    "  __shared__ float smax[8];\n"
+    "  float amax = 0.0f;\n"
+    "  for (int g = tid; g < nb; g += A4_THREADS) {\n"
+    "    const float * p = xr + (long long) g * 16;\n"
+    "    const float4 a = *(const float4 *) p;\n"
+    "    const float4 b = *(const float4 *) (p + 4);\n"
+    "    const float4 c = *(const float4 *) (p + 8);\n"
+    "    const float4 d = *(const float4 *) (p + 12);\n"
+    "    const float v[16] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w,\n"
+    "                         c.x, c.y, c.z, c.w, d.x, d.y, d.z, d.w};\n"
+    "    #pragma unroll\n"
+    "    for (int i = 0; i < 16; ++i) {\n"
+    "      const float av = a4_abs(v[i]);\n"
+    "      if (av > amax) amax = av;\n"
+    "    }\n"
+    "  }\n"
+    "  #pragma unroll\n"
+    "  for (int o = 16; o > 0; o >>= 1) {\n"
+    "    const float o2 = __shfl_xor_sync(0xffffffffu, amax, o);\n"
+    "    if (o2 > amax) amax = o2;\n"
+    "  }\n"
+    "  if (lane == 0) smax[warp] = amax;\n"
+    "  __syncthreads();\n"
+    "  if (tid == 0) {\n"
+    "    float m = smax[0];\n"
+    "    #pragma unroll\n"
+    "    for (int i = 1; i < 8; ++i) if (smax[i] > m) m = smax[i];\n"
+    "    smax[0] = m;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const float amax_all = smax[0];\n"
+    "  float g;\n"
+    "  if (fixed_g != 0) g = fixed_g[t];\n"
+    "  else g = amax_all * (1.0f / (6.0f * 448.0f));\n"
+    "  if (tid == 0) gs[t] = g;\n"
+    "  const float inv_g = (g > 0.0f) ? (1.0f / g) : 0.0f;\n"
+    "  for (int gi = tid; gi < nb; gi += A4_THREADS) {\n"
+    "    const float * p = xr + (long long) gi * 16;\n"
+    "    const float4 a = *(const float4 *) p;\n"
+    "    const float4 b = *(const float4 *) (p + 4);\n"
+    "    const float4 c = *(const float4 *) (p + 8);\n"
+    "    const float4 d = *(const float4 *) (p + 12);\n"
+    "    float v[16] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w,\n"
+    "                   c.x, c.y, c.z, c.w, d.x, d.y, d.z, d.w};\n"
+    "    float m = 0.0f;\n"
+    "    #pragma unroll\n"
+    "    for (int i = 0; i < 16; ++i) {\n"
+    "      const float av = a4_abs(v[i]);\n"
+    "      if (av > m) m = av;\n"
+    "    }\n"
+    "    unsigned short sb16 = 0;\n"
+    "    const float q = m * inv_g * (1.0f / 6.0f);\n"
+    "    asm(\"cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\" : \"=h\"(sb16) : \"f\"(0.0f), \"f\"(q));\n"
+    "    const unsigned sb = (unsigned) (sb16 & 0xffu);\n"
+    "    unsigned h2 = 0;\n"
+    "    asm(\"cvt.rn.f16x2.e4m3x2 %0, %1;\" : \"=r\"(h2) : \"h\"((unsigned short) (sb | (sb << 8))));\n"
+    "    const unsigned short lo = (unsigned short) (h2 & 0xffffu);\n"
+    "    float sd = 0.0f;\n"
+    "    asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(sd) : \"h\"(lo));\n"
+    "    const float sd_g = sd * g;\n"
+    "    const float raw_inv = sd_g > 0.0f ? (1.0f / sd_g) : 0.0f;\n"
+    "    float inv = 0.0f;\n"
+    "    if (raw_inv > 0.0f && raw_inv <= 3.0e38f) inv = raw_inv;\n"
+    "    unsigned w0 = 0u, w1 = 0u;\n"
+    "    #pragma unroll\n"
+    "    for (int j = 0; j < 8; ++j) {\n"
+    "      const int pidx = (j & 1) * 4 + (j >> 1);   // device byte j carries plain pair pidx\n"
+    "      unsigned short cc;\n"
+    "      asm(\"{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }\"\n"
+    "          : \"=h\"(cc) : \"f\"(v[2 * pidx] * inv), \"f\"(v[2 * pidx + 1] * inv));\n"
+    "      const unsigned byte = (unsigned) (cc & 0xffu);\n"
+    "      if (j < 4) w0 |= byte << (8 * j);\n"
+    "      else w1 |= byte << (8 * (j - 4));\n"
+    "    }\n"
+    "    unsigned char * cro = codes + (long long) t * (cols >> 1) + (long long) gi * 8;\n"
+    "    *(unsigned *) cro = w0;\n"
+    "    *(unsigned *) (cro + 4) = w1;\n"
+    "    scales[(long long) t * nb + gi] = (unsigned char) sb;\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// ---- the W4A4 GEMM ------------------------------------------------------------\n"
+    "__device__ __forceinline__ unsigned a4_smem(const void * p) {\n"
+    "  return (unsigned) __cvta_generic_to_shared(p);\n"
+    "}\n"
+    "__device__ __forceinline__ void a4_cp16(unsigned d, const void * s, bool live) {\n"
+    "  if (live) asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\\n\" :: \"r\"(d), \"l\"(s));\n"
+    "  else asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16, 0;\\n\" :: \"r\"(d), \"l\"(s));\n"
+    "}\n"
+    "__device__ __forceinline__ void a4_cp8(unsigned d, const void * s, bool live) {\n"
+    "  if (live) asm volatile(\"cp.async.ca.shared.global [%0], [%1], 8;\\n\" :: \"r\"(d), \"l\"(s));\n"
+    "  else asm volatile(\"cp.async.ca.shared.global [%0], [%1], 8, 0;\\n\" :: \"r\"(d), \"l\"(s));\n"
+    "}\n"
+    "__device__ __forceinline__ void a4_commit(void) {\n"
+    "  asm volatile(\"cp.async.commit_group;\\n\" ::: \"memory\");\n"
+    "}\n"
+    "template <int N>\n"
+    "__device__ __forceinline__ void a4_wait(void) {\n"
+    "  asm volatile(\"cp.async.wait_group %0;\\n\" :: \"n\"(N) : \"memory\");\n"
+    "}\n"
+    "__device__ __forceinline__ void a4_ldmatrix_x4(unsigned & r0, unsigned & r1, unsigned & r2, unsigned & r3,\n"
+    "                                               unsigned addr) {\n"
+    "  asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\\n\"\n"
+    "               : \"=r\"(r0), \"=r\"(r1), \"=r\"(r2), \"=r\"(r3)\n"
+    "               : \"r\"(addr));\n"
+    "}\n"
+    "__device__ __forceinline__ void a4_mma(float * c, const unsigned * a, unsigned b0, unsigned b1,\n"
+    "                                       unsigned sfa, unsigned sfb) {\n"
+    "  constexpr unsigned short kId = 0;\n"
+    "  asm volatile(\"mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 \"\n"
+    "               \"{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\\n\"\n"
+    "               : \"+f\"(c[0]), \"+f\"(c[1]), \"+f\"(c[2]), \"+f\"(c[3])\n"
+    "               : \"r\"(a[0]), \"r\"(a[1]), \"r\"(a[2]), \"r\"(a[3]), \"r\"(b0), \"r\"(b1), \"r\"(sfa), \"h\"(kId), \"h\"(kId),\n"
+    "                 \"r\"(sfb), \"h\"(kId), \"h\"(kId));\n"
+    "}\n"
+    "\n"
+    "// rows: weight rows (any >= 1), cols: K (multiple of 128).  tokens: any >= 1.\n"
+    "// wcodes/wscales: the pack's device plane [rows][cols/2] / [rows][cols/16].\n"
+    "// acodes/ascales: a4_quantize_rows output [tokens][cols/2] / [tokens][cols/16],\n"
+    "// gs: [tokens].  y: [tokens][rows] f32.\n"
+    "extern \"C\" __global__ __launch_bounds__(A4_THREADS, 1) void gemm_nvfp4_a4(\n"
+    "    const unsigned char * __restrict__ wcodes,\n"
+    "    const unsigned char * __restrict__ wscales,\n"
+    "    const unsigned char * __restrict__ acodes,\n"
+    "    const unsigned char * __restrict__ ascales,\n"
+    "    const float * __restrict__ gs,\n"
+    "    float * __restrict__ y,\n"
+    "    int rows, int cols, float ts, int tokens) {\n"
+    "  const int tid = (int) threadIdx.x;\n"
+    "  const int warp = tid >> 5;\n"
+    "  const int lane = tid & 31;\n"
+    "  const int tok_tiles = (tokens + A4_BT - 1) / A4_BT;\n"
+    "  const int tok_tile = (int) blockIdx.x % tok_tiles;\n"
+    "  const int row_tile = (int) blockIdx.x / tok_tiles;\n"
+    "  const int first = row_tile * A4_BR;\n"
+    "  const int token_begin = tok_tile * A4_BT;\n"
+    "  const int ngroups = cols >> 4;\n"
+    "  const int nchunk = cols >> 7;\n"
+    "  const long long halfcols = (long long) (cols >> 1);\n"
+    "\n"
+    "  extern __shared__ __align__(16) unsigned char a4_buf[];\n"
+    "  unsigned char * swc = a4_buf;                                          // ST * 128 * 64\n"
+    "  unsigned char * sws = swc + A4_ST * A4_BR * A4_GB;                     // ST * 128 * 8\n"
+    "  unsigned char * sac = sws + A4_ST * A4_BR * A4_SC;                     // ST * 64 * 64\n"
+    "  unsigned char * sas = sac + A4_ST * A4_BT * A4_GB;                     // ST * 64 * 8\n"
+    "\n"
+    "  auto a4_stage = [&](int c, int slot) {\n"
+    "    #pragma unroll\n"
+    "    for (int k = 0; k < 2; ++k) {\n"
+    "      const int p = tid + k * A4_THREADS;\n"
+    "      const int r = p >> 2;\n"
+    "      const int j = p & 3;\n"
+    "      const int grow = first + r;\n"
+    "      const long long off = (long long) c * A4_GB + (long long) j * 16;\n"
+    "      const bool live = (grow < rows) && (off + 16 <= halfcols);\n"
+    "      const unsigned char * src = wcodes + (live ? (long long) grow * halfcols + off : 0);\n"
+    "      const int swz = j ^ ((r >> 1) & 3);\n"
+    "      a4_cp16(a4_smem(swc + slot * (A4_BR * A4_GB) + r * A4_GB + swz * 16), src, live);\n"
+    "    }\n"
+    "    {\n"
+    "      const int r = tid >> 2;\n"
+    "      const int j = tid & 3;\n"
+    "      const int gtok = token_begin + r;\n"
+    "      const long long off = (long long) c * A4_GB + (long long) j * 16;\n"
+    "      const bool live = (gtok < tokens) && (off + 16 <= halfcols);\n"
+    "      const unsigned char * src = acodes + (live ? (long long) gtok * halfcols + off : 0);\n"
+    "      const int swz = j ^ ((r >> 1) & 3);\n"
+    "      a4_cp16(a4_smem(sac + slot * (A4_BT * A4_GB) + r * A4_GB + swz * 16), src, live);\n"
+    "    }\n"
+    "    if (tid < A4_BR) {\n"
+    "      const int r = tid;\n"
+    "      const int grow = first + r;\n"
+    "      const long long off = (long long) c * A4_SC;\n"
+    "      const bool live = (grow < rows) && (off + A4_SC <= (long long) ngroups);\n"
+    "      const unsigned char * src = wscales + (live ? (long long) grow * ngroups + off : 0);\n"
+    "      a4_cp8(a4_smem(sws + slot * (A4_BR * A4_SC) + r * A4_SC), src, live);\n"
+    "    }\n"
+    "    if (tid < A4_BT) {\n"
+    "      const int r = tid;\n"
+    "      const int gtok = token_begin + r;\n"
+    "      const long long off = (long long) c * A4_SC;\n"
+    "      const bool live = (gtok < tokens) && (off + A4_SC <= (long long) ngroups);\n"
+    "      const unsigned char * src = ascales + (live ? (long long) gtok * ngroups + off : 0);\n"
+    "      a4_cp8(a4_smem(sas + slot * (A4_BT * A4_SC) + r * A4_SC), src, live);\n"
+    "    }\n"
+    "    a4_commit();\n"
+    "  };\n"
+    "\n"
+    "  #pragma unroll\n"
+    "  for (int i = 0; i < A4_PF; ++i) {\n"
+    "    if (i < nchunk) a4_stage(i, i);\n"
+    "    else a4_commit();\n"
+    "  }\n"
+    "\n"
+    "  float acc[4][2][4];\n"
+    "  #pragma unroll\n"
+    "  for (int mm = 0; mm < 4; ++mm)\n"
+    "    #pragma unroll\n"
+    "    for (int mn = 0; mn < 2; ++mn)\n"
+    "      #pragma unroll\n"
+    "      for (int e = 0; e < 4; ++e) acc[mm][mn][e] = 0.0f;\n"
+    "\n"
+    "  // fragment constants (fp4_dense_tile.cuh:130-137)\n"
+    "  const int a_matrix = lane >> 3;\n"
+    "  const int a_row_offset = (lane & 7) + ((a_matrix & 1) << 3);\n"
+    "  const int a_column_byte = (a_matrix >> 1) * 16;\n"
+    "  const int b_row_offset = (lane & 7) + ((lane >> 4) * 8);\n"
+    "  const int b_column_byte = ((lane >> 3) & 1) * 16;\n"
+    "  const int sfa_row = ((lane & 1) << 3) | (lane >> 2);\n"
+    "  const int sfb_row = lane >> 2;\n"
+    "\n"
+    "  for (int c = 0; c < nchunk; ++c) {\n"
+    "    const int slot = c % A4_ST;\n"
+    "    a4_wait<A4_PF - 1>();\n"
+    "    __syncthreads();\n"
+    "    const unsigned char * wc = swc + slot * (A4_BR * A4_GB);\n"
+    "    const unsigned char * ws = sws + slot * (A4_BR * A4_SC);\n"
+    "    const unsigned char * ac = sac + slot * (A4_BT * A4_GB);\n"
+    "    const unsigned char * as = sas + slot * (A4_BT * A4_SC);\n"
+    "    #pragma unroll\n"
+    "    for (int k64 = 0; k64 < 2; ++k64) {\n"
+    "      unsigned af[4][4];\n"
+    "      #pragma unroll\n"
+    "      for (int mm = 0; mm < 4; ++mm) {\n"
+    "        const int row = mm * 16 + a_row_offset;\n"
+    "        const int lb = k64 * 32 + a_column_byte;\n"
+    "        const int pb = ((lb >> 4) ^ ((row >> 1) & 3)) * 16 + (lb & 15);\n"
+    "        a4_ldmatrix_x4(af[mm][0], af[mm][1], af[mm][2], af[mm][3], a4_smem(ac + row * A4_GB + pb));\n"
+    "      }\n"
+    "      unsigned asc[4];\n"
+    "      #pragma unroll\n"
+    "      for (int mm = 0; mm < 4; ++mm)\n"
+    "        asc[mm] = *(const unsigned *) (as + (mm * 16 + sfa_row) * A4_SC + k64 * 4);\n"
+    "      unsigned bf[2][2];\n"
+    "      {\n"
+    "        const int row = warp * 16 + b_row_offset;\n"
+    "        const int lb = k64 * 32 + b_column_byte;\n"
+    "        const int pb = ((lb >> 4) ^ ((row >> 1) & 3)) * 16 + (lb & 15);\n"
+    "        a4_ldmatrix_x4(bf[0][0], bf[0][1], bf[1][0], bf[1][1], a4_smem(wc + row * A4_GB + pb));\n"
+    "      }\n"
+    "      unsigned bsc[2];\n"
+    "      #pragma unroll\n"
+    "      for (int mn = 0; mn < 2; ++mn)\n"
+    "        bsc[mn] = *(const unsigned *) (ws + (warp * 16 + mn * 8 + sfb_row) * A4_SC + k64 * 4);\n"
+    "      #pragma unroll\n"
+    "      for (int mm = 0; mm < 4; ++mm)\n"
+    "        #pragma unroll\n"
+    "        for (int mn = 0; mn < 2; ++mn)\n"
+    "          a4_mma(acc[mm][mn], af[mm], bf[mn][0], bf[mn][1], asc[mm], bsc[mn]);\n"
+    "    }\n"
+    "    const int cnext = c + A4_PF;\n"
+    "    if (cnext < nchunk) a4_stage(cnext, cnext % A4_ST);\n"
+    "    else a4_commit();\n"
+    "  }\n"
+    "  a4_wait<0>();\n"
+    "\n"
+    "  // epilogue: d[0],d[1] = token (lane>>2), weight rows 2t4, 2t4+1 of the\n"
+    "  // fragment; d[2],d[3] = token (lane>>2)+8 (fp4_dense_tile.cuh:265-285).\n"
+    "  #pragma unroll\n"
+    "  for (int mm = 0; mm < 4; ++mm) {\n"
+    "    const int t0 = token_begin + mm * 16 + (lane >> 2);\n"
+    "    const int t1 = t0 + 8;\n"
+    "    const float g0 = (t0 < tokens) ? gs[t0] * ts : 0.0f;\n"
+    "    const float g1 = (t1 < tokens) ? gs[t1] * ts : 0.0f;\n"
+    "    #pragma unroll\n"
+    "    for (int mn = 0; mn < 2; ++mn) {\n"
+    "      const int r = first + warp * 16 + mn * 8 + 2 * (lane & 3);\n"
+    "      if (r < rows) {\n"
+    "        if (t0 < tokens) y[(long long) t0 * rows + r] = acc[mm][mn][0] * g0;\n"
+    "        if (t1 < tokens) y[(long long) t1 * rows + r] = acc[mm][mn][2] * g1;\n"
+    "      }\n"
+    "      if (r + 1 < rows) {\n"
+    "        if (t0 < tokens) y[(long long) t0 * rows + r + 1] = acc[mm][mn][1] * g0;\n"
+    "        if (t1 < tokens) y[(long long) t1 * rows + r + 1] = acc[mm][mn][3] * g1;\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// ---- scalar reference: y[t][r] = ts*gs[t] * sum_k w*k * x*k in f32 -----------\n"
+    "// Reads the same device planes the GEMM reads; a group's two operands share the\n"
+    "// byte offset so the true k labels cancel (see the order convention above).\n"
+    "__device__ __forceinline__ float a4_e2m1(unsigned n) {\n"
+    "  const unsigned mag = n & 7u;\n"
+    "  float v;\n"
+    "  if (mag == 0u) v = 0.0f;\n"
+    "  else if (mag == 1u) v = 0.5f;\n"
+    "  else if (mag == 2u) v = 1.0f;\n"
+    "  else if (mag == 3u) v = 1.5f;\n"
+    "  else if (mag == 4u) v = 2.0f;\n"
+    "  else if (mag == 5u) v = 3.0f;\n"
+    "  else if (mag == 6u) v = 4.0f;\n"
+    "  else v = 6.0f;\n"
+    "  return (n & 8u) ? -v : v;\n"
+    "}\n"
+    "__device__ __forceinline__ float a4_e4m3(unsigned b) {\n"
+    "  const unsigned s = (b >> 7) & 1u, e = (b >> 3) & 15u, m = b & 7u;\n"
+    "  if (e == 15u && m == 7u) return s ? -480.0f : 480.0f;\n"
+    "  float v;\n"
+    "  if (e == 0u) v = (float) m * (1.0f / 512.0f);\n"
+    "  else v = __uint_as_float(((e + 120u) << 23) | (m << 20));\n"
+    "  return s ? -v : v;\n"
+    "}\n"
+    "\n"
+    "extern \"C\" __global__ void a4_ref(\n"
+    "    const unsigned char * __restrict__ wcodes,\n"
+    "    const unsigned char * __restrict__ wscales,\n"
+    "    const unsigned char * __restrict__ acodes,\n"
+    "    const unsigned char * __restrict__ ascales,\n"
+    "    const float * __restrict__ gs,\n"
+    "    float * __restrict__ y,\n"
+    "    int rows, int cols, float ts, int tokens) {\n"
+    "  const int t = (int) blockIdx.x;\n"
+    "  if (t >= tokens) return;\n"
+    "  const int ngroups = cols >> 4;\n"
+    "  for (int r = (int) threadIdx.x; r < rows; r += (int) blockDim.x) {\n"
+    "    const unsigned char * wrow = wcodes + (long long) r * (cols >> 1);\n"
+    "    const unsigned char * wsc = wscales + (long long) r * ngroups;\n"
+    "    const unsigned char * arow = acodes + (long long) t * (cols >> 1);\n"
+    "    const unsigned char * asc = ascales + (long long) t * ngroups;\n"
+    "    float acc = 0.0f;\n"
+    "    for (int g = 0; g < ngroups; ++g) {\n"
+    "      const float ws = a4_e4m3(wsc[g]);\n"
+    "      const float as = a4_e4m3(asc[g]);\n"
+    "      const float s = ws * as;\n"
+    "      for (int j = 0; j < 8; ++j) {\n"
+    "        const unsigned wb = wrow[g * 8 + j];\n"
+    "        const unsigned ab = arow[g * 8 + j];\n"
+    "        float p = a4_e2m1(wb & 15u) * a4_e2m1(ab & 15u);\n"
+    "        p += a4_e2m1(wb >> 4) * a4_e2m1(ab >> 4);\n"
+    "        acc += s * p;\n"
+    "      }\n"
+    "    }\n"
+    "    y[(long long) t * rows + r] = acc * (ts * gs[t]);\n"
+    "  }\n"
+    "}\n"
+    "\n";
+
 static int32_t bi_kernels_init(void) {
     if (g_kernel_state != 0) {
         return g_kernel_state < 0 ? g_kernel_state : 0;
@@ -8676,7 +9076,7 @@ static int32_t bi_kernels_init(void) {
     // pair, which needs KVC_DIM and the other defines.
     const char * const bi_src_parts[] = {BI_KERNEL_SRC, BI_LORA_L4_SRC, BI_KV_L4_SRC,
                                          BI_KV_F_SRC, BI_KV_M_SRC, BI_KV_MP_SRC, BI_KV_M4_SRC,
-                                         BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, BI_W4A16_SRC, BI_P64_SRC, BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, BI_CHUNK64_SRC, 0};
+                                         BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, BI_W4A16_SRC, BI_P64_SRC, BI_A4_SRC, BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, BI_CHUNK64_SRC, 0};
     size_t src_len = 1;
     for (int i = 0; bi_src_parts[i] != 0; ++i) {
         src_len += strlen(bi_src_parts[i]);
@@ -8711,10 +9111,20 @@ static int32_t bi_kernels_init(void) {
     char virtual_[32];
     build_arch(exact, sizeof exact, "sm_", cc_major, cc_minor);
     build_arch(virtual_, sizeof virtual_, "compute_", cc_major, cc_minor);
+    // The family-specific target first: the P3 W4A4 kernels use sm_120a-only
+    // instructions (mma.kind::mxf4nvf4.block_scale, cvt.e2m1x2).  NVRTC
+    // accepts them under the plain arch too (it emits PTX without assembling
+    // it), so a plain `sm_120` attempt would win the loop and the module load
+    // would then fail; the `a` targets are tried first and NVRTC rejects them
+    // where they do not exist (Hopper and older), falling through to plain.
+    char exact_a[32];
+    char virtual_a[32];
+    snprintf(exact_a, sizeof exact_a, "%sa", exact);
+    snprintf(virtual_a, sizeof virtual_a, "%sa", virtual_);
 
     const char * chosen = 0;
-    const char * attempts[2] = {exact, virtual_};
-    for (int i = 0; i < 2; i++) {
+    const char * attempts[4] = {exact_a, virtual_a, exact, virtual_};
+    for (int i = 0; i < 4; i++) {
         char opt[64];
         snprintf(opt, sizeof opt, "--gpu-architecture=%s", attempts[i]);
         const char * opts[2] = {opt, "--std=c++17"};
@@ -8811,6 +9221,9 @@ static int32_t bi_kernels_init(void) {
     void * fn_gemm_tma = 0;
     void * fn_gemm_w4a16 = 0;
     void * fn_gemm_p64 = 0;
+    void * fn_a4_quant = 0;
+    void * fn_gemm_a4 = 0;
+    void * fn_a4_ref = 0;
     void * fn_p64_cvt_x = 0;
     void * fn_x_split8 = 0;
     void * fn_gemv_nv4_k8v = 0;
@@ -8905,6 +9318,9 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_gemm_tma, mod, "gemm_nvfp4_tma") != 0
         || cu_fn(&fn_gemm_w4a16, mod, "gemm_nvfp4_w4a16") != 0
         || cu_fn(&fn_gemm_p64, mod, "gemm_nvfp4_p64") != 0
+        || cu_fn(&fn_a4_quant, mod, "a4_quantize_rows") != 0
+        || cu_fn(&fn_gemm_a4, mod, "gemm_nvfp4_a4") != 0
+        || cu_fn(&fn_a4_ref, mod, "a4_ref") != 0
         || cu_fn(&fn_p64_cvt_x, mod, "p64_cvt_x") != 0
         || cu_fn(&fn_x_split8, mod, "x_split8i") != 0
         || cu_fn(&fn_gemv_nv4_k8v, mod, "gemv_nvfp4_k8v") != 0
@@ -9005,6 +9421,9 @@ static int32_t bi_kernels_init(void) {
     g_kernel_gemm_tma = fn_gemm_tma;
     g_kernel_gemm_w4a16 = fn_gemm_w4a16;
     g_kernel_gemm_p64 = fn_gemm_p64;
+    g_kernel_a4_quant = fn_a4_quant;
+    g_kernel_gemm_a4 = fn_gemm_a4;
+    g_kernel_a4_ref = fn_a4_ref;
     g_kernel_p64_cvt_x = fn_p64_cvt_x;
     g_kernel_x_split8 = fn_x_split8;
     g_kernel_gemv_nv4_k8v = fn_gemv_nv4_k8v;
@@ -12049,6 +12468,186 @@ int32_t bi_gemm_nvfp4_p64(int64_t codes, int64_t scales, int64_t x, int64_t y,
         smem_ready_p64 = 1;
     }
     rc = launch(g_kernel_gemm_p64, gx, 1, 1, 512, 1, 1, 92160, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+// P3 W4A4 prefill: the per-token activation quantizer (one block a token row),
+// the block-scaled FP4 GEMM (128 weight rows x 64 tokens a block, 256 threads,
+// dynamic smem 55,296 B) and the scalar reference kernel of the gate.
+int32_t bi_a4_quantize(int64_t x, int64_t codes, int64_t scales, int64_t gs,
+                       int64_t cols, int64_t tokens, int64_t fixed_g) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    bi_slot * s_x = resolve(x);
+    bi_slot * s_codes = resolve(codes);
+    bi_slot * s_scales = resolve(scales);
+    bi_slot * s_gs = resolve(gs);
+    if (s_x == 0 || s_codes == 0 || s_scales == 0 || s_gs == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (cols <= 0 || cols % 128 != 0 || tokens <= 0 || tokens > 0x7fffffff) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t groups = cols / 16;
+    if (s_x->bytes < (bi_size_t) (tokens * cols * 4) ||
+        s_codes->bytes < (bi_size_t) (tokens * (cols / 2)) ||
+        s_scales->bytes < (bi_size_t) (tokens * groups) ||
+        s_gs->bytes < (bi_size_t) (tokens * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t fixed_addr = 0;
+    if (fixed_g != 0) {
+        bi_slot * s_f = resolve(fixed_g);
+        if (s_f == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+        if (s_f->bytes < (bi_size_t) (tokens * 4)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        fixed_addr = s_f->address;
+    }
+    int64_t x_addr = s_x->address;
+    int64_t codes_addr = s_codes->address;
+    int64_t scales_addr = s_scales->address;
+    int64_t gs_addr = s_gs->address;
+    int i_cols = (int) cols;
+    int i_tokens = (int) tokens;
+    void * args[] = {&x_addr, &codes_addr, &scales_addr, &gs_addr,
+                     &i_cols, &i_tokens, &fixed_addr};
+    int rc = launch(g_kernel_a4_quant, (unsigned) tokens, 1, 1, 256, 1, 1, 0,
+                    (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+int32_t bi_gemm_nvfp4_a4(int64_t wcodes, int64_t wscales, int64_t acodes, int64_t ascales,
+                         int64_t gs, int64_t y, int64_t rows, int64_t cols, int64_t ts_bits,
+                         int64_t tokens) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    bi_slot * s_wc = resolve(wcodes);
+    bi_slot * s_ws = resolve(wscales);
+    bi_slot * s_ac = resolve(acodes);
+    bi_slot * s_as = resolve(ascales);
+    bi_slot * s_gs = resolve(gs);
+    bi_slot * s_y = resolve(y);
+    if (s_wc == 0 || s_ws == 0 || s_ac == 0 || s_as == 0 || s_gs == 0 || s_y == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (rows <= 0 || cols <= 0 || cols % 128 != 0 || tokens <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t groups = cols / 16;
+    if (s_wc->bytes < (bi_size_t) (rows * (cols / 2)) ||
+        s_ws->bytes < (bi_size_t) (rows * groups) ||
+        s_ac->bytes < (bi_size_t) (tokens * (cols / 2)) ||
+        s_as->bytes < (bi_size_t) (tokens * groups) ||
+        s_gs->bytes < (bi_size_t) (tokens * 4) ||
+        s_y->bytes < (bi_size_t) (tokens * rows * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t row_tiles = (rows + 127) / 128;
+    int64_t tok_tiles = (tokens + 63) / 64;
+    int64_t gx = row_tiles * tok_tiles;
+    if (gx <= 0 || gx > 0x7fffffff) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t wc_addr = s_wc->address;
+    int64_t ws_addr = s_ws->address;
+    int64_t ac_addr = s_ac->address;
+    int64_t as_addr = s_as->address;
+    int64_t gs_addr = s_gs->address;
+    int64_t y_addr = s_y->address;
+    int i_rows = (int) rows;
+    int i_cols = (int) cols;
+    int i_tokens = (int) tokens;
+    float ts;
+    memcpy(&ts, &ts_bits, sizeof(float));
+    void * args[] = {&wc_addr, &ws_addr, &ac_addr, &as_addr, &gs_addr, &y_addr,
+                     &i_rows, &i_cols, &ts, &i_tokens};
+    // dynamic smem 55,296 B > 48 KB: one-time opt-in (attribute 8 = MAX_DYNAMIC_SHARED)
+    static int smem_ready_a4 = 0;
+    if (smem_ready_a4 == 0) {
+        static const char * const attr_drv_names[] = {"libcuda.so.1", "libcuda.so", 0};
+        void * attr_drv = bi_dlopen_first(attr_drv_names);
+        typedef int (*bi_fn_cufattr)(void *, int, int, void *);
+        bi_fn_cufattr cu_fattr = (bi_fn_cufattr) dlsym(attr_drv, "cuFuncSetAttribute");
+        if (cu_fattr == 0 || cu_fattr(g_kernel_gemm_a4, 8, 55296, 0) != 0) {
+            return BI_ERR_KERNEL_LAUNCH;
+        }
+        smem_ready_a4 = 1;
+    }
+    int rc = launch(g_kernel_gemm_a4, (unsigned) gx, 1, 1, 256, 1, 1, 55296,
+                    (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+int32_t bi_a4_ref(int64_t wcodes, int64_t wscales, int64_t acodes, int64_t ascales,
+                  int64_t gs, int64_t y, int64_t rows, int64_t cols, int64_t ts_bits,
+                  int64_t tokens) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    bi_slot * s_wc = resolve(wcodes);
+    bi_slot * s_ws = resolve(wscales);
+    bi_slot * s_ac = resolve(acodes);
+    bi_slot * s_as = resolve(ascales);
+    bi_slot * s_gs = resolve(gs);
+    bi_slot * s_y = resolve(y);
+    if (s_wc == 0 || s_ws == 0 || s_ac == 0 || s_as == 0 || s_gs == 0 || s_y == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (rows <= 0 || cols <= 0 || cols % 128 != 0 || tokens <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t groups = cols / 16;
+    if (s_wc->bytes < (bi_size_t) (rows * (cols / 2)) ||
+        s_ws->bytes < (bi_size_t) (rows * groups) ||
+        s_ac->bytes < (bi_size_t) (tokens * (cols / 2)) ||
+        s_as->bytes < (bi_size_t) (tokens * groups) ||
+        s_gs->bytes < (bi_size_t) (tokens * 4) ||
+        s_y->bytes < (bi_size_t) (tokens * rows * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t wc_addr = s_wc->address;
+    int64_t ws_addr = s_ws->address;
+    int64_t ac_addr = s_ac->address;
+    int64_t as_addr = s_as->address;
+    int64_t gs_addr = s_gs->address;
+    int64_t y_addr = s_y->address;
+    int i_rows = (int) rows;
+    int i_cols = (int) cols;
+    int i_tokens = (int) tokens;
+    float ts;
+    memcpy(&ts, &ts_bits, sizeof(float));
+    void * args[] = {&wc_addr, &ws_addr, &ac_addr, &as_addr, &gs_addr, &y_addr,
+                     &i_rows, &i_cols, &ts, &i_tokens};
+    int rc = launch(g_kernel_a4_ref, (unsigned) tokens, 1, 1, 128, 1, 1, 0,
+                    (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }

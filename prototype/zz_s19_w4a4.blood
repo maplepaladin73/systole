@@ -1,0 +1,490 @@
+/// P3 gate: W4A4 prefill -- the per-token activation quantizer (`a4_quantize_rows`)
+/// and the block-scaled FP4 GEMM (`gemm_nvfp4_a4`, mma.kind::mxf4nvf4 m16n8k64),
+/// plus the scalar reference kernel (`a4_ref`).
+///
+/// Arms:
+///   1. quantizer bound: the GPU quantizer's reconstruction (dequantized codes x
+///      group scale x token scale) within 0.18 * amax + 1e-6 of the input;
+///   2. parity: 48 x 6656, 8 tokens, the GEMM and the scalar reference against a
+///      host f32 product of the dequantized weights and the dequantized
+///      activations; worst |d| <= 0.05 and >= 7 of 8 tokens agree on the argmax;
+///      plus a 100-token tail arm (tokens not a multiple of 64) device-to-device
+///      against the scalar reference;
+///   3. rate: the five layer shapes, cold, the quantizer and the GEMM timed
+///      separately, against gemm_nvfp4_p64 at 64 tokens (the current chunk-64
+///      prefill weight path).  Projection: 52 layers x 5 shapes, tokens
+///      64/512/2048.  Claims: the a4 quantize+GEMM at 64 tokens >= 1.2x faster
+///      than p64 at 64 tokens, and the projected 2048-token GEMM slice >= 3000
+///      tok/s.
+///
+/// Command (GPU window; BLOOD_PACK set):
+///   blood test zz_s19_w4a4.blood --release --show-output
+namespace blood_inference
+
+priv const A4_SLOTS: u64 = 6u64
+priv const A4_FLUSH: u64 = 5u64
+priv const A4_CHUNK_FLOATS: u64 = 4096u64
+priv const A4_CHUNK_BYTES: u64 = A4_CHUNK_FLOATS * 4u64
+priv const A4_PAR_ROWS: u64 = 48u64
+priv const A4_PAR_COLS: u64 = 6656u64
+priv const A4_PAR_TOKENS: u64 = 8u64
+priv const A4_TAIL_TOKENS: u64 = 100u64
+priv const A4_COLD_REPS: u64 = 4u64
+priv const A4_MAX_ROWS: u64 = 19968u64
+priv const A4_MAX_COLS: u64 = 19968u64
+priv const A4_MAX_TOKENS: u64 = 2048u64
+priv const A4_T0: u64 = 64u64
+priv const A4_T1: u64 = 512u64
+priv const A4_T2: u64 = 2048u64
+priv const A4_TS: f32 = 0.00016421f32
+priv const A4_LAYERS: f32 = 52.0f32
+
+priv fn a4_round_up(n: u64, m: u64) -> u64 {
+    ((n + m - 1u64) / m) * m
+}
+
+priv fn a4_product_bytes(rows: u64, cols: u64) -> u64 {
+    rows * (cols / 2u64) + rows * (cols / 16u64)
+}
+
+priv fn a4_shape_name(i: u64) -> str {
+    match i {
+        0u64 => "attn q|gate|k|v",
+        1u64 => "attn output    ",
+        2u64 => "ffn gate       ",
+        3u64 => "ffn up         ",
+        4u64 => "ffn down       ",
+        _ => "flush (16384^2) ",
+    }
+}
+
+/// One raw byte out of a device buffer viewed as f32 words (little-endian).
+priv fn a4_byte_at(words: [f32], i: u64) -> u8 {
+    let w = words[i >> 2u64].to_bits()
+    ((w >> ((i & 3u64).to_u32() * 8u32)) & 255u32).to_u8()
+}
+
+priv fn a4_fill(dev: cuda.Buffer, chunk: [f32]) needs { cuda.Gpu } fails { cuda.Error } {
+    let total = dev.bytes / 4u64
+    let at: u64 = 0u64
+    while at < total {
+        cuda.Gpu.upload_at(dev, at, chunk)?
+        at = at + chunk.len()
+    }
+}
+
+priv fn a4_p64_launch(codes: cuda.Buffer, scales: cuda.Buffer, x: cuda.Buffer, y: cuda.Buffer,
+                      rows: u64, cols: u64, ts: f32, tokens: u64) needs { cuda.Gpu } fails { cuda.Error } {
+    cuda.Gpu.gemm_nvfp4_p64_ks(codes, scales, x, y, rows, cols, ts, tokens, 0u64)?
+}
+
+priv fn a4_quant_launch(x: cuda.Buffer, codes: cuda.Buffer, scales: cuda.Buffer, gs: cuda.Buffer,
+                        cols: u64, tokens: u64) needs { cuda.Gpu } fails { cuda.Error } {
+    cuda.Gpu.a4_quantize(x, codes, scales, gs, cols, tokens)?
+}
+
+priv fn a4_gemm_launch(wcodes: cuda.Buffer, wscales: cuda.Buffer, acodes: cuda.Buffer,
+                       ascales: cuda.Buffer, gs: cuda.Buffer, y: cuda.Buffer,
+                       rows: u64, cols: u64, ts: f32, tokens: u64) needs { cuda.Gpu } fails { cuda.Error } {
+    cuda.Gpu.gemm_nvfp4_a4(wcodes, wscales, acodes, ascales, gs, y, rows, cols, ts, tokens)?
+}
+
+priv fn a4_ref_launch(wcodes: cuda.Buffer, wscales: cuda.Buffer, acodes: cuda.Buffer,
+                      ascales: cuda.Buffer, gs: cuda.Buffer, y: cuda.Buffer,
+                      rows: u64, cols: u64, ts: f32, tokens: u64) needs { cuda.Gpu } fails { cuda.Error } {
+    cuda.Gpu.a4_ref(wcodes, wscales, acodes, ascales, gs, y, rows, cols, ts, tokens)?
+}
+
+test "P3 W4A4 prefill: quantizer bound, GEMM parity and the chunk-512/2048 rate lever" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        let s_rows: [u64; 6] = [8704u64, 6656u64, 19968u64, 19968u64, 6656u64, 16384u64]
+        let s_cols: [u64; 6] = [6656u64, 4096u64, 6656u64, 6656u64, 19968u64, 16384u64]
+        let ts: f32 = A4_TS
+
+        std.sys.Stdio.write_out("W4A4 prefill (P3): a4_quantize_rows + gemm_nvfp4_a4 (mxf4nvf4 m16n8k64)\n")?
+        std.sys.Stdio.write_out("  reference a4_ref (scalar) and a host f32 product of dequantized operands\n")?
+        std.sys.Stdio.write_out("  cold: each arm is (work, 150994944 B flush), the flush's own cost subtracted\n")?
+
+        let dev_codes: [cuda.Buffer; 6] = [
+            cuda.Gpu.alloc(a4_round_up(s_rows[0u64] * (s_cols[0u64] / 2u64), A4_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(a4_round_up(s_rows[1u64] * (s_cols[1u64] / 2u64), A4_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(a4_round_up(s_rows[2u64] * (s_cols[2u64] / 2u64), A4_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(a4_round_up(s_rows[3u64] * (s_cols[3u64] / 2u64), A4_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(a4_round_up(s_rows[4u64] * (s_cols[4u64] / 2u64), A4_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(a4_round_up(s_rows[5u64] * (s_cols[5u64] / 2u64), A4_CHUNK_BYTES))?,
+        ]
+        let dev_scales: [cuda.Buffer; 6] = [
+            cuda.Gpu.alloc(a4_round_up(s_rows[0u64] * (s_cols[0u64] / 16u64), A4_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(a4_round_up(s_rows[1u64] * (s_cols[1u64] / 16u64), A4_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(a4_round_up(s_rows[2u64] * (s_cols[2u64] / 16u64), A4_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(a4_round_up(s_rows[3u64] * (s_cols[3u64] / 16u64), A4_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(a4_round_up(s_rows[4u64] * (s_cols[4u64] / 16u64), A4_CHUNK_BYTES))?,
+            cuda.Gpu.alloc(a4_round_up(s_rows[5u64] * (s_cols[5u64] / 16u64), A4_CHUNK_BYTES))?,
+        ]
+        let x_big = cuda.Gpu.alloc(a4_round_up(A4_MAX_TOKENS * A4_MAX_COLS * 4u64, A4_CHUNK_BYTES))?
+        let y_big = cuda.Gpu.alloc(a4_round_up(A4_MAX_TOKENS * A4_MAX_ROWS * 4u64, A4_CHUNK_BYTES))?
+        let acodes_big = cuda.Gpu.alloc(a4_round_up(A4_MAX_TOKENS * (A4_MAX_COLS / 2u64), A4_CHUNK_BYTES))?
+        let ascales_big = cuda.Gpu.alloc(a4_round_up(A4_MAX_TOKENS * (A4_MAX_COLS / 16u64), A4_CHUNK_BYTES))?
+        let gs_big = cuda.Gpu.alloc(a4_round_up(A4_MAX_TOKENS * 4u64, A4_CHUNK_BYTES))?
+
+        // parity rectangle (plain-order weights on the host, swizzled to the device order)
+        // Raw sizes, not chunk-rounded: upload_bytes requires src.len() == buffer.bytes exactly,
+        // and the host vectors below hold the raw rows*(cols/2) / rows*(cols/16) bytes.
+        let par_wcodes = cuda.Gpu.alloc(A4_PAR_ROWS * (A4_PAR_COLS / 2u64))?
+        let par_wscales = cuda.Gpu.alloc(A4_PAR_ROWS * (A4_PAR_COLS / 16u64))?
+        let par_x = cuda.Gpu.alloc(a4_round_up(A4_PAR_TOKENS * A4_PAR_COLS * 4u64, A4_CHUNK_BYTES))?
+        let par_acodes = cuda.Gpu.alloc(a4_round_up(A4_PAR_TOKENS * (A4_PAR_COLS / 2u64), A4_CHUNK_BYTES))?
+        let par_ascales = cuda.Gpu.alloc(a4_round_up(A4_PAR_TOKENS * (A4_PAR_COLS / 16u64), A4_CHUNK_BYTES))?
+        let par_gs = cuda.Gpu.alloc(a4_round_up(A4_PAR_TOKENS * 4u64, A4_CHUNK_BYTES))?
+        let par_y = cuda.Gpu.alloc(a4_round_up(A4_PAR_TOKENS * A4_PAR_ROWS * 4u64, A4_CHUNK_BYTES))?
+        let par_yref = cuda.Gpu.alloc(a4_round_up(A4_PAR_TOKENS * A4_PAR_ROWS * 4u64, A4_CHUNK_BYTES))?
+        // tail arm: 100 tokens (not a multiple of 64)
+        let tail_x = cuda.Gpu.alloc(a4_round_up(A4_TAIL_TOKENS * A4_PAR_COLS * 4u64, A4_CHUNK_BYTES))?
+        let tail_acodes = cuda.Gpu.alloc(a4_round_up(A4_TAIL_TOKENS * (A4_PAR_COLS / 2u64), A4_CHUNK_BYTES))?
+        let tail_ascales = cuda.Gpu.alloc(a4_round_up(A4_TAIL_TOKENS * (A4_PAR_COLS / 16u64), A4_CHUNK_BYTES))?
+        let tail_gs = cuda.Gpu.alloc(a4_round_up(A4_TAIL_TOKENS * 4u64, A4_CHUNK_BYTES))?
+        let tail_y = cuda.Gpu.alloc(a4_round_up(A4_TAIL_TOKENS * A4_PAR_ROWS * 4u64, A4_CHUNK_BYTES))?
+        let tail_yref = cuda.Gpu.alloc(a4_round_up(A4_TAIL_TOKENS * A4_PAR_ROWS * 4u64, A4_CHUNK_BYTES))?
+
+        let chunk: Vec<f32> = Vec.with_capacity(A4_CHUNK_FLOATS)
+        for k in 0..A4_CHUNK_FLOATS {
+            chunk.push(((k * 37u64 + 11u64) % 251u64).to_f32() * 0.0625f32 - 7.0f32)
+        }
+
+        // parity weights: plain-order host codes (uploaded swizzled) and scales < 128 (no UE4M3 NaN)
+        let par_codes_host: Vec<u8> = Vec.with_capacity(A4_PAR_ROWS * (A4_PAR_COLS / 2u64))
+        for i in 0..A4_PAR_ROWS * (A4_PAR_COLS / 2u64) {
+            par_codes_host.push(((i * 37u64 + (i / 8u64) * 11u64) % 256u64).to_u8())
+        }
+        let par_scales_host: Vec<u8> = Vec.with_capacity(A4_PAR_ROWS * (A4_PAR_COLS / 16u64))
+        for r in 0..A4_PAR_ROWS {
+            for g in 0..A4_PAR_COLS / 16u64 {
+                par_scales_host.push(((r * 13u64 + g * 29u64) % 120u64).to_u8())
+            }
+        }
+        // parity activations: 8 tokens x 6656, a different pattern a token
+        let par_x_host: Vec<f32> = Vec.with_capacity(A4_PAR_TOKENS * A4_PAR_COLS)
+        for t in 0..A4_PAR_TOKENS {
+            for k in 0..A4_PAR_COLS {
+                par_x_host.push((((k * 37u64 + t * 13u64 + 11u64) % 251u64).to_f32() * 0.0625f32) - 7.0f32)
+            }
+        }
+        let tail_x_host: Vec<f32> = Vec.with_capacity(A4_TAIL_TOKENS * A4_PAR_COLS)
+        for t in 0..A4_TAIL_TOKENS {
+            for k in 0..A4_PAR_COLS {
+                tail_x_host.push((((k * 29u64 + t * 7u64 + 3u64) % 241u64).to_f32() * 0.0625f32) - 6.0f32)
+            }
+        }
+
+        // The plain-order dequant of the parity rectangle, the CPU reference's weight side.
+        let w_cpu = pack.dequant(par_codes_host, par_scales_host, A4_PAR_COLS, A4_PAR_ROWS, ts)?
+
+        let failed: Option<cuda.Error> = .None
+        let us_q: Vec<f32> = Vec.with_capacity(15u64)
+        let us_g: Vec<f32> = Vec.with_capacity(15u64)
+        let us_p64: Vec<f32> = Vec.with_capacity(6u64)
+        let f_before: u64 = 0u64
+        let par_worst: f32 = 0.0f32
+        let ref_worst: f32 = 0.0f32
+        let par_agree: u64 = 0u64
+        let par_rows: u64 = A4_PAR_ROWS
+        let qviol: u64 = 0u64
+        let qworst: f32 = 0.0f32
+        let tail_worst: f32 = 0.0f32
+        let tail_agree: u64 = 0u64
+
+        try {
+            for i in 0..A4_SLOTS {
+                a4_fill(dev_codes[i], chunk)?
+                a4_fill(dev_scales[i], chunk)?
+            }
+            a4_fill(x_big, chunk)?
+            a4_fill(y_big, chunk)?
+            cuda.Gpu.upload_bytes(par_wcodes, glimmer.codes_swizzle(par_codes_host))?
+            cuda.Gpu.upload_bytes(par_wscales, par_scales_host)?
+            cuda.Gpu.upload_at(par_x, 0u64, par_x_host)?
+            cuda.Gpu.upload_at(tail_x, 0u64, tail_x_host)?
+            cuda.Gpu.sync()?
+
+            // ---- arm 1+2: quantizer bound and GEMM parity ------------------------------------
+            a4_quant_launch(par_x, par_acodes, par_ascales, par_gs, A4_PAR_COLS, A4_PAR_TOKENS)?
+            a4_ref_launch(par_wcodes, par_wscales, par_acodes, par_ascales, par_gs, par_yref,
+                A4_PAR_ROWS, A4_PAR_COLS, ts, A4_PAR_TOKENS)?
+            a4_gemm_launch(par_wcodes, par_wscales, par_acodes, par_ascales, par_gs, par_y,
+                A4_PAR_ROWS, A4_PAR_COLS, ts, A4_PAR_TOKENS)?
+            cuda.Gpu.sync()?
+
+            // The quantizer planes come back as f32 words and are read byte-wise.
+            let acw = zeros(A4_PAR_TOKENS * (A4_PAR_COLS / 8u64))
+            let ascw = zeros(A4_PAR_TOKENS * (A4_PAR_COLS / 64u64))
+            let gs_h = zeros(A4_PAR_TOKENS)
+            cuda.Gpu.download_at(mut acw.view_of_mut(), 0u64, par_acodes, 0u64,
+                A4_PAR_TOKENS * (A4_PAR_COLS / 8u64))?
+            cuda.Gpu.download_at(mut ascw.view_of_mut(), 0u64, par_ascales, 0u64,
+                A4_PAR_TOKENS * (A4_PAR_COLS / 64u64))?
+            cuda.Gpu.download_at(mut gs_h.view_of_mut(), 0u64, par_gs, 0u64, A4_PAR_TOKENS)?
+
+            // The CPU reference: plain-order decoded activations (device byte j of a group holds
+            // plain pair Q[j]) against the plain-order dequantized weights.
+            let qidx: [u64; 8] = [0u64, 4u64, 1u64, 5u64, 2u64, 6u64, 3u64, 7u64]
+            let base = zeros(A4_PAR_ROWS)
+            let port = zeros(A4_PAR_ROWS)
+            let refv = zeros(A4_PAR_ROWS)
+            let xdec = zeros(A4_PAR_COLS)
+            let ngroups = A4_PAR_COLS / 16u64
+            for t in 0..A4_PAR_TOKENS {
+                // quantizer reconstruction bound
+                let amax: f32 = 0.0f32
+                for k in 0..A4_PAR_COLS {
+                    let av = par_x_host[t * A4_PAR_COLS + k].abs()
+                    if av > amax { amax = av }
+                }
+                let gqt = gs_h[t]
+                let bound = 0.18f32 * amax + 1e-6f32
+                for gi in 0..ngroups {
+                    let sb = a4_byte_at(ascw, t * ngroups + gi)
+                    let sd = pack.ue4m3(sb) * gqt
+                    for j in 0..8u64 {
+                        let p = qidx[j]
+                        let byte = a4_byte_at(acw, t * (A4_PAR_COLS / 2u64) + gi * 8u64 + j)
+                        let b64 = byte.to_u64()
+                        let v0 = pack.e2m1((b64 & 15u64).to_u8()) * sd
+                        let v1 = pack.e2m1((b64 >> 4u64).to_u8()) * sd
+                        xdec[gi * 16u64 + 2u64 * p] = v0
+                        xdec[gi * 16u64 + 2u64 * p + 1u64] = v1
+                        let e0 = (v0 - par_x_host[t * A4_PAR_COLS + gi * 16u64 + 2u64 * p]).abs()
+                        let e1 = (v1 - par_x_host[t * A4_PAR_COLS + gi * 16u64 + 2u64 * p + 1u64]).abs()
+                        if e0 > qworst { qworst = e0 }
+                        if e1 > qworst { qworst = e1 }
+                        if e0 > bound { qviol = qviol + 1u64 }
+                        if e1 > bound { qviol = qviol + 1u64 }
+                    }
+                }
+                for r in 0..A4_PAR_ROWS {
+                    let acc: f32 = 0.0f32
+                    for k in 0..A4_PAR_COLS {
+                        acc = acc + w_cpu[r * A4_PAR_COLS + k] * xdec[k]
+                    }
+                    refv[r] = acc
+                }
+                cuda.Gpu.download_at(mut base.view_of_mut(), 0u64, par_y, t * A4_PAR_ROWS, A4_PAR_ROWS)?
+                cuda.Gpu.download_at(mut port.view_of_mut(), 0u64, par_yref, t * A4_PAR_ROWS, A4_PAR_ROWS)?
+                let top_r: u64 = 0u64
+                let top_p: u64 = 0u64
+                let top_b: u64 = 0u64
+                for r in 1..A4_PAR_ROWS {
+                    if refv[r] > refv[top_r] { top_r = r }
+                    if base[r] > base[top_p] { top_p = r }
+                    if port[r] > port[top_b] { top_b = r }
+                }
+                if top_r == top_p { par_agree = par_agree + 1u64 }
+                for r in 0..A4_PAR_ROWS {
+                    let dp = (base[r] - refv[r]).abs()
+                    let dr = (port[r] - refv[r]).abs()
+                    if dp > par_worst { par_worst = dp }
+                    if dr > ref_worst { ref_worst = dr }
+                }
+            }
+
+            // ---- tail arm: 100 tokens against the scalar reference ---------------------------
+            a4_quant_launch(tail_x, tail_acodes, tail_ascales, tail_gs, A4_PAR_COLS, A4_TAIL_TOKENS)?
+            a4_ref_launch(par_wcodes, par_wscales, tail_acodes, tail_ascales, tail_gs, tail_yref,
+                A4_PAR_ROWS, A4_PAR_COLS, ts, A4_TAIL_TOKENS)?
+            a4_gemm_launch(par_wcodes, par_wscales, tail_acodes, tail_ascales, tail_gs, tail_y,
+                A4_PAR_ROWS, A4_PAR_COLS, ts, A4_TAIL_TOKENS)?
+            cuda.Gpu.sync()?
+            let tbase = zeros(A4_TAIL_TOKENS * A4_PAR_ROWS)
+            let tport = zeros(A4_TAIL_TOKENS * A4_PAR_ROWS)
+            cuda.Gpu.download_at(mut tbase.view_of_mut(), 0u64, tail_y, 0u64,
+                A4_TAIL_TOKENS * A4_PAR_ROWS)?
+            cuda.Gpu.download_at(mut tport.view_of_mut(), 0u64, tail_yref, 0u64,
+                A4_TAIL_TOKENS * A4_PAR_ROWS)?
+            for t in 0..A4_TAIL_TOKENS {
+                let top_a: u64 = 0u64
+                let top_b: u64 = 0u64
+                for r in 1..A4_PAR_ROWS {
+                    if tbase[t * A4_PAR_ROWS + r] > tbase[t * A4_PAR_ROWS + top_a] { top_a = r }
+                    if tport[t * A4_PAR_ROWS + r] > tport[t * A4_PAR_ROWS + top_b] { top_b = r }
+                }
+                if top_a == top_b { tail_agree = tail_agree + 1u64 }
+                for r in 0..A4_PAR_ROWS {
+                    let dt = (tbase[t * A4_PAR_ROWS + r] - tport[t * A4_PAR_ROWS + r]).abs()
+                    if dt > tail_worst { tail_worst = dt }
+                }
+            }
+
+            // ---- arm 3: rate -----------------------------------------------------------------
+            a4_p64_launch(dev_codes[0u64], dev_scales[0u64], x_big, y_big,
+                s_rows[0u64], s_cols[0u64], ts, A4_T0)?
+            // Warm the flush kernel, then take the MINIMUM per-rep flush time: the first launches
+            // of a kernel JIT and inflate an average (measured here: 313 us vs ~260 us steady),
+            // which made every subtracted arm print negative times.
+            a4_p64_launch(dev_codes[A4_FLUSH], dev_scales[A4_FLUSH], x_big, y_big,
+                s_rows[A4_FLUSH], s_cols[A4_FLUSH], ts, A4_T0)?
+            let fmin: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+            for _ in 0..A4_COLD_REPS {
+                cuda.Gpu.sync()?
+                let t_fb = std.sys.Clock.now()
+                a4_p64_launch(dev_codes[A4_FLUSH], dev_scales[A4_FLUSH], x_big, y_big,
+                    s_rows[A4_FLUSH], s_cols[A4_FLUSH], ts, A4_T0)?
+                cuda.Gpu.sync()?
+                let dt = std.sys.Clock.now() - t_fb
+                if dt < fmin { fmin = dt }
+            }
+            f_before = fmin
+
+            let toks: [u64; 3] = [A4_T0, A4_T1, A4_T2]
+            for i in 0..5u64 {
+                for ki in 0..3u64 {
+                    let tk = toks[ki]
+                    // quantizer alone
+                    a4_quant_launch(x_big, acodes_big, ascales_big, gs_big, s_cols[i], tk)?
+                    cuda.Gpu.sync()?
+                    let t0 = std.sys.Clock.now()
+                    for _ in 0..A4_COLD_REPS {
+                        a4_quant_launch(x_big, acodes_big, ascales_big, gs_big, s_cols[i], tk)?
+                        a4_p64_launch(dev_codes[A4_FLUSH], dev_scales[A4_FLUSH], x_big, y_big,
+                            s_rows[A4_FLUSH], s_cols[A4_FLUSH], ts, A4_T0)?
+                    }
+                    cuda.Gpu.sync()?
+                    let pair_ns = std.sys.Clock.now() - t0
+                    us_q.push((pair_ns.to_f32() / A4_COLD_REPS.to_f32() - f_before.to_f32()) / 1000.0f32)
+                    // GEMM alone (the activation planes hold the last quantizer output)
+                    let t1 = std.sys.Clock.now()
+                    for _ in 0..A4_COLD_REPS {
+                        a4_gemm_launch(dev_codes[i], dev_scales[i], acodes_big, ascales_big, gs_big, y_big,
+                            s_rows[i], s_cols[i], ts, tk)?
+                        a4_p64_launch(dev_codes[A4_FLUSH], dev_scales[A4_FLUSH], x_big, y_big,
+                            s_rows[A4_FLUSH], s_cols[A4_FLUSH], ts, A4_T0)?
+                    }
+                    cuda.Gpu.sync()?
+                    let pair_ns1 = std.sys.Clock.now() - t1
+                    us_g.push((pair_ns1.to_f32() / A4_COLD_REPS.to_f32() - f_before.to_f32()) / 1000.0f32)
+                }
+            }
+            for i in 0..5u64 {
+                a4_p64_launch(dev_codes[i], dev_scales[i], x_big, y_big,
+                    s_rows[i], s_cols[i], ts, A4_T0)?
+                cuda.Gpu.sync()?
+                let t0 = std.sys.Clock.now()
+                for _ in 0..A4_COLD_REPS {
+                    a4_p64_launch(dev_codes[i], dev_scales[i], x_big, y_big,
+                        s_rows[i], s_cols[i], ts, A4_T0)?
+                    a4_p64_launch(dev_codes[A4_FLUSH], dev_scales[A4_FLUSH], x_big, y_big,
+                        s_rows[A4_FLUSH], s_cols[A4_FLUSH], ts, A4_T0)?
+                }
+                cuda.Gpu.sync()?
+                let pair_ns = std.sys.Clock.now() - t0
+                us_p64.push((pair_ns.to_f32() / A4_COLD_REPS.to_f32() - f_before.to_f32()) / 1000.0f32)
+            }
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+
+        let released: u64 = 0u64
+        for i in 0..A4_SLOTS {
+            let gone = try_release(dev_codes[i])
+            if gone is .Some(reason) { fail reason }
+            let gone_s = try_release(dev_scales[i])
+            if gone_s is .Some(reason) { fail reason }
+            released = released + 2u64
+        }
+        let gone_x = try_release(x_big)
+        if gone_x is .Some(reason) { fail reason }
+        let gone_y = try_release(y_big)
+        if gone_y is .Some(reason) { fail reason }
+        let gone_ac = try_release(acodes_big)
+        if gone_ac is .Some(reason) { fail reason }
+        let gone_as = try_release(ascales_big)
+        if gone_as is .Some(reason) { fail reason }
+        let gone_g = try_release(gs_big)
+        if gone_g is .Some(reason) { fail reason }
+        let gone_pw = try_release(par_wcodes)
+        if gone_pw is .Some(reason) { fail reason }
+        let gone_ps = try_release(par_wscales)
+        if gone_ps is .Some(reason) { fail reason }
+        let gone_px = try_release(par_x)
+        if gone_px is .Some(reason) { fail reason }
+        let gone_pa = try_release(par_acodes)
+        if gone_pa is .Some(reason) { fail reason }
+        let gone_pb = try_release(par_ascales)
+        if gone_pb is .Some(reason) { fail reason }
+        let gone_pg = try_release(par_gs)
+        if gone_pg is .Some(reason) { fail reason }
+        let gone_py = try_release(par_y)
+        if gone_py is .Some(reason) { fail reason }
+        let gone_pr = try_release(par_yref)
+        if gone_pr is .Some(reason) { fail reason }
+        let gone_tx = try_release(tail_x)
+        if gone_tx is .Some(reason) { fail reason }
+        let gone_ta = try_release(tail_acodes)
+        if gone_ta is .Some(reason) { fail reason }
+        let gone_tb = try_release(tail_ascales)
+        if gone_tb is .Some(reason) { fail reason }
+        let gone_tg = try_release(tail_gs)
+        if gone_tg is .Some(reason) { fail reason }
+        let gone_ty = try_release(tail_y)
+        if gone_ty is .Some(reason) { fail reason }
+        let gone_tr = try_release(tail_yref)
+        if gone_tr is .Some(reason) { fail reason }
+        released = released + 25u64
+        if failed is .Some(reason) { fail reason }
+
+        let f_before_us = f_before.to_f32() / 1000.0f32
+        std.sys.Stdio.write_out("  flush alone: ${f_before_us} us\n")?
+        std.sys.Stdio.write_out("  handles held: ${released} of 37\n")?
+        std.sys.Stdio.write_out("  quantizer: worst reconstruction error ${qworst}, violations ${qviol} (bound 0.18*amax+1e-6)\n")?
+        std.sys.Stdio.write_out("  parity 8 tokens x ${par_rows} rows x ${A4_PAR_COLS}: gemm worst ${par_worst} (bound 0.05), reference worst ${ref_worst}, argmax ${par_agree} of 8\n")?
+        std.sys.Stdio.write_out("  tail parity ${A4_TAIL_TOKENS} tokens: worst ${tail_worst} (bound 0.05), argmax ${tail_agree} of ${A4_TAIL_TOKENS}\n")?
+        assert qviol == 0u64
+        assert par_worst <= 0.05f32
+        assert ref_worst <= 0.05f32
+        assert par_agree >= 7u64
+        assert tail_worst <= 0.05f32
+        assert tail_agree >= 95u64
+
+        let toks2: [u64; 3] = [A4_T0, A4_T1, A4_T2]
+        for ki in 0..3u64 {
+            let tk = toks2[ki]
+            let qsum: f32 = 0.0f32
+            let gsum: f32 = 0.0f32
+            let psum: f32 = 0.0f32
+            for i in 0..5u64 {
+                let rows = s_rows[i]
+                let cols = s_cols[i]
+                let uq = us_q[i * 3u64 + ki]
+                let ug = us_g[i * 3u64 + ki]
+                qsum = qsum + uq
+                gsum = gsum + ug
+                if ki == 0u64 {
+                    let up = us_p64[i]
+                    psum = psum + up
+                    let bytes = a4_product_bytes(rows, cols)
+                    let rp = if up > 0.0f32 { bytes.to_f32() / up } else { 0.0f32 }
+                    let ra = if ug > 0.0f32 { bytes.to_f32() / ug } else { 0.0f32 }
+                    std.sys.Stdio.write_out("  ${a4_shape_name(i)} ${rows} x ${cols}: p64@64 ${up} us (${rp} MB/s) | a4@64 gemm ${ug} us (${ra} MB/s) quantize ${uq} us\n")?
+                } else {
+                    let bytes = a4_product_bytes(rows, cols)
+                    let ra = if ug > 0.0f32 { bytes.to_f32() / ug } else { 0.0f32 }
+                    let flops = 2.0f32 * rows.to_f32() * cols.to_f32() * tk.to_f32()
+                    let tfl = if ug > 0.0f32 { flops / (ug * 1000000.0f32) } else { 0.0f32 }
+                    std.sys.Stdio.write_out("  ${a4_shape_name(i)} ${rows} x ${cols} @ ${tk}: gemm ${ug} us (${ra} MB/s, ${tfl} TFLOPS) quantize ${uq} us\n")?
+                }
+            }
+            let slice_q = A4_LAYERS * qsum
+            let slice_g = A4_LAYERS * gsum
+            let rate = if slice_q + slice_g > 0.0f32 { tk.to_f32() * 1000000.0f32 / (slice_q + slice_g) } else { 0.0f32 }
+            let rate_g = if slice_g > 0.0f32 { tk.to_f32() * 1000000.0f32 / slice_g } else { 0.0f32 }
+            std.sys.Stdio.write_out("  tokens ${tk}: per-layer quantize ${qsum} us + gemm ${gsum} us; 52-layer GEMM slice ${slice_g} us (${rate_g} tok/s), with quantize ${slice_q + slice_g} us (${rate} tok/s)\n")?
+            if ki == 0u64 {
+                let speed64 = if qsum + gsum > 0.0f32 { psum / (qsum + gsum) } else { 0.0f32 }
+                std.sys.Stdio.write_out("  claim: a4 quantize+gemm at 64 tokens vs p64 at 64 tokens = ${speed64}x (need >= 1.2)\n")?
+                assert speed64 >= 1.2f32
+            }
+            if ki == 2u64 {
+                std.sys.Stdio.write_out("  claim: projected 2048-token GEMM slice (with quantize) >= 3000 tok/s, measured ${rate} tok/s\n")?
+                assert rate >= 3000.0f32
+            }
+        }
+    }
+}
