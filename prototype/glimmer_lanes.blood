@@ -557,9 +557,15 @@ pub fn batch_step_duty(
             }
             // head_all = false: the step that follows picks the next token from the last position's logits.
             let got = if wide {
-                let rw = lctx.rwide.clone()
-                forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
-                    lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, chunk_at, true)?
+                // A wide chunk carries its own wide activation set, allocated for the chunk and
+                // released after it: the serving seat never holds 2048 rows of activations
+                // permanently (the 262K four-lane gates have no headroom for them).
+                let rw = res64_new_sized(width, CHUNK64)?
+                let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
+                    pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, chunk_at,
+                    true)?
+                res64_free(rw)
+                gotw
             } else if w64 {
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
