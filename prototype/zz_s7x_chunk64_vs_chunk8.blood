@@ -1,12 +1,13 @@
 /// The chunk-64 path against the SHIPPED 8-position prefill path on the same 64 tokens.
 ///
-/// `zz_s7w_chunk64` compares chunk-64 against the serial f32 decode reference and so measures
-/// the f16 tensor-core envelope (worst 0.857 on the pre-rebase branch, 7.86 at positions 55-57
-/// on the rebased tree). This test compares the two serving implementations with each other:
-/// one `forward_prefill64` (p64 single-f16 x GEMM + v5 attention) against 8 x
-/// `forward_prefill` (TMA hi/lo GEMM + the same v5 attention), same caches caps, same tokens.
-/// Both take int8 KV cells, so a position whose chain crosses a cell rounding boundary differs
-/// by a whole cell either way; the decision data is how often and how far that happens.
+/// `zz_s7w_chunk64` compares chunk-64 against the serial f32 decode reference and its single-f16
+/// attention tail reaches ~7.9 at boundary-crossing positions. This test is the TIGHT pairwise
+/// parity gate the PR merges on: one `forward_prefill64` (p64 single-f16 x GEMM + v5 attention)
+/// against 8 x `forward_prefill` (TMA hi/lo GEMM + the same v5 attention), same cache caps, same
+/// tokens. Measured on the rebased tree: worst 0.527, 64/64 argmax, 0 positions over 1.0
+/// (wt-rebase); the pre-v5 hi/lo kernel instead differs from the shipped path by 7.95 at
+/// position 55, which is the v4/v5 single-f16 attention behaviour both serving paths share.
+/// Bound: worst < 1.2 with 64/64 argmax.
 ///
 /// Command:
 ///   BLOOD_PACK=~/.basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt \
@@ -159,6 +160,6 @@ test "s7x chunk-64 vs the shipped 8-position prefill path on the same 64 tokens"
         p.close()?
 
         assert agree == CHUNK64
-        assert worst < 12.0f32
+        assert worst < 1.2f32
     }
 }
