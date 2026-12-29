@@ -1,0 +1,11 @@
+p64 split-K epilogue protocol: zero-before-sum vs add-onto-live-d
+  ks   worst|d| (buggy)   worst rel   last-slice share of |sum|
+   2           3.2572       0.646
+   3           3.1450       0.542
+   5           3.4818       0.432
+   8           4.0232       0.440
+  10           3.1748       0.322
+
+a correct last-slice sum starts from 0 (basalt window_gemm.cuh:511);
+the live d holds the last slice's own partial, so adding onto it counts
+that slice twice -- the gate's parity arms (ks 2/3/5/8/auto) catch it.

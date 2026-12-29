@@ -5669,3 +5669,106 @@ blood test zz_s15_resqk64_geom.blood --release --show-output
 Evidence: `fourlane-s4-forward-evidence/prefill-chunk64/{probe_resqk_geom.py,probe_resqk_geom.log}`.
 Credits: basalt `src/kernels/cuda/elementwise.cu` (`rms_norm_weighted`, one-warp-per-row, MIT)
 for the launch-geometry argument; our own `bi_res_qk` / `bi_res_qk8` 128-thread twins for the shape.
+### 9.8 P3b: p64 weight kernel split-K — the under-filled grid (CPU-only; GPU gate pending)
+
+CPU-only iteration (port 8011 serving, ~28.7 GB of the 5090 in use, so no GPU run).
+The chunk-64 prefill weight pass is 18.51 GB of codes+scales over 68 layer calls:
+**29.7 ms of the 75.7 ms chunk-64** at 262144 (9.5).  `gemm_nvfp4_p64` (8.86d) measured
+**119.7 us** on the ffn gate (19968 x 6656, 74.76 MB) at 64 tokens = **624 GB/s**, 2.9x
+above the 1.79 TB/s floor.  The block is pinned to **one block per SM** (512 threads x
+100 regs = 51,200 > 65,536/2; 92,160 B shared > 50 KB), so the grid is `ceil(rows/128)`
+blocks against **170 SMs**:
+
+| shape | rows x cols | blocks | wave |
+|---|---|---|---|
+| attn qgkv | 8704 x 6656 | 68 | 0.40 |
+| attn output | 6656 x 4096 | 52 | 0.31 |
+| ffn gate | 19968 x 6656 | 156 | 0.92 |
+| ffn up | 19968 x 6656 | 156 | 0.92 |
+| ffn down | 6656 x 19968 | 52 | 0.31 |
+
+Three of the five projections leave 60-69 % of the card idle — below 60 % of the floor
+is a geometry/occupancy bug, and this is it.  `probe_p64_splitk.py` (output
+`probe_p64_splitk.log`) prices the decode split-K technique (8.80: slices of the chunk
+sequence, per-slice f32 partials, per-tile ticket, last slice summing in slice order)
+applied to p64:
+
+| | today (ks = 1) | split-K | |
+|---|---|---|---|
+| 5-shape layer call | 437 us | **240 us** | 1.82x |
+| weight pass a chunk-64 | 29.7 ms | **16.3 ms** | -13.4 ms |
+| chunk-64 at 262144 | 75.7 ms / 845 tok/s | **61.1 ms / 1047 tok/s** | -19 % |
+
+Cost units (`nchunk` per shape: 52, 32, 52, 52, 156 = 344) -> 189; calibrated from the
+measured 29.7 ms.  Partial traffic the split adds (L2-resident, ~96 MB L2): qgkv ks=5
+11.1 MB (weights 32.6 MB), attn output ks=3 5.1 MB, ffn down ks=3 5.1 MB.
+
+**Built.** `fourlane-s4-forward-evidence/prefill-chunk64/p64_kernel.cu`: `gemm_nvfp4_p64`
+gains `int ks, float * partial, int * tickets`; the grid is `tiles * ks` tile-major; the
+slice owns chunks `[c_lo, c_hi)` with `cps = ceil(nchunk/ks)` and the ring slot / x parity
+run over the slice's local chunk index; the `ks == 1` epilogue is byte-for-byte the 8.86d
+one; the split epilogue is the basalt protocol (partials -> `__syncthreads` ->
+`__threadfence` -> shared-int `atomicAdd(tickets + tile, 1)` -> the last slice sums slices
+0..ks-1 with `__ldcg`, writes `acc * ts`, resets the ticket).  ptxas sm_120: **98 regs, 0
+spills, 16 B static smem** (dynamic 92,160 B, 1 block/SM unchanged).  `gen_p64.py` refreshes
+the launcher in place and adds `bi_p64_pick_ks` (minimise `ceil(blocks*ks/170) *
+ceil(nchunk/ks)` over {1,2,3,4,5,6,8,10}: qgkv 5, attn output 3, ffn down 3, gate/up 1), the
+persistent partial/ticket workspaces, the stream `cudaMemsetAsync` ticket zeroing, and the
+12-argument `args[]` launch (all in args[], extra = 0 — the 8.80b rule).  `cuda.blood` /
+`sys.blood`: `gemm_nvfp4_p64_ks(..., ks)` (0 = auto) + the ks argument on
+`Sys.bi_gemm_nvfp4_p64`; the engine's `gemm_nvfp4_p64` passes 0.  Gate
+`prototype/zz_s17_p64_splitk.blood`: parity (ks 3/2/5/8 vs ks = 1 on 48 x 6656, 16 tokens,
+worst |d| <= 0.05, argmax agree) + rate (the three under-filled shapes auto <= 0.75x
+ks = 1; ffn gate auto <= 1.1x ks = 1).
+
+CPU gates: NVRTC sm_120 0 errors (kernel and full shim TU), ptxas 98 regs / 0 spills, gcc
+`-fsyntax-only` shim rc 0, `gen_p64.py --apply` idempotent, `blood check`, `blood build
+blood_inference.main --release` (`LIBRARY_PATH=/tmp`), `zz_s17_p64_splitk.blood --list`,
+CPU suites `glimmer_http` 9/9, `glimmer_sample` 4/4, `pack_engine` 1/1, `zz_s7b_tokens`
+4/4, `blood lint` clean.  **GPU gate pending** (port 8011 serving): `cd prototype; export
+PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH; blood test
+zz_s17_p64_splitk.blood --release --show-output`; expected all 4 parity arms in bound, the
+three under-filled shapes auto <= 0.75x ks = 1, ffn gate unchanged.  If green: re-run
+`zz_s7t_chunk64_gemm.blood`, `zz_s7w_chunk64.blood`, the full suite, `blood build
+blood_inference.main --release`, then promote.
+
+Kernel-tightness: occupancy unchanged (1 block/SM, 512 thr, 98 regs, 92,160 B -> 16
+warps/SM); the change is the grid geometry (`blocks * ks`) and the epilogue; bytes in
+flight per block unchanged (16 B cp.async codes, 8 B scale rows, x tile double-buffered);
+5-slot ring at depth 3, 0 spills, bank-conflict layout unchanged, one barrier a chunk
+unchanged, launch count unchanged (one launch a call + one 1.2 KB stream memset for the
+tickets), no host sync added; the partial traffic is `tiles*ks*tokens*rows*4` a call
+(qgkv 11.1 MB in L2 against 32.6 MB of weights).  The one arithmetic difference is the
+slice-order f32 sum vs the running accumulator (same rounding class as 8.80's 1.64e-4,
+bound 0.05).
+
+Credits: basalt `src/kernels/cuda/window_gemm.cuh:194-217,473-540` (MIT) and llama.cpp
+`ggml/src/ggml-cuda/conv3d.cu:237-260,343-356` (MIT); our own `gemm_nvfp4_w4a16` split-K
+(8.80, `bi_w4_pick_ks`).  Evidence:
+`fourlane-s4-forward-evidence/prefill-chunk64/{probe_p64_splitk.py,probe_p64_splitk.log,README-p64-splitk.md}`.
+
+### 9.8a P3b split-K: the last-slice epilogue double counted its own partial (CPU-only; port 8011 serving)
+
+**Defect found by CPU review before the GPU window.** In the `ks > 1` epilogue, the last slice
+summed slices `0..ks-1` **onto its live accumulator `d`** — but `d` already holds that slice's
+own partial (it is written to `partial[slice]` in the loop just above). The last slice's
+contribution was therefore counted twice: every split call (`ks > 1`, i.e. qgkv, attn output,
+ffn down under the auto pick) would have returned `sum(slices) + slice_last`, a large error the
+gate's parity arms would have caught only after spending a GPU window. The decode split-K
+(8.80) does not have this: its epilogue clears `acc0..acc3` before the slice loop.
+
+**Fix.** Clear `d[t][0..3]` before the last-slice sum, matching basalt's protocol
+(`src/kernels/cuda/window_gemm.cuh:511`, MIT), then add slices `0..ks-1` in order with
+`__ldcg`. `probe_splitk_epilogue.py` (output `probe_splitk_epilogue.log`) models the two
+variants: the buggy one is 0.32-0.65 relative error for ks 2..10.
+
+**Gate hardened.** The parity arm now also runs `ks = 0` (the launcher's auto pick: 10 on the
+48 x 6656 gate rectangle, previously only the comment claimed 3) alongside the forced 3/2/5/8
+sweep; the header's "6 tiles x 3 slices" corrected to the 1-tile geometry.
+
+CPU gates green after the change: NVRTC sm_120 0 errors (kernel and full shim TU), ptxas 98
+regs / 0 spills, gcc `-fsyntax-only` shim rc 0, `gen_p64.py --apply` idempotent, `blood check`,
+`blood build blood_inference.main --release` (`LIBRARY_PATH=/tmp`), `zz_s17_p64_splitk.blood
+--list`, CPU suites `glimmer_http` 9/9, `glimmer_sample` 4/4, `pack_engine` 1/1,
+`zz_s7b_tokens` 4/4, `blood lint` clean (pre-existing warnings only). GPU gate still pending:
+same command as 9.8, now with the `ks = 0` arm.

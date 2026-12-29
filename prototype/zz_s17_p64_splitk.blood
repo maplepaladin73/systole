@@ -1,0 +1,183 @@
+/// P3b: the p64 prefill weight kernel's split-K -- parity and rate.
+///
+/// The chunk-64 weight pass is 18.51 GB of NVFP4 codes+scales over 68 layer calls,
+/// 29.7 ms of the 75.7 ms chunk-64 at 262144 (PERFORMANCE.md 9.5). `gemm_nvfp4_p64`
+/// (8.86d) holds one row tile of 128 rows in a block that takes one block per SM
+/// (512 threads x ~100 regs, 92,160 B shared), so the card runs ceil(rows/128)
+/// blocks against 170 SMs: qgkv 68 blocks (0.40 wave), attn output 52 (0.31),
+/// ffn down 52 (0.31), ffn gate/up 156 (0.92) -- three of five projections leave
+/// 60-69 % of the card idle.  Split-K (8.80's decode technique: slices of the
+/// chunk sequence, per-slice f32 partials, a per-tile ticket, the last slice
+/// summing in slice order) fills the card: probe
+/// `fourlane-s4-forward-evidence/prefill-chunk64/probe_p64_splitk.py`
+/// prices 5-shape layer call 437 -> 240 us (1.82x), weight pass 29.7 -> 16.3 ms
+/// (-14.6 ms = -19 % of the chunk, 845 -> 1047 tok/s).
+///
+/// Two arms (GPU window; BLOOD_PACK not needed, this gate builds its own patterns):
+///   1. parity: forced ks = 3 against the unsplit kernel (ks = 1) on a 48-row x
+///      6656-col rectangle (1 row tile of 128 rows x 3 slices), 16 tokens, worst
+///      |d| <= 0.05 and the argmax row of every token agrees.  Also a ks-sweep
+///      parity (2, 5, 8) and the launcher's auto pick (ks = 0 -> 10) on the same
+///      rectangle.
+///   2. rate: the three under-filled layer shapes (rows 8704 x cols 6656 = qgkv,
+///      6656 x 4096 = attn output, 6656 x 19968 = ffn down) with the launcher's
+///      auto ks vs forced ks = 1: the auto arm must be <= 0.75x the ks = 1 arm
+///      (predicted 1.8-3.0x), and the ffn gate (19968 x 6656) must not regress
+///      (auto ks = 1 there: equal).
+///
+/// Exact command (GPU window; no BLOOD_PACK needed):
+///   cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+///   blood test zz_s17_p64_splitk.blood --release --show-output
+namespace glimmer
+
+priv const S17_ROWS: u64 = 48u64
+priv const S17_COLS: u64 = 6656u64
+priv const S17_TOKENS: u64 = 16u64
+priv const S17_CH: u64 = 4096u64
+priv const S17_CH_B: u64 = S17_CH * 4u64
+priv const S17_REPS: u64 = 5u64
+priv const S17_BOUND: f32 = 0.05f32
+priv const S17_RATIO: f32 = 0.75f32
+
+priv fn s17_round(n: u64, m: u64) -> u64 {
+    ((n + m - 1u64) / m) * m
+}
+
+priv fn s17_median(v: Vec<f32>) -> f32 {
+    let pick: f32 = v[0u64]
+    for i in 0..v.len() {
+        let lo: u64 = 0u64
+        let hi: u64 = 0u64
+        for j in 0..v.len() {
+            if v[j] < v[i] { lo = lo + 1u64 }
+            if v[j] > v[i] { hi = hi + 1u64 }
+        }
+        if lo < 3u64 && hi < 3u64 { pick = v[i] }
+    }
+    pick
+}
+
+priv fn s17_fill(dev: cuda.Buffer, chunk: [f32]) needs { cuda.Gpu } fails { cuda.Error } {
+    let total = dev.bytes / 4u64
+    let at: u64 = 0u64
+    while at < total {
+        cuda.Gpu.upload_at(dev, at, chunk)?
+        at = at + chunk.len()
+    }
+}
+
+/// Median us of the p64 kernel with an explicit ks pick after a warm call.
+priv fn s17_time_p64(codes: cuda.Buffer, scales: cuda.Buffer, x: cuda.Buffer, y: cuda.Buffer,
+                     rows: u64, cols: u64, ts: f32, tokens: u64, ks: u64) -> f32
+    needs { cuda.Gpu, std.sys.Clock } fails { cuda.Error } {
+    cuda.Gpu.gemm_nvfp4_p64_ks(codes, scales, x, y, rows, cols, ts, tokens, ks)?
+    cuda.Gpu.sync()?
+    let reps: Vec<f32> = Vec.with_capacity(S17_REPS)
+    for _ in 0..S17_REPS {
+        let t0 = std.sys.Clock.now()
+        cuda.Gpu.gemm_nvfp4_p64_ks(codes, scales, x, y, rows, cols, ts, tokens, ks)?
+        cuda.Gpu.sync()?
+        reps.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+    }
+    s17_median(reps)
+}
+
+test "s17 p64 split-K: parity against the unsplit kernel and rate on the under-filled shapes" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        let ts: f32 = 0.00016421f32
+        let rows = S17_ROWS
+        let cols = S17_COLS
+        let tokens = S17_TOKENS
+
+        std.sys.Stdio.write_out("p64 split-K: parity vs ks = 1 on ${rows} x ${cols}, ${tokens} tokens\n")?
+
+        let codes = cuda.Gpu.alloc(s17_round(rows * (cols / 2u64), S17_CH_B))?
+        let scales = cuda.Gpu.alloc(s17_round(rows * (cols / 16u64), S17_CH_B))?
+        let x = cuda.Gpu.alloc(s17_round(tokens * cols * 4u64, S17_CH_B))?
+        let y1 = cuda.Gpu.alloc(s17_round(tokens * rows * 4u64, S17_CH_B))?
+        let yk = cuda.Gpu.alloc(s17_round(tokens * rows * 4u64, S17_CH_B))?
+        s17_fill(codes, blood_inference.pattern(4096u64, 7u64))?
+        s17_fill(scales, blood_inference.pattern(4096u64, 13u64))?
+        s17_fill(x, blood_inference.pattern(4096u64, 3u64))?
+        cuda.Gpu.gemm_nvfp4_p64_ks(codes, scales, x, y1, rows, cols, ts, tokens, 1u64)?
+        cuda.Gpu.sync()?
+
+        let got: Vec<f32> = Vec.with_capacity(rows)
+        let refv: Vec<f32> = Vec.with_capacity(rows)
+        for _ in 0..rows { got.push(0.0f32); refv.push(0.0f32) }
+
+        // parity arms: forced 3, 2, 5, 8, and 0 = the launcher's auto pick for
+        // this shape (10: 1 tile, nchunk 52 -> cps 6)
+        let ks_vals: [u64; 5] = [3u64, 2u64, 5u64, 8u64, 0u64]
+        for ki in 0..5u64 {
+            cuda.Gpu.gemm_nvfp4_p64_ks(codes, scales, x, yk, rows, cols, ts, tokens, ks_vals[ki])?
+            cuda.Gpu.sync()?
+            let worst: f32 = 0.0f32
+            let bad: u64 = 0u64
+            let agree: u64 = 0u64
+            for t in 0..tokens {
+                cuda.Gpu.download_at(mut got, 0u64, yk, t * rows, rows)?
+                cuda.Gpu.download_at(mut refv, 0u64, y1, t * rows, rows)?
+                let imax_g: u64 = 0u64
+                let imax_r: u64 = 0u64
+                for r in 0..rows {
+                    let d = got[r] - refv[r]
+                    let ad: f32 = if d < 0.0f32 { -d } else { d }
+                    if ad > worst { worst = ad }
+                    if ad > S17_BOUND { bad = bad + 1u64 }
+                    if got[r] > got[imax_g] { imax_g = r }
+                    if refv[r] > refv[imax_r] { imax_r = r }
+                }
+                if imax_g == imax_r { agree = agree + 1u64 }
+            }
+            std.sys.Stdio.write_out("  parity ks=${ks_vals[ki]}: worst |d| ${worst} (bound ${S17_BOUND}), values > bound ${bad}, argmax ${agree}/${tokens}\n")?
+            assert worst <= S17_BOUND
+            assert bad == 0u64
+            assert agree == tokens
+        }
+
+        // rate: the three under-filled shapes, auto ks vs forced ks = 1
+        let shapes: [u64; 3] = [0u64, 1u64, 2u64]
+        let s_rows: [u64; 3] = [8704u64, 6656u64, 6656u64]
+        let s_cols: [u64; 3] = [6656u64, 4096u64, 19968u64]
+        let s_names: [u64; 3] = [0u64, 1u64, 2u64]
+        for si in 0..3u64 {
+            let r = s_rows[si]
+            let c = s_cols[si]
+            let rcodes = cuda.Gpu.alloc(s17_round(r * (c / 2u64), S17_CH_B))?
+            let rscales = cuda.Gpu.alloc(s17_round(r * (c / 16u64), S17_CH_B))?
+            s17_fill(rcodes, blood_inference.pattern(4096u64, 11u64))?
+            s17_fill(rscales, blood_inference.pattern(4096u64, 17u64))?
+            let rx = cuda.Gpu.alloc(s17_round(64u64 * c * 4u64, S17_CH_B))?
+            let ry = cuda.Gpu.alloc(s17_round(64u64 * r * 4u64, S17_CH_B))?
+            s17_fill(rx, blood_inference.pattern(4096u64, 5u64))?
+            cuda.Gpu.sync()?
+            let t_auto = s17_time_p64(rcodes, rscales, rx, ry, r, c, ts, 64u64, 0u64)?
+            let t_one = s17_time_p64(rcodes, rscales, rx, ry, r, c, ts, 64u64, 1u64)?
+            let mb = (r * (c / 2u64) + r * (c / 16u64)).to_f32() / 1.0e6f32
+            let gbs = mb / (t_auto / 1000.0f32)
+            std.sys.Stdio.write_out("  rate shape ${s_names[si]} (${r} x ${c}, ${mb} MB): auto ${t_auto} us (${gbs} GB/s), ks=1 ${t_one} us, ratio ${t_one / t_auto}\n")?
+            // the auto pick must beat the unsplit arm on the under-filled shapes
+            assert t_auto <= t_one * S17_RATIO
+        }
+
+        // ffn gate (19968 x 6656, the one shape that already fills the card: auto ks = 1)
+        let gr = 19968u64
+        let gc = 6656u64
+        let gcodes = cuda.Gpu.alloc(s17_round(gr * (gc / 2u64), S17_CH_B))?
+        let gscales = cuda.Gpu.alloc(s17_round(gr * (gc / 16u64), S17_CH_B))?
+        s17_fill(gcodes, blood_inference.pattern(4096u64, 11u64))?
+        s17_fill(gscales, blood_inference.pattern(4096u64, 17u64))?
+        let gx = cuda.Gpu.alloc(s17_round(64u64 * gc * 4u64, S17_CH_B))?
+        let gy = cuda.Gpu.alloc(s17_round(64u64 * gr * 4u64, S17_CH_B))?
+        s17_fill(gx, blood_inference.pattern(4096u64, 5u64))?
+        cuda.Gpu.sync()?
+        let g_auto = s17_time_p64(gcodes, gscales, gx, gy, gr, gc, ts, 64u64, 0u64)?
+        let g_one = s17_time_p64(gcodes, gscales, gx, gy, gr, gc, ts, 64u64, 1u64)?
+        let gmb = (gr * (gc / 2u64) + gr * (gc / 16u64)).to_f32() / 1.0e6f32
+        std.sys.Stdio.write_out("  ffn gate (${gr} x ${gc}, ${gmb} MB): auto ${g_auto} us (${gmb / (g_auto / 1000.0f32)} GB/s), ks=1 ${g_one} us\n")?
+        // auto must pick ks = 1 here: <= 1.1x the unsplit arm
+        assert g_auto <= g_one * 1.1f32
+        std.sys.Stdio.write_out("  split-K arms PASS\n")?
+    }
+}
