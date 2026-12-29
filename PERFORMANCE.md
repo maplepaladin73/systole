@@ -4527,6 +4527,8 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | the geometry E wide-chunk weight kernel: 128-row block x CS=2 column halves (16 warps/512 threads), all <= 64 tokens in one block so each row tile's codes+scales are read once, 4-stage cp.async ring over CH=128, f16 x staged double-buffered in shared (`gemm_nvfp4_p64` §8.84c) | basalt `src/kernels/cuda/window_gemm_nvfp4.cu` (MIT) `nvfp4_wide(nt)` RS=128 / CS=2 / CH / ST / NT instance and `window_gemm.cuh` (MIT) per-warp token-column base + acc[NT][4]; CUTLASS `examples/79_blackwell_geforce_gemm` (BSD-3) block-scaled tile; the p64_cvt_x one-launch f16 x scratch is the `bi_gemm_nvfp4_tma` `g_xh_ws` pattern |
 | the 64-position prefill chunk wired through the loop (`forward_prefill64`, `Res64`, 18 flat-row [`rows`][n] twin kernels of the b8 family, `kv_attend_dev64` per layer via the 8.86 H32 kernel, `CHUNK64 = 64` dispatch in `batch_step_duty`) (§8.87) | the chunked-prefill shape of vLLM (`vllm/v1/core/sched/scheduler.py`, Apache-2.0) and llama.cpp's prompt batch; the flat `[rows][n]` activation layout, the row-per-block twin kernels and the wire are this repository's own, and the arithmetic is the 8-position path's (`layer_res8`) exactly |
 
+| the 32-cell prefill attention on NVFP4 KV cells (`kv_attn_partial_h32_kv4` + launcher + Blood wrapper, §9.6): raw 32 x 160 B KV4 tile staged cp.async, E2M1 x E4M3 decoded block-cooperatively into the padded k16/v16t staging, group scale folded in, H32 v5 mma body unchanged | basalt `src/models/museglimmer/kernels/kv_fp4.cuh` (MIT) for the 288-B NVFP4 cell (E2M1 codes + E4M3 scale per 16 channels) and `gqa_prompt_i8.cuh` (MIT) for the staged f16 tile; the E2M1 PRMT table / E4M3 bit-math decoder is the engine's own w4a16 decoder (P0); the H32 v5 body this kernel twins is our own (§8.89) |
+
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.
 
@@ -5519,3 +5521,31 @@ Live prefill measurement (smoke): 64-token prompt request -> 100.07 ms (~640 tok
 Remaining prefill roofline: weights ~30 ms, H32 attention ~20 ms, elementwise/launch ~33 ms. Next levers: H32 v6 wider query tile (cut KV re-reads), chunk 256/512, W4A4, nvfp4 KV.
 
 Pending: glimmer_kv.blood (13 tests, >17 min) needs its own window; not required for PR #34 merge.
+
+
+### 9.6 P2b: NVFP4 KV cells for the prefill attention (H32 geometry) (CPU-only; GPU gate pending)
+
+Port 8011 was serving and the 5090 held ~29 GB, so this iteration is CPU-only: study, probe, the
+H32-KV4 kernel, generator splice, gate file and CPU gates.
+
+Slice: prefill global attention H32, 17 calls a chunk-64, measured 1,589.7 us a call (8.89) = 27.0
+ms of the ~76–83 ms chunk. Floor: 138.4 MB int8 cells a call -> 77.3 us @ 1.79 TB/s; the 288-B KV4
+cells (0.545x the int8 528 B) put the same read at **42.2 us**. Gap: 20.6x above the card floor
+both ways. Industry: the same staged-f16 tile with a smaller cell (basalt `kv_fp4.cuh` +
+`gqa_prompt_i8.cuh`, MIT). Port: a twin of `kv_attn_partial_h32` (the v5 body unchanged) that
+stages the 288-B cell (32 positions x 160 B: K codes 64, V codes 64, K scales 16, V scales 16) via
+cp.async and decodes E2M1 x E4M3 into the same padded f16 k16/v16t with the group scale folded in
+(`mul.rn.f16x2`, code*scale exact in f16; ksf/vsf = 1.0). Shared 23,040 B, 166 regs, 0 spills, 64
+HMMA, 12 LDGSTS.
+
+Probe (`fourlane-s4-forward-evidence/nvfp4-kv/probe_kv4_h32.py`): projected 27.0 -> 14.7 ms a
+chunk at the measured int8 rate (-12.3 ms, -15 % of a chunk-64), VRAM unchanged from P2.
+
+Gate (`prototype/zz_s11_kv4_h32.blood`, CPU-designed): parity worst |d| <= 0.05 vs a host f32
+attention over the dequantised cells (rows 0 and 63), and rate wall <= 1.05x the int8 H32 arm on
+the same 64-row/64-position fixture. CPU gates green: `blood check`, `blood build
+blood_inference.main --release` (LIBRARY_PATH=/tmp), `blood lint zz_s11` 0 findings, NVRTC shim TU
+sm_120 0 errors (17 parts), `gcc -fsyntax-only` ok, `glimmer_math` 7/7, `glimmer_http` 9/9,
+`glimmer_sample` 4/4, `pack_engine` 1/1, `zz_s7b_tokens` 4/4, generator idempotent.
+**GPU gate pending** (port 8011 serving, ~29 GB): `BLOOD_PACK=<pack> blood test
+zz_s11_kv4_h32.blood --release --show-output`.

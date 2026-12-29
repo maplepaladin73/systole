@@ -431,6 +431,11 @@ pub service Gpu {
     /// P1b 32-cell prefill attention: one call serves up to 64 contiguous query positions
     /// q/o [npos][32][128] f32, part [npos][32][groups][130] f32.
     fn kv_attn_batch_h32(cells: Buffer, scales: Buffer, q: Buffer, o: Buffer, part: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool, snap_cells: Buffer, snap_scales: Buffer) fails { Error }
+    /// P2b: the 32-cell prefill attention on NVFP4 cells (H32 geometry): q/o
+    /// [nbatch][32][128] f32, part [nbatch][32][groups][130] f32, cells cap * 288 B.
+    fn kv_attn_batch_h32_kv4(cells: Buffer, q: Buffer, out: Buffer, part: Buffer,
+                             npos: u64, nbatch: u64, cap: u64, groups: u64,
+                             windowed: bool) fails { Error }
     /// 8.76: the multi-stage cp.async twin of `kv_attn_batch_m_wrap`: `depth` selects 2, 4 or
     /// 8 shared-memory tile stages (a stage 4,224 B; Q 65,536 B fixed), the shipped single-stage
     /// kernel being depth 1.  Same partials, same fold, bit-identical arithmetic.
@@ -2754,6 +2759,37 @@ fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffe
         }
         fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
+
+    fn kv_attn_batch_h32_kv4(cells: Buffer, q: Buffer, out: Buffer, part: Buffer,
+                             npos: u64, nbatch: u64, cap: u64, groups: u64,
+                             windowed: bool) fails { Error } {
+        let need = nbatch * 32u64 * 128u64 * 4u64
+        if q.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: q.bytes }
+        }
+        if out.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: out.bytes }
+        }
+        let part_need = nbatch * 32u64 * groups * 130u64 * 4u64
+        if part.bytes < part_need {
+            fail Error.SizeMismatch { expected: part_need, actual: part.bytes }
+        }
+        if cells.bytes < cap * 288u64 {
+            fail Error.SizeMismatch { expected: cap * 288u64, actual: cells.bytes }
+        }
+        if nbatch == 0u64 || nbatch > 64u64 {
+            fail Error.SizeMismatch { expected: nbatch, actual: 64u64 }
+        }
+        let flag = if windowed { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_attn_batch_h32_kv4(cells.handle.to_i64(), q.handle.to_i64(),
+            out.handle.to_i64(), part.handle.to_i64(), npos.to_i64(), nbatch.to_i64(),
+            cap.to_i64(), groups.to_i64(), flag)
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
 
 
 

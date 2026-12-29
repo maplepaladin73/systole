@@ -100,3 +100,17 @@ and nothing but the fact is carried across.
 - **9.4 zz_s7d_fair chunk-64 recalibration** — no external technique added: the long-prompt
   length and the CPU schedule model are ours (model of our own `batch_step_duty`); the duty-cycle
   idea and its credit are §8.16's.
+- **P2b NVFP4 KV prefill attention (H32 geometry, §9.6)** — `kv_attn_partial_h32_kv4`
+  (`fourlane-s4-forward-evidence/nvfp4-kv/kv4_h32_kernel.cu`), its launcher
+  `bi_kv_attn_batch_h32_kv4`, the Blood wrapper `kv_attn_batch_h32_kv4` and the generator
+  `gen_kv4.py` splice, plus the gate `prototype/zz_s11_kv4_h32.blood` and the CPU probe
+  `probe_kv4_h32.py`. Design, not transcription: the NVFP4 KV cell (E2M1 codes + one E4M3
+  scale per 16 channels, 144 B a side / 288 B a position) follows basalt
+  `src/models/museglimmer/kernels/kv_fp4.cuh` and its staged-f16 prompt tile follows basalt
+  `src/models/museglimmer/kernels/gqa_prompt_i8.cuh` (both MIT, Jesús Gulfo); the E2M1 PRMT
+  magnitude table / E4M3 bit-math decoder is this repository's own w4a16 decoder (P0, which
+  credits basalt `nvfp4_grouped_mma.cuh`, vLLM Marlin and llama.cpp `mmvq.cu`). The
+  `kv_attn_partial_h32` v5 body this kernel twins (cp.async raw tile, padded k16/v16t,
+  single-f16 Q/P, ex2.approx.ftz, dead-cell mask) is the repository's own 8.89 kernel; the
+  layout of the KV4 raw tile (160 B a position: K codes 64, V codes 64, K scales 16, V scales
+  16) and the sub-byte dequant mapping are ours.
