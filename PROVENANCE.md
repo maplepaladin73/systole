@@ -110,3 +110,6 @@ and nothing but the fact is carried across.
   272-B padded M4 k-tile stride, the fp4 flag threading and the window-layers-stay-int8 policy are
   ours; no external code was copied. The attention kernels and the int8 decode path are unchanged
   from main.
+- **9.6b H32 deep-context group cap** — no external technique: the sweep (`zz_p2d_groups`), the
+  `kv_span_groups_h32` cap and the `KV_H32_DEEP_GROUPS = 64` value are ours; the group-count policy
+  itself is the file's own `kv_span_groups` table.

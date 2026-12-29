@@ -1,0 +1,51 @@
+$ blood test zz_p2d_groups.blood --release
+query-v2 test scope=local release=true
+glimmer.p2d_a deep-context H32 prefill: rate vs group count (int8 and fp4, cap 262144) (depth 0, Direct) release
+  pass cases=1
+  P2D format=0 groups=48 ms=1.760365
+  P2D format=0 groups=64 ms=1.725849
+  P2D format=0 groups=80 ms=1.748302
+  P2D format=0 groups=96 ms=1.769603
+  P2D format=0 groups=112 ms=1.776124
+  P2D format=0 groups=128 ms=1.77838
+  P2D format=0 groups=160 ms=1.832392
+  P2D format=0 groups=170 ms=1.819316
+  P2D format=0 groups=255 ms=1.962698
+  P2D format=0 groups=48 vs 96: rel=0.99477965 worst|d|=0.0004272461
+  P2D format=0 groups=64 vs 96: rel=0.9752747 worst|d|=0.000541687
+  P2D format=0 groups=80 vs 96: rel=0.98796284 worst|d|=0.00016021729
+  P2D format=0 groups=96 vs 96: rel=1.0 worst|d|=0.0
+  P2D format=0 groups=112 vs 96: rel=1.003685 worst|d|=0.00010681152
+  P2D format=0 groups=128 vs 96: rel=1.00496 worst|d|=0.00060653687
+  P2D format=0 groups=160 vs 96: rel=1.0354819 worst|d|=0.00020599365
+  P2D format=0 groups=170 vs 96: rel=1.0280927 worst|d|=0.00022888184
+  P2D format=0 groups=255 vs 96: rel=1.1091176 worst|d|=0.00034332275
+  P2D format=1 groups=48 ms=1.840016
+  P2D format=1 groups=64 ms=1.782267
+  P2D format=1 groups=80 ms=1.778479
+  P2D format=1 groups=96 ms=1.783108
+  P2D format=1 groups=112 ms=1.807645
+  P2D format=1 groups=128 ms=1.809809
+  P2D format=1 groups=160 ms=1.89527
+  P2D format=1 groups=170 ms=1.933804
+  P2D format=1 groups=255 ms=2.126779
+  P2D format=1 groups=48 vs 96: rel=1.0319151 worst|d|=0.00049591064
+  P2D format=1 groups=64 vs 96: rel=0.99952835 worst|d|=0.0005264282
+  P2D format=1 groups=80 vs 96: rel=0.997404 worst|d|=0.00012207031
+  P2D format=1 groups=96 vs 96: rel=1.0 worst|d|=0.0
+  P2D format=1 groups=112 vs 96: rel=1.0137608 worst|d|=0.0001296997
+  P2D format=1 groups=128 vs 96: rel=1.0149744 worst|d|=0.0005493164
+  P2D format=1 groups=160 vs 96: rel=1.0629026 worst|d|=0.00025177002
+  P2D format=1 groups=170 vs 96: rel=1.0845132 worst|d|=0.00023651123
+  P2D format=1 groups=255 vs 96: rel=1.1927371 worst|d|=0.0004043579
+()
+
+glimmer.p2d_b kv_attend_dev64 deep-context cap: the 64-group launch bit for bit, rate vs raw 170 (depth 0, Direct) release
+  pass cases=1
+  P2D wrapper fmt=0: vs raw64 worst|d|=0.0 (want 0.0), vs raw255=0.0007019043
+  P2D wrapper fmt=0 rate: wrap=1.7283744 ms raw170=1.7879939 ms raw255=1.9203494 ms (wrap/170=0.9666556)
+  P2D wrapper fmt=1: vs raw64 worst|d|=0.0 (want 0.0), vs raw255=0.0006713867
+  P2D wrapper fmt=1 rate: wrap=1.7802505 ms raw170=1.8136381 ms raw255=1.9440027 ms (wrap/170=0.98159087)
+()
+
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0

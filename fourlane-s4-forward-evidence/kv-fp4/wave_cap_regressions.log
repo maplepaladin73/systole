@@ -1,0 +1,105 @@
+## wave-cap regressions (kv_attend_dev64 deep groups capped at 64, PERFORMANCE.md 9.6b)
+## window 1: s7v2 (h32 parity, cap 1024), p2b (fp4 readers vs scalar), p2c (rate), p2e (dispatch)
+=== window open 06:39:18
+dummy 8011 pid 1679953; gpu: 4236 MiB
+=== build wt-fp4: ok: built blood_inference.main -> blood_inference
+=== wt-fp4 zz_s7v2_attn_parity.blood rc=0
+query-v2 test scope=local release=true
+glimmer.s7v2 h32 parity on a live cache: 64 queries against 8 shipped calls (depth 0, Direct) release
+  pass cases=1
+  layer 0 windowed=true cap=1024: worst |d| = 0.0009815544, max |ref| = 0.9999768
+  layer 3 windowed=false cap=1024: worst |d| = 0.0009800792, max |ref| = 0.9999768
+()
+
+glimmer.s7v2b dead-cell scores must not win the tile max (H32) (depth 0, Direct) release
+  pass cases=1
+  dead-cell arm: worst |d| = 0.0011129379, max |ref| = 0.9972744
+()
+
+glimmer.s7v2c h32 parity at cap 1024, npos 1, groups 16 (the chunk-64 first-chunk geometry) (depth 0, Direct) release
+  pass cases=1
+  cap-64 npos-1 groups-1 arm: worst |d| = 0.0012338323, max |ref| = 0.9995381
+()
+
+ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0
+=== wt-fp4 zz_p2_kv_fp4.blood -k p2b rc=0
+query-v2 test scope=local release=true
+glimmer.p2b every attention reader agrees with the scalar path on NVFP4 cells (depth 0, Direct) release
+  pass cases=1
+  P2B rel worst: l4=0.0 l4_pos=0.0 m4=0.00048685062 m4_pos=0.00048685062 m8=0.0006060831 h32=0.02422881
+()
+
+systole: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== wt-fp4 zz_p2_kv_fp4.blood -k p2c rc=0
+query-v2 test scope=local release=true
+glimmer.p2c NVFP4 rate: four-lane m4 decode and 64-row H32 prefill at 262144 (depth 0, Direct) release
+  pass cases=1
+  P2C KV bytes, four lanes, layer 3 only: int8=553648128 fp4=301989888 saved=251658240
+  P2_M4 int8 ms=0.570089
+  P2_M4 fp4 ms=0.579327
+  P2_H32 int8 ms=1.528174
+  P2_H32 fp4 ms=1.618666
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== wt-fp4 zz_p2_engine_fp4.blood rc=0
+query-v2 test scope=local release=true
+glimmer.p2e NVFP4 four-lane cache: constructors and the l4/m4 dispatch (depth 0, Direct) release
+  pass cases=1
+  P2E rel worst: l4=0.0 m4=1.2908022e-8 m4_pos=1.2908022e-8
+()
+
+systole: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+Running as unit: systole-serve-8011.service; invocation ID: 546542ae52e245d284800f45532f56e9
+=== restore 06:39:40 units: active active active 
+{"ok":true,"engine":"blood","loop":"on","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":0.0}
+seat listener pid 1680593 cwd=<seat>/prototype
+gpu: 29977 MiB
+=== start 2026-12-29T06:39:28-05:00 seat=main-v0.1.0+9.5 pack=<pack> port=8011 commit=7410326 ===
+
+## window 2: model-level deep chunk (s7o, 262144) and prefix pool on fp4 caches
+=== window open 06:40:50
+dummy 8011 pid 1682198; gpu: 4236 MiB
+=== build wt-fp4: ok: built blood_inference.main -> blood_inference
+=== wt-fp4 zz_s7o_kvput8.blood -k fused prefill chunk rc=0
+query-v2 test scope=local release=true
+glimmer.s7o the fused prefill chunk at 262144 costs what 8.69 measured (depth 0, Direct) release
+  pass cases=1
+  kvput8 batched chunk at 262144 (head_all): 44051.938 us, 5506.492 us a position
+  against the 8.69 batched chunk: 53460 us (8.68: 65220; 8.64: 64880)
+()
+
+systole: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== wt-fp4 zz_s8_prefix.blood rc=0
+query-v2 test scope=local release=true
+glimmer.prefix pool: a reused prefix prefill is bit-identical, rings wrapping at the cut (depth 0, Direct) release
+  pass cases=1
+  arm A prefilled 2064 positions from empty
+  arm B prefilled 2048 from empty and 16 from the pool
+  logits worst over the vocabulary: 0.0
+  cells+scales differing words over every layer, rings wrapped: 0
+()
+
+systole: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.prefix pool: the mechanics without the model (depth 0, Direct) release
+  pass cases=1
+  copy differing words over 32 positions, every layer: 0
+  second stream copy differing words: 0
+()
+
+systole: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
+Running as unit: systole-serve-8011.service; invocation ID: 01754cefd4844c6da852aa0dcb2667e4
+=== restore 06:41:57 units: active active active 
+{"ok":true,"engine":"blood","loop":"on","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":0.0}
+seat listener pid 1683433 cwd=<seat>/prototype
+gpu: 29977 MiB
+=== start 2026-12-29T06:41:45-05:00 seat=main-v0.1.0+9.5 pack=<pack> port=8011 commit=7410326 ===

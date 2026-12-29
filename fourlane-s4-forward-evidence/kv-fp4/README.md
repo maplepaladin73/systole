@@ -48,7 +48,10 @@ scale, exact in f16 (the product has at most 4 significant bits).
 - Side effect: `kv_attn_partial` (the scalar kernel the wave probe times) went 53 -> 40
   registers, so the wave probe prints `occ=3` and `kv_wave_groups()` is 255 instead of 170; the
   wave-derived global group count at 262144 is therefore 255 (window stays 64) and the M4 wrapper
-  caps a lane at `KV_M4_GROUPS_MAX = 64` groups.
+  caps a lane at `KV_M4_GROUPS_MAX = 64` groups. That 255 reached the deep-context 64-row H32
+  prefill call and cost 8-19 % there, so `kv_attend_dev64` now caps its deep group count at
+  `KV_H32_DEEP_GROUPS = 64` via `kv_span_groups_h32` (PERFORMANCE.md 9.6b); the cache's own
+  `allocated` count stays 255 for the scalar decode path.
 
 ## Gates (5090 windows, 2026-12-29; full tool output in the `.log` files here)
 
@@ -63,6 +66,7 @@ scale, exact in f16 (the product has at most 4 significant bits).
 | 9.5 chunk-64 regressions | `zz_s7w2_chunk64_stage` PASS (layer 0 worst 7.5e-3, layer 3 4.0e-2); `zz_s7o_kvput8` 2/2 PASS; `zz_s7d_fair` PASS (`chunk64_regressions.log`) |
 | `zz_s8_prefix.blood` fp4 caches | mechanics: 0 differing words over 32 positions every layer, both streams; model: a reused prefix prefill is bit-identical on fp4 caches, logits worst 0.0, 0 differing words over every layer with rings wrapped (`zz_s8_prefix.log`) |
 | int8 regressions (all PASS) | zz_s7v2 9.8e-4/9.8e-4/1.11e-3/1.23e-3; zz_s7s bit-identical at depths 2/4/8; zz_pos_probe l4 0.0 m4 0.0; zz_s7x chunk-64 vs chunk-8 worst 0.527, 64/64 argmax, 0 positions over 1.0; zz_s7k M4 vs serial 1.32e-7, batched global 569.7 us, window 36.4 us, step 11.54 ms (`int8_regressions.log`) |
+| `zz_p2d_groups` deep-context H32 group sweep + wrapper gate (9.6b) | p2d_a: 48/64/80/96/112/128/160/170/255 groups, int8 1.760/**1.726**/1.748/1.770/1.776/1.778/1.832/1.819/1.963 ms, fp4 1.840/1.782/**1.778**/1.783/1.808/1.810/1.895/1.934/2.127 ms, parity all <= 6.1e-4; p2d_b: wrapper bit-identical to raw 64 (0.0), 7.0e-4 vs raw 255, wrapper/170 = 0.967 int8 / 0.982 fp4; regressions (s7v2 3/3, p2b 0.0242, p2c unchanged, p2e 1.29e-8, s7o 44.05 ms, prefix 0.0) PASS (`zz_p2d_groups.log`, `wave_cap_regressions.log`) |
 | candidate server on 8011, real pack | prints `kv bytes: full 4094558208, core only 1259864064`; GPU 24,679 MiB vs seat 28,665 MiB (-3,986 MiB); prefill 64+1 99.3/98.6 ms vs seat 99.5/99.0; prefill 200+1 457.5 vs 455.4 ms; decode 8+16 428.0 vs 426.4 ms, step 22.36 vs 22.07 ms — parity within ~1 % (`candidate_smoke.log`, `seat_baseline.log`) |
 | `zz_p2q_kv_fp4` int8 vs fp4 caches, quality | prefill chunk 1: worst 8.14, mean 0.34, argmax 60/64 (spread 19.2); chunk 2: worst 8.06, mean 0.46, argmax 64/64; 8 teacher-forced decode steps: worst 2.36, argmax 8/8 (`zz_p2q_kv_fp4.log`) |
 
@@ -91,6 +95,7 @@ scale, exact in f16 (the product has at most 4 significant bits).
 - `zz_p2_engine_fp4.blood` — p2e: constructors, layout, l4/m4 dispatch through `kv_attend_dev4`.
 - `zz_p2q_kv_fp4.blood` — quality probe: int8 caches vs fp4 caches on the real 30B pack.
 - `zz_p2_prof.blood` — profiler arm: one int8 then one fp4 m4 call at 262144 (nsys).
+- `zz_p2d_groups.blood` — deep-context H32 group sweep (9.6b) and the `kv_attend_dev64` cap gate.
 - `glimmer_kv.blood` — NVFP4 oracle and the lane budget tests (extended in place).
 - `zz_s8_prefix.blood` — adapted to fp4 caches; mechanics and model tests.
 - The 8 older probes adapted to the new `fp4` launcher argument are listed in the commit.

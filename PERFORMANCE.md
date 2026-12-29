@@ -5552,10 +5552,62 @@ decode argmaxes unchanged; a lossy format by design, window layers stay int8.
 
 Side effect: the scalar `kv_attn_partial` went 53 -> 40 registers (occ 3), so `kv_wave_groups()`
 prints 255 instead of 170; the wave-derived global group count at 262144 is 255 (window 64) and M4
-caps a lane at 64 groups.
+caps a lane at 64 groups. The 64-row H32 prefill call then took 255 groups at deep context, which
+cost 8-19 % on the attention call; `kv_attend_dev64` now caps its deep group count at 64, the
+measured H32 optimum (9.6b).
 
 Files: `prototype/zz_p2_kv_fp4.blood`, `zz_p2_engine_fp4.blood`, `zz_p2q_kv_fp4.blood`,
 `zz_p2_prof.blood`; `glimmer_kv.blood`, `glimmer_prefix.blood`, `glimmer_serve.blood`,
 `glimmer_serve4.blood`; `prototype/vendor/cuda/{shim.c,cuda.blood,sys.blood}`; 8 older probes take
 the new trailing `fp4` argument. Evidence: `fourlane-s4-forward-evidence/kv-fp4/` (README + the
 gate logs).
+
+### 9.6b The post-P2 wave at deep context: the 64-row H32 prefill group count is capped at 64 (GPU gates PASS)
+
+P2's fp4 branch took the scalar `kv_attn_partial` 53 -> 40 registers, so `kv_wave_groups()` (one
+wave of that kernel, `sms * occ / heads`) prints 255 instead of 170 and the cache built by
+`kv_wave_group_global` at cap 262144 allocated 255 global groups. Past `KV_SPAN_DEEP = 12288`
+`kv_span_groups` returns that `allocated` count, so the full-context 64-row H32 prefill call
+(`kv_attend_dev64`) ran 255 groups: grid 32 x 255 = 8160 blocks, `part64` 64*32*255*130*4 = 272 MB
+(written by the partial kernel and read again by the combine, 544 MB a call) against 170 groups /
+181 MB before. The `kv_span_groups` deep entry is the scalar decode kernel's one-wave count
+measured on the card; H32 is a different kernel with a different optimum.
+
+`zz_p2d_groups` p2d_a swept the count at cap 262144, nbatch 64, npos 262144-63, a filled cache (a
+repeating 64-position pattern through `kv_put_dev64`; fresh device memory reads as zeros and
+compresses, which hid the per-block cost in earlier sparse-cache probes), median of 9 calls
+including the combine, two formats (ms):
+
+| groups | 48 | 64 | 80 | 96 | 112 | 128 | 160 | 170 | 255 |
+|---|---|---|---|---|---|---|---|---|---|
+| int8 | 1.760 | **1.726** | 1.748 | 1.770 | 1.776 | 1.778 | 1.832 | 1.819 | 1.963 |
+| fp4 | 1.840 | 1.782 | **1.778** | 1.783 | 1.808 | 1.810 | 1.895 | 1.934 | 2.127 |
+
+The partial traffic grows with the count and the per-block work falls with it, so the curve is a U
+with its floor at 64 to 80 for both formats: the pre-P2 wave of 170 costs 3-8 % and the post-P2
+wave of 255 8-19 % on that call (a second run measured 255/170 = 1.07-1.08, 170/64 = 1.05).
+Parity: every count's output against the 96-count output of the same cache, worst |d| 6.1e-4
+(schedule invariance, bound 0.05).
+
+Fix: `kv_span_groups_h32(allocated, span)` used by `kv_attend_dev64` caps the count past
+`KV_SPAN_DEEP` at `KV_H32_DEEP_GROUPS = 64`, the measured optimum (also `KV_M4_GROUPS_MAX` and the
+2048-span count). The cache's `allocated` count (255) is unchanged for the scalar decode path,
+which still gets its one wave; `kv_attend_dev8` and `kv_attend_dev4` are unchanged (M4 already caps
+at 64). `part64` at deep context is 68 MB instead of 272 MB.
+
+`zz_p2d_groups` p2d_b is the gate for the cap: `kv_attend_dev64` at pos0 = cap - 64 is the 64-group
+launch bit for bit (worst |d| 0.0 against raw `kv_attn_batch_h32(..., 64, ...)`, both formats;
+7.0e-4 against the 255-group launch), and its rate is below the raw 170-group launch: int8 1.728 vs
+1.788 (170) / 1.920 (255) ms, ratio 0.967; fp4 1.780 vs 1.814 (170) / 1.944 (255) ms, ratio 0.982.
+With the cap the deep-context H32 call is back at the pre-P2 int8 seat's rate (fp4 1.780 vs int8
+1.788 ms).
+
+Regressions, all PASS (`fourlane-s4-forward-evidence/kv-fp4/wave_cap_regressions.log`): `zz_s7v2`
+h32 parity 3/3 (9.8e-4 / 9.8e-4 / 1.11e-3 / 1.23e-3), `zz_p2_kv_fp4` p2b h32 0.0242 and p2c bytes
++ rate unchanged (1.528 / 1.619 ms at 64 groups), `zz_p2_engine_fp4` p2e 1.29e-8, `zz_s7o` fused
+chunk at 262144 44.05 ms (44.12 before; bound 53.46), `zz_s8_prefix` mechanics + model bit-identical
+(logits worst 0.0).
+
+Files: `prototype/zz_p2d_groups.blood` (p2d_a sweep, p2d_b wrapper gate),
+`prototype/glimmer_kv.blood` (`KV_SPAN_DEEP`, `KV_H32_DEEP_GROUPS`, `kv_span_groups_h32`,
+`kv_attend_dev64`).
