@@ -1,0 +1,17 @@
+$ blood test -k NVFP4 cache
+query-v2 test scope=local release=true
+glimmer.the NVFP4 cache matches an fp4 float reference, chunks included (depth 0, Direct) release
+  pass cases=1
+  fp4 worst 7.43866e-5, 0 of 4096 values outside the slack
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+$ blood test -k full lane and a core-only
+query-v2 test scope=local release=true
+glimmer.a full lane and a core-only lane cost exactly what the budget says (depth 0, Direct) release
+  pass cases=1
+  a full lane 1841528832 B, a core-only lane 566624256 B
+  fp4: a full lane 1023639552 B, a core-only lane 314966016 B
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

@@ -69,26 +69,26 @@ test "s2 short-context attention policy sweep" {
         try {
             cuda.Gpu.upload(kv, pat.view_of())?
             cuda.Gpu.upload(q, qv.view_of())?
-            for pos in 0..cap { cuda.Gpu.kv_put(cells, scales, kv, pos, cap)? }
-            for pos in 0..wcap { cuda.Gpu.kv_put(wcells, wscales, kv, pos, wcap)? }
+            for pos in 0..cap { cuda.Gpu.kv_put(cells, scales, kv, pos, cap, false)? }
+            for pos in 0..wcap { cuda.Gpu.kv_put(wcells, wscales, kv, pos, wcap, false)? }
             cuda.Gpu.sync()?
 
             for ni in 0..3u64 {
                 let npos = gnpos[ni]
                 // Policy (b) first: the count the pre-split engine ran, and every row's baseline.
-                cuda.Gpu.kv_attn(cells, scales, q, part, out, npos, cap, 16u64, windowed)?
+                cuda.Gpu.kv_attn(cells, scales, q, part, out, npos, cap, 16u64, windowed, false)?
                 cuda.Gpu.sync()?
                 cuda.Gpu.download(out, mut base_g.view_of_mut())?
                 for pi in 0..3u64 {
                     // (a) card-derived 170, (b) the old cap-derived 16, (c) the span table's count.
                     let g = if pi == 0u64 { 170u64 } else if pi == 1u64 { 16u64 } else if npos <= 128u64 { 16u64 } else if npos < 1024u64 { 32u64 } else { 64u64 }
                     let row = ni * 3u64 + pi
-                    cuda.Gpu.kv_attn(cells, scales, q, part, out, npos, cap, g, windowed)?
+                    cuda.Gpu.kv_attn(cells, scales, q, part, out, npos, cap, g, windowed, false)?
                     cuda.Gpu.sync()?
                     for r in 0..5u64 {
                         cuda.Gpu.sync()?
                         let t = std.sys.Clock.now()
-                        cuda.Gpu.kv_attn(cells, scales, q, part, out, npos, cap, g, windowed)?
+                        cuda.Gpu.kv_attn(cells, scales, q, part, out, npos, cap, g, windowed, false)?
                         cuda.Gpu.sync()?
                         reps[r] = std.sys.Clock.now() - t
                     }
@@ -126,18 +126,18 @@ test "s2 short-context attention policy sweep" {
 
             for ni in 0..2u64 {
                 let npos = wnpos[ni]
-                cuda.Gpu.kv_attn(wcells, wscales, q, part, out, npos, wcap, 1u64, wwindowed)?
+                cuda.Gpu.kv_attn(wcells, wscales, q, part, out, npos, wcap, 1u64, wwindowed, false)?
                 cuda.Gpu.sync()?
                 cuda.Gpu.download(out, mut base_w.view_of_mut())?
                 for pi in 0..3u64 {
                     let g = if pi == 0u64 { 64u64 } else if pi == 1u64 { 1u64 } else if npos <= 128u64 { 16u64 } else { 32u64 }
                     let row = ni * 3u64 + pi
-                    cuda.Gpu.kv_attn(wcells, wscales, q, part, out, npos, wcap, g, wwindowed)?
+                    cuda.Gpu.kv_attn(wcells, wscales, q, part, out, npos, wcap, g, wwindowed, false)?
                     cuda.Gpu.sync()?
                     for r in 0..5u64 {
                         cuda.Gpu.sync()?
                         let t = std.sys.Clock.now()
-                        cuda.Gpu.kv_attn(wcells, wscales, q, part, out, npos, wcap, g, wwindowed)?
+                        cuda.Gpu.kv_attn(wcells, wscales, q, part, out, npos, wcap, g, wwindowed, false)?
                         cuda.Gpu.sync()?
                         reps[r] = std.sys.Clock.now() - t
                     }

@@ -5519,3 +5519,95 @@ Live prefill measurement (smoke): 64-token prompt request -> 100.07 ms (~640 tok
 Remaining prefill roofline: weights ~30 ms, H32 attention ~20 ms, elementwise/launch ~33 ms. Next levers: H32 v6 wider query tile (cut KV re-reads), chunk 256/512, W4A4, nvfp4 KV.
 
 Pending: glimmer_kv.blood (13 tests, >17 min) needs its own window; not required for PR #34 merge.
+
+### 9.6 P2 NVFP4 KV for the 13 global layers: 4.0 GiB saved, end-to-end parity, parity + quality gates PASS
+
+GPU windows 2026-12-29 (03:30-04:08 on `perf/kv-fp4`, base 7410326):
+- `zz_p2_kv_fp4` p2a writers vs the spec: PASS, 0 bad words (write/dev/b8/b64/l4/tab)
+- `zz_p2_kv_fp4` p2b readers vs the scalar fp4 reference: PASS, rel worst l4 0.0, l4_pos 0.0, m4 4.87e-4, m4_pos 4.87e-4, m8 6.06e-4, h32 0.0242 (gate 0.05)
+- `zz_p2_kv_fp4` p2c bytes + rate, layer 3, four lanes at 262144: int8 553,648,128 B -> fp4 301,989,888 B (saved 251,658,240); M4 0.569 -> 0.580 ms (+1.9 %), H32 1.529 -> 1.621 ms (+6.0 %)
+- `zz_p2_engine_fp4` p2e constructors + dispatch: PASS, rel worst l4 0.0, m4 1.29e-8, m4_pos 1.29e-8 (13000 positions, 256 groups capped to 64)
+- `glimmer_kv.blood`: NVFP4 oracle worst 7.44e-5 (0 of 4096 values outside slack); budget fp4 full lane 1,023,639,552 B, core-only 314,966,016 B (int8 1,841,528,832 / 566,624,256)
+- `zz_s8_prefix.blood`: mechanics 0 differing words over 32 positions every layer, both streams; model reused prefix prefill bit-identical on fp4 caches, logits worst 0.0, 0 differing words with rings wrapped
+- int8 regressions: `zz_s7v2` 9.8e-4/9.8e-4/1.11e-3/1.23e-3, `zz_s7s` bit-identical 2/4/8, `zz_pos_probe` l4/m4 0.0, `zz_s7x` worst 0.527 64/64 argmax, `zz_s7k` M4 vs serial 1.32e-7 / batched global 569.7 us / window 36.4 us / step 11.54 ms, `zz_s7w2` layer 0 7.5e-3 / layer 3 4.0e-2, `zz_s7o_kvput8` 2/2, `zz_s7d_fair`, `glimmer_kv.blood` all 14 tests (int8 float reference 3.97e-4, core-only bit-identical 0.0, ranged refusals, S1b scratch 3/3) — all PASS
+- candidate server on 8011 (real pack): `kv bytes: full 4094558208, core only 1259864064`; GPU 24,679 MiB vs seat 28,665 MiB (-3,986 MiB); prefill 64+1 99.3/98.6 ms vs seat 99.5/99.0; prefill 200+1 457.5 vs 455.4 ms; decode 8+16 428.0 vs 426.4 ms, step 22.36 vs 22.07 ms — parity within ~1 %
+- `zz_p2q_kv_fp4` quality (int8 vs fp4 caches, 128-token prompt): prefill chunk 1 worst 8.14, mean 0.34, argmax 60/64 (spread 19.2); chunk 2 worst 8.06, mean 0.46, argmax 64/64; 8 teacher-forced decode steps worst 2.36, argmax 8/8 — PASS
+
+Format (basalt `kv_fp4.cuh`, the NVFP4 format of the weights, 8.83): per 16-channel group one E4M3
+scale byte (amax/6 RNE satfinite, floor 6*2^-9) and E2M1 codes (magnitudes 0, .5, 1, 1.5, 2, 3, 4,
+6; sign bit; RNE); value = code x scale, exact in f16. Layout is ours, per position 288 B =
+int8's 528 / 1.83: cells 256 B quadrant-major `[K h0 64 | K h1 64 | V h0 64 | V h1 64]` (two
+codes a byte, even channel low nibble) plus scales 32 B `[K h0 8 | V h0 8 | K h1 8 | V h1 8]`.
+Window layers stay int8 (`fp4 = fp4_global && !windowed`), global layers never wrap so prefix
+snapshots stay int8-only. Everything (KvLayer.fp4, constructors, writers, readers, launchers,
+buffer sizes, copies) is described in `fourlane-s4-forward-evidence/kv-fp4/README.md`.
+
+Budget: full four-lane pair 4,094,558,208 + 1,259,864,064 B = 5,354,422,272 B (4.99 GiB) where
+int8 is 9,632,612,352 B (8.97 GiB); the 13 global layers alone 7,197,425,664 -> 3,925,868,544 B.
+Speed is not the win: the M4 call reads 302.0 MB in 0.580 ms (521 GB/s) where int8 reads 553.6 MB
+in 0.569 ms (973 GB/s) — latency/occupancy bound, not bandwidth bound — and end-to-end parity is
+within ~1 %. Quality: mean logit shift ~0.4 of a ~19 spread, worst tail 8.1 at rare positions,
+same order as the accepted chunk-64 f16 attention tail (7.86); 124/128 prefill argmaxes and 8/8
+decode argmaxes unchanged; a lossy format by design, window layers stay int8.
+
+Side effect: the scalar `kv_attn_partial` went 53 -> 40 registers (occ 3), so `kv_wave_groups()`
+prints 255 instead of 170; the wave-derived global group count at 262144 is 255 (window 64) and M4
+caps a lane at 64 groups. The 64-row H32 prefill call then took 255 groups at deep context, which
+cost 8-19 % on the attention call; `kv_attend_dev64` now caps its deep group count at 64, the
+measured H32 optimum (9.6b).
+
+Files: `prototype/zz_p2_kv_fp4.blood`, `zz_p2_engine_fp4.blood`, `zz_p2q_kv_fp4.blood`,
+`zz_p2_prof.blood`; `glimmer_kv.blood`, `glimmer_prefix.blood`, `glimmer_serve.blood`,
+`glimmer_serve4.blood`; `prototype/vendor/cuda/{shim.c,cuda.blood,sys.blood}`; 8 older probes take
+the new trailing `fp4` argument. Evidence: `fourlane-s4-forward-evidence/kv-fp4/` (README + the
+gate logs).
+
+### 9.6b The post-P2 wave at deep context: the 64-row H32 prefill group count is capped at 64 (GPU gates PASS)
+
+P2's fp4 branch took the scalar `kv_attn_partial` 53 -> 40 registers, so `kv_wave_groups()` (one
+wave of that kernel, `sms * occ / heads`) prints 255 instead of 170 and the cache built by
+`kv_wave_group_global` at cap 262144 allocated 255 global groups. Past `KV_SPAN_DEEP = 12288`
+`kv_span_groups` returns that `allocated` count, so the full-context 64-row H32 prefill call
+(`kv_attend_dev64`) ran 255 groups: grid 32 x 255 = 8160 blocks, `part64` 64*32*255*130*4 = 272 MB
+(written by the partial kernel and read again by the combine, 544 MB a call) against 170 groups /
+181 MB before. The `kv_span_groups` deep entry is the scalar decode kernel's one-wave count
+measured on the card; H32 is a different kernel with a different optimum.
+
+`zz_p2d_groups` p2d_a swept the count at cap 262144, nbatch 64, npos 262144-63, a filled cache (a
+repeating 64-position pattern through `kv_put_dev64`; fresh device memory reads as zeros and
+compresses, which hid the per-block cost in earlier sparse-cache probes), median of 9 calls
+including the combine, two formats (ms):
+
+| groups | 48 | 64 | 80 | 96 | 112 | 128 | 160 | 170 | 255 |
+|---|---|---|---|---|---|---|---|---|---|
+| int8 | 1.760 | **1.726** | 1.748 | 1.770 | 1.776 | 1.778 | 1.832 | 1.819 | 1.963 |
+| fp4 | 1.840 | 1.782 | **1.778** | 1.783 | 1.808 | 1.810 | 1.895 | 1.934 | 2.127 |
+
+The partial traffic grows with the count and the per-block work falls with it, so the curve is a U
+with its floor at 64 to 80 for both formats: the pre-P2 wave of 170 costs 3-8 % and the post-P2
+wave of 255 8-19 % on that call (a second run measured 255/170 = 1.07-1.08, 170/64 = 1.05).
+Parity: every count's output against the 96-count output of the same cache, worst |d| 6.1e-4
+(schedule invariance, bound 0.05).
+
+Fix: `kv_span_groups_h32(allocated, span)` used by `kv_attend_dev64` caps the count past
+`KV_SPAN_DEEP` at `KV_H32_DEEP_GROUPS = 64`, the measured optimum (also `KV_M4_GROUPS_MAX` and the
+2048-span count). The cache's `allocated` count (255) is unchanged for the scalar decode path,
+which still gets its one wave; `kv_attend_dev8` and `kv_attend_dev4` are unchanged (M4 already caps
+at 64). `part64` at deep context is 68 MB instead of 272 MB.
+
+`zz_p2d_groups` p2d_b is the gate for the cap: `kv_attend_dev64` at pos0 = cap - 64 is the 64-group
+launch bit for bit (worst |d| 0.0 against raw `kv_attn_batch_h32(..., 64, ...)`, both formats;
+7.0e-4 against the 255-group launch), and its rate is below the raw 170-group launch: int8 1.728 vs
+1.788 (170) / 1.920 (255) ms, ratio 0.967; fp4 1.780 vs 1.814 (170) / 1.944 (255) ms, ratio 0.982.
+With the cap the deep-context H32 call is back at the pre-P2 int8 seat's rate (fp4 1.780 vs int8
+1.788 ms).
+
+Regressions, all PASS (`fourlane-s4-forward-evidence/kv-fp4/wave_cap_regressions.log`): `zz_s7v2`
+h32 parity 3/3 (9.8e-4 / 9.8e-4 / 1.11e-3 / 1.23e-3), `zz_p2_kv_fp4` p2b h32 0.0242 and p2c bytes
++ rate unchanged (1.528 / 1.619 ms at 64 groups), `zz_p2_engine_fp4` p2e 1.29e-8, `zz_s7o` fused
+chunk at 262144 44.05 ms (44.12 before; bound 53.46), `zz_s8_prefix` mechanics + model bit-identical
+(logits worst 0.0).
+
+Files: `prototype/zz_p2d_groups.blood` (p2d_a sweep, p2d_b wrapper gate),
+`prototype/glimmer_kv.blood` (`KV_SPAN_DEEP`, `KV_H32_DEEP_GROUPS`, `kv_span_groups_h32`,
+`kv_attend_dev64`).

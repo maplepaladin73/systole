@@ -51,7 +51,7 @@ test "s7v2 h32 parity on a live cache: 64 queries against 8 shipped calls" {
             let g = l.groups
             let part64 = cuda.Gpu.alloc(64u64 * 32u64 * g * 130u64 * 4u64)?
             cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q64, out64, part64,
-                pos0 + 1u64, 64u64, l.cap, g, false, none, none)?
+                pos0 + 1u64, 64u64, l.cap, g, false, none, none, false)?
             cuda.Gpu.sync()?
             let got = blood_inference.zeros(64u64 * n)
             cuda.Gpu.download(out64, mut got.view_of_mut())?
@@ -71,7 +71,7 @@ test "s7v2 h32 parity on a live cache: 64 queries against 8 shipped calls" {
                     c.lanes[0u64].scratch.part8,
                     os[0u64], os[1u64], os[2u64], os[3u64],
                     os[4u64], os[5u64], os[6u64], os[7u64],
-                    pos0 + g8 * 8u64 + 1u64, 8u64, l.cap, g, false)?
+                    pos0 + g8 * 8u64 + 1u64, 8u64, l.cap, g, false, false)?
                 cuda.Gpu.sync()?
                 for j in 0..8u64 {
                     let tmp = blood_inference.zeros(n)
@@ -149,7 +149,7 @@ test "s7v2b dead-cell scores must not win the tile max (H32)" {
             kv_write(c, 0u64, layer, p, kw.view_of(), vw.view_of())?
         }
         cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q64, out64, part64,
-            pos0 + 1u64, 64u64, l.cap, g, false, none, none)?
+            pos0 + 1u64, 64u64, l.cap, g, false, none, none, false)?
         cuda.Gpu.sync()?
         let got = blood_inference.zeros(64u64 * n)
         cuda.Gpu.download(out64, mut got.view_of_mut())?
@@ -176,7 +176,7 @@ test "s7v2b dead-cell scores must not win the tile max (H32)" {
                 c.lanes[0u64].scratch.part8,
                 os[0u64], os[1u64], os[2u64], os[3u64],
                 os[4u64], os[5u64], os[6u64], os[7u64],
-                pos0 + g8 * 8u64 + 1u64, 8u64, l.cap, g, false)?
+                pos0 + g8 * 8u64 + 1u64, 8u64, l.cap, g, false, false)?
             cuda.Gpu.sync()?
             for j in 0..8u64 {
                 let tmp = blood_inference.zeros(n)
@@ -252,7 +252,7 @@ test "s7v2c h32 parity at cap 1024, npos 1, groups 16 (the chunk-64 first-chunk 
         let g = l.groups
         let part64 = cuda.Gpu.alloc(64u64 * 32u64 * g * 130u64 * 4u64)?
         cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q64, out64, part64,
-            1u64, 64u64, l.cap, g, false, none, none)?
+            1u64, 64u64, l.cap, g, false, none, none, false)?
         cuda.Gpu.sync()?
         let got = blood_inference.zeros(64u64 * n)
         cuda.Gpu.download(out64, mut got.view_of_mut())?
@@ -272,7 +272,7 @@ test "s7v2c h32 parity at cap 1024, npos 1, groups 16 (the chunk-64 first-chunk 
                 c.lanes[0u64].scratch.part8,
                 os[0u64], os[1u64], os[2u64], os[3u64],
                 os[4u64], os[5u64], os[6u64], os[7u64],
-                g8 * 8u64 + 1u64, 8u64, l.cap, g, false)?
+                g8 * 8u64 + 1u64, 8u64, l.cap, g, false, false)?
             cuda.Gpu.sync()?
             for j in 0..8u64 {
                 let tmp = blood_inference.zeros(n)

@@ -1,0 +1,243 @@
+/// P2d: the deep-context H32 prefill attention group count after P2.
+///
+/// `kv_wave_groups()` moved 170 -> 255 when P2's fp4 branch dropped the scalar
+/// `kv_attn_partial` registers enough for a third block a multiprocessor (occupancy 2 -> 3), so
+/// the cache built with `kv_wave_group_global` (255 groups at cap 262144) fed 255 groups to the
+/// 64-row H32 prefill call (grid 32 x 255 = 8160 blocks, part64 272 MB, combine over 255
+/// groups) where every gate and roofline so far used 170 (5440 blocks, part64 181 MB). The
+/// attention read volume is the same at every count; the partial buffer traffic and the block
+/// work are not, and that sweep has a U shape with its floor at 64-80 (PERFORMANCE.md 9.6b).
+///
+/// p2d_a  rate vs group count: counts 48, 64, 80, 96, 112, 128, 160, 170, 255 for int8 and fp4,
+///        one filled cache a format (repeating 64-position pattern through kv_put_dev64; the
+///        device alloc does not zero), layer 3 global, cap 262144, npos 262144-63, nbatch 64,
+///        query scaled 0.004, median of 9 calls each including the combine. Parity: every
+///        count's output against the 96-count output of the same cache (schedule invariance,
+///        bound 0.05).
+/// p2d_b  the wrapper: `kv_attend_dev64` at pos0 = cap - 64 (span0 = cap, past KV_SPAN_DEEP) is
+///        the 64-group launch bit for bit, and its rate is no slower than the raw 170-group
+///        launch. This is the gate for the cap (`KV_H32_DEEP_GROUPS`).
+namespace glimmer
+
+priv const PD_CAP: u64 = 262144u64
+priv const PD_REPS: u64 = 9u64
+
+priv fn pd_median(v: Vec<f32>) -> f32 {
+    let pick: f32 = v[0u64]
+    let half = v.len() / 2u64
+    for i in 0..v.len() {
+        let lo: u64 = 0u64
+        let hi: u64 = 0u64
+        for j in 0..v.len() {
+            if v[j] < v[i] {
+                lo = lo + 1u64
+            }
+            if v[j] > v[i] {
+                hi = hi + 1u64
+            }
+        }
+        if lo <= half && hi <= half {
+            pick = v[i]
+        }
+    }
+    pick
+}
+
+priv fn pd_worst(have: [f32], want: [f32], n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (have[i] - want[i]).abs()
+        if d > most {
+            most = d
+        }
+    }
+    most
+}
+
+priv fn pd_fill(c: KvCache, layer: u64, both: cuda.Buffer) needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let n = PD_CAP / 64u64
+    for ch in 0..n {
+        kv_put_dev64(c, 0u64, layer, ch * 64u64, 64u64, both)?
+    }
+    cuda.Gpu.sync()?
+}
+
+test "p2d_a deep-context H32 prefill: rate vs group count (int8 and fp4, cap 262144)" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let c8 = kv_new_ranged_split(1u64, PD_CAP, KV_RING, 1543u64, 64u64, 3u64, 4u64)?
+        let c4 = kv_new_ranged_split_fp4(1u64, PD_CAP, KV_RING, 1543u64, 64u64, 3u64, 4u64)?
+        let bothv: Vec<f32> = Vec.with_capacity(64u64 * 512u64)
+        for j in 0..64u64 {
+            for i in 0..256u64 {
+                let head = i / 128u64
+                bothv.push(probe(j, i) * key_scale_factor(head))
+            }
+            for i in 0..256u64 {
+                let head = i / 128u64
+                bothv.push(probe(j + 1000u64, i) * value_scale_factor(head))
+            }
+        }
+        let both = cuda.Gpu.alloc(64u64 * 512u64 * 4u64)?
+        cuda.Gpu.upload(both, bothv.view_of())?
+        pd_fill(c8, 3u64, both)?
+        pd_fill(c4, 3u64, both)?
+
+        let q64 = cuda.Gpu.alloc(64u64 * 32u64 * 128u64 * 4u64)?
+        let o64 = cuda.Gpu.alloc(64u64 * 32u64 * 128u64 * 4u64)?
+        let part64 = cuda.Gpu.alloc(64u64 * 32u64 * 255u64 * 130u64 * 4u64)?
+        let qh = blood_inference.pattern(64u64 * 32u64 * 128u64, 71u64)
+        let qs: Vec<f32> = Vec.with_capacity(64u64 * 32u64 * 128u64)
+        for i in 0..64u64 * 32u64 * 128u64 {
+            qs.push(qh[i] * 0.004f32)
+        }
+        cuda.Gpu.upload(q64, qs.view_of())?
+        let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+        let npos64 = PD_CAP - 63u64
+        let counts: Vec<u64> = Vec.with_capacity(9u64)
+        counts.push(48u64)
+        counts.push(64u64)
+        counts.push(80u64)
+        counts.push(96u64)
+        counts.push(112u64)
+        counts.push(128u64)
+        counts.push(160u64)
+        counts.push(170u64)
+        counts.push(255u64)
+        let n = 64u64 * 32u64 * 128u64
+
+        for fmt in 0..2u64 {
+            let c = if fmt == 0u64 { c8 } else { c4 }
+            let l0 = kv_layer_at(c, 0u64, 3u64)?
+            let ref96: Vec<f32> = blood_inference.zeros(n)
+            let ms: Vec<f32> = Vec.with_capacity(9u64)
+            let got_by: Vec<Vec<f32>> = Vec.with_capacity(9u64)
+            for ci in 0..9u64 {
+                let g = counts[ci]
+                cuda.Gpu.kv_attn_batch_h32(l0.cells, l0.scales, q64, o64, part64, npos64, 64u64,
+                    l0.cap, g, false, none, none, l0.fp4)?
+                cuda.Gpu.sync()?
+                let got: Vec<f32> = blood_inference.zeros(n)
+                cuda.Gpu.download(o64, mut got.view_of_mut())?
+                got_by.push(got)
+                if g == 96u64 {
+                    for i in 0..n {
+                        ref96[i] = got_by[ci][i]
+                    }
+                }
+                let reps: Vec<f32> = Vec.with_capacity(PD_REPS)
+                for _ in 0..PD_REPS {
+                    let t0 = std.sys.Clock.now()
+                    cuda.Gpu.kv_attn_batch_h32(l0.cells, l0.scales, q64, o64, part64, npos64, 64u64,
+                        l0.cap, g, false, none, none, l0.fp4)?
+                    cuda.Gpu.sync()?
+                    reps.push((std.sys.Clock.now() - t0).to_f32() / 1.0e6f32)
+                }
+                let med = pd_median(reps)
+                ms.push(med)
+                std.sys.Stdio.write_out("  P2D format=${fmt} groups=${g} ms=${med}\n")?
+            }
+            for ci in 0..9u64 {
+                let w = pd_worst(got_by[ci].view_of(), ref96.view_of(), n)
+                std.sys.Stdio.write_out("  P2D format=${fmt} groups=${counts[ci]} vs 96: rel=${ms[ci] / ms[3u64]} worst|d|=${w}\n")?
+                assert w <= 0.05f32
+            }
+        }
+        cuda.Gpu.release(both)?
+        cuda.Gpu.release(q64)?
+        cuda.Gpu.release(o64)?
+        cuda.Gpu.release(part64)?
+        kv_free(c8)
+        kv_free(c4)
+    }
+}
+
+test "p2d_b kv_attend_dev64 deep-context cap: the 64-group launch bit for bit, rate vs raw 170" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let c8 = kv_new_ranged_split(1u64, PD_CAP, KV_RING, 1543u64, 64u64, 3u64, 4u64)?
+        let c4 = kv_new_ranged_split_fp4(1u64, PD_CAP, KV_RING, 1543u64, 64u64, 3u64, 4u64)?
+        let bothv: Vec<f32> = Vec.with_capacity(64u64 * 512u64)
+        for j in 0..64u64 {
+            for i in 0..256u64 {
+                let head = i / 128u64
+                bothv.push(probe(j, i) * key_scale_factor(head))
+            }
+            for i in 0..256u64 {
+                let head = i / 128u64
+                bothv.push(probe(j + 1000u64, i) * value_scale_factor(head))
+            }
+        }
+        let both = cuda.Gpu.alloc(64u64 * 512u64 * 4u64)?
+        cuda.Gpu.upload(both, bothv.view_of())?
+        pd_fill(c8, 3u64, both)?
+        pd_fill(c4, 3u64, both)?
+        let q64 = cuda.Gpu.alloc(64u64 * 32u64 * 128u64 * 4u64)?
+        let out64 = cuda.Gpu.alloc(64u64 * 32u64 * 128u64 * 4u64)?
+        let o64 = cuda.Gpu.alloc(64u64 * 32u64 * 128u64 * 4u64)?
+        let part64 = cuda.Gpu.alloc(64u64 * 32u64 * 255u64 * 130u64 * 4u64)?
+        let qh = blood_inference.pattern(64u64 * 32u64 * 128u64, 71u64)
+        let qs: Vec<f32> = Vec.with_capacity(64u64 * 32u64 * 128u64)
+        for i in 0..64u64 * 32u64 * 128u64 {
+            qs.push(qh[i] * 0.004f32)
+        }
+        cuda.Gpu.upload(q64, qs.view_of())?
+        let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+        let npos64 = PD_CAP - 63u64
+        let n = 64u64 * 32u64 * 128u64
+        for fmt in 0..2u64 {
+            let c = if fmt == 0u64 { c8 } else { c4 }
+            let l0 = kv_layer_at(c, 0u64, 3u64)?
+            // raw 64 and raw 255 through the batch call
+            cuda.Gpu.kv_attn_batch_h32(l0.cells, l0.scales, q64, o64, part64, npos64, 64u64,
+                l0.cap, 64u64, false, none, none, l0.fp4)?
+            cuda.Gpu.sync()?
+            let raw64: Vec<f32> = blood_inference.zeros(n)
+            cuda.Gpu.download(o64, mut raw64.view_of_mut())?
+            cuda.Gpu.kv_attn_batch_h32(l0.cells, l0.scales, q64, o64, part64, npos64, 64u64,
+                l0.cap, 255u64, false, none, none, l0.fp4)?
+            cuda.Gpu.sync()?
+            let raw255: Vec<f32> = blood_inference.zeros(n)
+            cuda.Gpu.download(o64, mut raw255.view_of_mut())?
+            // the wrapper at pos0 = cap - 64: span0 = cap, past KV_SPAN_DEEP
+            kv_attend_dev64(mut c, 0u64, 3u64, q64, out64, PD_CAP - 64u64, false)?
+            cuda.Gpu.sync()?
+            let wrap: Vec<f32> = blood_inference.zeros(n)
+            cuda.Gpu.download(out64, mut wrap.view_of_mut())?
+            let w64 = pd_worst(wrap.view_of(), raw64.view_of(), n)
+            let w255 = pd_worst(wrap.view_of(), raw255.view_of(), n)
+            std.sys.Stdio.write_out("  P2D wrapper fmt=${fmt}: vs raw64 worst|d|=${w64} (want 0.0), vs raw255=${w255}\n")?
+            assert w64 == 0.0f32
+            assert w255 <= 0.05f32
+
+            // rate: wrapper (64 groups) vs raw 170 and raw 255, median of 9
+            let t0 = std.sys.Clock.now()
+            for _ in 0..PD_REPS {
+                cuda.Gpu.kv_attn_batch_h32(l0.cells, l0.scales, q64, o64, part64, npos64, 64u64,
+                    l0.cap, 170u64, false, none, none, l0.fp4)?
+                cuda.Gpu.sync()?
+            }
+            let t170 = (std.sys.Clock.now() - t0).to_f32() / 1.0e6f32 / 9.0f32
+            let t1 = std.sys.Clock.now()
+            for _ in 0..PD_REPS {
+                kv_attend_dev64(mut c, 0u64, 3u64, q64, out64, PD_CAP - 64u64, false)?
+                cuda.Gpu.sync()?
+            }
+            let tw = (std.sys.Clock.now() - t1).to_f32() / 1.0e6f32 / 9.0f32
+            let t2 = std.sys.Clock.now()
+            for _ in 0..PD_REPS {
+                cuda.Gpu.kv_attn_batch_h32(l0.cells, l0.scales, q64, o64, part64, npos64, 64u64,
+                    l0.cap, 255u64, false, none, none, l0.fp4)?
+                cuda.Gpu.sync()?
+            }
+            let t255 = (std.sys.Clock.now() - t2).to_f32() / 1.0e6f32 / 9.0f32
+            std.sys.Stdio.write_out("  P2D wrapper fmt=${fmt} rate: wrap=${tw} ms raw170=${t170} ms raw255=${t255} ms (wrap/170=${tw / t170})\n")?
+            assert tw <= t170
+        }
+        cuda.Gpu.release(both)?
+        cuda.Gpu.release(q64)?
+        cuda.Gpu.release(o64)?
+        cuda.Gpu.release(out64)?
+        cuda.Gpu.release(part64)?
+        kv_free(c8)
+        kv_free(c4)
+    }
+}

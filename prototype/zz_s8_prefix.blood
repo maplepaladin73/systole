@@ -9,9 +9,11 @@ namespace glimmer
 
 test "prefix pool: the mechanics without the model" {
     provide { std.sys.Host, cuda.Sys, cuda.Live } {
-        // A two-lane cache pair: lane 0 is the prompt's, lane 1 takes the pool.
-        let c0 = kv_new_sized(2u64, 64u64, KV_RING, KV_GROUP)?
-        let c1 = kv_new_sized(2u64, 64u64, KV_RING, KV_GROUP)?
+        // A two-lane cache pair: lane 0 is the prompt's, lane 1 takes the pool. P2: the same pair
+        // the server builds (NVFP4 global layers, int8 window rings), so the copy word counts
+        // exercised are the ones the pool runs with.
+        let c0 = kv_new_ranged_split_fp4(2u64, 64u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER)?
+        let c1 = kv_new_ranged_split_fp4(2u64, 64u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER)?
 
         // 32 positions of patterned keys and values in lane 0, every layer.
         let n = 32u64
@@ -54,59 +56,71 @@ test "prefix pool: the mechanics without the model" {
         assert prefix_match(filled, diverged.view_of()) == 0u64
 
         // The copy: lane 1 takes the pool, and every layer's cells and scales agree with lane 0's
-        // bitwise over the positions the entry covers.
+        // bitwise over the positions the entry covers. Words are compared as bits: an fp4 cell is
+        // arbitrary bytes, so a float comparison could read a NaN and report agreement.
         prefix_take(filled, c0, c1, 1u64)?
-        let worst: f32 = 0.0f32
+        let bad: u64 = 0u64
         for l in 0..N_LAYER {
             let da = c0.lanes[0u64].layers[l]
             let db = c0.lanes[1u64].layers[l]
-            let cap_f = da.cap * 128u64
+            let cw = if da.fp4 { 64u64 } else { 128u64 }
+            let cap_f = da.cap * cw
             let got_a: Vec<f32> = blood_inference.zeros(cap_f)
             cuda.Gpu.download(da.cells, mut got_a.view_of_mut())?
             let got_b: Vec<f32> = blood_inference.zeros(cap_f)
             cuda.Gpu.download(db.cells, mut got_b.view_of_mut())?
-            for i in 0..n * 128u64 {
-                let d = (got_a[i] - got_b[i]).abs()
-                if d > worst {
-                    worst = d
+            for i in 0..n * cw {
+                if got_a[i].to_bits() != got_b[i].to_bits() {
+                    bad = bad + 1u64
                 }
             }
-            let sc_f = da.cap * 4u64
+            let sw = if da.fp4 { 8u64 } else { 4u64 }
+            let sc_f = da.cap * sw
             let sc_a: Vec<f32> = blood_inference.zeros(sc_f)
             cuda.Gpu.download(da.scales, mut sc_a.view_of_mut())?
             let sc_b: Vec<f32> = blood_inference.zeros(sc_f)
             cuda.Gpu.download(db.scales, mut sc_b.view_of_mut())?
-            for i in 0..n * 4u64 {
-                let d = (sc_a[i] - sc_b[i]).abs()
-                if d > worst {
-                    worst = d
+            for i in 0..n * sw {
+                if sc_a[i].to_bits() != sc_b[i].to_bits() {
+                    bad = bad + 1u64
                 }
             }
         }
-        std.sys.Stdio.write_out("  copy worst over ${n} positions, every layer: ${worst}\n")?
-        assert worst == 0.0f32
+        std.sys.Stdio.write_out("  copy differing words over ${n} positions, every layer: ${bad}\n")?
+        assert bad == 0u64
 
         // And the same for the second stream's cache: the core's own copy moves too.
-        let core_worst: f32 = 0.0f32
+        let core_bad: u64 = 0u64
         for l in 0..N_LAYER {
             let da = c1.lanes[0u64].layers[l]
             let db = c1.lanes[1u64].layers[l]
             if da.present && db.present {
-                let cap_f = da.cap * 128u64
+                let cw = if da.fp4 { 64u64 } else { 128u64 }
+                let cap_f = da.cap * cw
                 let got_a: Vec<f32> = blood_inference.zeros(cap_f)
                 cuda.Gpu.download(da.cells, mut got_a.view_of_mut())?
                 let got_b: Vec<f32> = blood_inference.zeros(cap_f)
                 cuda.Gpu.download(db.cells, mut got_b.view_of_mut())?
-                for i in 0..n * 128u64 {
-                    let d = (got_a[i] - got_b[i]).abs()
-                    if d > core_worst {
-                        core_worst = d
+                for i in 0..n * cw {
+                    if got_a[i].to_bits() != got_b[i].to_bits() {
+                        core_bad = core_bad + 1u64
+                    }
+                }
+                let sw = if da.fp4 { 8u64 } else { 4u64 }
+                let sc_f = da.cap * sw
+                let sc_a: Vec<f32> = blood_inference.zeros(sc_f)
+                cuda.Gpu.download(da.scales, mut sc_a.view_of_mut())?
+                let sc_b: Vec<f32> = blood_inference.zeros(sc_f)
+                cuda.Gpu.download(db.scales, mut sc_b.view_of_mut())?
+                for i in 0..n * sw {
+                    if sc_a[i].to_bits() != sc_b[i].to_bits() {
+                        core_bad = core_bad + 1u64
                     }
                 }
             }
         }
-        std.sys.Stdio.write_out("  second stream copy worst: ${core_worst}\n")?
-        assert core_worst == 0.0f32
+        std.sys.Stdio.write_out("  second stream copy differing words: ${core_bad}\n")?
+        assert core_bad == 0u64
 
         kv_free(c0)
         kv_free(c1)
@@ -165,12 +179,12 @@ test "prefix pool: a reused prefix prefill is bit-identical, rings wrapping at t
         }
 
         // The cache pair each arm runs on, and the pool.
-        let f0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let f1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let s0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let s1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let t0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let t1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let f0 = kv_new_ranged_split_fp4(1u64, 4096u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER) catch { failure => { p.close()?; fail failure } }
+        let f1 = kv_new_ranged_split_fp4(1u64, 4096u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER) catch { failure => { p.close()?; fail failure } }
+        let s0 = kv_new_ranged_split_fp4(1u64, 4096u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER) catch { failure => { p.close()?; fail failure } }
+        let s1 = kv_new_ranged_split_fp4(1u64, 4096u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER) catch { failure => { p.close()?; fail failure } }
+        let t0 = kv_new_ranged_split_fp4(1u64, 4096u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER) catch { failure => { p.close()?; fail failure } }
+        let t1 = kv_new_ranged_split_fp4(1u64, 4096u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER) catch { failure => { p.close()?; fail failure } }
         let pool = prefix_pool_new() catch { failure => { p.close()?; fail failure } }
 
         let phases: Vec<f32> = Vec.with_capacity(0u64)
@@ -228,25 +242,37 @@ test "prefix pool: a reused prefix prefill is bit-identical, rings wrapping at t
         }
         std.sys.Stdio.write_out("  logits worst over the vocabulary: ${lw}\n") catch { _ => () }
 
-        // The cells: every layer, the whole span the arms hold -- global layers positions 0..plen-1,
-        // windowed rings however the wrap left them -- bitwise.
-        let cw: f32 = 0.0f32
+        // The cells and scales: every layer, the whole span the arms hold -- global layers positions
+        // 0..plen-1 as 288-B NVFP4 cells, windowed rings however the wrap left them as int8 --
+        // compared as bits, since an fp4 cell is arbitrary bytes and a float diff could read a NaN.
+        let cw: u64 = 0u64
         for l in 0..N_LAYER {
             let da = f0.lanes[0u64].layers[l]
             let db = t0.lanes[0u64].layers[l]
-            let cap_f = da.cap * 128u64
+            let cwords = if da.fp4 { 64u64 } else { 128u64 }
+            let cap_f = da.cap * cwords
             let ga: Vec<f32> = blood_inference.zeros(cap_f)
             cuda.Gpu.download(da.cells, mut ga.view_of_mut()) catch { failure => { p.close()?; fail failure } }
             let gb: Vec<f32> = blood_inference.zeros(cap_f)
             cuda.Gpu.download(db.cells, mut gb.view_of_mut()) catch { failure => { p.close()?; fail failure } }
             for i in 0..cap_f {
-                let d = (ga[i] - gb[i]).abs()
-                if d > cw {
-                    cw = d
+                if ga[i].to_bits() != gb[i].to_bits() {
+                    cw = cw + 1u64
+                }
+            }
+            let swords = if da.fp4 { 8u64 } else { 4u64 }
+            let sc_f = da.cap * swords
+            let sa: Vec<f32> = blood_inference.zeros(sc_f)
+            cuda.Gpu.download(da.scales, mut sa.view_of_mut()) catch { failure => { p.close()?; fail failure } }
+            let sb: Vec<f32> = blood_inference.zeros(sc_f)
+            cuda.Gpu.download(db.scales, mut sb.view_of_mut()) catch { failure => { p.close()?; fail failure } }
+            for i in 0..sc_f {
+                if sa[i].to_bits() != sb[i].to_bits() {
+                    cw = cw + 1u64
                 }
             }
         }
-        std.sys.Stdio.write_out("  cells worst over every layer, rings wrapped: ${cw}\n") catch { _ => () }
+        std.sys.Stdio.write_out("  cells+scales differing words over every layer, rings wrapped: ${cw}\n") catch { _ => () }
 
         kv_free(f0)
         kv_free(f1)
@@ -258,6 +284,6 @@ test "prefix pool: a reused prefix prefill is bit-identical, rings wrapping at t
         kv_free(filled.cache1)
         p.close()?
         assert lw == 0.0f32
-        assert cw == 0.0f32
+        assert cw == 0u64
     }
 }

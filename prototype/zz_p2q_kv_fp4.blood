@@ -1,0 +1,134 @@
+/// P2 quality probe: the same prompt and the same decode steps through int8 KV caches and through
+/// NVFP4 global-layer caches, on the real 30B pack.
+///
+/// The kernel gates (zz_p2_kv_fp4, zz_p2_engine_fp4) prove the NVFP4 readers and writers agree with
+/// the format; they say nothing about what the format costs the model. This probe measures that
+/// cost at the output: 128 tokens prefilled as two chunk-64 calls (the serving prefill path) and
+/// 8 teacher-forced decode steps (the single-position path), each arm on caches of its own with
+/// the same wave-derived group sizes. Per position it reports the worst logit shift, the
+/// per-position logit spread, and how many argmaxes agree. The fp4 global layers are a lossy
+/// format, so the two arms are not expected to agree bitwise -- the numbers are the quality cost
+/// of P2 and the assertion bounds are set with slack above them.
+namespace glimmer
+
+priv fn p2q_tok(pos: u64) -> u32 {
+    let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
+        4242u32, 279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32]
+    base[(pos * 7u64 + 3u64) % 16u64]
+}
+
+/// One 64-position chunk's comparison: writes worst shift / mean shift / argmax agreement, and
+/// returns the logit spread (largest |logit|) as a scale for reading the shift.
+priv fn p2q_compare(ia: [f32], ib: [f32], npos: u64) -> (f32, f32, u64, f32) {
+    let worst: f32 = 0.0f32
+    let agree: u64 = 0u64
+    let spread: f32 = 0.0f32
+    let sum: f64 = 0.0f64
+    for j in 0..npos {
+        let ta: u64 = 0u64
+        let tb: u64 = 0u64
+        let besta: f32 = -1.0e30f32
+        let bestb: f32 = -1.0e30f32
+        for i in 0..VOCAB_ROWS {
+            let x = ia[j * VOCAB_ROWS + i]
+            let y = ib[j * VOCAB_ROWS + i]
+            let d = (x - y).abs()
+            if d > worst { worst = d }
+            sum = sum + d.to_f64()
+            if x.abs() > spread { spread = x.abs() }
+            if x > besta { besta = x; ta = i }
+            if y > bestb { bestb = y; tb = i }
+        }
+        if ta == tb { agree = agree + 1u64 }
+    }
+    (worst, (sum / (npos * VOCAB_ROWS).to_f64()).to_f32(), agree, spread)
+}
+
+test "p2q NVFP4 KV drift: int8 caches vs fp4 global-layer caches, 128-token prefill and 8 decode steps" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
+        let ra = res_new() catch { failure => { p.close()?; fail failure } }
+        let ra = res_load_norms(mut ra, p, g) catch { failure => { p.close()?; fail failure } }
+        let ra = res_load_gates(mut ra, w) catch { failure => { p.close()?; fail failure } }
+        let rb = res_new() catch { failure => { p.close()?; fail failure } }
+        let rb = res_load_norms(mut rb, p, g) catch { failure => { p.close()?; fail failure } }
+        let rb = res_load_gates(mut rb, w) catch { failure => { p.close()?; fail failure } }
+
+        // Same geometry both arms (the wave-derived groups the server uses), only the global
+        // layer format differs: int8 528 B a position vs NVFP4 288 B.
+        let gg = kv_wave_group_global(4096u64) catch { failure => { p.close()?; fail failure } }
+        let gw = kv_wave_group_window(KV_RING) catch { failure => { p.close()?; fail failure } }
+        let i0 = kv_new_ranged_split_kind(1u64, 4096u64, KV_RING, gg, gw, 0u64, N_LAYER, false) catch { failure => { p.close()?; fail failure } }
+        let i1 = kv_new_ranged_split_kind(1u64, 4096u64, KV_RING, gg, gw, 0u64, N_LAYER, false) catch { failure => { p.close()?; fail failure } }
+        let f0 = kv_new_ranged_split_kind(1u64, 4096u64, KV_RING, gg, gw, 0u64, N_LAYER, true) catch { failure => { p.close()?; fail failure } }
+        let f1 = kv_new_ranged_split_kind(1u64, 4096u64, KV_RING, gg, gw, 0u64, N_LAYER, true) catch { failure => { p.close()?; fail failure } }
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+
+        let toks: Vec<u32> = Vec.with_capacity(128u64)
+        for i in 0..128u64 {
+            toks.push(p2q_tok(i))
+        }
+        let t1: [u32] = toks.view_of()[0u64..64u64]
+        let t2: [u32] = toks.view_of()[64u64..128u64]
+
+        // ---- prefill: two chunk-64 calls on each arm, all 128 positions' logits ----
+        let pre_i = forward_prefill64(mut r64, mut i0, mut i1, dev, p, g, t1,
+            0u64, w, lctx, ra.norms, ra.onorm, ra.gates, false, true, mut tail, 0u64) catch {
+            failure => { p.close()?; fail failure } }
+        let pre_i2 = forward_prefill64(mut r64, mut i0, mut i1, dev, p, g, t2,
+            64u64, w, lctx, ra.norms, ra.onorm, ra.gates, false, true, mut tail, 0u64) catch {
+            failure => { p.close()?; fail failure } }
+        let pre_f = forward_prefill64(mut r64, mut f0, mut f1, dev, p, g, t1,
+            0u64, w, lctx, rb.norms, rb.onorm, rb.gates, false, true, mut tail, 0u64) catch {
+            failure => { p.close()?; fail failure } }
+        let pre_f2 = forward_prefill64(mut r64, mut f0, mut f1, dev, p, g, t2,
+            64u64, w, lctx, rb.norms, rb.onorm, rb.gates, false, true, mut tail, 0u64) catch {
+            failure => { p.close()?; fail failure } }
+
+        let (w1, m1, a1, s1) = p2q_compare(pre_i.view_of(), pre_f.view_of(), 64u64)
+        let (w2, m2, a2, s2) = p2q_compare(pre_i2.view_of(), pre_f2.view_of(), 64u64)
+        std.sys.Stdio.write_out("P2Q prefill chunk1: worst ${w1} mean ${m1} argmax ${a1}/64 spread ${s1}\n") catch { _ => () }
+        std.sys.Stdio.write_out("P2Q prefill chunk2: worst ${w2} mean ${m2} argmax ${a2}/64 spread ${s2}\n") catch { _ => () }
+
+        // ---- decode: 8 teacher-forced steps, same token on both arms, logits compared each step ----
+        let wd: f32 = 0.0f32
+        let agreed: u64 = 0u64
+        for j in 0..8u64 {
+            let one: [u32; 1] = [p2q_tok(500u64 + j)]
+            let a = forward_looped_res(mut ra, dev, p, g, one, 128u64 + j, i0, i1, w, lctx, false,
+                mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            let b = forward_looped_res(mut rb, dev, p, g, one, 128u64 + j, f0, f1, w, lctx, false,
+                mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            let (wdj, _, agj, _) = p2q_compare(a.view_of(), b.view_of(), 1u64)
+            if wdj > wd { wd = wdj }
+            if agj == 1u64 { agreed = agreed + 1u64 }
+            std.sys.Stdio.write_out("P2Q decode step ${j}: worst ${wdj} argmax ${agj}/1\n") catch { _ => () }
+        }
+        std.sys.Stdio.write_out("P2Q decode: worst ${wd}, argmax ${agreed}/8\n") catch { _ => () }
+
+        kv_free(i0)
+        kv_free(i1)
+        kv_free(f0)
+        kv_free(f1)
+        p.close()?
+        // The shift is a quality cost, not a bug, so these gates only catch a broken arm; the
+        // tight checks are the kernel parity gates. Measured 2026-12-29 on the 5090: prefill
+        // argmax 60/64 and 64/64, worst logit shift 8.14 and 8.06 of a ~19 spread, mean 0.34
+        // and 0.46; decode 8/8 argmax, worst 2.36. The worst shift is the same order as the
+        // chunk-64 f16 attention tail the shipped path already carries (7.86, zz_s7w_chunk64).
+        assert a1 + a2 >= 120u64
+        assert w1 < 10.0f32
+        assert w2 < 10.0f32
+        assert agreed >= 6u64
+    }
+}

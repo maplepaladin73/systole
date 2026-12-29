@@ -1,0 +1,75 @@
+$ blood test -k the int8 cache matches
+query-v2 test scope=local release=true
+glimmer.the int8 cache matches a float reference, chunks and ring included (depth 0, Direct) release
+  pass cases=1
+  worst 0.00039672852, 0 of 8192 values outside 1e-3
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+$ blood test -k head of zeros
+query-v2 test scope=local release=true
+glimmer.a head of zeros and a head of ones quantise to what the rule says (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+$ blood test -k ranged cache
+query-v2 test scope=local release=true
+glimmer.a ranged cache allocates only its range and reports exact bytes (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.a ranged cache keeps each present layer's capacity and ring (depth 0, Direct) release
+  pass cases=1
+  wrapped ring of 16 over 20 writes: worst |d| from 0.25 is 0.0
+()
+
+glimmer.a ranged cache refuses a layer it never allocated, at every accessor (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0
+$ blood test -k base and adapted core
+query-v2 test scope=local release=true
+glimmer.the base and adapted core histories sit in distinct buffers (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+$ blood test -k core-only cache answers
+query-v2 test scope=local release=true
+glimmer.a core-only cache answers bit for bit what a full cache answers (depth 0, Direct) release
+  pass cases=1
+  full vs core-only over layers 18 and 19: worst |d| 0.0
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+$ blood test -k kv_new_ranged refuses
+query-v2 test scope=local release=true
+glimmer.kv_new_ranged refuses a zero group and an empty, transposed or past-the-model range (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+$ blood test -k cache refuses a lane
+query-v2 test scope=local release=true
+glimmer.a cache refuses a lane it does not hold (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+$ blood test -k S1b
+query-v2 test scope=local release=true
+glimmer.S1b: a zero-lane cache allocates no scratch and refuses lane zero (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.S1b: one lane owns and frees its attention scratch (depth 0, Direct) release
+  pass cases=1
+()
+
+glimmer.S1b: two tiny lanes own distinct attention scratch (depth 0, Direct) release
+  pass cases=1
+()
+
+ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0
