@@ -536,6 +536,12 @@ pub extern service Sys {
                                  part: i64, npos: i64, nbatch: i64, cap: i64,
                                  groups: i64, windowed: i64, snap_cells: i64,
                                  snap_scales: i64) -> i32 = "bi_kv_attn_batch_h32"
+    /// P3a 64-cell prefill attention (H64, R=8 query positions a block): 64 contiguous
+    /// query positions a call, part [npos][32][groups][130], folded by the same combine kernel.
+    priv fn bi_kv_attn_batch_h64(cells: i64, scales: i64, q: i64, out: i64,
+                                 part: i64, npos: i64, nbatch: i64, cap: i64,
+                                 groups: i64, windowed: i64, snap_cells: i64,
+                                 snap_scales: i64) -> i32 = "bi_kv_attn_batch_h64"
 
     /// Attention over one layer of four lanes in two launches: per lane its own cells, scales, query,
     /// partial buffer, span and group count, with `cap` and `windowed` shared because the four lanes
