@@ -5772,3 +5772,12 @@ regs / 0 spills, gcc `-fsyntax-only` shim rc 0, `gen_p64.py --apply` idempotent,
 --list`, CPU suites `glimmer_http` 9/9, `glimmer_sample` 4/4, `pack_engine` 1/1,
 `zz_s7b_tokens` 4/4, `blood lint` clean (pre-existing warnings only). GPU gate still pending:
 same command as 9.8, now with the `ks = 0` arm.
+
+Seat promotion (2026-12-29 07:32): `main-v0.1.0+9.8` = merge `55305ae` (#44 res_qk64 launch + #46
+split-K p64 on top of P2) serves :8011. Live smoke (`p2_smoke.py`, two runs,
+`fourlane-s4-forward-evidence/prefill-chunk64/seat-9.8-smoke.log`): health ok, `kv bytes: full
+4094558208, core only 1259864064`; prefill 64+1 **83.1-86.1 ms** (seat 9.6: 100.2-102.3; seat 9.5:
+99.0-99.5), prefill 200+1 **406-411 ms** (9.6: 460.8-463.0), decode from 8 x 16 427.9-428.0 ms
+(unchanged 42.6 tok/s); first tokens identical on the three prompts and the 16-token greedy decode
+matches the 9.6 seat token for token. GPU: 21,668 MiB fresh / 24,186 MiB after the first prefill
+(split-K workspace; ComfyUI 4,196 MiB also on the card).
