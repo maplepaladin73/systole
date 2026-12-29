@@ -332,6 +332,13 @@ pub service Gpu {
     /// as f16 (the scale is one E4M3 a 16-value group). Same buffers and results as
     /// `gemm_nvfp4_k4t`; the shape knobs are accepted and ignored.
     fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, rows: u64, cols: u64, ts: f32, ks: u64) fails { Error }
+    /// The eight-lane twin of `gemm_nvfp4_w4a16` (P4): eight decode lanes through one read
+    /// of the weights, all eight N columns of the mma m16n8k16 live. Same buffers and results
+    /// as two `gemm_nvfp4_w4a16` calls; `want` 0 = automatic split-K, >= 1 = forced (the gate).
+    fn gemm_nvfp4_w8a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, d4: Buffer, d5: Buffer,
+        d6: Buffer, d7: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer,
+        x3: Buffer, x4: Buffer, x5: Buffer, x6: Buffer, x7: Buffer, rows: u64, cols: u64, ts: f32,
+        want: u64) fails { Error }
     /// P1 wide-chunk prefill weight kernel (gemm_nvfp4_p64): NT token tiles of 8
     /// tokens through one weight read (`tokens` 1..64, NT=2 -> 16 a block).
     fn gemm_nvfp4_p64(codes: Buffer, scales: Buffer, x: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64) fails { Error }
@@ -2176,6 +2183,46 @@ fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffe
             d3.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(), x0.handle.to_i64(),
             x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), rows.to_i64(), cols.to_i64(),
             ts.to_bits().to_i64(), ks.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+
+    /// The eight-lane twin of `gemm_nvfp4_w4a16` (P4): eight decode lanes through one read of
+    /// the weights, in-register e2m1 decode, mma m16n8k16 f16 with all eight N columns live.
+    fn gemm_nvfp4_w8a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, d4: Buffer, d5: Buffer,
+        d6: Buffer, d7: Buffer, codes: Buffer, scales: Buffer, x0: Buffer, x1: Buffer, x2: Buffer,
+        x3: Buffer, x4: Buffer, x5: Buffer, x6: Buffer, x7: Buffer, rows: u64, cols: u64, ts: f32,
+        want: u64) fails { Error } {
+        if cols % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 16u64 }
+        }
+        let codes_need = rows * (cols / 2u64)
+        if codes_need > codes.bytes {
+            fail Error.SizeMismatch { expected: codes_need, actual: codes.bytes }
+        }
+        let scales_need = rows * (cols / 16u64)
+        if scales_need > scales.bytes {
+            fail Error.SizeMismatch { expected: scales_need, actual: scales.bytes }
+        }
+        if cols * 4u64 > x0.bytes || cols * 4u64 > x1.bytes || cols * 4u64 > x2.bytes
+            || cols * 4u64 > x3.bytes || cols * 4u64 > x4.bytes || cols * 4u64 > x5.bytes
+            || cols * 4u64 > x6.bytes || cols * 4u64 > x7.bytes {
+            fail Error.SizeMismatch { expected: cols * 4u64, actual: x0.bytes }
+        }
+        if rows * 4u64 > d0.bytes || rows * 4u64 > d1.bytes || rows * 4u64 > d2.bytes
+            || rows * 4u64 > d3.bytes || rows * 4u64 > d4.bytes || rows * 4u64 > d5.bytes
+            || rows * 4u64 > d6.bytes || rows * 4u64 > d7.bytes {
+            fail Error.SizeMismatch { expected: rows * 4u64, actual: d0.bytes }
+        }
+        let rc = Sys.bi_gemm_nvfp4_w8a16(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), d4.handle.to_i64(), d5.handle.to_i64(), d6.handle.to_i64(),
+            d7.handle.to_i64(), codes.handle.to_i64(), scales.handle.to_i64(), x0.handle.to_i64(),
+            x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(), x4.handle.to_i64(),
+            x5.handle.to_i64(), x6.handle.to_i64(), x7.handle.to_i64(), rows.to_i64(), cols.to_i64(),
+            ts.to_bits().to_i64(), want.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }
