@@ -89,6 +89,7 @@ test "s20 chunk-64 prefill via W4A4: parity + rate vs p64" {
             if tr == tb { agree = agree + 1u64 }
         }
         std.sys.Stdio.write_out("  a4 vs p64 chunk-64: worst ${worst}, argmax ${agree}/64 equal\n") catch { _ => () }
+        p.close()?
         assert agree == CHUNK64
         assert worst < 10.0f32
 
@@ -126,6 +127,7 @@ test "s20 chunk-64 prefill via W4A4: parity + rate vs p64" {
         let pms = pmed.to_f32() / 1.0e6f32
         let ams = amed.to_f32() / 1.0e6f32
         std.sys.Stdio.write_out("  rate: p64 median ${pms} ms (${64000.0f32 / pms} tok/s), a4 median ${ams} ms (${64000.0f32 / ams} tok/s), ratio ${(amed.to_f32() / pmed.to_f32())}\n") catch { _ => () }
+        p.close()?
         assert amed * 100u64 <= pmed * 95u64
     }
 }
