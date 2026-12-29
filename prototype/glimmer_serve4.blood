@@ -1341,8 +1341,8 @@ pub fn serve4(port: i32)
             std.sys.Stdio.write_out("  no tokenizer in the pack: text prompts will be refused, tokens still work\n")?
         }
 
-        let l = net.listen(port, false, 8)?
-        std.sys.Stdio.write_out("  serving four lanes on 127.0.0.1:${port}\n")?
+        let l = net.listen(port, true, 8)?
+        std.sys.Stdio.write_out("  serving four lanes on 0.0.0.0:${port}\n")?
 
         // The lanes, and the bookkeeping a lane needs beyond its own state: which connection owes it an
         // answer, when it was admitted, and when its prompt finished. `-1` is a lane nobody owns.
