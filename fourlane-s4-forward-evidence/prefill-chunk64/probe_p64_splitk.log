@@ -1,0 +1,28 @@
+== p64 weight kernel: grid fill and split-K pricing (CPU only) ==
+
+measured: ffn gate 19968x6656 74.76 MB at 64 tokens = 119.7 us (625 GB/s); floor 41.8 us at 1.79 TB/s
+one (block, chunk) unit = 2.302 us (156 blocks, 1 wave, 52 chunks)
+
+grid fill today (1 block/SM: 512 thr x 100 regs, 92,160 B smem):
+shape         rows   cols blocks   wave nchunk  ks wave*ks  cps  cost  vs ks=1
+attn qgkv     8704   6656     68   0.40     52   5       2   11    22    2.36x
+attn output   6656   4096     52   0.31     32   3       1   11    11    2.91x
+ffn gate     19968   6656    156   0.92     52   1       1   52    52    1.00x
+ffn up       19968   6656    156   0.92     52   1       1   52    52    1.00x
+ffn down      6656  19968     52   0.31    156   3       1   52    52    3.00x
+
+5-shape cost units: 344 -> 189 (1.82x)
+calibrated unit = 1.270 us (29.7 ms / 68 calls / 344 units)
+layer call (5 shapes): 437 us -> 240 us
+weight pass a chunk-64 (68 layer calls): 29.7 ms -> 16.3 ms (29.7 ms measured)
+
+chunk-64 at 262144: 75.7 ms (845 tok/s) -> 61.1 ms (1047 tok/s), -14.6 ms = -19 %
+
+partial traffic the split adds (ks x tokens x rows x 4 B a call):
+  attn qgkv   ks=5  11.14 MB (weights  32.6 MB)
+  attn output ks=3   5.11 MB (weights  15.3 MB)
+  ffn gate    ks=1   5.11 MB (weights  74.8 MB)
+  ffn up      ks=1   5.11 MB (weights  74.8 MB)
+  ffn down    ks=3   5.11 MB (weights  74.8 MB)
+
+decision: split-K the p64 weight kernel (grid = blocks * ks; ks auto by the bi_w4_pick_ks rule); the decode split-K (8.80) is the same technique on the same card. Parity bound 0.05 (slice-order f32 sum vs the running accumulator is the only arithmetic change).

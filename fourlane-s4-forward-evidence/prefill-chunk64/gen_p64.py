@@ -85,16 +85,51 @@ def splice_shim(text):
     launcher = """
 // P1 wide-chunk prefill weight kernel (gemm_nvfp4_p64, geometry E): 128-row block x
 // CS=2 column halves = 16 warps (512 threads), all <= 64 tokens in one block, one
-// weight pass per row tile.  Buffers: codes/scales the pack's [rows][cols/2] /
-// [rows][cols/16]; x is [tokens][cols] f32 and y is [tokens][rows] f32, row-major.
+// weight pass per row tile.  Split-K (8.80's decode technique): the grid is
+// tiles * ks blocks (tile-major) and a slice owns a chunk range, the partials and
+// the ticket protocol are the p64 kernel's; the launcher picks ks to fill the
+// card (bi_p64_pick_ks) and owns the persistent partial + ticket workspace.
+// Buffers: codes/scales the pack's [rows][cols/2] / [rows][cols/16]; x is
+// [tokens][cols] f32 and y is [tokens][rows] f32, row-major.
 // x is first converted to f16 into a lazily grown scratch (bi_gemm_nvfp4_tma's
 // g_xh_ws pattern): x traffic per row-tile block halves and the kernel stages
 // f16 straight into shared.
 static void * g_p64_xh = 0;
 static bi_size_t g_p64_xh_bytes = 0;
+static void * g_p64_ws = 0;
+static bi_size_t g_p64_ws_bytes = 0;
+static void * g_p64_tk = 0;
+static bi_size_t g_p64_tk_bytes = 0;
+
+// ks over {1,2,3,4,5,6,8,10}: minimise ceil(blocks*ks / 170) * ceil(nchunk/ks)
+// (170 SMs, 1 block/SM for the 512-thread x 98-reg 92,160 B block).
+static int64_t bi_p64_pick_ks(int64_t rows, int64_t cols, int64_t want) {
+    int64_t blocks = (rows + 127) / 128;
+    int64_t nchunk = ((cols / 16) + 7) / 8;
+    if (want >= 1) {
+        if (want > nchunk) want = nchunk;
+        return want;
+    }
+    static const int64_t cand[8] = {1, 2, 3, 4, 5, 6, 8, 10};
+    int64_t best_ks = 1;
+    int64_t best_cost = ((blocks + 169) / 170) * nchunk;
+    for (int c = 1; c < 8; c++) {
+        int64_t ks = cand[c];
+        if (ks > nchunk) break;
+        int64_t cps = (nchunk + ks - 1) / ks;
+        int64_t waves = (blocks * ks + 169) / 170;
+        int64_t cost = waves * cps;
+        if (cost < best_cost) {
+            best_cost = cost;
+            best_ks = ks;
+        }
+    }
+    return best_ks;
+}
 
 int32_t bi_gemm_nvfp4_p64(int64_t codes, int64_t scales, int64_t x, int64_t y,
-                          int64_t rows, int64_t cols, int64_t ts_bits, int64_t tokens) {
+                          int64_t rows, int64_t cols, int64_t ts_bits, int64_t tokens,
+                          int64_t want) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) {
         return ready;
@@ -121,6 +156,41 @@ int32_t bi_gemm_nvfp4_p64(int64_t codes, int64_t scales, int64_t x, int64_t y,
     bi_fn_culaunch launch = bi_launch();
     if (launch == 0) {
         return BI_ERR_NO_NVRTC;
+    }
+    int64_t ks = bi_p64_pick_ks(rows, cols, want);
+    int64_t tiles = (rows + 127) / 128;
+    int64_t partial_addr = 0;
+    int64_t tickets_addr = 0;
+    if (ks > 1) {
+        bi_size_t pbytes = (bi_size_t) tiles * (bi_size_t) ks * (bi_size_t) tokens * (bi_size_t) rows * 4;
+        if (g_p64_ws_bytes < pbytes) {
+            if (g_p64_ws != 0) {
+                cudaFree(g_p64_ws);
+            }
+            g_p64_ws = 0;
+            g_p64_ws_bytes = 0;
+            if (cudaMalloc(&g_p64_ws, pbytes) != 0) {
+                return BI_ERR_REGISTRY_FULL;
+            }
+            g_p64_ws_bytes = pbytes;
+        }
+        bi_size_t tbytes = (bi_size_t) tiles * 4 + 16;
+        if (g_p64_tk_bytes < tbytes) {
+            if (g_p64_tk != 0) {
+                cudaFree(g_p64_tk);
+            }
+            g_p64_tk = 0;
+            g_p64_tk_bytes = 0;
+            if (cudaMalloc(&g_p64_tk, tbytes) != 0) {
+                return BI_ERR_REGISTRY_FULL;
+            }
+            g_p64_tk_bytes = tbytes;
+        }
+        if (cudaMemsetAsync(g_p64_tk, 0, (bi_size_t) tiles * 4, stream()) != 0) {
+            return BI_ERR_REGISTRY_FULL;
+        }
+        partial_addr = (int64_t) (intptr_t) g_p64_ws;
+        tickets_addr = (int64_t) (intptr_t) g_p64_tk;
     }
     // f16 activation scratch, grown lazily (a stream-ordered path: the cvt launch
     // and the gemm launch are ordered on the shim stream, capture-safe).
@@ -152,11 +222,15 @@ int32_t bi_gemm_nvfp4_p64(int64_t codes, int64_t scales, int64_t x, int64_t y,
     int i_rows = (int) rows;
     int i_cols = (int) cols;
     int i_tokens = (int) tokens;
+    int i_ks = (int) ks;
     float ts;
     memcpy(&ts, &ts_bits, sizeof(float));
+    // all 12 parameters in args[] and extra = 0 (8.80b: cuLaunchKernel's `extra`
+    // is a parameter buffer, NOT merged with kernelParams)
     void * args[] = {&codes_addr, &scales_addr, &xh_addr, &y_addr,
-                     &i_rows, &i_cols, &ts, &i_tokens};
-    unsigned gx = (unsigned) ((rows + 127) / 128);
+                     &i_rows, &i_cols, &ts, &i_tokens,
+                     &i_ks, &partial_addr, &tickets_addr};
+    unsigned gx = (unsigned) (tiles * ks);
     // dynamic smem 92,160 B > 48 KB: one-time opt-in (attribute 8 = MAX_DYNAMIC_SHARED)
     static int smem_ready_p64 = 0;
     if (smem_ready_p64 == 0) {
@@ -176,6 +250,24 @@ int32_t bi_gemm_nvfp4_p64(int64_t codes, int64_t scales, int64_t x, int64_t y,
     return 0;
 }
 """
+
+    # the launcher block (bi_p64_pick_ks + bi_gemm_nvfp4_p64, with its
+    # g_p64_xh/ws/tk globals) is refreshed in place: replace from the first
+    # g_p64_xh definition through the end of bi_gemm_nvfp4_p64 when it differs.
+    beg = "static void * g_p64_xh = 0;"
+    endm = "\nstatic int64_t bi_w4_pick_ks("
+    if beg in text and "int32_t bi_gemm_nvfp4_p64(" in text:
+        i = text.index(beg)
+        # back up to the comment block that introduces the launcher (the first
+        # line starting with "// P1 wide-chunk prefill weight kernel")
+        j = text.rindex("// P1 wide-chunk prefill weight kernel", 0, i)
+        k = text.index(endm, i)
+        old = text[j:k]
+        new = launcher.strip("\n")
+        if old != new:
+            text = text[:j] + new + text[k:]
+            print("replaced p64 launcher")
+        return text
     anchor = "static int64_t bi_w4_pick_ks("
     if "int32_t bi_gemm_nvfp4_p64(" not in text:
         assert anchor in text
