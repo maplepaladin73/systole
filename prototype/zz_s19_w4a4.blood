@@ -128,8 +128,10 @@ test "P3 W4A4 prefill: quantizer bound, GEMM parity and the chunk-512/2048 rate 
         let gs_big = cuda.Gpu.alloc(a4_round_up(A4_MAX_TOKENS * 4u64, A4_CHUNK_BYTES))?
 
         // parity rectangle (plain-order weights on the host, swizzled to the device order)
-        let par_wcodes = cuda.Gpu.alloc(a4_round_up(A4_PAR_ROWS * (A4_PAR_COLS / 2u64), A4_CHUNK_BYTES))?
-        let par_wscales = cuda.Gpu.alloc(a4_round_up(A4_PAR_ROWS * (A4_PAR_COLS / 16u64), A4_CHUNK_BYTES))?
+        // Raw sizes, not chunk-rounded: upload_bytes requires src.len() == buffer.bytes exactly,
+        // and the host vectors below hold the raw rows*(cols/2) / rows*(cols/16) bytes.
+        let par_wcodes = cuda.Gpu.alloc(A4_PAR_ROWS * (A4_PAR_COLS / 2u64))?
+        let par_wscales = cuda.Gpu.alloc(A4_PAR_ROWS * (A4_PAR_COLS / 16u64))?
         let par_x = cuda.Gpu.alloc(a4_round_up(A4_PAR_TOKENS * A4_PAR_COLS * 4u64, A4_CHUNK_BYTES))?
         let par_acodes = cuda.Gpu.alloc(a4_round_up(A4_PAR_TOKENS * (A4_PAR_COLS / 2u64), A4_CHUNK_BYTES))?
         let par_ascales = cuda.Gpu.alloc(a4_round_up(A4_PAR_TOKENS * (A4_PAR_COLS / 16u64), A4_CHUNK_BYTES))?
