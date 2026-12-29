@@ -39,6 +39,10 @@ pub struct LoopDev {
     /// chunk-64 (P1): the 64-position prefill activation set, created with the device side and
     /// carried by the engine so a chunk does not allocate (or re-use a stale set) per chunk.
     pub r64: Res64
+    /// wide chunks (P3): the `CHUNK_WIDE`-position activation set for the chunks wider than 64,
+    /// same reason. The head buffer stays 64 rows: the serving chunks only ever need the last
+    /// position's logits (`head_all = false`).
+    pub rwide: Res64
 }
 
 /// A device side, allocating its scratch only when it will be used.
@@ -53,6 +57,7 @@ pub fn loop_dev(card: bool) -> LoopDev needs { cuda.Gpu } fails { cuda.Error } {
             x: cuda.Gpu.alloc(FFN * 4u64)?,
             y: cuda.Gpu.alloc(FFN * 4u64)?,
             r64: res64_new()?,
+            rwide: res64_new_sized(CHUNK_WIDE, CHUNK64)?,
         }
     }
     LoopDev {
@@ -60,6 +65,7 @@ pub fn loop_dev(card: bool) -> LoopDev needs { cuda.Gpu } fails { cuda.Error } {
         x: cuda.Buffer { handle: 0u64, bytes: 0u64 },
         y: cuda.Buffer { handle: 0u64, bytes: 0u64 },
         r64: res64_none(),
+        rwide: res64_none(),
     }
 }
 
