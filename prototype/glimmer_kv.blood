@@ -598,6 +598,23 @@ pub fn kv_put_dev8(
         pos0 + 4u64, pos0 + 5u64, pos0 + 6u64, pos0 + 7u64, l.cap, l.fp4)?
 }
 
+/// The span past which `kv_span_groups` stops tabulating and hands back the cache's own count.
+const KV_SPAN_DEEP: u64 = 12288u64
+
+/// Deep-context group count for the 64-row H32 prefill attention: the minimum of P2d's sweep
+/// (PERFORMANCE.md 9.6b). The `kv_span_groups` deep entry is the cache's `allocated` count, which
+/// `kv_wave_groups` derives for the scalar decode kernel's one wave (255 after P2's fp4 branch
+/// took `kv_attn_partial` to 40 registers). H32 is a different kernel with a different optimum:
+/// at cap 262144, nbatch 64, filled cache, median of 9 calls including the combine (ms):
+///   groups  48     64     80     96     112    128    160    170    255
+///   int8    1.758  1.725  1.749  1.763  1.778  1.774  1.829  1.817  1.964
+///   fp4     1.845  1.785  1.779  1.784  1.803  1.800  1.856  1.816  1.948
+/// The partial traffic grows with the count (one 1.065 MB partial slot a group, written and read
+/// again by the combine) and the per-block work falls with it, so the curve is a U with its floor
+/// at 64 to 80 for both formats; 170 (the pre-P2 wave, two runs) costs about 5 % more and 255
+/// (the post-P2 wave) about 10 %. 64 is this file's `KV_M4_GROUPS_MAX` and the 2048-span count.
+pub const KV_H32_DEEP_GROUPS: u64 = 64
+
 /// The group count one pass at `span` live positions uses.
 ///
 /// The cache is built for the deepest pass it will ever serve, so its own count is the right one at
@@ -607,17 +624,26 @@ pub fn kv_put_dev8(
 /// 2048 and the full 262144 depths, windowed 64, 700 and 2048 -- and every count below is the fastest
 /// of the three policies measured at that depth. It is capped by `allocated`, the count the lane's
 /// partial buffer was sized for, so a cache built narrowly still works and a cache built for the full
-/// context keeps its one-wave count there. A span past 12288 positions keeps `allocated` unchanged:
-/// that is where the full-depth sweep found the wave count optimal.
+/// context keeps its one-wave count there. A span past `KV_SPAN_DEEP` keeps `allocated` unchanged:
+/// that is where the full-depth sweep found the wave count optimal for the scalar decode kernel.
 fn kv_span_groups(allocated: u64, span: u64) -> u64 {
     let table = if span <= 8u64 { 2u64 }
         else if span <= 128u64 { 16u64 }
         else if span < 1024u64 { 32u64 }
         else if span <= 2048u64 { 64u64 }
         else if span <= 4096u64 { (span + 31u64) / 32u64 }
-        else if span <= 12288u64 { 129u64 }
+        else if span <= KV_SPAN_DEEP { 129u64 }
         else { allocated }
     if table < allocated { table } else { allocated }
+}
+
+/// `kv_span_groups` for the 64-row H32 prefill call: past `KV_SPAN_DEEP` the count is capped at
+/// `KV_H32_DEEP_GROUPS`, the measured H32 optimum, instead of following the cache's allocation
+/// (see `KV_H32_DEEP_GROUPS`). A narrower cache still wins because `kv_span_groups` already
+/// returned its `allocated` count there.
+fn kv_span_groups_h32(allocated: u64, span: u64) -> u64 {
+    let g = kv_span_groups(allocated, span)
+    if span > KV_SPAN_DEEP && g > KV_H32_DEEP_GROUPS { KV_H32_DEEP_GROUPS } else { g }
 }
 
 /// Whether one attention launch can answer the `n` consecutive positions starting at `pos0`, or
@@ -806,8 +832,9 @@ pub fn kv_snap_dev64(
 /// form; the caller's buffers hold 64 rows.
 ///
 /// `pos0` is the position of row 0 (`npos = pos0 + 1` is the count the kernel masks against,
-/// its H32/batch_m convention). The group split is the batch's widest span, `kv_span_groups` of
-/// `min(pos0 + 64, cap)` -- one count for the whole call, which the kernel takes as one launch.
+/// its H32/batch_m convention). The group split is the batch's widest span,
+/// `kv_span_groups_h32` of `min(pos0 + 64, cap)` -- one count for the whole call, which the kernel
+/// takes as one launch. Past `KV_SPAN_DEEP` that count is capped at `KV_H32_DEEP_GROUPS` (64).
 /// `wrapped` selects the wrapped-ring arm: the snapshot `kv_snap_dev64` took before `kv_put_dev64`
 /// is read for positions the batch overwrote.
 ///
@@ -826,7 +853,7 @@ pub fn kv_attend_dev64(
     let sc = c.lanes[lane].scratch
     let npos = pos0 + 1u64
     let span0 = if pos0 + 64u64 < l.cap { pos0 + 64u64 } else { l.cap }
-    let groups = kv_span_groups(l.groups, span0)
+    let groups = kv_span_groups_h32(l.groups, span0)
     let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
     let snap_c = if wrapped { sc.snap_cells } else { none }
     let snap_s = if wrapped { sc.snap_scales } else { none }
