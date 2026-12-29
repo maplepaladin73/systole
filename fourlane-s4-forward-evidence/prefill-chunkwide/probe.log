@@ -1,0 +1,51 @@
+== P3 probe: the attention KV-read volume, and a wider query tile ==
+(CPU only; no GPU run)
+
+chunk-64 operating point (9.1b): 75.7 ms = 845 tok/s
+  weights   30.88 ms   (19.27 GB at 624 GB/s; floor 10.76)
+  attn      27.02 ms   (17 x 1589.7 us)
+  rest      17.80 ms
+
+one H32 call reads 2.15 GB (16 query tiles x 2 kvh x 262136 cells x 256 B)
+  at 1589.7 us = 1.35 TB/s = 75 % of the 1.79 TB/s floor (1.20 ms)
+  a chunk-64 attention = 17 x 2.15 GB = 36.5 GB read for 2.4 GB of cache -> the 16x re-read
+
+== per-call attention cost vs query tile width R ==
+  R | tiles | bytes/call GB | floor ms | at same 1.35 TB/s | vs today
+   4 |    16 |        2.15 |     1.20 |             1.59 |  1.00x
+   8 |     8 |        1.07 |     0.60 |             0.79 |  2.00x
+  12 |     5 |        0.67 |     0.37 |             0.50 |  3.20x
+  16 |     4 |        0.54 |     0.30 |             0.40 |  4.00x
+  24 |     2 |        0.27 |     0.15 |             0.20 |  8.00x
+  32 |     2 |        0.27 |     0.15 |             0.20 |  8.00x
+  64 |     1 |        0.13 |     0.07 |             0.10 | 16.00x
+
+  (today's H32: R = 4; basalt PROWS = 96 -> ~96 rows a block.)
+
+== chunk C with today's kernels (H32 R=4, p64 at 624 GB/s) ==
+  C | weight  attn     rest   total    tok/s
+    64 |  30.88   27.02   17.80    75.70      845
+   128 |  30.88   54.05   35.60   120.52     1062
+   256 |  30.88  108.10   71.20   210.17     1218
+   512 |  30.88  216.20  142.39   389.47     1315
+
+== chunk C with a wide query tile (R = C) and a wide weight kernel (1.4 TB/s) ==
+  C | weight  attn     rest   total    tok/s
+    64 |  13.76    1.69   17.80    33.25     1925
+   128 |  13.76    1.69   35.60    51.05     2507
+   256 |  13.76    1.69   71.20    86.65     2954
+   512 |  13.76    1.69  142.39   157.84     3244
+
+== the conclusion ==
+* attention at chunk-64 is 36.5 GB of KV reads at 1.35 TB/s = 75 % of HBM:
+  it is a bandwidth-floor problem of its own making (16x re-read), not a
+  latency problem; the fix is a wider query tile (R > 4), not a faster kernel.
+* weights at 624 GB/s (30.9 ms) are 2.9x the 10.8 ms floor: a wider chunk
+  only amortises them if the SAME weight pass serves all C tokens (token
+  tile width > 64), which needs a wider W4A16 kernel than p64's 64-token
+  geometry; basalt's 256-token kernel is W4A4 block-scaled (8.38: dead on
+  sm_120 numerics).
+* P2 (KV4, 288/528 = 0.545x cell) cuts attention bytes by 45 % at the same
+  R: 27.0 -> 14.7 ms a chunk-64 (PR #41, GPU gate pending).
+* widening the query tile is the one lever that does not depend on P2 and
+  does not need W4A4: R=16 (4x today) cuts one call's bytes 4x.
