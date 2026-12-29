@@ -863,10 +863,12 @@ fn push_atem4(mut out: Vec<u32>, t: Tok, name: str, args: str) {
 
 fn reasoning_effort4(body: [u8]) -> str {
     let key = text_bytes("reasoning_effort")
-    let .Some(at) = value_at4(body, key.view_of()) else { return "medium" }
-    let .Some(s) = str_at4(body, at) else { return "medium" }
+    let .Some(at) = value_at4(body, key.view_of()) else { return "xhigh" }
+    let .Some(s) = str_at4(body, at) else { return "xhigh" }
     if s == "low" || s == "medium" || s == "high" || s == "xhigh" { return s }
-    "medium"
+    // The Muse template has no `none`; keep the historical medium default there.
+    if s == "none" { return "medium" }
+    "xhigh"
 }
 
 fn effort_value4(effort: str) -> str {
