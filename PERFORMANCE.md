@@ -4528,6 +4528,7 @@ The code here is ours; the ideas are borrowed and named. No file was copied from
 | the 64-position prefill chunk wired through the loop (`forward_prefill64`, `Res64`, 18 flat-row [`rows`][n] twin kernels of the b8 family, `kv_attend_dev64` per layer via the 8.86 H32 kernel, `CHUNK64 = 64` dispatch in `batch_step_duty`) (§8.87) | the chunked-prefill shape of vLLM (`vllm/v1/core/sched/scheduler.py`, Apache-2.0) and llama.cpp's prompt batch; the flat `[rows][n]` activation layout, the row-per-block twin kernels and the wire are this repository's own, and the arithmetic is the 8-position path's (`layer_res8`) exactly |
 
 | the wider query tile of the prefill attention (H64: 8 query positions x 16 heads a block, 256 threads, grid (16, groups) -> half the KV reads a call; the dequant/loader re-split over 256 threads; the same v5 arithmetic) (§9.10, `kv_attn_partial_h64`) | basalt `src/kernels/cuda/gqa_prompt_f16.cuh:24,33-40` (`PNW=6, PROWS=96, PBN=32`: warp w owns 16 positions of one head, PB = PROWS/G positions a tile) and `gqa_prompt_i8.cuh:43-56` (the int8 twin), MIT; the H32 v5 block geometry and the R=4 query-tile read volume it prices are this repository's own (8.87-8.89, 9.9) |
+| the H48 geometry (R=6 query positions x 16 heads a block, 192 threads = 6 warps, grid (22, groups), `__launch_bounds__(192, 2)` -> 163 regs -> 2 blocks/SM = 12 warps/SM, 0.6875x H32's KV volume; strided loader/dequant loops; `live_row` guard for tile 10's 4 dead warps) (§9.12, `kv_attn_partial_h48`) | same basalt `gqa_prompt_f16.cuh:24,33-40` / `gqa_prompt_i8.cuh:43-56` (MIT) query-tile design already credited at 9.9/9.10; the 6-warp occupancy arithmetic, strided loops and dead-warp guard are ours |
 
 Atlas is not in this list and not in this repository: it is AGPL and built for a DGX Spark, and
 nothing here was read from it.
@@ -5674,3 +5675,44 @@ Both need a GPU window.
 Evidence: `fourlane-s4-forward-evidence/prefill-attn64/{s13_gate_run.log,check_kernel_parts.py}`.
 H64 is **not wired** into `kv_attend_dev64` (which stays on `kv_attn_batch_h32`); PR #43 stays
 open until a rate-green geometry exists.
+
+### 9.12 P3a v7 — H48 (R=6 query positions a block, 192 threads): the wider query tile at H32's occupancy (CPU-only; GPU gate pending)
+
+9.11 measured H64 (R=8, 256 threads) at 0.760x H32 despite exact parity: 196 regs x 256 thr =
+50,176 -> 1 block/SM = 8 warps/SM against H32 v5's 3 blocks/SM = 12, and one block/SM cannot
+hide the two `__syncthreads()` (tile load + dequant). The gap was occupancy, not arithmetic.
+
+H48 keeps H64's arithmetic body, staging, swizzle and shared layout (26,112 B) and changes only
+the geometry: 192 threads (6 warps) = **6 query positions a block**, `__launch_bounds__(192, 2)`.
+Under that bound the same body compiles to **163 regs, 0 spills** (ptxas sm_120, CPU-only),
+192 x 163 x 2 = 62,592 <= 65,536 regs/SM and 2 x 26,112 B <= 100 KB shared -> **2 blocks/SM =
+12 warps/SM** (H32's occupancy). Grid `(22, groups)`: 11 query tiles x 2 kv heads (H32 32, H64 16)
+-> **1.476 GB a call = 0.6875x H32**. At H32's measured 1.38 TB/s (9.11) that is **~1069 us** a
+call vs H32's 1554.5 us; 17 calls a chunk-64: 26.4 -> **18.2 ms** (saves ~8.3 ms, ~11 % of the
+75.7 ms chunk-64).
+
+Mapping: `kvh = blockIdx.x / 11`, `tile = blockIdx.x - kvh*11`, `pb = tile*6 + warp`. Tiles 0..9
+cover positions 0..59; tile 10 covers 60..65, so warps with `pb >= nbatch` or `pb >= 64` are
+`live_row == false`: they skip the Q load, the compute and the epilogue but still take part in
+the two block barriers. Loader (512 16-B pieces) is a strided loop over 192 threads
+(`i = tid; i < 512; i += 192`, cell = i>>4, piece = i&15; scales at `piece == 0`); the dequant
+(32 cells x 8 dim blocks = 256 tasks) is `for (it = 0..1) { i = tid + it*192; if (i >= 256) break; ... }`.
+`probe_h48.py` simulates both loops and the position mapping and confirms every piece/task is
+covered exactly once (512 pieces, 256 tasks, 128 live + 4 dead warps).
+
+Kernel-tightness: occupancy 1 block/SM (8 warps, H64) -> 2 blocks/SM (12 warps, H48) at 163
+regs; bytes in flight per tile 8,192 B unchanged (same 512 pieces); 16-byte cp.async vector
+loads; 32-cell double-buffered scales with the next raw tile in flight during the mma body;
+padded k16 (stride 68) / v16t (stride 34) bank-conflict-free; 0 spills; no warp specialisation;
+no epilogue change (partial + `kv_attn_combine_p64`, 2 launches a call); no host sync points.
+The one unmeasured assumption is that 2 blocks/SM actually overlaps the barriers the way H32's 3
+do — that is what the rate arm of `zz_s14_h48_attn.blood` tests.
+
+Not wired: `kv_attend_dev64` still calls `kv_attn_batch_h32`. Gate `prototype/zz_s14_h48_attn.blood`:
+parity vs 8 shipped calls <= 0.05, H48 vs H32 <= 0.05, rate H48 <= 0.8x H32 (expected ~0.69x).
+CPU gates green: `blood check`; `blood build blood_inference.main --release` (LIBRARY_PATH=/tmp);
+`gen_attn_h32.py` idempotent; `gcc -fsyntax-only` shim; `check_kernel_parts.py` (17 parts,
+102 lookups, 102 kernels); `nvrtc_shim_check.py` sm_120 0 errors; `sass_census.py` 163 regs,
+0 spills; `probe_h48.py` PASS; `blood lint` unchanged; CPU suites glimmer_http 9/9,
+glimmer_sample 4/4, pack_engine 1/1, zz_s7b_tokens 4/4. Evidence:
+`fourlane-s4-forward-evidence/prefill-attn64/{attn_h48_kernel.cu,probe_h48.py,probe_h48.log,sass_census_v7_h48.log,README-h48-v7.md}`.

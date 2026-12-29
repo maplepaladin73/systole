@@ -115,3 +115,11 @@ and nothing but the fact is carried across.
 - **P3a follow-up (9.11)** — no external technique added: the module-load bug (`BI_ATTN_H64_SRC`
   missing from `bi_src_parts[]`), its generator fix and `check_kernel_parts.py` are ours; the H64
   gate measurement is the same basalt-credited R=8 geometry of 9.10.
+- **P3a v7 (9.12, H48)** — no new external technique: the R=6 / 192-thread geometry is our own
+  re-parameterisation of the same basalt-credited query-tile design (MIT,
+  `gqa_prompt_f16.cuh:24,33-40` `PNW=6, PROWS=96, PBN=32`; `gqa_prompt_i8.cuh:43-56`) that 9.10/9.11
+  credited; the kernel (`fourlane-s4-forward-evidence/prefill-attn64/attn_h48_kernel.cu`) is our
+  H64 body re-mapped to 6 warps with the loader/dequant in strided loops and a `live_row` guard
+  for the 4 dead warps of tile 10; no reference source was transcribed. The H32 v5 arithmetic
+  (single-f16 Q/P, rescale skip, padded k16/v16t, cp.async raw tile) is this repository's own
+  8.87-8.89 work.
