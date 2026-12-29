@@ -10,6 +10,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 HERE = os.path.join(ROOT, "fourlane-s4-forward-evidence", "prefill-attn64")
 KERNEL = os.path.join(HERE, "attn_h32_kernel.cu")
 KERNEL64 = os.path.join(HERE, "attn_h64_kernel.cu")
+KERNEL48 = os.path.join(HERE, "attn_h48_kernel.cu")
 COMBINE = os.path.join(HERE, "attn_combine_kernel.cu")
 SHIM = os.path.join(ROOT, "prototype", "vendor", "cuda", "shim.c")
 SYSB = os.path.join(ROOT, "prototype", "vendor", "cuda", "sys.blood")
@@ -30,6 +31,12 @@ def h32_smem():
 def h64_smem():
     import re
     m = re.search(r"#define H64_SMEM (\d+)", open(KERNEL64).read())
+    return int(m.group(1)) if m else 26112
+
+
+def h48_smem():
+    import re
+    m = re.search(r"#define H48_SMEM (\d+)", open(KERNEL48).read())
     return int(m.group(1)) if m else 26112
 
 
@@ -227,12 +234,107 @@ int32_t bi_kv_attn_batch_h64(int64_t cells, int64_t scales, int64_t q, int64_t o
 
 '''
 
+H48_LAUNCHER = r'''// P3a v7 64-cell prefill attention launcher (H48, R=6 query positions a block, 192 threads): the partial
+// kernel writes part[npos][32][groups][130], then the contiguous-output combine folds it.
+int32_t bi_kv_attn_batch_h48(int64_t cells, int64_t scales, int64_t q, int64_t out,
+                             int64_t part, int64_t npos, int64_t nbatch, int64_t cap,
+                             int64_t groups, int64_t windowed, int64_t snap_cells,
+                             int64_t snap_scales) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_cells = resolve(cells);
+    bi_slot * s_scales = resolve(scales);
+    bi_slot * s_q = resolve(q);
+    bi_slot * s_out = resolve(out);
+    bi_slot * s_part = resolve(part);
+    if (s_cells == 0 || s_scales == 0 || s_q == 0 || s_out == 0 || s_part == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (npos < 0 || cap <= 0 || groups <= 0 || groups > 4096) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (nbatch < 1 || nbatch > 64) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (windowed == 0 && npos + nbatch - 1 > cap) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_q->bytes < (bi_size_t) (nbatch * 32 * 128 * 4) ||
+        s_out->bytes < (bi_size_t) (nbatch * 32 * 128 * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_part->bytes < (bi_size_t) (nbatch * 32 * groups * 130 * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_cells->bytes < (bi_size_t) (cap * 512) || s_scales->bytes < (bi_size_t) (cap * 16)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    if (windowed != 0 && windowed != 1) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t cells_addr = s_cells->address;
+    int64_t scales_addr = s_scales->address;
+    int64_t q_addr = s_q->address;
+    int64_t out_addr = s_out->address;
+    int64_t part_addr = s_part->address;
+    int64_t snap_c_addr = 0;
+    int64_t snap_s_addr = 0;
+    if (snap_cells != 0 || snap_scales != 0) {
+        bi_slot * s_sc = resolve(snap_cells);
+        bi_slot * s_ss = resolve(snap_scales);
+        if (s_sc == 0 || s_ss == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+        if ((bi_size_t) s_sc->bytes < (bi_size_t) (64 * 512) ||
+            (bi_size_t) s_ss->bytes < (bi_size_t) (64 * 16)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        snap_c_addr = s_sc->address;
+        snap_s_addr = s_ss->address;
+    }
+    static int smem_ready_h48 = 0;
+    if (smem_ready_h48 == 0) {
+        static const char * const attr_drv_names[] = {"libcuda.so.1", "libcuda.so", 0};
+        void * attr_drv = bi_dlopen_first(attr_drv_names);
+        typedef int (*bi_fn_cufattr)(void *, int, int, void *);
+        bi_fn_cufattr cu_fattr = (bi_fn_cufattr) dlsym(attr_drv, "cuFuncSetAttribute");
+        if (cu_fattr == 0 || cu_fattr(g_kernel_kv_partial_h48, 8, H48_SMEM_VALUE, 0) != 0) {
+            return BI_ERR_KERNEL_LAUNCH;
+        }
+        smem_ready_h48 = 1;
+    }
+    void * pargs[] = {&cells_addr, &scales_addr, &q_addr, &part_addr,
+                      &npos, &cap, &groups, &windowed, &nbatch,
+                      &snap_c_addr, &snap_s_addr};
+    int rc = launch(g_kernel_kv_partial_h48, 22, (unsigned) groups, 1, 192, 1, 1, H48_SMEM_VALUE,
+                    (void *) stream(), pargs, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    void * cargs[] = {&part_addr, &out_addr, &groups, &nbatch};
+    rc = launch(g_kernel_kv_combine_p64, (unsigned) (32 * nbatch), 1, 1, 128, 1, 1, 0,
+                (void *) stream(), cargs, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+'''
+
 
 def splice_shim(text):
     # 1. literals (insert once, refresh in place afterwards)
     for name, path, marker in (("BI_ATTN_COMBINE_SRC", COMBINE, "contiguous-output attention combine"),
                                ("BI_ATTN_H32_SRC", KERNEL, "P1b 32-cell prefill attention (kv_attn_partial_h32)"),
-                               ("BI_ATTN_H64_SRC", KERNEL64, "P3a 64-cell prefill attention (kv_attn_partial_h64)")):
+                               ("BI_ATTN_H64_SRC", KERNEL64, "P3a 64-cell prefill attention (kv_attn_partial_h64)"),
+                               ("BI_ATTN_H48_SRC", KERNEL48, "P3a v7 64-cell prefill attention (kv_attn_partial_h48)")):
         mark = "static const char * " + name + " ="
         fresh = lit(name, path, marker)
         if mark not in text:
@@ -297,6 +399,15 @@ def splice_shim(text):
                                     "BI_ATTN_H32_SRC, BI_ATTN_H64_SRC,", 1)
         text = text[:src_i] + new_list + text[src_j:]
         print("added BI_ATTN_H64_SRC to bi_src_parts")
+    src_i = text.index("const char * const bi_src_parts[]")
+    src_j = text.index("};", src_i)
+    src_list = text[src_i:src_j]
+    if "BI_ATTN_H48_SRC" not in src_list:
+        assert "BI_ATTN_H64_SRC," in src_list, "bi_src_parts lacks BI_ATTN_H64_SRC"
+        new_list = src_list.replace("BI_ATTN_H64_SRC,",
+                                    "BI_ATTN_H64_SRC, BI_ATTN_H48_SRC,", 1)
+        text = text[:src_i] + new_list + text[src_j:]
+        print("added BI_ATTN_H48_SRC to bi_src_parts")
     # 3. globals
     anchor = "static void * g_kernel_kv_partial_m = 0;\n"
     if "g_kernel_kv_partial_h32 = 0;" not in text:
@@ -311,11 +422,21 @@ def splice_shim(text):
         assert anchor in text
         text = text.replace(anchor, anchor + "static void * g_kernel_kv_partial_h64 = 0;\n", 1)
         print("declared the h64 global")
+    # 3b2. h48 global
+    anchor = "static void * g_kernel_kv_partial_h64 = 0;\n"
+    if "g_kernel_kv_partial_h48 = 0;" not in text:
+        assert anchor in text
+        text = text.replace(anchor, anchor + "static void * g_kernel_kv_partial_h48 = 0;\n", 1)
+        print("declared the h48 global")
     # 3c. h64 fn declaration when h32 is already present
     if "fn_kv_partial_h32 = 0;" in text and "fn_kv_partial_h64 = 0;" not in text:
         a3 = "    void * fn_kv_partial_h32 = 0;\n"
         text = text.replace(a3, a3 + "    void * fn_kv_partial_h64 = 0;\n", 1)
         print("declared the h64 fn handle")
+    if "fn_kv_partial_h64 = 0;" in text and "fn_kv_partial_h48 = 0;" not in text:
+        a3b = "    void * fn_kv_partial_h64 = 0;\n"
+        text = text.replace(a3b, a3b + "    void * fn_kv_partial_h48 = 0;\n", 1)
+        print("declared the h48 fn handle")
     # 4. fn lookups
     anchor = "    void * fn_kv_partial_m = 0;\n"
     if "fn_kv_partial_h32 = 0;" not in text:
@@ -338,6 +459,12 @@ def splice_shim(text):
         if a2 in text:
             text = text.replace(a2, a2 + '        || cu_fn(&fn_kv_partial_h64, mod, "kv_attn_partial_h64") != 0\n', 1)
             print("looked up the h64 kernel")
+    # h48 lookup
+    if "cu_fn(&fn_kv_partial_h48" not in text:
+        a4 = '        || cu_fn(&fn_kv_partial_h64, mod, "kv_attn_partial_h64") != 0\n'
+        assert a4 in text
+        text = text.replace(a4, a4 + '        || cu_fn(&fn_kv_partial_h48, mod, "kv_attn_partial_h48") != 0\n', 1)
+        print("looked up the h48 kernel")
     anchor = "    g_kernel_kv_partial_m = fn_kv_partial_m;\n"
     if "g_kernel_kv_partial_h32 = fn_kv_partial_h32;" not in text:
         assert anchor in text
@@ -351,6 +478,11 @@ def splice_shim(text):
         if a2 in text:
             text = text.replace(a2, a2 + "    g_kernel_kv_partial_h64 = fn_kv_partial_h64;\n", 1)
             print("assigned the h64 kernel global")
+    if "g_kernel_kv_partial_h48 = fn_kv_partial_h48;" not in text:
+        a2b = "    g_kernel_kv_partial_h64 = fn_kv_partial_h64;\n"
+        assert a2b in text
+        text = text.replace(a2b, a2b + "    g_kernel_kv_partial_h48 = fn_kv_partial_h48;\n", 1)
+        print("assigned the h48 kernel global")
     # 5. launcher (insert once; refresh its smem size in place afterwards so a kernel
     #    shared-size change does not need a hand edit)
     if "bi_kv_attn_batch_h32(" not in text:
@@ -389,6 +521,25 @@ def splice_shim(text):
         if fn2 != fn:
             text = text[:s2] + fn2 + text[e2:]
             print("updated the h64 launcher")
+    # 5c. H48 launcher (insert once; refresh its smem + grid in place)
+    if "bi_kv_attn_batch_h48(" not in text:
+        anchor = "int32_t bi_kv_attn_batch_h64("
+        assert anchor in text
+        fnd = H48_LAUNCHER.replace("H48_SMEM_VALUE", str(h48_smem()))
+        text = text.replace(anchor, fnd + anchor, 1)
+        print("inserted bi_kv_attn_batch_h48 launcher")
+    else:
+        s3 = text.index("int32_t bi_kv_attn_batch_h48(")
+        e3 = text.index("\n}\n", s3) + 3
+        fn = text[s3:e3]
+        import re as _re
+        fn2 = _re.sub(r"g_kernel_kv_partial_h48, 8, \d+, 0",
+                      f"g_kernel_kv_partial_h48, 8, {h48_smem()}, 0", fn)
+        fn2 = _re.sub(r"g_kernel_kv_partial_h48, 22, \(unsigned\) groups, 1, 192, 1, 1, \d+,",
+                      f"g_kernel_kv_partial_h48, 22, (unsigned) groups, 1, 192, 1, 1, {h48_smem()},", fn2)
+        if fn2 != fn:
+            text = text[:s3] + fn2 + text[e3:]
+            print("updated the h48 launcher")
     return text
 
 
@@ -408,6 +559,15 @@ H64_SYS = '''    /// P3a 64-cell prefill attention (H64, R=8 query positions a b
                                  snap_scales: i64) -> i32 = "bi_kv_attn_batch_h64"
 '''
 
+H48_SYS = '''    /// P3a v7 64-cell prefill attention (H48, R=6 query positions a block, 192 threads):
+    /// 64 contiguous query positions a call, part [npos][32][groups][130], folded by the
+    /// same combine kernel.
+    priv fn bi_kv_attn_batch_h48(cells: i64, scales: i64, q: i64, out: i64,
+                                 part: i64, npos: i64, nbatch: i64, cap: i64,
+                                 groups: i64, windowed: i64, snap_cells: i64,
+                                 snap_scales: i64) -> i32 = "bi_kv_attn_batch_h48"
+'''
+
 
 def splice_sys(text):
     if "bi_kv_attn_batch_h32" in text:
@@ -418,12 +578,19 @@ def splice_sys(text):
             j = text.index('\n', text.index('-> i32 = "bi_kv_attn_batch_h32"', i)) + 1
             text = text[:j] + H64_SYS + text[j:]
             print("declared bi_kv_attn_batch_h64 in sys.blood")
+        if "bi_kv_attn_batch_h48" not in text:
+            anchor = '    priv fn bi_kv_attn_batch_h64('
+            assert anchor in text
+            i = text.index(anchor)
+            j = text.index('\n', text.index('-> i32 = "bi_kv_attn_batch_h64"', i)) + 1
+            text = text[:j] + H48_SYS + text[j:]
+            print("declared bi_kv_attn_batch_h48 in sys.blood")
         return text
     anchor = '    priv fn bi_kv_attn_batch_m(cells: i64, scales: i64,'
     assert anchor in text
     i = text.index(anchor)
     j = text.index('\n', text.index('-> i32 = "bi_kv_attn_batch_m";', i)) + 1
-    text = text[:j] + H32_SYS + H64_SYS + text[j:]
+    text = text[:j] + H32_SYS + H64_SYS + H48_SYS + text[j:]
     print("declared bi_kv_attn_batch_h32 in sys.blood")
     return text
 
@@ -439,6 +606,11 @@ def splice_pkg(text):
         assert old2 in text
         text = text.replace(old2, old2 + '            "bi_kv_attn_batch_h64",\n', 1)
         print("added bi_kv_attn_batch_h64 to package.blood")
+    if '"bi_kv_attn_batch_h48"' not in text:
+        old3 = '            "bi_kv_attn_batch_h64",\n'
+        assert old3 in text
+        text = text.replace(old3, old3 + '            "bi_kv_attn_batch_h48",\n', 1)
+        print("added bi_kv_attn_batch_h48 to package.blood")
     return text
 
 
@@ -546,6 +718,58 @@ H64_IMPL = '''    /// P3a 64-cell prefill attention (H64, R=8 query positions a 
 '''
 
 
+H48_DECL = ("    /// P3a v7 64-cell prefill attention (H48, R=6 query positions a block, 192 threads): one call serves up to\n"
+            "    /// 64 contiguous query positions; q/o [npos][32][128] f32, part [npos][32][groups][130] f32.\n"
+            "    fn kv_attn_batch_h48(cells: Buffer, scales: Buffer, q: Buffer, o: Buffer, part: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool, snap_cells: Buffer, snap_scales: Buffer) fails { Error }\n")
+
+H48_IMPL = '''    /// P3a v7 64-cell prefill attention (H48, R=6 query positions a block, 192 threads): one call serves up to
+    /// 64 contiguous query positions; q/o [npos][32][128] f32, part [npos][32][groups][130] f32.
+    fn kv_attn_batch_h48(cells: Buffer, scales: Buffer, q: Buffer, o: Buffer,
+                         part: Buffer, npos: u64, nbatch: u64, cap: u64,
+                         groups: u64, windowed: bool,
+                         snap_cells: Buffer, snap_scales: Buffer) fails { Error } {
+        let need = nbatch * 32u64 * 128u64 * 4u64
+        if q.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: q.bytes }
+        }
+        if o.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: o.bytes }
+        }
+        let part_need = nbatch * 32u64 * groups * 130u64 * 4u64
+        if part.bytes < part_need {
+            fail Error.SizeMismatch { expected: part_need, actual: part.bytes }
+        }
+        if cells.bytes < cap * 512u64 {
+            fail Error.SizeMismatch { expected: cap * 512u64, actual: cells.bytes }
+        }
+        if scales.bytes < cap * 16u64 {
+            fail Error.SizeMismatch { expected: cap * 16u64, actual: scales.bytes }
+        }
+        if nbatch == 0u64 || nbatch > 64u64 {
+            fail Error.SizeMismatch { expected: nbatch, actual: 64u64 }
+        }
+        if snap_cells.handle != 0u64 {
+            if snap_cells.bytes < 64u64 * 512u64 {
+                fail Error.SizeMismatch { expected: 64u64 * 512u64, actual: snap_cells.bytes }
+            }
+            if snap_scales.bytes < 64u64 * 16u64 {
+                fail Error.SizeMismatch { expected: 64u64 * 16u64, actual: snap_scales.bytes }
+            }
+        }
+        let flag = if windowed { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_attn_batch_h48(cells.handle.to_i64(), scales.handle.to_i64(),
+            q.handle.to_i64(), o.handle.to_i64(), part.handle.to_i64(),
+            npos.to_i64(), nbatch.to_i64(), cap.to_i64(), groups.to_i64(), flag,
+            snap_cells.handle.to_i64(), snap_scales.handle.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+'''
+
+
 def splice_cuda(text):
     if "fn kv_attn_batch_h32(" not in text:
         lines = text.split("\n")
@@ -575,6 +799,16 @@ def splice_cuda(text):
         e3 = text.index("\n    }\n", s3) + len("\n    }\n")
         text = text[:e3] + "\n" + H64_IMPL + text[e3:]
         print("inserted kv_attn_batch_h64 implementation")
+    if "fn kv_attn_batch_h48(" not in text:
+        anchor3 = "    fn kv_attn_batch_h64(cells: Buffer, scales: Buffer, q: Buffer, o: Buffer, part: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool, snap_cells: Buffer, snap_scales: Buffer) fails { Error }\n"
+        assert anchor3 in text
+        text = text.replace(anchor3, anchor3 + H48_DECL, 1)
+        print("declared kv_attn_batch_h48")
+    if "Sys.bi_kv_attn_batch_h48" not in text:
+        s4 = text.index("    fn kv_attn_batch_h64(cells: Buffer, scales: Buffer, q: Buffer, o: Buffer,\n")
+        e4 = text.index("\n    }\n", s4) + len("\n    }\n")
+        text = text[:e4] + "\n" + H48_IMPL + text[e4:]
+        print("inserted kv_attn_batch_h48 implementation")
     return text
 
 

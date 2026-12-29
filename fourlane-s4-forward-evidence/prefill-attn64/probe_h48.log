@@ -1,0 +1,35 @@
+== P3a v7 probe: H48 (R=6 query positions a block, 192 threads) vs H32 v5 (R=4) ==
+(CPU only; no GPU run)
+
+H32 v5: tiles 16, blocks/call 32 x groups, read 2.147 GB/call
+H48   : tiles 11, blocks/call 22 x groups, read 1.476 GB/call
+  ratio 1.4545x  (a chunk-64: 17 x 2.15 = 36.5 GB -> 17 x 1.48 = 25.1 GB)
+  H32 v5 rate 1.381 TB/s = 77 % of the 1.79 TB/s floor
+  H48 predicted call at the same 1.38 TB/s: 1069 us (the 1.79 TB/s floor is 825 us); ratio to H32 0.688
+  chunk-64 attention: 17 x 1554.5 us = 26.4 ms -> 17 x 1069 us = 18.2 ms (saves 8.3 ms)
+
+== mapping checks (from attn_h48_kernel.cu) ==
+  OK   kvh = blockIdx.x / 11 (22 x grid -> 2 kvh x 11 tiles)
+  OK   tile = blockIdx.x - kvh*11 (11 query tiles)
+  OK   pb = tile*6 + warp (6 warps = 6 positions a tile)
+  OK   live_row = pb < nbatch && pb < 64 (tile 10 warps 4,5 dead)
+  OK   Q load and epilogue guarded by live_row
+  OK   compute guarded by live_row
+  OK   launch bounds 192 threads, 2 blocks/SM
+  OK   loader strided loop over 192 threads
+  OK   dequant task i = tid + it*192 (2 iters, i<256)
+  OK   dequant loop breaks past 256 tasks
+  OK   scale load once a cell
+  OK   grid (22, groups) x 6 warps covers 64 positions x 2 kv heads + 4 dead warps (pairs 132, live 128)
+  OK   dequant covers 32 cells x 8 dim blocks, each once
+  OK   loader moves 512 distinct pieces to the 32 x 16 swizzled slots; scales 32 cells once
+  OK   H48_SMEM 26112 == layout 26112 B
+  192 thr x 163 regs = 31296 <= 65,536/2 -> 2 blocks/SM = 12 warps/SM (H32's occupancy)
+  OK   H48 occupancy = 2 blocks/SM (regs + 100 KB smem cap)
+
+== conclusion ==
+* H48 reads 1.48 GB a call (0.6875x H32's 2.15 GB) at the same 12 warps/SM:
+  predicts 1069 us vs H32's 1554 us (ratio 0.69),
+  17 calls a chunk-64: 26.4 -> 18.2 ms.
+* GPU gate (zz_s14_h48_attn.blood): parity vs 8 shipped calls <= 0.05 and H48 vs H32 <= 0.05,
+  rate H48 <= 0.8x H32. CPU checks above: PASS.
