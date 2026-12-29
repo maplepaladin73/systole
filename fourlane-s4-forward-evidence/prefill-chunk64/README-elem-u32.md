@@ -58,3 +58,9 @@ blood test zz_s16_elem_u32.blood --release --show-output
 Expected: every parity arm within bound, `u32 <= 0.5 x *64` for each kernel, and the ratio
 lines printing the per-call times. Then a `forward_prefill64` chunk with `BLOOD_ELEM_U32=1` vs
 unset (two runs), expecting the 17.8 ms slice down to <= ~9 ms.
+
+**UPDATE 9.7a (first arm measured, RATE RED).** The link refusal was fixed (un-static the five
+forward declarations in `shim.c`), the gate links, and its first arm ran: `res_norm` parity
+3.58e-7 (bound 2e-6) PASS, rate `*64` 7.975 us vs u32 14.327 us = 0.557x -> **FAIL** (u32 is
+1.80x slower; 16 blocks x 4 warps = 0.09 blocks/SM at 64 rows, 32x more elements a thread).
+**Do not enable `BLOOD_ELEM_U32`.** See `elem-u32-rate/README.md` and PERFORMANCE 9.7a.

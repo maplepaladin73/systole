@@ -1,0 +1,24 @@
+== chunk-64 elementwise U32 twin geometry vs the shipped *64 kernel ==
+(CPU only; measured times are the incidental zz_s16 res_norm arm on the 5090)
+
+kernel          blocks   warps  thr/blk   warps/SM   elem/thr
+res_norm64          64    2048     1024      12.05        6.5
+res_norm_u32        16      64      128       0.38      208.0
+
+measured (contended seat serving): shipped 7.975 us, u32 14.327 us -> u32 is 1.80x
+gate: u32 <= 0.5 x shipped -> 14.327 <= 3.987 : FAIL
+DRAM floor for the call: 1.90 us (3.4 MB / 1.79 TB/s); shipped is 23.9% of the floor
+
+warp ratio shipped/u32: 32x; elements/thread u32/shipped: 32x
+
+same shape for the rest of the slice (all five twins use 4 rows a block, 128 thr):
+  elem_add64   shipped   2048 blocks /  16384 warps -> twin  16 blocks /  64 warps (256x fewer)
+  elem_silu64  shipped   4096 blocks /  32768 warps -> twin  16 blocks /  64 warps (512x fewer)
+  res_gate64   shipped   2048 blocks /  16384 warps -> twin  16 blocks /  64 warps (256x fewer)
+  res_copy64   shipped   2048 blocks /  16384 warps -> twin  16 blocks /  64 warps (256x fewer)
+
+verdict: the warp-per-row twin is a geometry regression at 64 rows -- the shipped
+  kernels already fill the card (2048 warps for res_norm; 16384 for elem_add) while
+  the twin launches 16 blocks (0.09 blocks/SM).  A one-warp-a-row shape pays off only
+  when there are enough rows to fill 170 SMs (rows >= 4 * 170 = 680).  At 64 rows the
+  lever is fewer threads a row, not fewer blocks -- keep the shipped geometry.

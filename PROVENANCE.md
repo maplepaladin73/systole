@@ -114,3 +114,7 @@ and nothing but the fact is carried across.
   `norm_wo_cross` (`csrc/norm.cu`, Apache-2.0). The five kernels, their signatures, the
   `BLOOD_ELEM_U32` switch and the gate are ours; the arithmetic is the shipped `*64` twins'
   unchanged (the row sum order is the single documented difference).
+- **9.7a U32 twin link fix + first measured arm** — no external code added. The fix (un-static
+  five forward declarations in `vendor/cuda/shim.c`) is ours; the geometry diagnosis (one warp
+  a row fills the card only once there are >= 680 rows) is arithmetic over our own stored
+  launcher shapes; the reference shape stays credited to 9.7 (basalt elementwise.cu, MIT).

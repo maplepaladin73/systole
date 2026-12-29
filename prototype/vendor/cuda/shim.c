@@ -14075,14 +14075,14 @@ int32_t bi_kv_attn_m4_pos(int64_t cells0, int64_t cells1, int64_t cells2, int64_
 // --------------------------------------------------------------------------------------------
 // chunk-64 elementwise U32 family switch: BLOOD_ELEM_U32=1 routes the *64 launchers to the
 // warp-per-row float4 twins (default 0 = the shipped one-block-a-row kernels).  Read once.
-static int32_t bi_res_norm_u32(int64_t d, int64_t s, int64_t w, int64_t woff, int64_t n,
-                               int64_t rows, int64_t eps_bits);
-static int32_t bi_elem_add_u32(int64_t x, int64_t y, int64_t n, int64_t rows);
-static int32_t bi_elem_silu_u32(int64_t d, int64_t g, int64_t u, int64_t n, int64_t rows);
-static int32_t bi_res_gate_u32(int64_t o, int64_t s, int64_t goff, int64_t n, int64_t qrows,
-                               int64_t rows);
-static int32_t bi_res_copy_u32(int64_t d, int64_t doff, int64_t s, int64_t soff, int64_t n,
-                               int64_t drows, int64_t srows, int64_t rows);
+int32_t bi_res_norm_u32(int64_t d, int64_t s, int64_t w, int64_t woff, int64_t n,
+                        int64_t rows, int64_t eps_bits);
+int32_t bi_elem_add_u32(int64_t x, int64_t y, int64_t n, int64_t rows);
+int32_t bi_elem_silu_u32(int64_t d, int64_t g, int64_t u, int64_t n, int64_t rows);
+int32_t bi_res_gate_u32(int64_t o, int64_t s, int64_t goff, int64_t n, int64_t qrows,
+                        int64_t rows);
+int32_t bi_res_copy_u32(int64_t d, int64_t doff, int64_t s, int64_t soff, int64_t n,
+                        int64_t drows, int64_t srows, int64_t rows);
 
 static int bi_elem_u32_on(void) {
     static int v = -1;

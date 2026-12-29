@@ -26,6 +26,13 @@
 ///      process): `forward_prefill64` 64 tokens at 262144, head_all=false, with BLOOD_ELEM_U32
 ///      unset vs set to 1, expect the elementwise slice 17.8 -> <= ~9 ms.
 ///
+/// MEASURED (first arm only, with the seat serving; PERFORMANCE 9.7a): res_norm parity
+/// worst 3.58e-7 (bound 2e-6) PASS; rate *64 7.975 us vs u32 14.327 us = 0.557x -> RATE RED.
+/// The one-warp-a-row shape launches 16 blocks (0.09 blocks/SM on 170 SMs) at 64 rows: 32x
+/// fewer warps and 32x more elements a thread than the shipped 64-block kernel.  The twin
+/// must NOT be enabled on the chunk-64 path; a block-per-row float4 design is the next lever
+/// (elem-u32-rate/probe_u32_geometry.py).  The remaining four arms still need a free window.
+///
 /// Command:
 ///   blood test zz_s16_elem_u32.blood --release --show-output
 namespace glimmer
