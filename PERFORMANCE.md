@@ -5519,3 +5519,70 @@ Live prefill measurement (smoke): 64-token prompt request -> 100.07 ms (~640 tok
 Remaining prefill roofline: weights ~30 ms, H32 attention ~20 ms, elementwise/launch ~33 ms. Next levers: H32 v6 wider query tile (cut KV re-reads), chunk 256/512, W4A4, nvfp4 KV.
 
 Pending: glimmer_kv.blood (13 tests, >17 min) needs its own window; not required for PR #34 merge.
+
+### 9.6 P3c negative: R=8 prefill attention via a per-warp 2-position loop (H32L) — the register file says no (CPU-only; no GPU run)
+
+CPU-only iteration (port 8011 serving; the 5090 held the seat, ~28.7 GB in use).
+
+The chunk-64 prefill attention slice is H32 v5 (8.89): 1,554.5 us a call x 17 calls = 26.4 ms
+of the 75.7 ms chunk-64, at **1.38 TB/s = 77 % of the 1.79 TB/s floor** for its own read
+volume.  That volume is 16x the KV cache: 2.147 GB a call = 16 query tiles x 2 kv heads x
+262136 cells x 256 B.  The 9.9 study named query-tile width R as the lever and two routes:
+more warps a block (H64, 9.11: 256 thr, 196 regs -> 1 block/SM = 8 warps/SM, measured 0.760x
+H32 at exact parity; H48, 9.12: 192 thr, 163 regs -> 2 blocks/SM = 12 warps/SM, R=6,
+0.6875x the volume), or **a per-warp position loop re-using the same registers**.
+
+**Tried route 2.** `attn_h32l_kernel.cu`: the H32 body unchanged (staging, swizzle,
+cp.async, mask, softmax, partial layout) with the per-position state doubled and a
+`bi in {0,1}` loop inside the tile loop — warp w owns positions tile*8 + w and
+tile*8 + w + 4, `qh[2][8][4]`, `dreg[2][64]`, `m0/m1/l0/l1[2]`.
+
+**ptxas measured the outcome** (sm_120, `sass_census.py`):
+
+| kernel | thr | launch_bounds | regs | spills | blocks/SM | warps/SM | KV bytes a call |
+|---|---|---|---|---|---|---|---|
+| H32 v5 | 128 | (128,3) | 168 | 4 | 3 | 12 | 1.000x |
+| H48 v7 (PR #43) | 192 | (192,2) | 163 | 0 | 2 | 12 | 0.6875x |
+| H64 v6 (PR #43) | 256 | (256,1) | 196 | 0 | 1 | 8 | 0.500x |
+| **H32L** | 128 | (128,3) | 168 | **700 B (271 LDL/STL)** | 3 (spilled) | 12 | 0.500x |
+| **H32L** | 128 | (128,2) | **255** | 16 B | 2 | 8 | 0.500x |
+
+The 2-position state is 64 u32 (`qh[2][8][4]`) + 128 f32 (`dreg[2][64]`) = **192 registers
+before** addressing, softmax and misc — so R=8 cannot reach 170 regs (3 blocks/SM) and
+drops to 2 blocks/SM = 8 warps/SM, the H64 occupancy class.  Pricing H32L at H64's measured
+8-warps/SM penalty (0.5x volume -> 0.760x time, i.e. 1.52x time per byte) gives **0.760x
+H32** — the same as H64 and worse than H48's 0.6875x at 12 warps/SM:
+H48 1,069 us/call x 17 = 18.2 ms vs H32L 1,181 us x 17 = 20.1 ms (chunk-64 67.5 vs
+69.4 ms, ~949 vs ~922 tok/s).
+
+**Decision: negative, do not ship.**  The per-warp position loop is not free: the second
+position's 64-float output accumulator must stay live through the tile loop.  Any R>4 tile
+needs more warps (H48's 192 thr x 2 blocks/SM = 12 warps is the only shape measured to
+keep H32's occupancy at R=6).  H48 (PR #43) remains the query-tile port; H32L is kept as
+the evidence that closes this alternative.
+
+Kernel-tightness: H32L occupancy 2 blocks/SM (255 regs x 128 thr x 2 = 65,280) vs H32's
+3 blocks/SM — the whole regression; smem 26,112 B x 2 = 52 KB (< 100 KB, not limiting);
+bytes in flight, 16 B cp.async, double-buffered raw+scales, bank pads, 32-cell tiles and
+the 2-launch call shape are H32 v5's unchanged; **spills**: 700 B on the 3-block bound,
+16 B on the 2-block bound; no warp specialisation; no epilogue fusion change; no host sync.
+
+Evidence: `fourlane-s4-forward-evidence/prefill-attn64/{attn_h32l_kernel.cu,attn_h32l_kernel_b2.cu,
+sass_census_h32l_b3.log,sass_census_h32l_b2.log,probe_h32l.py,probe_h32l.log,README-h32l-negative.md}`.
+Credits: basalt `src/kernels/cuda/gqa_prompt_i8.cuh:20-47` / `gqa_prompt_f16.cuh:24-33`
+(MIT) for the register-resident per-warp prompt rows that motivated the route; our own H32
+v5 body and 9.9 roofline arithmetic.
+
+### 9.6a P2/P3 interaction: `kv_wave_groups()` 170 -> 255 changes the attention operating point (CPU-only)
+
+PR #47 (P2 NVFP4 KV) drops `kv_attn_partial` from 53 to 40 registers, so
+`bi_kv_wave_groups()` = `sms * occ / 2` goes from 170 to 255 on the 5090.  At full context
+`kv_span_groups(255, 262136) = 255`, so the serving cache will allocate 255 global groups
+where every H32/H48/H64 gate (and the 9.9-9.12 roofline numbers) used 170.  Consequences a
+call: `part64` grows 181 -> **272 MB** (the lazy alloc in `kv_attend_dev64`), the combine
+walks 255 groups instead of 170 (+50 %, ~+22 us at the measured 0.262 us/group), H32's grid
+is 32 x 255 = 8,160 blocks (16.0 waves of 510 blocks at 3 blocks/SM x 170 SMs) vs
+32 x 170 = 5,440 (10.7 waves), and H48's is 22 x 255 = 5,610 blocks (16.5 waves at
+340/wave) vs 22 x 170 = 3,740 (11.0 waves).  **The H32-vs-H48 rate ratio must be re-measured
+at 255 groups** before H48 is wired (`zz_s14_h48_attn.blood` currently pins 170); the GPU
+request below adds a `groups = 255` arm.  No code change here — a measurement note.
