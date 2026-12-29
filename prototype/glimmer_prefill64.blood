@@ -64,6 +64,11 @@ pub struct Res64 {
     pub q1: cuda.Buffer
     pub out1: cuda.Buffer
     pub kv1: cuda.Buffer
+    /// W4A4 scratch (P3): the chunk's quantized activations for one projection at a time,
+    /// `[64][FFN/2]` codes, `[64][FFN/16]` scales, `[64]` per-token group scales.
+    pub a4_codes: cuda.Buffer
+    pub a4_scales: cuda.Buffer
+    pub a4_gs: cuda.Buffer
 }
 
 pub fn res64_new() -> Res64 needs { cuda.Gpu } fails { cuda.Error } {
@@ -94,6 +99,9 @@ pub fn res64_new() -> Res64 needs { cuda.Gpu } fails { cuda.Error } {
         q1: cuda.Gpu.alloc(Q_ROWS * 4u64)?,
         out1: cuda.Gpu.alloc(Q_ROWS * 4u64)?,
         kv1: cuda.Gpu.alloc(2u64 * KV_ROWS * 4u64)?,
+        a4_codes: cuda.Gpu.alloc(64u64 * (FFN / 2u64))?,
+        a4_scales: cuda.Gpu.alloc(64u64 * (FFN / 16u64))?,
+        a4_gs: cuda.Gpu.alloc(64u64 * 4u64)?,
     }
 }
 
@@ -106,6 +114,7 @@ pub fn res64_none() -> Res64 {
         rope_pos: 0u64, rope_set: false,
         rope_cos_h: [0.0f32; 4096], rope_sin_h: [0.0f32; 4096],
         q1: z, out1: z, kv1: z,
+        a4_codes: z, a4_scales: z, a4_gs: z,
     }
 }
 
@@ -133,6 +142,9 @@ pub fn res64_free(r: Res64) -> () needs { cuda.Gpu } {
     let _ = cuda.Gpu.release(r.q1) catch { _ => () }
     let _ = cuda.Gpu.release(r.out1) catch { _ => () }
     let _ = cuda.Gpu.release(r.kv1) catch { _ => () }
+    let _ = cuda.Gpu.release(r.a4_codes) catch { _ => () }
+    let _ = cuda.Gpu.release(r.a4_scales) catch { _ => () }
+    let _ = cuda.Gpu.release(r.a4_gs) catch { _ => () }
 }
 
 /// Refresh the 64-position rotation table on the stream: `rows` positions from `pos0`, one
@@ -163,11 +175,21 @@ fn dev_matvec_into64(
     x: cuda.Buffer,
     y: cuda.Buffer,
     nrows: u64,
+    a4: bool,
+    acodes: cuda.Buffer,
+    ascales: cuda.Buffer,
+    gs: cuda.Buffer,
 ) -> () needs { cuda.Gpu } fails { cuda.Error } {
     let .Some(i) = dev_index(dev, offset) else {
         fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
     }
-    cuda.Gpu.gemm_nvfp4_p64(dev.codes[i], dev.scales[i], x, y, rows, k, ts, nrows)?
+    if a4 {
+        // P3: quantize the `nrows` activation rows once, then the block-scaled FP4 GEMM.
+        cuda.Gpu.a4_quantize(x, acodes, ascales, gs, k, nrows)?
+        cuda.Gpu.gemm_nvfp4_a4(dev.codes[i], dev.scales[i], acodes, ascales, gs, y, rows, k, ts, nrows)?
+    } else {
+        cuda.Gpu.gemm_nvfp4_p64(dev.codes[i], dev.scales[i], x, y, rows, k, ts, nrows)?
+    }
 }
 
 /// One layer over `rows` (<= 64) consecutive positions, `pos0` to `pos0 + rows - 1`.
@@ -189,6 +211,7 @@ pub fn layer_res64(
     lora: bool,
     norms: cuda.Buffer,
     gates: cuda.Buffer,
+    a4: bool = false,
 ) -> () needs { cuda.Gpu, libm.Math } fails { cuda.Error, KvError } {
     let nb = l * 4u64 * EMBED
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
@@ -204,7 +227,7 @@ pub fn layer_res64(
     cuda.Gpu.res_norm64(r.normed, r.resid, norms, nb, EMBED, rows, RMS_EPS)?
     let (kq, rq) = layer_shape(l, F_ATTN_QGKV)
     dev_matvec_into64(dev, layer_offset(l, F_ATTN_QGKV), kq, rq, layer_scale(l, F_ATTN_QGKV),
-        r.normed, r.qg, rows)?
+        r.normed, r.qg, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs)?
     if lora {
         let pq = run_proj(w, step, 0u64)
         let pk = run_proj(w, step, 1u64)
@@ -255,7 +278,7 @@ pub fn layer_res64(
     cuda.Gpu.res_gate64(r.attn, r.qg, Q_ROWS, Q_ROWS, QGKV_ROWS, rows)?
     let (ko, ro) = layer_shape(l, F_ATTN_OUTPUT)
     dev_matvec_into64(dev, layer_offset(l, F_ATTN_OUTPUT), ko, ro, layer_scale(l, F_ATTN_OUTPUT),
-        r.attn, r.o, rows)?
+        r.attn, r.o, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs)?
     if lora {
         let p = run_proj(w, step, 3u64)
         let gbase = (step * N_TARGET + 3u64) * LOOP_RANK
@@ -271,10 +294,10 @@ pub fn layer_res64(
     cuda.Gpu.res_norm64(r.m, r.resid, norms, nb + 2u64 * EMBED, EMBED, rows, RMS_EPS)?
     let (kg, rg) = layer_shape(l, F_FFN_GATE)
     dev_matvec_into64(dev, layer_offset(l, F_FFN_GATE), kg, rg, layer_scale(l, F_FFN_GATE),
-        r.m, r.gu, rows)?
+        r.m, r.gu, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs)?
     let (ku, ru) = layer_shape(l, F_FFN_UP)
     dev_matvec_into64(dev, layer_offset(l, F_FFN_UP), ku, ru, layer_scale(l, F_FFN_UP),
-        r.m, r.uu, rows)?
+        r.m, r.uu, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs)?
     if lora {
         let pg = run_proj(w, step, 4u64)
         let pu = run_proj(w, step, 5u64)
@@ -287,7 +310,7 @@ pub fn layer_res64(
     cuda.Gpu.elem_silu64(r.s, r.gu, r.uu, FFN, rows)?
     let (kd, rd) = layer_shape(l, F_FFN_DOWN)
     dev_matvec_into64(dev, layer_offset(l, F_FFN_DOWN), kd, rd, layer_scale(l, F_FFN_DOWN),
-        r.s, r.mlp, rows)?
+        r.s, r.mlp, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs)?
     if lora {
         let p = run_proj(w, step, 6u64)
         let gbase = (step * N_TARGET + 6u64) * LOOP_RANK
@@ -329,6 +352,7 @@ pub fn forward_prefill64(
     head_all: bool,
     mut phases: Vec<f32>,
     lane: u64 = 0u64,
+    a4: bool = false,
 ) -> Vec<f32>
     needs { std.sys.Fs, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -373,7 +397,7 @@ pub fn forward_prefill64(
                     rows * EMBED)?
             }
         }
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates)?
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, a4)?
     }
     if lctx.card {
         cuda.Gpu.copy(r.snap_m, r.resid, rows * EMBED * 4u64)?
@@ -441,7 +465,7 @@ pub fn forward_prefill64(
                 }
             }
         }
-        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates)?
+        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, a4)?
     }
     if record {
         cuda.Gpu.sync()?
@@ -451,7 +475,7 @@ pub fn forward_prefill64(
     let t_coda = std.sys.Clock.now()
     // the coda: the layers after the core, once, on the stream pass 1 produced
     for l in CORE_END..N_LAYER {
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates)?
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, a4)?
     }
     if record {
         cuda.Gpu.sync()?

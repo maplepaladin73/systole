@@ -555,7 +555,7 @@ pub fn batch_step_duty(
             let got = if w64 {
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
-                    lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, chunk_at)?
+                    lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, chunk_at, true)?
             } else {
                 forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev,
                     p, g, tokens.view_of(), pos, kv0, kv1, w, lctx, false, false, mut phases,
