@@ -7515,18 +7515,23 @@ static const char * BI_P64_SRC =
     "    // window_gemm.cuh:473-540 protocol: __syncthreads publish, threadfence,\n"
     "    // one atomicAdd ticket, the last slice reads the partials with __ldcg and\n"
     "    // resets the ticket for reuse).\n"
-    "    const long long ptile = (long long) tile * ks * tokens * rows;\n"
+    "    // Layout: partial[tile][slice][token][row - tile*128]; tile-local 128-row\n"
+    "    // stride, so the workspace is tiles*ks*tokens*128 f32 (11.1 MB for the\n"
+    "    // 68-tile qgkv shape) rather than the rows-strided matrix (757.6 MB).\n"
+    "    const long long ptile = (long long) tile * ks * tokens * P64_RS;\n"
+    "    const int lr0 = row0 - first;\n"
+    "    const int lr1 = row1 - first;\n"
     "    #pragma unroll\n"
     "    for (int t = 0; t < P64_NT; ++t) {\n"
     "      const int col0 = ct0 + t * 8 + 2 * t4;\n"
     "      const int col1 = col0 + 1;\n"
     "      if (row0 < rows) {\n"
-    "        if (col0 < tokens) partial[ptile + ((long long) slice * tokens + col0) * rows + row0] = d[t][0];\n"
-    "        if (col1 < tokens) partial[ptile + ((long long) slice * tokens + col1) * rows + row0] = d[t][1];\n"
+    "        if (col0 < tokens) partial[ptile + ((long long) slice * tokens + col0) * P64_RS + lr0] = d[t][0];\n"
+    "        if (col1 < tokens) partial[ptile + ((long long) slice * tokens + col1) * P64_RS + lr0] = d[t][1];\n"
     "      }\n"
     "      if (row1 < rows) {\n"
-    "        if (col0 < tokens) partial[ptile + ((long long) slice * tokens + col0) * rows + row1] = d[t][2];\n"
-    "        if (col1 < tokens) partial[ptile + ((long long) slice * tokens + col1) * rows + row1] = d[t][3];\n"
+    "        if (col0 < tokens) partial[ptile + ((long long) slice * tokens + col0) * P64_RS + lr1] = d[t][2];\n"
+    "        if (col1 < tokens) partial[ptile + ((long long) slice * tokens + col1) * P64_RS + lr1] = d[t][3];\n"
     "      }\n"
     "    }\n"
     "    __syncthreads();\n"
@@ -7548,18 +7553,18 @@ static const char * BI_P64_SRC =
     "        d[t][0] = 0.0f; d[t][1] = 0.0f; d[t][2] = 0.0f; d[t][3] = 0.0f;\n"
     "      }\n"
     "      for (int k = 0; k < ks; ++k) {\n"
-    "        const float * bk = partial + ptile + (long long) k * tokens * rows;\n"
+    "        const float * bk = partial + ptile + (long long) k * tokens * P64_RS;\n"
     "        #pragma unroll\n"
     "        for (int t = 0; t < P64_NT; ++t) {\n"
     "          const int col0 = ct0 + t * 8 + 2 * t4;\n"
     "          const int col1 = col0 + 1;\n"
     "          if (row0 < rows) {\n"
-    "            if (col0 < tokens) d[t][0] += __ldcg(bk + (long long) col0 * rows + row0);\n"
-    "            if (col1 < tokens) d[t][1] += __ldcg(bk + (long long) col1 * rows + row0);\n"
+    "            if (col0 < tokens) d[t][0] += __ldcg(bk + (long long) col0 * P64_RS + lr0);\n"
+    "            if (col1 < tokens) d[t][1] += __ldcg(bk + (long long) col1 * P64_RS + lr0);\n"
     "          }\n"
     "          if (row1 < rows) {\n"
-    "            if (col0 < tokens) d[t][2] += __ldcg(bk + (long long) col0 * rows + row1);\n"
-    "            if (col1 < tokens) d[t][3] += __ldcg(bk + (long long) col1 * rows + row1);\n"
+    "            if (col0 < tokens) d[t][2] += __ldcg(bk + (long long) col0 * P64_RS + lr1);\n"
+    "            if (col1 < tokens) d[t][3] += __ldcg(bk + (long long) col1 * P64_RS + lr1);\n"
     "          }\n"
     "        }\n"
     "      }\n"
@@ -11961,7 +11966,8 @@ int32_t bi_gemm_nvfp4_p64(int64_t codes, int64_t scales, int64_t x, int64_t y,
     int64_t partial_addr = 0;
     int64_t tickets_addr = 0;
     if (ks > 1) {
-        bi_size_t pbytes = (bi_size_t) tiles * (bi_size_t) ks * (bi_size_t) tokens * (bi_size_t) rows * 4;
+        // partial[tile][slice][token][row - tile*128]: tile-local 128-row stride
+        bi_size_t pbytes = (bi_size_t) tiles * (bi_size_t) ks * (bi_size_t) tokens * 128 * 4;
         if (g_p64_ws_bytes < pbytes) {
             if (g_p64_ws != 0) {
                 cudaFree(g_p64_ws);
