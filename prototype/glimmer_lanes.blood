@@ -389,8 +389,8 @@ pub fn batch_step(
     dev: Dev,
     p: pack.Pack,
     g: pack.Section,
-    kv0: KvCache,
-    kv1: KvCache,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
     w: RunW,
     lctx: LoopDev,
     mut r0: Res,
@@ -405,8 +405,9 @@ pub fn batch_step(
 ) -> Vec<Slot>
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
-    let stepped = batch_step_duty(dev, p, g, kv0, kv1, w, lctx, 1u64, ChunkPick.MostRemaining,
-        pace_new(), mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots)?
+    let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, 1u64,
+        ChunkPick.MostRemaining, pace_new(), mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
+        mut r6, mut r7, move slots)?
     move stepped.slots
 }
 
@@ -435,8 +436,8 @@ pub fn batch_step_duty(
     dev: Dev,
     p: pack.Pack,
     g: pack.Section,
-    kv0: KvCache,
-    kv1: KvCache,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
     w: RunW,
     lctx: LoopDev,
     duty: u64,
@@ -540,21 +541,39 @@ pub fn batch_step_duty(
             let start = slots[chunk_at].taken
             let pos = slots[chunk_at].pos
             let plen = slots[chunk_at].prompt.len()
-            let tokens: Vec<u32> = Vec.with_capacity(PREFILL_K)
-            for j in 0..PREFILL_K {
+            let left = plen - start
+            let phases: Vec<f32> = Vec.with_capacity(0u64)
+            // P1: a full 64-position chunk (the p64 weight kernel and the H32 attention) when 64
+            // prompt positions remain; a shorter tail takes the 8-position path, then the step.
+            let w64 = left >= CHUNK64
+            let width = if w64 { CHUNK64 } else { PREFILL_K }
+            let tokens: Vec<u32> = Vec.with_capacity(width)
+            for j in 0..width {
                 tokens.push(slots[chunk_at].prompt[start + j])
             }
-            let phases: Vec<f32> = Vec.with_capacity(0u64)
             // head_all = false: the step that follows picks the next token from the last position's logits.
-            let got = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev,
-                p, g, tokens.view_of(), pos, kv0, kv1, w, lctx, false, false, mut phases, chunk_at)?
-            let last = tokens[PREFILL_K - 1u64]
-            let after = start + PREFILL_K
+            let got = if w64 {
+                let r64 = lctx.r64.clone()
+                forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
+                    lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, chunk_at)?
+            } else {
+                forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev,
+                    p, g, tokens.view_of(), pos, kv0, kv1, w, lctx, false, false, mut phases,
+                    chunk_at)?
+            }
+            let last = tokens[width - 1u64]
+            let after = start + width
             slots[chunk_at].taken = after
-            slots[chunk_at].pos = pos + PREFILL_K
+            slots[chunk_at].pos = pos + width
             slots[chunk_at].park_tok = last
             slots[chunk_at].park_pos = after - 1u64
-            slots[chunk_at].logits = got
+            // The step that follows reads a single position's logits (`pick_n`), so the slot holds
+            // the chunk's last position's row, not the whole `width * VOCAB_ROWS` return buffer.
+            let row: Vec<f32> = Vec.with_capacity(VOCAB_ROWS)
+            for j in 0..VOCAB_ROWS {
+                row.push(got[(width - 1u64) * VOCAB_ROWS + j])
+            }
+            slots[chunk_at].logits = row
             if after == plen {
                 slots[chunk_at].state = SlotState.Decode
             }
@@ -666,8 +685,8 @@ pub fn run_slots(
     dev: Dev,
     p: pack.Pack,
     g: pack.Section,
-    kv0: KvCache,
-    kv1: KvCache,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
     w: RunW,
     lctx: LoopDev,
     mut r0: Res,
@@ -685,8 +704,8 @@ pub fn run_slots(
     let guard = 0u64
     let slot_cap = 1000000u64
     while !all_done(slots.view_of()) && guard < slot_cap {
-        slots = batch_step(dev, p, g, kv0, kv1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4,
-            mut r5, mut r6, mut r7, move slots)?
+        slots = batch_step(dev, p, g, mut kv0, mut kv1, w, lctx, mut r0, mut r1, mut r2, mut r3,
+            mut r4, mut r5, mut r6, mut r7, move slots)?
         guard = guard + 1u64
     }
     slots

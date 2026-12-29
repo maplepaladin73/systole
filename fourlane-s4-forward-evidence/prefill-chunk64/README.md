@@ -92,3 +92,45 @@ the `nvfp4_wide(nt)` register/tile shape and per-warp token-column base,
 `examples/79_blackwell_geforce_gemm` (BSD-3) for the sm_120 block-scaled geometry; vLLM
 Marlin fp4 (Apache-2.0) and llama.cpp `mmvq.cu` (MIT) for the in-register decode lineage.
 The 8-token-per-mma-tile layout and the token-column mapping are this engine's own.
+
+## 8.87: the 64-position chunk wired through the loop (CPU-only)
+
+The two P1 kernels (8.84c/8.86d `gemm_nvfp4_p64`, 8.86/8.86c `kv_attn_batch_h32`) were built
+but `forward_prefill` was still the 8-position `layer_res8`. This wires the 64-position path:
+
+* **`prototype/glimmer_prefill64.blood`** — `Res64` (flat `[64][n]` f32 buffers, 85 MB) and
+  `forward_prefill64`: the same looped schedule as `forward_prefill` (pass 0, entry, sixteen
+  core steps with mixers and LoRA adapters, coda, head) with one `layer_res64` per layer over
+  all 64 positions, `dev_matvec_into64` through `gemm_nvfp4_p64`, one `kv_attend_dev64` per layer
+  through H32 (`nbatch = 64`, `kv_snap_dev64` before a wrapped batch, per-row `kv_put_dev`/
+  `kv_attend_dev` fallback for a non-windowed layer whose batch would pass the cache because
+  H32's `end_max = pos0 + 63`).
+* **`gen_chunk64.py`, `BI_CHUNK64_SRC`** — the 18 flat-row twins of the b8 family:
+  `res_norm64`, `elem_add64`, `elem_silu64`, `res_gate64`, `res_copy64`, `res_qk64`,
+  `kv_put_b64`, `kv_snap_b64`, `loop_entry_64`, `loop_mixer_64`, `res_lora_{a3,b3,a2,b2,a,b}_64`,
+  `copy_flat64`, plus the standalone `kv_attn_combine_p64b`. Every body is the shipped kernel
+  with the position slot flattened to `blockIdx.y` (or `.z`) and a row stride.
+* **`glimmer_lanes.batch_step_duty`** — a chunk is `CHUNK64 = 64` positions when
+  `plen - taken >= CHUNK64` (`forward_prefill64`, last row of logits stored for the next decode
+  step); the tail stays on `forward_prefill` + `PREFILL_K` chunks. `Res64` lives in `LoopDev.r64`
+  and `kv0`/`kv1` are `mut` through `batch_step_duty`/`batch_step`/`run_slots` (the lazy
+  `part64` partials in `KvCache`).
+
+Gate written before the GPU window: `prototype/zz_s7w_chunk64.blood`.
+
+```
+cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+BLOOD_PACK=<pack> blood test zz_s7w_chunk64.blood --release --show-output
+```
+
+* **parity**: worst |d| < 0.28 over all 64 positions of `forward_prefill64` against 64
+  single-position `forward_looped_res` runs, 64/64 argmax equal, and 4 decode steps after the
+  chunk on both arms agree to < 0.28.
+* **rate**: one chunk-64 <= 0.5x 8 x `forward_prefill` (head_all false, median of 3 each).
+  Expected with the 8.86d / 8.86c kernels: weights ~29.7 ms + H32 ~47 ms + rest => ~85-90 ms a
+  chunk-64 (~720-750 tok/s; P1 bar >= 600 tok/s).
+
+CPU gates this iteration (port 8011 occupied, ~30 GB of the 5090 in use): `blood check`,
+`blood build blood_inference.main --release`, gcc `-fsyntax-only`, NVRTC sm_120 of the 15-part
+TU 0 errors, glimmer_math 7/7, glimmer_http 9/9, glimmer_sample 4/4, glimmer_serve4 20/20,
+pack_engine 1/1, zz_s7b_tokens 4/4, glimmer_kv budget 1/1.

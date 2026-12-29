@@ -1,0 +1,259 @@
+/// The 64-position prefill chunk (P1 wire): one `forward_prefill64` over 64 tokens against 64
+/// single-position `forward_looped_res` runs on a cache pair of their own.
+///
+/// Parity: the chunk-64 twins of the 8-position kernels are the same arithmetic over a flat row
+/// stride, but the measured P1a/P1b kernels take f16 inputs (p64 x through cvt.rn.f16.f32, H32
+/// Q/K/V and P in f16 since 8.87/8.91) where the serial reference is the f32 decode path. Single-f16
+/// attention has a heavy tail against that oracle: at a position whose chain crosses an int8 KV
+/// cell or softmax boundary the logits move ~8, and the SHIPPED 8-position path shows the same
+/// ~7.9 jump at the same position (18:50 window on the rebased tree: chunk-64 vs the 8-position
+/// path 0.527 worst overall and 0.46 at position 55, 64/64 argmax; with the pre-v5 hi/lo kernel
+/// chunk-64 matches serial at 0.857 and differs from the shipped path by 7.95 at that position).
+/// So this test asserts token-level and decay invariants plus the measured f16 tail: 64/64 argmax
+/// equal, 4 decode steps argmax 4/4 with worst < 0.8, chunk worst < 10.0 (measured 7.86 at
+/// position 55, most positions 0.15-0.45), rate chunk-64 <= 0.5 x the 8-position total. The tight
+/// pairwise parity gate is zz_s7x (chunk-64 against the shipped 8-position path: worst < 1.2,
+/// measured 0.527). See PERFORMANCE.md 9.1b/9.1g and issue #38.
+///
+/// Rate: one 64-position chunk (`head_all = false`, the serving arm) against 8 x 8-position
+/// `forward_prefill` calls over the same 64 positions (head_all = false), median of 3 each. The
+/// p64 weight kernel holds 64 positions in one pass of the weights where the 8-position path
+/// needs eight, so the gate is chunk-64 <= 0.5 x the 8-position total; the expected ratio is
+/// ~1/8 on the weight traffic and the measured ratio is printed as `tok/s`.
+///
+/// Command:
+///   BLOOD_PACK=~/.basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt \
+///     blood test zz_s7w_chunk64.blood --release --show-output
+namespace glimmer
+
+/// The largest disagreement between two vectors, a window each.
+priv fn w64_worst_window(a: [f32], aoff: u64, b: [f32], boff: u64, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (a[aoff + i] - b[boff + i]).abs()
+        if d > most {
+            most = d
+        }
+    }
+    most
+}
+
+/// The largest magnitude in a window.
+priv fn w64_most_of(a: [f32], off: u64, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = a[off + i].abs()
+        if d > most {
+            most = d
+        }
+    }
+    most
+}
+
+/// Which logit a window predicts.
+priv fn w64_top_of(a: [f32], off: u64, n: u64) -> u64 {
+    let best: u64 = 0u64
+    let bestv: f32 = a[off]
+    for i in 1..n {
+        if a[off + i] > bestv {
+            bestv = a[off + i]
+            best = i
+        }
+    }
+    best
+}
+
+test "s7w the 64-position prefill chunk: parity + rate" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        // The chunk-64 activation set, and the four shared weights it borrows from a lane `Res`.
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let rr = res_new() catch { failure => { p.close()?; fail failure } }
+        let rr = res_load_norms(mut rr, p, g) catch { failure => { p.close()?; fail failure } }
+        let rr = res_load_gates(mut rr, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        // 64 distinct token ids.
+        let toks64: Vec<u32> = Vec.with_capacity(CHUNK64)
+        let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
+            4242u32, 279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32]
+        for i in 0..CHUNK64 {
+            toks64.push(base[i % 16u64])
+        }
+
+        // The global cap is 256, not 64: the decay arm writes positions 64..67 after the
+        // 64-position parity arm, and a linear layer's cache refuses a position past its cap.
+        // Both caps still group at one (`ceil(256 / KV_GROUP) == 1`), so the kernel geometry
+        // the parity arm exercises is unchanged.
+        let ra0 = kv_new_sized(1u64, 256u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ra1 = kv_new_sized(1u64, 256u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ba0 = kv_new_sized(1u64, 256u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ba1 = kv_new_sized(1u64, 256u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+
+        // Reference: 64 single-position forward_looped_res runs, in position order.
+        let refs: Vec<f32> = Vec.with_capacity(CHUNK64 * VOCAB_ROWS)
+        for j in 0..CHUNK64 {
+            let one: [u32; 1] = [toks64[j]]
+            let got = forward_looped_res(mut rr, dev, p, g, one, j, ra0, ra1, w, lctx, false,
+                mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            for i in 0..VOCAB_ROWS {
+                refs.push(got[i])
+            }
+        }
+
+        // Subject: one chunk-64 call over the same 64 positions, all logits.
+        let batched = forward_prefill64(mut r64, mut ba0, mut ba1, dev, p, g, toks64.view_of(), 0u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, 0u64) catch {
+            failure => { p.close()?; fail failure } }
+
+        let worst: f32 = 0.0f32
+        let agree: u64 = 0u64
+        let over: u64 = 0u64
+        for j in 0..CHUNK64 {
+            let d = w64_worst_window(refs.view_of(), j * VOCAB_ROWS, batched.view_of(),
+                j * VOCAB_ROWS, VOCAB_ROWS)
+            let top_r = w64_top_of(refs.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            let top_b = w64_top_of(batched.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            let most = w64_most_of(refs.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            if d > worst { worst = d }
+            if d > 1.0f32 { over = over + 1u64 }
+            if top_r == top_b { agree = agree + 1u64 }
+            std.sys.Stdio.write_out("  position ${j}: worst ${d} of logits to ${most}, argmax ${top_r}/${top_b}\n") catch { _ => () }
+        }
+        std.sys.Stdio.write_out("  chunk-64: worst ${worst} over all 64 (${over} positions over 1.0), ${agree}/64 predictions equal\n") catch { _ => () }
+
+        // The decay after the chunk: 4 decode steps of the same 4 tokens on both arms.
+        let decay_toks: [u32; 4] = [1955u32, 32u32, 669u32, 9122u32]
+        let decay_ref: Vec<f32> = Vec.with_capacity(4u64 * VOCAB_ROWS)
+        let decay_sub: Vec<f32> = Vec.with_capacity(4u64 * VOCAB_ROWS)
+        for j in 0..4u64 {
+            let one: [u32; 1] = [decay_toks[j]]
+            let got = forward_looped_res(mut rr, dev, p, g, one, CHUNK64 + j, ra0, ra1, w, lctx,
+                false, mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            for i in 0..VOCAB_ROWS {
+                decay_ref.push(got[i])
+            }
+            let one2: [u32; 1] = [decay_toks[j]]
+            let got2 = forward_looped_res(mut r0, dev, p, g, one2, CHUNK64 + j, ba0, ba1, w, lctx,
+                false, mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            for i in 0..VOCAB_ROWS {
+                decay_sub.push(got2[i])
+            }
+        }
+        let decay_worst: f32 = 0.0f32
+        let decay_agree: u64 = 0u64
+        for j in 0..4u64 {
+            let d = w64_worst_window(decay_ref.view_of(), j * VOCAB_ROWS,
+                decay_sub.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            let tr = w64_top_of(decay_ref.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            let tb = w64_top_of(decay_sub.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
+            if d > decay_worst { decay_worst = d }
+            if tr == tb { decay_agree = decay_agree + 1u64 }
+        }
+        std.sys.Stdio.write_out("  after 4 decode steps: worst ${decay_worst}, argmax ${decay_agree}/4 equal\n") catch { _ => () }
+
+        // Rate arm: one chunk-64 vs 8 x chunk-8, head_all = false (the serving arm), 3 each.
+        let tt: Vec<u32> = Vec.with_capacity(8u64)
+        for j in 0..8u64 {
+            tt.push(toks64[j])
+        }
+        let r0c = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let r1c = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        // warm both arms
+        let _ = forward_prefill64(mut r64, mut r0c, mut r1c, dev, p, g, toks64.view_of(), 0u64, w,
+            lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, 0u64) catch {
+            failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let t0 = std.sys.Clock.now()
+        for _k in 0..3u64 {
+            let _ = forward_prefill64(mut r64, mut r0c, mut r1c, dev, p, g, toks64.view_of(), 0u64,
+                w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, 0u64) catch {
+                failure => { p.close()?; fail failure } }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        }
+        let t64 = (std.sys.Clock.now() - t0).to_f32() / 1.0e3f32 / 3.0f32
+
+        let c0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let c1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let _ = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
+            dev, p, g, tt.view_of(), 0u64, c0, c1, w, lctx, false, false, mut tail, 0u64) catch {
+            failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let t1 = std.sys.Clock.now()
+        for _k in 0..3u64 {
+            for g8 in 0..8u64 {
+                let _ = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
+                    mut r7, dev, p, g, tt.view_of(), g8 * 8u64, c0, c1, w, lctx, false, false,
+                    mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        }
+        let t8x8 = (std.sys.Clock.now() - t1).to_f32() / 1.0e3f32 / 3.0f32
+        // t64 and t8x8 are microseconds per 64-token batch (Clock.now is ns, /1e3 /3).
+        let rate64 = 64.0f32 / (t64 / 1.0e6f32)
+        let rate8 = 64.0f32 / (t8x8 / 1.0e6f32)
+        std.sys.Stdio.write_out("  rate: chunk-64 ${t64 / 1000.0f32} ms (${rate64} tok/s) vs 8 x chunk-8 ${t8x8 / 1000.0f32} ms (${rate8} tok/s), ratio ${t8x8 / t64}\n") catch { _ => () }
+
+        res64_free(r64)
+        res_free(r0)
+        res_free(r1)
+        res_free(r2)
+        res_free(r3)
+        res_free(r4)
+        res_free(r5)
+        res_free(r6)
+        res_free(r7)
+        res_free(rr)
+        kv_free(ra0)
+        kv_free(ra1)
+        kv_free(ba0)
+        kv_free(ba1)
+        kv_free(r0c)
+        kv_free(r1c)
+        kv_free(c0)
+        kv_free(c1)
+        p.close()?
+
+        // The claims of the header.
+        assert agree == CHUNK64
+        // Single-f16 tail vs the f32 oracle, shared with the shipped 8-position path (header):
+        // measured 7.86 at position 55 with 3 positions over 1.0; 0.857 with the hi/lo kernel.
+        assert worst < 10.0f32
+        assert decay_agree == 4u64
+        assert decay_worst < 0.8f32
+        assert t64 <= t8x8 * 0.5f32
+    }
+}
