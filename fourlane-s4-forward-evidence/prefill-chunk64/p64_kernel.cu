@@ -385,6 +385,14 @@ extern "C" __global__ __launch_bounds__(P64_THREADS, 1) void gemm_nvfp4_p64(
     }
     __syncthreads();
     if (p64_last) {
+      // The last slice's own d holds its partial (also written above), so the
+      // slice-ordered sum starts from zero -- basalt clears acc here too
+      // (window_gemm.cuh:511).  Adding onto the live d would double count the
+      // last slice.
+      #pragma unroll
+      for (int t = 0; t < P64_NT; ++t) {
+        d[t][0] = 0.0f; d[t][1] = 0.0f; d[t][2] = 0.0f; d[t][3] = 0.0f;
+      }
       for (int k = 0; k < ks; ++k) {
         const float * bk = partial + ptile + (long long) k * tokens * rows;
         #pragma unroll

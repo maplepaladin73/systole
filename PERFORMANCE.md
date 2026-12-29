@@ -5746,3 +5746,29 @@ Credits: basalt `src/kernels/cuda/window_gemm.cuh:194-217,473-540` (MIT) and lla
 `ggml/src/ggml-cuda/conv3d.cu:237-260,343-356` (MIT); our own `gemm_nvfp4_w4a16` split-K
 (8.80, `bi_w4_pick_ks`).  Evidence:
 `fourlane-s4-forward-evidence/prefill-chunk64/{probe_p64_splitk.py,probe_p64_splitk.log,README-p64-splitk.md}`.
+
+### 9.8a P3b split-K: the last-slice epilogue double counted its own partial (CPU-only; port 8011 serving)
+
+**Defect found by CPU review before the GPU window.** In the `ks > 1` epilogue, the last slice
+summed slices `0..ks-1` **onto its live accumulator `d`** — but `d` already holds that slice's
+own partial (it is written to `partial[slice]` in the loop just above). The last slice's
+contribution was therefore counted twice: every split call (`ks > 1`, i.e. qgkv, attn output,
+ffn down under the auto pick) would have returned `sum(slices) + slice_last`, a large error the
+gate's parity arms would have caught only after spending a GPU window. The decode split-K
+(8.80) does not have this: its epilogue clears `acc0..acc3` before the slice loop.
+
+**Fix.** Clear `d[t][0..3]` before the last-slice sum, matching basalt's protocol
+(`src/kernels/cuda/window_gemm.cuh:511`, MIT), then add slices `0..ks-1` in order with
+`__ldcg`. `probe_splitk_epilogue.py` (output `probe_splitk_epilogue.log`) models the two
+variants: the buggy one is 0.32-0.65 relative error for ks 2..10.
+
+**Gate hardened.** The parity arm now also runs `ks = 0` (the launcher's auto pick: 10 on the
+48 x 6656 gate rectangle, previously only the comment claimed 3) alongside the forced 3/2/5/8
+sweep; the header's "6 tiles x 3 slices" corrected to the 1-tile geometry.
+
+CPU gates green after the change: NVRTC sm_120 0 errors (kernel and full shim TU), ptxas 98
+regs / 0 spills, gcc `-fsyntax-only` shim rc 0, `gen_p64.py --apply` idempotent, `blood check`,
+`blood build blood_inference.main --release` (`LIBRARY_PATH=/tmp`), `zz_s17_p64_splitk.blood
+--list`, CPU suites `glimmer_http` 9/9, `glimmer_sample` 4/4, `pack_engine` 1/1,
+`zz_s7b_tokens` 4/4, `blood lint` clean (pre-existing warnings only). GPU gate still pending:
+same command as 9.8, now with the `ks = 0` arm.
