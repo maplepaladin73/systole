@@ -1,0 +1,8 @@
+zz_s7d_fair schedule shape, chunk-64 wire (CHUNK64=64, PREFILL_K=8, PREFILL_DUTY=4)
+measured 200-pos window 19:19: before 24 steps/5 ch/1 dc; rate 24/4/0; after 26/11/3 ming 4 mean 1.618 cheap steps
+FAIR_LONG=  200: before 24 st  5 ch dc= 1 ming=0 mean=1.00 | rate dc= 0 ming=0 mean=1.00 | after dc= 3 ming=4 mean=1.57 worst=3.10 pstep 9->25 | all asserts: False FAILED: dc_before_gt_2x_after,before_ming_is_1,rate_ming_ge_duty,after_mean_gain_1_5,rate_mean_gain_1_5,after_worst_ok
+FAIR_LONG=  512: before 24 st 13 ch dc= 1 ming=0 mean=1.00 | rate dc= 1 ming=0 mean=1.19 | after dc= 3 ming=4 mean=1.57 worst=3.10 pstep 17->25 | all asserts: False FAILED: dc_before_gt_2x_after,before_ming_is_1,rate_ming_ge_duty,after_mean_gain_1_5,rate_mean_gain_1_5,after_worst_ok
+FAIR_LONG= 1024: before 26 st 20 ch dc= 8 ming=1 mean=2.34 | rate dc= 3 ming=4 mean=1.57 | after dc= 3 ming=4 mean=1.57 worst=3.10 pstep 25->33 | all asserts: False FAILED: after_mean_gain_1_5,rate_mean_gain_1_5
+FAIR_LONG= 1280: before 26 st 24 ch dc=12 ming=1 mean=3.10 | rate dc= 3 ming=4 mean=1.57 | after dc= 3 ming=4 mean=1.57 worst=3.10 pstep 25->41 | all asserts: True
+FAIR_LONG= 1536: before 34 st 27 ch dc=12 ming=1 mean=3.10 | rate dc= 3 ming=4 mean=1.57 | after dc= 3 ming=4 mean=1.57 worst=3.10 pstep 33->41 | all asserts: True
+FAIR_LONG= 2048: before 42 st 34 ch dc=12 ming=1 mean=3.10 | rate dc= 3 ming=4 mean=1.57 | after dc= 3 ming=4 mean=1.57 worst=3.10 pstep 41->49 | all asserts: True
