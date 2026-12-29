@@ -15,6 +15,10 @@
 /// Rate: median of 3 h48 calls vs 3 h32 calls at that geometry. R=6 reads 22/32 = 0.6875x
 /// H32's KV volume; at H32's measured 1.38 TB/s that is ~1069 us vs 1554.5 us a call
 /// (ratio 0.6875) -> bound 0.8x.
+/// A second rate arm repeats parity + timing at groups = 255, the post-P2 serving wave
+/// (`kv_wave_groups()` 170 -> 255 after `kv_attn_partial` 53 -> 40 regs): the H32/H48 wave
+/// counts change (H32 8,160 blocks = 16.0 waves of 510; H48 5,610 = 16.5 waves of 340), so
+/// the ratio is measured there too, same 0.8x bound.
 namespace glimmer
 
 test "s14 the 64-cell attention kernel (H48, R=6): parity + rate vs H32" {
@@ -33,7 +37,10 @@ test "s14 the 64-cell attention kernel (H48, R=6): parity + rate vs H32" {
         // 64 distinct queries contiguous [64][32][128] f32
         let q64 = cuda.Gpu.alloc(64u64 * n * 4u64)?
         let out64 = cuda.Gpu.alloc(64u64 * n * 4u64)?
-        let part64 = cuda.Gpu.alloc(64u64 * 32u64 * 170u64 * 130u64 * 4u64)?
+        // `part64` is sized for the widest group count this gate measures: 170 (the pre-P2
+        // wave) and 255 (the post-P2 serving wave: `kv_attn_partial` 53 -> 40 regs moves
+        // `kv_wave_groups()` 170 -> 255, so the served cache allocates 255 global groups).
+        let part64 = cuda.Gpu.alloc(64u64 * 32u64 * 255u64 * 130u64 * 4u64)?
         let q64v = blood_inference.zeros(64u64 * n)
         for j in 0..64u64 {
             let qp = blood_inference.pattern(n, 11u64 + j * 29u64)
@@ -136,6 +143,49 @@ test "s14 the 64-cell attention kernel (H48, R=6): parity + rate vs H32" {
         let t32 = (std.sys.Clock.now() - t1).to_f32() / 1.0e3f32 / 3.0f32
         std.sys.Stdio.write_out("  rate: h48 ${t64} us vs h32 ${t32} us (ratio ${t32 / t64})\n")?
         assert t64 <= t32 * 0.8f32
+
+        // The post-P2 serving operating point (PERFORMANCE.md 9.6a): `kv_wave_groups()` moves
+        // 170 -> 255, so the global layers allocate 255 groups.  The wave counts change
+        // (H32 32 x 255 = 8,160 blocks = 16.0 waves of 510; H48 22 x 255 = 5,610 = 16.5
+        // waves of 340 at 2 blocks/SM), so the H48/H32 ratio is re-measured here rather than
+        // assumed: the 170-group arm above priced the geometry, this one prices the wave.
+        // Same parity expectation (the answer is arithmetic, not schedule).
+        cuda.Gpu.kv_attn_batch_h48(l.cells, l.scales, q64, out64, part64,
+            npos64 + 1u64, 64u64, l.cap, 255u64, false, none, none)?
+        cuda.Gpu.sync()?
+        let got255 = blood_inference.zeros(64u64 * n)
+        cuda.Gpu.download(out64, mut got255.view_of_mut())?
+        let most255: f32 = 0.0f32
+        for i in 0..64u64 * n {
+            let dd = (got255[i] - got[i]).abs()
+            if dd > most255 {
+                most255 = dd
+            }
+        }
+        std.sys.Stdio.write_out("  groups 255: H48 vs H48@170 worst |d| = ${most255}\n")?
+        assert most255 <= 0.05f32
+        cuda.Gpu.kv_attn_batch_h48(l.cells, l.scales, q64, out64, part64,
+            npos64 + 1u64, 64u64, l.cap, 255u64, false, none, none)?
+        cuda.Gpu.sync()?
+        let t2 = std.sys.Clock.now()
+        for _ in 0..3u64 {
+            cuda.Gpu.kv_attn_batch_h48(l.cells, l.scales, q64, out64, part64,
+                npos64 + 1u64, 64u64, l.cap, 255u64, false, none, none)?
+            cuda.Gpu.sync()?
+        }
+        let t48_255 = (std.sys.Clock.now() - t2).to_f32() / 1.0e3f32 / 3.0f32
+        cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q64, out32, part64,
+            npos64 + 1u64, 64u64, l.cap, 255u64, false, none, none)?
+        cuda.Gpu.sync()?
+        let t3 = std.sys.Clock.now()
+        for _ in 0..3u64 {
+            cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q64, out32, part64,
+                npos64 + 1u64, 64u64, l.cap, 255u64, false, none, none)?
+            cuda.Gpu.sync()?
+        }
+        let t32_255 = (std.sys.Clock.now() - t3).to_f32() / 1.0e3f32 / 3.0f32
+        std.sys.Stdio.write_out("  groups 255 rate: h48 ${t48_255} us vs h32 ${t32_255} us (ratio ${t32_255 / t48_255})\n")?
+        assert t48_255 <= t32_255 * 0.8f32
 
         for j in 0..8u64 {
             cuda.Gpu.release(qs[j])?
