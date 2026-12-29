@@ -69,6 +69,7 @@ scale, exact in f16 (the product has at most 4 significant bits).
 | `zz_p2d_groups` deep-context H32 group sweep + wrapper gate (9.6b) | p2d_a: 48/64/80/96/112/128/160/170/255 groups, int8 1.760/**1.726**/1.748/1.770/1.776/1.778/1.832/1.819/1.963 ms, fp4 1.840/1.782/**1.778**/1.783/1.808/1.810/1.895/1.934/2.127 ms, parity all <= 6.1e-4; p2d_b: wrapper bit-identical to raw 64 (0.0), 7.0e-4 vs raw 255, wrapper/170 = 0.967 int8 / 0.982 fp4; regressions (s7v2 3/3, p2b 0.0242, p2c unchanged, p2e 1.29e-8, s7o 44.05 ms, prefix 0.0) PASS (`zz_p2d_groups.log`, `wave_cap_regressions.log`) |
 | candidate server on 8011, real pack | prints `kv bytes: full 4094558208, core only 1259864064`; GPU 24,679 MiB vs seat 28,665 MiB (-3,986 MiB); prefill 64+1 99.3/98.6 ms vs seat 99.5/99.0; prefill 200+1 457.5 vs 455.4 ms; decode 8+16 428.0 vs 426.4 ms, step 22.36 vs 22.07 ms — parity within ~1 % (`candidate_smoke.log`, `seat_baseline.log`) |
 | `zz_p2q_kv_fp4` int8 vs fp4 caches, quality | prefill chunk 1: worst 8.14, mean 0.34, argmax 60/64 (spread 19.2); chunk 2: worst 8.06, mean 0.46, argmax 64/64; 8 teacher-forced decode steps: worst 2.36, argmax 8/8 (`zz_p2q_kv_fp4.log`) |
+| seat live smoke after promotion (2026-12-29 07:05, `main-v0.1.0+9.6` = merge `8221924`) | kv bytes 4094558208 + 1259864064; GPU 25,909-25,991 MiB; prefill64+1 100.2-102.3 ms, prefill200+1 463.0 ms, decode 427.2 ms (within ~1.7 % of the int8 seat; first token identical, decode matches 2 tokens then diverges) (`seat_live_smoke.log`) |
 
 ## What it buys and what it costs
 
