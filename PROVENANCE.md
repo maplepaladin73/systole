@@ -100,3 +100,8 @@ and nothing but the fact is carried across.
 - **9.4 zz_s7d_fair chunk-64 recalibration** — no external technique added: the long-prompt
   length and the CPU schedule model are ours (model of our own `batch_step_duty`); the duty-cycle
   idea and its credit are §8.16's.
+- **P3 chunk-widening study (9.9)** — no code or external technique added this iteration: the
+  attention read-volume arithmetic is ours and the query-tile geometry it prices is basalt's
+  `gqa_prompt_f16.cuh:24` (`PROWS=96`) / `gqa_prompt_i8.cuh:43-56` (MIT), credited in
+  PERFORMANCE.md 9.9 alongside 8.87's v4 entry; the 256-token weight block is
+  `fp4_dense.cu:37-47` (Apache-2.0, the W4A4 path §8.38 measured numerically dead).
