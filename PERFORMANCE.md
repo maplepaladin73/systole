@@ -5636,3 +5636,53 @@ the one-warp-per-row shuffle-only norm shape and the row-guard warning; llama.cp
 `ggml/src/ggml-cuda/norm.cu` (MIT) for `float4` vectorized norm loads; FlashInfer `csrc/norm.cu`
 `norm_wo_cross` (Apache-2.0) for the one-block-per-row baseline; our own 8-position twins for the
 arithmetic.
+
+### 9.7a The U32 elementwise twins at the chunk-64 shape: shim link fix + the first measured arm is RATE RED (port 8011 occupied: prep CPU-only)
+
+**Link fix (the blocker).** `zz_s16_elem_u32.blood` was refused at link on the shared library
+with `undefined reference to bi_res_norm_u32` (and the four other `bi_*_u32` launchers) even
+though `blood build blood_inference.main --release` was green. Cause: the five forward
+declarations in `vendor/cuda/shim.c` (the U32 launcher block) were `static int32_t
+bi_*_u32(...)` while the definitions below are plain `int32_t`. GCC lets the earlier `static`
+govern and emits the definitions with internal linkage: `nm` on the shim object shows the
+`g_kernel_*_u32` globals but no `T bi_*_u32` text symbols. The engine link does not notice
+because nothing on the engine path calls them (they are behind `BLOOD_ELEM_U32`). Dropping
+`static` from the five declarations exports the five launchers (`nm`: `T bi_res_norm_u32` …);
+the gate links and runs.
+
+**First measured arm (64 x 6656 `res_norm`, the largest elementwise call of a layer call).**
+
+```
+s16 res_norm: worst 3.5762787e-7 (bound 2e-6)                  parity PASS
+s16 res_norm rate: *64 7.975 us, u32 14.327 us, ratio 0.557x   rate   FAIL (gate <= 0.5x)
+```
+
+u32 is **1.80x slower** than the shipped `res_norm64`. (Taken with the seat serving -> the
+absolute times are contended; the gap is the geometry, below.) The gate asserts at the first
+rate arm, so the other four twins did not run.
+
+**Why (CPU probe `elem-u32-rate/probe_u32_geometry.py`).** The warp-per-row twin removes the 2
+barriers and the `red[]` tree, but collapses the launch to 4 rows a block:
+
+| kernel | blocks | warps | warps/SM | elem/thr |
+|---|---|---|---|---|
+| `res_norm64` shipped | 64 | 2048 | 12.05 | 6.5 |
+| `res_norm_u32` | 16 | 64 | 0.38 | 208 |
+
+16 blocks is 0.09 blocks/SM on 170 SMs — 32x fewer warps, 32x more elements a thread — while
+the shipped kernel already fills the card and its barriers are amortised over 6.5 elements a
+thread. The same collapse is larger on the other four twins (shipped 2048-4096 blocks /
+16k-33k warps -> 16 blocks / 64 warps, 256-512x fewer). The reference one-warp-per-row shape
+needs `rows >= 4 * 170 = 680` rows to fill the card; a chunk-64 layer call has 64 rows. The
+DRAM floor of the call is 1.90 us (3.4 MB / 1.79 TB/s) against 7.975 us shipped (23.9 % of the
+floor, sync-inclusive): the slice still has room, just not via this geometry.
+
+**Decision.** The U32 twins stay behind `BLOOD_ELEM_U32` (default OFF, shipped path untouched)
+and the switch must not be turned on for the chunk-64 slice: its own rate gate measured it as a
+geometry regression (0.557x, bound 0.5x). The link fix stays (it is what makes the gate
+runnable). Next lever for this slice from the same probe: stay block-per-row (64 blocks) and cut
+the per-row work — `float4` inside a 256-thread block-row norm with an 8-entry `red[]` and one
+barrier — a new design that needs its own probe and gate. The remaining four rate arms (and the
+full gate) need a free GPU window.
+
+Evidence: `fourlane-s4-forward-evidence/prefill-chunk64/elem-u32-rate/{probe_u32_geometry.py,probe_u32_geometry.log,README.md}`.
