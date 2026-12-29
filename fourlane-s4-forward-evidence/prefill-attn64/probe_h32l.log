@@ -1,0 +1,27 @@
+== occupancy (sm_120: 65,536 regs, 100 KB smem a SM) ==
+  H32 v5         128 thr x 168 regs x 3 blocks =  12 warps/SM  (regs cap 3, smem cap 3)
+  H48 v7         192 thr x 163 regs x 2 blocks =  12 warps/SM  (regs cap 2, smem cap 3)
+  H64 v6         256 thr x 196 regs x 1 blocks =   8 warps/SM  (regs cap 1, smem cap 3)
+  H32L (128,2)   128 thr x 255 regs x 2 blocks =   8 warps/SM  (regs cap 2, smem cap 3)
+
+== KV bytes a call (2 kv heads, 64 positions, span 262136) ==
+  R=4: 16 tiles x 2 kvh = 32 blocks, 2.147 GB = 1.0000x H32; floor  1199.7 us @ 1.79 TB/s; at 1.38 TB/s  1556.1 us
+  R=6: 11 tiles x 2 kvh = 22 blocks, 1.476 GB = 0.6875x H32; floor   824.8 us @ 1.79 TB/s; at 1.38 TB/s  1069.8 us
+  R=8:  8 tiles x 2 kvh = 16 blocks, 1.074 GB = 0.5000x H32; floor   599.8 us @ 1.79 TB/s; at 1.38 TB/s   778.1 us
+
+== predicted time vs H32 (from the 9.11 H64 measurement) ==
+  H32L (R=8, 8 warps/SM, 0.5x volume):  0.760x H32  (= 0.5 volume x 1.52 occupancy penalty)
+  H48  (R=6, 12 warps/SM, 0.6875x):     0.6875x H32
+  H64  (R=8, 8 warps/SM, 0.5x):         0.760x H32 (measured)
+
+== chunk-64 attention (17 calls) ==
+  H32 v5   1554.5 us/call  x17 = 26.43 ms  (chunk-64 75.7 ->  75.7 ms,    845 tok/s)
+  H48      1068.7 us/call  x17 = 18.17 ms  (chunk-64 75.7 ->  67.5 ms,    949 tok/s)
+  H32L     1181.4 us/call  x17 = 20.08 ms  (chunk-64 75.7 ->  69.4 ms,    922 tok/s)
+  H64      1181.4 us/call  x17 = 20.08 ms  (chunk-64 75.7 ->  69.4 ms,    922 tok/s)
+
+CONCLUSION: the per-warp 2-position loop does NOT fit the register file.
+  two positions' state is qh[2][8][4]=64 u32 + dreg[2][64]=128 f32 = 192 regs before
+  addressing/softmax/misc; ptxas at (128,2) -> 255 regs -> 2 blocks/SM = 8 warps/SM,
+  the same occupancy class as H64.  168-reg bound spills 700 B (271 LDL/STL).
+  H48 (192 thr, 2 blocks/SM = 12 warps/SM, 0.6875x volume) is the query-tile port.

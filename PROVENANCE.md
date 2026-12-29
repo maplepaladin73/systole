@@ -100,3 +100,12 @@ and nothing but the fact is carried across.
 - **9.4 zz_s7d_fair chunk-64 recalibration** — no external technique added: the long-prompt
   length and the CPU schedule model are ours (model of our own `batch_step_duty`); the duty-cycle
   idea and its credit are §8.16's.
+- **9.6 H32L negative probe** — no external technique added: the per-warp 2-position loop is a
+  design experiment on our own H32 v5 kernel body (arithmetic, staging and partial layout
+  unchanged from 8.89); basalt's register-resident prompt rows (`gqa_prompt_i8.cuh`,
+  `gqa_prompt_f16.cuh`, MIT) motivated the route but no code is taken.  The ptxas numbers and
+  the occupancy arithmetic (`probe_h32l.py`) are measured on this card's toolchain.
+- **9.6a `kv_wave_groups` 170 -> 255 measurement note** — no external technique: the wave
+  derivation is our own `bi_kv_wave_groups` (sms * occ / heads) and the span table our own
+  `kv_span_groups`; the note records the effect of PR #47's register reduction on the
+  attention working point.

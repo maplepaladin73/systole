@@ -1,0 +1,19 @@
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function 'kv_attn_partial_h32l' for 'sm_120'
+ptxas info    : Function properties for kv_attn_partial_h32l
+    448 bytes stack frame, 700 bytes spill stores, 792 bytes spill loads
+ptxas info    : Used 168 registers, used 1 barriers, 448 bytes cumulative stack size
+ptxas info    : Compile time = 88.729 ms
+total SASS: 2904  HMMA span: 1203
+    128 HMMA.16816.F32
+    246 LDS
+     16 LDS.64
+    232 FMUL
+     80 FADD
+     36 MUFU.EX2
+      0 FSETP.GEU.AND
+      0 PLOP3.LUT
+     44 FMNMX
+     16 PRMT
+     32 F2F.F16.F32
+  spills/LDL/STL: 271
