@@ -1,0 +1,51 @@
+window: mem before tests = 4236 MiB
+90c0736 perf/prefill-wide: allocate the wide chunk set per chunk in the lanes arm, not eagerly in LoopDev (the 262K four-lane gate has no headroom for a resident 2048-row set)
+ok: built blood_inference.main -> blood_inference
+=== s21 run 1
+glimmer.s21 wide-chunk prefill (512/2048): parity vs chunk-64, wrapped-ring arm, rate (depth 0, Direct) release
+  parity unwrapped 512 vs 8x64: worst 0.0, argmax 512/512 equal
+  parity wrapped 512 vs 8x64 (pos0 2048): worst 0.0, argmax equal true
+s21: rate arm start
+s21: rate rbig ok
+s21: rate k=0 wide done
+s21: rate k=0 loop done
+s21: rate k=1 wide done
+s21: rate k=1 loop done
+s21: rate k=2 wide done
+s21: rate k=2 loop done
+  rate 2048: wide median 863.20636 ms (2372.5498 tok/s), 32x64 median 1415.1656 ms (1447.1804 tok/s), ratio 1.6394292
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== s21 run 2
+glimmer.s21 wide-chunk prefill (512/2048): parity vs chunk-64, wrapped-ring arm, rate (depth 0, Direct) release
+  parity unwrapped 512 vs 8x64: worst 0.0, argmax 512/512 equal
+  parity wrapped 512 vs 8x64 (pos0 2048): worst 0.0, argmax equal true
+s21: rate arm start
+s21: rate rbig ok
+s21: rate k=0 wide done
+s21: rate k=0 loop done
+s21: rate k=1 wide done
+s21: rate k=1 loop done
+s21: rate k=2 wide done
+s21: rate k=2 loop done
+  rate 2048: wide median 862.7768 ms (2373.731 tok/s), 32x64 median 1417.2562 ms (1445.0457 tok/s), ratio 1.6426685
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s7v2_attn_parity
+ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0
+=== zz_s7v_attn_h32
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s7w_chunk64
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s20_prefill64_a4
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s19_w4a4
+  quantizer: worst reconstruction error 1.4375, violations 0 (bound 0.18*amax+1e-6)
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s6_prefill_parity
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+=== zz_s6_prefill_batch
+ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0
+=== zz_s5_262k
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
+Running as unit: systole-serve-8011.service; invocation ID: 62659549d32e41b7a8be06cc21a0746f
+=== restore 17:40:11
+{"ok":true,"engine":"blood","loop":"on","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":0.0}

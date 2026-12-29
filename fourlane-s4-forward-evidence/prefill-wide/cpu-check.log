@@ -1,0 +1,13 @@
+CPU-only checks for perf/prefill-wide (no GPU touched), on the serving host, branch 90c0736:
+
+extract_tu (C program that #includes prototype/vendor/cuda/shim.c and prints the 16 BI_*_SRC
+parts in the runtime bi_src_parts order) -> tu_wide.cu, 388114 bytes.
+
+nvrtcCompileProgram(sm_120a, --std=c++17) rc=0  (only pre-existing #1556-D name-linkage warnings)
+ptxas -arch=sm_120a -v rc=0:
+  kv_attn_partial_h32: 168 registers, 0 bytes spill stores, 0 bytes spill loads, 1536 bytes smem,
+  1 barrier — identical to the shipped 64-row kernel (the wide generalization adds no
+  register pressure). SASS: 64 HMMA (m16n8k16 f16), LDS 160 top op.
+gcc -fsyntax-only prototype/vendor/cuda/shim.c: rc 0
+blood check: ok
+blood build blood_inference.main --release (LIBRARY_PATH=/tmp): ok: built blood_inference.main -> blood_inference
