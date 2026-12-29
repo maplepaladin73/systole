@@ -42,8 +42,11 @@ took the under-filled decode shapes from 447-637 GB/s to ~1 TB/s):
 * `ks == 1` keeps the shipped epilogue byte-for-byte;
 * `ks > 1`: the slice's `P64_NT*4` f32 accumulators go to
   `partial[tile][slice][token][row]`, `__syncthreads()`, `__threadfence()`, a
-  shared-int `atomicAdd(tickets + tile, 1)`; the last slice sums slices
-  `0..ks-1` in order with `__ldcg`, writes `acc * ts`, and resets the ticket;
+  shared-int `atomicAdd(tickets + tile, 1)`; the last slice **clears its own
+  `d[t][*]` first** (it still holds its own partial, which it just wrote — adding
+  onto it would double count the last slice; basalt clears `acc` the same way at
+  `window_gemm.cuh:511`), then sums slices `0..ks-1` in order with `__ldcg`,
+  writes `acc * ts`, and resets the ticket;
 * the launcher owns the persistent partial + ticket workspace, zeroes the
   tickets with one stream `cudaMemsetAsync` (capture-safe), and picks ks to
   minimise `ceil(blocks*ks/170) * ceil(nchunk/ks)` over `{1,2,3,4,5,6,8,10}`
@@ -76,9 +79,13 @@ Partial traffic the split adds (L2-resident, ~96 MB L2): qgkv ks=5 11.1 MB
   extra = 0 — the 8.80b rule), and `bi_gemm_nvfp4_p64(..., int64_t want)`.
 * `cuda.blood` / `sys.blood`: `gemm_nvfp4_p64_ks(..., ks)` + the ks argument on
   `Sys.bi_gemm_nvfp4_p64`; the engine's `gemm_nvfp4_p64` passes 0.
-* `prototype/zz_s17_p64_splitk.blood`: parity (ks 3/2/5/8 vs ks = 1, worst |d|
-  <= 0.05, argmax agree) + rate (the three under-filled shapes auto <= 0.75x
-  ks = 1; ffn gate auto <= 1.1x ks = 1).
+* `prototype/zz_s17_p64_splitk.blood`: parity (ks 3/2/5/8 and the auto pick
+  ks = 0 against ks = 1, worst |d| <= 0.05, argmax agree) + rate (the three
+  under-filled shapes auto <= 0.75x ks = 1; ffn gate auto <= 1.1x ks = 1).
+* fix: the last-slice epilogue clears `d[t][*]` before summing (it still held
+  its own partial, which it just wrote — adding onto it double counted that
+  slice); `probe_splitk_epilogue.py` models both variants (0.32-0.65 rel err
+  for ks 2..10 in the buggy one).
 
 CPU gates: NVRTC sm_120 0 errors (kernel and full shim TU), ptxas 98 regs / 0
 spills, gcc `-fsyntax-only` shim rc 0, `gen_p64.py --apply` idempotent, `blood
