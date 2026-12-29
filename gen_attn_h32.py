@@ -269,20 +269,34 @@ def splice_shim(text):
                 last = j
             text = text[:ls] + fresh + text[last:]
             print("updated", name, "literal")
-    # 2. source part list
-    if "BI_ATTN_H32_SRC, 0};" not in text and "BI_ATTN_H32_SRC, BI_CHUNK64_SRC, 0};" not in text:
+    # 2. source part list (check the initializer itself so the splice is idempotent
+    #    whatever main's list form is; the old whole-file check matched the literal
+    #    definitions instead and skipped / crashed on later runs)
+    src_i = text.index("const char * const bi_src_parts[]")
+    src_j = text.index("};", src_i)
+    src_list = text[src_i:src_j]
+    if "BI_ATTN_H32_SRC" not in src_list:
         old = "BI_P64_SRC, 0};"
         assert old in text
         text = text.replace(old, "BI_P64_SRC, BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, 0};", 1)
         print("added the two sources to bi_src_parts")
-    if "BI_ATTN_H64_SRC" not in text[text.index("bi_src_parts"):text.index("bi_src_parts") + 2000] if "bi_src_parts" in text else False:
-        pass
-    # H64 source part appended next to BI_ATTN_H32_SRC
-    if ("BI_ATTN_H64_SRC, 0};" not in text):
-        old2 = "BI_ATTN_H32_SRC, 0};"
-        if old2 in text:
-            text = text.replace(old2, "BI_ATTN_H32_SRC, BI_ATTN_H64_SRC, 0};", 1)
-            print("added BI_ATTN_H64_SRC to bi_src_parts")
+        src_i = text.index("const char * const bi_src_parts[]")
+        src_j = text.index("};", src_i)
+        src_list = text[src_i:src_j]
+    # H64 source part appended next to BI_ATTN_H32_SRC, in whichever list form the
+    # anchor uses (main's list is `BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, BI_CHUNK64_SRC, 0};`,
+    # not the bare `BI_ATTN_H32_SRC, 0};` the earlier splice looked for).  Check the
+    # bi_src_parts initializer itself, not the whole file (the literal is defined
+    # elsewhere, so a whole-file substring check would always say "present").
+    src_i = text.index("const char * const bi_src_parts[]")
+    src_j = text.index("};", src_i)
+    src_list = text[src_i:src_j]
+    if "BI_ATTN_H64_SRC" not in src_list:
+        assert "BI_ATTN_H32_SRC," in src_list, "bi_src_parts lacks BI_ATTN_H32_SRC"
+        new_list = src_list.replace("BI_ATTN_H32_SRC,",
+                                    "BI_ATTN_H32_SRC, BI_ATTN_H64_SRC,", 1)
+        text = text[:src_i] + new_list + text[src_j:]
+        print("added BI_ATTN_H64_SRC to bi_src_parts")
     # 3. globals
     anchor = "static void * g_kernel_kv_partial_m = 0;\n"
     if "g_kernel_kv_partial_h32 = 0;" not in text:

@@ -112,3 +112,6 @@ and nothing but the fact is carried across.
   re-mapped to 8 positions a block (256 threads), with the dequant and loader re-split over the
   wider block; no reference source was transcribed. The H32 v5 arithmetic (single-f16 Q/P,
   rescale skip, padded k16/v16t, cp.async raw tile) is this repository's own 8.87-8.89 work.
+- **P3a follow-up (9.11)** — no external technique added: the module-load bug (`BI_ATTN_H64_SRC`
+  missing from `bi_src_parts[]`), its generator fix and `check_kernel_parts.py` are ours; the H64
+  gate measurement is the same basalt-credited R=8 geometry of 9.10.
