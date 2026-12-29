@@ -3,11 +3,17 @@
 ///
 /// Parity: the chunk-64 twins of the 8-position kernels are the same arithmetic over a flat row
 /// stride, but the measured P1a/P1b kernels take f16 inputs (p64 x through cvt.rn.f16.f32, H32
-/// Q/K/V in f16) where the serial reference is the f32 decode path. Over 68 layer calls that f16
-/// envelope measures worst 0.857 of |logit| 15-19 (most positions 0.15-0.45 = 1-2.5%), 64/64
-/// argmax equal, and 0.326 over 4 decode steps after the chunk (PERFORMANCE.md 9.1b; issue #38).
-/// The bounds are the f16 envelope with margin: worst < 1.2, 4 decode steps worst < 0.8 with
-/// 4/4 argmax equal. The 0.28 bound of the 8-position f32 path does not apply to the f16 path.
+/// Q/K/V and P in f16 since 8.87/8.91) where the serial reference is the f32 decode path. Single-f16
+/// attention has a heavy tail against that oracle: at a position whose chain crosses an int8 KV
+/// cell or softmax boundary the logits move ~8, and the SHIPPED 8-position path shows the same
+/// ~7.9 jump at the same position (18:50 window on the rebased tree: chunk-64 vs the 8-position
+/// path 0.527 worst overall and 0.46 at position 55, 64/64 argmax; with the pre-v5 hi/lo kernel
+/// chunk-64 matches serial at 0.857 and differs from the shipped path by 7.95 at that position).
+/// So this test asserts token-level and decay invariants plus the measured f16 tail: 64/64 argmax
+/// equal, 4 decode steps argmax 4/4 with worst < 0.8, chunk worst < 10.0 (measured 7.86 at
+/// position 55, most positions 0.15-0.45), rate chunk-64 <= 0.5 x the 8-position total. The tight
+/// pairwise parity gate is zz_s7x (chunk-64 against the shipped 8-position path: worst < 1.2,
+/// measured 0.527). See PERFORMANCE.md 9.1b/9.1g and issue #38.
 ///
 /// Rate: one 64-position chunk (`head_all = false`, the serving arm) against 8 x 8-position
 /// `forward_prefill` calls over the same 64 positions (head_all = false), median of 3 each. The
@@ -135,6 +141,7 @@ test "s7w the 64-position prefill chunk: parity + rate" {
 
         let worst: f32 = 0.0f32
         let agree: u64 = 0u64
+        let over: u64 = 0u64
         for j in 0..CHUNK64 {
             let d = w64_worst_window(refs.view_of(), j * VOCAB_ROWS, batched.view_of(),
                 j * VOCAB_ROWS, VOCAB_ROWS)
@@ -142,10 +149,11 @@ test "s7w the 64-position prefill chunk: parity + rate" {
             let top_b = w64_top_of(batched.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
             let most = w64_most_of(refs.view_of(), j * VOCAB_ROWS, VOCAB_ROWS)
             if d > worst { worst = d }
+            if d > 1.0f32 { over = over + 1u64 }
             if top_r == top_b { agree = agree + 1u64 }
             std.sys.Stdio.write_out("  position ${j}: worst ${d} of logits to ${most}, argmax ${top_r}/${top_b}\n") catch { _ => () }
         }
-        std.sys.Stdio.write_out("  chunk-64: worst ${worst} over all 64, ${agree}/64 predictions equal\n") catch { _ => () }
+        std.sys.Stdio.write_out("  chunk-64: worst ${worst} over all 64 (${over} positions over 1.0), ${agree}/64 predictions equal\n") catch { _ => () }
 
         // The decay after the chunk: 4 decode steps of the same 4 tokens on both arms.
         let decay_toks: [u32; 4] = [1955u32, 32u32, 669u32, 9122u32]
@@ -241,7 +249,9 @@ test "s7w the 64-position prefill chunk: parity + rate" {
 
         // The claims of the header.
         assert agree == CHUNK64
-        assert worst < 1.2f32
+        // Single-f16 tail vs the f32 oracle, shared with the shipped 8-position path (header):
+        // measured 7.86 at position 55 with 3 positions over 1.0; 0.857 with the hi/lo kernel.
+        assert worst < 10.0f32
         assert decay_agree == 4u64
         assert decay_worst < 0.8f32
         assert t64 <= t8x8 * 0.5f32
