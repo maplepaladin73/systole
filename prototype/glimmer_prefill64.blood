@@ -501,7 +501,7 @@ pub fn forward_prefill64(
         cuda.Gpu.copy_flat64(r.m, 0u64, r.resid, (rows - 1u64) * EMBED, EMBED)?
         cuda.Gpu.res_norm64(r.m, r.m, onorm, 0u64, EMBED, 1u64, RMS_EPS)?
         dev_matvec_into64(dev, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT),
-            r.m, r.logit, 1u64)?
+            r.m, r.logit, 1u64, a4, r.a4_codes, r.a4_scales, r.a4_gs)?
         cuda.Gpu.res_softcap(r.logit, r.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
         cuda.Gpu.download_at(mut out.view_of_mut(), (rows - 1u64) * VOCAB_ROWS, r.logit, 0u64,
             VOCAB_ROWS)?
