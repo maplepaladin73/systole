@@ -1,0 +1,1423 @@
+/// The Muse Glimmer chat template and the parser for what the model writes under it.
+///
+/// The model is trained on the Harmony-like framing carried in the pack's
+/// `tokenizer/chat_template.jinja`: a BOS id, then `<|start|>role<|message|>...<|eot|>` messages,
+/// with assistant replies addressed `to=self` (reasoning), `to=commentary` (an update before a
+/// tool call), `to=user` (the final answer), or `to=<tool>` (one tool call). This file renders that
+/// framing to token ids, and reads the same framing back out of a generated token sequence.
+namespace glimmer
+
+// ---------------------------------------------------------------------------
+// The renderer's request shapes
+// ---------------------------------------------------------------------------
+
+pub enum ChatRender4 {
+    /// No `messages` key: not a chat request.
+    Absent,
+    /// `messages` is not an array of objects.
+    NotArray,
+    /// A message or tool definition is not readable.
+    BadValue,
+    /// The messages are readable but this server has no tokenizer.
+    NeedsTokenizer,
+    /// The rendered prompt, with the control ids in place.
+    Got { tokens: Vec<u32> }
+}
+
+priv struct ChatPart {
+    /// 0 = text, 1 = image placeholder, 2 = video placeholder.
+    kind: u8,
+    text: str,
+}
+
+priv struct ChatCall {
+    id: str,
+    name: str,
+    /// The arguments as a JSON object string, or `{}` when the request had none.
+    args: str,
+}
+
+priv struct ChatMsg {
+    role: str,
+    parts: Vec<ChatPart>,
+    has_content: bool,
+    reasoning: str,
+    tool_calls: Vec<ChatCall>,
+    name: str,
+    tool_call_id: str,
+    recipient: str,
+    end_turn: Option<bool>,
+}
+
+priv struct ChatTool {
+    /// The visible function name (`ns.fn` for a namespace member).
+    name: str,
+    description: str,
+    params: str,
+    defer: bool,
+    /// False for a plain function tool, true for a member of a namespace.
+    namespaced: bool,
+    ns_name: str,
+    ns_description: str,
+}
+
+priv struct ChatTools {
+    defs: Vec<ChatTool>,
+    /// One entry per namespace, in request order, for the metadata block.
+    ns_meta: Vec<str>,
+    has_plain: bool,
+    first_plain: str,
+}
+
+fn chat_empty_msg(role: str) -> ChatMsg {
+    ChatMsg {
+        role: role.clone(),
+        parts: Vec.with_capacity(0u64),
+        has_content: false,
+        reasoning: "",
+        tool_calls: Vec.with_capacity(0u64),
+        name: "",
+        tool_call_id: "",
+        recipient: "",
+        end_turn: Option.None,
+    }
+}
+
+fn chat_empty_tools() -> ChatTools {
+    ChatTools {
+        defs: Vec.with_capacity(0u64),
+        ns_meta: Vec.with_capacity(0u64),
+        has_plain: false,
+        first_plain: "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small text helpers (the renderer must escape caller text, as the template does)
+// ---------------------------------------------------------------------------
+
+fn find_bytes4(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len() == 0u64 || hay.len() < needle.len() { return Option.None }
+    let i = from
+    while i + needle.len() <= hay.len() {
+        let same = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                same = false
+                break
+            }
+        }
+        if same { return Option.Some(i) }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+/// The template's `esc`: break control markers so caller text cannot be tokenized as structure.
+fn chat_esc4(text: str) -> str {
+    let s = text.replace("<|", "< |")
+    s = s.replace("<image>", "< image>")
+    s = s.replace("<video>", "< video>")
+    s
+}
+
+fn chat_esc_header4(text: str) -> str {
+    let s = chat_esc4(text)
+    s = s.replace("\r", " ")
+    s = s.replace("\n", " ")
+    s
+}
+
+fn chat_esc_attr4(text: str) -> str {
+    let s = chat_esc_header4(text)
+    s = s.replace("&", "&amp;")
+    s = s.replace("\"", "&quot;")
+    s = s.replace("'", "&#39;")
+    s = s.replace("<", "&lt;")
+    s = s.replace(">", "&gt;")
+    s
+}
+
+fn chat_json_quote4(text: str) -> str {
+    "\"${json_escape4(text)}\""
+}
+
+fn push_text4(mut out: Vec<u32>, t: Tok, text: str) {
+    let ids = t.encode(text)
+    for i in 0..ids.len() { out.push(ids[i]) }
+}
+
+fn push_start4(mut out: Vec<u32>, t: Tok, role: str) {
+    out.push(ID_START)
+    push_text4(mut out, t, role)
+    out.push(ID_MESSAGE)
+}
+
+fn push_content4(mut out: Vec<u32>, t: Tok, parts: [ChatPart]) {
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.kind == 1u8 {
+            out.push(ID_PATCH)
+        } else if p.kind == 2u8 {
+            out.push(ID_VIDEO)
+        } else if p.kind == 0u8 {
+            push_text4(mut out, t, chat_esc4(p.text))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON field helpers (all depth-aware through value_at4 / object_end4)
+// ---------------------------------------------------------------------------
+
+/// The text of a JSON string at `at`, or None when the value is not a string.
+fn str_at4(body: [u8], at: u64) -> Option<str> {
+    if at >= body.len() || body[at] != 34u8 { return Option.None }
+    let .Some(span) = string_span4(body, at) else { return Option.None }
+    let (start, stop) = span
+    let raw: Vec<u8> = Vec.with_capacity(stop - start)
+    if !unescape4(body, start, stop, mut raw) { return Option.None }
+    let out: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(raw.view_of())?)
+    } catch { _ => Option.None }
+    out
+}
+
+/// The string value of `key` in `obj`; `Some("")` when the key is absent, `None` when its value is
+/// not a string (a malformed message the caller may refuse).
+fn str_field4(obj: [u8], key: str) -> Option<str> {
+    let k = text_bytes(key)
+    let .Some(at) = value_at4(obj, k.view_of()) else { return Option.Some("") }
+    str_at4(obj, at)
+}
+
+fn bool_opt4(obj: [u8], key: str) -> Option<bool> {
+    let k = text_bytes(key)
+    let .Some(at) = value_at4(obj, k.view_of()) else { return Option.None }
+    if at >= obj.len() { return Option.None }
+    if obj[at] == 116u8 { return Option.Some(true) }
+    if obj[at] == 102u8 { return Option.Some(false) }
+    Option.None
+}
+
+/// The offset just past the JSON value starting at `at`.
+fn value_end4(body: [u8], at: u64) -> Option<u64> {
+    if at >= body.len() { return Option.None }
+    let c = body[at]
+    if c == 34u8 {
+        let .Some(span) = string_span4(body, at) else { return Option.None }
+        let (_, stop) = span
+        return Option.Some(stop + 1u64)
+    }
+    if c == 123u8 {
+        let .Some(close) = object_end4(body, at) else { return Option.None }
+        return Option.Some(close + 1u64)
+    }
+    if c == 91u8 {
+        let depth = 0u64
+        let i = at
+        while i < body.len() {
+            let b = body[i]
+            if b == 34u8 {
+                let .Some(span) = string_span4(body, i) else { return Option.None }
+                let (_, close) = span
+                i = close + 1u64
+            } else {
+                if b == 123u8 || b == 91u8 {
+                    depth = depth + 1u64
+                } else if b == 125u8 || b == 93u8 {
+                    depth = depth - 1u64
+                    if depth == 0u64 { return Option.Some(i + 1u64) }
+                }
+                i = i + 1u64
+            }
+        }
+        return Option.None
+    }
+    let i = at
+    while i < body.len() {
+        let b = body[i]
+        if b == 44u8 || b == 93u8 || b == 125u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            return Option.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option.Some(i)
+}
+
+/// The raw text of a JSON value at `at`, trimmed of surrounding whitespace.
+fn raw_value4(body: [u8], at: u64) -> Option<str> {
+    let .Some(end) = value_end4(body, at) else { return Option.None }
+    let s = at
+    while s < end && (body[s] == 32u8 || body[s] == 9u8 || body[s] == 10u8 || body[s] == 13u8) { s = s + 1u64 }
+    let e = end
+    while e > s && (body[e - 1u64] == 32u8 || body[e - 1u64] == 9u8 || body[e - 1u64] == 10u8 || body[e - 1u64] == 13u8) { e = e - 1u64 }
+    let out: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(body[s..e])?)
+    } catch { _ => Option.None }
+    out
+}
+
+/// The text of `arguments`, whether the client sent it as a JSON object or as the usual JSON-encoded
+/// string. Always returns a JSON object string for the renderer's argument walk.
+fn arguments_text4(obj: [u8], at: u64) -> str {
+    if at >= obj.len() { return "{}" }
+    if obj[at] == 34u8 {
+        let .Some(s) = str_at4(obj, at) else { return "{}" }
+        let b = text_bytes(s)
+        let t = b.view_of()
+        let tt = s.trim()
+        let bt = text_bytes(tt)
+        if bt.len() > 0u64 && bt[0] == 123u8 && bt[bt.len() - 1u64] == 125u8 {
+            return tt
+        }
+        return "{}"
+    }
+    let .Some(s) = raw_value4(obj, at) else { return "{}" }
+    let bt = text_bytes(s)
+    if bt.len() > 0u64 && bt[0] == 123u8 { s } else { "{}" }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing the request's messages and tools
+// ---------------------------------------------------------------------------
+
+fn parse_content4(obj: [u8], mut msg: ChatMsg) -> bool {
+    let key = text_bytes("content")
+    let .Some(at) = value_at4(obj, key.view_of()) else { return true }
+    if at >= obj.len() { return false }
+    if obj[at] == 34u8 {
+        let .Some(text) = str_at4(obj, at) else { return false }
+        let p: Vec<ChatPart> = Vec.with_capacity(1u64)
+        p.push(ChatPart { kind: 0u8, text: text })
+        msg.parts = p
+        msg.has_content = true
+        return true
+    }
+    if obj[at] == 91u8 {
+        let i = skip_ws4(obj, at + 1u64)
+        let stop = false
+        while i < obj.len() && !stop {
+            if obj[i] == 93u8 {
+                stop = true
+            } else if obj[i] == 123u8 {
+                let .Some(close) = object_end4(obj, i) else { return false }
+                let part: [u8] = obj[i..close + 1u64]
+                let ty_key = text_bytes("type")
+                let ty = str_field4(part, "type") ?? ""
+                let text = str_field4(part, "text") ?? ""
+                if ty == "image" || ty == "input_image" || ty == "image_url" {
+                    msg.parts.push(ChatPart { kind: 1u8, text: "" })
+                    msg.has_content = true
+                } else if ty == "video" || ty == "input_video" || ty == "video_url" {
+                    msg.parts.push(ChatPart { kind: 2u8, text: "" })
+                    msg.has_content = true
+                } else if ty == "text" || ty == "input_text" || ty == "output_text" {
+                    msg.parts.push(ChatPart { kind: 0u8, text: text })
+                    msg.has_content = true
+                }
+                let after = skip_ws4(obj, close + 1u64)
+                if after >= obj.len() { return false }
+                if obj[after] == 44u8 {
+                    i = skip_ws4(obj, after + 1u64)
+                } else {
+                    i = after
+                }
+            } else {
+                // A non-object part is ignored, which is what the template's loop does.
+                let .Some(end) = value_end4(obj, i) else { return false }
+                let after = skip_ws4(obj, end)
+                if after >= obj.len() { return false }
+                if obj[after] == 44u8 { i = skip_ws4(obj, after + 1u64) } else { i = after }
+            }
+        }
+        return true
+    }
+    if obj[at] == 110u8 { return true } // null
+    false
+}
+
+fn parse_tool_calls4(obj: [u8], mut msg: ChatMsg) -> bool {
+    let key = text_bytes("tool_calls")
+    let .Some(at) = value_at4(obj, key.view_of()) else { return true }
+    if at >= obj.len() || obj[at] != 91u8 { return false }
+    let i = skip_ws4(obj, at + 1u64)
+    let stop = false
+    while i < obj.len() && !stop {
+        if obj[i] == 93u8 {
+            stop = true
+        } else if obj[i] == 123u8 {
+            let .Some(close) = object_end4(obj, i) else { return false }
+            let call: [u8] = obj[i..close + 1u64]
+            let id = str_field4(call, "id") ?? ""
+            let fk = text_bytes("function")
+            let .Some(f_at) = value_at4(call, fk.view_of()) else { return false }
+            let .Some(f_end) = value_end4(call, f_at) else { return false }
+            let fobj: [u8] = call[f_at..f_end]
+            let name = str_field4(fobj, "name") ?? ""
+            let ak = text_bytes("arguments")
+            let args = match value_at4(fobj, ak.view_of()) {
+                .Some(a_at) => arguments_text4(fobj, a_at),
+                .None => "{}",
+            }
+            msg.tool_calls.push(ChatCall { id: id, name: name, args: args })
+            let after = skip_ws4(obj, close + 1u64)
+            if after >= obj.len() { return false }
+            if obj[after] == 44u8 { i = skip_ws4(obj, after + 1u64) } else { i = after }
+        } else {
+            let .Some(end) = value_end4(obj, i) else { return false }
+            let after = skip_ws4(obj, end)
+            if after >= obj.len() { return false }
+            if obj[after] == 44u8 { i = skip_ws4(obj, after + 1u64) } else { i = after }
+        }
+    }
+    true
+}
+
+fn parse_message4(obj: [u8]) -> Option<ChatMsg> {
+    let role = str_field4(obj, "role") ?? ""
+    if role == "" { return Option.None }
+    let msg = chat_empty_msg(role)
+    let r1 = str_field4(obj, "reasoning_content")
+    let .Some(reasoning_content) = r1 else { return Option.None }
+    let r2 = str_field4(obj, "reasoning")
+    let .Some(reasoning) = r2 else { return Option.None }
+    msg.reasoning = if reasoning_content != "" { reasoning_content } else { reasoning }
+    let n = str_field4(obj, "name") ?? ""
+    let tid = str_field4(obj, "tool_call_id") ?? ""
+    let rec = str_field4(obj, "recipient") ?? ""
+    msg.name = n
+    msg.tool_call_id = tid
+    msg.recipient = rec
+    msg.end_turn = if bool_opt4(obj, "end_turn") is .Some(v) { Option.Some(v) } else { Option.None }
+    if !parse_content4(obj, mut msg) { return Option.None }
+    if !parse_tool_calls4(obj, mut msg) { return Option.None }
+    Option.Some(msg)
+}
+
+fn parse_messages4(body: [u8]) -> Option<Vec<ChatMsg>> {
+    let key = text_bytes("messages")
+    let .Some(at) = value_at4(body, key.view_of()) else { return Option.None }
+    if at >= body.len() || body[at] != 91u8 { return Option.None }
+    let out: Vec<ChatMsg> = Vec.with_capacity(8u64)
+    let i = skip_ws4(body, at + 1u64)
+    let stop = false
+    while i < body.len() && !stop {
+        if body[i] == 93u8 {
+            stop = true
+        } else if body[i] == 123u8 {
+            let .Some(close) = object_end4(body, i) else { return Option.None }
+            let obj: [u8] = body[i..close + 1u64]
+            let .Some(m) = parse_message4(obj) else { return Option.None }
+            out.push(m)
+            let after = skip_ws4(body, close + 1u64)
+            if after >= body.len() { return Option.None }
+            if body[after] == 44u8 { i = skip_ws4(body, after + 1u64) } else { i = after }
+        } else {
+            return Option.None
+        }
+    }
+    if out.len() == 0u64 { return Option.None }
+    Option.Some(out)
+}
+
+fn parse_tools4(body: [u8]) -> ChatTools {
+    let tools = chat_empty_tools()
+    let key = text_bytes("tools")
+    let .Some(at) = value_at4(body, key.view_of()) else { return tools }
+    if at >= body.len() || body[at] != 91u8 { return tools }
+    let i = skip_ws4(body, at + 1u64)
+    let stop = false
+    while i < body.len() && !stop {
+        if body[i] == 93u8 {
+            stop = true
+        } else if body[i] == 123u8 {
+            let .Some(close) = object_end4(body, i) else { return tools }
+            let obj: [u8] = body[i..close + 1u64]
+            let ty = str_field4(obj, "type") ?? ""
+            if ty == "namespace" {
+                let ns_name = str_field4(obj, "name") ?? ""
+                let ns_desc = str_field4(obj, "description") ?? ""
+                let ns_defer = bool_opt4(obj, "defer_loading") ?? false
+                let meta = "\n{\"name\": ${chat_json_quote4(ns_name)}, \"description\": ${chat_json_quote4(ns_desc)}"
+                if ns_defer { meta = std.text.concat(meta, ", \"has_deferred_functions\": true") }
+                meta = std.text.concat(meta, "}")
+                tools.ns_meta.push(meta)
+                let mk = text_bytes("tools")
+                if value_at4(obj, mk.view_of()) is .Some(m_at) {
+                    if m_at < obj.len() && obj[m_at] == 91u8 {
+                        let j = skip_ws4(obj, m_at + 1u64)
+                        let mstop = false
+                        while j < obj.len() && !mstop {
+                            if obj[j] == 93u8 {
+                                mstop = true
+                            } else if obj[j] == 123u8 {
+                                let .Some(mclose) = object_end4(obj, j) else { return tools }
+                                let mobj: [u8] = obj[j..mclose + 1u64]
+                                let fn_obj = mobj
+                                let fk = text_bytes("function")
+                                let .Some(f_at) = value_at4(mobj, fk.view_of()) else { return tools }
+                                let .Some(f_end) = value_end4(mobj, f_at) else { return tools }
+                                let fobj: [u8] = mobj[f_at..f_end]
+                                let fname = str_field4(fobj, "name") ?? ""
+                                let fdesc = str_field4(fobj, "description") ?? ""
+                                let pkey = text_bytes("parameters")
+                                let params = match value_at4(fobj, pkey.view_of()) {
+                                    .Some(p_at) => raw_value4(fobj, p_at) ?? "{}",
+                                    .None => "{}",
+                                }
+                                let defer = bool_opt4(fobj, "defer_loading") ?? false
+                                tools.defs.push(ChatTool {
+                                    name: std.text.concat(std.text.concat(ns_name.clone(), "."), fname),
+                                    description: fdesc,
+                                    params: params,
+                                    defer: defer,
+                                    namespaced: true,
+                                    ns_name: ns_name.clone(),
+                                    ns_description: ns_desc.clone(),
+                                })
+                                let after = skip_ws4(obj, mclose + 1u64)
+                                if after >= obj.len() { return tools }
+                                if obj[after] == 44u8 { j = skip_ws4(obj, after + 1u64) } else { j = after }
+                            } else {
+                                let .Some(end) = value_end4(obj, j) else { return tools }
+                                let after = skip_ws4(obj, end)
+                                if after >= obj.len() { return tools }
+                                if obj[after] == 44u8 { j = skip_ws4(obj, after + 1u64) } else { j = after }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let fk = text_bytes("function")
+                let f_at = match value_at4(obj, fk.view_of()) {
+                    .Some(v) => v,
+                    .None => 0u64,
+                }
+                let fobj: [u8] = if value_at4(obj, fk.view_of()) is .Some(_) {
+                    let .Some(f_end) = value_end4(obj, f_at) else { return tools }
+                    obj[f_at..f_end]
+                } else {
+                    obj
+                }
+                let fname = str_field4(fobj, "name") ?? ""
+                let fdesc = str_field4(fobj, "description") ?? ""
+                let pkey = text_bytes("parameters")
+                let params = match value_at4(fobj, pkey.view_of()) {
+                    .Some(p_at) => raw_value4(fobj, p_at) ?? "{}",
+                    .None => "{}",
+                }
+                let defer = bool_opt4(fobj, "defer_loading") ?? false
+                if !tools.has_plain {
+                    tools.has_plain = true
+                    tools.first_plain = fname.clone()
+                }
+                tools.defs.push(ChatTool {
+                    name: fname,
+                    description: fdesc,
+                    params: params,
+                    defer: defer,
+                    namespaced: false,
+                    ns_name: "",
+                    ns_description: "",
+                })
+            }
+            let after = skip_ws4(body, close + 1u64)
+            if after >= body.len() { return tools }
+            if body[after] == 44u8 { i = skip_ws4(body, after + 1u64) } else { i = after }
+        } else {
+            let .Some(end) = value_end4(body, i) else { return tools }
+            let after = skip_ws4(body, end)
+            if after >= body.len() { return tools }
+            if body[after] == 44u8 { i = skip_ws4(body, after + 1u64) } else { i = after }
+        }
+    }
+    tools
+}
+
+// ---------------------------------------------------------------------------
+// Rendering tool definitions and calls
+// ---------------------------------------------------------------------------
+
+fn render_content4(parts: [ChatPart]) -> str {
+    let s = ""
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.kind == 1u8 {
+            s = std.text.concat(s, "<|patch|>")
+        } else if p.kind == 2u8 {
+            s = std.text.concat(s, "<|video|>")
+        } else if p.kind == 0u8 {
+            s = std.text.concat(s, chat_esc4(p.text))
+        }
+    }
+    s
+}
+
+struct JPair4 {
+    key: str,
+    val: str,
+}
+
+fn str_less4(a: str, b: str) -> bool {
+    let ab = text_bytes(a)
+    let bb = text_bytes(b)
+    let av = ab.view_of()
+    let bv = bb.view_of()
+    let n = if av.len() < bv.len() { av.len() } else { bv.len() }
+    for i in 0..n {
+        if av[i] < bv[i] { return true }
+        if av[i] > bv[i] { return false }
+    }
+    av.len() < bv.len()
+}
+
+/// Re-serialize a JSON value in the canonical form Jinja's `tojson` produces: sorted object keys,
+/// `", "` and `": "` separators. Tool schemas are rendered through `tojson` in the pack's template, and
+/// the model saw that spelling in training, so the prompt keeps it.
+fn normalize_json4(body: [u8], at: u64) -> Option<(str, u64)> {
+    let i = skip_ws4(body, at)
+    if i >= body.len() { return Option.None }
+    let c = body[i]
+    if c == 34u8 {
+        let .Some(v) = str_at4(body, i) else { return Option.None }
+        let .Some(span) = string_span4(body, i) else { return Option.None }
+        let (_, stop) = span
+        return Option.Some((chat_json_quote4(v), stop + 1u64))
+    }
+    if c == 123u8 {
+        let pairs: Vec<JPair4> = Vec.with_capacity(8u64)
+        let j = skip_ws4(body, i + 1u64)
+        if j < body.len() && body[j] == 125u8 {
+            return Option.Some(("{}", j + 1u64))
+        }
+        let going = true
+        let close = 0u64
+        while going {
+            let k = skip_ws4(body, j)
+            let .Some(key) = str_at4(body, k) else { return Option.None }
+            let .Some(span) = string_span4(body, k) else { return Option.None }
+            let (_, kstop) = span
+            let colon = skip_ws4(body, kstop + 1u64)
+            if colon >= body.len() || body[colon] != 58u8 { return Option.None }
+            let vat = skip_ws4(body, colon + 1u64)
+            let .Some(vr) = normalize_json4(body, vat) else { return Option.None }
+            let (vstr, vend) = vr
+            pairs.push(JPair4 { key: key, val: vstr })
+            let after = skip_ws4(body, vend)
+            if after >= body.len() { return Option.None }
+            if body[after] == 44u8 {
+                j = skip_ws4(body, after + 1u64)
+            } else if body[after] == 125u8 {
+                close = after + 1u64
+                going = false
+            } else {
+                return Option.None
+            }
+        }
+        let n = pairs.len()
+        for a in 0..n {
+            for b in 0..n - 1u64 - a {
+                if str_less4(pairs[b + 1u64].key, pairs[b].key) {
+                    let k0 = pairs[b].key.clone()
+                    let v0 = pairs[b].val.clone()
+                    pairs[b] = JPair4 { key: pairs[b + 1u64].key.clone(), val: pairs[b + 1u64].val.clone() }
+                    pairs[b + 1u64] = JPair4 { key: k0, val: v0 }
+                }
+            }
+        }
+        let out = "{"
+        for k in 0..n {
+            if k > 0u64 { out = std.text.concat(out, ", ") }
+            out = std.text.concat(out, chat_json_quote4(pairs[k].key))
+            out = std.text.concat(out, ": ")
+            out = std.text.concat(out, pairs[k].val)
+        }
+        out = std.text.concat(out, "}")
+        return Option.Some((out, close))
+    }
+    if c == 91u8 {
+        let items: Vec<str> = Vec.with_capacity(4u64)
+        let j = skip_ws4(body, i + 1u64)
+        if j < body.len() && body[j] == 93u8 {
+            return Option.Some(("[]", j + 1u64))
+        }
+        let going = true
+        let close = 0u64
+        while going {
+            let vat = skip_ws4(body, j)
+            let .Some(vr) = normalize_json4(body, vat) else { return Option.None }
+            let (vstr, vend) = vr
+            items.push(vstr)
+            let after = skip_ws4(body, vend)
+            if after >= body.len() { return Option.None }
+            if body[after] == 44u8 {
+                j = skip_ws4(body, after + 1u64)
+            } else if body[after] == 93u8 {
+                close = after + 1u64
+                going = false
+            } else {
+                return Option.None
+            }
+        }
+        let out = "["
+        for k in 0..items.len() {
+            if k > 0u64 { out = std.text.concat(out, ", ") }
+            out = std.text.concat(out, items[k])
+        }
+        out = std.text.concat(out, "]")
+        return Option.Some((out, close))
+    }
+    // A scalar: keep its spelling exactly (true, false, null, a number).
+    let .Some(end) = value_end4(body, i) else { return Option.None }
+    let raw: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(body[i..end])?)
+    } catch { _ => Option.None }
+    let .Some(txt) = raw else { return Option.None }
+    Option.Some((txt, end))
+}
+
+fn tool_params4(raw: str) -> str {
+    let t = raw.trim()
+    let b = text_bytes(t)
+    if b.len() == 0u64 || b[0] != 123u8 {
+        return "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}"
+    }
+    let .Some(nr) = normalize_json4(b.view_of(), 0u64) else { return t }
+    let (norm, _) = nr
+    let pkey = text_bytes("additionalProperties")
+    if value_at4(b.view_of(), pkey.view_of()) is .Some(_) {
+        return norm
+    }
+    let nb = text_bytes(norm)
+    // norm is an object with a closing brace at its last byte.
+    if nb.len() == 0u64 || nb[nb.len() - 1u64] != 125u8 { return norm }
+    let head: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(nb.view_of()[0u64..nb.len() - 1u64])?)
+    } catch { _ => Option.None }
+    let .Some(h) = head else { return norm }
+    std.text.concat(h, ", \"additionalProperties\": false}")
+}
+
+fn fn_line_real4(def: ChatTool) -> str {
+    if def.defer {
+        let d = std.text.concat(def.description, " ")
+        let d2 = std.text.concat(d, "[deferred: use tool_search to load full schema]")
+        let s = std.text.concat("\n{\"name\": ", chat_json_quote4(def.name))
+        let s = std.text.concat(s, ", \"description\": ")
+        let s = std.text.concat(s, chat_json_quote4(d2))
+        return std.text.concat(s, ", \"defer_loading\": true}")
+    }
+    let params = tool_params4(def.params)
+    let s = std.text.concat("\n{\"name\": ", chat_json_quote4(def.name))
+    let s = std.text.concat(s, ", \"description\": ")
+    let s = std.text.concat(s, chat_json_quote4(def.description))
+    let s = std.text.concat(s, ", \"parameters\": ")
+    let s = std.text.concat(s, params)
+    std.text.concat(s, "}")
+}
+
+fn render_tool_defs4(tools: ChatTools) -> str {
+    let s = "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+    s = std.text.concat(s, "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n")
+    s = std.text.concat(s, "<atem:function_calls>\n<atem:invoke name=\"$$FUNCTION_NAME\">\n<atem:parameter name=\"$$PARAMETER_NAME\">$$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n")
+    s = std.text.concat(s, "String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n")
+    s = std.text.concat(s, "Here are the functions available in JSONSchema format:\n")
+    s = std.text.concat(s, "// Tool metadata")
+    if tools.has_plain {
+        s = std.text.concat(s, "\n{\"name\": \"\", \"description\": \"\"}")
+    }
+    for i in 0..tools.ns_meta.len() {
+        s = std.text.concat(s, tools.ns_meta[i])
+    }
+    s = std.text.concat(s, "\n// Function schemas")
+    for i in 0..tools.defs.len() {
+        s = std.text.concat(s, fn_line_real4(tools.defs[i]))
+    }
+    s = std.text.concat(s, "\n\n")
+    s = std.text.concat(s, "Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n")
+    s = std.text.concat(s, "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n")
+    s = std.text.concat(s, "to=example_tool_name_1.example_function_name_1\n\n")
+    s = std.text.concat(s, "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n")
+    s = std.text.concat(s, "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n")
+    s = std.text.concat(s, "</atem:invoke>\n</atem:function_calls>\n\n")
+    s = std.text.concat(s, "to=example_tool_name_2.example_function_name_2\n\n")
+    s = std.text.concat(s, "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n")
+    s = std.text.concat(s, "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n")
+    s = std.text.concat(s, "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n")
+    s = std.text.concat(s, "</atem:invoke>\n</atem:function_calls>\n\n")
+    s = std.text.concat(s, "Tool Use Constraints:\n")
+    s = std.text.concat(s, "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.")
+    s
+}
+
+fn render_valid_recipients4(tools: ChatTools) -> str {
+    let s = "Use the appropriate recipient for each message:\n\n"
+    s = std.text.concat(s, "- \"self\": private reasoning and tool planning.\n")
+    s = std.text.concat(s, "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n")
+    let names: Vec<str> = Vec.with_capacity(4u64)
+    if tools.has_plain {
+        names.push(std.text.concat("[func_name] (e.g., ", std.text.concat(tools.first_plain, ")")))
+    }
+    let seen_ns: Vec<str> = Vec.with_capacity(2u64)
+    for i in 0..tools.defs.len() {
+        let d = tools.defs[i]
+        if d.namespaced {
+            let star = std.text.concat(d.ns_name, ".*")
+            let have = false
+            for j in 0..seen_ns.len() {
+                if seen_ns[j] == star { have = true }
+            }
+            if !have {
+                seen_ns.push(star.clone())
+                names.push(star)
+            }
+        }
+    }
+    names.sort()
+    if tools.defs.len() > 0u64 {
+        s = std.text.concat(s, "- \"tool\" or \"[tool name]\": the name of the tool to call.\n")
+    }
+    s = std.text.concat(s, "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n")
+    s = std.text.concat(s, "\n# Valid recipients: \"self\", \"commentary\"")
+    for i in 0..names.len() {
+        let uniq = true
+        for j in 0..i {
+            if names[j] == names[i] { uniq = false }
+        }
+        if uniq {
+            s = std.text.concat(s, ", \"${chat_esc_header4(names[i])}\"")
+        }
+    }
+    std.text.concat(s, ", \"user\".")
+}
+
+/// The value inside `<atem:parameter>`: strings stay bare, booleans/null/numbers/objects keep their
+/// JSON spelling. The renderer of a previous tool call uses the raw JSON value, which already has the
+/// spelling the model trained on.
+fn push_atem_params4(mut out: Vec<u32>, t: Tok, args: str) {
+    let b = text_bytes(args)
+    let at = b.view_of()
+    if at.len() == 0u64 || at[0] != 123u8 { return }
+    let i = skip_ws4(at, 1u64)
+    let stop = false
+    while i < at.len() && !stop {
+        if at[i] == 125u8 {
+            stop = true
+        } else if at[i] == 34u8 {
+            let .Some(k) = str_at4(at, i) else { return }
+            let .Some(span) = string_span4(at, i) else { return }
+            let (_, kstop) = span
+            let colon = skip_ws4(at, kstop + 1u64)
+            if colon >= at.len() || at[colon] != 58u8 { return }
+            let v_at = skip_ws4(at, colon + 1u64)
+            let .Some(v_end) = value_end4(at, v_at) else { return }
+            let vkind = at[v_at]
+            push_text4(mut out, t, "<atem:parameter name=\"")
+            push_text4(mut out, t, chat_esc_attr4(k))
+            push_text4(mut out, t, "\">")
+            if vkind == 34u8 {
+                let .Some(v) = str_at4(at, v_at) else { return }
+                push_text4(mut out, t, chat_esc4(v))
+            } else {
+                let raw: Option<str> = try {
+                    Option.Some(std.text.from_utf8_slice(at[v_at..v_end])?)
+                } catch { _ => Option.None }
+                if raw is .Some(v) {
+                    let shown = if vkind == 123u8 || vkind == 91u8 {
+                        match normalize_json4(at, v_at) {
+                            .Some(nr) => nr.0,
+                            .None => v,
+                        }
+                    } else {
+                        v
+                    }
+                    push_text4(mut out, t, chat_esc4(shown))
+                }
+            }
+            push_text4(mut out, t, "</atem:parameter>\n")
+            let after = skip_ws4(at, v_end)
+            if after >= at.len() { return }
+            if at[after] == 44u8 {
+                i = skip_ws4(at, after + 1u64)
+            } else {
+                i = after
+            }
+        } else {
+            return
+        }
+    }
+}
+
+fn push_atem4(mut out: Vec<u32>, t: Tok, name: str, args: str) {
+    push_text4(mut out, t, "<atem:function_calls>\n<atem:invoke name=\"")
+    push_text4(mut out, t, chat_esc_attr4(name))
+    push_text4(mut out, t, "\">\n")
+    push_atem_params4(mut out, t, args)
+    push_text4(mut out, t, "</atem:invoke>\n</atem:function_calls>")
+}
+
+// ---------------------------------------------------------------------------
+// The public renderer
+// ---------------------------------------------------------------------------
+
+fn reasoning_effort4(body: [u8]) -> str {
+    let key = text_bytes("reasoning_effort")
+    let .Some(at) = value_at4(body, key.view_of()) else { return "medium" }
+    let .Some(s) = str_at4(body, at) else { return "medium" }
+    if s == "low" || s == "medium" || s == "high" || s == "xhigh" { return s }
+    "medium"
+}
+
+fn effort_value4(effort: str) -> str {
+    if effort == "low" { return "8" }
+    if effort == "high" { return "256" }
+    if effort == "xhigh" { return "512" }
+    "32"
+}
+
+fn find_tool_name4(msgs: [ChatMsg], id: str) -> str {
+    if id == "" { return "" }
+    for i in 0..msgs.len() {
+        let m = msgs[i]
+        for j in 0..m.tool_calls.len() {
+            if m.tool_calls[j].id == id { return m.tool_calls[j].name.clone() }
+        }
+    }
+    ""
+}
+
+/// Render the whole request body into the model's token sequence, or say why it cannot.
+pub fn chat_render4(body: [u8], tok: Option<Tok>) -> ChatRender4 {
+    let key = text_bytes("messages")
+    let .Some(at) = value_at4(body, key.view_of()) else { return ChatRender4.Absent }
+    if at >= body.len() || body[at] != 91u8 { return ChatRender4.NotArray }
+    let .Some(msgs) = parse_messages4(body) else { return ChatRender4.BadValue }
+    let tools = parse_tools4(body)
+    let .Some(t) = tok else { return ChatRender4.NeedsTokenizer }
+
+    let out: Vec<u32> = Vec.with_capacity(2048u64)
+    out.push(ID_BOS)
+
+    // The system message: the first system/developer message (if any) plus the template's own parts.
+    let first_is_sys = msgs.len() > 0u64 && (msgs[0u64].role == "system" || msgs[0u64].role == "developer")
+    let start = if first_is_sys { 1u64 } else { 0u64 }
+    let instructions = ""
+    if first_is_sys {
+        instructions = render_content4(msgs[0u64].parts.view_of())
+        instructions = instructions.replace("Reasoning effort", "Reasoning strength")
+        instructions = instructions.replace("Reasoning Effort", "Reasoning Strength")
+        instructions = instructions.replace("reasoning effort", "reasoning strength")
+        instructions = instructions.replace("REASONING EFFORT", "REASONING STRENGTH")
+    }
+    let parts: Vec<str> = Vec.with_capacity(8u64)
+    parts.push("You are an open source large language model trained by Meta Superintelligence Labs")
+    parts.push("Knowledge cutoff: 2026-02-28.")
+    if instructions != "" { parts.push(instructions) }
+    if tools.defs.len() > 0u64 { parts.push(render_tool_defs4(tools)) }
+    let effort = reasoning_effort4(body)
+    parts.push("Reasoning strength: ${effort_value4(effort)}.")
+    parts.push(render_valid_recipients4(tools))
+    let sys = std.text.join(parts, "\n\n")
+    out.push(ID_START)
+    push_text4(mut out, t, "system")
+    out.push(ID_MESSAGE)
+    push_text4(mut out, t, sys)
+    out.push(ID_EOT)
+
+    for i in start..msgs.len() {
+        let msg = msgs[i]
+        let next_role = if i + 1u64 < msgs.len() { msgs[i + 1u64].role.clone() } else { "" }
+        let end_token = if next_role == msg.role { ID_EOM } else { ID_EOT }
+        let body_text = render_content4(msg.parts.view_of())
+        if msg.role == "system" || msg.role == "developer" {
+            push_start4(mut out, t, msg.role)
+            push_content4(mut out, t, msg.parts.view_of())
+            out.push(ID_EOT)
+        } else if msg.role == "user" {
+            push_start4(mut out, t, "user")
+            push_content4(mut out, t, msg.parts.view_of())
+            out.push(ID_EOT)
+        } else if msg.role == "tool" {
+            let tname = msg.name.clone()
+            if tname == "" { tname = find_tool_name4(msgs.view_of(), msg.tool_call_id) }
+            if tname == "" { return ChatRender4.BadValue }
+            // The start token then "tool name", not "tool" + name in one push.
+            out.push(ID_START)
+            push_text4(mut out, t, "tool ")
+            push_text4(mut out, t, chat_esc_header4(tname))
+            out.push(ID_MESSAGE)
+            push_text4(mut out, t, "<tool_output name=\"")
+            push_text4(mut out, t, chat_esc_attr4(tname))
+            push_text4(mut out, t, "\">\n")
+            push_content4(mut out, t, msg.parts.view_of())
+            push_text4(mut out, t, "\n</tool_output>")
+            out.push(ID_EOT)
+        } else if msg.role == "assistant" {
+            if msg.reasoning != "" {
+                out.push(ID_START)
+                push_text4(mut out, t, "assistant to=self")
+                out.push(ID_MESSAGE)
+                push_text4(mut out, t, chat_esc4(msg.reasoning))
+                out.push(ID_EOM)
+            }
+            if msg.tool_calls.len() > 0u64 {
+                if body_text != "" {
+                    out.push(ID_START)
+                    push_text4(mut out, t, "assistant to=commentary")
+                    out.push(ID_MESSAGE)
+                    push_content4(mut out, t, msg.parts.view_of())
+                    out.push(ID_EOM)
+                }
+                for j in 0..msg.tool_calls.len() {
+                    let tc = msg.tool_calls[j]
+                    out.push(ID_START)
+                    push_text4(mut out, t, "assistant to=")
+                    push_text4(mut out, t, chat_esc_header4(tc.name))
+                    out.push(ID_MESSAGE)
+                    push_atem4(mut out, t, tc.name, tc.args)
+                    if j + 1u64 == msg.tool_calls.len() { out.push(end_token) } else { out.push(ID_EOM) }
+                }
+            } else if body_text != "" || msg.reasoning == "" {
+                let recipient = if msg.recipient != "" { msg.recipient.clone() } else { "user" }
+                let end_turn = false
+                if recipient == "user" {
+                    end_turn = true
+                } else if recipient == "self" || recipient == "commentary" {
+                    end_turn = false
+                } else {
+                    match msg.end_turn {
+                        .Some(v) => end_turn = v,
+                        .None => end_turn = false,
+                    }
+                }
+                out.push(ID_START)
+                push_text4(mut out, t, "assistant to=")
+                push_text4(mut out, t, chat_esc_header4(recipient))
+                out.push(ID_MESSAGE)
+                push_content4(mut out, t, msg.parts.view_of())
+                if end_turn { out.push(ID_EOT) } else { out.push(ID_EOM) }
+            }
+        } else {
+            // Unknown role: refuse rather than guess a frame the model never trained on.
+            return ChatRender4.BadValue
+        }
+    }
+    out.push(ID_START)
+    push_text4(mut out, t, "assistant")
+    ChatRender4.Got { tokens: out }
+}
+
+// ---------------------------------------------------------------------------
+// Reading the model's framed output back
+// ---------------------------------------------------------------------------
+
+pub struct ChatCallOut {
+    pub id: str,
+    pub name: str,
+    /// A JSON object string, the shape OpenAI's `function.arguments` field carries.
+    pub arguments: str,
+}
+
+pub struct ChatParse4 {
+    pub reasoning: str,
+    pub content: str,
+    pub tool_calls: Vec<ChatCallOut>,
+    /// The reply ended with `<|eot|>` or EOS.
+    pub finished: bool,
+    /// At least one `<|message|>` frame was seen.
+    pub saw_frame: bool,
+}
+
+pub fn chat_empty_parse4() -> ChatParse4 {
+    ChatParse4 {
+        reasoning: "",
+        content: "",
+        tool_calls: Vec.with_capacity(0u64),
+        finished: false,
+        saw_frame: false,
+    }
+}
+
+fn add_line4(old: str, part: str) -> str {
+    if old == "" { return part.clone() }
+    if part == "" { return old.clone() }
+    std.text.concat(std.text.concat(old.clone(), "\n"), part.clone())
+}
+
+fn decode_ids4(ids: [u32], tok: Option<Tok>) -> str {
+    let .Some(t) = tok else { return "" }
+    t.decode(ids) catch { _ => "" }
+}
+
+/// The recipient inside a generated frame header (`" to=user"`, `"assistant to=self"`, ...).
+fn recipient_of4(header: str) -> str {
+    let b = text_bytes(header)
+    let needle = text_bytes("to=")
+    let .Some(at) = find_bytes4(b.view_of(), needle.view_of(), 0u64) else { return "" }
+    let s = at + 3u64
+    let e = s
+    let view = b.view_of()
+    while e < view.len() {
+        let c = view[e]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { break }
+        e = e + 1u64
+    }
+    let out: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(view[s..e])?)
+    } catch { _ => Option.None }
+    out ?? ""
+}
+
+fn is_json_number4(s: str) -> bool {
+    let b = text_bytes(s)
+    let v = b.view_of()
+    if v.len() == 0u64 { return false }
+    let i = 0u64
+    if v[0] == 45u8 { i = 1u64; if i >= v.len() { return false } }
+    let digits = 0u64
+    let dot = false
+    while i < v.len() {
+        let c = v[i]
+        if c >= 48u8 && c <= 57u8 {
+            digits = digits + 1u64
+        } else if c == 46u8 && !dot {
+            dot = true
+        } else {
+            return false
+        }
+        i = i + 1u64
+    }
+    digits > 0u64
+}
+
+/// A parameter value as JSON: bare true/false/null, a number, or a balanced object/array keep their
+/// spelling; anything else is a string.
+fn arg_value_json4(value: str) -> str {
+    let t = value.trim()
+    let b = text_bytes(t)
+    let v = b.view_of()
+    if v.len() == 0u64 { return "\"\"" }
+    if t == "true" || t == "false" || t == "null" { return t }
+    if is_json_number4(t) { return t }
+    if (v[0] == 123u8 && v[v.len() - 1u64] == 125u8) || (v[0] == 91u8 && v[v.len() - 1u64] == 93u8) {
+        let .Some(end) = value_end4(v, 0u64) else { return chat_json_quote4(t) }
+        if end == v.len() { return t }
+    }
+    chat_json_quote4(t)
+}
+
+fn parse_atem4(text: str, default_name: str) -> ChatCallOut {
+    let b = text_bytes(text)
+    let v = b.view_of()
+    let open = text_bytes("<atem:function_calls>")
+    let invoke = text_bytes("<atem:invoke name=\"")
+    let param = text_bytes("<atem:parameter name=\"")
+    let name = default_name.clone()
+    let .Some(_) = find_bytes4(v, open.view_of(), 0u64) else {
+        return ChatCallOut { id: "", name: name, arguments: "{}" }
+    }
+    let .Some(inv_at) = find_bytes4(v, invoke.view_of(), 0u64) else {
+        return ChatCallOut { id: "", name: name, arguments: "{}" }
+    }
+    let nstart = inv_at + invoke.len()
+    let .Some(q) = find_bytes4(v, text_bytes("\"").view_of(), nstart) else {
+        return ChatCallOut { id: "", name: name, arguments: "{}" }
+    }
+    let nbytes: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(v[nstart..q])?)
+    } catch { _ => Option.None }
+    let fname = nbytes ?? default_name
+    let args = "{"
+    let .Some(gt) = find_bytes4(v, text_bytes(">").view_of(), q) else {
+        return ChatCallOut { id: "", name: fname, arguments: "{}" }
+    }
+    let i = gt + 1u64
+    let first = true
+    let stop = false
+    while i < v.len() && !stop {
+        let .Some(p_at) = find_bytes4(v, param.view_of(), i) else { stop = true; break }
+        let kstart = p_at + param.len()
+        let .Some(kq) = find_bytes4(v, text_bytes("\"").view_of(), kstart) else { stop = true; break }
+        let key: Option<str> = try {
+            Option.Some(std.text.from_utf8_slice(v[kstart..kq])?)
+        } catch { _ => Option.None }
+        let .Some(pgt) = find_bytes4(v, text_bytes(">").view_of(), kq) else { stop = true; break }
+        let vstart = pgt + 1u64
+        let close = text_bytes("</atem:parameter>")
+        let .Some(c_at) = find_bytes4(v, close.view_of(), vstart) else { stop = true; break }
+        let val: Option<str> = try {
+            Option.Some(std.text.from_utf8_slice(v[vstart..c_at])?)
+        } catch { _ => Option.None }
+        let .Some(k) = key else { stop = true; break }
+        let .Some(val_s) = val else { stop = true; break }
+        if !first { args = std.text.concat(args, ", ") }
+        args = std.text.concat(args, chat_json_quote4(k))
+        args = std.text.concat(args, ": ")
+        args = std.text.concat(args, arg_value_json4(val_s))
+        first = false
+        i = c_at + close.len()
+    }
+    args = std.text.concat(args, "}")
+    ChatCallOut { id: "", name: fname, arguments: args }
+}
+
+/// Read the generated token sequence as its framed messages. A reply that never produced a frame
+/// falls back to its plain decoded text, so the plain route's output stays readable.
+pub fn chat_parse4(tokens: [u32], tok: Option<Tok>, allow_fallback: bool) -> ChatParse4 {
+    let out = chat_empty_parse4()
+    let state = 0u64 // 0 = header, 1 = message body
+    let header: Vec<u32> = Vec.with_capacity(32u64)
+    let msg_ids: Vec<u32> = Vec.with_capacity(512u64)
+    let recipient = ""
+    let ended = false
+    let i = 0u64
+    while i < tokens.len() {
+        let id = tokens[i]
+        if state == 0u64 {
+            if id == ID_MESSAGE {
+                let h = decode_ids4(header.view_of(), tok)
+                recipient = recipient_of4(h)
+                if recipient == "" { recipient = "user" }
+                header.clear()
+                msg_ids.clear()
+                state = 1u64
+                out.saw_frame = true
+            } else if id == ID_EOT || id == ID_EOS {
+                out.finished = true
+                ended = true
+                break
+            } else if id == ID_START || id == ID_EOM || id == ID_BOS {
+                // framing; not part of a header
+            } else if id >= FIRST_CONTROL {
+                // an unknown control token: ignore rather than show it
+            } else {
+                header.push(id)
+            }
+        } else {
+            if id == ID_EOM || id == ID_EOT || id == ID_EOS {
+                let text = decode_ids4(msg_ids.view_of(), tok)
+                if recipient == "self" {
+                    out.reasoning = add_line4(out.reasoning, text)
+                } else if recipient == "commentary" || recipient == "user" {
+                    out.content = add_line4(out.content, text)
+                } else if recipient != "" {
+                    let c = parse_atem4(text, recipient)
+                    out.tool_calls.push(ChatCallOut {
+                        id: std.text.concat("call_", "${out.tool_calls.len() + 1u64}"),
+                        name: c.name,
+                        arguments: c.arguments,
+                    })
+                }
+                msg_ids.clear()
+                if id == ID_EOT || id == ID_EOS {
+                    out.finished = true
+                    ended = true
+                    break
+                }
+                state = 0u64
+            } else if id >= FIRST_CONTROL {
+                // a framing/control id inside a body is not text
+            } else {
+                msg_ids.push(id)
+            }
+        }
+        i = i + 1u64
+    }
+    // Streaming wants the content of a still-open message too.
+    if !ended && state == 1u64 {
+        let text = decode_ids4(msg_ids.view_of(), tok)
+        if recipient == "self" {
+            out.reasoning = add_line4(out.reasoning, text)
+        } else if recipient == "commentary" || recipient == "user" {
+            out.content = add_line4(out.content, text)
+        }
+    }
+    if !out.saw_frame && allow_fallback {
+        out.content = decode_ids4(tokens, tok)
+    }
+    out
+}
+
+/// The OpenAI chat envelope for a parsed reply.
+pub fn chat_parsed_json4(
+    parsed: ChatParse4,
+    prompt_len: u64,
+    ms: f64,
+    tok_per_s: f64,
+    completion_len: u64,
+    stopped: bool,
+) -> str {
+    let s = std.text.with_capacity(512u64 + completion_len * 8u64)
+    std.text.push(mut s, "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"")
+    std.text.push(mut s, json_escape4(parsed.content))
+    std.text.push(mut s, "\"")
+    if parsed.reasoning != "" {
+        std.text.push(mut s, ",\"reasoning_content\":\"")
+        std.text.push(mut s, json_escape4(parsed.reasoning))
+        std.text.push(mut s, "\"")
+    }
+    if parsed.tool_calls.len() > 0u64 {
+        std.text.push(mut s, ",\"tool_calls\":[")
+        for i in 0..parsed.tool_calls.len() {
+            if i > 0u64 { std.text.push(mut s, ",") }
+            let tc = parsed.tool_calls[i]
+            std.text.push(mut s, "{\"id\":\"${tc.id}\",\"type\":\"function\",\"function\":{\"name\":\"")
+            std.text.push(mut s, json_escape4(tc.name))
+            std.text.push(mut s, "\",\"arguments\":\"")
+            std.text.push(mut s, json_escape4(tc.arguments))
+            std.text.push(mut s, "\"}}")
+        }
+        std.text.push(mut s, "]")
+    }
+    let reason = if parsed.tool_calls.len() > 0u64 {
+        "tool_calls"
+    } else if parsed.finished || stopped {
+        "stop"
+    } else {
+        "length"
+    }
+    std.text.push(mut s, "},\"finish_reason\":\"${reason}\"}],\"model\":\"glummer-looped\"")
+    let total = prompt_len + completion_len
+    std.text.push(mut s, ",\"usage\":{\"prompt_tokens\":${prompt_len},\"completion_tokens\":${completion_len},\"total_tokens\":${total}}")
+    std.text.push(mut s, ",\"ms\":${ms},\"tok_per_s\":${tok_per_s}}")
+    s
+}
+
+/// One SSE frame carrying the tool calls a parsed reply produced (the streaming path's one chunk).
+pub fn chat_tool_frame4(parsed: ChatParse4) -> str {
+    let s = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":["
+    for i in 0..parsed.tool_calls.len() {
+        if i > 0u64 { s = std.text.concat(s, ",") }
+        let tc = parsed.tool_calls[i]
+        s = std.text.concat(s, "{\"index\":${i},\"id\":\"")
+        s = std.text.concat(s, json_escape4(tc.id))
+        s = std.text.concat(s, "\",\"type\":\"function\",\"function\":{\"name\":\"")
+        s = std.text.concat(s, json_escape4(tc.name))
+        s = std.text.concat(s, "\",\"arguments\":\"")
+        s = std.text.concat(s, json_escape4(tc.arguments))
+        s = std.text.concat(s, "\"}}")
+    }
+    std.text.concat(s, "]}}]}\n\n")
+}
+
+pub fn chat_finish_reason4(parsed: ChatParse4, stopped: bool) -> str {
+    if parsed.tool_calls.len() > 0u64 { return "tool_calls" }
+    if parsed.finished || stopped { return "stop" }
+    "length"
+}
+
+// ---------------------------------------------------------------------------
+// Tests (pack-dependent ones skip when the 19 GB pack is absent)
+// ---------------------------------------------------------------------------
+
+test "chat renderer frames system, user and the generation prompt" {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let opened: Option<Tok> = try {
+            Option.Some(tokens_load(path)?)
+        } catch {
+            std.sys.IoError => Option.None,
+            _ => ?,
+        }
+        let .Some(t) = opened else {
+            std.sys.Stdio.write_out("  SKIP: no pack at ${path}\n")?
+            return
+        }
+        let body = text_bytes("{\"messages\":[{\"role\":\"system\",\"content\":\"You are Emily.\"},{\"role\":\"user\",\"content\":\"What is 2+2?\"}],\"max_tokens\":8}")
+        match chat_render4(body.view_of(), Option.Some(t.clone())) {
+            .Got { tokens } => {
+                assert tokens[0u64] == ID_BOS
+                assert tokens[1u64] == ID_START
+                // The system frame has an eot before the user frame.
+                let eots = 0u64
+                for i in 0..tokens.len() { if tokens[i] == ID_EOT { eots = eots + 1u64 } }
+                assert eots >= 2u64
+                // The generation prompt is the final start + "assistant".
+                assert tokens[tokens.len() - 2u64] == ID_START
+                let a = t.encode("assistant")
+                assert tokens[tokens.len() - 1u64] == a[0u64]
+            },
+            .NeedsTokenizer => assert false,
+            _ => assert false,
+        }
+    }
+}
+
+test "chat renderer refuses a malformed message and reports a missing tokenizer" {
+    let a = text_bytes("{\"messages\":[{\"role\":\"user\",\"content\":5}]}")
+    match chat_render4(a.view_of(), Option.None) { .BadValue => (), _ => assert false }
+    let b = text_bytes("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
+    match chat_render4(b.view_of(), Option.None) { .NeedsTokenizer => (), _ => assert false }
+}
+
+test "chat parser separates reasoning, final content and tool calls" {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let opened: Option<Tok> = try {
+            Option.Some(tokens_load(path)?)
+        } catch {
+            std.sys.IoError => Option.None,
+            _ => ?,
+        }
+        let .Some(t) = opened else {
+            std.sys.Stdio.write_out("  SKIP: no pack at ${path}\n")?
+            return
+        }
+        let ids: Vec<u32> = Vec.with_capacity(16u64)
+        push_text4(mut ids, t, " to=self")
+        ids.push(ID_MESSAGE)
+        push_text4(mut ids, t, "thinking")
+        ids.push(ID_EOM)
+        ids.push(ID_START)
+        push_text4(mut ids, t, "assistant to=user")
+        ids.push(ID_MESSAGE)
+        push_text4(mut ids, t, "Hello")
+        ids.push(ID_EOT)
+        let p = chat_parse4(ids.view_of(), Option.Some(t.clone()), true)
+        assert p.reasoning == "thinking"
+        assert p.content == "Hello"
+        assert p.finished
+        assert p.saw_frame
+        assert p.tool_calls.len() == 0u64
+
+        let tids: Vec<u32> = Vec.with_capacity(16u64)
+        push_text4(mut tids, t, " to=web_search")
+        tids.push(ID_MESSAGE)
+        push_text4(mut tids, t, "<atem:function_calls>\n<atem:invoke name=\"web_search\">\n<atem:parameter name=\"query\">cats</atem:parameter>\n</atem:invoke>\n</atem:function_calls>")
+        tids.push(ID_EOT)
+        let q = chat_parse4(tids.view_of(), Option.Some(t), true)
+        assert q.tool_calls.len() == 1u64
+        assert q.tool_calls[0u64].name == "web_search"
+        assert q.tool_calls[0u64].arguments == "{\"query\": \"cats\"}"
+        assert q.finished
+    }
+}
+
+test "chat renderer carries reasoning, a previous tool call and a tool result" {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let opened: Option<Tok> = try {
+            Option.Some(tokens_load(path)?)
+        } catch {
+            std.sys.IoError => Option.None,
+            _ => ?,
+        }
+        let .Some(t) = opened else {
+            std.sys.Stdio.write_out("  SKIP: no pack at ${path}\n")?
+            return
+        }
+        let body = text_bytes("{\"messages\":[{\"role\":\"system\",\"content\":\"You are Emily.\"},{\"role\":\"user\",\"content\":\"search cats\"},{\"role\":\"assistant\",\"reasoning_content\":\"need a search\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"cats\\\",\\\"max_tokens\\\":5}\"}}]},{\"role\":\"tool\",\"name\":\"web_search\",\"tool_call_id\":\"call_1\",\"content\":\"cats are pets\"},{\"role\":\"user\",\"content\":\"summarize\"}],\"max_tokens\":32}")
+        match chat_render4(body.view_of(), Option.Some(t.clone())) {
+            .Got { tokens } => {
+                let all = t.decode_all(tokens) catch { _ => "" }
+                assert all.contains("assistant to=self")
+                assert all.contains("<atem:function_calls>")
+                assert all.contains("<atem:parameter name=\"query\">cats</atem:parameter>")
+                assert all.contains("<tool_output name=\"web_search\">")
+                assert all.ends_with("assistant")
+            },
+            _ => assert false,
+        }
+    }
+}
