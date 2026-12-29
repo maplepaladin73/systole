@@ -87,7 +87,7 @@ priv fn s7s_time_m(
     cuda.Gpu.kv_attn_batch_m(l.cells, l.scales,
         sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.part8,
         sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out,
-        npos0, 8u64, l.cap, groups, false)?
+        npos0, 8u64, l.cap, groups, false, false)?
     cuda.Gpu.sync()?
     let reps: Vec<f32> = Vec.with_capacity(S7S_REPS)
     for _ in 0..S7S_REPS {
@@ -95,7 +95,7 @@ priv fn s7s_time_m(
         cuda.Gpu.kv_attn_batch_m(l.cells, l.scales,
             sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.part8,
             sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out,
-            npos0, 8u64, l.cap, groups, false)?
+            npos0, 8u64, l.cap, groups, false, false)?
         cuda.Gpu.sync()?
         reps.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
     }
@@ -135,7 +135,7 @@ test "s7s the staging ring answers the shipped kernel bit-for-bit" {
             mq[4u64], mq[5u64], mq[6u64], mq[7u64], sc.part8,
             mo[0u64], mo[1u64], mo[2u64], mo[3u64],
             mo[4u64], mo[5u64], mo[6u64], mo[7u64],
-            npos0, 8u64, l.cap, 170u64, false)?
+            npos0, 8u64, l.cap, 170u64, false, false)?
         cuda.Gpu.sync()?
         let ref: Vec<f32> = Vec.with_capacity(8u64 * n)
         for j in 0..8u64 {
@@ -260,7 +260,7 @@ test "s7s the staging ring answers the shipped kernel bit-for-bit" {
         cuda.Gpu.kv_attn_batch_m(tl.cells, tl.scales,
             tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.q, tsc.part8,
             tsc.out, tsc.out, tsc.out, tsc.out, tsc.out, tsc.out, tsc.out, tsc.out,
-            32u64, 8u64, tl.cap, 1u64, false)?
+            32u64, 8u64, tl.cap, 1u64, false, false)?
         cuda.Gpu.sync()?
         let tref = blood_inference.zeros(32u64 * 8u64 * 130u64)
         cuda.Gpu.download(tsc.part8, mut tref.view_of_mut())?

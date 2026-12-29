@@ -227,7 +227,7 @@ test "S2 NaN: combine zero denominator returns finite zero" {
         // all 128 accumulators for every (head, group), so leaving it uninitialised is what lets an
         // unwritten element show up as a wrong output instead of stale zeros.
         let accepted: bool = try {
-            cuda.Gpu.kv_attn(cells, scales, q, part, out, 0u64, 1u64, 1u64, false)?
+            cuda.Gpu.kv_attn(cells, scales, q, part, out, 0u64, 1u64, 1u64, false, false)?
             true
         } catch {
             _ => false
@@ -301,7 +301,7 @@ test "S2 NaN: combine NaN denominator propagates" {
         }
         cuda.Gpu.upload(q, q_host)?
 
-        cuda.Gpu.kv_attn(cells, scales, q, part, out, 1u64, 1u64, 1u64, false)?
+        cuda.Gpu.kv_attn(cells, scales, q, part, out, 1u64, 1u64, 1u64, false, false)?
         let got = blood_inference.zeros(4096u64)
         cuda.Gpu.download(out, mut got.view_of_mut())?
         let prt = blood_inference.zeros(4160u64)
@@ -366,7 +366,7 @@ test "S2 NaN: kv_put key NaN poisons scale and cells" {
         }
         kv_host[57] = s2_nan()
         cuda.Gpu.upload(kv, kv_host)?
-        cuda.Gpu.kv_put(cells, scales, kv, 0u64, 1u64)?
+        cuda.Gpu.kv_put(cells, scales, kv, 0u64, 1u64, false)?
         let sc = blood_inference.zeros(4u64)
         cuda.Gpu.download(scales, mut sc.view_of_mut())?
         let cl = blood_inference.zeros(128u64)
@@ -378,7 +378,7 @@ test "S2 NaN: kv_put key NaN poisons scale and cells" {
             q_host.push(0.125f32)
         }
         cuda.Gpu.upload(q, q_host)?
-        cuda.Gpu.kv_attn(cells, scales, q, part, out, 1u64, 1u64, 1u64, false)?
+        cuda.Gpu.kv_attn(cells, scales, q, part, out, 1u64, 1u64, 1u64, false, false)?
         let got = blood_inference.zeros(4096u64)
         cuda.Gpu.download(out, mut got.view_of_mut())?
         let prt = blood_inference.zeros(4160u64)
@@ -453,7 +453,7 @@ test "S2 NaN: kv_put value NaN poisons scale and accumulator" {
         }
         kv_host[2u64 * 128u64 + 57u64] = s2_nan()
         cuda.Gpu.upload(kv, kv_host)?
-        cuda.Gpu.kv_put(cells, scales, kv, 0u64, 1u64)?
+        cuda.Gpu.kv_put(cells, scales, kv, 0u64, 1u64, false)?
         let sc = blood_inference.zeros(4u64)
         cuda.Gpu.download(scales, mut sc.view_of_mut())?
         let cl = blood_inference.zeros(128u64)
@@ -464,7 +464,7 @@ test "S2 NaN: kv_put value NaN poisons scale and accumulator" {
             q_host.push(0.125f32)
         }
         cuda.Gpu.upload(q, q_host)?
-        cuda.Gpu.kv_attn(cells, scales, q, part, out, 1u64, 1u64, 1u64, false)?
+        cuda.Gpu.kv_attn(cells, scales, q, part, out, 1u64, 1u64, 1u64, false, false)?
         let got = blood_inference.zeros(4096u64)
         cuda.Gpu.download(out, mut got.view_of_mut())?
         let prt = blood_inference.zeros(4160u64)
@@ -536,7 +536,7 @@ test "S2 NaN: kv_put finite fingerprint unchanged" {
             kv_host.push(s2_finite_mix(i))
         }
         cuda.Gpu.upload(kv, kv_host)?
-        cuda.Gpu.kv_put(cells, scales, kv, 0u64, 1u64)?
+        cuda.Gpu.kv_put(cells, scales, kv, 0u64, 1u64, false)?
         let sc = blood_inference.zeros(4u64)
         cuda.Gpu.download(scales, mut sc.view_of_mut())?
         let cl = blood_inference.zeros(128u64)
@@ -616,7 +616,7 @@ test "S2 NaN: kv_put infinities bit-identical" {
         // Case A: +Inf at key channel 57.
         kv_host[57] = std.f32.from_bits(0x7f80_0000u32)
         cuda.Gpu.upload(kv, kv_host)?
-        cuda.Gpu.kv_put(cells, scales, kv, 0u64, 1u64)?
+        cuda.Gpu.kv_put(cells, scales, kv, 0u64, 1u64, false)?
         let sca = blood_inference.zeros(4u64)
         cuda.Gpu.download(scales, mut sca.view_of_mut())?
         let cla = blood_inference.zeros(128u64)
@@ -625,7 +625,7 @@ test "S2 NaN: kv_put infinities bit-identical" {
         // Case B: -Inf at key channel 57.
         kv_host[57] = std.f32.from_bits(0xff80_0000u32)
         cuda.Gpu.upload(kv, kv_host)?
-        cuda.Gpu.kv_put(cells, scales, kv, 0u64, 1u64)?
+        cuda.Gpu.kv_put(cells, scales, kv, 0u64, 1u64, false)?
         let scb = blood_inference.zeros(4u64)
         cuda.Gpu.download(scales, mut scb.view_of_mut())?
         let clb = blood_inference.zeros(128u64)

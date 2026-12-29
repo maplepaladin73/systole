@@ -1,0 +1,207 @@
+/// P2 engine gate: the NVFP4 caches through the four-lane serving wrappers.
+///
+/// p2a checks the writers against the spec byte for byte on a live cache and p2b checks every
+/// attention reader against the scalar path; this gate checks the layer the server actually calls:
+/// the constructors report the right geometry and fp4 flags, and `kv_attend_dev4` /
+/// `kv_attend_dev4_tab` pick the scalar l4 reader below one wave of groups and the tensor-core m4
+/// reader at the full-depth span (where the group count is capped by KV_M4_GROUPS_MAX), with the
+/// fp4 flag carried into the launch either way. The reference is `kv_attend_dev` (the scalar path,
+/// one lane at a time), so the arms fail on a wrong lane, span, group count or flag.
+namespace glimmer
+
+/// One position's 512 keys-then-values, deterministic and small enough that the fp4 scales stay in
+/// their normal range while every 16-channel group gets a different amax.
+priv fn p2e_row(seed: u64) -> Vec<f32> {
+    let p = blood_inference.pattern(512u64, seed)
+    let out: Vec<f32> = Vec.with_capacity(512u64)
+    for i in 0..512u64 {
+        out.push(p[i] * 0.35f32)
+    }
+    out
+}
+
+/// A small query: the softmax stays smooth, so the comparison tests the fp4 decode and not which of
+/// two saturated argmaxes won.
+priv fn p2e_q(seed: u64) -> Vec<f32> {
+    let p = blood_inference.pattern(32u64 * 128u64, seed)
+    let out: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+    for i in 0..32u64 * 128u64 {
+        out.push(p[i] * 0.004f32)
+    }
+    out
+}
+
+priv fn p2e_pull(buf: cuda.Buffer) -> Vec<f32> needs { cuda.Gpu } fails { cuda.Error } {
+    let got: Vec<f32> = blood_inference.zeros(32u64 * 128u64)
+    cuda.Gpu.download(buf, mut got.view_of_mut())?
+    got
+}
+
+/// Largest |have - want| as a fraction of 1 + |want|: a wrong lane, span, group or fp4 flag is an
+/// error of order one, and the f16 splits of the tensor-core reader sit at 1e-3 of the output scale.
+priv fn p2e_rel_worst(have: [f32], want: [f32]) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..have.len() {
+        let rel = (have[i] - want[i]).abs() / (1.0f32 + want[i].abs())
+        if rel > most {
+            most = rel
+        }
+    }
+    most
+}
+
+test "p2e NVFP4 four-lane cache: constructors and the l4/m4 dispatch" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
+        // ---- structure: layers 0..3 = three window rings (int8) and one global layer (NVFP4) ----
+        let c = kv_new_ranged_split_fp4(4u64, 16384u64, KV_RING, 64u64, 64u64, 0u64, 4u64)?
+        assert kv_bytes(c) == 4u64 * kv_range_bytes_kind(0u64, 4u64, 16384u64, KV_RING, true)
+        for lane in 0..4u64 {
+            let g = kv_layer_at(c, lane, 3u64)?
+            assert g.fp4
+            assert !g.windowed
+            assert g.cap == 16384u64
+            assert g.groups == 256u64
+            assert g.cells.bytes == 16384u64 * 256u64
+            assert g.scales.bytes == 16384u64 * 32u64
+            let w = kv_layer_at(c, lane, 0u64)?
+            assert !w.fp4
+            assert w.windowed
+            assert w.cap == KV_RING
+            assert w.cells.bytes == KV_RING * 512u64
+            assert w.scales.bytes == KV_RING * 16u64
+        }
+        let absent = c.lanes[0u64].layers[4u64]
+        assert !absent.present
+        assert !absent.fp4
+        assert absent.cells.handle == 0u64
+        assert absent.scales.handle == 0u64
+
+        // ---- fill: 13000 positions a lane, a different row every lane, through kv_put_dev4 ----
+        // 13000 > 12288, so kv_span_groups returns the cache's own 256 groups and the four-lane
+        // reader takes the m4 branch; the same cache is then read at short spans to take l4.
+        let nbig = 13000u64
+        let buf4: Vec<cuda.Buffer> = Vec.with_capacity(4u64)
+        for j in 0..4u64 {
+            buf4.push(cuda.Gpu.alloc(512u64 * 4u64)?)
+        }
+        for p in 0..nbig {
+            for j in 0..4u64 {
+                let row = p2e_row(p * 4u64 + j * 131u64 + 1u64)
+                cuda.Gpu.upload(buf4[j], row.view_of())?
+            }
+            kv_put_dev4(c, 3u64, p, p, p, p, buf4[0u64], buf4[1u64], buf4[2u64], buf4[3u64])?
+        }
+        cuda.Gpu.sync()?
+        for lane in 0..4u64 {
+            let ql = p2e_q(11u64 + lane)
+            cuda.Gpu.upload(c.lanes[lane].scratch.q, ql.view_of())?
+        }
+        cuda.Gpu.sync()?
+
+        // ---- arm 1: short spans -> the l4 branch (32, 32, 16, 16 groups; all below the wave) ----
+        let small: [u64; 4] = [512u64, 300u64, 123u64, 64u64]
+        let refs_small: Vec<Vec<f32>> = Vec.with_capacity(4u64)
+        for lane in 0..4u64 {
+            kv_attend_dev(c, lane, 3u64, c.lanes[lane].scratch.q, c.lanes[lane].scratch.out,
+                small[lane])?
+            cuda.Gpu.sync()?
+            refs_small.push(p2e_pull(c.lanes[lane].scratch.out)?)
+        }
+        kv_attend_dev4(c, 3u64,
+            c.lanes[0u64].scratch.q, c.lanes[1u64].scratch.q,
+            c.lanes[2u64].scratch.q, c.lanes[3u64].scratch.q,
+            c.lanes[0u64].scratch.out, c.lanes[1u64].scratch.out,
+            c.lanes[2u64].scratch.out, c.lanes[3u64].scratch.out,
+            small[0], small[1], small[2], small[3])?
+        cuda.Gpu.sync()?
+        let worst_small: f32 = 0.0f32
+        for lane in 0..4u64 {
+            let got = p2e_pull(c.lanes[lane].scratch.out)?
+            let w = p2e_rel_worst(got.view_of(), refs_small[lane].view_of())
+            if w > worst_small {
+                worst_small = w
+            }
+        }
+
+        // ---- arm 2: the full-depth span -> the m4 branch (256 groups, capped to 64 a lane) ----
+        let refs_big: Vec<Vec<f32>> = Vec.with_capacity(4u64)
+        for lane in 0..4u64 {
+            kv_attend_dev(c, lane, 3u64, c.lanes[lane].scratch.q, c.lanes[lane].scratch.out,
+                nbig)?
+            cuda.Gpu.sync()?
+            refs_big.push(p2e_pull(c.lanes[lane].scratch.out)?)
+        }
+        kv_attend_dev4(c, 3u64,
+            c.lanes[0u64].scratch.q, c.lanes[1u64].scratch.q,
+            c.lanes[2u64].scratch.q, c.lanes[3u64].scratch.q,
+            c.lanes[0u64].scratch.out, c.lanes[1u64].scratch.out,
+            c.lanes[2u64].scratch.out, c.lanes[3u64].scratch.out,
+            nbig, nbig, nbig, nbig)?
+        cuda.Gpu.sync()?
+        let worst_big: f32 = 0.0f32
+        for lane in 0..4u64 {
+            let got = p2e_pull(c.lanes[lane].scratch.out)?
+            let w = p2e_rel_worst(got.view_of(), refs_big[lane].view_of())
+            if w > worst_big {
+                worst_big = w
+            }
+        }
+
+        // ---- arm 3: the same full-depth arm through the position table (m4_kv4_pos) ----
+        let tab = cuda.Gpu.alloc(32u64)?
+        cuda.Gpu.kv_pos_put(tab, nbig, nbig, nbig, nbig)?
+        kv_attend_dev4_tab(c, 3u64,
+            c.lanes[0u64].scratch.q, c.lanes[1u64].scratch.q,
+            c.lanes[2u64].scratch.q, c.lanes[3u64].scratch.q,
+            c.lanes[0u64].scratch.out, c.lanes[1u64].scratch.out,
+            c.lanes[2u64].scratch.out, c.lanes[3u64].scratch.out,
+            nbig, nbig, nbig, nbig, tab)?
+        cuda.Gpu.sync()?
+        let worst_tab: f32 = 0.0f32
+        for lane in 0..4u64 {
+            let got = p2e_pull(c.lanes[lane].scratch.out)?
+            let w = p2e_rel_worst(got.view_of(), refs_big[lane].view_of())
+            if w > worst_tab {
+                worst_tab = w
+            }
+        }
+
+        std.sys.Stdio.write_out("  P2E rel worst: l4=${worst_small} m4=${worst_big} m4_pos=${worst_tab}\n")?
+        assert worst_small < 0.02f32
+        assert worst_big < 0.02f32
+        assert worst_tab < 0.02f32
+
+        for j in 0..4u64 {
+            cuda.Gpu.release(buf4[j])?
+        }
+        cuda.Gpu.release(tab)?
+        kv_free(c)
+
+        // ---- the constructors the two servers call: geometry, fp4 flags, exact bytes ----
+        let (f0, f1) = kv_new_four_lane_fp4(4096u64)?
+        assert f0.lanes.len() == 4u64
+        assert f1.lanes.len() == 4u64
+        assert kv_bytes(f0) == 4u64 * kv_range_bytes_kind(0u64, N_LAYER, 4096u64, KV_RING, true)
+        assert kv_bytes(f1) == 4u64 * kv_range_bytes_kind(CORE_START, CORE_END, 4096u64, KV_RING, true)
+        for l in 0..N_LAYER {
+            let la = f0.lanes[0u64].layers[l]
+            assert la.present
+            assert la.fp4 == !is_window(l)
+            assert la.cap == (if is_window(l) { KV_RING } else { 4096u64 })
+            assert la.groups >= 1u64
+            let lb = f1.lanes[0u64].layers[l]
+            assert lb.present == (l >= CORE_START && l < CORE_END)
+            if lb.present {
+                assert lb.fp4 == !is_window(l)
+            }
+        }
+        let one = kv_new_ranged_auto_fp4(1u64, 4096u64, KV_RING, 0u64, N_LAYER)?
+        assert kv_bytes(one) == kv_range_bytes_kind(0u64, N_LAYER, 4096u64, KV_RING, true)
+        assert one.lanes[0u64].layers[3u64].fp4
+        assert !one.lanes[0u64].layers[0u64].fp4
+        assert one.lanes[0u64].layers[3u64].cells.bytes == 4096u64 * 256u64
+        kv_free(f0)
+        kv_free(f1)
+        kv_free(one)
+    }
+}

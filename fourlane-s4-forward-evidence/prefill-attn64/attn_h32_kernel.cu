@@ -79,6 +79,32 @@ __device__ __forceinline__ unsigned short h32_i2h(int v) {
   return h;
 }
 
+// P2 NVFP4 KV: the codec helpers the fp4 cells need, kept local (h32_ prefix) so this file stays
+// standalone for NVRTC; the decoder is basalt's kv4_decode8 rule (E2M1 code x E4M3 group scale).
+__device__ __forceinline__ float h32_kv4_sval(unsigned b) {
+  const unsigned e = (b >> 3) & 15u;
+  const unsigned m = b & 7u;
+  const float mag = (e == 0u) ? ((float) m * 0.001953125f)
+                              : __int_as_float((int) (((e + 120u) << 23) | (m << 20)));
+  return (b & 0x80u) ? -mag : mag;
+}
+__device__ __forceinline__ float h32_kv4_mag(unsigned nib) {
+  return (nib == 0u) ? 0.0f : (nib == 1u) ? 0.5f : (nib == 2u) ? 1.0f : (nib == 3u) ? 1.5f
+       : (nib == 4u) ? 2.0f : (nib == 5u) ? 3.0f : (nib == 6u) ? 4.0f : 6.0f;
+}
+__device__ __forceinline__ void h32_kv4_pair(unsigned b, float * lo, float * hi) {
+  const float a = h32_kv4_mag(b & 7u);
+  const float c = h32_kv4_mag((b >> 4) & 7u);
+  *lo = (b & 8u) ? -a : a;
+  *hi = (b & 0x80u) ? -c : c;
+}
+__device__ __forceinline__ unsigned h32_kv4_pack2(float a, float b) {
+  unsigned short ha, hb;
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(ha) : "f"(a));
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hb) : "f"(b));
+  return ((unsigned) ha) | (((unsigned) hb) << 16);
+}
+
 // one 16 int8 chunk -> 8 packed f16 pairs (d0,d1), (d2,d3), ...
 __device__ __forceinline__ void h32_pack16(const uint4 q, unsigned w[8]) {
   const unsigned u[4] = {q.x, q.y, q.z, q.w};
@@ -116,7 +142,8 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
     long long npos, long long cap, long long groups,
     long long windowed, long long nbatch,
     const signed char * __restrict__ snap_cells,
-    const float * __restrict__ snap_scales) {
+    const float * __restrict__ snap_scales,
+    long long fp4) {
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -143,6 +170,12 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
   unsigned short * v16t = (unsigned short *) (dynsm + 32 * H32_SK * 4);   // 128 dims x 34 halves (32 + 2 pad)
   float * ksfb = (float *) (dynsm + 32 * H32_SK * 4 + 128 * H32_SV * 2);       // 2 slots x 32 k scales + 2 x 32 v scales
   signed char * rawt = (signed char *) (dynsm + 32 * H32_SK * 4 + 128 * H32_SV * 2 + 512);  // 32 x 256 B raw K|V
+  __shared__ unsigned kv4_lut16[256];
+  __shared__ unsigned short kv4_slut[256];
+  if (fp4 != 0) {
+    kv4_lut_build((unsigned) tid, kv4_lut16, kv4_slut);
+    kv4_lut_build((unsigned) (tid + 128), kv4_lut16, kv4_slut);
+  }
 
   // ---- Q A-fragments into registers: lane (g4, t4) holds the m16n8k16 A layout of rows g4 and
   // g4+8 over all 8 k-chunks, hi and lo (same split as the shipped Q staging) ----
@@ -184,6 +217,24 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
     long long pis = p0s + lr;
     if (pis >= end) pis = begin;
     const long long slots = (windowed != 0) ? (pis % cap) : pis;
+    if (fp4 != 0) {
+      // NVFP4 cell: 128 code bytes (K 64 | V 64) and 16 scale bytes (K 8 | V 8) a position, half
+      // the int8 tile's bytes; codes into rawt[0, 4096) with the same XOR piece swizzle (4 pieces
+      // a 64-B half), scales into rawt[4096, 5120) double-buffered 16 B a cell. A global layer
+      // never wraps, so there is no snapshot row to resolve here.
+      const signed char * c4 = cells + slots * 256 + kvh * 64;
+      const char * s4 = (const char *) scales + slots * 32 + kvh * 16;
+      const int sw = lr & 3;
+      h32_cp16(rawt + lr * 128 + (lq ^ sw) * 16, c4 + lq * 16);
+      h32_cp16(rawt + lr * 128 + 64 + (lq ^ sw) * 16, c4 + 128 + lq * 16);
+      if (lq == 0) {
+        h32_cp16(rawt + 4096 + sl * 512 + lr * 16, s4);
+        ksfb[sl * 64 + lr] = 1.0f;
+        ksfb[sl * 64 + 32 + lr] = 1.0f;
+      }
+      h32_cp_commit();
+      return;
+    }
     const signed char * cps = cells + slots * 512;
     const float * sps = scales + slots * 4;
     if (snap_cells != 0 && windowed != 0 && pis < npos - 1) {
@@ -220,7 +271,36 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
     // thread (c0, dblk) owns cells c0, c0+1 and dims d0..d0+15.  The K piece ch = dblk lands
     // at k16[c][d0/2 .. d0/2+7] (16 codes = 8 u32 f16-pair words), the V piece 8+ch enters
     // v16t[d0..d0+15][c].
-    {
+    if (fp4 != 0) {
+      // thread (c0, dblk) owns cells c0, c0+1 and dim group dblk (16 dims = one NVFP4 group):
+      // 8 code bytes and one scale byte a cell for K, and the same for V. The decoded values are
+      // exact f16 (E2M1 code x E4M3 scale), so the mma body below is the int8 one unchanged:
+      // ksf/vsf are 1.0 and the group scales are already in the values.
+      const int ch = dblk >> 1;            // 16-B piece in the 64-B K or V half
+      const int half = dblk & 1;           // which 8 bytes of that piece
+      const unsigned char * sb = (const unsigned char *) (rawt + 4096 + cur * 512);
+      const unsigned ks0 = (unsigned) kv4_slut[sb[c0 * 16 + dblk]];
+      const unsigned ks1 = (unsigned) kv4_slut[sb[(c0 + 1) * 16 + dblk]];
+      const unsigned vs0 = (unsigned) kv4_slut[sb[c0 * 16 + 8 + dblk]];
+      const unsigned vs1 = (unsigned) kv4_slut[sb[(c0 + 1) * 16 + 8 + dblk]];
+      const unsigned char * k0p = (const unsigned char *) (rawt + c0 * 128 + (ch ^ (c0 & 3)) * 16 + half * 8);
+      const unsigned char * k1p = (const unsigned char *) (rawt + (c0 + 1) * 128 + (ch ^ ((c0 + 1) & 3)) * 16 + half * 8);
+      const unsigned char * v0p = k0p + 64;
+      const unsigned char * v1p = k1p + 64;
+      unsigned * kd0 = k16 + (size_t) c0 * H32_SK + (d0 >> 1);
+      unsigned * kd1 = k16 + (size_t) (c0 + 1) * H32_SK + (d0 >> 1);
+      for (int j = 0; j < 8; ++j) {
+        kd0[j] = kv4_h2mul(kv4_lut16[k0p[j]], ks0);
+        kd1[j] = kv4_h2mul(kv4_lut16[k1p[j]], ks1);
+      }
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const unsigned m0 = kv4_h2mul(kv4_lut16[v0p[j]], vs0);
+        const unsigned m1 = kv4_h2mul(kv4_lut16[v1p[j]], vs1);
+        *(unsigned *) (v16t + (size_t) (d0 + j * 2) * H32_SV + c0) = (m0 & 0xffffu) | (m1 << 16);
+        *(unsigned *) (v16t + (size_t) (d0 + j * 2 + 1) * H32_SV + c0) = (m0 >> 16) | (m1 & 0xffff0000u);
+      }
+    } else {
       const int ch = d0 >> 4;
       const int krow0 = ch ^ (c0 & 7);
       const int krow1 = ch ^ ((c0 + 1) & 7);
@@ -394,3 +474,4 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32(
     out1[2 + nt * 8 + t4 * 2 + 1] = dreg[nt * 4 + 3];
   }
 }
+

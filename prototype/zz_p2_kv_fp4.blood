@@ -1,0 +1,554 @@
+/// P2: the NVFP4 KV cache for the 13 global layers, against the spec.
+///
+/// The format (Meta NVFP4, as basalt's `kv_fp4.cuh` uses it): per 16-channel group one E4M3 scale
+/// byte (amax/6, round-to-nearest-even, satfinite) and sixteen E2M1 codes (0,.5,1,1.5,2,3,4,6,
+/// bit 3 the sign, ties to even); the decode is the code's magnitude times the decoded scale.
+/// A global position is 288 bytes -- 256 code bytes + 32 scale bytes -- against int8's 528, and the
+/// windowed rings stay int8. The host encoder in glimmer_kv.blood is the independent oracle.
+///
+/// Arms:
+///   p2a  the writers (`kv_write`, `kv_put_dev`, `kv_put_dev8`, `kv_put_dev64`, `kv_put_dev4`, the
+///        position-table form) write the spec's cell and scale bytes exactly, slot for slot;
+///   p2b  every attention reader (scalar `kv_attn`, the 8-row batch `m`, the four-lane `m4`/`l4`,
+///        their position-table forms and the 64-row `H32`) answers what the scalar device path
+///        answers on the same NVFP4 cells;
+///   p2c  rate: four-lane decode `kv_attn_m4` and the 64-row prefill `kv_attn_batch_h32` at 262144
+///        positions, int8 against fp4.
+namespace glimmer
+
+priv const P2F_CAP: u64 = 262144u64
+priv const P2F_LAYER: u64 = 3u64
+priv const P2F_REPS: u64 = 9u64
+
+priv fn p2f_median(v: Vec<f32>) -> f32 {
+    let pick: f32 = v[0u64]
+    let half = v.len() / 2u64
+    for i in 0..v.len() {
+        let lo: u64 = 0u64
+        let hi: u64 = 0u64
+        for j in 0..v.len() {
+            if v[j] < v[i] {
+                lo = lo + 1u64
+            }
+            if v[j] > v[i] {
+                hi = hi + 1u64
+            }
+        }
+        if lo <= half && hi <= half {
+            pick = v[i]
+        }
+    }
+    pick
+}
+
+/// A position's keys and values, deterministic and spread over the probe's range so every group's
+/// scale and every code level is exercised; the per-head factors are the int8 test's own, so all
+/// four scale groups of a position differ.
+priv fn p2f_kv(pos: u64) -> (Vec<f32>, Vec<f32>) {
+    let k: Vec<f32> = Vec.with_capacity(256u64)
+    let v: Vec<f32> = Vec.with_capacity(256u64)
+    for i in 0..256u64 {
+        let head = i / 128u64
+        k.push(probe(pos, i) * key_scale_factor(head))
+        v.push(probe(pos + 1000u64, i) * value_scale_factor(head))
+    }
+    (k, v)
+}
+
+/// 512 values the way the writers take them: keys then values.
+priv fn p2f_both(pos: u64) -> Vec<f32> {
+    let (k, v) = p2f_kv(pos)
+    let both: Vec<f32> = Vec.with_capacity(512u64)
+    for i in 0..256u64 {
+        both.push(k[i])
+    }
+    for i in 0..256u64 {
+        both.push(v[i])
+    }
+    both
+}
+
+/// Number of 4-byte words of `got` at word `goff` that differ from `want`'s bytes at `woff`.
+priv fn p2f_diff_words(got: [f32], want: [u8], goff: u64, woff: u64, nwords: u64) -> u64 {
+    let bad: u64 = 0u64
+    for i in 0..nwords {
+        let b = woff + i * 4u64
+        let w = want[b].to_u32() | (want[b + 1u64].to_u32() << 8u32)
+            | (want[b + 2u64].to_u32() << 16u32) | (want[b + 3u64].to_u32() << 24u32)
+        if got[goff + i].to_bits() != w {
+            bad = bad + 1u64
+        }
+    }
+    bad
+}
+
+/// Bad words for one slot: the 64 cell words and the 8 scale words of a position in the fp4 layer.
+priv fn p2f_check_slot(gotc: [f32], gots: [f32], slot: u64, both: [f32]) -> u64 {
+    let (rc, rs) = fp4_reference_cells(both)
+    p2f_diff_words(gotc, rc.view_of(), slot * 64u64, 0u64, 64u64)
+        + p2f_diff_words(gots, rs.view_of(), slot * 8u64, 0u64, 8u64)
+}
+
+/// Largest |have - want| as a fraction of 1 + |want| over the first n floats: the tensor-core
+/// readers convert to f16 where the scalar path keeps f32, so agreement is asserted at 1% of the
+/// output's scale and a wrong lane, slot, group or scale is an error of order one.
+priv fn p2f_rel_worst(have: [f32], want: [f32], n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (have[i] - want[i]).abs()
+        let rel = d / (1.0f32 + want[i].abs())
+        if rel > most {
+            most = rel
+        }
+    }
+    most
+}
+
+/// The 4096 floats a query buffer holds, read back to the host.
+priv fn p2f_pull(buf: cuda.Buffer) -> Vec<f32> needs { cuda.Gpu } fails { cuda.Error } {
+    let got: Vec<f32> = blood_inference.zeros(32u64 * 128u64)
+    cuda.Gpu.download(buf, mut got.view_of_mut())?
+    got
+}
+
+/// A small query: the softmax stays smooth, so scalar against tensor cores tests the decode and
+/// not which of two saturated argmaxes won.
+priv fn p2f_q(seed: u64) -> Vec<f32> {
+    let base = blood_inference.pattern(32u64 * 128u64, seed)
+    let q: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+    for i in 0..32u64 * 128u64 {
+        q.push(base[i] * 0.004f32)
+    }
+    q
+}
+
+test "p2a NVFP4 writers write the spec's cells and scales byte for byte" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
+        // Layers 0..2 windowed (int8), layer 3 global (NVFP4); four lanes, capacity 128 / 32.
+        let c = kv_new_ranged_split_fp4(4u64, 128u64, 32u64, 128u64, 32u64, 0u64, 4u64)?
+        let l3 = kv_layer_at(c, 0u64, 3u64)?
+        let l0 = kv_layer_at(c, 0u64, 0u64)?
+        assert l3.fp4
+        assert l3.cells.bytes == 128u64 * 256u64
+        assert l3.scales.bytes == 128u64 * 32u64
+        assert !l0.fp4
+        assert l0.cells.bytes == 32u64 * 512u64
+        assert l0.scales.bytes == 32u64 * 16u64
+        // 288 + 528 = 816 bytes a position for one global + one ring layer, a lane: four lanes of
+        // three rings and one global layer = 4 * (3 * 32 * 528 + 128 * 288) = 350208 B.
+        assert kv_bytes(c) == 4u64 * (3u64 * (32u64 * 528u64) + 128u64 * 288u64)
+        let gotc: Vec<f32> = blood_inference.zeros(l3.cap * 256u64 / 4u64)
+        let gots: Vec<f32> = blood_inference.zeros(l3.cap * 32u64 / 4u64)
+
+        // 1) kv_write (the per-position host-side writer), position 3.
+        let (k3, v3) = p2f_kv(3u64)
+        kv_write(c, 0u64, 3u64, 3u64, k3.view_of(), v3.view_of())?
+        cuda.Gpu.sync()?
+        cuda.Gpu.download(l3.cells, mut gotc.view_of_mut())?
+        cuda.Gpu.download(l3.scales, mut gots.view_of_mut())?
+        let bad_w = p2f_check_slot(gotc.view_of(), gots.view_of(), 3u64, p2f_both(3u64).view_of())
+        // The untouched slot 0 stays zero: the write landed at the slot the position names.
+        assert gotc[0u64].to_bits() == 0u32
+        assert gots[0u64].to_bits() == 0u32
+
+        // 2) kv_put_dev, position 5.
+        let b5 = p2f_both(5u64)
+        let d5 = cuda.Gpu.alloc(512u64 * 4u64)?
+        cuda.Gpu.upload(d5, b5.view_of())?
+        kv_put_dev(c, 0u64, 3u64, 5u64, d5)?
+        cuda.Gpu.sync()?
+        cuda.Gpu.download(l3.cells, mut gotc.view_of_mut())?
+        cuda.Gpu.download(l3.scales, mut gots.view_of_mut())?
+        let bad_dev = p2f_check_slot(gotc.view_of(), gots.view_of(), 5u64, b5.view_of())
+
+        // 3) kv_put_dev8, positions 8..15.
+        let b8: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for j in 0..8u64 {
+            let bj = p2f_both(8u64 + j)
+            let dj = cuda.Gpu.alloc(512u64 * 4u64)?
+            cuda.Gpu.upload(dj, bj.view_of())?
+            b8.push(dj)
+        }
+        kv_put_dev8(c, 0u64, 3u64, 8u64,
+            b8[0u64], b8[1u64], b8[2u64], b8[3u64],
+            b8[4u64], b8[5u64], b8[6u64], b8[7u64])?
+        cuda.Gpu.sync()?
+        cuda.Gpu.download(l3.cells, mut gotc.view_of_mut())?
+        cuda.Gpu.download(l3.scales, mut gots.view_of_mut())?
+        let bad_b8: u64 = 0u64
+        for j in 0..8u64 {
+            bad_b8 = bad_b8 + p2f_check_slot(gotc.view_of(), gots.view_of(), 8u64 + j,
+                p2f_both(8u64 + j).view_of())
+        }
+
+        // 4) kv_put_dev64, positions 16..79.
+        let rows = 64u64
+        let big: Vec<f32> = Vec.with_capacity(rows * 512u64)
+        for j in 0..rows {
+            let bj = p2f_both(16u64 + j)
+            for i in 0..512u64 {
+                big.push(bj[i])
+            }
+        }
+        let db = cuda.Gpu.alloc(rows * 512u64 * 4u64)?
+        cuda.Gpu.upload(db, big.view_of())?
+        kv_put_dev64(c, 0u64, 3u64, 16u64, rows, db)?
+        cuda.Gpu.sync()?
+        cuda.Gpu.download(l3.cells, mut gotc.view_of_mut())?
+        cuda.Gpu.download(l3.scales, mut gots.view_of_mut())?
+        let bad_b64: u64 = 0u64
+        for j in 0..rows {
+            bad_b64 = bad_b64 + p2f_check_slot(gotc.view_of(), gots.view_of(), 16u64 + j,
+                p2f_both(16u64 + j).view_of())
+        }
+
+        // 5) kv_put_dev4, positions 80..83 on lanes 0..3 (a different pair a lane).
+        let b4: Vec<cuda.Buffer> = Vec.with_capacity(4u64)
+        for j in 0..4u64 {
+            let bj = p2f_both(80u64 + j)
+            let dj = cuda.Gpu.alloc(512u64 * 4u64)?
+            cuda.Gpu.upload(dj, bj.view_of())?
+            b4.push(dj)
+        }
+        kv_put_dev4(c, 3u64, 80u64, 81u64, 82u64, 83u64, b4[0u64], b4[1u64], b4[2u64], b4[3u64])?
+        cuda.Gpu.sync()?
+        let bad_l4: u64 = 0u64
+        for j in 0..4u64 {
+            let la = kv_layer_at(c, j, 3u64)?
+            let gca: Vec<f32> = blood_inference.zeros(la.cap * 256u64 / 4u64)
+            let gsa: Vec<f32> = blood_inference.zeros(la.cap * 32u64 / 4u64)
+            cuda.Gpu.download(la.cells, mut gca.view_of_mut())?
+            cuda.Gpu.download(la.scales, mut gsa.view_of_mut())?
+            bad_l4 = bad_l4 + p2f_check_slot(gca.view_of(), gsa.view_of(), 80u64 + j,
+                p2f_both(80u64 + j).view_of())
+        }
+
+        // 6) kv_put_dev4_tab, positions 84..87 through the one-word position table.
+        let tab = cuda.Gpu.alloc(32u64)?
+        let t4: Vec<cuda.Buffer> = Vec.with_capacity(4u64)
+        for j in 0..4u64 {
+            let bj = p2f_both(84u64 + j)
+            let dj = cuda.Gpu.alloc(512u64 * 4u64)?
+            cuda.Gpu.upload(dj, bj.view_of())?
+            t4.push(dj)
+        }
+        cuda.Gpu.kv_pos_put(tab, 85u64, 86u64, 87u64, 88u64)?
+        kv_put_dev4_tab(c, 3u64, 84u64, 85u64, 86u64, 87u64,
+            t4[0u64], t4[1u64], t4[2u64], t4[3u64], tab)?
+        cuda.Gpu.sync()?
+        let bad_tab: u64 = 0u64
+        for j in 0..4u64 {
+            let la = kv_layer_at(c, j, 3u64)?
+            let gca: Vec<f32> = blood_inference.zeros(la.cap * 256u64 / 4u64)
+            let gsa: Vec<f32> = blood_inference.zeros(la.cap * 32u64 / 4u64)
+            cuda.Gpu.download(la.cells, mut gca.view_of_mut())?
+            cuda.Gpu.download(la.scales, mut gsa.view_of_mut())?
+            bad_tab = bad_tab + p2f_check_slot(gca.view_of(), gsa.view_of(), 84u64 + j,
+                p2f_both(84u64 + j).view_of())
+        }
+
+        // The windowed ring is still the int8 layout: a write there leaves 512-byte cells and the
+        // four-scale rule's bytes (checked as "not zero" against the fp4 writer's reinterpretation).
+        let (k0, v0) = p2f_kv(2u64)
+        kv_write(c, 0u64, 0u64, 2u64, k0.view_of(), v0.view_of())?
+        cuda.Gpu.sync()?
+        let gl0 = kv_layer_at(c, 0u64, 0u64)?
+        let g0c: Vec<f32> = blood_inference.zeros(gl0.cap * 512u64 / 4u64)
+        cuda.Gpu.download(gl0.cells, mut g0c.view_of_mut())?
+        assert g0c[2u64 * 128u64].to_bits() != 0u32
+
+        std.sys.Stdio.write_out("  P2A bad words: write=${bad_w} dev=${bad_dev} b8=${bad_b8} b64=${bad_b64} l4=${bad_l4} tab=${bad_tab}\n")?
+        assert bad_w == 0u64
+        assert bad_dev == 0u64
+        assert bad_b8 == 0u64
+        assert bad_b64 == 0u64
+        assert bad_l4 == 0u64
+        assert bad_tab == 0u64
+    }
+}
+
+test "p2b every attention reader agrees with the scalar path on NVFP4 cells" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
+        // Layer 3 global at 512 positions, 32-position groups (16 groups), four lanes; the rings
+        // stay int8. The scratch is sized for 16 groups: part8 2.1 MB a lane.
+        let c = kv_new_ranged_split_fp4(4u64, 512u64, 64u64, 32u64, 32u64, 0u64, 4u64)?
+        // Every lane the same 512 positions, written with the 64-row writer.
+        let rows = 64u64
+        let buf = cuda.Gpu.alloc(rows * 512u64 * 4u64)?
+        for chunk in 0..8u64 {
+            let pos0 = chunk * rows
+            let h: Vec<f32> = Vec.with_capacity(rows * 512u64)
+            for r in 0..rows {
+                let bj = p2f_both(pos0 + r)
+                for i in 0..512u64 {
+                    h.push(bj[i])
+                }
+            }
+            cuda.Gpu.upload(buf, h.view_of())?
+            for lane in 0..4u64 {
+                kv_put_dev64(c, lane, 3u64, pos0, rows, buf)?
+            }
+        }
+        cuda.Gpu.sync()?
+
+        // A distinct small query a lane, uploaded into each lane's scratch.
+        for lane in 0..4u64 {
+            let ql = p2f_q(11u64 + lane)
+            cuda.Gpu.upload(c.lanes[lane].scratch.q, ql.view_of())?
+        }
+        cuda.Gpu.sync()?
+
+        // The scalar device path is the reference, one npos extraction a lane:
+        // lane 0 at 512, lane 1 at 300, lane 2 at 123, lane 3 at 64 positions.
+        let spans: [u64; 4] = [512u64, 300u64, 123u64, 64u64]
+        let refs: Vec<Vec<f32>> = Vec.with_capacity(4u64)
+        for lane in 0..4u64 {
+            kv_attend_dev(c, lane, 3u64, c.lanes[lane].scratch.q, c.lanes[lane].scratch.out,
+                spans[lane])?
+            cuda.Gpu.sync()?
+            refs.push(p2f_pull(c.lanes[lane].scratch.out)?)
+        }
+        let l0 = kv_layer_at(c, 0u64, 3u64)?
+
+        // 1) kv_attend_dev4 (l4 or m4 as the branch picks; here groups 16 < wave so l4).
+        kv_attend_dev4(c, 3u64,
+            c.lanes[0u64].scratch.q, c.lanes[1u64].scratch.q,
+            c.lanes[2u64].scratch.q, c.lanes[3u64].scratch.q,
+            c.lanes[0u64].scratch.out, c.lanes[1u64].scratch.out,
+            c.lanes[2u64].scratch.out, c.lanes[3u64].scratch.out,
+            spans[0], spans[1], spans[2], spans[3])?
+        cuda.Gpu.sync()?
+        let worst_l4: f32 = 0.0f32
+        for lane in 0..4u64 {
+            let got = p2f_pull(c.lanes[lane].scratch.out)?
+            let w = p2f_rel_worst(got.view_of(), refs[lane].view_of(), 32u64 * 128u64)
+            if w > worst_l4 {
+                worst_l4 = w
+            }
+        }
+
+        // 2) kv_attend_dev4_tab: the same spans through the position table.
+        let tab = cuda.Gpu.alloc(32u64)?
+        cuda.Gpu.kv_pos_put(tab, spans[0], spans[1], spans[2], spans[3])?
+        kv_attend_dev4_tab(c, 3u64,
+            c.lanes[0u64].scratch.q, c.lanes[1u64].scratch.q,
+            c.lanes[2u64].scratch.q, c.lanes[3u64].scratch.q,
+            c.lanes[0u64].scratch.out, c.lanes[1u64].scratch.out,
+            c.lanes[2u64].scratch.out, c.lanes[3u64].scratch.out,
+            spans[0], spans[1], spans[2], spans[3], tab)?
+        cuda.Gpu.sync()?
+        let worst_l4p: f32 = 0.0f32
+        for lane in 0..4u64 {
+            let got = p2f_pull(c.lanes[lane].scratch.out)?
+            let w = p2f_rel_worst(got.view_of(), refs[lane].view_of(), 32u64 * 128u64)
+            if w > worst_l4p {
+                worst_l4p = w
+            }
+        }
+
+        // 3) kv_attn_m4 directly, at the group counts the span table picks (16, 16, 16, 2).
+        let l1 = kv_layer_at(c, 1u64, 3u64)?
+        let l2 = kv_layer_at(c, 2u64, 3u64)?
+        let l3 = kv_layer_at(c, 3u64, 3u64)?
+        cuda.Gpu.kv_attn_m4(l0.cells, l1.cells, l2.cells, l3.cells,
+            l0.scales, l1.scales, l2.scales, l3.scales,
+            c.lanes[0u64].scratch.q, c.lanes[1u64].scratch.q,
+            c.lanes[2u64].scratch.q, c.lanes[3u64].scratch.q,
+            c.lanes[0u64].scratch.part8, c.lanes[1u64].scratch.part8,
+            c.lanes[2u64].scratch.part8, c.lanes[3u64].scratch.part8,
+            c.lanes[0u64].scratch.out, c.lanes[1u64].scratch.out,
+            c.lanes[2u64].scratch.out, c.lanes[3u64].scratch.out,
+            spans[0], spans[1], spans[2], spans[3],
+            16u64, 16u64, 16u64, 2u64,
+            l0.cap, l0.windowed, l0.fp4)?
+        cuda.Gpu.sync()?
+        let worst_m4: f32 = 0.0f32
+        for lane in 0..4u64 {
+            let got = p2f_pull(c.lanes[lane].scratch.out)?
+            let w = p2f_rel_worst(got.view_of(), refs[lane].view_of(), 32u64 * 128u64)
+            if w > worst_m4 {
+                worst_m4 = w
+            }
+        }
+
+        // 4) kv_attn_m4_pos, the same through the table.
+        cuda.Gpu.kv_attn_m4_pos(l0.cells, l1.cells, l2.cells, l3.cells,
+            l0.scales, l1.scales, l2.scales, l3.scales,
+            c.lanes[0u64].scratch.q, c.lanes[1u64].scratch.q,
+            c.lanes[2u64].scratch.q, c.lanes[3u64].scratch.q,
+            c.lanes[0u64].scratch.part8, c.lanes[1u64].scratch.part8,
+            c.lanes[2u64].scratch.part8, c.lanes[3u64].scratch.part8,
+            c.lanes[0u64].scratch.out, c.lanes[1u64].scratch.out,
+            c.lanes[2u64].scratch.out, c.lanes[3u64].scratch.out,
+            tab, 16u64, 16u64, 16u64, 2u64, l0.cap, l0.windowed, l0.fp4)?
+        cuda.Gpu.sync()?
+        let worst_m4p: f32 = 0.0f32
+        for lane in 0..4u64 {
+            let got = p2f_pull(c.lanes[lane].scratch.out)?
+            let w = p2f_rel_worst(got.view_of(), refs[lane].view_of(), 32u64 * 128u64)
+            if w > worst_m4p {
+                worst_m4p = w
+            }
+        }
+
+        // 5) kv_attend_dev8 (the m kernel): 8 rows, row j attends 400 + j positions, lane 0.
+        let q8: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let o8: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let q8h: Vec<Vec<f32>> = Vec.with_capacity(8u64)
+        for j in 0..8u64 {
+            let qj = p2f_q(31u64 + j)
+            let qb = cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?
+            cuda.Gpu.upload(qb, qj.view_of())?
+            q8.push(qb)
+            q8h.push(qj)
+            o8.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+        }
+        kv_attend_dev8(c, 0u64, 3u64,
+            q8[0u64], q8[1u64], q8[2u64], q8[3u64], q8[4u64], q8[5u64], q8[6u64], q8[7u64],
+            o8[0u64], o8[1u64], o8[2u64], o8[3u64], o8[4u64], o8[5u64], o8[6u64], o8[7u64],
+            400u64, 0u64)?
+        cuda.Gpu.sync()?
+        let worst_m8: f32 = 0.0f32
+        for j in 0..8u64 {
+            let want = kv_attend(c, 0u64, 3u64, q8h[j].view_of(), 400u64 + j)?
+            let got = p2f_pull(o8[j])?
+            let w = p2f_rel_worst(got.view_of(), want.view_of(), 32u64 * 128u64)
+            if w > worst_m8 {
+                worst_m8 = w
+            }
+        }
+
+        // 6) kv_attend_dev64 (H32): 64 rows at pos0 = 384, row j attends 385 + j positions, lane 0.
+        let q64 = cuda.Gpu.alloc(64u64 * 32u64 * 128u64 * 4u64)?
+        let o64 = cuda.Gpu.alloc(64u64 * 32u64 * 128u64 * 4u64)?
+        let q64h = blood_inference.pattern(64u64 * 32u64 * 128u64, 71u64)
+        let q64s: Vec<f32> = Vec.with_capacity(64u64 * 32u64 * 128u64)
+        for i in 0..64u64 * 32u64 * 128u64 {
+            q64s.push(q64h[i] * 0.004f32)
+        }
+        cuda.Gpu.upload(q64, q64s.view_of())?
+        kv_attend_dev64(mut c, 0u64, 3u64, q64, o64, 384u64, false)?
+        cuda.Gpu.sync()?
+        let o64h: Vec<f32> = blood_inference.zeros(64u64 * 32u64 * 128u64)
+        cuda.Gpu.download(o64, mut o64h.view_of_mut())?
+        let worst_h32: f32 = 0.0f32
+        for j in 0..64u64 {
+            let want = kv_attend(c, 0u64, 3u64,
+                q64s.view_of()[j * 4096u64..(j + 1u64) * 4096u64], 385u64 + j)?
+            let w = p2f_rel_worst(o64h.view_of()[j * 4096u64..(j + 1u64) * 4096u64],
+                want.view_of(), 32u64 * 128u64)
+            if w > worst_h32 {
+                worst_h32 = w
+            }
+        }
+
+        std.sys.Stdio.write_out("  P2B rel worst: l4=${worst_l4} l4_pos=${worst_l4p} m4=${worst_m4} m4_pos=${worst_m4p} m8=${worst_m8} h32=${worst_h32}\n")?
+        assert worst_l4 < 0.02f32
+        assert worst_l4p < 0.02f32
+        assert worst_m4 < 0.02f32
+        assert worst_m4p < 0.02f32
+        assert worst_m8 < 0.02f32
+        assert worst_h32 < 0.05f32
+    }
+}
+
+test "p2c NVFP4 rate: four-lane m4 decode and 64-row H32 prefill at 262144" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
+        // The wave group size at 262144 (ceil(cap / wave) = 1543 positions, 170 groups) so the
+        // scratch is the serving shape: part8 22.6 MB a lane, part 2.8 MB.
+        let c8 = kv_new_ranged_split(4u64, P2F_CAP, KV_RING, 1543u64, 64u64, 3u64, 4u64)?
+        let c4 = kv_new_ranged_split_fp4(4u64, P2F_CAP, KV_RING, 1543u64, 64u64, 3u64, 4u64)?
+        let b8 = kv_bytes(c8)
+        let b4 = kv_bytes(c4)
+        std.sys.Stdio.write_out("  P2C KV bytes, four lanes, layer 3 only: int8=${b8} fp4=${b4} saved=${b8 - b4}\n")?
+        assert b8 == 553648128u64
+        assert b4 == 301989888u64
+        let (kw, vw) = p2f_kv(P2F_CAP - 1u64)
+        for lane in 0..4u64 {
+            kv_write(c8, lane, 3u64, P2F_CAP - 1u64, kw.view_of(), vw.view_of())?
+            kv_write(c4, lane, 3u64, P2F_CAP - 1u64, kw.view_of(), vw.view_of())?
+        }
+        let qh = blood_inference.pattern(32u64 * 128u64, 11u64)
+        for lane in 0..4u64 {
+            cuda.Gpu.upload(c8.lanes[lane].scratch.q, qh.view_of())?
+            cuda.Gpu.upload(c4.lanes[lane].scratch.q, qh.view_of())?
+        }
+        cuda.Gpu.sync()?
+
+        // Decode: four lanes, one layer, npos 262144, groups 64 (KV_M4_GROUPS_MAX, the count the
+        // m4 branch caps the wave's 170 at).
+        for which in 0..2u64 {
+            let cx = if which == 0u64 { c8 } else { c4 }
+            let l0 = kv_layer_at(cx, 0u64, 3u64)?
+            let l1 = kv_layer_at(cx, 1u64, 3u64)?
+            let l2 = kv_layer_at(cx, 2u64, 3u64)?
+            let l3 = kv_layer_at(cx, 3u64, 3u64)?
+            cuda.Gpu.kv_attn_m4(l0.cells, l1.cells, l2.cells, l3.cells,
+                l0.scales, l1.scales, l2.scales, l3.scales,
+                cx.lanes[0u64].scratch.q, cx.lanes[1u64].scratch.q,
+                cx.lanes[2u64].scratch.q, cx.lanes[3u64].scratch.q,
+                cx.lanes[0u64].scratch.part8, cx.lanes[1u64].scratch.part8,
+                cx.lanes[2u64].scratch.part8, cx.lanes[3u64].scratch.part8,
+                cx.lanes[0u64].scratch.out, cx.lanes[1u64].scratch.out,
+                cx.lanes[2u64].scratch.out, cx.lanes[3u64].scratch.out,
+                P2F_CAP, P2F_CAP, P2F_CAP, P2F_CAP,
+                64u64, 64u64, 64u64, 64u64,
+                l0.cap, l0.windowed, l0.fp4)?
+            cuda.Gpu.sync()?
+            let reps: Vec<f32> = Vec.with_capacity(P2F_REPS)
+            for _ in 0..P2F_REPS {
+                let t0 = std.sys.Clock.now()
+                cuda.Gpu.kv_attn_m4(l0.cells, l1.cells, l2.cells, l3.cells,
+                    l0.scales, l1.scales, l2.scales, l3.scales,
+                    cx.lanes[0u64].scratch.q, cx.lanes[1u64].scratch.q,
+                    cx.lanes[2u64].scratch.q, cx.lanes[3u64].scratch.q,
+                    cx.lanes[0u64].scratch.part8, cx.lanes[1u64].scratch.part8,
+                    cx.lanes[2u64].scratch.part8, cx.lanes[3u64].scratch.part8,
+                    cx.lanes[0u64].scratch.out, cx.lanes[1u64].scratch.out,
+                    cx.lanes[2u64].scratch.out, cx.lanes[3u64].scratch.out,
+                    P2F_CAP, P2F_CAP, P2F_CAP, P2F_CAP,
+                    64u64, 64u64, 64u64, 64u64,
+                    l0.cap, l0.windowed, l0.fp4)?
+                cuda.Gpu.sync()?
+                reps.push((std.sys.Clock.now() - t0).to_f32() / 1.0e6f32)
+            }
+            let ms = p2f_median(reps)
+            if which == 0u64 {
+                std.sys.Stdio.write_out("  P2_M4 int8 ms=${ms}\n")?
+            } else {
+                std.sys.Stdio.write_out("  P2_M4 fp4 ms=${ms}\n")?
+            }
+        }
+
+        // Prefill: the 64-row H32 partial over 262144 positions, one lane, groups 64. The partial
+        // buffer is 64 * 32 * groups * 130 floats.
+        let q64 = cuda.Gpu.alloc(64u64 * 32u64 * 128u64 * 4u64)?
+        let o64 = cuda.Gpu.alloc(64u64 * 32u64 * 128u64 * 4u64)?
+        let part64 = cuda.Gpu.alloc(64u64 * 32u64 * 64u64 * 130u64 * 4u64)?
+        let q64h = blood_inference.pattern(64u64 * 32u64 * 128u64, 71u64)
+        cuda.Gpu.upload(q64, q64h.view_of())?
+        let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+        let npos64 = P2F_CAP - 63u64
+        for which in 0..2u64 {
+            let cx = if which == 0u64 { c8 } else { c4 }
+            let l0 = kv_layer_at(cx, 0u64, 3u64)?
+            cuda.Gpu.kv_attn_batch_h32(l0.cells, l0.scales, q64, o64, part64, npos64, 64u64,
+                l0.cap, 64u64, false, none, none, l0.fp4)?
+            cuda.Gpu.sync()?
+            let reps: Vec<f32> = Vec.with_capacity(P2F_REPS)
+            for _ in 0..P2F_REPS {
+                let t0 = std.sys.Clock.now()
+                cuda.Gpu.kv_attn_batch_h32(l0.cells, l0.scales, q64, o64, part64, npos64, 64u64,
+                    l0.cap, 64u64, false, none, none, l0.fp4)?
+                cuda.Gpu.sync()?
+                reps.push((std.sys.Clock.now() - t0).to_f32() / 1.0e6f32)
+            }
+            let ms = p2f_median(reps)
+            if which == 0u64 {
+                std.sys.Stdio.write_out("  P2_H32 int8 ms=${ms}\n")?
+            } else {
+                std.sys.Stdio.write_out("  P2_H32 fp4 ms=${ms}\n")?
+            }
+        }
+    }
+}

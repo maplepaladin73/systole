@@ -1,0 +1,93 @@
+$ blood test rc=0
+query-v2 test scope=local release=true
+glimmer.s7v2 h32 parity on a live cache: 64 queries against 8 shipped calls (depth 0, Direct) release
+  pass cases=1
+  layer 0 windowed=true cap=1024: worst |d| = 0.0009815544, max |ref| = 0.9999768
+  layer 3 windowed=false cap=1024: worst |d| = 0.0009800792, max |ref| = 0.9999768
+()
+
+glimmer.s7v2b dead-cell scores must not win the tile max (H32) (depth 0, Direct) release
+  pass cases=1
+  dead-cell arm: worst |d| = 0.0011129379, max |ref| = 0.9972744
+()
+
+glimmer.s7v2c h32 parity at cap 1024, npos 1, groups 16 (the chunk-64 first-chunk geometry) (depth 0, Direct) release
+  pass cases=1
+  cap-64 npos-1 groups-1 arm: worst |d| = 0.0012338323, max |ref| = 0.9995381
+()
+
+ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0
+$ blood test rc=0
+  parity bit-identical at depths 2/4/8
+()
+
+systole: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+
+glimmer.s7s the staging ring rate at 262136, depths 2/4/8 against the shipped kernel (depth 0, Direct) release
+  pass cases=1
+S7S_RATE groups=85 depth=1( shipped) us=852.814
+S7S_RATE groups=85 depth=2 us=672.092 ratio=1.2688948
+S7S_RATE groups=85 depth=4 us=668.485 ratio=1.2757415
+S7S_RATE groups=85 depth=8 us=676.31 ratio=1.260981
+S7S_RATE groups=170 depth=1( shipped) us=879.705
+S7S_RATE groups=170 depth=2 us=701.799 ratio=1.2535
+S7S_RATE groups=170 depth=4 us=700.176 ratio=1.2564055
+S7S_RATE groups=170 depth=8 us=708.331 ratio=1.2419406
+S7S_RATE groups=256 depth=1( shipped) us=1169.734
+S7S_RATE groups=256 depth=2 us=935.792 ratio=1.2499936
+S7S_RATE groups=256 depth=4 us=930.712 ratio=1.2568164
+S7S_RATE groups=256 depth=8 us=941.442 ratio=1.2424918
+()
+
+ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0
+$ blood test rc=0
+query-v2 test scope=local release=true
+glimmer.pos-table l4 attention matches on a windowed ring past its cap (depth 0, Direct) release
+  pass cases=1
+POS_PARITY windowed l4=0.0
+()
+
+glimmer.pos-table put and attention match the argument forms, linear layer (depth 0, Direct) release
+  pass cases=1
+POS_PARITY linear l4=0.0 m4=0.0
+()
+
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
+$ blood test rc=0
+  position 46: worst 0.20577097 of logits to 18.655636, argmax 271/271
+  position 47: worst 0.19502342 of logits to 18.491114, argmax 954/954
+  position 48: worst 0.15968704 of logits to 16.934998, argmax 7963/7963
+  position 49: worst 0.19758695 of logits to 18.182838, argmax 323/323
+  position 50: worst 0.19491428 of logits to 17.181679, argmax 11698/11698
+  position 51: worst 0.2554963 of logits to 18.001905, argmax 373/373
+  position 52: worst 0.3813305 of logits to 17.082787, argmax 13796/13796
+  position 53: worst 0.23118567 of logits to 17.517672, argmax 6996/6996
+  position 54: worst 0.23477554 of logits to 16.829252, argmax 4242/4242
+  position 55: worst 0.46030545 of logits to 14.507076, argmax 279/279
+  position 56: worst 0.35323048 of logits to 16.30677, argmax 6212/6212
+  position 57: worst 0.21267414 of logits to 14.853237, argmax 411/411
+  position 58: worst 0.24767876 of logits to 14.317753, argmax 1584/1584
+  position 59: worst 0.20775568 of logits to 15.704789, argmax 1169/1169
+  position 60: worst 0.14235115 of logits to 17.967655, argmax 315/315
+  position 61: worst 0.26257205 of logits to 15.876698, argmax 7412/7412
+  position 62: worst 0.19224942 of logits to 18.612747, argmax 271/271
+  position 63: worst 0.142964 of logits to 18.281864, argmax 954/954
+  chunk-64 vs 8x chunk-8: worst 0.5267576 at position 37, 64/64 predictions equal, 0 positions over 1.0
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+$ blood test rc=0
+query-v2 test scope=local release=true
+glimmer.s7k the decode step's attention at 262144, four lanes (depth 0, Direct) release
+  pass cases=1
+ATTN_CALL mode=batched kind=window npos=2048 lanes=4 calls=1 launches=2 blocks=96 part_blocks=64 groups=32 cells_mb=4.194304 us=36.368 gbs=115.32952
+ATTN_CALL mode=serial kind=global npos=262144 lanes=4 calls=4 launches=8 blocks=2176 part_blocks=512 groups=256 cells_mb=536.8709 us=2612.255 gbs=205.52011
+ATTN_CALL mode=batched kind=global npos=262144 lanes=4 calls=1 launches=2 blocks=544 part_blocks=512 groups=256 cells_mb=536.8709 us=569.688 gbs=942.39465
+M4_VS_SERIAL worst=1.322478e-7
+ATTN_PARITY kind=global npos=262144 lanes=4 batch_vs_serial_worst=1.322478e-7
+ATTN_STEP batched_global_us=569.688 batched_window_us=36.368 step_17g_51w_ms=11.539463
+()
+
+systole: kv wave groups=255 sms=170 occ=3 heads=2 regs=40 shared=32768 fused: occ=3 regs=40 shared=0
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
