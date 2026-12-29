@@ -113,3 +113,9 @@ and nothing but the fact is carried across.
 - **9.6b H32 deep-context group cap** — no external technique: the sweep (`zz_p2d_groups`), the
   `kv_span_groups_h32` cap and the `KV_H32_DEEP_GROUPS = 64` value are ours; the group-count policy
   itself is the file's own `kv_span_groups` table.
+- **9.6c chunk-64 `res_qk64` launch geometry** — no external code copied. The launch-geometry
+  argument (one warp per row, 4 warps a block, shuffle-only reduction: "a block-per-row tree
+  would spend its time in __syncthreads") is from basalt's `rms_norm_weighted`
+  (`src/kernels/cuda/elementwise.cu:92-115`, MIT, credited in PERFORMANCE.md 9.6); the 128-thread
+  target shape is our own `res_qk` / `res_qk8` twin launchers, and the fix (1024 -> 128 threads in
+  `bi_res_qk64` plus the generator splice terminator) is ours.
