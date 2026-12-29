@@ -1,0 +1,15 @@
+guard present in kv4_h32_kernel.cu    : True
+guard present in shim BI_KV4H32_SRC   : True
+
+nbatch | rows read unguarded | rows read guarded | allocated rows
+    1  | rows 0..3           | rows 0..0         | 1
+    2  | rows 0..3           | rows 0..1         | 2
+    3  | rows 0..3           | rows 0..2         | 3
+    4  | rows 0..3           | rows 0..3         | 4
+    5  | rows 0..7           | rows 0..4         | 5
+    7  | rows 0..7           | rows 0..6         | 7
+    8  | rows 0..7           | rows 0..7         | 8
+   64  | rows 0..63          | rows 0..63        | 64
+
+OOB bytes per nbatch=1 call (unguarded): 3 rows x 32 x 128 x 4 = 49152 B
+verdict: PASS

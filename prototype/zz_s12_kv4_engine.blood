@@ -15,7 +15,10 @@
 ///      the argument arm (worst |d| == 0).
 ///   4. prefill: write through `kv_put_dev64` + `kv_attend_dev64` (H32 kv4) and through
 ///      `kv_put_dev8` + `kv_attend_dev8` (the 8-row tail arm) against the host reference,
-///      worst |d| <= 0.05; `kv_attend_dev` (single position) too.
+///      worst |d| <= 0.05; `kv_attend_dev` (single position) too. Those two arms pass
+///      nbatch = 1 with one-row q buffers, the partial-tile case of the H32-KV4 kernel
+///      (warps past nbatch must not read a Q row past the allocation; CPU probe
+///      `fourlane-s4-forward-evidence/nvfp4-kv/probe_h32_nbatch_oob.py --check`).
 ///
 /// Exact command (GPU window; BLOOD_PACK set):
 ///   cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH

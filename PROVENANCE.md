@@ -121,3 +121,8 @@ and nothing but the fact is carried across.
   block a lane), `kv_put4_l4_pos` and the verbatim `kv_attn_partial_m4_kv4_pos` twin, and the
   gate `prototype/zz_s12_kv4_engine.blood` are ours; no new external technique — the cell
   format and decode design are §9.5's basalt-credited ones.
+- **P2d H32-KV4 partial-tile Q guard (§9.8)** — the `live_row = pb < nbatch` guard on the
+  Q-fragment load and compute gate of `kv_attn_partial_h32_kv4` (nbatch 1..63 warps past
+  nbatch in the last live 4-warp tile), the in-place literal refresh in `gen_kv4.py`, the
+  CPU probe `probe_h32_nbatch_oob.py` and the `zz_s12` header note are ours; the kernel
+  body is §9.6/§9.7's (no new external technique, no credit change).

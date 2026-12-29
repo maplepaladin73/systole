@@ -134,8 +134,18 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32_kv4(
   unsigned char * rawt = (unsigned char *) (dynsm + 32 * KV4H_SK * 4 + 128 * KV4H_SV * 2 + 512); // 32 x 160 B
 
   // ---- Q A-fragments into registers (H32 v5 body unchanged) ----
+  // P2 wire fix: a partial last tile (nbatch not a multiple of 4, e.g. the nbatch = 1
+  // call of `kv_attend_dev` / `kv_attend_dev8`) has warps past nbatch in tile 0.  They must
+  // still enter the loop for the staging `__syncthreads()` calls, but their Q row is past the
+  // caller's [nbatch][32][128] buffer: zero the fragments and skip the Q load (the compute
+  // below is skipped by the same predicate, and the epilogue already guards `pb < nbatch`).
+  const bool live_row = pb < nbatch;
   unsigned qh[8][4];
-  {
+#pragma unroll
+  for (int kc = 0; kc < 8; ++kc) {
+    qh[kc][0] = 0u; qh[kc][1] = 0u; qh[kc][2] = 0u; qh[kc][3] = 0u;
+  }
+  if (live_row) {
     const int qpos = tile * 4 + warp;
     const float * row0 = q + ((long long) qpos * 32 + (kvh * 16 + g4)) * 128;
     const float * row1 = row0 + 8 * 128;
@@ -269,7 +279,7 @@ extern "C" __global__ __launch_bounds__(128, 3) void kv_attn_partial_h32_kv4(
     const int live = (int) (end - p0 < 32 ? end - p0 : 32);
     const int my_live = (int) (my_end - p0 < 32 ? my_end - p0 : 32);
     const int my_lo_off = (int) (p0 < my_lo ? my_lo - p0 : 0);
-    if (my_live > 0) {
+    if (live_row && my_live > 0) {
       // ---- QK^T: 8 k-chunks of 16 dims x 4 n-tiles of 8 cells (H32 v5 body) ----
       float sf[4][4];
 #pragma unroll
