@@ -133,3 +133,7 @@ stride and the launcher sizes the workspace `tiles*ks*tokens*128*4`: qgkv **11,1
 (68x smaller), attn output / ffn down 5,111,808 B. Gate `zz_s17` PASS (window 2026-12-29 08:00):
 parity unchanged (worst 4.60e-5..5.67e-5, argmax 16/16 0 values out of bound), rates auto 65.103 /
 35.968 / 124.747 us (500.6 / 426.4 / 599.3 GB/s) vs ks=1 1.70x / 1.96x / 2.54x.
+
+Seat promotion (2026-12-29 08:02): `main-v0.1.0+9.8b` = `901fe58` serves :8011; live smoke
+`seat-9.8b-smoke.log`: prefill 64+1 81.8-82.8 ms, 200+1 403.9 ms, decode 428.1 ms, same tokens;
+process memory after smoke 21,762 MiB (9.8: 24,186; fresh 21,668 both).
