@@ -93,3 +93,7 @@ and nothing but the fact is carried across.
   shipped `kv_attn_partial` predicate (own kernel); `res_qk64`'s explicit `krows` row stride is a
   correction of our own generator; the debug probes (`zz_dbg64b/c`, cross-row diff matrices) and
   the rate-arm unit fix are ours. No external technique added.
+- **9.3 attention-precision probe + gate extensions** — no new external technique: the probe
+  emulates our own H32 v3 (split hi/lo Q/P) vs v4/v5 (single-f16) attention arithmetic on the
+  pack's real layer-0 data; the `zz_s7w2` tail-row print and the `zz_s7v2` `s7v2c` one-group
+  arm are ours (the single-f16 precision itself is credited in the 8.87 v4 entry above).

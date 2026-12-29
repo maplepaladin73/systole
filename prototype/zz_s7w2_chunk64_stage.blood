@@ -76,16 +76,24 @@ priv fn w64s_layer(
     let sub = blood_inference.zeros(rows * EMBED)
     cuda.Gpu.download_at(mut sub.view_of_mut(), 0u64, r64.resid, 0u64, rows * EMBED)?
 
+    // The chunk-64 full-chain gate (`zz_s7w`) reports its worst logit drift at rows 55-57 on
+    // the rebased v5 tree, so print the tail rows that a single query tile (4 rows) covers
+    // explicitly: tiles 13 (52..55) and 14 (56..59), plus rows 60..63 (tile 15) -- a spike in
+    // one of those says the H32 query-tile tail is the source rather than the 68-layer chain.
     let worst: f32 = 0.0f32
+    let worst_row: u64 = 0u64
     for j in 0..rows {
         let d = w64s_worst(refs.view_of(), j * EMBED, sub.view_of(), j * EMBED, EMBED)
-        if d > worst { worst = d }
-        if j < 8u64 || j == rows - 1u64 {
+        if d > worst {
+            worst = d
+            worst_row = j
+        }
+        if j < 8u64 || j == rows - 1u64 || (j >= 52u64 && j <= 59u64) {
             let m = w64s_most(refs.view_of(), j * EMBED, EMBED)
             std.sys.Stdio.write_out("  layer ${l} row ${j}: residual worst ${d} of ${m}\n") catch { _ => () }
         }
     }
-    std.sys.Stdio.write_out("  layer ${l}: residual worst ${worst} over ${rows} rows\n") catch { _ => () }
+    std.sys.Stdio.write_out("  layer ${l}: residual worst ${worst} at row ${worst_row} over ${rows} rows\n") catch { _ => () }
     worst
 }
 
