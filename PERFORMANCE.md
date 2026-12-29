@@ -5826,3 +5826,40 @@ envelope), argmax 62/64 (bound 62). Suite on the branch: `zz_s7w_chunk64` 57.7 m
 
 Next lever in this arc: the wide chunk (512/2048 positions) with chunk-wide attention — the
 isolated gate projected 12,860 tok/s on the 2048-token GEMM slice.
+
+## 9.5 P3 wire: wide chunks (512/2048) with chunk-wide attention (2026-12-29, PR #65)
+
+The wide chunk from the 9.4 "next lever" is in: `forward_prefill64` now carries up to
+`CHUNK_WIDE = 2048` positions in one call — the a4 GEMM at any token count, and the H32 attention
+generalized to any `nbatch <= 2048` (grid `2 * ceil(nbatch/4)` query tiles; at 64 rows the decode
+is the old `>>4`/`&15`, so the serving 64-row path is bit-identical). Every row-batched launcher
+cap (`rows`/`nbatch`) in `shim.c` and in the `cuda.blood` wrappers is raised to 2048; the p64
+weight kernel keeps its 64-token cap, and wide chunks coerce `a4 = true`. The wrapped-ring snapshot
+grows to `CHUNK_WIDE` slots, and for `rows > 64` the attention group split is capped at
+`2048 / rows` — a wide batch already fills the card through its query tiles, so a deeper split only
+grows the partial buffer. The serving chunk arm takes a wide chunk of up to 2048 positions when more
+than 64 remain; the wide activation set is allocated for the chunk and released after it (a resident
+2048-row set broke `zz_s5_262k`'s memory budget — the first cut held it in `LoopDev`, the shipped
+cut does not). Evidence and CPU-only compile checks: `fourlane-s4-forward-evidence/prefill-wide/`.
+
+Gate `zz_s21_prefill_wide` (2/2 runs, GPU window, branch `90c0736`; log in the evidence dir):
+
+| arm | result |
+|---|---|
+| parity unwrapped: 512 wide vs 8 x 64, all 512 logits | worst 0.0, argmax 512/512 — bit-identical |
+| parity wrapped ring (pos0 = 2048), last position | worst 0.0, argmax equal — the 512-row snapshot is exact |
+| rate 2048 wide vs 32 x 64 (median of 3, `head_all = false`) | wide 863 ms = **2373 tok/s** vs loop 1415 ms = 1447 tok/s, **1.64x** (assert >= 1.5x) |
+
+Regression suite in the same window, all green: `zz_s7v2_attn_parity` 3/3, `zz_s7v_attn_h32`,
+`zz_s7w_chunk64`, `zz_s20_prefill64_a4`, `zz_s19_w4a4`, `zz_s6_prefill_parity`, `zz_s6_prefill_batch`
+3/3, `zz_s5_262k` 2/2. CPU: full shim TU NVRTC `sm_120a` rc 0; `kv_attn_partial_h32` still 168
+registers / 0 spills / 64 HMMA; `blood check`, release build ok.
+
+Wide-chunk GPU phase split at 2048 (run k=0): pass0 149.3 ms, entry 2.3 ms, core 158.8 ms,
+coda 88.5 ms, head 0.73 ms. The 1.64x end-to-end at a 2048 span is the amortised weight pass and
+fewer launches; attention over the 2048 span does not shrink with width, so the isolated 12,860
+tok/s GEMM-slice projection is not the end-to-end number. Seat re-measurement after promotion:
+see the seat notes below.
+
+Credit: chunked prefill at a wider chunk is vLLM's `enable_chunked_prefill` (Apache-2.0), the same
+credit P1 carries; the ring write and wrapped-snapshot attention are this engine's own.

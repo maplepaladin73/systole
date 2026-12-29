@@ -543,16 +543,30 @@ pub fn batch_step_duty(
             let plen = slots[chunk_at].prompt.len()
             let left = plen - start
             let phases: Vec<f32> = Vec.with_capacity(0u64)
-            // P1: a full 64-position chunk (the p64 weight kernel and the H32 attention) when 64
-            // prompt positions remain; a shorter tail takes the 8-position path, then the step.
+            // P1/P3: a full 64-position chunk when 64 prompt positions remain; more than 64 take a
+            // wide chunk of up to CHUNK_WIDE positions (the a4 GEMM and the generalized H32 grid);
+            // a shorter tail takes the 8-position path, then the step.
             let w64 = left >= CHUNK64
-            let width = if w64 { CHUNK64 } else { PREFILL_K }
+            let wide = left > CHUNK64
+            let width = if wide {
+                if left > CHUNK_WIDE { CHUNK_WIDE } else { left }
+            } else if w64 { CHUNK64 } else { PREFILL_K }
             let tokens: Vec<u32> = Vec.with_capacity(width)
             for j in 0..width {
                 tokens.push(slots[chunk_at].prompt[start + j])
             }
             // head_all = false: the step that follows picks the next token from the last position's logits.
-            let got = if w64 {
+            let got = if wide {
+                // A wide chunk carries its own wide activation set, allocated for the chunk and
+                // released after it: the serving seat never holds 2048 rows of activations
+                // permanently (the 262K four-lane gates have no headroom for them).
+                let rw = res64_new_sized(width, CHUNK64)?
+                let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
+                    pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, chunk_at,
+                    true)?
+                res64_free(rw)
+                gotw
+            } else if w64 {
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
                     lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, chunk_at, true)?

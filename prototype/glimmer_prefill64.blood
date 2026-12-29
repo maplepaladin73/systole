@@ -21,8 +21,16 @@ namespace glimmer
 /// `tokens <= 64`.
 pub const CHUNK64: u64 = 64u64
 
-/// Every activation a 64-position chunk needs, resident. Sizes are the widest each buffer is
-/// used at, so one allocation set serves every chunk and no chunk allocates anything.
+/// The widest chunk the wide (P3) path carries: 2048 = `WINDOW`, so a windowed ring wraps at
+/// most once per chunk, and the generalized H32 grid runs up to 2048 query rows while the a4
+/// GEMM takes any token count. A wider chunk needs a wider activation set (`res64_new_sized`)
+/// and runs with `a4 = true`, because the `p64` weight kernel caps at 64 tokens.
+pub const CHUNK_WIDE: u64 = 2048u64
+
+/// Every activation a chunk needs, resident, as flat `[rows][n]` f32 buffers. Sizes are the
+/// widest each buffer is used at for the `rows` the set was created with (`res64_new_sized`;
+/// `res64_new` is the 64-position set the serving chunk carries), so one allocation set serves
+/// every chunk and no chunk allocates anything.
 ///
 /// The shared weight buffers (`norms`, `onorm`, `gates`) are not copied here: a chunk borrows
 /// them from the lane's `Res` (they are loaded once at startup and never change).
@@ -71,27 +79,35 @@ pub struct Res64 {
     pub a4_gs: cuda.Buffer
 }
 
+/// The 64-position set the serving chunk carries.
 pub fn res64_new() -> Res64 needs { cuda.Gpu } fails { cuda.Error } {
+    res64_new_sized(CHUNK64, CHUNK64)?
+}
+
+/// A chunk activation set sized for `rows` positions (<= `CHUNK_WIDE`), with room for
+/// `logit_rows` logit rows in the head buffer. `head_all = true` over `rows` positions needs
+/// `logit_rows >= rows`.
+pub fn res64_new_sized(rows: u64, logit_rows: u64) -> Res64 needs { cuda.Gpu } fails { cuda.Error } {
     Res64 {
-        resid: cuda.Gpu.alloc(64u64 * EMBED * 4u64)?,
-        snap_a: cuda.Gpu.alloc(64u64 * EMBED * 4u64)?,
-        snap_m: cuda.Gpu.alloc(64u64 * EMBED * 4u64)?,
-        normed: cuda.Gpu.alloc(64u64 * EMBED * 4u64)?,
-        m: cuda.Gpu.alloc(64u64 * EMBED * 4u64)?,
-        post: cuda.Gpu.alloc(64u64 * EMBED * 4u64)?,
-        qg: cuda.Gpu.alloc(64u64 * QGKV_ROWS * 4u64)?,
-        q: cuda.Gpu.alloc(64u64 * Q_ROWS * 4u64)?,
-        kvbuf: cuda.Gpu.alloc(64u64 * 2u64 * KV_ROWS * 4u64)?,
-        attn: cuda.Gpu.alloc(64u64 * Q_ROWS * 4u64)?,
-        o: cuda.Gpu.alloc(64u64 * EMBED * 4u64)?,
-        gu: cuda.Gpu.alloc(64u64 * FFN * 4u64)?,
-        uu: cuda.Gpu.alloc(64u64 * FFN * 4u64)?,
-        s: cuda.Gpu.alloc(64u64 * FFN * 4u64)?,
-        mlp: cuda.Gpu.alloc(64u64 * EMBED * 4u64)?,
-        cos: cuda.Gpu.alloc(64u64 * (HEAD_DIM / 2u64) * 4u64)?,
-        sin: cuda.Gpu.alloc(64u64 * (HEAD_DIM / 2u64) * 4u64)?,
-        rank_h: cuda.Gpu.alloc(64u64 * 4u64 * LOOP_RANK * 4u64)?,
-        logit: cuda.Gpu.alloc(64u64 * VOCAB_ROWS * 4u64)?,
+        resid: cuda.Gpu.alloc(rows * EMBED * 4u64)?,
+        snap_a: cuda.Gpu.alloc(rows * EMBED * 4u64)?,
+        snap_m: cuda.Gpu.alloc(rows * EMBED * 4u64)?,
+        normed: cuda.Gpu.alloc(rows * EMBED * 4u64)?,
+        m: cuda.Gpu.alloc(rows * EMBED * 4u64)?,
+        post: cuda.Gpu.alloc(rows * EMBED * 4u64)?,
+        qg: cuda.Gpu.alloc(rows * QGKV_ROWS * 4u64)?,
+        q: cuda.Gpu.alloc(rows * Q_ROWS * 4u64)?,
+        kvbuf: cuda.Gpu.alloc(rows * 2u64 * KV_ROWS * 4u64)?,
+        attn: cuda.Gpu.alloc(rows * Q_ROWS * 4u64)?,
+        o: cuda.Gpu.alloc(rows * EMBED * 4u64)?,
+        gu: cuda.Gpu.alloc(rows * FFN * 4u64)?,
+        uu: cuda.Gpu.alloc(rows * FFN * 4u64)?,
+        s: cuda.Gpu.alloc(rows * FFN * 4u64)?,
+        mlp: cuda.Gpu.alloc(rows * EMBED * 4u64)?,
+        cos: cuda.Gpu.alloc(rows * (HEAD_DIM / 2u64) * 4u64)?,
+        sin: cuda.Gpu.alloc(rows * (HEAD_DIM / 2u64) * 4u64)?,
+        rank_h: cuda.Gpu.alloc(rows * 4u64 * LOOP_RANK * 4u64)?,
+        logit: cuda.Gpu.alloc(logit_rows * VOCAB_ROWS * 4u64)?,
         rope_pos: 0u64,
         rope_set: false,
         rope_cos_h: [0.0f32; 4096],
@@ -99,9 +115,9 @@ pub fn res64_new() -> Res64 needs { cuda.Gpu } fails { cuda.Error } {
         q1: cuda.Gpu.alloc(Q_ROWS * 4u64)?,
         out1: cuda.Gpu.alloc(Q_ROWS * 4u64)?,
         kv1: cuda.Gpu.alloc(2u64 * KV_ROWS * 4u64)?,
-        a4_codes: cuda.Gpu.alloc(64u64 * (FFN / 2u64))?,
-        a4_scales: cuda.Gpu.alloc(64u64 * (FFN / 16u64))?,
-        a4_gs: cuda.Gpu.alloc(64u64 * 4u64)?,
+        a4_codes: cuda.Gpu.alloc(rows * (FFN / 2u64))?,
+        a4_scales: cuda.Gpu.alloc(rows * (FFN / 16u64))?,
+        a4_gs: cuda.Gpu.alloc(rows * 4u64)?,
     }
 }
 
@@ -153,6 +169,23 @@ pub fn res64_free(r: Res64) -> () needs { cuda.Gpu } {
 priv fn rope_upload64(mut r: Res64, pos0: u64, rows: u64) -> ()
     needs { cuda.Gpu, libm.Math } fails { cuda.Error } {
     let half = HEAD_DIM / 2u64
+    if rows > 64u64 {
+        // Wide chunk (P3): the fixed 4096-float keepalive holds only 64 rows, so the table goes
+        // up in one synchronous upload from host vectors that live for the whole call -- the copy
+        // is complete when `upload` returns, so no keepalive is needed past it.
+        let cos_h: Vec<f32> = blood_inference.zeros(rows * half)
+        let sin_h: Vec<f32> = blood_inference.zeros(rows * half)
+        for j in 0..rows {
+            let tab = rope_table(HEAD_DIM, ROPE_BASE, pos0 + j)
+            for i in 0..half {
+                cos_h[j * half + i] = tab.cos[i]
+                sin_h[j * half + i] = tab.sin[i]
+            }
+        }
+        cuda.Gpu.upload(r.cos, cos_h.view_of())?
+        cuda.Gpu.upload(r.sin, sin_h.view_of())?
+        return ()
+    }
     for j in 0..rows {
         let tab = rope_table(HEAD_DIM, ROPE_BASE, pos0 + j)
         for i in 0..half {
@@ -212,10 +245,15 @@ pub fn layer_res64(
     norms: cuda.Buffer,
     gates: cuda.Buffer,
     a4: bool = false,
-) -> () needs { cuda.Gpu, libm.Math } fails { cuda.Error, KvError } {
+) -> () needs { cuda.Gpu, libm.Math } fails { cuda.Error, KvError, LoadError } {
     let nb = l * 4u64 * EMBED
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
     let rope = is_window(l)
+    // A wider-than-64 chunk runs the a4 GEMM: the p64 weight kernel caps at 64 tokens, and the
+    // caller coerces `a4` for exactly this case, so refuse only what no arm can carry.
+    if rows == 0u64 || rows > CHUNK_WIDE || (rows > CHUNK64 && !a4) {
+        fail LoadError.NoTokens
+    }
 
     if !r.rope_set || r.rope_pos != pos0 {
         rope_upload64(mut r, pos0, rows)?
@@ -255,16 +293,16 @@ pub fn layer_res64(
     // handles everything else (the kernel masks each query to its own window).
     let kvl = kv_layer_at(kv, lane, l)?
     let wrapped = kvl.windowed && pos0 + rows > kvl.cap
-    let h32_ok = kvl.windowed || pos0 + CHUNK64 <= kvl.cap
+    let h32_ok = kvl.windowed || pos0 + rows <= kvl.cap
     if h32_ok {
         if wrapped {
             kv_snap_dev64(kv, lane, l, pos0, rows)?
         }
         kv_put_dev64(kv, lane, l, pos0, rows, r.kvbuf)?
-        kv_attend_dev64(mut kv, lane, l, r.q, r.attn, pos0, wrapped)?
+        kv_attend_dev64(mut kv, lane, l, r.q, r.attn, pos0, wrapped, rows)?
     } else {
-        // A non-windowed layer whose 64-position batch would reach past the cache: H32's end_max
-        // is always pos0 + 64, so the single-position path carries each row in turn.
+        // A non-windowed layer whose batch would reach past the cache: H32's end_max is always
+        // pos0 + rows, so the single-position path carries each row in turn.
         for j in 0..rows {
             cuda.Gpu.copy_flat64(r.q1, 0u64, r.q, j * Q_ROWS, Q_ROWS)?
             cuda.Gpu.copy_flat64(r.kv1, 0u64, r.kvbuf, j * 2u64 * KV_ROWS, 2u64 * KV_ROWS)?
@@ -323,8 +361,10 @@ pub fn layer_res64(
     cuda.Gpu.elem_add64(r.resid, r.post, EMBED, rows)?
 }
 
-/// The looped schedule for `rows` (<= 64) consecutive positions of one lane: pass 0, the entry,
-/// the sixteen core steps with their adapters and mixers, the coda, and the head.
+/// The looped schedule for `rows` (<= `CHUNK_WIDE`) consecutive positions of one lane: pass 0,
+/// the entry, the sixteen core steps with their adapters and mixers, the coda, and the head.
+/// A `rows` > 64 chunk runs the a4 GEMM and the wide H32 attention (`a4` is coerced, and `r`
+/// must be a wide set from `res64_new_sized`).
 ///
 /// `head_all` gives all `rows` positions' logits in `out` (`rows * VOCAB_ROWS` leading floats,
 /// row j at `j * VOCAB_ROWS`); false gives only the last position's row, in the slot the 8-position
@@ -357,9 +397,12 @@ pub fn forward_prefill64(
     needs { std.sys.Fs, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let rows = tokens.len()
-    if rows == 0u64 || rows > CHUNK64 {
+    if rows == 0u64 || rows > CHUNK_WIDE {
         fail LoadError.NoTokens
     }
+    // A wider-than-64 chunk runs the a4 GEMM (the p64 kernel caps at 64 tokens); `layer_res64`
+    // refuses the p64 arm there, so coerce once here and carry `a4w` through every projection.
+    let a4w = a4 || rows > CHUNK64
     let out = blood_inference.zeros(rows * VOCAB_ROWS)
 
     // the token rows, normed on the card, outside the timed region as the 8-position path has it.
@@ -397,7 +440,7 @@ pub fn forward_prefill64(
                     rows * EMBED)?
             }
         }
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, a4)?
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, a4w)?
     }
     if lctx.card {
         cuda.Gpu.copy(r.snap_m, r.resid, rows * EMBED * 4u64)?
@@ -465,7 +508,7 @@ pub fn forward_prefill64(
                 }
             }
         }
-        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, a4)?
+        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, a4w)?
     }
     if record {
         cuda.Gpu.sync()?
@@ -475,7 +518,7 @@ pub fn forward_prefill64(
     let t_coda = std.sys.Clock.now()
     // the coda: the layers after the core, once, on the stream pass 1 produced
     for l in CORE_END..N_LAYER {
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, a4)?
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, a4w)?
     }
     if record {
         cuda.Gpu.sync()?
@@ -485,9 +528,13 @@ pub fn forward_prefill64(
     let t_head = std.sys.Clock.now()
     let (ko, ro) = global_shape(G_OUTPUT)
     if head_all {
+        if rows * VOCAB_ROWS * 4u64 > r.logit.bytes {
+            // the set's logit buffer is smaller than this chunk (`res64_new_sized`'s logit_rows)
+            fail LoadError.NoTokens
+        }
         cuda.Gpu.res_norm64(r.m, r.resid, onorm, 0u64, EMBED, rows, RMS_EPS)?
         dev_matvec_into64(dev, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT),
-            r.m, r.logit, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs)?
+            r.m, r.logit, rows, a4w, r.a4_codes, r.a4_scales, r.a4_gs)?
         // out_mod * tanh(cap * x / out_mod): the shipped one-row cap, once a row
         for j in 0..rows {
             cuda.Gpu.copy_flat64(r.o, 0u64, r.logit, j * VOCAB_ROWS, VOCAB_ROWS)?
@@ -501,7 +548,7 @@ pub fn forward_prefill64(
         cuda.Gpu.copy_flat64(r.m, 0u64, r.resid, (rows - 1u64) * EMBED, EMBED)?
         cuda.Gpu.res_norm64(r.m, r.m, onorm, 0u64, EMBED, 1u64, RMS_EPS)?
         dev_matvec_into64(dev, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT),
-            r.m, r.logit, 1u64, a4, r.a4_codes, r.a4_scales, r.a4_gs)?
+            r.m, r.logit, 1u64, a4w, r.a4_codes, r.a4_scales, r.a4_gs)?
         cuda.Gpu.res_softcap(r.logit, r.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
         cuda.Gpu.download_at(mut out.view_of_mut(), (rows - 1u64) * VOCAB_ROWS, r.logit, 0u64,
             VOCAB_ROWS)?

@@ -87,6 +87,7 @@ _Static_assert(sizeof(int) == 4, "cudaError_t/cublasStatus_t are 4-byte enums");
 // moment another allocation lands on it — and releasing it would then free live memory. Bumping
 // the slot's generation on every issue makes a stale handle permanently refused.
 #define BI_MAX_BUFFERS 4096
+#define BI_ROWS_MAX 2048   /* widest row-batched (chunk) launch the *64 twins and the wide H32 accept */
 #define BI_SLOT_BITS 12
 #define BI_SLOT_MASK ((1 << BI_SLOT_BITS) - 1)
 #define BI_GEN_MASK 0xFFFFF
@@ -8162,6 +8163,10 @@ static const char * BI_ATTN_H32_SRC =
     "// by cvt.rn.f16.f32.  K/V codes are exact int8 -> f16 either way; the scales are f32 (unchanged).\n"
     "//\n"
     "// Block: 128 threads (4 warps) = 4 query positions x 16 heads of one kv head; warp w owns\n"
+    "// position tile*4 + w.  Wide batches (nbatch up to 2048, P3): grid.x is 2*ntiles and the\n"
+    "// tile/kvh decode is a runtime divide -- at nbatch = 64, ntiles = 16 and the decode is the old\n"
+    "// >>4 / &15, so the shipped 64-row path is bit-identical; rows past nbatch read Q row 0 and\n"
+    "// write no partial (the `active` guard).\n"
     "// position tile*4 + w; cells stream in tiles of 32.  Q stays the shipped split f16 hi/lo pair\n"
     "// but is held in registers (32 u32 a lane: qh[8][4] for 8 k-chunks x 4 A-fragment\n"
     "// regs), loaded once at kernel start, so there is no Q shared memory and no Q LDS in the loop.\n"
@@ -8303,12 +8308,13 @@ static const char * BI_ATTN_H32_SRC =
     "  const int warp = tid >> 5;\n"
     "  const int lane = tid & 31;\n"
     "  const int grp = blockIdx.y;\n"
-    "  const int kvh = blockIdx.x >> 4;          // 0 / 1\n"
-    "  const int tile = blockIdx.x & 15;         // 4-position query tile 0..15\n"
+    "  const int qtiles = (int) ((nbatch + 3) >> 2);  // 4-position query tiles; grid.x = 2 * qtiles\n"
+    "  const int kvh = blockIdx.x / qtiles;         // 0 / 1 (nbatch = 64: qtiles = 16, so /16 and -16*kvh, the old >>4 and &15)\n"
+    "  const int tile = blockIdx.x - kvh * qtiles;   // 4-position query tile 0..qtiles-1\n"
     "  const int g4 = lane >> 2;\n"
     "  const int t4 = lane & 3;\n"
     "\n"
-    "  const long long end_max = npos + 63;\n"
+    "  const long long end_max = npos + nbatch - 1;\n"
     "  const long long lo = (windowed != 0 && npos > cap) ? (npos - cap) : 0;\n"
     "  const long long span = end_max - lo;\n"
     "  const long long per = (span + groups - 1) / groups;\n"
@@ -8317,6 +8323,7 @@ static const char * BI_ATTN_H32_SRC =
     "  if (end > end_max) end = end_max;\n"
     "\n"
     "  const int pb = tile * 4 + warp;\n"
+    "  const bool active = pb < nbatch;   // wide batches: the last tile can hold fewer than 4 live rows\n"
     "  const long long my_end = npos + pb;\n"
     "  const long long my_lo = (windowed != 0 && my_end > cap) ? (my_end - cap) : 0;\n"
     "\n"
@@ -8336,7 +8343,7 @@ static const char * BI_ATTN_H32_SRC =
     "  // g4+8 over all 8 k-chunks, hi and lo (same split as the shipped Q staging) ----\n"
     "  unsigned qh[8][4];\n"
     "  {\n"
-    "    const int qpos = tile * 4 + warp;\n"
+    "    const int qpos = active ? pb : 0;   // an inactive warp reads row 0; its partial is never written\n"
     "    const float * row0 = q + ((long long) qpos * 32 + (kvh * 16 + g4)) * 128;\n"
     "    const float * row1 = row0 + 8 * 128;\n"
     "#pragma unroll\n"
@@ -8611,6 +8618,7 @@ static const char * BI_ATTN_H32_SRC =
     "  }\n"
     "\n"
     "  // ---- epilogue: write the raw partial; kv_attn_combine_p64 divides by l ----\n"
+    "  if (!active) return;   // wide batches: the last tile's dead rows write nothing\n"
     "  const int qh0 = kvh * 16 + g4;\n"
     "  const int qh1 = kvh * 16 + g4 + 8;\n"
     "  float * out0 = part + (((long long) pb * 32 + qh0) * groups + grp) * 130;\n"
@@ -10819,7 +10827,7 @@ int32_t bi_kv_attn_batch_h32(int64_t cells, int64_t scales, int64_t q, int64_t o
     if (npos < 0 || cap <= 0 || groups <= 0 || groups > 4096) {
         return BI_ERR_SIZE_MISMATCH;
     }
-    if (nbatch < 1 || nbatch > 64) {
+    if (nbatch < 1 || nbatch > BI_ROWS_MAX) {
         return BI_ERR_SIZE_MISMATCH;
     }
     if (windowed == 0 && npos + nbatch - 1 > cap) {
@@ -10855,8 +10863,8 @@ int32_t bi_kv_attn_batch_h32(int64_t cells, int64_t scales, int64_t q, int64_t o
         if (s_sc == 0 || s_ss == 0) {
             return BI_ERR_UNKNOWN_HANDLE;
         }
-        if ((bi_size_t) s_sc->bytes < (bi_size_t) (64 * 512) ||
-            (bi_size_t) s_ss->bytes < (bi_size_t) (64 * 16)) {
+        if ((bi_size_t) s_sc->bytes < (bi_size_t) (nbatch * 512) ||
+            (bi_size_t) s_ss->bytes < (bi_size_t) (nbatch * 16)) {
             return BI_ERR_SIZE_MISMATCH;
         }
         snap_c_addr = s_sc->address;
@@ -10876,8 +10884,11 @@ int32_t bi_kv_attn_batch_h32(int64_t cells, int64_t scales, int64_t q, int64_t o
     void * pargs[] = {&cells_addr, &scales_addr, &q_addr, &part_addr,
                       &npos, &cap, &groups, &windowed, &nbatch,
                       &snap_c_addr, &snap_s_addr, &fp4};
-    int rc = launch(g_kernel_kv_partial_h32, 32, (unsigned) groups, 1, 128, 1, 1, 26368,
-                    (void *) stream(), pargs, 0);
+    /* wide batches: grid.x = 2 kv heads x ntiles 4-position query tiles (32 at nbatch = 64, the
+       shipped geometry; the kernel decodes tile/kvh with a runtime divide, identical at 64) */
+    int64_t h32_ntiles = (nbatch + 3) / 4;
+    int rc = launch(g_kernel_kv_partial_h32, (unsigned) (2 * h32_ntiles), (unsigned) groups, 1,
+                    128, 1, 1, 26368, (void *) stream(), pargs, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }
@@ -15162,7 +15173,7 @@ int32_t bi_res_norm64(int64_t d, int64_t s, int64_t w, int64_t woff, int64_t n, 
     if (ready != 0) {
         return ready;
     }
-    if (n <= 0 || rows <= 0 || rows > 64) {
+    if (n <= 0 || rows <= 0 || rows > BI_ROWS_MAX) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sd = 0;
@@ -15198,7 +15209,7 @@ int32_t bi_elem_add64(int64_t x, int64_t y, int64_t n, int64_t rows) {
     if (ready != 0) {
         return ready;
     }
-    if (n <= 0 || rows <= 0 || rows > 64) {
+    if (n <= 0 || rows <= 0 || rows > BI_ROWS_MAX) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sx = 0;
@@ -15225,7 +15236,7 @@ int32_t bi_elem_silu64(int64_t d, int64_t g, int64_t u, int64_t n, int64_t rows)
     if (ready != 0) {
         return ready;
     }
-    if (n <= 0 || rows <= 0 || rows > 64) {
+    if (n <= 0 || rows <= 0 || rows > BI_ROWS_MAX) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sd = 0;
@@ -15256,7 +15267,7 @@ int32_t bi_res_gate64(int64_t o, int64_t s, int64_t goff, int64_t n, int64_t qro
     if (ready != 0) {
         return ready;
     }
-    if (n <= 0 || rows <= 0 || rows > 64) {
+    if (n <= 0 || rows <= 0 || rows > BI_ROWS_MAX) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * so = 0;
@@ -15285,7 +15296,7 @@ int32_t bi_res_copy64(int64_t d, int64_t doff, int64_t s, int64_t soff, int64_t 
     if (ready != 0) {
         return ready;
     }
-    if (n <= 0 || rows <= 0 || rows > 64) {
+    if (n <= 0 || rows <= 0 || rows > BI_ROWS_MAX) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sd = 0;
@@ -15316,7 +15327,7 @@ int32_t bi_res_qk64(int64_t q, int64_t k, int64_t src, int64_t src_rows,
     if (ready != 0) {
         return ready;
     }
-    if (dim <= 0 || dim % 2 != 0 || nq <= 0 || nk <= 0 || rows <= 0 || rows > 64 || krows < nk * dim) {
+    if (dim <= 0 || dim % 2 != 0 || nq <= 0 || nk <= 0 || rows <= 0 || rows > BI_ROWS_MAX || krows < nk * dim) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sq = 0;
@@ -15369,7 +15380,7 @@ int32_t bi_kv_put_b64(int64_t cells, int64_t scales, int64_t kv, int64_t pos0, i
     if (ready != 0) {
         return ready;
     }
-    if (cap <= 0 || pos0 < 0 || rows <= 0 || rows > 64) {
+    if (cap <= 0 || pos0 < 0 || rows <= 0 || rows > BI_ROWS_MAX) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sc = 0;
@@ -15401,7 +15412,7 @@ int32_t bi_kv_snap_b64(int64_t cells, int64_t scales, int64_t snap_cells, int64_
     if (ready != 0) {
         return ready;
     }
-    if (cap <= 0 || pos0 < 0 || rows <= 0 || rows > 64) {
+    if (cap <= 0 || pos0 < 0 || rows <= 0 || rows > BI_ROWS_MAX) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sc = 0;
@@ -15437,7 +15448,7 @@ int32_t bi_kv_attn_combine_p64b(int64_t part, int64_t out, int64_t groups, int64
     if (ready != 0) {
         return ready;
     }
-    if (groups <= 0 || npos <= 0 || npos > 64) {
+    if (groups <= 0 || npos <= 0 || npos > BI_ROWS_MAX) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sp = 0;
@@ -15492,7 +15503,7 @@ int32_t bi_loop_mixer_64(int64_t r, int64_t m, int64_t norm, int64_t mix_a, int6
                          int64_t rows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) return ready;
-    if (h <= 0 || rank <= 0 || rank > 32 || (h % 16) != 0 || rows <= 0 || rows > 64)
+    if (h <= 0 || rank <= 0 || rank > 32 || (h % 16) != 0 || rows <= 0 || rows > BI_ROWS_MAX)
         return BI_ERR_SIZE_MISMATCH;
     bi_slot * sr = resolve(r), * sm = resolve(m);
     if (sr == 0 || sm == 0) return BI_ERR_UNKNOWN_HANDLE;
@@ -15532,7 +15543,7 @@ int32_t bi_loop_entry_64(int64_t r, int64_t a, int64_t m,
                          int64_t rows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) return ready;
-    if (h <= 0 || rank <= 0 || rank > 32 || (h % 16) != 0 || rows <= 0 || rows > 64)
+    if (h <= 0 || rank <= 0 || rank > 32 || (h % 16) != 0 || rows <= 0 || rows > BI_ROWS_MAX)
         return BI_ERR_SIZE_MISMATCH;
     bi_slot * sr = resolve(r), * sa = resolve(a), * sm = resolve(m);
     if (sr == 0 || sa == 0 || sm == 0) return BI_ERR_UNKNOWN_HANDLE;
@@ -15576,7 +15587,7 @@ int32_t bi_res_lora_a3_64(int64_t h, int64_t x, int64_t a0, int64_t a1, int64_t 
                           int64_t rows, int64_t hrows, int64_t xrows, int64_t grows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) return ready;
-    if (rank <= 0 || rank > 32 || k <= 0 || rows <= 0 || rows > 64) return BI_ERR_SIZE_MISMATCH;
+    if (rank <= 0 || rank > 32 || k <= 0 || rows <= 0 || rows > BI_ROWS_MAX) return BI_ERR_SIZE_MISMATCH;
     bi_slot * sh = resolve(h), * sx = resolve(x), * sg = resolve(gate);
     bi_slot * sa[3] = {resolve(a0), resolve(a1), resolve(a2)};
     if (sh == 0 || sx == 0 || sg == 0 || sa[0] == 0 || sa[1] == 0 || sa[2] == 0)
@@ -15603,7 +15614,7 @@ int32_t bi_res_lora_b3_64(int64_t y, int64_t h, int64_t b0, int64_t b1, int64_t 
                           int64_t rows, int64_t yrows, int64_t hrows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) return ready;
-    if (rank <= 0 || rank > 32 || rows <= 0 || rows > 64 || widest <= 0)
+    if (rank <= 0 || rank > 32 || rows <= 0 || rows > BI_ROWS_MAX || widest <= 0)
         return BI_ERR_SIZE_MISMATCH;
     bi_slot * sy = resolve(y), * sh = resolve(h);
     bi_slot * sb[3] = {resolve(b0), resolve(b1), resolve(b2)};
@@ -15637,7 +15648,7 @@ int32_t bi_res_lora_a2_64(int64_t h, int64_t x, int64_t a0, int64_t a1,
                           int64_t rows, int64_t hrows, int64_t xrows, int64_t grows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) return ready;
-    if (rank <= 0 || rank > 32 || k <= 0 || rows <= 0 || rows > 64) return BI_ERR_SIZE_MISMATCH;
+    if (rank <= 0 || rank > 32 || k <= 0 || rows <= 0 || rows > BI_ROWS_MAX) return BI_ERR_SIZE_MISMATCH;
     bi_slot * sh = resolve(h), * sx = resolve(x), * sg = resolve(gate);
     bi_slot * sa0 = resolve(a0), * sa1 = resolve(a1);
     if (sh == 0 || sx == 0 || sg == 0 || sa0 == 0 || sa1 == 0) return BI_ERR_UNKNOWN_HANDLE;
@@ -15660,7 +15671,7 @@ int32_t bi_res_lora_b2_64(int64_t y0, int64_t y1, int64_t h, int64_t b0, int64_t
                           int64_t rows, int64_t yrows, int64_t hrows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) return ready;
-    if (rank <= 0 || rank > 32 || out <= 0 || rows <= 0 || rows > 64)
+    if (rank <= 0 || rank > 32 || out <= 0 || rows <= 0 || rows > BI_ROWS_MAX)
         return BI_ERR_SIZE_MISMATCH;
     bi_slot * sy0 = resolve(y0), * sy1 = resolve(y1), * sh = resolve(h);
     bi_slot * sb0 = resolve(b0), * sb1 = resolve(b1);
@@ -15690,7 +15701,7 @@ int32_t bi_res_lora_a_64(int64_t h, int64_t x, int64_t a, int64_t gate,
                          int64_t rows, int64_t hrows, int64_t xrows, int64_t grows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) return ready;
-    if (rank <= 0 || rank > 32 || k <= 0 || rows <= 0 || rows > 64) return BI_ERR_SIZE_MISMATCH;
+    if (rank <= 0 || rank > 32 || k <= 0 || rows <= 0 || rows > BI_ROWS_MAX) return BI_ERR_SIZE_MISMATCH;
     bi_slot * sh = resolve(h), * sx = resolve(x), * sg = resolve(gate), * sa = resolve(a);
     if (sh == 0 || sx == 0 || sg == 0 || sa == 0) return BI_ERR_UNKNOWN_HANDLE;
     if ((bi_size_t) sh->bytes < (bi_size_t) (rows * hrows * 4) ||
@@ -15710,7 +15721,7 @@ int32_t bi_res_lora_b_64(int64_t y, int64_t h, int64_t b, int64_t rank, int64_t 
                          int64_t rows, int64_t yrows, int64_t hrows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) return ready;
-    if (rank <= 0 || rank > 32 || out <= 0 || rows <= 0 || rows > 64)
+    if (rank <= 0 || rank > 32 || out <= 0 || rows <= 0 || rows > BI_ROWS_MAX)
         return BI_ERR_SIZE_MISMATCH;
     bi_slot * sy = resolve(y), * sh = resolve(h), * sb = resolve(b);
     if (sy == 0 || sh == 0 || sb == 0) return BI_ERR_UNKNOWN_HANDLE;
