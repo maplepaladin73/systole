@@ -210,3 +210,97 @@ test "s7v2b dead-cell scores must not win the tile max (H32)" {
         kv_free(c)
     }
 }
+
+/// One-group arm (issue #38 / cpu-prep plan item (2)): the chunk-64 gate's geometry is
+/// `npos = pos0 + 1`, `nbatch = 64`, `groups = kv_span_groups(cap, span)` = 1 when the span
+/// is <= 8, and 16 at span 64.  The live-cache arm above runs `cap = 1024` (4 groups at the
+/// npos-64 tail, `kv_new_ranged_split` 4/4) so a one-group kernel launch with the 64-row
+/// `end_max = npos + 63` group fold was never exercised.  This arm is the smallest geometry
+/// the chunk-64 attention path produces: cap 64, `npos = 1`, `nbatch = 64`, `groups = 1`,
+/// all 64 queries attending 0..j, compared against 8 shipped `kv_attn_batch_m` calls.
+test "s7v2c h32 parity at cap 64, npos 1, groups 1 (the chunk-64 attention geometry)" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cap = 64u64
+        let c = kv_new_sized(1u64, cap, KV_RING, KV_GROUP)?
+        let n = 32u64 * 128u64
+        let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+        let layer = 3u64
+        let q64 = cuda.Gpu.alloc(64u64 * n * 4u64)?
+        let out64 = cuda.Gpu.alloc(64u64 * n * 4u64)?
+        let q64v = blood_inference.zeros(64u64 * n)
+        for j in 0..64u64 {
+            let qp = blood_inference.pattern(n, 11u64 + j * 29u64)
+            for i in 0..n {
+                q64v[j * n + i] = qp[i]
+            }
+        }
+        cuda.Gpu.upload(q64, q64v.view_of())?
+        let qs: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let os: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for _j in 0..8u64 {
+            qs.push(cuda.Gpu.alloc(n * 4u64)?)
+            os.push(cuda.Gpu.alloc(n * 4u64)?)
+        }
+        for p in 0..cap {
+            let kw = blood_inference.pattern(KV_ROWS, 3u64 + p * 7u64)
+            let vw = blood_inference.pattern(KV_ROWS, 5u64 + p * 11u64)
+            kv_write(c, 0u64, layer, p, kw.view_of(), vw.view_of())?
+        }
+        let l = kv_layer_at(c, 0u64, layer)?
+        let g = 1u64
+        let part64 = cuda.Gpu.alloc(64u64 * 32u64 * g * 130u64 * 4u64)?
+        cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q64, out64, part64,
+            1u64, 64u64, l.cap, g, false, none, none)?
+        cuda.Gpu.sync()?
+        let got = blood_inference.zeros(64u64 * n)
+        cuda.Gpu.download(out64, mut got.view_of_mut())?
+        let ref64 = blood_inference.zeros(64u64 * n)
+        for g8 in 0..8u64 {
+            for j in 0..8u64 {
+                let s0 = (g8 * 8u64 + j) * n
+                let qrow = blood_inference.zeros(n)
+                for i in 0..n {
+                    qrow[i] = q64v[s0 + i]
+                }
+                cuda.Gpu.upload(qs[j], qrow.view_of())?
+            }
+            cuda.Gpu.kv_attn_batch_m(l.cells, l.scales,
+                qs[0u64], qs[1u64], qs[2u64], qs[3u64],
+                qs[4u64], qs[5u64], qs[6u64], qs[7u64],
+                c.lanes[0u64].scratch.part8,
+                os[0u64], os[1u64], os[2u64], os[3u64],
+                os[4u64], os[5u64], os[6u64], os[7u64],
+                g8 * 8u64 + 1u64, 8u64, l.cap, g, false)?
+            cuda.Gpu.sync()?
+            for j in 0..8u64 {
+                let tmp = blood_inference.zeros(n)
+                cuda.Gpu.download(os[j], mut tmp.view_of_mut())?
+                for i in 0..n {
+                    ref64[(g8 * 8u64 + j) * n + i] = tmp[i]
+                }
+            }
+        }
+        let most: f32 = 0.0f32
+        let mag: f32 = 0.0f32
+        for i in 0..64u64 * n {
+            let dd = (ref64[i] - got[i]).abs()
+            if dd > most {
+                most = dd
+            }
+            if ref64[i].abs() > mag {
+                mag = ref64[i].abs()
+            }
+        }
+        std.sys.Stdio.write_out("  cap-64 npos-1 groups-1 arm: worst |d| = ${most}, max |ref| = ${mag}\n")?
+        assert mag > 0.001f32
+        assert most <= 0.05f32
+        cuda.Gpu.release(part64)?
+        for j in 0..8u64 {
+            cuda.Gpu.release(qs[j])?
+            cuda.Gpu.release(os[j])?
+        }
+        cuda.Gpu.release(q64)?
+        cuda.Gpu.release(out64)?
+        kv_free(c)
+    }
+}

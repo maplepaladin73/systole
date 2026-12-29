@@ -5433,3 +5433,43 @@ correct reading; the ratio is unit-free and was already right).
 `cvt.rn.f16.f32`, H32 f16 Q/K/V) against the f32 decode reference over 68 layer calls. Whether to
 accept it as the documented envelope or tighten a stage is issue #38; the rebase onto main
 `33b41dd` (main's v4 single-f16 attention, 1,589.7 us, + `zz_s7v2`) is issue #39.
+
+## 9.3 cpu prep for the 55-57 outlier (2026-12-28) — attention precision probe, gate extensions
+
+CPU-only iteration (port 8011 serving, ~25.7 GB of the 5090 in use — no GPU run).  Decision
+data for the PR #34 blocker: the rebased tree (v5 cp.async + single-f16 Q/P) measured
+`zz_s7w_chunk64` worst 7.86 at positions 55-57 (`e37ea90`), the pre-rebase tree (v3 split
+hi/lo Q/P) 0.857 with no outlier (`427ceeb`).  The 9.2 probes ruled out GEMM arithmetic, the
+int8 KV cell and the group fold; this iteration isolates the remaining tree difference
+(attention precision) and preps the GPU window.
+
+* **`probe_attn_precision.py`** (new, CPU): real layer-0 q/k/v (token 954 + 57 more tokens,
+  the gate's token list), the `kv_put` int8 cells (2 x 128-dim block, scale = absmax/127),
+  attention output for one query vs its live cells computed three ways: f32 oracle,
+  split-f16 Q/P (v3 hi/lo, two score mmas), single-f16 Q/P (v4/v5).  Rows 20, 55, 56, 57:
+
+| row | cells | split-f16 vs f32 | single-f16 vs f32 | single vs split | |out| |
+|---|---|---|---|---|---|---|
+| 20 | 21 | 7.45e-9 | 2.26e-6 | 2.26e-6 | 0.038 |
+| 55 | 56 | 7.45e-9 | 1.22e-6 | 1.22e-6 | 0.0375 |
+| 56 | 57 | 7.45e-9 | 2.26e-6 | 2.26e-6 | 0.0375 |
+| 57 | 58 | 7.45e-9 | 1.62e-6 | 1.62e-6 | 0.0376 |
+
+  The single-vs-split attention change is ~2e-6, 0.07% of the ~3e-3 per-layer f16 GEMM drift:
+  a linear argument cannot carry 0.857 to 7.86.  So attention precision is **not** the lever
+  either; the outlier is a different rounding trajectory of the 68-call looped recurrence
+  (chaotic branch, as the issue #38 adjudication suggested), or a structural difference that
+  only the A/B GPU run (`perf/prefill-chunk64-wire-h32v3`, v3+mask kernel on the same wire)
+  settles.
+* **`zz_s7w2_chunk64_stage`** now prints the per-row residual for the tail query tiles (rows
+  52..59: tile 13 = 52..55, tile 14 = 56..59) and the worst row, not just rows 0..7 and 63 —
+  a spike inside one layer at 55-57 would say the H32 query-tile tail, not the chain.
+* **`zz_s7v2` arm `s7v2c`** (new): cap 64, `npos = 1`, `nbatch = 64`, **`groups = 1`** — the
+  actual geometry the `zz_s7w_chunk64` parity arm runs (`kv_new_sized(1, 256, ...)` gives
+  `l.groups = 1`, `kv_span_groups(1, 64) = 1`, one group, two 32-cell tiles), 64 queries vs 8
+  shipped `kv_attn_batch_m` calls, bound 0.05.  The existing live-cache arm (cap 1024, 4
+  groups) never exercised the one-group fold.
+
+Gates (CPU): `blood check`, `blood build blood_inference.main --release` (LIBRARY_PATH=/tmp),
+glimmer_math 7/7, glimmer_http 9/9, glimmer_sample 4/4, glimmer_serve4 20/20, pack_engine 1/1,
+zz_s7b_tokens 4/4.  GPU gates remain the batched window requested in STATUS.md.
