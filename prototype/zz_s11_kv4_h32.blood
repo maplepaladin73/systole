@@ -145,7 +145,6 @@ test "s11 nvfp4 KV prefill attention (H32): parity and rate" {
         // read the cells back and build the dequantised reference rows.
         let ncell = cap * 288u64
         let cells_host: Vec<u8> = Vec.with_capacity(ncell)
-        for _ in 0..ncell { cells_host.push(0u8) }
         let staged: Vec<f32> = Vec.with_capacity(ncell / 4u64)
         for _ in 0..(ncell / 4u64) { staged.push(0.0f32) }
         cuda.Gpu.download(cells4, mut staged.view_of_mut())?

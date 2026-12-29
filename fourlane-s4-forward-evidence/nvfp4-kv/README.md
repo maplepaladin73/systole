@@ -24,6 +24,9 @@ CPU gates. The GPU gates are in `prototype/zz_s10_kv4.blood` and are queued via
 - `gen_kv4.py` — idempotent splice of the kernel + launchers + FFI (`--apply`).
 - Gate: `prototype/zz_s10_kv4.blood`.
 - Study: `STUDY.md` (P2 entry, 2026-12-28).
+- Engine wiring (P2c): `README-P2c.md`, `gen_kv4_engine.py`, gate `prototype/zz_s12_kv4_engine.blood`.
+  The `zz_s10_kv4` host reference's `cells_host` build was fixed (the extra zero-fill
+  would have prepended `ncell` zero bytes and made the reference all zeros).
 
 ## Format
 

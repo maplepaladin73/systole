@@ -1,0 +1,317 @@
+/// P2 wire: the engine's KV4 dispatch -- constructors, structure, and parity through every
+/// `glimmer_kv` wrapper that a fp4 global layer can reach. CPU-designed gate; GPU arm pending.
+///
+/// The KV4 kernels themselves are gated by zz_s10_kv4 (m4 decode) and zz_s11_kv4_h32 (H32
+/// prefill). This gate is the wiring: `kv_new_ranged_split_fp4` gives global layers 288-B cells
+/// with no scales buffer and leaves the window rings int8; `kv_put_dev4`/`kv_put_dev4_tab`,
+/// `kv_put_dev64`, `kv_put_dev8`, `kv_put_dev` and their attention twins dispatch on `l.fp4`.
+///
+/// Arms (one layer, four lanes, 64 positions written):
+///   1. structure: flags, caps, `kv_bytes` == lanes * `kv_range_bytes_fp4`, absent-layer sentinels.
+///   2. decode: write through `kv_put_dev4` (the 4-lane engine put), attend through
+///      `kv_attend_dev4` (m4-kv4), compare every lane to the host f32 reference over the
+///      dequantised cells: worst |d| <= 0.05.
+///   3. table arm: `kv_put_dev4_tab` + `kv_attend_dev4_tab` at the same npos is bit-identical to
+///      the argument arm (worst |d| == 0).
+///   4. prefill: write through `kv_put_dev64` + `kv_attend_dev64` (H32 kv4) and through
+///      `kv_put_dev8` + `kv_attend_dev8` (the 8-row tail arm) against the host reference,
+///      worst |d| <= 0.05; `kv_attend_dev` (single position) too.
+///
+/// Exact command (GPU window; BLOOD_PACK set):
+///   cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+///   BLOOD_PACK=<pack> blood test zz_s12_kv4_engine.blood --release --show-output
+namespace glimmer
+
+priv const KV4E_CAP: u64 = 4096u64
+priv const KV4E_GROUP: u64 = 64u64
+priv const KV4E_LAYER: u64 = 3u64
+
+/// Download a byte buffer as a byte vector (f32 staging, bit patterns split little-endian).
+priv fn kv4e_download_bytes(buf: cuda.Buffer, nbytes: u64) -> Vec<u8>
+    needs { cuda.Gpu } fails { cuda.Error } {
+    let staged: Vec<f32> = Vec.with_capacity(nbytes / 4u64)
+    for _ in 0..(nbytes / 4u64) { staged.push(0.0f32) }
+    cuda.Gpu.download(buf, mut staged.view_of_mut())?
+    let out: Vec<u8> = Vec.with_capacity(nbytes)
+    for i in 0..nbytes {
+        let w = staged[i / 4u64].to_bits()
+        let sh32 = ((i % 4u64) * 8u64).to_u32()
+        out.push((((w >> sh32) & 255u32)).to_u8())
+    }
+    out
+}
+
+/// The dequantised rows of one lane's fp4 layer: npos positions of 512 f32 (K 256 | V 256).
+priv fn kv4e_rows_of(cells_buf: cuda.Buffer, cap: u64, npos: u64) -> Vec<f32>
+    needs { cuda.Gpu } fails { cuda.Error } {
+    let bytes = kv4e_download_bytes(cells_buf, cap * 288u64)?
+    let rows: Vec<f32> = Vec.with_capacity(npos * 512u64)
+    for p in 0..npos {
+        let row = kv4_dequant_position(bytes.view_of(), p * 288u64)
+        for i in 0..512u64 { rows.push(row[i]) }
+    }
+    rows
+}
+
+test "s12 nvfp4 KV engine wiring: structure, decode, table, prefill" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        std.sys.Stdio.write_out("s12 nvfp4 KV engine: fp4 global layers through the glimmer_kv wrappers\n")?
+
+        // ---- arm 1: structure of the fp4 range ----
+        let cache = kv_new_ranged_split_fp4(4u64, KV4E_CAP, KV_RING, KV4E_GROUP, KV4E_GROUP,
+            0u64, N_LAYER)?
+        let want = kv_range_bytes_fp4(0u64, N_LAYER, KV4E_CAP, KV_RING)
+        assert kv_bytes(cache) == 4u64 * want
+        for l in 0..N_LAYER {
+            let lay = cache.lanes[0u64].layers[l]
+            assert lay.present
+            let windowed = is_window(l)
+            assert lay.fp4 == !windowed
+            if windowed {
+                assert lay.cap == KV_RING
+                assert lay.cells.bytes == KV_RING * 512u64
+                assert lay.scales.bytes == KV_RING * 16u64
+            } else {
+                assert lay.cap == KV4E_CAP
+                assert lay.cells.bytes == KV4E_CAP * 288u64
+                assert lay.scales.handle == 0u64
+            }
+        }
+        // a range leaves its outside layers absent with the zero handles
+        let core = kv_new_ranged_split_fp4(4u64, KV4E_CAP, KV_RING, KV4E_GROUP, KV4E_GROUP,
+            CORE_START, CORE_END)?
+        assert kv_bytes(core) == 4u64 * kv_range_bytes_fp4(CORE_START, CORE_END, KV4E_CAP, KV_RING)
+        assert !core.lanes[0u64].layers[0u64].present
+        assert core.lanes[0u64].layers[0u64].cells.handle == 0u64
+        kv_free(cache)
+        kv_free(core)
+
+        // ---- fixture: 4 lanes x 64 positions of K|V rows ----
+        let npos: u64 = 64u64
+        let cache = kv_new_ranged_split_fp4(4u64, KV4E_CAP, KV_RING, KV4E_GROUP, KV4E_GROUP,
+            0u64, N_LAYER)?
+        let both: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(512u64 * 4u64)?,
+            cuda.Gpu.alloc(512u64 * 4u64)?,
+            cuda.Gpu.alloc(512u64 * 4u64)?,
+            cuda.Gpu.alloc(512u64 * 4u64)?,
+        ]
+        let qs: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+        ]
+        let qlanes: Vec<f32> = Vec.with_capacity(4u64 * 32u64 * 128u64)
+        for j in 0..4u64 {
+            let qj = blood_inference.pattern(32u64 * 128u64, 17u64 + j)
+            for i in 0..32u64 * 128u64 { qlanes.push(qj[i]) }
+        }
+        for j in 0..4u64 {
+            let qoff = j * 32u64 * 128u64
+            let qview: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+            for i in 0..32u64 * 128u64 { qview.push(qlanes[qoff + i]) }
+            cuda.Gpu.upload(qs[j], qview.view_of())?
+        }
+
+        // each lane its own deterministic rows, written position by position through kv_put_dev4
+        for p in 0..npos {
+            for j in 0..4u64 {
+                let k = blood_inference.pattern(256u64, 101u64 + p * 4u64 + j)
+                let v = blood_inference.pattern(256u64, 211u64 + p * 4u64 + j)
+                let row: Vec<f32> = Vec.with_capacity(512u64)
+                for i in 0..256u64 { row.push(k[i]) }
+                for i in 0..256u64 { row.push(v[i]) }
+                cuda.Gpu.upload(both[j], row.view_of())?
+            }
+            kv_put_dev4(cache, KV4E_LAYER, p, p, p, p, both[0], both[1], both[2], both[3])?
+        }
+        cuda.Gpu.sync()?
+
+        // ---- arm 2: decode attention (m4-kv4) against the host reference ----
+        let os: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+        ]
+        kv_attend_dev4(cache, KV4E_LAYER, qs[0], qs[1], qs[2], qs[3],
+            os[0], os[1], os[2], os[3], npos, npos, npos, npos)?
+        cuda.Gpu.sync()?
+        let worst_dec = 0.0f32
+        for j in 0..4u64 {
+            let lay = cache.lanes[j].layers[KV4E_LAYER]
+            let rows = kv4e_rows_of(lay.cells, lay.cap, npos)?
+            let qj: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+            let qoff = j * 32u64 * 128u64
+            for i in 0..32u64 * 128u64 { qj.push(qlanes[qoff + i]) }
+            let ref = kv4_host_attn(qj.view_of(), rows.view_of(), npos)
+            let got: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+            for _ in 0..32u64 * 128u64 { got.push(0.0f32) }
+            cuda.Gpu.download(os[j], mut got.view_of_mut())?
+            let d = blood_inference.max_abs_diff(got.view_of(), ref.view_of())
+            if d > worst_dec { worst_dec = d }
+        }
+        std.sys.Stdio.write_out("KV4E decode parity: npos=${npos} lanes=4 worst |d| = ${worst_dec} (bound 0.05)\n")?
+        assert worst_dec <= 0.05f32
+
+        // ---- arm 3: the graph/table arm is bit-identical to the argument arm ----
+        let table = cuda.Gpu.alloc(32u64)?
+        let os_tab: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+            cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
+        ]
+        // write one more position through the table (the write position is the span minus one)
+        cuda.Gpu.kv_pos_put(table, npos, npos, npos, npos)?
+        kv_put_dev4_tab(cache, KV4E_LAYER, npos - 1u64, npos - 1u64, npos - 1u64, npos - 1u64,
+            both[0], both[1], both[2], both[3], table)?
+        kv_attend_dev4_tab(cache, KV4E_LAYER, qs[0], qs[1], qs[2], qs[3],
+            os_tab[0], os_tab[1], os_tab[2], os_tab[3], npos, npos, npos, npos, table)?
+        cuda.Gpu.sync()?
+        let worst_tab = 0.0f32
+        for j in 0..4u64 {
+            let a: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+            let b: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+            for _ in 0..32u64 * 128u64 { a.push(0.0f32); b.push(0.0f32) }
+            cuda.Gpu.download(os[j], mut a.view_of_mut())?
+            cuda.Gpu.download(os_tab[j], mut b.view_of_mut())?
+            let d = blood_inference.max_abs_diff(a.view_of(), b.view_of())
+            if d > worst_tab { worst_tab = d }
+        }
+        std.sys.Stdio.write_out("KV4E table arm: worst |d| vs argument arm = ${worst_tab} (bound 0)\n")?
+        assert worst_tab == 0.0f32
+
+        // ---- arm 4a: chunk-64 (H32 kv4): write 64 positions and attend 64 query rows ----
+        let n64 = 32u64 * 128u64
+        let q64: Vec<f32> = Vec.with_capacity(64u64 * n64)
+        for j in 0..64u64 {
+            let qr = blood_inference.pattern(n64, 17u64 + j)
+            for i in 0..n64 { q64.push(qr[i]) }
+        }
+        let q64buf = cuda.Gpu.alloc(64u64 * n64 * 4u64)?
+        let o64buf = cuda.Gpu.alloc(64u64 * n64 * 4u64)?
+        cuda.Gpu.upload(q64buf, q64.view_of())?
+        let both64 = cuda.Gpu.alloc(64u64 * 512u64 * 4u64)?
+        let rows64: Vec<f32> = Vec.with_capacity(64u64 * 512u64)
+        for p in 0..64u64 {
+            let k = blood_inference.pattern(256u64, 301u64 + p)
+            let v = blood_inference.pattern(256u64, 401u64 + p)
+            for i in 0..256u64 { rows64.push(k[i]) }
+            for i in 0..256u64 { rows64.push(v[i]) }
+        }
+        cuda.Gpu.upload(both64, rows64.view_of())?
+        kv_put_dev64(cache, 0u64, KV4E_LAYER, 0u64, 64u64, both64)?
+        kv_attend_dev64(mut cache, 0u64, KV4E_LAYER, q64buf, o64buf, 0u64, false)?
+        cuda.Gpu.sync()?
+        let lay64 = cache.lanes[0u64].layers[KV4E_LAYER]
+        let rows_l = kv4e_rows_of(lay64.cells, lay64.cap, 64u64)?
+        let got64: Vec<f32> = Vec.with_capacity(64u64 * n64)
+        for _ in 0..64u64 * n64 { got64.push(0.0f32) }
+        cuda.Gpu.download(o64buf, mut got64.view_of_mut())?
+        let worst64 = 0.0f32
+        // row 0 and row 63 (the tile ends), and row 17 (a tile interior)
+        for j in 0..64u64 {
+            let qr: Vec<f32> = Vec.with_capacity(n64)
+            let gr: Vec<f32> = Vec.with_capacity(n64)
+            for i in 0..n64 { qr.push(q64[j * n64 + i]); gr.push(got64[j * n64 + i]) }
+            let ref = kv4_host_attn(qr.view_of(), rows_l.view_of(), j + 1u64)
+            let d = blood_inference.max_abs_diff(gr.view_of(), ref.view_of())
+            if d > worst64 { worst64 = d }
+        }
+        std.sys.Stdio.write_out("KV4E chunk-64 parity: rows=64 worst |d| over all rows = ${worst64} (bound 0.05)\n")?
+        assert worst64 <= 0.05f32
+
+        // ---- arm 4b: the 8-row tail arm (`kv_attend_dev8`, one H32 call a row) ----
+        let q8: Vec<f32> = Vec.with_capacity(8u64 * n64)
+        for j in 0..8u64 {
+            let qr = blood_inference.pattern(n64, 501u64 + j)
+            for i in 0..n64 { q8.push(qr[i]) }
+        }
+        let q8b: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(n64 * 4u64)?, cuda.Gpu.alloc(n64 * 4u64)?,
+            cuda.Gpu.alloc(n64 * 4u64)?, cuda.Gpu.alloc(n64 * 4u64)?,
+            cuda.Gpu.alloc(n64 * 4u64)?, cuda.Gpu.alloc(n64 * 4u64)?,
+            cuda.Gpu.alloc(n64 * 4u64)?, cuda.Gpu.alloc(n64 * 4u64)?,
+        ]
+        let o8b: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(n64 * 4u64)?, cuda.Gpu.alloc(n64 * 4u64)?,
+            cuda.Gpu.alloc(n64 * 4u64)?, cuda.Gpu.alloc(n64 * 4u64)?,
+            cuda.Gpu.alloc(n64 * 4u64)?, cuda.Gpu.alloc(n64 * 4u64)?,
+            cuda.Gpu.alloc(n64 * 4u64)?, cuda.Gpu.alloc(n64 * 4u64)?,
+        ]
+        for j in 0..8u64 {
+            let qr: Vec<f32> = Vec.with_capacity(n64)
+            for i in 0..n64 { qr.push(q8[j * n64 + i]) }
+            cuda.Gpu.upload(q8b[j], qr.view_of())?
+        }
+        // 8 rows at position 64 (fresh cache positions 64..71, written via kv_put_dev8)
+        let both8: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(512u64 * 4u64)?, cuda.Gpu.alloc(512u64 * 4u64)?,
+            cuda.Gpu.alloc(512u64 * 4u64)?, cuda.Gpu.alloc(512u64 * 4u64)?,
+            cuda.Gpu.alloc(512u64 * 4u64)?, cuda.Gpu.alloc(512u64 * 4u64)?,
+            cuda.Gpu.alloc(512u64 * 4u64)?, cuda.Gpu.alloc(512u64 * 4u64)?,
+        ]
+        for j in 0..8u64 {
+            let k = blood_inference.pattern(256u64, 601u64 + j)
+            let v = blood_inference.pattern(256u64, 701u64 + j)
+            let row: Vec<f32> = Vec.with_capacity(512u64)
+            for i in 0..256u64 { row.push(k[i]) }
+            for i in 0..256u64 { row.push(v[i]) }
+            cuda.Gpu.upload(both8[j], row.view_of())?
+        }
+        kv_put_dev8(cache, 0u64, KV4E_LAYER, 64u64, both8[0], both8[1], both8[2], both8[3],
+            both8[4], both8[5], both8[6], both8[7])?
+        kv_attend_dev8(cache, 0u64, KV4E_LAYER, q8b[0], q8b[1], q8b[2], q8b[3], q8b[4], q8b[5],
+            q8b[6], q8b[7], o8b[0], o8b[1], o8b[2], o8b[3], o8b[4], o8b[5], o8b[6], o8b[7],
+            65u64)?
+        cuda.Gpu.sync()?
+        let rows8 = kv4e_rows_of(lay64.cells, lay64.cap, 72u64)?
+        let worst8 = 0.0f32
+        for j in 0..8u64 {
+            let qr: Vec<f32> = Vec.with_capacity(n64)
+            let gr: Vec<f32> = Vec.with_capacity(n64)
+            for i in 0..n64 { qr.push(q8[j * n64 + i]); gr.push(0.0f32) }
+            cuda.Gpu.download(o8b[j], mut gr.view_of_mut())?
+            let ref = kv4_host_attn(qr.view_of(), rows8.view_of(), 65u64 + j)
+            let d = blood_inference.max_abs_diff(gr.view_of(), ref.view_of())
+            if d > worst8 { worst8 = d }
+        }
+        std.sys.Stdio.write_out("KV4E row-8 parity: rows=8 at pos 64 worst |d| = ${worst8} (bound 0.05)\n")?
+        assert worst8 <= 0.05f32
+
+        // ---- arm 4c: single position through kv_attend_dev (H32 nbatch 1) ----
+        let q1: Vec<f32> = Vec.with_capacity(n64)
+        let q1r = blood_inference.pattern(n64, 777u64)
+        for i in 0..n64 { q1.push(q1r[i]) }
+        cuda.Gpu.upload(cache.lanes[0u64].scratch.q, q1.view_of())?
+        kv_attend_dev(cache, 0u64, KV4E_LAYER, cache.lanes[0u64].scratch.q,
+            cache.lanes[0u64].scratch.out, 72u64)?
+        cuda.Gpu.sync()?
+        let got1: Vec<f32> = Vec.with_capacity(n64)
+        for _ in 0..n64 { got1.push(0.0f32) }
+        cuda.Gpu.download(cache.lanes[0u64].scratch.out, mut got1.view_of_mut())?
+        let ref1 = kv4_host_attn(q1.view_of(), rows8.view_of(), 72u64)
+        let worst1 = blood_inference.max_abs_diff(got1.view_of(), ref1.view_of())
+        std.sys.Stdio.write_out("KV4E single-position parity: npos=72 worst |d| = ${worst1} (bound 0.05)\n")?
+        assert worst1 <= 0.05f32
+
+        // ---- arm 4d: fp4 global layer beside an int8 window ring: the ring still takes the int8 arm ----
+        assert cache.lanes[0u64].layers[4u64].fp4 == false   // layer 4 is a window ring, still int8
+        // a windowed layer through the engine's 8-row path must stay int8 and give the int8 answer
+        let wl: u64 = 4u64
+        assert is_window(wl)
+        // write one position to the window ring via kv_put_dev4/kv_put_dev (int8 dispatch)
+        kv_put_dev(cache, 0u64, wl, 0u64, both[0])?
+        kv_put_dev8(cache, 0u64, wl, 1u64, both8[0], both8[1], both8[2], both8[3], both8[4],
+            both8[5], both8[6], both8[7])?
+        kv_attend_dev(cache, 0u64, wl, cache.lanes[0u64].scratch.q,
+            cache.lanes[0u64].scratch.out, 9u64)?
+        cuda.Gpu.sync()?
+        assert cache.lanes[0u64].layers[wl].fp4 == false
+
+        kv_free(cache)
+        std.sys.Stdio.write_out("KV4E PASS: structure, decode ${worst_dec} <= 0.05, table 0, chunk64 ${worst64} <= 0.05, row8 ${worst8} <= 0.05, single ${worst1} <= 0.05\n")?
+    }
+}

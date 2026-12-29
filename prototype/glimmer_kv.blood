@@ -46,6 +46,10 @@ pub struct KvLayer {
     /// Position groups the attention splits into, `ceil(cap / KV_GROUP)`.
     pub groups: u64
     pub windowed: bool
+    /// P2 wire: this layer's cells are the 288-B KV4 format (E2M1 codes + E4M3 scale per 16
+    /// channels; K 144 B + V 144 B a position, no float scales buffer) instead of the int8
+    /// cells 512 B + scales 16 B. Only global layers are allocated fp4; window rings stay int8.
+    pub fp4: bool
     /// Whether this layer holds device memory. A ranged constructor leaves the layers outside its
     /// range absent: their cells and scales are the zero handle, and every accessor refuses them
     /// through `kv_layer_at` before that handle can reach a kernel.
@@ -99,20 +103,37 @@ pub struct KvCache {
     pub part64: cuda.Buffer
 }
 
-/// Bytes one layer of one lane takes.
+/// Bytes one layer of one lane takes: the int8 form's 512 B cells + 16 B float scales.
 pub fn kv_layer_bytes(cap: u64) -> u64 {
     cap * 512u64 + cap * 16u64
+}
+
+/// Bytes one layer of one lane takes in the chosen cell kind: 288 B a position for a KV4 global
+/// layer (codes + E4M3 scales in the cell, no separate scales buffer), the int8 form otherwise.
+pub fn kv_layer_bytes_kind(cap: u64, fp4: bool) -> u64 {
+    if fp4 { cap * 288u64 } else { kv_layer_bytes(cap) }
 }
 
 /// Bytes a lane of a cache holding only the layers `first..end` takes, computed without allocating
 /// anything: what a budget print reports and a test asserts against `kv_bytes`. It iterates the same
 /// domain and applies the same membership test as `kv_new_ranged`, so the two agree for any accepted range.
 pub fn kv_range_bytes(first: u64, end: u64, cap_global: u64, cap_window: u64) -> u64 {
+    kv_range_bytes_kind(first, end, cap_global, cap_window, false)
+}
+
+/// P2 wire: the same budget arithmetic with every global layer's cells in the KV4 kind (288 B a
+/// position, no scales buffer), matching `kv_new_ranged_split_fp4`.
+pub fn kv_range_bytes_fp4(first: u64, end: u64, cap_global: u64, cap_window: u64) -> u64 {
+    kv_range_bytes_kind(first, end, cap_global, cap_window, true)
+}
+
+fn kv_range_bytes_kind(first: u64, end: u64, cap_global: u64, cap_window: u64, fp4_global: bool) -> u64 {
     let total: u64 = 0u64
     for l in 0..N_LAYER {
         if l >= first && l < end {
-            let cap = if is_window(l) { cap_window } else { cap_global }
-            total = total + kv_layer_bytes(cap)
+            let windowed = is_window(l)
+            let cap = if windowed { cap_window } else { cap_global }
+            total = total + kv_layer_bytes_kind(cap, fp4_global && !windowed)
         }
     }
     total
@@ -148,6 +169,35 @@ pub fn kv_new_ranged_split(
     group_window: u64,
     first: u64,
     end: u64,
+) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    kv_new_ranged_split_impl(lanes, cap_global, cap_window, group_global, group_window, first, end, false)?
+}
+
+/// P2 wire: `kv_new_ranged_split` with every global layer's cells in the 288-B KV4 format. The
+/// window rings stay int8 (their spans are short and the ring path's wrapped arm is int8-only), and
+/// the group sizing, scratch layout and absent-layer sentinels are the int8 constructor's own, so a
+/// caller's `kv_span_groups` and buffer checks are unchanged.
+pub fn kv_new_ranged_split_fp4(
+    lanes: u64,
+    cap_global: u64,
+    cap_window: u64,
+    group_global: u64,
+    group_window: u64,
+    first: u64,
+    end: u64,
+) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    kv_new_ranged_split_impl(lanes, cap_global, cap_window, group_global, group_window, first, end, true)?
+}
+
+fn kv_new_ranged_split_impl(
+    lanes: u64,
+    cap_global: u64,
+    cap_window: u64,
+    group_global: u64,
+    group_window: u64,
+    first: u64,
+    end: u64,
+    fp4_global: bool,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     if group_global == 0u64 {
         fail KvError.BadGroup { group: group_global }
@@ -192,20 +242,35 @@ pub fn kv_new_ranged_split(
                     cap: 0u64,
                     groups: 0u64,
                     windowed: windowed,
+                    fp4: false,
                     present: false,
                 })
             }
             if inside {
                 let cap = if windowed { cap_window } else { cap_global }
                 let groups = if windowed { g_window } else { g_global }
-                layers.push(KvLayer {
-                    cells: cuda.Gpu.alloc(cap * 512u64)?,
-                    scales: cuda.Gpu.alloc(cap * 16u64)?,
-                    cap: cap,
-                    groups: groups,
-                    windowed: windowed,
-                    present: true,
-                })
+                let fp4 = fp4_global && !windowed
+                if fp4 {
+                    layers.push(KvLayer {
+                        cells: cuda.Gpu.alloc(cap * 288u64)?,
+                        scales: cuda.Buffer { handle: 0u64, bytes: 0u64 },
+                        cap: cap,
+                        groups: groups,
+                        windowed: windowed,
+                        fp4: true,
+                        present: true,
+                    })
+                } else {
+                    layers.push(KvLayer {
+                        cells: cuda.Gpu.alloc(cap * 512u64)?,
+                        scales: cuda.Gpu.alloc(cap * 16u64)?,
+                        cap: cap,
+                        groups: groups,
+                        windowed: windowed,
+                        fp4: false,
+                        present: true,
+                    })
+                }
             }
         }
         cache.lanes.push(KvLane { layers: layers, scratch: scratch, seen: 0u64 })
@@ -270,6 +335,22 @@ pub fn kv_new_auto(
     let group_global = kv_wave_group_global(cap_global)?
     let group_window = kv_wave_group_window(cap_window)?
     kv_new_split(lanes, cap_global, cap_window, group_global, group_window)?
+}
+
+/// P2 wire: `kv_new_auto` with the global layers in the KV4 cell kind (window rings stay int8).
+pub fn kv_new_auto_fp4(
+    lanes: u64,
+    cap_global: u64,
+    cap_window: u64,
+) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let group_global = kv_wave_group_global(cap_global)?
+    let group_window = kv_wave_group_window(cap_window)?
+    kv_new_ranged_split_fp4(lanes, cap_global, cap_window, group_global, group_window, 0u64, N_LAYER)?
+}
+
+/// P2 wire: `kv_new` (the single-lane server path) with global layers in the KV4 kind.
+pub fn kv_new_fp4(lanes: u64) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    kv_new_auto_fp4(lanes, KV_CONTEXT, KV_RING)?
 }
 
 /// A cache for `lanes` lanes, every global layer at `cap_global` and every window layer at `cap_window`.
@@ -337,6 +418,29 @@ pub fn kv_new_ranged_auto(
     kv_new_ranged_split(lanes, cap_global, cap_window, group_global, group_window, first, end)?
 }
 
+/// P2 wire: `kv_new_ranged_auto` with the global layers in the KV4 cell kind. Same wave-derived
+/// group pair; the window rings stay int8.
+pub fn kv_new_ranged_auto_fp4(
+    lanes: u64,
+    cap_global: u64,
+    cap_window: u64,
+    first: u64,
+    end: u64,
+) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let group_global = kv_wave_group_global(cap_global)?
+    let group_window = kv_wave_group_window(cap_window)?
+    kv_new_ranged_split_fp4(lanes, cap_global, cap_window, group_global, group_window, first, end)?
+}
+
+/// P2 wire: the four-lane production pair, global layers in the KV4 kind (the window rings stay
+/// int8). The server's `kv0`/`kv1` are the two streams this returns.
+pub fn kv_new_four_lane_fp4(cap_global: u64) -> (KvCache, KvCache)
+    needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let kv0 = kv_new_ranged_auto_fp4(4u64, cap_global, KV_RING, 0u64, N_LAYER)?
+    let kv1 = kv_new_ranged_auto_fp4(4u64, cap_global, KV_RING, CORE_START, CORE_END)?
+    (kv0, kv1)
+}
+
 /// Bytes the whole cache holds, so a budget can be printed rather than guessed. Only present layers
 /// count: an absent layer holds no device memory, so a core-only cache reports its own exact bytes.
 pub fn kv_bytes(c: KvCache) -> u64 {
@@ -344,7 +448,8 @@ pub fn kv_bytes(c: KvCache) -> u64 {
     for lane in 0..c.lanes.len() {
         for l in 0..N_LAYER {
             if c.lanes[lane].layers[l].present {
-                total = total + kv_layer_bytes(c.lanes[lane].layers[l].cap)
+                total = total + kv_layer_bytes_kind(c.lanes[lane].layers[l].cap,
+                    c.lanes[lane].layers[l].fp4)
             }
         }
     }
@@ -395,6 +500,10 @@ pub fn kv_write(
         both.push(v[i])
     }
     cuda.Gpu.upload(c.lanes[lane].scratch.kv, both.view_of())?
+    if l.fp4 {
+        cuda.Gpu.kv_put4_b64(l.cells, c.lanes[lane].scratch.kv, pos, l.cap, 1u64)?
+        return
+    }
     cuda.Gpu.kv_put(l.cells, l.scales, c.lanes[lane].scratch.kv, pos, l.cap)?
 }
 
@@ -439,6 +548,10 @@ pub fn kv_put_dev(
     if !l.windowed && pos >= l.cap {
         fail KvError.PastCapacity { pos: pos, cap: l.cap }
     }
+    if l.fp4 {
+        cuda.Gpu.kv_put4_b64(l.cells, both, pos, l.cap, 1u64)?
+        return
+    }
     cuda.Gpu.kv_put(l.cells, l.scales, both, pos, l.cap)?
 }
 
@@ -472,6 +585,11 @@ pub fn kv_put_dev4(
     }
     if !l3.windowed && pos3 >= l3.cap {
         fail KvError.PastCapacity { pos: pos3, cap: l3.cap }
+    }
+    if l0.fp4 {
+        cuda.Gpu.kv_put4_l4(l0.cells, l1.cells, l2.cells, l3.cells,
+            both0, both1, both2, both3, pos0, pos1, pos2, pos3, l0.cap)?
+        return
     }
     cuda.Gpu.kv_put_l4(l0.cells, l1.cells, l2.cells, l3.cells,
         l0.scales, l1.scales, l2.scales, l3.scales,
@@ -507,6 +625,17 @@ pub fn kv_put_dev8(
             else if pos0 + 6u64 >= l.cap { pos0 + 6u64 }
             else { pos0 + 7u64 }
         fail KvError.PastCapacity { pos: p, cap: l.cap }
+    }
+    if l.fp4 {
+        cuda.Gpu.kv_put4_b64(l.cells, both0, pos0, l.cap, 1u64)?
+        cuda.Gpu.kv_put4_b64(l.cells, both1, pos0 + 1u64, l.cap, 1u64)?
+        cuda.Gpu.kv_put4_b64(l.cells, both2, pos0 + 2u64, l.cap, 1u64)?
+        cuda.Gpu.kv_put4_b64(l.cells, both3, pos0 + 3u64, l.cap, 1u64)?
+        cuda.Gpu.kv_put4_b64(l.cells, both4, pos0 + 4u64, l.cap, 1u64)?
+        cuda.Gpu.kv_put4_b64(l.cells, both5, pos0 + 5u64, l.cap, 1u64)?
+        cuda.Gpu.kv_put4_b64(l.cells, both6, pos0 + 6u64, l.cap, 1u64)?
+        cuda.Gpu.kv_put4_b64(l.cells, both7, pos0 + 7u64, l.cap, 1u64)?
+        return
     }
     cuda.Gpu.kv_put_b8(l.cells, l.cells, l.cells, l.cells, l.cells, l.cells, l.cells, l.cells,
         l.scales, l.scales, l.scales, l.scales, l.scales, l.scales, l.scales, l.scales,
@@ -605,6 +734,21 @@ pub fn kv_attend_dev8(
     // first position's count serves all eight.
     let span = if npos0 < l.cap { npos0 } else { l.cap }
     let groups = kv_span_groups(l.groups, span)
+    if l.fp4 {
+        // P2 wire: the KV4 prefill kernel is the H32 geometry (one contiguous q buffer); the
+        // 8-row path's queries are eight buffers, so it runs the H32 kernel once a row with
+        // nbatch = 1 (row j attends npos0 + j positions). Tails and verify rows only.
+        let part = c.lanes[lane].scratch.part
+        cuda.Gpu.kv_attn_batch_h32_kv4(l.cells, q0, o0, part, npos0, 1u64, l.cap, groups, l.windowed)?
+        cuda.Gpu.kv_attn_batch_h32_kv4(l.cells, q1, o1, part, npos0 + 1u64, 1u64, l.cap, groups, l.windowed)?
+        cuda.Gpu.kv_attn_batch_h32_kv4(l.cells, q2, o2, part, npos0 + 2u64, 1u64, l.cap, groups, l.windowed)?
+        cuda.Gpu.kv_attn_batch_h32_kv4(l.cells, q3, o3, part, npos0 + 3u64, 1u64, l.cap, groups, l.windowed)?
+        cuda.Gpu.kv_attn_batch_h32_kv4(l.cells, q4, o4, part, npos0 + 4u64, 1u64, l.cap, groups, l.windowed)?
+        cuda.Gpu.kv_attn_batch_h32_kv4(l.cells, q5, o5, part, npos0 + 5u64, 1u64, l.cap, groups, l.windowed)?
+        cuda.Gpu.kv_attn_batch_h32_kv4(l.cells, q6, o6, part, npos0 + 6u64, 1u64, l.cap, groups, l.windowed)?
+        cuda.Gpu.kv_attn_batch_h32_kv4(l.cells, q7, o7, part, npos0 + 7u64, 1u64, l.cap, groups, l.windowed)?
+        return
+    }
     // 8.76: depth 2, 4 or 8 selects the cp.async staging-ring twin of the shipped kernel; 0
     // (the default) is the shipped single-stage kernel.
     if depth == 2u64 || depth == 4u64 || depth == 8u64 {
@@ -695,6 +839,10 @@ pub fn kv_put_dev64(
     if !l.windowed && pos0 + rows > l.cap {
         fail KvError.PastCapacity { pos: pos0 + rows - 1u64, cap: l.cap }
     }
+    if l.fp4 {
+        cuda.Gpu.kv_put4_b64(l.cells, both, pos0, l.cap, rows)?
+        return
+    }
     cuda.Gpu.kv_put_b64(l.cells, l.scales, both, pos0, l.cap, rows)?
 }
 
@@ -750,6 +898,13 @@ pub fn kv_attend_dev64(
             let _ = cuda.Gpu.release(c.part64) catch { _ => () }
         }
         c.part64 = cuda.Gpu.alloc(need)?
+    }
+    if l.fp4 {
+        // P2 wire: the KV4 H32 arm (no int8 scales, no wrapped snapshot: fp4 layers are global
+        // and never wrap).
+        cuda.Gpu.kv_attn_batch_h32_kv4(l.cells, q, out, c.part64, npos, 64u64, l.cap, groups,
+            l.windowed)?
+        return
     }
     cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q, out, c.part64, npos, 64u64, l.cap, groups,
         l.windowed, snap_c, snap_s)?
@@ -807,6 +962,11 @@ pub fn kv_put_dev4_tab(
     if !l3.windowed && pos3 >= l3.cap {
         fail KvError.PastCapacity { pos: pos3, cap: l3.cap }
     }
+    if l0.fp4 {
+        cuda.Gpu.kv_put4_l4_pos(l0.cells, l1.cells, l2.cells, l3.cells,
+            both0, both1, both2, both3, table, l0.cap)?
+        return
+    }
     cuda.Gpu.kv_put_l4_pos(l0.cells, l1.cells, l2.cells, l3.cells,
         l0.scales, l1.scales, l2.scales, l3.scales,
         both0, both1, both2, both3, table, l0.cap)?
@@ -850,6 +1010,21 @@ pub fn kv_attend_dev4_tab(
     let widest = if g0 > g1 { g0 } else { g1 }
     let widest = if widest > g2 { widest } else { g2 }
     let widest = if widest > g3 { widest } else { g3 }
+    if l0.fp4 {
+        // P2 wire: the KV4 decode kernel is the m4 shape always (there is no scalar-int8 l4
+        // kernel for the 288-B cells); its partial is the same part8 layout.
+        let m0 = if g0 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g0 }
+        let m1 = if g1 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g1 }
+        let m2 = if g2 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g2 }
+        let m3 = if g3 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g3 }
+        cuda.Gpu.kv_attn_m4_kv4_pos(l0.cells, l1.cells, l2.cells, l3.cells,
+            q0, q1, q2, q3,
+            c.lanes[0u64].scratch.part8, c.lanes[1u64].scratch.part8,
+            c.lanes[2u64].scratch.part8, c.lanes[3u64].scratch.part8,
+            o0, o1, o2, o3,
+            table, m0, m1, m2, m3, l0.cap, l0.windowed)?
+        return
+    }
     if widest >= fill {
         let m0 = if g0 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g0 }
         let m1 = if g1 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g1 }
@@ -908,6 +1083,23 @@ pub fn kv_attend_dev4(
     let widest = if g0 > g1 { g0 } else { g1 }
     let widest = if widest > g2 { widest } else { g2 }
     let widest = if widest > g3 { widest } else { g3 }
+    if l0.fp4 {
+        // P2 wire: the KV4 decode attention is the m4 shape at every span (the scalar l4
+        // kernel reads int8 cells, which a fp4 layer does not hold). Same part8 table.
+        let m0 = if g0 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g0 }
+        let m1 = if g1 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g1 }
+        let m2 = if g2 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g2 }
+        let m3 = if g3 > KV_M4_GROUPS_MAX { KV_M4_GROUPS_MAX } else { g3 }
+        cuda.Gpu.kv_attn_m4_kv4(l0.cells, l1.cells, l2.cells, l3.cells,
+            q0, q1, q2, q3,
+            c.lanes[0u64].scratch.part8, c.lanes[1u64].scratch.part8,
+            c.lanes[2u64].scratch.part8, c.lanes[3u64].scratch.part8,
+            o0, o1, o2, o3,
+            npos0, npos1, npos2, npos3,
+            m0, m1, m2, m3,
+            l0.cap, l0.windowed)?
+        return
+    }
     if widest >= fill {
         // At or above the wave the scalar split has no batching to add, so the layer goes to
         // the tensor cores instead: one m4 launch over all four lanes and the fold, through
@@ -951,6 +1143,11 @@ pub fn kv_attend_dev(
     let l = kv_layer_at(c, lane, layer)?
     let span = if npos < l.cap { npos } else { l.cap }
     let groups = kv_span_groups(l.groups, span)
+    if l.fp4 {
+        cuda.Gpu.kv_attn_batch_h32_kv4(l.cells, q, out, c.lanes[lane].scratch.part, npos, 1u64,
+            l.cap, groups, l.windowed)?
+        return
+    }
     cuda.Gpu.kv_attn(l.cells, l.scales, q, c.lanes[lane].scratch.part, out, npos, l.cap, groups, l.windowed)?
 }
 
@@ -966,7 +1163,13 @@ pub fn kv_attend(
     let span = if npos < l.cap { npos } else { l.cap }
     let groups = kv_span_groups(l.groups, span)
     cuda.Gpu.upload(c.lanes[lane].scratch.q, q)?
-    cuda.Gpu.kv_attn(l.cells, l.scales, c.lanes[lane].scratch.q, c.lanes[lane].scratch.part, c.lanes[lane].scratch.out, npos, l.cap, groups, l.windowed)?
+    if l.fp4 {
+        cuda.Gpu.kv_attn_batch_h32_kv4(l.cells, c.lanes[lane].scratch.q,
+            c.lanes[lane].scratch.out, c.lanes[lane].scratch.part, npos, 1u64, l.cap, groups,
+            l.windowed)?
+    } else {
+        cuda.Gpu.kv_attn(l.cells, l.scales, c.lanes[lane].scratch.q, c.lanes[lane].scratch.part, c.lanes[lane].scratch.out, npos, l.cap, groups, l.windowed)?
+    }
     let got = blood_inference.zeros(32u64 * 128u64)
     cuda.Gpu.download(c.lanes[lane].scratch.out, mut got.view_of_mut())?
     got

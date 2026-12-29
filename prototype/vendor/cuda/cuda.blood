@@ -436,6 +436,24 @@ pub service Gpu {
     fn kv_attn_batch_h32_kv4(cells: Buffer, q: Buffer, out: Buffer, part: Buffer,
                              npos: u64, nbatch: u64, cap: u64, groups: u64,
                              windowed: bool) fails { Error }
+
+    /// P2 wire: the four-lane decode-step KV4 write (one launch for four lanes, 288-B cells).
+    fn kv_put4_l4(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                  kv0: Buffer, kv1: Buffer, kv2: Buffer, kv3: Buffer,
+                  p0: u64, p1: u64, p2: u64, p3: u64, cap: u64) fails { Error }
+    /// P2 wire: the four-lane KV4 write through the device position table (graph arm).
+    fn kv_put4_l4_pos(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                      kv0: Buffer, kv1: Buffer, kv2: Buffer, kv3: Buffer,
+                      table: Buffer, cap: u64) fails { Error }
+    /// P2 wire: the KV4 decode attention through the device position table (graph arm):
+    /// npos0..3 are read from `table`, the groups/cap/windowed as kv_attn_m4_kv4.
+    fn kv_attn_m4_kv4_pos(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                          q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                          part0: Buffer, part1: Buffer, part2: Buffer, part3: Buffer,
+                          o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                          table: Buffer,
+                          groups0: u64, groups1: u64, groups2: u64, groups3: u64,
+                          cap: u64, windowed: bool) fails { Error }
     /// 8.76: the multi-stage cp.async twin of `kv_attn_batch_m_wrap`: `depth` selects 2, 4 or
     /// 8 shared-memory tile stages (a stage 4,224 B; Q 65,536 B fixed), the shipped single-stage
     /// kernel being depth 1.  Same partials, same fold, bit-identical arithmetic.
@@ -645,6 +663,69 @@ pub layer Live: Gpu needs { Sys } {
             name: name,
             cublas_version: version,
         }
+    }
+
+    fn kv_put4_l4(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                  kv0: Buffer, kv1: Buffer, kv2: Buffer, kv3: Buffer,
+                  p0: u64, p1: u64, p2: u64, p3: u64, cap: u64) fails { Error } {
+        if cells0.bytes < cap * 288u64 || cells1.bytes < cap * 288u64 ||
+            cells2.bytes < cap * 288u64 || cells3.bytes < cap * 288u64 {
+            fail Error.SizeMismatch { expected: cap * 288u64, actual: cells0.bytes }
+        }
+        if kv0.bytes < 512u64 * 4u64 || kv1.bytes < 512u64 * 4u64 ||
+            kv2.bytes < 512u64 * 4u64 || kv3.bytes < 512u64 * 4u64 {
+            fail Error.SizeMismatch { expected: 2048u64, actual: kv0.bytes }
+        }
+        let rc = Sys.bi_kv_put4_l4(cells0.handle.to_i64(), cells1.handle.to_i64(),
+            cells2.handle.to_i64(), cells3.handle.to_i64(),
+            kv0.handle.to_i64(), kv1.handle.to_i64(), kv2.handle.to_i64(), kv3.handle.to_i64(),
+            p0.to_i64(), p1.to_i64(), p2.to_i64(), p3.to_i64(), cap.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn kv_put4_l4_pos(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                      kv0: Buffer, kv1: Buffer, kv2: Buffer, kv3: Buffer,
+                      table: Buffer, cap: u64) fails { Error } {
+        if cells0.bytes < cap * 288u64 || cells1.bytes < cap * 288u64 ||
+            cells2.bytes < cap * 288u64 || cells3.bytes < cap * 288u64 {
+            fail Error.SizeMismatch { expected: cap * 288u64, actual: cells0.bytes }
+        }
+        if kv0.bytes < 512u64 * 4u64 || kv1.bytes < 512u64 * 4u64 ||
+            kv2.bytes < 512u64 * 4u64 || kv3.bytes < 512u64 * 4u64 {
+            fail Error.SizeMismatch { expected: 2048u64, actual: kv0.bytes }
+        }
+        let rc = Sys.bi_kv_put4_l4_pos(cells0.handle.to_i64(), cells1.handle.to_i64(),
+            cells2.handle.to_i64(), cells3.handle.to_i64(),
+            kv0.handle.to_i64(), kv1.handle.to_i64(), kv2.handle.to_i64(), kv3.handle.to_i64(),
+            table.handle.to_i64(), cap.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn kv_attn_m4_kv4_pos(cells0: Buffer, cells1: Buffer, cells2: Buffer, cells3: Buffer,
+                          q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                          part0: Buffer, part1: Buffer, part2: Buffer, part3: Buffer,
+                          o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                          table: Buffer,
+                          groups0: u64, groups1: u64, groups2: u64, groups3: u64,
+                          cap: u64, windowed: bool) fails { Error } {
+        let rc = Sys.bi_kv_attn_m4_kv4_pos(
+            cells0.handle.to_i64(), cells1.handle.to_i64(), cells2.handle.to_i64(), cells3.handle.to_i64(),
+            q0.handle.to_i64(), q1.handle.to_i64(), q2.handle.to_i64(), q3.handle.to_i64(),
+            part0.handle.to_i64(), part1.handle.to_i64(), part2.handle.to_i64(), part3.handle.to_i64(),
+            o0.handle.to_i64(), o1.handle.to_i64(), o2.handle.to_i64(), o3.handle.to_i64(),
+            table.handle.to_i64(),
+            groups0.to_i64(), groups1.to_i64(), groups2.to_i64(), groups3.to_i64(),
+            cap.to_i64(), if windowed { 1i64 } else { 0i64 })
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
 
     fn set_device(index: u64) fails { Error } {

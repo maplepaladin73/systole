@@ -1284,7 +1284,7 @@ pub fn serve4(port: i32)
         std.sys.Stdio.write_out("  uploaded ${n} four-bit tensors\n")?
         // The four-lane pair: a full-width stream and one that holds only the core's layers, split by the
         // group sizes measured for each layer kind. Four lanes of 262144 positions.
-        let (kv0, kv1) = kv_new_four_lane(KV_CONTEXT)?
+        let (kv0, kv1) = kv_new_four_lane_fp4(KV_CONTEXT)?
         // The prompt-prefix pool: one cached prompt's KV, so a request that extends it starts
         // prefill at the cut instead of from empty. Allocated once here so no request path
         // ever allocates.
