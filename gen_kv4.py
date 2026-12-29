@@ -26,6 +26,38 @@ def lit(name, path, marker):
     return "// --- " + marker + " ---\nstatic const char * " + name + " =\n" + c_literal(src) + ";\n"
 
 
+def refresh_literal(text, name, path, marker):
+    """Replace an already-spliced kernel literal in place with the current file text.
+
+    The first cut only inserted when the literal was absent, so a kernel edit never
+    reached shim.c; --apply now refreshes the block [ leading comment .. terminating
+    quoted line ] the same way gen_attn_h32.py does for its two literals.
+    """
+    mark = "static const char * " + name + " ="
+    i = text.index(mark)
+    ls = text.rfind("\n", 0, i) + 1
+    t = ls
+    while t > 0:
+        prev = text.rfind("\n", 0, t - 1) + 1
+        pl = text[prev:t].strip()
+        if pl == "":
+            t = prev
+        elif pl.startswith("// --- "):
+            ls = prev
+            t = prev
+        else:
+            break
+    j = text.index("\n", i) + 1
+    last = j
+    while True:
+        k = text.index("\n", j)
+        if not text[j:k].lstrip().startswith('"'):
+            break
+        j = k + 1
+        last = j
+    return text[:ls] + lit(name, path, marker) + text[last:]
+
+
 LAUNCHERS = r'''
 // P2: NVFP4 KV cells for the global layers (E2M1 codes + E4M3 scale per 16 channels).
 // One position = 288 B (K 144 + V 144), vs the int8 path's 512 + 16 B. The write takes
@@ -400,6 +432,8 @@ def apply():
         print("shim.c: spliced BI_KV4H32_SRC + ptrs + launcher")
     else:
         print("shim.c: h32 kv4 already spliced")
+        shim = refresh_literal(shim, "BI_KV4H32_SRC", KERNEL_H32, "P2b NVFP4 KV prefill attention (kv_attn_partial_h32_kv4)")
+        open(SHIM, "w").write(shim)
 
     sysb = open(SYSB).read()
     if "bi_kv_put4_b64" not in sysb:

@@ -5597,3 +5597,51 @@ sm_120 0 errors (18 parts); `blood test zz_s12_kv4_engine.blood --list` 1 listed
 parity <= 0.05 vs dequantised host f32, table arm bit-identical, chunk-64 / row-8 / single
 parity <= 0.05), then `zz_s10_kv4.blood` and `zz_s11_kv4_h32.blood`, then the step-level gates
 and the full suite. Do not merge PR #41 before they run.
+
+### 9.8 P2d: H32-KV4 partial-tile Q read fixed (nbatch < 4 warps read past the query buffer) (CPU-only; inherits §9.6/9.7's GPU gate)
+
+Port 8011 serving (the 5090 held ~29 GB), so CPU-only: a bug fix on the pending PR #41
+branch (`perf/nvfp4-kv`), an in-place literal refresh in `gen_kv4.py`, a CPU probe and the
+gate-file note. No GPU number changed.
+
+The P2c dispatch calls `kv_attn_partial_h32_kv4` with `nbatch = 1` for the single-position
+path (`kv_attend_dev`) and the 8-row tail (`kv_attend_dev8`, eight calls with
+`npos0 + j`): both pass a one-row `[32][128]` f32 query buffer (16 KiB; `Q_ROWS` /
+`scratch.q`). The kernel is the 64-row H32 geometry: `if (tile * 4 >= nbatch) return;`
+retires whole 4-warp tiles, but inside a live tile (tile 0 for `nbatch` 1..3) the warps
+`pb = tile*4 + warp >= nbatch` still entered the block. The epilogue was guarded
+(`pb < nbatch`) so they wrote nothing, but the Q A-fragment load at the top was not:
+`row0 = q + ((long long) qpos * 32 + ...) * 128` with `qpos = tile*4 + warp` read rows 1..3
+past a one-row allocation — 49,152 B of out-of-bounds global reads per `nbatch = 1` call
+(3 allocated rows skipped, 12 more per `nbatch` 5..7 etc; probe table below).
+
+Fix (kernel `kv4_h32_kernel.cu`, refreshed into `shim.c` `BI_KV4H32_SRC` by
+`gen_kv4.py --apply`, which now refreshes an existing literal in place instead of only
+splicing when absent): `const bool live_row = pb < nbatch;` zeroes the fragments, the Q
+load is `if (live_row) { ... }`, and the compute gate is `if (live_row && my_live > 0)`.
+The warps still enter the tile loop for the staging `__syncthreads()` (the dequant/staging
+is block-cooperative over all 128 threads), so no barrier is skipped. nbatch = 64 (the
+prefill arm) is unchanged: `live_row` is true for all 4 warps of tiles 0..15.
+
+CPU probe (`fourlane-s4-forward-evidence/nvfp4-kv/probe_h32_nbatch_oob.py --check`, log
+`probe_h32_nbatch_oob.log`): reads the predicate out of both the `.cu` and the shim's
+embedded literal and models the thread -> Q-row mapping; unguarded rows for nbatch 1 =
+0..3 (oob 1..3), 5 = 0..7 (oob 5..7), 7 = 0..7 (oob 7), 64 = 0..63; guarded = 0..nbatch-1
+for every arm; PASS. Goes red if the guard is dropped.
+
+Kernel-tightness: no arithmetic or staging change; 167 regs (was 166), 0 spills, 23,040 B
+smem, 3 blocks/SM unchanged (128 x 167 x 3 = 64,128 <= 65,536 regs/SM); shared 3 x 23,040
+= 69,120 < 100 KB. Launch count, bytes in flight, cp.async ring, bank pads, tile
+quantisation, epilogue fusion and sync points are §9.6's unchanged. No GPU gate this
+iteration; `zz_s12_kv4_engine.blood` arms 4b/4c already run nbatch = 1 with one-row q
+buffers, so the GPU window (§9.7's `GPU REQUESTED`) exercises the fixed path (parity
+unchanged: the warps that read OOB never wrote output).
+
+CPU gates green: `blood check`; `blood build blood_inference.main --release`
+(`LIBRARY_PATH=/tmp`); `blood lint zz_s11_kv4_h32.blood zz_s12_kv4_engine.blood` 0
+findings; `zz_s12` / `zz_s11` / `zz_s10` listed ok; `gcc -fsyntax-only` shim.c exit 0;
+shim TU NVRTC sm_120 0 errors (18 parts); standalone H32-KV4 NVRTC + ptxas sm_120 rc 0
+(167 regs, 0 spills); the decode-kernel check `nvrtc_check_kv4.py` PASS;
+`gen_kv4.py --apply` idempotent; `probe_h32_nbatch_oob.py --check` PASS; CPU suites
+`glimmer_math` 7/7, `glimmer_http` 9/9, `glimmer_sample` 4/4, `pack_engine` 1/1,
+`zz_s7b_tokens` 4/4.
