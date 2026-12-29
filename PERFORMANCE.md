@@ -5749,6 +5749,21 @@ Credits: basalt `src/kernels/cuda/window_gemm.cuh:194-217,473-540` (MIT) and lla
 
 ### 9.8a P3b split-K: the last-slice epilogue double counted its own partial (CPU-only; port 8011 serving)
 
+### 9.8b p64 split-K partial workspace: tile-local 128-row stride (757.6 MB -> 11.1 MB)
+
+Follow-up to 9.8/9.8a. The split-K partial workspace was `tiles*ks*tokens*rows*4` (kernel indexed
+`partial[tile][slice][token][row]` with the full matrix `rows` stride): 757,596,160 B for qgkv
+(rows 8704, 68 tiles, ks 5), 265,814,016 B for attn output and ffn down (rows 6656, 52 tiles,
+ks 3), one persistent `g_p64_ws` at the max -- while only a 128-row slice per tile is touched.
+`p64_kernel.cu` now uses `partial[tile][slice][token][row - tile*128]` with `P64_RS = 128` and
+`gen_p64.py --apply` regenerates the launcher's `pbytes = tiles*ks*tokens*128*4`: qgkv
+**11,141,120 B** (68x smaller), attn output / ffn down 5,111,808 B. GPU gate `zz_s17` window
+2026-12-29 08:00: parity unchanged 4.60e-5..5.67e-5 (argmax 16/16, 0 out of bound), auto vs ks=1
+65.103 / 35.968 / 124.747 us = 1.70x / 1.96x / 2.54x (500.6 / 426.4 / 599.3 GB/s; was 67.28 /
+36.19 / 128.54). CPU gates: `blood check`, `blood build blood_inference.main --release`,
+`gen_p64.py --apply` idempotent. Evidence: `README-p64-splitk.md` 9.8b. Frees ~746 MB for P4.
+
+
 **Defect found by CPU review before the GPU window.** In the `ks > 1` epilogue, the last slice
 summed slices `0..ks-1` **onto its live accumulator `d`** — but `d` already holds that slice's
 own partial (it is written to `partial[slice]` in the loop just above). The last slice's
