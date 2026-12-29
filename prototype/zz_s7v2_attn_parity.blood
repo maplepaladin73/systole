@@ -214,14 +214,16 @@ test "s7v2b dead-cell scores must not win the tile max (H32)" {
 /// One-group arm (issue #38 / cpu-prep plan item (2)): the chunk-64 gate's geometry is
 /// `npos = pos0 + 1`, `nbatch = 64`, `groups = kv_span_groups(cap, span)` = 1 when the span
 /// is <= 8, and 16 at span 64.  The live-cache arm above runs `cap = 1024` (4 groups at the
-/// npos-64 tail, `kv_new_ranged_split` 4/4) so a one-group kernel launch with the 64-row
-/// `end_max = npos + 63` group fold was never exercised.  This arm is the smallest geometry
-/// the chunk-64 attention path produces: cap 64, `npos = 1`, `nbatch = 64`, `groups = 1`,
-/// all 64 queries attending 0..j, compared against 8 shipped `kv_attn_batch_m` calls.
-test "s7v2c h32 parity at cap 64, npos 1, groups 1 (the chunk-64 attention geometry)" {
+/// npos-64 tail, `kv_new_ranged_split` 4/4) so the first-chunk geometry was never exercised:
+/// `pos0 = 0`, `npos = 1`, `nbatch = 64`, `groups = kv_span_groups(.., 64) = 16`.  This arm is
+/// that production first chunk (cap 1024 keeps the cells small; the group count is the
+/// production 16), all 64 queries attending 0..j, compared against 8 shipped
+/// `kv_attn_batch_m` calls.  (`groups = 1` needs `ceil(cap/group) = 1`, i.e. cap <= group,
+/// which no production cache reaches at span 64, so it is not a chunk-64 geometry.)
+test "s7v2c h32 parity at cap 1024, npos 1, groups 16 (the chunk-64 first-chunk geometry)" {
     provide { std.sys.Host, cuda.Sys, cuda.Live } {
-        let cap = 64u64
-        let c = kv_new_sized(1u64, cap, KV_RING, KV_GROUP)?
+        let cap = 1024u64
+        let c = kv_new_sized(1u64, cap, KV_RING, 64u64)?
         let n = 32u64 * 128u64
         let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
         let layer = 3u64
@@ -247,7 +249,7 @@ test "s7v2c h32 parity at cap 64, npos 1, groups 1 (the chunk-64 attention geome
             kv_write(c, 0u64, layer, p, kw.view_of(), vw.view_of())?
         }
         let l = kv_layer_at(c, 0u64, layer)?
-        let g = 1u64
+        let g = l.groups
         let part64 = cuda.Gpu.alloc(64u64 * 32u64 * g * 130u64 * 4u64)?
         cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q64, out64, part64,
             1u64, 64u64, l.cap, g, false, none, none)?
