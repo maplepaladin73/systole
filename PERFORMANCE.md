@@ -5626,3 +5626,51 @@ glimmer_sample 4/4, pack_engine 1/1, zz_s7b_tokens 4/4 (glimmer_math 5/7: 2 GPU 
 Evidence: `fourlane-s4-forward-evidence/prefill-attn64/{attn_h64_kernel.cu,probe_h64.py,
 probe_h64.log,README-h64-v6.md,sass_census_v6_h64.log}`. Next: R=16 (per-warp position loop)
 after this gate, then the wider W4A16 weight token tile and chunk width (9.9 order).
+
+### 9.11 P3a follow-up: the H64 gate measured — parity green, rate red (0.76x, occupancy); plus the module-load bug it hid
+
+Two things from the P3a branch (`perf/prefill-h64-wide-query`, PR #43), both CPU-side except for
+the s13 gate numbers that a test run produced:
+
+**A. Showstopper wiring bug in the merged-ready code (fixed).** `BI_ATTN_H64_SRC` was defined as a
+string literal in `shim.c` but **left out of `bi_src_parts[]`** — the generator's splice check looked
+for the literal form `"BI_ATTN_H64_SRC, 0};"`, while main's list reads
+`BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, BI_CHUNK64_SRC, 0};`. The NVRTC module therefore never
+compiled `kv_attn_partial_h64`, `cu_fn(&fn_kv_partial_h64, mod, "kv_attn_partial_h64")` failed in
+`bi_kernels_init`, and the whole engine would have failed with `BI_ERR_KERNEL_LOAD` on first launch
+— `blood check` and `blood build` cannot see this (they do not compile or load the NVRTC TU).
+Fix: the splice now checks the initializer itself (both the "does the H32 part exist" and the "add
+the H64 part" steps) and is idempotent on a fresh `main` tree. New CPU gate
+`fourlane-s4-forward-evidence/prefill-attn64/check_kernel_parts.py` parses the shim, rebuilds the
+concatenated TU, and asserts every `cu_fn(...)` lookup resolves to a `__global__` definition and
+every `g_kernel_*` assignment points at a looked-up kernel. On the unfixed commit it exits 1 with
+`kv_attn_partial_h64` missing; on the fix it is clean (16 parts, 101 lookups, 101 kernels).
+
+**B. The H64 gate (`zz_s13_h64_attn.blood`) at the production geometry** (cap 262144 / npos 262081 /
+groups 170 / nbatch 64, span 262136):
+
+| arm | measured | bound | verdict |
+|---|---|---|---|
+| parity vs 8 shipped 8-position calls | worst |d| **1.548e-6** | <= 0.05 | PASS |
+| parity H64 vs H32 | worst |d| **0.0** | <= 0.05 | PASS |
+| rate H64 vs H32 | **2046.1 us vs 1554.5 us = 0.760x** | <= 0.6x | **FAIL** |
+
+So the R=8 query tile is **numerically exact** (the re-split loader/dequant writes the same
+k16/v16t values — 0.0 against H32) but **slower than H32**, not faster: 1.074 GB a call in 2046 us
+= 525 GB/s = 38 % of the 1.79 TB/s floor, against H32's 1.38 TB/s = 77 %. That is below the 60 %
+line that the kernel-tightness checklist calls a geometry/occupancy bug, and the occupancy says
+why: H32 v5 is 128 thr x 168 regs -> 3 blocks/SM = 12 warps/SM; H64 is 256 thr x 196 regs = 50,176
+regs -> **1 block/SM = 8 warps/SM**, and with only one block per SM there is no other block to
+overlap the two `__syncthreads()` (tile load + dequant) with the mma body, so the barriers
+serialize. Halving the volume at 2/3 the warps and no cross-block overlap costs 0.76x, not 0.5x.
+
+**Next lever to restore the warps/SM (priced here, not built):** a 192-thread (6 warp) block at
+168 regs = 32,256 regs -> **2 blocks/SM = 12 warps/SM** (H32's occupancy) with R=6 positions a
+block: 11 tiles x 2 kvh = 22 blocks x groups vs H32's 32 (H64's 16) -> 1.476 GB a call = 0.69x
+H32 at the H32 rate (1.38 TB/s) = ~1070 us. The alternative (cut H64 to <= 128 regs to reach
+2 blocks/SM) means spilling ~68 regs: `dreg[64]` + `qh[8][4]` is 96 before the softmax state.
+Both need a GPU window.
+
+Evidence: `fourlane-s4-forward-evidence/prefill-attn64/{s13_gate_run.log,check_kernel_parts.py}`.
+H64 is **not wired** into `kv_attend_dev64` (which stays on `kv_attn_batch_h32`); PR #43 stays
+open until a rate-green geometry exists.

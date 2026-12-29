@@ -1,0 +1,24 @@
+zz_s13_h64_attn.blood --release: the H64 (R=8 query positions a block) gate, at the
+production geometry cap 262144 / npos 262081 / groups 170 / nbatch 64 (span 262136).
+
+  H64 vs 8 shipped calls: worst |d| = 1.548091e-6
+  H64 vs H32: worst |d| = 0.0
+  rate: h64 2046.141 us vs h32 1554.527 us (ratio 0.759736)
+blood failure: assert failed ... zz_s13_h64_attn.blood:137  (t64 <= t32 * 0.6)
+
+PASS  parity: 1.5e-6 against the 8-position shipped path, 0.0 against H32 (bound 0.05)
+FAIL  rate:   0.76x H32 (bound 0.6x); H64 is SLOWER than H32 despite half the KV reads
+
+Reading: H64 reads 1.074 GB a call in 2046 us = 525 GB/s = 38 % of the 1.79 TB/s floor --
+below the 60 % line that the kernel-tightness checklist calls a geometry/occupancy bug.
+H32 v5: 128 thr x 168 regs -> 3 blocks/SM = 12 warps/SM (2.147 GB / 1554 us = 1.38 TB/s,
+77 % of the floor).  H64: 256 thr x 196 regs = 50,176 -> 1 block/SM = 8 warps/SM, and with
+a single block per SM there is no other block to overlap the two __syncthreads() (tile load
++ dequant) with the mma body: the barriers serialize and the rate drops to 38 %.  Halving
+the volume at 2/3 the warps + no cross-block overlap = 0.76x, not 0.5x.
+
+Next: restore the warps/SM.  A 192-thread (6 warp) block at 168 regs = 32,256 regs fits
+2 blocks/SM = 12 warps/SM (the H32 occupancy) with R=6 positions a block: 11 tiles x 2 kvh
+= 22 blocks x groups vs 32 (H32) / 16 (H64) -> 1.476 GB a call = 0.69 x H32 at the H32 rate,
+~1070 us (0.69x).  Or cut H64's registers to <=128 (65536/(2*256)): dreg[64] + qh[32] is 96
+before the softmax state, so that means spilling ~68 regs -- priced, not taken.
