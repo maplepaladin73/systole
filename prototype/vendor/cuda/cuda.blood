@@ -183,6 +183,15 @@ pub service Gpu {
     fn res_qk64(q: Buffer, k: Buffer, src: Buffer, src_rows: u64, koff: u64, krows: u64,
         qscale: f32, cos: Buffer, sin: Buffer, dim: u64, nq: u64, nk: u64, rope: bool,
         eps: f32, rows: u64) fails { Error }
+    /// chunk-64 elementwise U32 twins: one warp a row, 4 rows a block (128 threads), float4,
+    /// shuffle-only reduction, no shared memory and no barrier. Same arguments and arithmetic as
+    /// the *64 entries above; the row sum is a single 32-lane tree so it can differ by f32
+    /// rounding only. The *64 launchers switch to these when BLOOD_ELEM_U32=1.
+    fn res_norm_u32(d: Buffer, s: Buffer, w: Buffer, woff: u64, n: u64, rows: u64, eps: f32) fails { Error }
+    fn elem_add_u32(x: Buffer, y: Buffer, n: u64, rows: u64) fails { Error }
+    fn elem_silu_u32(d: Buffer, g: Buffer, u: Buffer, n: u64, rows: u64) fails { Error }
+    fn res_gate_u32(o: Buffer, s: Buffer, goff: u64, n: u64, qrows: u64, rows: u64) fails { Error }
+    fn res_copy_u32(d: Buffer, doff: u64, s: Buffer, soff: u64, n: u64, drows: u64, srows: u64, rows: u64) fails { Error }
     /// The 64-position batch KV write and the wrapped-ring snapshot: one launch for rows positions.
     fn kv_put_b64(cells: Buffer, scales: Buffer, kv: Buffer, pos0: u64, cap: u64, rows: u64) fails { Error }
     fn kv_snap_b64(cells: Buffer, scales: Buffer, snap_cells: Buffer, snap_scales: Buffer,
@@ -1221,6 +1230,99 @@ pub layer Live: Gpu needs { Sys } {
             src_rows.to_i64(), koff.to_i64(), krows.to_i64(), qscale.to_bits().to_i64(),
             cos.handle.to_i64(), sin.handle.to_i64(), dim.to_i64(), nq.to_i64(), nk.to_i64(), r,
             eps.to_bits().to_i64(), rows.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn res_norm_u32(d: Buffer, s: Buffer, w: Buffer, woff: u64, n: u64, rows: u64, eps: f32) fails { Error } {
+        if n == 0u64 || rows == 0u64 || rows > 64u64 || (n & 3u64) != 0u64 {
+            fail Error.SizeMismatch { expected: n, actual: rows }
+        }
+        if d.bytes < rows * n * 4u64 || s.bytes < rows * n * 4u64 {
+            fail Error.SizeMismatch { expected: rows * n * 4u64, actual: d.bytes }
+        }
+        if w.handle.to_i64() != 0i64 && w.bytes < (woff + n) * 4u64 {
+            fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w.bytes }
+        }
+        let rc = Sys.bi_res_norm_u32(d.handle.to_i64(), s.handle.to_i64(), w.handle.to_i64(),
+            woff.to_i64(), n.to_i64(), rows.to_i64(), eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn elem_add_u32(x: Buffer, y: Buffer, n: u64, rows: u64) fails { Error } {
+        if n == 0u64 || rows == 0u64 || rows > 64u64 || (n & 3u64) != 0u64 {
+            fail Error.SizeMismatch { expected: n, actual: rows }
+        }
+        if x.bytes < rows * n * 4u64 || y.bytes < rows * n * 4u64 {
+            fail Error.SizeMismatch { expected: rows * n * 4u64, actual: x.bytes }
+        }
+        let rc = Sys.bi_elem_add_u32(x.handle.to_i64(), y.handle.to_i64(), n.to_i64(), rows.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn elem_silu_u32(d: Buffer, g: Buffer, u: Buffer, n: u64, rows: u64) fails { Error } {
+        if n == 0u64 || rows == 0u64 || rows > 64u64 || (n & 3u64) != 0u64 {
+            fail Error.SizeMismatch { expected: n, actual: rows }
+        }
+        if d.bytes < rows * n * 4u64 || g.bytes < rows * n * 4u64 || u.bytes < rows * n * 4u64 {
+            fail Error.SizeMismatch { expected: rows * n * 4u64, actual: d.bytes }
+        }
+        let rc = Sys.bi_elem_silu_u32(d.handle.to_i64(), g.handle.to_i64(), u.handle.to_i64(),
+            n.to_i64(), rows.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn res_gate_u32(o: Buffer, s: Buffer, goff: u64, n: u64, qrows: u64, rows: u64) fails { Error } {
+        if n == 0u64 || rows == 0u64 || rows > 64u64 || (n & 3u64) != 0u64 || qrows < goff + n {
+            fail Error.SizeMismatch { expected: n, actual: rows }
+        }
+        if o.bytes < rows * n * 4u64 || s.bytes < rows * qrows * 4u64 {
+            fail Error.SizeMismatch { expected: rows * qrows * 4u64, actual: s.bytes }
+        }
+        let rc = Sys.bi_res_gate_u32(o.handle.to_i64(), s.handle.to_i64(), goff.to_i64(), n.to_i64(),
+            qrows.to_i64(), rows.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn res_copy_u32(d: Buffer, doff: u64, s: Buffer, soff: u64, n: u64, drows: u64, srows: u64,
+        rows: u64) fails { Error } {
+        if n == 0u64 || rows == 0u64 || rows > 64u64 || (n & 3u64) != 0u64 {
+            fail Error.SizeMismatch { expected: n, actual: rows }
+        }
+        if d.bytes < rows * drows * 4u64 || s.bytes < rows * srows * 4u64 {
+            fail Error.SizeMismatch { expected: rows * drows * 4u64, actual: d.bytes }
+        }
+        let rc = Sys.bi_res_copy_u32(d.handle.to_i64(), doff.to_i64(), s.handle.to_i64(),
+            soff.to_i64(), n.to_i64(), drows.to_i64(), srows.to_i64(), rows.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }

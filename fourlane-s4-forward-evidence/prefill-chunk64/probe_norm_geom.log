@@ -1,0 +1,36 @@
+== chunk-64 elementwise / launch geometry: one block a row vs one warp a row ==
+(CPU only; no GPU run)
+
+shipped elementwise/launch slice, 68 layer calls a chunk-64 chunk (9.5):
+  launches a layer call: 10  -> a chunk: 680
+  blocks a layer call:   13696  warps: 111104  block barriers: 2816
+  kernel          calls   rows  dram MB/layer thr/block
+  res_norm64          4     64         13.738      1024
+  elem_add64          2     64         10.224       256
+  elem_silu64         1     64         15.335       256
+  res_gate64          1     64          2.163       256
+  res_copy64          1     64          0.131       256
+  res_qk64            1     64          1.769       128
+  DRAM a layer call: 43.36 MB -> a chunk: 2.95 GB
+
+shipped geometry (one block a row):
+  res_norm64  : 64 blocks x 1024 thr = 2048 warps for 64 rows of 6656 -> 32 threads/element
+                2 blocks/SM -> 0.19 waves; 2 __syncthreads() + red[32] reduction
+  elem_add64  : grid (32, 64) = 2048 blocks x 256 thr = 16384 warps (32 thr/element), 0 barriers
+  res_gate64  : grid (32, 64) = 2048 blocks x 256 thr, 0 barriers
+  res_qk64    : grid (18, 64) = 1152 blocks x 128 thr, 2 __syncthreads() a block
+  block barriers a layer call: 2816 (2 per row x 64 rows x 4 norms + 2 per row x 64 rows x res_qk64)
+
+warp-per-row twin (basalt rms_norm_weighted, 4 warps a block, shuffle-only, no smem):
+  rows a layer call: 640 -> 160 blocks x 128 thr = 640 warps (1 warp a row)
+  16 blocks/SM (128 thr) -> 0 block barriers; the row reduction is 5 shfl_down + 1 shfl
+  bytes in flight a warp: one f32 x[i] (4 B) at a time -> 32 lanes x 4 B = 128 B a step
+    with a width-6656 row and 32 lanes: 208 steps; 6656*4 = 26.6 KB read + 26.6 KB write
+  the current 1024-thread res_norm64 has 32 warps a block for a 6656 row: 6.5 elements a
+    thread, so 2 of its 32 warps do the 5-element tail and all 32 pay both barriers;
+    the 128-thread res_qk64 red[32] + 2 barriers for 128 floats is 4 warps a block
+
+verdict: the elementwise kernels are launch/geometry - not bandwidth - bound at 2-16x
+  the DRAM floor; warp-per-row removes every block barrier from the 5 norm/gate/add
+  kernels and lands the same bytes with 4x fewer threads a block.
+launcher drift: none (shim threads/block == probe table)
