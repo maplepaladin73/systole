@@ -92,9 +92,9 @@ test "pos-table put and attention match the argument forms, linear layer" {
         let n3 = p3 + 1u64
 
         // Argument forms: the l4 pair into out_arg, then the m4 form into out_arg too.
-        cuda.Gpu.kv_put_l4(c0, c1, c2, c3, s0, s1, s2, s3, k0, k1, k2, k3, p0, p1, p2, p3, cap)?
+        cuda.Gpu.kv_put_l4(c0, c1, c2, c3, s0, s1, s2, s3, k0, k1, k2, k3, p0, p1, p2, p3, cap, false)?
         cuda.Gpu.kv_attn_l4(c0, c1, c2, c3, s0, s1, s2, s3, q0, q1, q2, q3, pa0, pa1, pa2, pa3,
-            oa0, oa1, oa2, oa3, n0, n1, n2, n3, groups, groups, groups, groups, cap, false)?
+            oa0, oa1, oa2, oa3, n0, n1, n2, n3, groups, groups, groups, groups, cap, false, false)?
         cuda.Gpu.sync()?
         let l4_arg0 = blood_inference.zeros(32u64 * 128u64)
         let l4_arg1 = blood_inference.zeros(32u64 * 128u64)
@@ -106,7 +106,7 @@ test "pos-table put and attention match the argument forms, linear layer" {
         cuda.Gpu.download_at(mut l4_arg3.view_of_mut(), 0u64, oa3, 0u64, 32u64 * 128u64)?
 
         cuda.Gpu.kv_attn_m4(c0, c1, c2, c3, s0, s1, s2, s3, q0, q1, q2, q3, p80, p81, p82, p83,
-            oa0, oa1, oa2, oa3, n0, n1, n2, n3, groups, groups, groups, groups, cap, false)?
+            oa0, oa1, oa2, oa3, n0, n1, n2, n3, groups, groups, groups, groups, cap, false, false)?
         cuda.Gpu.sync()?
         let m4_arg0 = blood_inference.zeros(32u64 * 128u64)
         let m4_arg1 = blood_inference.zeros(32u64 * 128u64)
@@ -119,9 +119,9 @@ test "pos-table put and attention match the argument forms, linear layer" {
 
         // Table forms, same positions, fresh outputs.
         cuda.Gpu.kv_pos_put(table, n0, n1, n2, n3)?
-        cuda.Gpu.kv_put_l4_pos(c0, c1, c2, c3, s0, s1, s2, s3, k0, k1, k2, k3, table, cap)?
+        cuda.Gpu.kv_put_l4_pos(c0, c1, c2, c3, s0, s1, s2, s3, k0, k1, k2, k3, table, cap, false)?
         cuda.Gpu.kv_attn_l4_pos(c0, c1, c2, c3, s0, s1, s2, s3, q0, q1, q2, q3, pa0, pa1, pa2, pa3,
-            op0, op1, op2, op3, table, groups, groups, groups, groups, cap, false)?
+            op0, op1, op2, op3, table, groups, groups, groups, groups, cap, false, false)?
         cuda.Gpu.sync()?
         let worst_l4 = 0.0f32
         let l4_pos0 = blood_inference.zeros(32u64 * 128u64)
@@ -143,7 +143,7 @@ test "pos-table put and attention match the argument forms, linear layer" {
         assert worst_l4 == 0.0f32
 
         cuda.Gpu.kv_attn_m4_pos(c0, c1, c2, c3, s0, s1, s2, s3, q0, q1, q2, q3, p80, p81, p82, p83,
-            op0, op1, op2, op3, table, groups, groups, groups, groups, cap, false)?
+            op0, op1, op2, op3, table, groups, groups, groups, groups, cap, false, false)?
         cuda.Gpu.sync()?
         let m4_pos0 = blood_inference.zeros(32u64 * 128u64)
         let m4_pos1 = blood_inference.zeros(32u64 * 128u64)
@@ -222,13 +222,13 @@ test "pos-table l4 attention matches on a windowed ring past its cap" {
         let n2 = p2 + 1u64
         let n3 = p3 + 1u64
 
-        cuda.Gpu.kv_put_l4(c0, c1, c2, c3, s0, s1, s2, s3, k0, k1, k2, k3, p0, p1, p2, p3, cap)?
+        cuda.Gpu.kv_put_l4(c0, c1, c2, c3, s0, s1, s2, s3, k0, k1, k2, k3, p0, p1, p2, p3, cap, false)?
         cuda.Gpu.kv_attn_l4(c0, c1, c2, c3, s0, s1, s2, s3, q0, q1, q2, q3, pa0, pa1, pa2, pa3,
-            oa0, oa1, oa2, oa3, n0, n1, n2, n3, groups, groups, groups, groups, cap, true)?
+            oa0, oa1, oa2, oa3, n0, n1, n2, n3, groups, groups, groups, groups, cap, true, false)?
         cuda.Gpu.kv_pos_put(table, n0, n1, n2, n3)?
-        cuda.Gpu.kv_put_l4_pos(c0, c1, c2, c3, s0, s1, s2, s3, k0, k1, k2, k3, table, cap)?
+        cuda.Gpu.kv_put_l4_pos(c0, c1, c2, c3, s0, s1, s2, s3, k0, k1, k2, k3, table, cap, false)?
         cuda.Gpu.kv_attn_l4_pos(c0, c1, c2, c3, s0, s1, s2, s3, q0, q1, q2, q3, pa0, pa1, pa2, pa3,
-            op0, op1, op2, op3, table, groups, groups, groups, groups, cap, true)?
+            op0, op1, op2, op3, table, groups, groups, groups, groups, cap, true, false)?
         cuda.Gpu.sync()?
 
         let worst = 0.0f32
