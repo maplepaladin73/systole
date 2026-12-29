@@ -10,6 +10,7 @@ import os
 ROOT = os.path.dirname(os.path.abspath(__file__))
 HERE = os.path.join(ROOT, "fourlane-s4-forward-evidence", "nvfp4-kv")
 KERNEL = os.path.join(HERE, "kv4_kernel.cu")
+KERNEL_H32 = os.path.join(HERE, "kv4_h32_kernel.cu")
 SHIM = os.path.join(ROOT, "prototype", "vendor", "cuda", "shim.c")
 SYSB = os.path.join(ROOT, "prototype", "vendor", "cuda", "sys.blood")
 PKGB = os.path.join(ROOT, "prototype", "vendor", "cuda", "package.blood")
@@ -148,6 +149,77 @@ int32_t bi_kv_attn_m4_kv4(int64_t cells0, int64_t cells1, int64_t cells2, int64_
     }
     return 0;
 }
+
+// P2b: the 32-cell prefill attention (H32 geometry) on NVFP4 cells.  Same block/grid/partial
+// layout as bi_kv_attn_batch_h32, reading the 288-B KV4 cells (E2M1 codes + E4M3 scale per 16
+// channels) instead of the int8 cells; the partial is folded by the same combine kernel.
+int32_t bi_kv_attn_batch_h32_kv4(int64_t cells, int64_t q, int64_t out, int64_t part,
+                                 int64_t npos, int64_t nbatch, int64_t cap, int64_t groups,
+                                 int64_t windowed) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * s_cells = resolve(cells);
+    bi_slot * s_q = resolve(q);
+    bi_slot * s_out = resolve(out);
+    bi_slot * s_part = resolve(part);
+    if (s_cells == 0 || s_q == 0 || s_out == 0 || s_part == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (npos < 0 || cap <= 0 || groups <= 0 || groups > 4096) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (nbatch < 1 || nbatch > 64 || (windowed != 0 && windowed != 1)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (windowed == 0 && npos + nbatch - 1 > cap) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_q->bytes < (bi_size_t) (nbatch * 32 * 128 * 4) ||
+        s_out->bytes < (bi_size_t) (nbatch * 32 * 128 * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_part->bytes < (bi_size_t) (nbatch * 32 * groups * 130 * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (s_cells->bytes < (bi_size_t) (cap * 288)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    static int smem_ready_kv4h = 0;
+    if (smem_ready_kv4h == 0) {
+        static const char * const attr_drv_names[] = {"libcuda.so.1", "libcuda.so", 0};
+        void * attr_drv = bi_dlopen_first(attr_drv_names);
+        typedef int (*bi_fn_cufattr)(void *, int, int, void *);
+        bi_fn_cufattr cu_fattr = (bi_fn_cufattr) dlsym(attr_drv, "cuFuncSetAttribute");
+        if (cu_fattr == 0 || cu_fattr(g_kernel_kv_partial_h32_kv4, 8, 23040, 0) != 0) {
+            return BI_ERR_KERNEL_LAUNCH;
+        }
+        smem_ready_kv4h = 1;
+    }
+    int64_t cells_addr = s_cells->address;
+    int64_t q_addr = s_q->address;
+    int64_t out_addr = s_out->address;
+    int64_t part_addr = s_part->address;
+    void * pargs[] = {&cells_addr, &q_addr, &part_addr,
+                      &npos, &cap, &groups, &windowed, &nbatch};
+    int rc = launch(g_kernel_kv_partial_h32_kv4, 32, (unsigned) groups, 1, 128, 1, 1, 23040,
+                    (void *) stream(), pargs, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    void * cargs[] = {&part_addr, &out_addr, &groups, &nbatch};
+    rc = launch(g_kernel_kv_combine_p64, (unsigned) (32 * nbatch), 1, 1, 128, 1, 1, 0,
+                (void *) stream(), cargs, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
 '''
 
 SYS_DECL = '''
@@ -159,6 +231,9 @@ SYS_DECL = '''
                               npos0: i64, npos1: i64, npos2: i64, npos3: i64,
                               groups0: i64, groups1: i64, groups2: i64, groups3: i64,
                               cap: i64, windowed: i64) -> i32 = "bi_kv_attn_m4_kv4";
+    priv fn bi_kv_attn_batch_h32_kv4(cells: i64, q: i64, out: i64, part: i64,
+                                     npos: i64, nbatch: i64, cap: i64, groups: i64,
+                                     windowed: i64) -> i32 = "bi_kv_attn_batch_h32_kv4";
 '''
 
 CUDA_DECL = '''
@@ -174,6 +249,12 @@ CUDA_DECL = '''
                       npos0: u64, npos1: u64, npos2: u64, npos3: u64,
                       groups0: u64, groups1: u64, groups2: u64, groups3: u64,
                       cap: u64, windowed: bool) fails { Error }
+    /// P2b: the 32-cell prefill attention on NVFP4 cells (H32 geometry): q/o [nbatch][32][128]
+    /// f32, part [nbatch][32][groups][130] f32, cells cap * 288 B (E2M1 codes + E4M3 scale per
+    /// 16 channels), folded by the same combine kernel.
+    fn kv_attn_batch_h32_kv4(cells: Buffer, q: Buffer, out: Buffer, part: Buffer,
+                             npos: u64, nbatch: u64, cap: u64, groups: u64,
+                             windowed: bool) fails { Error }
 '''
 
 CUDA_BODY = '''
@@ -207,6 +288,36 @@ CUDA_BODY = '''
             npos0.to_i64(), npos1.to_i64(), npos2.to_i64(), npos3.to_i64(),
             groups0.to_i64(), groups1.to_i64(), groups2.to_i64(), groups3.to_i64(),
             cap.to_i64(), if windowed { 1i64 } else { 0i64 })
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn kv_attn_batch_h32_kv4(cells: Buffer, q: Buffer, out: Buffer, part: Buffer,
+                             npos: u64, nbatch: u64, cap: u64, groups: u64,
+                             windowed: bool) fails { Error } {
+        let need = nbatch * 32u64 * 128u64 * 4u64
+        if q.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: q.bytes }
+        }
+        if out.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: out.bytes }
+        }
+        let part_need = nbatch * 32u64 * groups * 130u64 * 4u64
+        if part.bytes < part_need {
+            fail Error.SizeMismatch { expected: part_need, actual: part.bytes }
+        }
+        if cells.bytes < cap * 288u64 {
+            fail Error.SizeMismatch { expected: cap * 288u64, actual: cells.bytes }
+        }
+        if nbatch == 0u64 || nbatch > 64u64 {
+            fail Error.SizeMismatch { expected: nbatch, actual: 64u64 }
+        }
+        let flag = if windowed { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_attn_batch_h32_kv4(cells.handle.to_i64(), q.handle.to_i64(),
+            out.handle.to_i64(), part.handle.to_i64(), npos.to_i64(), nbatch.to_i64(),
+            cap.to_i64(), groups.to_i64(), flag)
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }
@@ -255,6 +366,41 @@ def apply():
     else:
         print("shim.c: already spliced")
 
+    # --- P2b: the 32-cell prefill attention on KV4 cells (kv_attn_partial_h32_kv4) ---
+    if "BI_KV4H32_SRC" not in shim:
+        src2 = lit("BI_KV4H32_SRC", KERNEL_H32, "P2b NVFP4 KV prefill attention (kv_attn_partial_h32_kv4)")
+        anchor = "// --- P2 NVFP4 KV kernels ---\nstatic const char * BI_KV4_SRC"
+        idx = shim.index(anchor)
+        shim = shim[:idx] + src2 + "\n" + shim[idx:]
+        old = "BI_ATTN_H32_SRC, BI_CHUNK64_SRC, BI_KV4_SRC, 0};"
+        new = "BI_ATTN_H32_SRC, BI_CHUNK64_SRC, BI_KV4_SRC, BI_KV4H32_SRC, 0};"
+        assert old in shim
+        shim = shim.replace(old, new, 1)
+        anchor = "static void * g_kernel_kv_put4_b64 = 0;\n"
+        assert anchor in shim
+        shim = shim.replace(anchor, anchor + "static void * g_kernel_kv_partial_h32_kv4 = 0;\n", 1)
+        anchor = "    void * fn_kv_put4_b64 = 0;\n"
+        assert anchor in shim
+        shim = shim.replace(anchor, anchor + "    void * fn_kv_partial_h32_kv4 = 0;\n", 1)
+        anchor = '        || cu_fn(&fn_kv_put4_b64, mod, "kv_put4_b64") != 0\n'
+        assert anchor in shim
+        shim = shim.replace(anchor, anchor +
+                            '        || cu_fn(&fn_kv_partial_h32_kv4, mod, "kv_attn_partial_h32_kv4") != 0\n', 1)
+        anchor = "    g_kernel_kv_put4_b64 = fn_kv_put4_b64;\n"
+        assert anchor in shim
+        shim = shim.replace(anchor, anchor + "    g_kernel_kv_partial_h32_kv4 = fn_kv_partial_h32_kv4;\n", 1)
+        # launcher: after bi_kv_attn_m4_kv4's closing brace (inserted text ends with the m4 kv4 launcher)
+        anchor = "int32_t bi_kv_attn_batch_h32_kv4("
+        if anchor not in shim:
+            anchor2 = "int32_t bi_kv_attn_batch_h32("
+            assert anchor2 in shim
+            h32l = LAUNCHERS[LAUNCHERS.index("// P2b: the 32-cell prefill attention"):]
+            shim = shim.replace(anchor2, h32l + "\n" + anchor2, 1)
+        open(SHIM, "w").write(shim)
+        print("shim.c: spliced BI_KV4H32_SRC + ptrs + launcher")
+    else:
+        print("shim.c: h32 kv4 already spliced")
+
     sysb = open(SYSB).read()
     if "bi_kv_put4_b64" not in sysb:
         anchor = '    priv fn bi_kv_put_b64(cells: i64, scales: i64, kv: i64, pos0: i64, cap: i64,\n                          rows: i64) -> i32 = "bi_kv_put_b64";\n'
@@ -264,6 +410,16 @@ def apply():
         print("sys.blood: declared bi_kv_put4_b64 / bi_kv_attn_m4_kv4")
     else:
         print("sys.blood: already spliced")
+    if "bi_kv_attn_batch_h32_kv4" not in sysb:
+        anchor = '    priv fn bi_kv_attn_m4_kv4(cells0: i64, cells1: i64, cells2: i64, cells3: i64,\n'
+        i = sysb.index(anchor)
+        j = sysb.index('-> i32 = "bi_kv_attn_m4_kv4";\n', i) + len('-> i32 = "bi_kv_attn_m4_kv4";\n')
+        add = ('    priv fn bi_kv_attn_batch_h32_kv4(cells: i64, q: i64, out: i64, part: i64,\n'
+               '                                     npos: i64, nbatch: i64, cap: i64, groups: i64,\n'
+               '                                     windowed: i64) -> i32 = "bi_kv_attn_batch_h32_kv4";\n')
+        sysb = sysb[:j] + add + sysb[j:]
+        open(SYSB, "w").write(sysb)
+        print("sys.blood: declared bi_kv_attn_batch_h32_kv4")
 
     pkgb = open(PKGB).read()
     if "bi_kv_put4_b64" not in pkgb:
@@ -274,6 +430,12 @@ def apply():
         print("package.blood: ffi names added")
     else:
         print("package.blood: already spliced")
+    if '"bi_kv_attn_batch_h32_kv4"' not in pkgb:
+        anchor = '            "bi_kv_attn_m4_kv4",\n'
+        assert anchor in pkgb
+        pkgb = pkgb.replace(anchor, anchor + '            "bi_kv_attn_batch_h32_kv4",\n', 1)
+        open(PKGB, "w").write(pkgb)
+        print("package.blood: ffi name bi_kv_attn_batch_h32_kv4 added")
 
     cudab = open(CUDAB).read()
     if "fn kv_put4_b64" not in cudab:
@@ -290,6 +452,24 @@ def apply():
         print("cuda.blood: kv_put4_b64 / kv_attn_m4_kv4 wrappers added")
     else:
         print("cuda.blood: already spliced")
+    if "fn kv_attn_batch_h32_kv4" not in cudab:
+        # declaration next to the kv_attn_batch_h32 declaration
+        anchor = "    fn kv_attn_batch_h32(cells: Buffer, scales: Buffer, q: Buffer, o: Buffer, part: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool, snap_cells: Buffer, snap_scales: Buffer) fails { Error }\n"
+        assert anchor in cudab
+        decl = ("    /// P2b: the 32-cell prefill attention on NVFP4 cells (H32 geometry): q/o\n"
+                "    /// [nbatch][32][128] f32, part [nbatch][32][groups][130] f32, cells cap * 288 B.\n"
+                "    fn kv_attn_batch_h32_kv4(cells: Buffer, q: Buffer, out: Buffer, part: Buffer,\n"
+                "                             npos: u64, nbatch: u64, cap: u64, groups: u64,\n"
+                "                             windowed: bool) fails { Error }\n")
+        cudab = cudab.replace(anchor, anchor + decl, 1)
+        # implementation: after kv_attn_batch_h32's body
+        anchor2 = "    fn kv_attn_batch_h32(cells: Buffer, scales: Buffer, q: Buffer, o: Buffer,\n"
+        i = cudab.index(anchor2)
+        j = cudab.index("\n    }\n", i) + len("\n    }\n")
+        impl = "\n" + CUDA_BODY[CUDA_BODY.index("    fn kv_attn_batch_h32_kv4("):] + "\n"
+        cudab = cudab[:j] + impl + cudab[j:]
+        open(CUDAB, "w").write(cudab)
+        print("cuda.blood: kv_attn_batch_h32_kv4 wrapper added")
 
 
 if __name__ == "__main__":

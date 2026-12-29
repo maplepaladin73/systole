@@ -1,0 +1,11 @@
+P2b H32 prefill attention on NVFP4 KV (CPU probe)
+  cell bytes: int8 528 B, KV4 288 B, ratio 0.545
+  per call  (chunk-64 full span, 262136 cells):
+    int8 bytes 138.4 MB -> floor 77.3 us @ 1.79 TB/s
+    KV4  bytes 75.5 MB -> floor 42.2 us @ 1.79 TB/s
+  measured int8 H32 v5 call: 1589.7 us (87 GB/s)
+  gap vs floor: 20.6x int8 / 20.6x KV4
+  projected KV4 call at the int8 rate: 867.1 us (x17 = 14.7 ms)
+  int8 17-call cost: 27.0 ms -> saving 12.3 ms a chunk
+  prefill chunk-64 at 766 tok/s = 83.5 ms; saving is 14.7 % of the chunk
+  (the probe prices the read at the measured rate; the gate measures the real call)

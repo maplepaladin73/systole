@@ -1,0 +1,5 @@
+nvrtc rc= 0
+ptxas rc= 0
+  ptxas info    : Function properties for kv_attn_partial_h32_kv4
+  0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+  ptxas info    : Used 166 registers, used 1 barriers
