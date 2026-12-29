@@ -5,10 +5,11 @@
 /// the format; they say nothing about what the format costs the model. This probe measures that
 /// cost at the output: 128 tokens prefilled as two chunk-64 calls (the serving prefill path) and
 /// 8 teacher-forced decode steps (the single-position path), each arm on caches of its own with
-/// the same wave-derived group sizes. Per position it reports the worst logit shift, the
-/// per-position logit spread, and how many argmaxes agree. The fp4 global layers are a lossy
-/// format, so the two arms are not expected to agree bitwise -- the numbers are the quality cost
-/// of P2 and the assertion bounds are set with slack above them.
+/// the same wave-derived group sizes, plus a 16-step greedy continuation arm (each arm fed its
+/// own argmax) as a bound-independent equality check. Per position it reports the worst logit
+/// shift, the per-position logit spread, and how many argmaxes agree. The fp4 global layers are a
+/// lossy format, so the two arms are not expected to agree bitwise -- the numbers are the quality
+/// cost of P2 and the assertion bounds are set with slack above them.
 namespace glimmer
 
 priv fn p2q_tok(pos: u64) -> u32 {
@@ -42,6 +43,17 @@ priv fn p2q_compare(ia: [f32], ib: [f32], npos: u64) -> (f32, f32, u64, f32) {
         if ta == tb { agree = agree + 1u64 }
     }
     (worst, (sum / (npos * VOCAB_ROWS).to_f64()).to_f32(), agree, spread)
+}
+
+/// The argmax token of one position's logits (the greedy continuation step).
+priv fn p2q_argmax(ia: [f32], pos: u64) -> u32 {
+    let mut best: f32 = -1.0e30f32
+    let mut bt: u32 = 0u32
+    for i in 0..VOCAB_ROWS {
+        let x = ia[pos * VOCAB_ROWS + i]
+        if x > best { best = x; bt = i.to_u32() }
+    }
+    bt
 }
 
 test "p2q NVFP4 KV drift: int8 caches vs fp4 global-layer caches, 128-token prefill and 8 decode steps" {
@@ -116,6 +128,31 @@ test "p2q NVFP4 KV drift: int8 caches vs fp4 global-layer caches, 128-token pref
         }
         std.sys.Stdio.write_out("P2Q decode: worst ${wd}, argmax ${agreed}/8\n") catch { _ => () }
 
+        // ---- greedy continuation: 16 steps, each arm fed its OWN argmax (bound-independent) ----
+        // Teacher forcing hides divergence: both arms see the same token, so a format that
+        // corrupts the argmax only shows up as a logit shift. Here each arm generates greedily
+        // and the arm token streams must agree step for step (issue #48 follow-up; same
+        // criterion recommended for #38). The bound is set with slack below 16 pending the
+        // first measurement on the card; tighten to 16/16 if the run shows full agreement.
+        let mut ta: u32 = p2q_tok(500u64)
+        let mut tb: u32 = ta
+        let mut geq: u64 = 0u64
+        for j in 0..16u64 {
+            let oa: [u32; 1] = [ta]
+            let ob: [u32; 1] = [tb]
+            let a = forward_looped_res(mut ra, dev, p, g, oa, 136u64 + j, i0, i1, w, lctx, false,
+                mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            let b = forward_looped_res(mut rb, dev, p, g, ob, 136u64 + j, f0, f1, w, lctx, false,
+                mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            let na = p2q_argmax(a.view_of(), 0u64)
+            let nb = p2q_argmax(b.view_of(), 0u64)
+            if na == nb { geq = geq + 1u64 }
+            std.sys.Stdio.write_out("P2Q greedy step ${j}: int8 ${na} fp4 ${nb} agree ${na == nb}\n") catch { _ => () }
+            ta = na
+            tb = nb
+        }
+        std.sys.Stdio.write_out("P2Q greedy continuation: ${geq}/16 steps agree\n") catch { _ => () }
+
         kv_free(i0)
         kv_free(i1)
         kv_free(f0)
@@ -130,5 +167,6 @@ test "p2q NVFP4 KV drift: int8 caches vs fp4 global-layer caches, 128-token pref
         assert w1 < 10.0f32
         assert w2 < 10.0f32
         assert agreed >= 6u64
+        assert geq >= 14u64
     }
 }
