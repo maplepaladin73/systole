@@ -1,0 +1,299 @@
+/// The chunk-64 elementwise BPR twins: block-per-row float4 (16-byte) loads and stores, same
+/// arithmetic as the shipped *64 kernels.
+///
+/// CPU-only iteration (port 8011 serving, the 5090 held ~29 GB): the slice is the 17.8 ms
+/// elementwise/launch part of the 75.7 ms chunk-64 (PERFORMANCE 9.6) at the chunk-64 shapes
+/// (EMBED 6656 x4, FFN 19968 x1, Q_ROWS 4096 x1, KV_ROWS 256 x1 per layer call; 49.3 MB a
+/// layer call -> 3.35 GB a chunk -> 1.87 ms DRAM floor).  The shipped *64 kernels are 4-byte
+/// scalar: res_norm64 one block a row x 1024 thr (32 warps, 2 __syncthreads, red[32]),
+/// elem_add64/res_gate64/res_copy64 grid (32, rows) x 256 thr, elem_silu64 grid (64, rows) x
+/// 256 thr.  The warp-per-row U32 twins (PR #45) lost at this shape: 64 rows -> 16 blocks
+/// (0.09 blocks/SM) and 32x fewer warps (PROOF: probe_u32_geometry.py, 0.557x).
+///
+/// The BPR twins keep the shipped launch geometry (one block a row for the norm -- 64 blocks,
+/// 256 threads, one red[8] fold and ONE barrier; the shipped 32/64-blocks-a-row grid for the
+/// four multi-buffer kernels -- 2048/4096 blocks) and only widen the memory operations to
+/// float4.  All widths and offsets on the chunk-64 path are multiples of 4 (6656, 19968,
+/// 4096, 256; woff = l*4*6656 + k*6656; res_gate goff = Q_ROWS; res_copy soff =
+/// 2*Q_ROWS + KV_ROWS, doff = KV_ROWS, strides 512/8704).
+///
+/// The *64 launchers route to the BPR twins when BLOOD_ELEM_BPR=1 (default 0 = shipped), so
+/// both paths can run in one process: the gate sets the switch for the chunk arm, then clears
+/// it.
+///
+/// Arms (GPU window; no BLOOD_PACK needed for arms 1-2):
+///   1. parity, each kernel, 64 rows, BPR twin (called directly as cuda.Gpu.*_bpr) vs the
+///      shipped *64 kernel (BLOOD_ELEM_BPR unset), same inputs, same widths as layer_res64.
+///      Bounds: res_norm 2e-6 (sum order: 8-warp fold vs the shipped 32-warp fold; the layer drift
+///      is 1e-3..1e-2), elem_add 0 (exact), res_gate 1e-6 (same __expf), elem_silu 1e-6,
+///      res_copy 0 (exact).
+///   2. rate, each kernel, 64 rows: `*64` vs `*_bpr`, median of 5 each, `assert bpr <= 0.9 x *64`
+///      (the slice floor is 1.87 ms of the 75.7 ms chunk; a 1.5x rate is ~6 ms).
+///   3. chunk gate (BLOOD_PACK set; separate invocation because the switch is cached once per
+///      process): `forward_prefill64` 64 tokens at 262144, head_all=true, with BLOOD_ELEM_BPR
+///      unset vs set to 1, expect the elementwise slice 17.8 -> <= ~9 ms and the chunk below
+///      the 9.5 75.7 ms baseline by >= 4 ms.
+///
+/// Command:
+///   blood test zz_s18_elem_bpr.blood --release --show-output
+namespace glimmer
+
+/// The largest absolute difference between two host vectors of `n` f32.
+priv fn s18_worst(a: Vec<f32>, b: Vec<f32>, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (a[i] - b[i]).abs()
+        if d > most {
+            most = d
+        }
+    }
+    most
+}
+
+/// Median of a small timing vector.
+priv fn s18_median(v: Vec<f32>) -> f32 {
+    let pick: f32 = v[0]
+    let m = v.len()
+    for i in 0..m {
+        let lo: u64 = 0u64
+        let hi: u64 = 0u64
+        for j in 0..m {
+            if v[j] < v[i] { lo = lo + 1u64 }
+            if v[j] > v[i] { hi = hi + 1u64 }
+        }
+        if lo <= m / 2u64 && hi <= m / 2u64 { pick = v[i] }
+    }
+    pick
+}
+
+test "s18 chunk-64 elementwise BPR twins: parity against the *64 kernels and a rate arm" {
+    provide { std.sys.Host, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let rows = 64u64
+        let reps = 5u64
+
+        // ---- 1. res_norm: BPR vs the shipped res_norm64 on the same 64 x 6656 rows ----
+        {
+            let n = EMBED
+            let src_h = blood_inference.pattern(rows * n, 61000u64)
+            let w_h = blood_inference.pattern(n, 61001u64)
+            let src = cuda.Gpu.alloc(rows * n * 4u64)?
+            let w = cuda.Gpu.alloc(n * 4u64)?
+            cuda.Gpu.upload(src, src_h.view_of())?
+            cuda.Gpu.upload(w, w_h.view_of())?
+            let d64 = cuda.Gpu.alloc(rows * n * 4u64)?
+            let dbpr = cuda.Gpu.alloc(rows * n * 4u64)?
+            cuda.Gpu.res_norm64(d64, src, w, 0u64, n, rows, RMS_EPS)?
+            cuda.Gpu.res_norm_bpr(dbpr, src, w, 0u64, n, rows, RMS_EPS)?
+            cuda.Gpu.sync()?
+            let h64 = blood_inference.zeros(rows * n)
+            let hbpr = blood_inference.zeros(rows * n)
+            cuda.Gpu.download(d64, mut h64.view_of_mut())?
+            cuda.Gpu.download(dbpr, mut hbpr.view_of_mut())?
+            let worst = s18_worst(h64, hbpr, rows * n)
+            std.sys.Stdio.write_out("s18 res_norm: worst ${worst} (bound 2e-6)\n")?
+            assert worst <= 2.0e-6f32
+
+            let t64: Vec<f32> = Vec.with_capacity(reps)
+            let tb: Vec<f32> = Vec.with_capacity(reps)
+            for _ in 0..reps {
+                cuda.Gpu.sync()?
+                let t0 = std.sys.Clock.now()
+                cuda.Gpu.res_norm64(d64, src, w, 0u64, n, rows, RMS_EPS)?
+                cuda.Gpu.sync()?
+                t64.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+                let t1 = std.sys.Clock.now()
+                cuda.Gpu.res_norm_bpr(dbpr, src, w, 0u64, n, rows, RMS_EPS)?
+                cuda.Gpu.sync()?
+                tb.push((std.sys.Clock.now() - t1).to_f32() / 1.0e3f32)
+            }
+            let m64 = s18_median(t64)
+            let mb = s18_median(tb)
+            std.sys.Stdio.write_out("s18 res_norm rate: *64 ${m64} us, bpr ${mb} us, bpr is ${mb / m64} x\n")?
+            assert mb <= 0.9f32 * m64
+            cuda.Gpu.release(src)?
+            cuda.Gpu.release(w)?
+            cuda.Gpu.release(d64)?
+            cuda.Gpu.release(dbpr)?
+        }
+
+        // ---- 2. elem_add: exact (0) ----
+        {
+            let n = EMBED
+            let x_h = blood_inference.pattern(rows * n, 62000u64)
+            let y_h = blood_inference.pattern(rows * n, 62001u64)
+            let x64 = cuda.Gpu.alloc(rows * n * 4u64)?
+            let xb = cuda.Gpu.alloc(rows * n * 4u64)?
+            let y = cuda.Gpu.alloc(rows * n * 4u64)?
+            cuda.Gpu.upload(x64, x_h.view_of())?
+            cuda.Gpu.upload(xb, x_h.view_of())?
+            cuda.Gpu.upload(y, y_h.view_of())?
+            cuda.Gpu.elem_add64(x64, y, n, rows)?
+            cuda.Gpu.elem_add_bpr(xb, y, n, rows)?
+            cuda.Gpu.sync()?
+            let h64 = blood_inference.zeros(rows * n)
+            let hb = blood_inference.zeros(rows * n)
+            cuda.Gpu.download(x64, mut h64.view_of_mut())?
+            cuda.Gpu.download(xb, mut hb.view_of_mut())?
+            let worst = s18_worst(h64, hb, rows * n)
+            std.sys.Stdio.write_out("s18 elem_add: worst ${worst} (bound 0)\n")?
+            assert worst == 0.0f32
+
+            let t64: Vec<f32> = Vec.with_capacity(reps)
+            let tb: Vec<f32> = Vec.with_capacity(reps)
+            for _ in 0..reps {
+                cuda.Gpu.sync()?
+                let t0 = std.sys.Clock.now()
+                cuda.Gpu.elem_add64(x64, y, n, rows)?
+                cuda.Gpu.sync()?
+                t64.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+                let t1 = std.sys.Clock.now()
+                cuda.Gpu.elem_add_bpr(xb, y, n, rows)?
+                cuda.Gpu.sync()?
+                tb.push((std.sys.Clock.now() - t1).to_f32() / 1.0e3f32)
+            }
+            let m64 = s18_median(t64)
+            let mb = s18_median(tb)
+            std.sys.Stdio.write_out("s18 elem_add rate: *64 ${m64} us, bpr ${mb} us, bpr is ${mb / m64} x\n")?
+            assert mb <= 0.9f32 * m64
+            cuda.Gpu.release(x64)?
+            cuda.Gpu.release(xb)?
+            cuda.Gpu.release(y)?
+        }
+
+        // ---- 3. res_gate: 64 x 4096 out rows gated by 64 x 8704 src at goff = Q_ROWS ----
+        {
+            let n = Q_ROWS
+            let qrows = QGKV_ROWS
+            let goff = Q_ROWS
+            let o_h = blood_inference.pattern(rows * n, 63000u64)
+            let s_h = blood_inference.pattern(rows * qrows, 63001u64)
+            let o64 = cuda.Gpu.alloc(rows * n * 4u64)?
+            let ob = cuda.Gpu.alloc(rows * n * 4u64)?
+            let s = cuda.Gpu.alloc(rows * qrows * 4u64)?
+            cuda.Gpu.upload(o64, o_h.view_of())?
+            cuda.Gpu.upload(ob, o_h.view_of())?
+            cuda.Gpu.upload(s, s_h.view_of())?
+            cuda.Gpu.res_gate64(o64, s, goff, n, qrows, rows)?
+            cuda.Gpu.res_gate_bpr(ob, s, goff, n, qrows, rows)?
+            cuda.Gpu.sync()?
+            let h64 = blood_inference.zeros(rows * n)
+            let hb = blood_inference.zeros(rows * n)
+            cuda.Gpu.download(o64, mut h64.view_of_mut())?
+            cuda.Gpu.download(ob, mut hb.view_of_mut())?
+            let worst = s18_worst(h64, hb, rows * n)
+            std.sys.Stdio.write_out("s18 res_gate: worst ${worst} (bound 1e-6)\n")?
+            assert worst <= 1.0e-6f32
+
+            let t64: Vec<f32> = Vec.with_capacity(reps)
+            let tb: Vec<f32> = Vec.with_capacity(reps)
+            for _ in 0..reps {
+                cuda.Gpu.sync()?
+                let t0 = std.sys.Clock.now()
+                cuda.Gpu.res_gate64(o64, s, goff, n, qrows, rows)?
+                cuda.Gpu.sync()?
+                t64.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+                let t1 = std.sys.Clock.now()
+                cuda.Gpu.res_gate_bpr(ob, s, goff, n, qrows, rows)?
+                cuda.Gpu.sync()?
+                tb.push((std.sys.Clock.now() - t1).to_f32() / 1.0e3f32)
+            }
+            let m64 = s18_median(t64)
+            let mb = s18_median(tb)
+            std.sys.Stdio.write_out("s18 res_gate rate: *64 ${m64} us, bpr ${mb} us, bpr is ${mb / m64} x\n")?
+            assert mb <= 0.9f32 * m64
+            cuda.Gpu.release(o64)?
+            cuda.Gpu.release(ob)?
+            cuda.Gpu.release(s)?
+        }
+
+        // ---- 4. elem_silu: 64 x 19968 (FFN) ----
+        {
+            let n = FFN
+            let g_h = blood_inference.pattern(rows * n, 64000u64)
+            let u_h = blood_inference.pattern(rows * n, 64001u64)
+            let g = cuda.Gpu.alloc(rows * n * 4u64)?
+            let u = cuda.Gpu.alloc(rows * n * 4u64)?
+            cuda.Gpu.upload(g, g_h.view_of())?
+            cuda.Gpu.upload(u, u_h.view_of())?
+            let d64 = cuda.Gpu.alloc(rows * n * 4u64)?
+            let db = cuda.Gpu.alloc(rows * n * 4u64)?
+            cuda.Gpu.elem_silu64(d64, g, u, n, rows)?
+            cuda.Gpu.elem_silu_bpr(db, g, u, n, rows)?
+            cuda.Gpu.sync()?
+            let h64 = blood_inference.zeros(rows * n)
+            let hb = blood_inference.zeros(rows * n)
+            cuda.Gpu.download(d64, mut h64.view_of_mut())?
+            cuda.Gpu.download(db, mut hb.view_of_mut())?
+            let worst = s18_worst(h64, hb, rows * n)
+            std.sys.Stdio.write_out("s18 elem_silu: worst ${worst} (bound 1e-6)\n")?
+            assert worst <= 1.0e-6f32
+
+            let t64: Vec<f32> = Vec.with_capacity(reps)
+            let tb: Vec<f32> = Vec.with_capacity(reps)
+            for _ in 0..reps {
+                cuda.Gpu.sync()?
+                let t0 = std.sys.Clock.now()
+                cuda.Gpu.elem_silu64(d64, g, u, n, rows)?
+                cuda.Gpu.sync()?
+                t64.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+                let t1 = std.sys.Clock.now()
+                cuda.Gpu.elem_silu_bpr(db, g, u, n, rows)?
+                cuda.Gpu.sync()?
+                tb.push((std.sys.Clock.now() - t1).to_f32() / 1.0e3f32)
+            }
+            let m64 = s18_median(t64)
+            let mb = s18_median(tb)
+            std.sys.Stdio.write_out("s18 elem_silu rate: *64 ${m64} us, bpr ${mb} us, bpr is ${mb / m64} x\n")?
+            assert mb <= 0.9f32 * m64
+            cuda.Gpu.release(g)?
+            cuda.Gpu.release(u)?
+            cuda.Gpu.release(d64)?
+            cuda.Gpu.release(db)?
+        }
+
+        // ---- 5. res_copy: 64 rows, n = KV_ROWS 256, same strides as layer_res64 ----
+        {
+            let n = KV_ROWS
+            let drows = 2u64 * KV_ROWS
+            let srows = QGKV_ROWS
+            let doff = KV_ROWS
+            let soff = 2u64 * Q_ROWS + KV_ROWS
+            let s_h = blood_inference.pattern(rows * srows, 65001u64)
+            let d64 = cuda.Gpu.alloc(rows * drows * 4u64)?
+            let db = cuda.Gpu.alloc(rows * drows * 4u64)?
+            let s = cuda.Gpu.alloc(rows * srows * 4u64)?
+            cuda.Gpu.upload(s, s_h.view_of())?
+            cuda.Gpu.res_copy64(d64, doff, s, soff, n, drows, srows, rows)?
+            cuda.Gpu.res_copy_bpr(db, doff, s, soff, n, drows, srows, rows)?
+            cuda.Gpu.sync()?
+            let h64 = blood_inference.zeros(rows * drows)
+            let hb = blood_inference.zeros(rows * drows)
+            cuda.Gpu.download(d64, mut h64.view_of_mut())?
+            cuda.Gpu.download(db, mut hb.view_of_mut())?
+            let worst = s18_worst(h64, hb, rows * drows)
+            std.sys.Stdio.write_out("s18 res_copy: worst ${worst} (bound 0)\n")?
+            assert worst == 0.0f32
+
+            let t64: Vec<f32> = Vec.with_capacity(reps)
+            let tb: Vec<f32> = Vec.with_capacity(reps)
+            for _ in 0..reps {
+                cuda.Gpu.sync()?
+                let t0 = std.sys.Clock.now()
+                cuda.Gpu.res_copy64(d64, doff, s, soff, n, drows, srows, rows)?
+                cuda.Gpu.sync()?
+                t64.push((std.sys.Clock.now() - t0).to_f32() / 1.0e3f32)
+                let t1 = std.sys.Clock.now()
+                cuda.Gpu.res_copy_bpr(db, doff, s, soff, n, drows, srows, rows)?
+                cuda.Gpu.sync()?
+                tb.push((std.sys.Clock.now() - t1).to_f32() / 1.0e3f32)
+            }
+            let m64 = s18_median(t64)
+            let mb = s18_median(tb)
+            std.sys.Stdio.write_out("s18 res_copy rate: *64 ${m64} us, bpr ${mb} us, bpr is ${mb / m64} x\n")?
+            assert mb <= 0.9f32 * m64
+            cuda.Gpu.release(d64)?
+            cuda.Gpu.release(db)?
+            cuda.Gpu.release(s)?
+        }
+    }
+}

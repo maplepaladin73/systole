@@ -100,3 +100,9 @@ and nothing but the fact is carried across.
 - **9.4 zz_s7d_fair chunk-64 recalibration** — no external technique added: the long-prompt
   length and the CPU schedule model are ours (model of our own `batch_step_duty`); the duty-cycle
   idea and its credit are §8.16's.
+- **9.7b chunk-64 elementwise BPR twins** — the float4 memory access pattern is the standard
+  CUDA vectorized elementwise idiom (llama.cpp `ggml/src/ggml-cuda/norm.cu` float4 loads, MIT;
+  vLLM/Liger-style elementwise kernels, Apache-2.0); the block-per-row grid, the `red[8]` fold
+  and the one-barrier reduction are ours (the shipped 8-position `res_norm8` tree with fewer
+  warps).  No external code was read or transcribed for this iteration beyond the access-width
+  idiom; the warp-per-row U32 alternative that lost is credited in 9.7.

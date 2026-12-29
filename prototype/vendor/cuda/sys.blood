@@ -300,6 +300,16 @@ pub extern service Sys {
     priv fn bi_res_gate64(o: i64, s: i64, goff: i64, n: i64, qrows: i64, rows: i64) -> i32 = "bi_res_gate64";
     priv fn bi_res_copy64(d: i64, doff: i64, s: i64, soff: i64, n: i64, drows: i64, srows: i64,
                           rows: i64) -> i32 = "bi_res_copy64";
+    /// chunk-64 elementwise BPR twins (block-per-row float4, PERFORMANCE 9.7b): same
+    /// arithmetic, 16-byte loads; the *64 launchers route here when BLOOD_ELEM_BPR=1, or
+    /// call directly.
+    priv fn bi_res_norm_bpr(d: i64, s: i64, w: i64, woff: i64, n: i64, rows: i64,
+                            eps_bits: i64) -> i32 = "bi_res_norm_bpr";
+    priv fn bi_elem_add_bpr(x: i64, y: i64, n: i64, rows: i64) -> i32 = "bi_elem_add_bpr";
+    priv fn bi_elem_silu_bpr(d: i64, g: i64, u: i64, n: i64, rows: i64) -> i32 = "bi_elem_silu_bpr";
+    priv fn bi_res_gate_bpr(o: i64, s: i64, goff: i64, n: i64, qrows: i64, rows: i64) -> i32 = "bi_res_gate_bpr";
+    priv fn bi_res_copy_bpr(d: i64, doff: i64, s: i64, soff: i64, n: i64, drows: i64, srows: i64,
+                            rows: i64) -> i32 = "bi_res_copy_bpr";
     priv fn bi_res_qk64(q: i64, k: i64, src: i64, src_rows: i64, koff: i64, krows: i64,
                         qscale_bits: i64, cos: i64, sin: i64, dim: i64, nq: i64, nk: i64,
                         rope: i64, eps_bits: i64, rows: i64) -> i32 = "bi_res_qk64";

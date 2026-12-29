@@ -180,6 +180,14 @@ pub service Gpu {
     fn elem_silu64(d: Buffer, g: Buffer, u: Buffer, n: u64, rows: u64) fails { Error }
     fn res_gate64(o: Buffer, s: Buffer, goff: u64, n: u64, qrows: u64, rows: u64) fails { Error }
     fn res_copy64(d: Buffer, doff: u64, s: Buffer, soff: u64, n: u64, drows: u64, srows: u64, rows: u64) fails { Error }
+    /// chunk-64 elementwise BPR twins (block-per-row float4, PERFORMANCE 9.7b): same
+    /// arithmetic as the *64 kernels, 16-byte loads/stores; all widths/offsets are multiples
+    /// of 4 on the chunk-64 path.  The *64 launchers route here when BLOOD_ELEM_BPR=1.
+    fn res_norm_bpr(d: Buffer, s: Buffer, w: Buffer, woff: u64, n: u64, rows: u64, eps: f32) fails { Error }
+    fn elem_add_bpr(x: Buffer, y: Buffer, n: u64, rows: u64) fails { Error }
+    fn elem_silu_bpr(d: Buffer, g: Buffer, u: Buffer, n: u64, rows: u64) fails { Error }
+    fn res_gate_bpr(o: Buffer, s: Buffer, goff: u64, n: u64, qrows: u64, rows: u64) fails { Error }
+    fn res_copy_bpr(d: Buffer, doff: u64, s: Buffer, soff: u64, n: u64, drows: u64, srows: u64, rows: u64) fails { Error }
     fn res_qk64(q: Buffer, k: Buffer, src: Buffer, src_rows: u64, koff: u64, krows: u64,
         qscale: f32, cos: Buffer, sin: Buffer, dim: u64, nq: u64, nk: u64, rope: bool,
         eps: f32, rows: u64) fails { Error }
@@ -1188,6 +1196,111 @@ pub layer Live: Gpu needs { Sys } {
             fail Error.SizeMismatch { expected: rows * srows * 4u64, actual: s.bytes }
         }
         let rc = Sys.bi_res_copy64(d.handle.to_i64(), doff.to_i64(), s.handle.to_i64(),
+            soff.to_i64(), n.to_i64(), drows.to_i64(), srows.to_i64(), rows.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn res_norm_bpr(d: Buffer, s: Buffer, w: Buffer, woff: u64, n: u64, rows: u64, eps: f32) fails { Error } {
+        if n == 0u64 || rows == 0u64 || rows > 64u64 || n % 4u64 != 0u64 || woff % 4u64 != 0u64 {
+            fail Error.SizeMismatch { expected: n, actual: rows }
+        }
+        if d.bytes < rows * n * 4u64 {
+            fail Error.SizeMismatch { expected: rows * n * 4u64, actual: d.bytes }
+        }
+        if s.bytes < rows * n * 4u64 {
+            fail Error.SizeMismatch { expected: rows * n * 4u64, actual: s.bytes }
+        }
+        if w.handle.to_i64() != 0i64 && w.bytes < (woff + n) * 4u64 {
+            fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w.bytes }
+        }
+        let rc = Sys.bi_res_norm_bpr(d.handle.to_i64(), s.handle.to_i64(), w.handle.to_i64(),
+            woff.to_i64(), n.to_i64(), rows.to_i64(), eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn elem_add_bpr(x: Buffer, y: Buffer, n: u64, rows: u64) fails { Error } {
+        if n == 0u64 || rows == 0u64 || rows > 64u64 || n % 4u64 != 0u64 {
+            fail Error.SizeMismatch { expected: n, actual: rows }
+        }
+        if x.bytes < rows * n * 4u64 {
+            fail Error.SizeMismatch { expected: rows * n * 4u64, actual: x.bytes }
+        }
+        if y.bytes < rows * n * 4u64 {
+            fail Error.SizeMismatch { expected: rows * n * 4u64, actual: y.bytes }
+        }
+        let rc = Sys.bi_elem_add_bpr(x.handle.to_i64(), y.handle.to_i64(), n.to_i64(), rows.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn elem_silu_bpr(d: Buffer, g: Buffer, u: Buffer, n: u64, rows: u64) fails { Error } {
+        if n == 0u64 || rows == 0u64 || rows > 64u64 || n % 4u64 != 0u64 {
+            fail Error.SizeMismatch { expected: n, actual: rows }
+        }
+        if d.bytes < rows * n * 4u64 || g.bytes < rows * n * 4u64 || u.bytes < rows * n * 4u64 {
+            fail Error.SizeMismatch { expected: rows * n * 4u64, actual: d.bytes }
+        }
+        let rc = Sys.bi_elem_silu_bpr(d.handle.to_i64(), g.handle.to_i64(), u.handle.to_i64(),
+            n.to_i64(), rows.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn res_gate_bpr(o: Buffer, s: Buffer, goff: u64, n: u64, qrows: u64, rows: u64) fails { Error } {
+        if n == 0u64 || rows == 0u64 || rows > 64u64 || n % 4u64 != 0u64 || goff % 4u64 != 0u64 || qrows % 4u64 != 0u64 {
+            fail Error.SizeMismatch { expected: n, actual: rows }
+        }
+        if o.bytes < rows * n * 4u64 {
+            fail Error.SizeMismatch { expected: rows * n * 4u64, actual: o.bytes }
+        }
+        if s.bytes < rows * qrows * 4u64 {
+            fail Error.SizeMismatch { expected: rows * qrows * 4u64, actual: s.bytes }
+        }
+        let rc = Sys.bi_res_gate_bpr(o.handle.to_i64(), s.handle.to_i64(), goff.to_i64(), n.to_i64(),
+            qrows.to_i64(), rows.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn res_copy_bpr(d: Buffer, doff: u64, s: Buffer, soff: u64, n: u64, drows: u64, srows: u64,
+        rows: u64) fails { Error } {
+        if n == 0u64 || rows == 0u64 || rows > 64u64 || n % 4u64 != 0u64 || doff % 4u64 != 0u64 || soff % 4u64 != 0u64 || drows % 4u64 != 0u64 || srows % 4u64 != 0u64 {
+            fail Error.SizeMismatch { expected: n, actual: rows }
+        }
+        if d.bytes < rows * drows * 4u64 {
+            fail Error.SizeMismatch { expected: rows * drows * 4u64, actual: d.bytes }
+        }
+        if s.bytes < rows * srows * 4u64 {
+            fail Error.SizeMismatch { expected: rows * srows * 4u64, actual: s.bytes }
+        }
+        let rc = Sys.bi_res_copy_bpr(d.handle.to_i64(), doff.to_i64(), s.handle.to_i64(),
             soff.to_i64(), n.to_i64(), drows.to_i64(), srows.to_i64(), rows.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
