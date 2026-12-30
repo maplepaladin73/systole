@@ -109,20 +109,23 @@ test "FSM truth table: complete JSON values accepted, broken ones refused" {
 // CPU arm 2: token-level allow/advance over a synthetic vocab
 // ------------------------------------------------------------------------------------------------
 
-/// A tiny synthetic tokenizer: token i is `texts[i]` (all ASCII, so its stand-in code points are its
-/// own bytes and `Tok.raw_push` reads them back verbatim).
+/// A tiny synthetic tokenizer: token i's raw bytes are exactly `texts[i]`. The arena stores each
+/// byte as its byte-level stand-in code point (`byte_cp`, the same mapping `parse_vocab` reads from
+/// tokenizer.json) because `Tok.raw_push` maps scalars back through `cp_byte`: a raw ASCII space
+/// (cp 32) has no byte stand-in and would be dropped, which is what broke the marker walk before --
+/// the `<atem:parameter name="` token lost its space, the region detector never saw the complete
+/// open tag, and `f.tag` stayed 0. Encoding every byte through `byte_cp` makes `raw_push` return
+/// the bytes verbatim.
 priv fn s50_mk_tok(texts: [str]) -> Tok {
-    let v: Vec<str> = Vec.with_capacity(texts.len())
-    for i in 0..texts.len() {
-        v.push(texts[i].clone())
-    }
-    let blob = std.text.join(v, "")
+    let blob = std.text.with_capacity(256u64)
     let starts: Vec<u64> = Vec.with_capacity(texts.len() + 1u64)
     starts.push(0u64)
-    let acc = 0u64
     for i in 0..texts.len() {
-        acc = acc + std.text.len(texts[i])
-        starts.push(acc)
+        let tb = text_bytes(texts[i])
+        for j in 0..tb.len() {
+            std.text.push_scalar(mut blob, byte_cp(tb[j]))
+        }
+        starts.push(std.text.len(blob))
     }
     Tok { blob: blob, starts: starts, merges: std.Map.new<u64, u64>(), byte_id: Vec.with_capacity(0u64) }
 }
@@ -419,7 +422,7 @@ test "FSM engine arm (BLOOD_PACK): 32 tool-prompt completions flag on vs off + s
             // flag off: mode NONE, no tokenizer in the step path
             let slots_off: Vec<Slot> = Vec.with_capacity(4u64)
             for lane in 0..4u64 {
-                let body = s50_body8(asks[batch * 4u64 + lane], tools[(batch + lane) % 4u64])
+                let body = s50_body8(asks[(batch * 4u64 + lane) % asks.len()], tools[(batch + lane) % 4u64])
                 let bb = text_bytes(body)
                 let .Got { tokens } = chat_render4(bb.view_of(), tokw, "2026-12-30") else { assert false }
                 let s = slot_open_p(tokens, want, 0.0f32, 1u64, 0u64, 1.0f32, 0.0f32, 0.0f32)
@@ -429,7 +432,7 @@ test "FSM engine arm (BLOOD_PACK): 32 tool-prompt completions flag on vs off + s
             // flag on: mode TOOLS, tokenizer passed down
             let slots_on: Vec<Slot> = Vec.with_capacity(4u64)
             for lane in 0..4u64 {
-                let body = s50_body8(asks[batch * 4u64 + lane], tools[(batch + lane) % 4u64])
+                let body = s50_body8(asks[(batch * 4u64 + lane) % asks.len()], tools[(batch + lane) % 4u64])
                 let bb = text_bytes(body)
                 let .Got { tokens } = chat_render4(bb.view_of(), tokw, "2026-12-30") else { assert false }
                 let s = slot_open_p(tokens, want, 0.0f32, 1u64, 0u64, 1.0f32, 0.0f32, 0.0f32)
