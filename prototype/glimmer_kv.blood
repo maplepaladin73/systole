@@ -358,13 +358,59 @@ pub fn kv_new_four_lane(cap_global: u64) -> (KvCache, KvCache)
 /// same wave-derived group sizes, at 288 bytes a position for the 13 global layers instead of 528.
 pub fn kv_new_four_lane_fp4(cap_global: u64) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    kv_new_lanes_fp4(4u64, cap_global)?
+}
+
+/// The serving pair for `lanes` lanes with NVFP4 global layers (P2): `kv_new_four_lane_fp4`'s geometry
+/// and wave-derived group sizes, generalized over the lane count. serve8 (BLOOD_SERVE8=on) builds
+/// its pair with `lanes = 8`; the four-lane server keeps `kv_new_four_lane_fp4`, which is this call
+/// with 4. Bytes scale linearly in `lanes`: at 262144 a lane holds ~0.953 GiB in the full-width
+/// stream and ~0.293 GiB in the core-only one, so the pair is ~5.35 GB at 4 lanes and ~10.7 GB at 8
+/// (docs/serve8-design.md).
+pub fn kv_new_lanes_fp4(lanes: u64, cap_global: u64) -> (KvCache, KvCache)
+    needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let g_global = kv_wave_group_global(cap_global)?
     let g_window = kv_wave_group_window(KV_RING)?
-    let kv0 = kv_new_ranged_split_kind(4u64, cap_global, KV_RING, g_global, g_window, 0u64, N_LAYER,
-        true)?
-    let kv1 = kv_new_ranged_split_kind(4u64, cap_global, KV_RING, g_global, g_window, CORE_START,
+    let kv0 = kv_new_ranged_split_kind(lanes, cap_global, KV_RING, g_global, g_window, 0u64,
+        N_LAYER, true)?
+    let kv1 = kv_new_ranged_split_kind(lanes, cap_global, KV_RING, g_global, g_window, CORE_START,
         CORE_END, true)?
     (kv0, kv1)
+}
+
+/// The eight-lane serving pair (serve8, BLOOD_SERVE8=on): `kv_new_lanes_fp4` with 8 lanes. The full
+/// 262144-position context is the default; BLOOD_SERVE8_CTX caps it lower when the card is shared.
+pub fn kv_new_eight_lane_fp4(cap_global: u64) -> (KvCache, KvCache)
+    needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    kv_new_lanes_fp4(8u64, cap_global)?
+}
+
+/// A four-lane view of a wider cache: lanes 0..3 of the view are the cache's lanes `m0..m3`, so the
+/// stock four-lane path -- whose `kv_put_dev4` / `kv_attend_dev4` address the cache's lanes 0..3 --
+/// writes and reads exactly the rows the view names, each with its own per-lane scratch. serve8's
+/// fallback runs the second half of an eight-lane batch (slots 4..7) through `kv_view4(c, 4, 5, 6, 7)`,
+/// which is what makes that half the stock four-lane step on the right rows instead of on lanes 0..3.
+/// The view clones the lane handles, not the cells: no bytes move, and nothing is freed twice because
+/// the view is a transient argument, never handed to `kv_free`.
+pub fn kv_view4(c: KvCache, m0: u64, m1: u64, m2: u64, m3: u64) -> KvCache fails { KvError } {
+    if m0 >= c.lanes.len() {
+        fail KvError.BadLane { lane: m0 }
+    }
+    if m1 >= c.lanes.len() {
+        fail KvError.BadLane { lane: m1 }
+    }
+    if m2 >= c.lanes.len() {
+        fail KvError.BadLane { lane: m2 }
+    }
+    if m3 >= c.lanes.len() {
+        fail KvError.BadLane { lane: m3 }
+    }
+    let lanes: Vec<KvLane> = Vec.with_capacity(4u64)
+    lanes.push(c.lanes[m0].clone())
+    lanes.push(c.lanes[m1].clone())
+    lanes.push(c.lanes[m2].clone())
+    lanes.push(c.lanes[m3].clone())
+    KvCache { lanes: lanes, group: c.group, part64: c.part64 }
 }
 
 pub fn kv_new_sized(
@@ -542,10 +588,29 @@ pub fn kv_put_dev4(
     both2: cuda.Buffer,
     both3: cuda.Buffer,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    let l0 = kv_layer_at(c, 0u64, layer)?
-    let l1 = kv_layer_at(c, 1u64, layer)?
-    let l2 = kv_layer_at(c, 2u64, layer)?
-    let l3 = kv_layer_at(c, 3u64, layer)?
+    kv_put_dev4_at(c, 0u64, layer, pos0, pos1, pos2, pos3, both0, both1, both2, both3)?
+}
+
+/// `kv_put_dev4` for the cache lanes `lane0..lane0+3` instead of 0..3 (serve8: the second half of an
+/// eight-lane cache is written with `lane0 = 4`). Same launch, same checks, on the lanes the offset
+/// names; the per-lane scratch is not touched by a put.
+pub fn kv_put_dev4_at(
+    c: KvCache,
+    lane0: u64,
+    layer: u64,
+    pos0: u64,
+    pos1: u64,
+    pos2: u64,
+    pos3: u64,
+    both0: cuda.Buffer,
+    both1: cuda.Buffer,
+    both2: cuda.Buffer,
+    both3: cuda.Buffer,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l0 = kv_layer_at(c, lane0, layer)?
+    let l1 = kv_layer_at(c, lane0 + 1u64, layer)?
+    let l2 = kv_layer_at(c, lane0 + 2u64, layer)?
+    let l3 = kv_layer_at(c, lane0 + 3u64, layer)?
     if !l0.windowed && pos0 >= l0.cap {
         fail KvError.PastCapacity { pos: pos0, cap: l0.cap }
     }
@@ -1016,10 +1081,33 @@ pub fn kv_attend_dev4(
     npos2: u64,
     npos3: u64,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    let l0 = kv_layer_at(c, 0u64, layer)?
-    let l1 = kv_layer_at(c, 1u64, layer)?
-    let l2 = kv_layer_at(c, 2u64, layer)?
-    let l3 = kv_layer_at(c, 3u64, layer)?
+    kv_attend_dev4_at(c, 0u64, layer, q0, q1, q2, q3, o0, o1, o2, o3, npos0, npos1, npos2, npos3)?
+}
+
+/// `kv_attend_dev4` for the cache lanes `lane0..lane0+3` (serve8: `lane0 = 4` attends lanes 4..7 of an
+/// eight-lane cache). Same span/group/wave arithmetic and the same m4-or-l4 branch, on the lanes and
+/// the per-lane scratch the offset names.
+pub fn kv_attend_dev4_at(
+    c: KvCache,
+    lane0: u64,
+    layer: u64,
+    q0: cuda.Buffer,
+    q1: cuda.Buffer,
+    q2: cuda.Buffer,
+    q3: cuda.Buffer,
+    o0: cuda.Buffer,
+    o1: cuda.Buffer,
+    o2: cuda.Buffer,
+    o3: cuda.Buffer,
+    npos0: u64,
+    npos1: u64,
+    npos2: u64,
+    npos3: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l0 = kv_layer_at(c, lane0, layer)?
+    let l1 = kv_layer_at(c, lane0 + 1u64, layer)?
+    let l2 = kv_layer_at(c, lane0 + 2u64, layer)?
+    let l3 = kv_layer_at(c, lane0 + 3u64, layer)?
     let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
     let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
     let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
@@ -1048,8 +1136,8 @@ pub fn kv_attend_dev4(
         cuda.Gpu.kv_attn_m4(l0.cells, l1.cells, l2.cells, l3.cells,
             l0.scales, l1.scales, l2.scales, l3.scales,
             q0, q1, q2, q3,
-            c.lanes[0u64].scratch.part8, c.lanes[1u64].scratch.part8,
-            c.lanes[2u64].scratch.part8, c.lanes[3u64].scratch.part8,
+            c.lanes[lane0].scratch.part8, c.lanes[lane0 + 1u64].scratch.part8,
+            c.lanes[lane0 + 2u64].scratch.part8, c.lanes[lane0 + 3u64].scratch.part8,
             o0, o1, o2, o3,
             npos0, npos1, npos2, npos3,
             m0, m1, m2, m3,
@@ -1059,8 +1147,8 @@ pub fn kv_attend_dev4(
     cuda.Gpu.kv_attn_l4(l0.cells, l1.cells, l2.cells, l3.cells,
         l0.scales, l1.scales, l2.scales, l3.scales,
         q0, q1, q2, q3,
-        c.lanes[0u64].scratch.part, c.lanes[1u64].scratch.part,
-        c.lanes[2u64].scratch.part, c.lanes[3u64].scratch.part,
+        c.lanes[lane0].scratch.part, c.lanes[lane0 + 1u64].scratch.part,
+        c.lanes[lane0 + 2u64].scratch.part, c.lanes[lane0 + 3u64].scratch.part,
         o0, o1, o2, o3,
         npos0, npos1, npos2, npos3,
         g0, g1, g2, g3,
