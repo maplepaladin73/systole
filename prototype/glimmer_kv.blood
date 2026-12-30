@@ -49,6 +49,10 @@ pub struct KvLayer {
     /// NVFP4 (P2): the global layers hold 256 code bytes and 32 E4M3 scale bytes a position instead
     /// of the int8 512 + 16. Windowed rings are always int8.
     pub fp4: bool
+    /// vibe/attn-prec (BLOOD_KV_I16): this layer's cells are int16 -- 1024 bytes a position with the
+    /// same 16 scale bytes (4 f32, absmax/32767) -- instead of int8's 512. Windowed rings only, and
+    /// default false, so every existing cache is byte-identical to main.
+    pub i16: bool
     /// Whether this layer holds device memory. A ranged constructor leaves the layers outside its
     /// range absent: their cells and scales are the zero handle, and every accessor refuses them
     /// through `kv_layer_at` before that handle can reach a kernel.
@@ -114,6 +118,20 @@ pub fn kv_layer_bytes_kind(cap: u64, fp4: bool) -> u64 {
     if fp4 { cap * 256u64 + cap * 32u64 } else { cap * 512u64 + cap * 16u64 }
 }
 
+/// vibe/attn-prec: bytes one layer of one lane takes in a format code -- 0 int8 (512 + 16),
+/// 1 NVFP4 (256 + 32), 2 int16 (1024 + 16) a position.
+pub fn kv_layer_bytes_fmt(cap: u64, fmt: u64) -> u64 {
+    if fmt == 1u64 { cap * 256u64 + cap * 32u64 }
+    else if fmt == 2u64 { cap * 1024u64 + cap * 16u64 }
+    else { cap * 512u64 + cap * 16u64 }
+}
+
+/// The format code of a layer: 0 int8, 1 NVFP4, 2 int16. What the `kv_put_fmt`/`kv_attn_fmt`
+/// shim entries take in the `fp4` argument's place.
+pub fn kv_fmt(l: KvLayer) -> u64 {
+    if l.fp4 { 1u64 } else if l.i16 { 2u64 } else { 0u64 }
+}
+
 /// Bytes a lane of a cache holding only the layers `first..end` takes, computed without allocating
 /// anything: what a budget print reports and a test asserts against `kv_bytes`. It iterates the same
 /// domain and applies the same membership test as `kv_new_ranged`, so the two agree for any accepted range.
@@ -135,6 +153,25 @@ pub fn kv_range_bytes_kind(first: u64, end: u64, cap_global: u64, cap_window: u6
     total
 }
 
+/// vibe/attn-prec: `kv_range_bytes_kind` with int16 windowed rings (BLOOD_KV_I16 on): the budget a
+/// serving cache with i16 rings prints. Pure arithmetic, no allocation.
+pub fn kv_range_bytes_kind_i16(first: u64, end: u64, cap_global: u64, cap_window: u64,
+    fp4_global: bool, i16_window: bool,
+) -> u64 {
+    let total: u64 = 0u64
+    for l in 0..N_LAYER {
+        if l >= first && l < end {
+            let windowed = is_window(l)
+            let cap = if windowed { cap_window } else { cap_global }
+            let fmt = if windowed {
+                if i16_window { 2u64 } else { 0u64 }
+            } else if fp4_global { 1u64 } else { 0u64 }
+            total = total + kv_layer_bytes_fmt(cap, fmt)
+        }
+    }
+    total
+}
+
 /// A cache for `lanes` lanes holding only the layers `first..end`, every global layer at `cap_global`
 /// and every window layer at `cap_window`. Layers outside the range are never allocated — there is no
 /// allocate-then-free peak — and stay in the lane's table as absent entries the accessors refuse. Each
@@ -150,8 +187,9 @@ pub fn kv_new_ranged(
     group: u64,
     first: u64,
     end: u64,
+    i16_window: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_ranged_split(lanes, cap_global, cap_window, group, group, first, end)?
+    kv_new_ranged_split(lanes, cap_global, cap_window, group, group, first, end, i16_window)?
 }
 
 /// A ranged cache whose two layer kinds may use different group sizes. This is the additive form
@@ -165,9 +203,10 @@ pub fn kv_new_ranged_split(
     group_window: u64,
     first: u64,
     end: u64,
+    i16_window: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     kv_new_ranged_split_kind(lanes, cap_global, cap_window, group_global, group_window, first, end,
-        false)?
+        false, i16_window)?
 }
 
 /// As `kv_new_ranged_split`, with the global layers' cells in NVFP4 when `fp4_global` is true (P2):
@@ -184,6 +223,7 @@ pub fn kv_new_ranged_split_kind(
     first: u64,
     end: u64,
     fp4_global: bool,
+    i16_window: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     if group_global == 0u64 {
         fail KvError.BadGroup { group: group_global }
@@ -230,6 +270,7 @@ pub fn kv_new_ranged_split_kind(
                     groups: 0u64,
                     windowed: windowed,
                     fp4: false,
+                    i16: false,
                     present: false,
                 })
             }
@@ -237,7 +278,11 @@ pub fn kv_new_ranged_split_kind(
                 let cap = if windowed { cap_window } else { cap_global }
                 let groups = if windowed { g_window } else { g_global }
                 let fp4 = fp4_global && !windowed
-                let cells_bytes = if fp4 { cap * 256u64 } else { cap * 512u64 }
+                // vibe/attn-prec (BLOOD_KV_I16): windowed rings in int16 cells (1024 + 16 B a
+                // position) when asked; default false, and then the allocation and the layout
+                // are byte-identical to main.
+                let i16 = i16_window && windowed
+                let cells_bytes = if fp4 { cap * 256u64 } else if i16 { cap * 1024u64 } else { cap * 512u64 }
                 let scales_bytes = if fp4 { cap * 32u64 } else { cap * 16u64 }
                 layers.push(KvLayer {
                     cells: cuda.Gpu.alloc(cells_bytes)?,
@@ -246,6 +291,7 @@ pub fn kv_new_ranged_split_kind(
                     groups: groups,
                     windowed: windowed,
                     fp4: fp4,
+                    i16: i16,
                     present: true,
                 })
             }
@@ -264,9 +310,10 @@ pub fn kv_new_ranged_split_fp4(
     group_window: u64,
     first: u64,
     end: u64,
+    i16_window: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     kv_new_ranged_split_kind(lanes, cap_global, cap_window, group_global, group_window, first, end,
-        true)?
+        true, i16_window)?
 }
 
 /// A cache for `lanes` lanes with one group size per layer kind.
@@ -276,8 +323,10 @@ pub fn kv_new_split(
     cap_window: u64,
     group_global: u64,
     group_window: u64,
+    i16_window: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_ranged_split(lanes, cap_global, cap_window, group_global, group_window, 0u64, N_LAYER)?
+    kv_new_ranged_split(lanes, cap_global, cap_window, group_global, group_window, 0u64, N_LAYER,
+        i16_window)?
 }
 
 /// The global group size that puts one wave of `kv_attn_partial` on this device:
@@ -356,9 +405,9 @@ pub fn kv_new_four_lane(cap_global: u64) -> (KvCache, KvCache)
 
 /// The four-lane serving pair with NVFP4 global layers (P2): `kv_new_four_lane`'s geometry and the
 /// same wave-derived group sizes, at 288 bytes a position for the 13 global layers instead of 528.
-pub fn kv_new_four_lane_fp4(cap_global: u64) -> (KvCache, KvCache)
+pub fn kv_new_four_lane_fp4(cap_global: u64, i16_window: bool = false) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_lanes_fp4(4u64, cap_global)?
+    kv_new_lanes_fp4(4u64, cap_global, i16_window)?
 }
 
 /// The serving pair for `lanes` lanes with NVFP4 global layers (P2): `kv_new_four_lane_fp4`'s geometry
@@ -367,22 +416,22 @@ pub fn kv_new_four_lane_fp4(cap_global: u64) -> (KvCache, KvCache)
 /// with 4. Bytes scale linearly in `lanes`: at 262144 a lane holds ~0.953 GiB in the full-width
 /// stream and ~0.293 GiB in the core-only one, so the pair is ~5.35 GB at 4 lanes and ~10.7 GB at 8
 /// (docs/serve8-design.md).
-pub fn kv_new_lanes_fp4(lanes: u64, cap_global: u64) -> (KvCache, KvCache)
+pub fn kv_new_lanes_fp4(lanes: u64, cap_global: u64, i16_window: bool = false) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let g_global = kv_wave_group_global(cap_global)?
     let g_window = kv_wave_group_window(KV_RING)?
     let kv0 = kv_new_ranged_split_kind(lanes, cap_global, KV_RING, g_global, g_window, 0u64,
-        N_LAYER, true)?
+        N_LAYER, true, i16_window)?
     let kv1 = kv_new_ranged_split_kind(lanes, cap_global, KV_RING, g_global, g_window, CORE_START,
-        CORE_END, true)?
+        CORE_END, true, i16_window)?
     (kv0, kv1)
 }
 
 /// The eight-lane serving pair (serve8, BLOOD_SERVE8=on): `kv_new_lanes_fp4` with 8 lanes. The full
 /// 262144-position context is the default; BLOOD_SERVE8_CTX caps it lower when the card is shared.
-pub fn kv_new_eight_lane_fp4(cap_global: u64) -> (KvCache, KvCache)
+pub fn kv_new_eight_lane_fp4(cap_global: u64, i16_window: bool = false) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_lanes_fp4(8u64, cap_global)?
+    kv_new_lanes_fp4(8u64, cap_global, i16_window)?
 }
 
 /// A four-lane view of a wider cache: lanes 0..3 of the view are the cache's lanes `m0..m3`, so the
@@ -446,10 +495,12 @@ pub fn kv_new_ranged_auto(
     cap_window: u64,
     first: u64,
     end: u64,
+    i16_window: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let group_global = kv_wave_group_global(cap_global)?
     let group_window = kv_wave_group_window(cap_window)?
-    kv_new_ranged_split(lanes, cap_global, cap_window, group_global, group_window, first, end)?
+    kv_new_ranged_split(lanes, cap_global, cap_window, group_global, group_window, first, end,
+        i16_window)?
 }
 
 /// `kv_new_ranged_auto` with NVFP4 global layers (P2): the serving single-lane cache and the prompt
@@ -460,11 +511,12 @@ pub fn kv_new_ranged_auto_fp4(
     cap_window: u64,
     first: u64,
     end: u64,
+    i16_window: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let group_global = kv_wave_group_global(cap_global)?
     let group_window = kv_wave_group_window(cap_window)?
     kv_new_ranged_split_kind(lanes, cap_global, cap_window, group_global, group_window, first, end,
-        true)?
+        true, i16_window)?
 }
 
 /// Bytes the whole cache holds, so a budget can be printed rather than guessed. Only present layers
@@ -474,8 +526,8 @@ pub fn kv_bytes(c: KvCache) -> u64 {
     for lane in 0..c.lanes.len() {
         for l in 0..N_LAYER {
             if c.lanes[lane].layers[l].present {
-                total = total + kv_layer_bytes_kind(c.lanes[lane].layers[l].cap,
-                    c.lanes[lane].layers[l].fp4)
+                total = total + kv_layer_bytes_fmt(c.lanes[lane].layers[l].cap,
+                    kv_fmt(c.lanes[lane].layers[l]))
             }
         }
     }
@@ -544,7 +596,11 @@ pub fn kv_write(
         both.push(v[i])
     }
     cuda.Gpu.upload(c.lanes[lane].scratch.kv, both.view_of())?
-    cuda.Gpu.kv_put(l.cells, l.scales, c.lanes[lane].scratch.kv, pos, l.cap, l.fp4)?
+    if l.i16 {
+        cuda.Gpu.kv_put_fmt(l.cells, l.scales, c.lanes[lane].scratch.kv, pos, l.cap, 2u64)?
+    } else {
+        cuda.Gpu.kv_put(l.cells, l.scales, c.lanes[lane].scratch.kv, pos, l.cap, l.fp4)?
+    }
 }
 
 /// Gives every buffer a lane holds back. A cache is 7.3 GB at four lanes of the full context, so
@@ -588,7 +644,11 @@ pub fn kv_put_dev(
     if !l.windowed && pos >= l.cap {
         fail KvError.PastCapacity { pos: pos, cap: l.cap }
     }
-    cuda.Gpu.kv_put(l.cells, l.scales, both, pos, l.cap, l.fp4)?
+    if l.i16 {
+        cuda.Gpu.kv_put_fmt(l.cells, l.scales, both, pos, l.cap, 2u64)?
+    } else {
+        cuda.Gpu.kv_put(l.cells, l.scales, both, pos, l.cap, l.fp4)?
+    }
 }
 
 /// The four lanes' KV writes as one launch (8.52): `kv_put`'s own body a block a lane,
@@ -641,6 +701,16 @@ pub fn kv_put_dev4_at(
     if !l3.windowed && pos3 >= l3.cap {
         fail KvError.PastCapacity { pos: pos3, cap: l3.cap }
     }
+    if l0.i16 {
+        // vibe/attn-prec (BLOOD_KV_I16): the int16 arm lives in the single-position kernel, so
+        // an i16 layer's four writes are the four `kv_put_dev` calls it replaces (bit-identical
+        // arithmetic per lane, one launch each, under the flag only).
+        kv_put_dev(c, lane0, layer, pos0, both0)?
+        kv_put_dev(c, lane0 + 1u64, layer, pos1, both1)?
+        kv_put_dev(c, lane0 + 2u64, layer, pos2, both2)?
+        kv_put_dev(c, lane0 + 3u64, layer, pos3, both3)?
+        return
+    }
     cuda.Gpu.kv_put_l4(l0.cells, l1.cells, l2.cells, l3.cells,
         l0.scales, l1.scales, l2.scales, l3.scales,
         both0, both1, both2, both3, pos0, pos1, pos2, pos3, l0.cap, l0.fp4)?
@@ -675,6 +745,17 @@ pub fn kv_put_dev8(
             else if pos0 + 6u64 >= l.cap { pos0 + 6u64 }
             else { pos0 + 7u64 }
         fail KvError.PastCapacity { pos: p, cap: l.cap }
+    }
+    if l.i16 {
+        kv_put_dev(c, lane, layer, pos0, both0)?
+        kv_put_dev(c, lane, layer, pos0 + 1u64, both1)?
+        kv_put_dev(c, lane, layer, pos0 + 2u64, both2)?
+        kv_put_dev(c, lane, layer, pos0 + 3u64, both3)?
+        kv_put_dev(c, lane, layer, pos0 + 4u64, both4)?
+        kv_put_dev(c, lane, layer, pos0 + 5u64, both5)?
+        kv_put_dev(c, lane, layer, pos0 + 6u64, both6)?
+        kv_put_dev(c, lane, layer, pos0 + 7u64, both7)?
+        return
     }
     cuda.Gpu.kv_put_b8(l.cells, l.cells, l.cells, l.cells, l.cells, l.cells, l.cells, l.cells,
         l.scales, l.scales, l.scales, l.scales, l.scales, l.scales, l.scales, l.scales,
@@ -795,6 +876,20 @@ pub fn kv_attend_dev8(
     depth: u64 = 0u64,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
+    if l.i16 {
+        // vibe/attn-prec (BLOOD_KV_I16): no batched int16 read arm exists, so the eight positions
+        // attend as the eight `kv_attend_dev` calls (row j attends `npos0 + j` positions, the same
+        // convention the batch kernel uses). Under the flag only.
+        kv_attend_dev(c, lane, layer, q0, o0, npos0)?
+        kv_attend_dev(c, lane, layer, q1, o1, npos0 + 1u64)?
+        kv_attend_dev(c, lane, layer, q2, o2, npos0 + 2u64)?
+        kv_attend_dev(c, lane, layer, q3, o3, npos0 + 3u64)?
+        kv_attend_dev(c, lane, layer, q4, o4, npos0 + 4u64)?
+        kv_attend_dev(c, lane, layer, q5, o5, npos0 + 5u64)?
+        kv_attend_dev(c, lane, layer, q6, o6, npos0 + 6u64)?
+        kv_attend_dev(c, lane, layer, q7, o7, npos0 + 7u64)?
+        return
+    }
     // `kv_batch_ok` has already refused a batch whose spans split into different counts, so the
     // first position's count serves all eight.
     let span = if npos0 < l.cap { npos0 } else { l.cap }
@@ -847,6 +942,21 @@ pub fn kv_attend_dev8_wrap(
     depth: u64 = 0u64,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
+    if l.i16 {
+        // vibe/attn-prec (BLOOD_KV_I16): the scalar kernel has no snapshot arm, so an i16 ring
+        // never takes this wrapped-batch path -- `layer_res64`'s chunk loop interleaves the
+        // write and the read a position at a time instead (see glimmer_prefill64.blood). This
+        // branch is the defense: it refuses nothing, it just keeps the eight calls scalar.
+        kv_attend_dev(c, lane, layer, q0, o0, npos0)?
+        kv_attend_dev(c, lane, layer, q1, o1, npos0 + 1u64)?
+        kv_attend_dev(c, lane, layer, q2, o2, npos0 + 2u64)?
+        kv_attend_dev(c, lane, layer, q3, o3, npos0 + 3u64)?
+        kv_attend_dev(c, lane, layer, q4, o4, npos0 + 4u64)?
+        kv_attend_dev(c, lane, layer, q5, o5, npos0 + 5u64)?
+        kv_attend_dev(c, lane, layer, q6, o6, npos0 + 6u64)?
+        kv_attend_dev(c, lane, layer, q7, o7, npos0 + 7u64)?
+        return
+    }
     // A wrapped ringed layer's eight positions all have span cap (all past the ring), so one group
     // count serves all eight exactly as the unwrapped batch's does.
     let span = if npos0 < l.cap { npos0 } else { l.cap }
@@ -871,6 +981,11 @@ pub fn kv_snap_dev8(
     pos0: u64,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
+    if l.i16 {
+        // vibe/attn-prec: the int16 path attends per position, interleaved with the writes, so
+        // there is no pre-batch snapshot to take.
+        return
+    }
     let sc = c.lanes[lane].scratch
     cuda.Gpu.kv_snap_b8(l.cells, l.scales, sc.snap_cells, sc.snap_scales, pos0, l.cap)?
 }
@@ -892,6 +1007,17 @@ pub fn kv_put_dev64(
     if !l.windowed && pos0 + rows > l.cap {
         fail KvError.PastCapacity { pos: pos0 + rows - 1u64, cap: l.cap }
     }
+    if l.i16 {
+        // vibe/attn-prec: per-position writes through the int16 arm -- row j of `both` is copied
+        // into the lane's single-position scratch and written with `kv_put_dev`, the same two
+        // steps the interleaved prefill arm runs a row at a time.
+        let kvs = c.lanes[lane].scratch.kv
+        for j in 0..rows {
+            cuda.Gpu.copy_flat64(kvs, 0u64, both, j * 512u64, 512u64)?
+            kv_put_dev(c, lane, layer, pos0 + j, kvs)?
+        }
+        return
+    }
     cuda.Gpu.kv_put_b64(l.cells, l.scales, both, pos0, l.cap, rows, l.fp4)?
 }
 
@@ -907,6 +1033,10 @@ pub fn kv_snap_dev64(
     let sc = c.lanes[lane].scratch
     if rows == 0u64 || rows > CHUNK_WIDE {
         fail KvError.BadGroup { group: rows }
+    }
+    if l.i16 {
+        // vibe/attn-prec: no snapshot on the int16 path (see kv_snap_dev8).
+        return
     }
     cuda.Gpu.kv_snap_b64(l.cells, l.scales, sc.snap_cells, sc.snap_scales, pos0, l.cap, rows)?
 }
@@ -942,6 +1072,19 @@ pub fn kv_attend_dev64(
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
     let sc = c.lanes[lane].scratch
+    if l.i16 {
+        // vibe/attn-prec (BLOOD_KV_I16): no int16 read arm in the H32 kernel, so the rows attend
+        // one at a time through the scalar kernel -- row j's query is copied into the lane's
+        // scratch, attended at `pos0 + j + 1`, and the answer copied back into `out`'s row.
+        // glimmer_prefill64.blood keeps i16 layers on the interleaved per-position arm, so the
+        // wrapped-ring hazard this avoids never reaches here. Under the flag only.
+        for j in 0..rows {
+            cuda.Gpu.copy_flat64(sc.q, 0u64, q, j * 32u64 * 128u64, 32u64 * 128u64)?
+            kv_attend_dev(c, lane, layer, sc.q, sc.out, pos0 + j + 1u64)?
+            cuda.Gpu.copy_flat64(out, j * 32u64 * 128u64, sc.out, 0u64, 32u64 * 128u64)?
+        }
+        return
+    }
     let npos = pos0 + 1u64
     let span0 = if pos0 + rows < l.cap { pos0 + rows } else { l.cap }
     let gfull = kv_span_groups_h32(l.groups, span0)
@@ -1017,6 +1160,15 @@ pub fn kv_put_dev4_tab(
     if !l3.windowed && pos3 >= l3.cap {
         fail KvError.PastCapacity { pos: pos3, cap: l3.cap }
     }
+    if l0.i16 {
+        // vibe/attn-prec (BLOOD_KV_I16): the l4_pos put kernel has no int16 arm, so an i16 layer's
+        // four writes are the four `kv_put_dev` calls (the table only feeds the batched kernels).
+        kv_put_dev(c, 0u64, layer, pos0, both0)?
+        kv_put_dev(c, 1u64, layer, pos1, both1)?
+        kv_put_dev(c, 2u64, layer, pos2, both2)?
+        kv_put_dev(c, 3u64, layer, pos3, both3)?
+        return
+    }
     cuda.Gpu.kv_put_l4_pos(l0.cells, l1.cells, l2.cells, l3.cells,
         l0.scales, l1.scales, l2.scales, l3.scales,
         both0, both1, both2, both3, table, l0.cap, l0.fp4)?
@@ -1047,6 +1199,14 @@ pub fn kv_attend_dev4_tab(
     let l1 = kv_layer_at(c, 1u64, layer)?
     let l2 = kv_layer_at(c, 2u64, layer)?
     let l3 = kv_layer_at(c, 3u64, layer)?
+    if l0.i16 {
+        // vibe/attn-prec (BLOOD_KV_I16): as `kv_attend_dev4_at`, the four scalar calls.
+        kv_attend_dev(c, 0u64, layer, q0, o0, npos0)?
+        kv_attend_dev(c, 1u64, layer, q1, o1, npos1)?
+        kv_attend_dev(c, 2u64, layer, q2, o2, npos2)?
+        kv_attend_dev(c, 3u64, layer, q3, o3, npos3)?
+        return
+    }
     let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
     let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
     let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
@@ -1126,6 +1286,15 @@ pub fn kv_attend_dev4_at(
     let l1 = kv_layer_at(c, lane0 + 1u64, layer)?
     let l2 = kv_layer_at(c, lane0 + 2u64, layer)?
     let l3 = kv_layer_at(c, lane0 + 3u64, layer)?
+    if l0.i16 {
+        // vibe/attn-prec (BLOOD_KV_I16): the int16 read arm is scalar, so the four lanes attend as
+        // the four `kv_attend_dev` calls the l4/m4 pair would replace. Under the flag only.
+        kv_attend_dev(c, lane0, layer, q0, o0, npos0)?
+        kv_attend_dev(c, lane0 + 1u64, layer, q1, o1, npos1)?
+        kv_attend_dev(c, lane0 + 2u64, layer, q2, o2, npos2)?
+        kv_attend_dev(c, lane0 + 3u64, layer, q3, o3, npos3)?
+        return
+    }
     let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
     let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
     let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
@@ -1184,7 +1353,15 @@ pub fn kv_attend_dev(
     let l = kv_layer_at(c, lane, layer)?
     let span = if npos < l.cap { npos } else { l.cap }
     let groups = kv_span_groups(l.groups, span)
-    cuda.Gpu.kv_attn(l.cells, l.scales, q, c.lanes[lane].scratch.part, out, npos, l.cap, groups, l.windowed, l.fp4)?
+    if l.i16 {
+        // vibe/attn-prec (BLOOD_KV_I16): the int16 read arm is in the scalar partial kernel, so the
+        // single-position attention goes through `kv_attn_fmt` with code 2 (default off: the
+        // `kv_attn` call below, byte-identical).
+        cuda.Gpu.kv_attn_fmt(l.cells, l.scales, q, c.lanes[lane].scratch.part, out, npos, l.cap,
+            groups, l.windowed, 2u64)?
+    } else {
+        cuda.Gpu.kv_attn(l.cells, l.scales, q, c.lanes[lane].scratch.part, out, npos, l.cap, groups, l.windowed, l.fp4)?
+    }
 }
 
 /// Attention over `npos` positions of one layer: the weighted values, `N_HEAD` heads of `HEAD_DIM`.
@@ -1199,7 +1376,12 @@ pub fn kv_attend(
     let span = if npos < l.cap { npos } else { l.cap }
     let groups = kv_span_groups(l.groups, span)
     cuda.Gpu.upload(c.lanes[lane].scratch.q, q)?
-    cuda.Gpu.kv_attn(l.cells, l.scales, c.lanes[lane].scratch.q, c.lanes[lane].scratch.part, c.lanes[lane].scratch.out, npos, l.cap, groups, l.windowed, l.fp4)?
+    if l.i16 {
+        cuda.Gpu.kv_attn_fmt(l.cells, l.scales, c.lanes[lane].scratch.q, c.lanes[lane].scratch.part,
+            c.lanes[lane].scratch.out, npos, l.cap, groups, l.windowed, 2u64)?
+    } else {
+        cuda.Gpu.kv_attn(l.cells, l.scales, c.lanes[lane].scratch.q, c.lanes[lane].scratch.part, c.lanes[lane].scratch.out, npos, l.cap, groups, l.windowed, l.fp4)?
+    }
     let got = blood_inference.zeros(32u64 * 128u64)
     cuda.Gpu.download(c.lanes[lane].scratch.out, mut got.view_of_mut())?
     got

@@ -154,6 +154,21 @@ pub fn prefill_timing_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_PREFILL_TIMING"))
 }
 
+/// vibe/attn-prec BLOOD_KV_I16=on: the windowed rings store int16 cells (1024 + 16 B a position)
+/// instead of int8 (512 + 16), read and written by the fmt-2 arms in vendor/cuda/shim.c and routed
+/// by glimmer_kv.blood. Default off, and then every cache is byte-identical to main.
+pub fn kv_i16_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_KV_I16"))
+}
+
+/// vibe/attn-prec BLOOD_ATTN_F32=on: the shim sets its g_kv_f32acc device global at kernel init,
+/// switching every attention kernel's softmax exp (KV_EXP / H32_EXP) from the fast __expf /
+/// ex2.approx.ftz to the accurate libdevice expf. Default off, byte-identical. This helper mirrors
+/// the shim's getenv test for gates and budget prints; the shim reads the variable itself.
+pub fn attn_f32_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_ATTN_F32"))
+}
+
 /// BLOOD_SKIP_IDLE_STEP=on: skip the interleaved four-lane step when no lane is decoding after the
 /// chunk ran, the iteration spent a chunk, and no short prompt tail is pending (default off).
 pub fn skip_idle_step_on() -> bool needs { std.sys.Env } {
