@@ -136,6 +136,11 @@ pub struct Slot {
     /// The draft cap this request asked for with `"spec_k"`; 0 means the schedule's own `spec_k`
     /// (the server's BLOOD_SPEC_K) applies. Clamped to the verify width either way.
     pub spec_k: u64
+    /// vibe/spec-tune2 BLOOD_SPEC_RESUME: the ctx position the last verify started drafting from
+    /// (prompt.len + out.len at that verify, i.e. where its accepted prefix began = the corrected
+    /// position). Read only when the flag is on (spec_from_eff maps it to 0 otherwise); 0 at
+    /// admission, so the default path never uses it.
+    pub spec_from: u64
     /// Next-token logits for the position last written, which is what the next decode token is picked from.
     pub logits: Vec<f32>
 }
@@ -275,6 +280,7 @@ pub fn slot_empty() -> Slot {
         counts: Vec.with_capacity(0u64),
         spec: false,
         spec_k: 0u64,
+        spec_from: 0u64,
         logits: Vec.with_capacity(0u64),
     }
 }
@@ -303,6 +309,7 @@ pub fn slot_open(prompt: [u32], want: u64, temperature: f32, seed: u64) -> Slot 
         counts: Vec.with_capacity(0u64),
         spec: false,
         spec_k: 0u64,
+        spec_from: 0u64,
         logits: Vec.with_capacity(0u64),
     }
 }
@@ -546,6 +553,13 @@ pub fn batch_step_duty(
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
+    // vibe/spec-tune2: the drafter-tuning flags, read once an iteration like the s34 ones --
+    // BLOOD_SPEC_SCAN (the n-gram scan window, default SPEC_SCAN 65536), BLOOD_SPEC_LEN (the max
+    // match length, default 3, up to 8) and BLOOD_SPEC_RESUME (resume the draft from the last
+    // verify's corrected position, default off). With none set the drafter is the stock one.
+    let spec_scan = spec_scan_env()
+    let spec_len = spec_len_env()
+    let spec_resume = spec_resume_on()
     for i in 0..4u64 {
         pace.timing[i].on = timing_on
         pace.timing[i].ht_on = ht_on
@@ -742,6 +756,10 @@ pub fn batch_step_duty(
             for j in 0..slots[chunk_at].out.len() {
                 ctx.push(slots[chunk_at].out[j])
             }
+            // vibe/spec-tune2: where this verify's accepted prefix will begin, in ctx coordinates
+            // -- recorded as the slot's spec_from below, so a RESUME draft at the next verify
+            // restarts the n-gram match from the accepted prefix + correction token.
+            let m0 = ctx.len()
             // s34: the draft cap is the lane's own "spec_k" when its request named one, else the
             // schedule's `spec_k` (the server passes BLOOD_SPEC_K), clamped to the verify width so
             // the draft never exceeds the rows the chunk returns.
@@ -757,12 +775,17 @@ pub fn batch_step_duty(
             let k = spec_k_eff(k_base, vw)
             let m = slots[chunk_at].out.len()
             let smp = slots[chunk_at].temperature > 0.0f32
+            // vibe/spec-tune2: the resume position. With BLOOD_SPEC_RESUME off this is 0 and the
+            // drafter sees the whole ctx, exactly the stock path; with it on, the last verify's
+            // corrected position, so the draft resumes from the accepted prefix + correction token.
+            let from = spec_from_eff(spec_resume, slots[chunk_at].spec_from)
             let draft = if smp {
                 spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
                     slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
-                    slots[chunk_at].seed, m)
+                    slots[chunk_at].seed, m, spec_scan, spec_len, from)
             } else {
-                spec_draft(ctx.view_of(), slots[chunk_at].logits.view_of(), k)
+                spec_draft(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
+                    spec_scan, spec_len, from)
             }
             // s34: the verify chunk's tokens -- the pure `spec_tokens` (glimmer_timing.blood): under
             // BLOOD_SPEC_FEED the draft itself where it reaches, the greedy first token as the pad
@@ -846,6 +869,10 @@ pub fn batch_step_duty(
             for j in 0..take {
                 slots[chunk_at].out.push(draft[j])
             }
+            // vibe/spec-tune2: record where this verify's accepted prefix began (ctx coordinates),
+            // so a BLOOD_SPEC_RESUME draft at the next verify resumes from it. Inert with the flag
+            // off: spec_from_eff maps it to 0 and the drafter sees the whole ctx exactly as before.
+            slots[chunk_at].spec_from = m0
             // The lane's stored logits become the row of the last position it emitted: the row's
             // argmax is the correction a rejected draft leaves, and the step that follows writes it
             // at the position it belongs to, exactly as a prompt chunk hands the last position's
@@ -1099,6 +1126,10 @@ pub fn batch_step_duty8(
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
+    // vibe/spec-tune2: the drafter-tuning flags, same defaults as the four-lane schedule's.
+    let spec_scan = spec_scan_env()
+    let spec_len = spec_len_env()
+    let spec_resume = spec_resume_on()
     for i in 0..LANES8 {
         pace.timing[i].on = timing_on
     }
@@ -1240,6 +1271,10 @@ pub fn batch_step_duty8(
             for j in 0..slots[chunk_at].out.len() {
                 ctx.push(slots[chunk_at].out[j])
             }
+            // vibe/spec-tune2: where this verify's accepted prefix will begin, in ctx coordinates
+            // -- recorded as the slot's spec_from below, so a RESUME draft at the next verify
+            // restarts the n-gram match from the accepted prefix + correction token.
+            let m0 = ctx.len()
             // s34: the draft cap is the lane's own "spec_k" when its request named one, else the
             // schedule's `spec_k` (the server passes BLOOD_SPEC_K), clamped to the verify width so
             // the draft never exceeds the rows the chunk returns.
@@ -1255,12 +1290,17 @@ pub fn batch_step_duty8(
             let k = spec_k_eff(k_base, vw)
             let m = slots[chunk_at].out.len()
             let smp = slots[chunk_at].temperature > 0.0f32
+            // vibe/spec-tune2: the resume position. With BLOOD_SPEC_RESUME off this is 0 and the
+            // drafter sees the whole ctx, exactly the stock path; with it on, the last verify's
+            // corrected position, so the draft resumes from the accepted prefix + correction token.
+            let from = spec_from_eff(spec_resume, slots[chunk_at].spec_from)
             let draft = if smp {
                 spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
                     slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
-                    slots[chunk_at].seed, m)
+                    slots[chunk_at].seed, m, spec_scan, spec_len, from)
             } else {
-                spec_draft(ctx.view_of(), slots[chunk_at].logits.view_of(), k)
+                spec_draft(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
+                    spec_scan, spec_len, from)
             }
             // s34: the verify chunk's tokens, the pure `spec_tokens` (the draft where it reaches
             // under BLOOD_SPEC_FEED, the greedy first token as the pad; flag off = the stock pads).
@@ -1333,6 +1373,10 @@ pub fn batch_step_duty8(
             for j in 0..take {
                 slots[chunk_at].out.push(draft[j])
             }
+            // vibe/spec-tune2: record where this verify's accepted prefix began (ctx coordinates),
+            // so a BLOOD_SPEC_RESUME draft at the next verify resumes from it. Inert with the flag
+            // off: spec_from_eff maps it to 0 and the drafter sees the whole ctx exactly as before.
+            slots[chunk_at].spec_from = m0
             // The lane's stored logits become the row of the last position it emitted, exactly as a
             // prompt chunk hands the last position's logits to the step (four-lane schedule's own arm).
             let keep = take - 1u64

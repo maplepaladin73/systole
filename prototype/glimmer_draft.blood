@@ -25,8 +25,20 @@ pub const SPEC_NO: u64 = 4294967296u64
 /// How far back the drafter scans for an n-gram match, in tokens. A 262K context scanned whole
 /// per drafted token would cost more than the step it is trying to shorten, and the matches a
 /// repetitive workload offers are its recent ones, so the scan is bounded: history older than
-/// this window is simply not speculated from.
+/// this window is simply not speculated from. This is the DEFAULT: BLOOD_SPEC_SCAN overrides it
+/// (spec_scan_env, glimmer_timing.blood), e.g. 262144 to scan the whole stock context.
 pub const SPEC_SCAN: u64 = 65536u64
+
+/// The stock maximum n-gram match length spec_next tries: lengths 3, 2 and 1, in that order
+/// (the shape llama.cpp's ngram drafter uses). This is the DEFAULT: BLOOD_SPEC_LEN raises it,
+/// up to SPEC_LEN_MAX (spec_len_env, glimmer_timing.blood).
+pub const SPEC_LEN_DEFAULT: u64 = 3u64
+
+/// The cap BLOOD_SPEC_LEN can raise the match length to. Longer exact repeats pay on periodic and
+/// agentic text (tool-call loops, repeated scaffolding), where an 8-gram match is much stronger
+/// evidence than the most recent 3-gram. Eight also bounds the per-match compare loop, so a wider
+/// scan window (BLOOD_SPEC_SCAN) stays affordable.
+pub const SPEC_LEN_MAX: u64 = 8u64
 
 /// The token at combined position `k`, where the combined sequence is the lane's context
 /// followed by the draft built so far.
@@ -39,17 +51,19 @@ priv fn spec_at(ctx: [u32], draft: [u32], k: u64) -> u32 {
 }
 
 /// The next drafted token: the most recent n-gram match for the tail of (context ++ draft),
-/// trying match lengths 3, 2 and 1 in that order, most recent occurrence first -- the shape
-/// llama.cpp's `ngram` drafter uses, at the smallest match lengths that pay. The match itself
-/// sits wholly in the context and the token that followed it is the draft. Returns SPEC_NO
-/// when nothing matches inside the scan window.
-priv fn spec_next(ctx: [u32], draft: [u32]) -> u64 {
+/// trying match lengths max_l, max_l - 1, .. 1 in that order, most recent occurrence first --
+/// the stock max_l of 3 is the shape llama.cpp's ngram drafter uses, at the smallest match
+/// lengths that pay; BLOOD_SPEC_LEN raises it up to 8. The match itself sits wholly in the
+/// context and the token that followed it is the draft. Returns SPEC_NO when nothing matches
+/// inside the scan-token window. With (scan, max_l) = (SPEC_SCAN, SPEC_LEN_DEFAULT) this is
+/// exactly the stock drafter.
+priv fn spec_next(ctx: [u32], draft: [u32], scan: u64, max_l: u64) -> u64 {
     let n = ctx.len()
     let d = draft.len()
-    let l = if n + d > 3u64 { 3u64 } else { n + d - 1u64 }
+    let l = if n + d > max_l { max_l } else { n + d - 1u64 }
     while l >= 1u64 {
         if l < n {
-            let stop = if n - l > SPEC_SCAN { n - l - SPEC_SCAN } else { 0u64 }
+            let stop = if n - l > scan { n - l - scan } else { 0u64 }
             let i = n - l - 1u64
             while i >= stop {
                 let hit = true
@@ -77,11 +91,32 @@ priv fn spec_next(ctx: [u32], draft: [u32]) -> u64 {
 /// n-gram continuations from the lane's own history. Stops early when the history offers no
 /// match; a one-token draft verifies but cannot beat the step it replaces, which is the
 /// drafter's honest floor.
-pub fn spec_draft(ctx: [u32], logits: [f32], max_k: u64) -> Vec<u32> {
+///
+/// vibe/spec-tune2: three defaulted knobs, all equal to the stock behavior when left unset, so a
+/// caller that names none gets the stock draft token for token:
+///   scan  -- how far back the match scans (BLOOD_SPEC_SCAN; default SPEC_SCAN);
+///   max_l -- the longest match tried first (BLOOD_SPEC_LEN; default SPEC_LEN_DEFAULT, up to 8);
+///   from  -- the ctx position the draft resumes from (BLOOD_SPEC_RESUME; default 0 = the whole
+///            ctx). With from set, the drafter sees only ctx[from..]: after a rejected draft the
+///            schedule passes the last verify's corrected position, so the n-gram match restarts
+///            from the accepted prefix + correction token instead of the full ctx tail.
+pub fn spec_draft(
+    ctx: [u32],
+    logits: [f32],
+    max_k: u64,
+    scan: u64 = SPEC_SCAN,
+    max_l: u64 = SPEC_LEN_DEFAULT,
+    from: u64 = 0u64,
+) -> Vec<u32> {
     let draft: Vec<u32> = Vec.with_capacity(max_k)
     draft.push(argmax(logits).to_u32())
+    if from > 0u64 && from >= ctx.len() {
+        // Nothing at or past the resume position yet: the greedy token alone.
+        return draft
+    }
+    let sub: [u32] = if from == 0u64 { ctx } else { ctx[from..ctx.len()] }
     while draft.len() < max_k {
-        let nxt = spec_next(ctx, draft.view_of())
+        let nxt = spec_next(sub, draft.view_of(), scan, max_l)
         if nxt == SPEC_NO {
             break
         }
@@ -148,11 +183,18 @@ pub fn spec_draft_s(
     top_p: f32,
     seed: u64,
     at: u64,
+    scan: u64 = SPEC_SCAN,
+    max_l: u64 = SPEC_LEN_DEFAULT,
+    from: u64 = 0u64,
 ) -> Vec<u32> needs { libm.Math } {
     let draft: Vec<u32> = Vec.with_capacity(max_k)
     draft.push(spec_draw(logits, temperature, top_k, top_p, seed, at).to_u32())
+    if from > 0u64 && from >= ctx.len() {
+        return draft
+    }
+    let sub: [u32] = if from == 0u64 { ctx } else { ctx[from..ctx.len()] }
     while draft.len() < max_k {
-        let nxt = spec_next(ctx, draft.view_of())
+        let nxt = spec_next(sub, draft.view_of(), scan, max_l)
         if nxt == SPEC_NO {
             break
         }

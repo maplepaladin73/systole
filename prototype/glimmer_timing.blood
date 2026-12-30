@@ -457,6 +457,58 @@ pub fn spec_always_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_SPEC_ALWAYS"))
 }
 
+/// vibe/spec-tune2 BLOOD_SPEC_SCAN: how far back the drafter scans for an n-gram match, in tokens
+/// (spec_draft's `scan`). Unset, empty or not a number is the stock SPEC_SCAN (65536); a number is
+/// used as given, floored at one (a scan window of zero would match nothing). Pure, so the CPU
+/// gate asserts the parsing without an environment.
+pub fn spec_scan_parse(v: Option<str>) -> u64 {
+    let w = match v {
+        .Some(text) => env_u64_dec(text) ?? SPEC_SCAN,
+        .None => SPEC_SCAN,
+    }
+    if w < 1u64 { 1u64 } else { w }
+}
+
+/// BLOOD_SPEC_SCAN: the drafter's scan window, e.g. 262144 to scan the whole stock context.
+/// Default SPEC_SCAN (65536): the shipped 8.37 window.
+pub fn spec_scan_env() -> u64 needs { std.sys.Env } {
+    spec_scan_parse(std.sys.Env.var("BLOOD_SPEC_SCAN"))
+}
+
+/// vibe/spec-tune2 BLOOD_SPEC_LEN: the longest n-gram match length the drafter tries first
+/// (spec_draft's `max_l`), so longer exact repeats can win on periodic/agentic text. Unset, empty
+/// or not a number is the stock SPEC_LEN_DEFAULT (3,2,1); a number is clamped to
+/// [1, SPEC_LEN_MAX] -- above eight the per-match compare loop costs more than the match is
+/// worth. Pure, so the CPU gate asserts the clamp.
+pub fn spec_len_parse(v: Option<str>) -> u64 {
+    let l = match v {
+        .Some(text) => env_u64_dec(text) ?? SPEC_LEN_DEFAULT,
+        .None => SPEC_LEN_DEFAULT,
+    }
+    if l < 1u64 { 1u64 } else if l > SPEC_LEN_MAX { SPEC_LEN_MAX } else { l }
+}
+
+/// BLOOD_SPEC_LEN: the maximum match length, default SPEC_LEN_DEFAULT (3), up to SPEC_LEN_MAX (8).
+pub fn spec_len_env() -> u64 needs { std.sys.Env } {
+    spec_len_parse(std.sys.Env.var("BLOOD_SPEC_LEN"))
+}
+
+/// vibe/spec-tune2 BLOOD_SPEC_RESUME=on: the drafter resumes from the last verify's corrected
+/// position (the slot's `spec_from`) instead of scanning the full ctx tail at every verify --
+/// after a rejected draft the n-gram match restarts from the accepted prefix + correction token.
+/// Default off: every draft scans the whole ctx, exactly as shipped.
+pub fn spec_resume_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_SPEC_RESUME"))
+}
+
+/// The resume position the drafter uses, pure so the CPU gate asserts the whole rule: with the
+/// flag off the draft always starts from the whole context (`from = 0`, the stock path, whatever
+/// the slot carries); with it on, from the slot's `spec_from` -- the ctx position the last verify
+/// started drafting from, where its accepted prefix began.
+pub fn spec_from_eff(resume: bool, slot_from: u64) -> u64 {
+    if resume { slot_from } else { 0u64 }
+}
+
 /// The chunk gate as a pure function, so the CPU gate can assert the whole truth table.
 /// `idle` is "no lane was decoding when the iteration began", `due_ok` is `now - last_chunk >= duty`,
 /// and `is_verify` says the pick is a speculative verify rather than a prompt chunk. With
