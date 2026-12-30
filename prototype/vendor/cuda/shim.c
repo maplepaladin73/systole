@@ -45,6 +45,10 @@ extern int cudaGetDevice(int * device);
 extern int cudaMemGetInfo(bi_size_t * free_bytes, bi_size_t * total_bytes);
 extern int cudaMalloc(void ** dev_ptr, bi_size_t size);
 extern int cudaFree(void * dev_ptr);
+// Stream-ordered free (CUDA >= 11.2): unlike cudaFree it does not implicitly synchronize the
+// device, so the per-chunk res64 free storm costs no host-side device sync (nsys on the served
+// 65k run: 784 cudaFree calls = 9.56 s of the 20.6 s wall).
+extern int cudaFreeAsync(void * dev_ptr, bi_stream stream);
 extern int cudaMemcpyAsync(void * dst, const void * src, bi_size_t count, int kind, bi_stream stream);
 extern int cudaMemsetAsync(void * dev_ptr, int value, bi_size_t count, bi_stream stream);
 extern int cudaStreamCreate(bi_stream * stream);
@@ -299,7 +303,12 @@ static void cache_evict_oldest(void) {
     if (g_cache_n <= 0) {
         return;
     }
-    cudaFree((void *) (intptr_t) g_cache[0].address);
+    bi_stream st = stream();
+    if (st != 0) {
+        cudaFreeAsync((void *) (intptr_t) g_cache[0].address, st);
+    } else {
+        cudaFree((void *) (intptr_t) g_cache[0].address);
+    }
     g_cache_bytes -= g_cache[0].bytes;
     for (int32_t i = 1; i < g_cache_n; i++) {
         g_cache[i - 1] = g_cache[i];
@@ -418,6 +427,12 @@ int32_t bi_free(int64_t handle_) {
     slot->bytes = 0;
     if (alloc_cache_on() && cache_park(address, bytes) == 0) {
         return 0;
+    }
+    // Async free on the shim stream: the driver reclaims the block once the stream passes this
+    // point, and the host never blocks on a device sync here.
+    bi_stream st = stream();
+    if (st != 0) {
+        return (int32_t) cudaFreeAsync((void *) (intptr_t) address, st);
     }
     return (int32_t) cudaFree((void *) (intptr_t) address);
 }
