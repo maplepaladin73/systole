@@ -1745,6 +1745,31 @@ pub fn forward_looped_res4(
         // Capture begins after the token upload: the upload's host source is the one thing a
         // replay could not re-read. Everything from pass 0 to the coda is recorded, not run.
         if capturing {
+            // s37: the rotation table is the one host-computed input the region would otherwise
+            // re-read from pageable memory, which stream capture refuses. The capture step uploads
+            // it here, in the prologue, and the replay re-uploads it per step
+            // (`forward_looped_res4_replay`), so the recorded region never carries a host copy --
+            // with rope_set at pos, the layer's own conditional upload is a no-op inside the region.
+            if !r0.rope_set || r0.rope_pos != pos0 {
+                rope_upload(mut r0, pos0)?
+                r0.rope_pos = pos0
+                r0.rope_set = true
+            }
+            if !r1.rope_set || r1.rope_pos != pos1 {
+                rope_upload(mut r1, pos1)?
+                r1.rope_pos = pos1
+                r1.rope_set = true
+            }
+            if !r2.rope_set || r2.rope_pos != pos2 {
+                rope_upload(mut r2, pos2)?
+                r2.rope_pos = pos2
+                r2.rope_set = true
+            }
+            if !r3.rope_set || r3.rope_pos != pos3 {
+                rope_upload(mut r3, pos3)?
+                r3.rope_pos = pos3
+                r3.rope_set = true
+            }
             cuda.Gpu.graph_begin()?
         }
         // pass 0: to the coda when the loop is on, the whole model when BLOOD_LOOP=off
@@ -1977,6 +2002,30 @@ pub fn forward_looped_res4_replay(
         cuda.Gpu.res_norm(r3.resid, r3.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64, EMBED,
             RMS_EPS)?
 
+        // s37: the replay's prologue refreshes the rotation table for this step's positions (the
+        // captured region cannot carry the pageable host copy); with the position unchanged since
+        // the capture this is a no-op, exactly as the 8.56 fixture runs it, and with the position
+        // advanced it is the same upload the eager step's layer would have done.
+        if !r0.rope_set || r0.rope_pos != pos0 {
+            rope_upload(mut r0, pos0)?
+            r0.rope_pos = pos0
+            r0.rope_set = true
+        }
+        if !r1.rope_set || r1.rope_pos != pos1 {
+            rope_upload(mut r1, pos1)?
+            r1.rope_pos = pos1
+            r1.rope_set = true
+        }
+        if !r2.rope_set || r2.rope_pos != pos2 {
+            rope_upload(mut r2, pos2)?
+            r2.rope_pos = pos2
+            r2.rope_set = true
+        }
+        if !r3.rope_set || r3.rope_pos != pos3 {
+            rope_upload(mut r3, pos3)?
+            r3.rope_pos = pos3
+            r3.rope_set = true
+        }
         // the one dynamic write a replay step makes, then the recorded region as one launch
         cuda.Gpu.kv_pos_put(tab, pos0 + 1u64, pos1 + 1u64, pos2 + 1u64, pos3 + 1u64)?
         cuda.Gpu.graph_replay(graph)?

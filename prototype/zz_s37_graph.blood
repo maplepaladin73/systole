@@ -1,0 +1,410 @@
+/// Gate zz_s37_graph for branch vibe/step-graph (workplan 2026-12-30 item 1.1, PR #84): the
+/// fixed-shape decode step captured into a CUDA graph behind BLOOD_STEP_GRAPH=1 (default OFF)
+/// in `batch_step_duty` / `batch_step_duty8`, plus BLOOD_STEP_TIMING=1's per-step host line. The
+/// capture/replay plumbing itself is 8.54-8.56's (shim `bi_graph_begin/end/replay/release`, the
+/// `_pos` kernel forms and the 32-byte position table); this branch wires it and proves it.
+///
+///   BLOOD_STEP_GRAPH=on/1/true/yes   capture the step once the lanes sit in a stable regime and
+///                                    replay per step, gated per step on the attend-launch
+///                                    signature so flag ON is token-identical to eager.
+///   BLOOD_STEP_TIMING=on/1/true/yes  print `STEP_TIMING step=... half=... mode=... ms=...` per
+///                                    decode step (mode 0 eager, 1 capture, 2 replay).
+///
+/// With both unset the step is the stock `forward_looped_res4(..., step_eager(), ...)` call and
+/// the pace's graph fields stay untouched, so the default path is byte-identical to origin/main
+/// db2215b (g2 asserts exactly that).
+///
+/// Arms:
+///   arm 1 (CPU): the two flags parse like the other knobs, and the pure step-mode truth table.
+///   g1 (GPU): N=32 decode steps, eager vs captured-graph, on twin lanes from identical
+///             post-prefill state -- logits bit-identical every step, tokens identical, per-step
+///             ms printed for both arms.
+///   g2 (GPU): the wiring through `batch_step_duty` -- flag off: no graph is ever made (the pace
+///             stays eager, byte-identical to main); flag on: the graph is captured once the
+///             lanes are stable and replayed per step; two identical in-process schedule runs
+///             agree token-for-token (replay is deterministic), and the token stream prints for
+///             cross-run diff against the flag-off run.
+///
+/// GPU window commands (never run while the GPU is busy; see the report's window section):
+///   cd prototype && BLOOD_PACK=$HOME/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
+///     blood test zz_s37_graph.blood --release --show-output -k "s37"            # flag off (default)
+///   ... BLOOD_STEP_GRAPH=1 BLOOD_STEP_TIMING=1 blood test zz_s37_graph.blood \
+///     --release --show-output -k "s37 g"                                      # flag on
+///   The GRAPH_TOKEN lines of the two runs must diff clean.
+namespace glimmer
+
+/// The prompt length: past KV_SPAN_DEEP (12288), so the decode steps run in the deep regime
+/// where the attend-launch signature is constant and the graph replays.
+priv const S37_PLEN: u64 = 12352u64
+/// Decode steps per arm.
+priv const S37_WANT: u64 = 32u64
+/// Cache cap: prompt + want + one chunk of headroom, as the serving gates size it.
+priv const S37_CAP: u64 = S37_PLEN + S37_WANT + CHUNK64
+
+/// One driven arm of decode steps: the tokens fed, the per-step host ms, the graph handle that
+/// came out (-1 when the arm ran eager), and lanes 0/1's logits concatenated per step.
+priv struct StepRun {
+    pub toks: Vec<u32>,
+    pub ms: Vec<f32>,
+    pub graph: cuda.Graph,
+    pub l0: Vec<f32>,
+    pub l1: Vec<f32>,
+}
+
+/// Prefills one lane of a four-lane cache pair with chunk-64 calls, reading the same chunk-shape
+/// flags `batch_step_duty` reads, and returns the final position's logits row (the head runs on
+/// the final chunk only) -- the row the first decode step's greedy pick reads.
+priv fn prefill_lane(
+    mut kv0: KvCache,
+    mut kv1: KvCache,
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    w: RunW,
+    lctx: LoopDev,
+    norms: cuda.Buffer,
+    onorm: cuda.Buffer,
+    gates: cuda.Buffer,
+    pr: [u32],
+    lane: u64,
+) -> Vec<f32>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    let plen = pr.len()
+    let row: Vec<f32> = blood_inference.zeros(VOCAB_ROWS)
+    let pos = 0u64
+    while pos < plen {
+        let left = plen - pos
+        let width = if left > CHUNK64 { CHUNK64 } else { left }
+        let toks: Vec<u32> = Vec.with_capacity(width)
+        for j in 0..width {
+            toks.push(pr[pos + j])
+        }
+        let r64 = lctx.r64.clone()
+        let phases: Vec<f32> = Vec.with_capacity(0u64)
+        let tc = phase_time_off()
+        let final_chunk = pos + width == plen
+        let got = forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, toks.view_of(), pos,
+            w, lctx, norms, onorm, gates, false, false, mut phases, mut tc, lane, false,
+            final_chunk, prefill_fuse_on(), embd_batch_on(), embd_gpu_on(), rope_async_on())?
+        if final_chunk {
+            for j in 0..VOCAB_ROWS {
+                row[j] = got[(width - 1u64) * VOCAB_ROWS + j]
+            }
+        }
+        pos = pos + width
+    }
+    row
+}
+
+/// Drives `steps` greedy decode steps over four lanes that all carry the same token at the same
+/// position (twin lanes). `graph_mode` 0 runs every step eager; 1 captures the first step into
+/// `tab`'s graph and replays the rest. The step's own logits download is synchronous, so the
+/// per-step ms is the step's wall.
+priv fn drive_steps(
+    mut r0: Res,
+    mut r1: Res,
+    mut r2: Res,
+    mut r3: Res,
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    kv0: KvCache,
+    kv1: KvCache,
+    w: RunW,
+    lctx: LoopDev,
+    start_tok: u32,
+    at0: u64,
+    steps: u64,
+    graph_mode: u64,
+    tab: cuda.Buffer,
+) -> StepRun
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    let toks: Vec<u32> = Vec.with_capacity(steps)
+    let ms: Vec<f32> = Vec.with_capacity(steps)
+    let l0: Vec<f32> = Vec.with_capacity(steps * VOCAB_ROWS)
+    let l1: Vec<f32> = Vec.with_capacity(steps * VOCAB_ROWS)
+    let sink: Vec<f32> = Vec.with_capacity(0u64)
+    let tail: Vec<f32> = Vec.with_capacity(0u64)
+    let graph = cuda.Graph { handle: -1i64 }
+    let tok = start_tok
+    for t in 0..steps {
+        let at = at0 + t
+        let ta: [u32; 1] = [tok]
+        let tb: [u32; 1] = [tok]
+        let tc: [u32; 1] = [tok]
+        let td: [u32; 1] = [tok]
+        let t0 = std.sys.Clock.now()
+        let out = if graph_mode == 1u64 && t == 0u64 {
+            let o = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, ta, tb, tc, td,
+                at, at, at, at, kv0, kv1, w, lctx, false, step_capture(tab), mut sink, mut tail)?
+            graph = o.graph
+            o
+        } else if graph_mode == 1u64 {
+            forward_looped_res4_replay(mut r0, mut r1, mut r2, mut r3, dev, p, g, ta, tb, tc, td,
+                at, at, at, at, tab, graph)?
+        } else {
+            forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, ta, tb, tc, td,
+                at, at, at, at, kv0, kv1, w, lctx, false, step_eager(), mut sink, mut tail)?
+        }
+        ms.push((std.sys.Clock.now() - t0).to_f32() / 1.0e6f32)
+        toks.push(tok)
+        for j in 0..VOCAB_ROWS {
+            l0.push(out.l0[j])
+            l1.push(out.l1[j])
+        }
+        tok = argmax(out.l0.view_of()).to_u32()
+    }
+    StepRun { toks: toks, ms: ms, graph: graph, l0: l0, l1: l1 }
+}
+
+/// The deterministic prompt: varied enough that the argmax walk is not degenerate.
+priv fn s37_prompt() -> [u32; 12352] {
+    let pr: [u32; 12352] = [0u32; 12352]
+    for i in 0..S37_PLEN {
+        pr[i] = ((i * 31u64 + 7u64) % 32000u64).to_u32()
+    }
+    pr
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 1: the flags and the pure mode table (CPU)
+// ------------------------------------------------------------------------------------------------
+
+test "s37 arm 1 (CPU): BLOOD_STEP_GRAPH / BLOOD_STEP_TIMING parse like the other knobs, and the step-mode truth table holds" {
+    provide { std.sys.Host } {
+        assert step_graph_on() == env_on(std.sys.Env.var("BLOOD_STEP_GRAPH"))
+        assert step_timing_on() == env_on(std.sys.Env.var("BLOOD_STEP_TIMING"))
+    }
+    // the mode table: capture only with the flag on, on the device loop, with no live graph, in a
+    // stable regime; replay only with a live graph whose captured signature still matches; eager
+    // everywhere else -- which is every cell of the flag-off row.
+    assert step_graph_mode(false, true, false, false, false, true) == 0u64
+    assert step_graph_mode(false, false, true, true, true, true) == 0u64
+    assert step_graph_mode(true, false, false, false, false, true) == 0u64
+    assert step_graph_mode(true, true, false, false, false, false) == 0u64
+    assert step_graph_mode(true, true, true, true, false, true) == 0u64
+    assert step_graph_mode(true, true, true, false, true, true) == 0u64
+    assert step_graph_mode(true, true, false, false, false, true) == 1u64
+    assert step_graph_mode(true, true, true, true, true, true) == 2u64
+    assert step_graph_mode(true, true, true, true, true, false) == 2u64
+}
+
+// ------------------------------------------------------------------------------------------------
+// g1: N=32 eager vs captured-graph on twin lanes from identical post-prefill state (GPU)
+// ------------------------------------------------------------------------------------------------
+
+test "s37 g1 (GPU): 32 decode steps eager vs captured-graph on twin lanes from identical post-prefill state -- logits bit-identical, tokens identical, per-step ms printed" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+
+        let pr = s37_prompt()
+        std.sys.Stdio.write_out("  s37 g1 env: BLOOD_STEP_GRAPH=${step_graph_on()} plen=${S37_PLEN} want=${S37_WANT} cap=${S37_CAP}\n") catch { _ => () }
+
+        // Two twin cache pairs, lanes 0 and 1 prefilled identically in both (the step's four
+        // lanes are then two identical twins plus two lanes left on fresh cells).
+        let (kv0a, kv1a) = kv_new_four_lane_fp4(S37_CAP, false) catch { failure => { p.close()?; fail failure } }
+        let (kv0b, kv1b) = kv_new_four_lane_fp4(S37_CAP, false) catch { failure => { p.close()?; fail failure } }
+        let last_a = prefill_lane(mut kv0a, mut kv1a, dev, p, g, w, lctx, r0.norms, r0.onorm,
+            r0.gates, pr, 0u64) catch { failure => { p.close()?; fail failure } }
+        let _la1 = prefill_lane(mut kv0a, mut kv1a, dev, p, g, w, lctx, r0.norms, r0.onorm,
+            r0.gates, pr, 1u64) catch { failure => { p.close()?; fail failure } }
+        let last_b = prefill_lane(mut kv0b, mut kv1b, dev, p, g, w, lctx, r0.norms, r0.onorm,
+            r0.gates, pr, 0u64) catch { failure => { p.close()?; fail failure } }
+        let _lb1 = prefill_lane(mut kv0b, mut kv1b, dev, p, g, w, lctx, r0.norms, r0.onorm,
+            r0.gates, pr, 1u64) catch { failure => { p.close()?; fail failure } }
+        // identical post-prefill state: the twins' final rows agree bit-for-bit across the pairs
+        assert blood_inference.max_abs_diff(last_a.view_of(), last_b.view_of()) == 0.0f32
+        let start_tok = argmax(last_a.view_of()).to_u32()
+
+        let tab = cuda.Gpu.alloc(32u64) catch { failure => { p.close()?; fail failure } }
+        // Arm A: every step eager. Arm B: capture the first step, replay the other 31.
+        let run_a = drive_steps(mut r0, mut r1, mut r2, mut r3, dev, p, g, kv0a, kv1a, w, lctx,
+            start_tok, S37_PLEN, S37_WANT, 0u64, tab) catch { failure => { p.close()?; fail failure } }
+        let run_b = drive_steps(mut r0, mut r1, mut r2, mut r3, dev, p, g, kv0b, kv1b, w, lctx,
+            start_tok, S37_PLEN, S37_WANT, 1u64, tab) catch { failure => { p.close()?; fail failure } }
+
+        assert run_a.graph.handle == -1i64
+        assert run_b.graph.handle >= 0i64
+        assert run_a.toks.len() == S37_WANT
+        assert run_b.toks.len() == S37_WANT
+        // The load-bearing asserts: replay is bit-identical to eager on every step and both
+        // lanes, the twins agree, and the emitted token stream is identical.
+        assert blood_inference.max_abs_diff(run_a.l0.view_of(), run_b.l0.view_of()) == 0.0f32
+        assert blood_inference.max_abs_diff(run_a.l1.view_of(), run_b.l1.view_of()) == 0.0f32
+        assert blood_inference.max_abs_diff(run_a.l0.view_of(), run_a.l1.view_of()) == 0.0f32
+        assert blood_inference.max_abs_diff(run_b.l0.view_of(), run_b.l1.view_of()) == 0.0f32
+        for j in 0..S37_WANT {
+            assert run_a.toks[j] == run_b.toks[j]
+        }
+
+        let tot_a = 0.0f32
+        let tot_b = 0.0f32
+        for t in 0..S37_WANT {
+            tot_a = tot_a + run_a.ms[t]
+            tot_b = tot_b + run_b.ms[t]
+            std.sys.Stdio.write_out("GRAPH_STEP t=${t} eager_ms=${run_a.ms[t]} graph_ms=${run_b.ms[t]}\n") catch { _ => () }
+        }
+        std.sys.Stdio.write_out("GRAPH_STEP_PARITY steps=${S37_WANT} eager_avg_ms=${tot_a / S37_WANT.to_f32()} graph_avg_ms=${tot_b / S37_WANT.to_f32()} speedup=${tot_a / tot_b} tokens_equal=true\n") catch { _ => () }
+        for j in 0..S37_WANT {
+            std.sys.Stdio.write_out("GRAPH_TOKEN tok=${run_b.toks[j]}\n") catch { _ => () }
+        }
+
+        cuda.Gpu.graph_release(run_b.graph) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.release(tab) catch { failure => { p.close()?; fail failure } }
+        kv_free(kv0a)
+        kv_free(kv1a)
+        kv_free(kv0b)
+        kv_free(kv1b)
+        res_free(r0)
+        res_free(r1)
+        res_free(r2)
+        res_free(r3)
+        p.close()?
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// g2: the wiring through batch_step_duty (GPU)
+// ------------------------------------------------------------------------------------------------
+
+test "s37 g2 (GPU): the BLOOD_STEP_GRAPH wiring in batch_step_duty -- flag off makes no graph (byte-identical to main), flag on captures once stable and replays; two identical runs agree token-for-token" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        let pr = s37_prompt()
+        let flag = step_graph_on()
+        std.sys.Stdio.write_out("  s37 g2 env: BLOOD_STEP_GRAPH=${flag} BLOOD_STEP_TIMING=${step_timing_on()} plen=${S37_PLEN} want=${S37_WANT} cap=${S37_CAP}\n") catch { _ => () }
+
+        // Two identical one-lane schedule runs through the real wiring. Under either flag the
+        // two must agree token-for-token: flag off is the stock eager path twice, flag on is
+        // capture+replay twice, and replay must be deterministic.
+        let (kv0a, kv1a) = kv_new_four_lane_fp4(S37_CAP, false) catch { failure => { p.close()?; fail failure } }
+        let (kv0b, kv1b) = kv_new_four_lane_fp4(S37_CAP, false) catch { failure => { p.close()?; fail failure } }
+        let slots_a: Vec<Slot> = Vec.with_capacity(4u64)
+        slots_a.push(slot_open(pr, S37_WANT, 0.0f32, 1u64))
+        slots_a.push(slot_empty())
+        slots_a.push(slot_empty())
+        slots_a.push(slot_empty())
+        let slots_b: Vec<Slot> = Vec.with_capacity(4u64)
+        slots_b.push(slot_open(pr, S37_WANT, 0.0f32, 1u64))
+        slots_b.push(slot_empty())
+        slots_b.push(slot_empty())
+        slots_b.push(slot_empty())
+        let pace_a = pace_new()
+        let pace_b = pace_new()
+        let iters_a = 0u64
+        let iters_b = 0u64
+        while !all_done(slots_a.view_of()) && iters_a < 4000u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move slots_a, false) catch { failure => { p.close()?; fail failure } }
+            slots_a = stepped.slots
+            pace_a = stepped.pace
+            iters_a = iters_a + 1u64
+        }
+        while !all_done(slots_b.view_of()) && iters_b < 4000u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut kv1b, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move slots_b, false) catch { failure => { p.close()?; fail failure } }
+            slots_b = stepped.slots
+            pace_b = stepped.pace
+            iters_b = iters_b + 1u64
+        }
+        assert all_done(slots_a.view_of())
+        assert all_done(slots_b.view_of())
+        assert slots_a[0u64].out.len() == S37_WANT
+        assert slots_b[0u64].out.len() == S37_WANT
+        for j in 0..S37_WANT {
+            assert slots_a[0u64].out[j] == slots_b[0u64].out[j]
+        }
+
+        // The wiring asserts: flag off -> the pace never made a graph (byte-identical to main);
+        // flag on -> the graph was captured once the lane was stable and replayed per step.
+        if flag {
+            assert pace_a.gcap[0u64]
+            assert pace_a.ghandle[0u64] >= 0i64
+            assert pace_a.greplay[0u64] > 0u64
+            assert pace_b.gcap[0u64]
+            assert pace_b.ghandle[0u64] >= 0i64
+            assert pace_b.greplay[0u64] > 0u64
+        } else {
+            assert !pace_a.gcap[0u64]
+            assert pace_a.ghandle[0u64] == -1i64
+            assert pace_a.greplay[0u64] == 0u64
+            assert !pace_b.gcap[0u64]
+            assert pace_b.ghandle[0u64] == -1i64
+            assert pace_b.greplay[0u64] == 0u64
+        }
+        std.sys.Stdio.write_out("  s37 g2 schedule: iters_a=${iters_a} iters_b=${iters_b} gcap=${pace_a.gcap[0u64]} handle=${pace_a.ghandle[0u64]} replays=${pace_a.greplay[0u64]}\n") catch { _ => () }
+        // The token stream, for cross-run diff against the flag-off run of this same test.
+        for j in 0..S37_WANT {
+            std.sys.Stdio.write_out("GRAPH_WIRING tok=${slots_a[0u64].out[j]}\n") catch { _ => () }
+        }
+
+        kv_free(kv0a)
+        kv_free(kv1a)
+        kv_free(kv0b)
+        kv_free(kv1b)
+        res_free(r0)
+        res_free(r1)
+        res_free(r2)
+        res_free(r3)
+        res_free(r4)
+        res_free(r5)
+        res_free(r6)
+        res_free(r7)
+        p.close()?
+    }
+}

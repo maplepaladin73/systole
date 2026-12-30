@@ -172,6 +172,17 @@ pub struct Pace {
     /// Per-lane BLOOD_PREFILL_TIMING accumulators, one per lane. Sized for the serve8 batch
     /// (LANES8); the four-lane loops index 0..4 of the same array, so the 4-lane path is unchanged.
     pub timing: [PhaseTime; 8],
+    /// s37 (workplan 1.1) BLOOD_STEP_GRAPH state, one entry per step half (the four-lane schedule
+    /// uses half 0; serve8's four-lane fallback uses 0 and 1): the 32-byte position table the
+    /// captured graph's `_pos` kernels read, the captured graph's shim handle (-1 = none), the
+    /// attend signature the graph was captured under, whether a capture exists, and how many
+    /// steps this half has replayed. All default to the eager step -- table handle 0, graph
+    /// handle -1, empty signature, no capture -- so with the flag off nothing here is touched.
+    pub gtab: [cuda.Buffer; 2],
+    pub ghandle: [i64; 2],
+    pub gsig: [Vec<u64>; 2],
+    pub gcap: [bool; 2],
+    pub greplay: [u64; 2],
 }
 
 /// A fresh schedule: step 0, no chunk yet, every lane due at once.
@@ -188,6 +199,12 @@ pub fn pace_new() -> Pace {
         spec_toks: 0u64,
         timing: [phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off(),
             phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off()],
+        gtab: [cuda.Buffer { handle: 0u64, bytes: 0u64 },
+            cuda.Buffer { handle: 0u64, bytes: 0u64 }],
+        ghandle: [-1i64, -1i64],
+        gsig: [Vec.with_capacity(0u64), Vec.with_capacity(0u64)],
+        gcap: [false, false],
+        greplay: [0u64, 0u64],
     }
 }
 
@@ -213,6 +230,146 @@ pub fn pace_open(move pace: Pace, duty: u64) -> Pace {
     let target = if pace.step + 1u64 > duty { pace.step + 1u64 - duty } else { 0u64 }
     pace.last_chunk = target
     pace
+}
+
+/// s37: the attend-launch signature of one four-lane step half over both KV streams at spans
+/// npos0..npos3 -- exactly what a captured graph for this half would freeze as launch arguments.
+/// `fill` is the card's wave count the launch sites read (`kv_wave_groups`, 170 when the shim has
+/// none). Pure.
+priv fn step_half_sig(kv0: KvCache, kv1: KvCache,
+    npos0: u64, npos1: u64, npos2: u64, npos3: u64, fill: u64) -> Vec<u64> {
+    let acc: Vec<u64> = Vec.with_capacity(0u64)
+    acc = kv_step_sig(kv0, 0u64, npos0, npos1, npos2, npos3, fill, move acc)
+    acc.push(0x5f37u64)
+    acc = kv_step_sig(kv1, 0u64, npos0, npos1, npos2, npos3, fill, move acc)
+    acc
+}
+
+/// s37: whether both KV streams' four lanes sit in a regime where the step's attend signature
+/// cannot move again while they advance (parked lanes are frozen and count as stable). Pure.
+priv fn step_half_stable(kv0: KvCache, kv1: KvCache,
+    npos0: u64, npos1: u64, npos2: u64, npos3: u64,
+    park0: bool, park1: bool, park2: bool, park3: bool) -> bool {
+    kv_step_stable(kv0, 0u64, npos0, npos1, npos2, npos3, park0, park1, park2, park3)
+        && kv_step_stable(kv1, 0u64, npos0, npos1, npos2, npos3, park0, park1, park2, park3)
+}
+
+/// s37: two signatures equal, length and elementwise.
+priv fn sig_eq(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// s37: the step-mode decision for one half, pure so the CPU gate asserts the whole truth
+/// table: 1 capture now (flag on, device loop, no live graph, deep), 2 replay (graph live and
+/// the current signature is exactly the captured one), 0 eager otherwise -- flag off, the host
+/// loop, a dead handle, a moved signature, or a shallow step all land on eager.
+pub fn step_graph_mode(flag_on: bool, card: bool, gcap: bool, live: bool, same_sig: bool,
+    deep: bool) -> u64 {
+    if !flag_on || !card {
+        return 0u64
+    }
+    if gcap && live && same_sig {
+        return 2u64
+    }
+    if !gcap && deep {
+        return 1u64
+    }
+    0u64
+}
+
+/// s37 (workplan 1.1): one four-lane step half under BLOOD_STEP_GRAPH. With the flag off this is
+/// the stock `forward_looped_res4(..., step_eager(), ...)` call, byte-identical to main. With it
+/// on, half `half` of `pace`'s graph state captures the fixed-shape step once the lanes are deep
+/// and replays it per step; a step whose attend signature is not the captured one runs eager,
+/// so flag ON is token-identical to eager at any position. `mode` comes back 0 eager, 1 capture,
+/// 2 replay (for the BLOOD_STEP_TIMING line).
+priv fn step_half_graph(
+    mut r0: Res,
+    mut r1: Res,
+    mut r2: Res,
+    mut r3: Res,
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    t0: [u32],
+    t1: [u32],
+    t2: [u32],
+    t3: [u32],
+    at0: u64,
+    at1: u64,
+    at2: u64,
+    at3: u64,
+    park0: bool,
+    park1: bool,
+    park2: bool,
+    park3: bool,
+    kv0: KvCache,
+    kv1: KvCache,
+    w: RunW,
+    lctx: LoopDev,
+    mut pace: Pace,
+    half: u64,
+    graph_on: bool,
+    mut core: Vec<f32>,
+    mut phases: Vec<f32>,
+    mut mode: u64,
+) -> Logits4
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    if !graph_on {
+        let out = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+            at0, at1, at2, at3, kv0, kv1, w, lctx, false, step_eager(), mut core, mut phases)?
+        return out
+    }
+    if pace.gtab[half].handle == 0u64 {
+        pace.gtab[half] = cuda.Gpu.alloc(32u64)?
+    }
+    let wave = cuda.Gpu.kv_wave_groups()?
+    let fill = if wave > 0i64 { wave.to_u64() } else { 170u64 }
+    let sig = step_half_sig(kv0, kv1, at0 + 1u64, at1 + 1u64, at2 + 1u64, at3 + 1u64, fill)
+    let deep = step_half_stable(kv0, kv1, at0 + 1u64, at1 + 1u64, at2 + 1u64, at3 + 1u64,
+        park0, park1, park2, park3)
+    let live = pace.ghandle[half] >= 0i64
+    let same = pace.gcap[half] && sig_eq(pace.gsig[half].view_of(), sig.view_of())
+    let m = step_graph_mode(true, true, pace.gcap[half], live, same, deep)
+    if m == 1u64 {
+        // The capture: the region recorded and run once; the handle and the signature ride the
+        // pace so the next steps replay only while the signature holds. If the driver refuses or
+        // invalidates the capture, the step runs eager instead -- every kernel in the region is
+        // an idempotent write of fixed buffers, so re-running it is safe -- and gcap stays false so
+        // a later stable step can try again.
+        let captured = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2,
+            t3, at0, at1, at2, at3, kv0, kv1, w, lctx, false, step_capture(pace.gtab[half]),
+            mut core, mut phases) catch { _failure => {
+            forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+                at0, at1, at2, at3, kv0, kv1, w, lctx, false, step_eager(), mut core, mut phases)?
+        } }
+        if captured.graph.handle >= 0i64 {
+            pace.ghandle[half] = captured.graph.handle
+            pace.gsig[half] = sig
+            pace.gcap[half] = true
+            mode = 1u64
+        }
+        return captured
+    }
+    if m == 2u64 {
+        pace.greplay[half] = pace.greplay[half] + 1u64
+        mode = 2u64
+        let o = forward_looped_res4_replay(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2,
+            t3, at0, at1, at2, at3, pace.gtab[half], cuda.Graph { handle: pace.ghandle[half] })?
+        return o
+    }
+    let out = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+        at0, at1, at2, at3, kv0, kv1, w, lctx, false, step_eager(), mut core, mut phases)?
+    out
 }
 
 /// One iteration's result: the four slots, and whether this iteration spent a prefill chunk.
@@ -538,6 +695,11 @@ pub fn batch_step_duty(
     // exists so the gate can report it).
     let embd_gpu = embd_gpu_on()
     let rope_async = rope_async_on()
+    // s37 (workplan 1.1): the step-graph flag (BLOOD_STEP_GRAPH, capture only on the device loop)
+    // and the per-step timing flag (BLOOD_STEP_TIMING), both default off; read once an iteration
+    // like the others.
+    let graph_on = step_graph_on() && lctx.card
+    let stiming = step_timing_on()
     // s34: the spec tuning flags, read once an iteration like the others -- the verify width
     // (BLOOD_SPEC_W, default the stock eight positions), whether the verify feeds the draft itself
     // (BLOOD_SPEC_FEED, default off = the stock greedy-token pads) and whether a verify ignores the
@@ -919,15 +1081,28 @@ pub fn batch_step_duty(
         // `step` bucket (one step serves all four lanes, so each live lane carries the same number).
         let ts = phase_time_scratch(timing_on)
         let mark = phase_begin(mut ts)?
-        let out = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0.view_of(),
-            t1.view_of(), t2.view_of(), t3.view_of(), a0.at, a1.at, a2.at, a3.at, kv0, kv1, w, lctx,
-            false, step_eager(), mut core, mut phases)?
+        // s37 (workplan 1.1): BLOOD_STEP_GRAPH=1 captures this fixed-shape step into a CUDA graph
+        // once all four lanes sit in the deep regime (the attend-launch signature is constant
+        // from there on) and replays it per step; a step whose signature is not the captured one
+        // runs eager, so flag ON stays token-identical to eager at any position. Flag OFF (the
+        // default) is the stock eager call inside `step_half_graph`, byte-identical to main.
+        // BLOOD_STEP_TIMING=1 prints the step's host wall and its mode.
+        let st0 = if stiming { std.sys.Clock.now() } else { 0u64 }
+        let mode = 0u64
+        let out = step_half_graph(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0.view_of(),
+            t1.view_of(), t2.view_of(), t3.view_of(), a0.at, a1.at, a2.at, a3.at, a0.park, a1.park,
+            a2.park, a3.park, kv0, kv1, w, lctx, mut pace, 0u64, graph_on, mut core, mut phases,
+            mut mode)?
         phase_end(mut ts, .Step, mark)?
         for i in 0..4u64 {
             if slots[i].state is .Prefill || slots[i].state is .Decode {
                 pace.timing[i].step_ns = pace.timing[i].step_ns + ts.step_ns
                 pace.timing[i].step_n = pace.timing[i].step_n + ts.step_n
             }
+        }
+        if stiming {
+            let ms = (std.sys.Clock.now() - st0).to_f32() / 1.0e6f32
+            std.sys.Stdio.write_out("STEP_TIMING step=${now} half=0 mode=${mode} ms=${ms}\n")?
         }
 
         lane_apply(mut slots, 0u64, a0, move out.l0)
@@ -1095,6 +1270,10 @@ pub fn batch_step_duty8(
     let embd_batch = embd_batch_on()
     let embd_gpu = embd_gpu_on()
     let rope_async = rope_async_on()
+    // s37 (workplan 1.1): the step-graph and per-step timing flags, same defaults as the
+    // four-lane schedule's (graph capture only on the device loop).
+    let graph_on = step_graph_on() && lctx.card
+    let stiming = step_timing_on()
     // s34: the spec tuning flags, same defaults as the four-lane schedule's.
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
@@ -1404,11 +1583,20 @@ pub fn batch_step_duty8(
         // cache itself, byte-identical to main's `forward_looped_res4` at that live count.
         let live = lanes_live(slots.view_of())
         if w8_step_dispatch(serve8_on(), live) {
+            // s37: the eight-lane w8a16 step itself stays eager under BLOOD_STEP_GRAPH -- its KV
+            // forms (`kv_put_dev8` / `kv_attend_dev8`) take the positions as launch arguments and
+            // have no `_pos` variants yet, so there is nothing capture-safe to record there; the
+            // graph covers the four-lane fallback halves below.
+            let st0 = if stiming { std.sys.Clock.now() } else { 0u64 }
             let out = forward_looped_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                 mut r7, dev, p, g, t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
                 t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
                 a0.at, a1.at, a2.at, a3.at, a4.at, a5.at, a6.at, a7.at, kv0, kv1, w, lctx, false,
                 mut core, mut phases, serve8_elem8_on())?
+            if stiming {
+                let ms = (std.sys.Clock.now() - st0).to_f32() / 1.0e6f32
+                std.sys.Stdio.write_out("STEP_TIMING step=${now} half=8 mode=0 ms=${ms}\n")?
+            }
             phase_end(mut ts, .Step, mark)?
             for i in 0..LANES8 {
                 if slots[i].state is .Prefill || slots[i].state is .Decode {
@@ -1431,11 +1619,20 @@ pub fn batch_step_duty8(
             let h0 = half_live(slots.view_of(), 0u64)
             let h1 = half_live(slots.view_of(), 4u64)
             if h0 {
-                // Lanes 0..3 on the cache itself: this call is byte-identical to the shipped one.
-                let half_a = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g,
+                // Lanes 0..3 on the cache itself: with the graph flag off this is byte-identical
+                // to the shipped call (s37); with it on, half 0 of the pace's graph state
+                // captures once the lanes are deep and replays per step.
+                let st0 = if stiming { std.sys.Clock.now() } else { 0u64 }
+                let mode = 0u64
+                let half_a = step_half_graph(mut r0, mut r1, mut r2, mut r3, dev, p, g,
                     t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
-                    a0.at, a1.at, a2.at, a3.at, kv0, kv1, w, lctx, false, step_eager(), mut core,
-                    mut phases)?
+                    a0.at, a1.at, a2.at, a3.at, a0.park, a1.park, a2.park, a3.park,
+                    kv0, kv1, w, lctx, mut pace, 0u64, graph_on,
+                    mut core, mut phases, mut mode)?
+                if stiming {
+                    let ms = (std.sys.Clock.now() - st0).to_f32() / 1.0e6f32
+                    std.sys.Stdio.write_out("STEP_TIMING step=${now} half=0 mode=${mode} ms=${ms}\n")?
+                }
                 lane_apply(mut slots, 0u64, a0, move half_a.l0)
                 lane_apply(mut slots, 1u64, a1, move half_a.l1)
                 lane_apply(mut slots, 2u64, a2, move half_a.l2)
@@ -1443,13 +1640,21 @@ pub fn batch_step_duty8(
             }
             if h1 {
                 // Lanes 4..7 through the four-lane view of the same cache, so the stock call's
-                // lane-0..3 accesses land on rows 4..7 with those lanes' own scratch.
+                // lane-0..3 accesses land on rows 4..7 with those lanes' own scratch. s37: half 1
+                // of the pace's graph state, same capture/replay rule as half 0.
                 let v0 = kv_view4(kv0, 4u64, 5u64, 6u64, 7u64)?
                 let v1 = kv_view4(kv1, 4u64, 5u64, 6u64, 7u64)?
-                let half_b = forward_looped_res4(mut r4, mut r5, mut r6, mut r7, dev, p, g,
+                let st0 = if stiming { std.sys.Clock.now() } else { 0u64 }
+                let mode = 0u64
+                let half_b = step_half_graph(mut r4, mut r5, mut r6, mut r7, dev, p, g,
                     t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
-                    a4.at, a5.at, a6.at, a7.at, v0, v1, w, lctx, false, step_eager(), mut core,
-                    mut phases)?
+                    a4.at, a5.at, a6.at, a7.at, a4.park, a5.park, a6.park, a7.park,
+                    v0, v1, w, lctx, mut pace, 1u64, graph_on,
+                    mut core, mut phases, mut mode)?
+                if stiming {
+                    let ms = (std.sys.Clock.now() - st0).to_f32() / 1.0e6f32
+                    std.sys.Stdio.write_out("STEP_TIMING step=${now} half=1 mode=${mode} ms=${ms}\n")?
+                }
                 lane_apply(mut slots, 4u64, a4, move half_b.l0)
                 lane_apply(mut slots, 5u64, a5, move half_b.l1)
                 lane_apply(mut slots, 6u64, a6, move half_b.l2)

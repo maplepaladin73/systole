@@ -828,6 +828,85 @@ fn kv_span_groups_h32(allocated: u64, span: u64) -> u64 {
     if span > KV_SPAN_DEEP && g > KV_H32_DEEP_GROUPS { KV_H32_DEEP_GROUPS } else { g }
 }
 
+/// s37 (workplan 1.1): the attend arm `kv_attend_dev4_at` / `kv_attend_dev4_tab` choose for one
+/// layer at spans npos0..npos3, as a small id -- 1 the l4 pair, 2 the m4 tensor-core form, 3 the
+/// i16 serial calls, 4 the i16 l4 fmt-2 pair -- with the four lanes' group counts. A captured
+/// decode-step graph (8.54-8.56) freezes these as launch arguments; only arm 3 also carries the
+/// span itself as a launch argument, so a step whose signature holds arm 3 is never captured or
+/// replayed. Pure: the same arithmetic the launch sites run, factored for the signature check.
+fn kv_attend_arm_sig(l0: KvLayer, l1: KvLayer, l2: KvLayer, l3: KvLayer,
+    npos0: u64, npos1: u64, npos2: u64, npos3: u64, fill: u64) -> (u64, u64, u64, u64, u64) {
+    let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
+    let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
+    let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
+    let s3 = if npos3 < l3.cap { npos3 } else { l3.cap }
+    let g0 = kv_span_groups(l0.groups, s0)
+    let g1 = kv_span_groups(l1.groups, s1)
+    let g2 = kv_span_groups(l2.groups, s2)
+    let g3 = kv_span_groups(l3.groups, s3)
+    let widest = if g0 > g1 { g0 } else { g1 }
+    let widest = if widest > g2 { widest } else { g2 }
+    let widest = if widest > g3 { widest } else { g3 }
+    let arm = if l0.i16 {
+        if widest >= fill { 3u64 } else { 4u64 }
+    } else {
+        if widest >= fill { 2u64 } else { 1u64 }
+    }
+    (arm, g0, g1, g2, g3)
+}
+
+/// s37: appends to `acc` the attend-launch signature of one four-lane step half over `c` (lanes
+/// lane0..lane0+3): per present layer the arm id and the four group counts -- exactly the launch
+/// arguments a decode step at these spans would freeze into a graph. Absent layers (a core-only
+/// cache's) contribute nothing. Pure, so a gate can hold two signatures and compare them.
+pub fn kv_step_sig(c: KvCache, lane0: u64,
+    npos0: u64, npos1: u64, npos2: u64, npos3: u64, fill: u64, move acc: Vec<u64>) -> Vec<u64> {
+    for l in 0..N_LAYER {
+        let l0 = c.lanes[lane0].layers[l]
+        if l0.present {
+            let l1 = c.lanes[lane0 + 1u64].layers[l]
+            let l2 = c.lanes[lane0 + 2u64].layers[l]
+            let l3 = c.lanes[lane0 + 3u64].layers[l]
+            let (arm, g0, g1, g2, g3) =
+                kv_attend_arm_sig(l0, l1, l2, l3, npos0, npos1, npos2, npos3, fill)
+            acc.push(arm)
+            acc.push(g0)
+            acc.push(g1)
+            acc.push(g2)
+            acc.push(g3)
+        }
+    }
+    acc
+}
+
+/// s37: whether every present layer of `c` (lanes lane0..lane0+3) has a group count at these spans
+/// that cannot move again while the lanes advance: `kv_span_groups` is monotone in the span, so
+/// the count at min(npos, cap) equals the count at the cap exactly when the band between them is
+/// constant -- the deep regime past KV_SPAN_DEEP, or a clamp at the cap (a windowed ring at the
+/// ring). That is the regime a decode-step graph is captured in, because from there the step's
+/// attend signature cannot move again. A parked lane's position is frozen, so it counts as stable
+/// at whatever span it sits (if it unparks and advances, the per-step signature check lands the
+/// step on eager). Pure.
+pub fn kv_step_stable(c: KvCache, lane0: u64,
+    npos0: u64, npos1: u64, npos2: u64, npos3: u64,
+    park0: bool, park1: bool, park2: bool, park3: bool) -> bool {
+    let nps: [u64; 4] = [npos0, npos1, npos2, npos3]
+    let parks: [bool; 4] = [park0, park1, park2, park3]
+    for l in 0..N_LAYER {
+        for b in 0..4u64 {
+            let ll = c.lanes[lane0 + b].layers[l]
+            if ll.present && !parks[b] {
+                let npos = nps[b]
+                let s = if npos < ll.cap { npos } else { ll.cap }
+                if kv_span_groups(ll.groups, s) != kv_span_groups(ll.groups, ll.cap) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Whether one attention launch can answer the `n` consecutive positions starting at `pos0`, or
 /// whether the writes and the reads have to stay interleaved a position at a time.
 ///

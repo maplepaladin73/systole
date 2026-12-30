@@ -258,6 +258,24 @@ pub fn serve8_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_SERVE8"))
 }
 
+/// BLOOD_STEP_GRAPH=on/1/true/yes (workplan 2026-12-30 item 1.1, s37): the fixed-shape decode step
+/// is captured into a CUDA graph once the lanes sit in the deep regime (where the attend-launch
+/// signature is constant from there on) and replayed per step through the 8.54-8.56 plumbing. Every
+/// step's signature is checked against the captured one, so a replay runs only when it issues
+/// exactly the launches an eager step would -- flag ON is token-identical to eager at any
+/// position. Default OFF: `batch_step_duty` / `batch_step_duty8` call `forward_looped_res4` with
+/// `step_eager()` exactly as before, so the default path is byte-identical to main.
+pub fn step_graph_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_STEP_GRAPH"))
+}
+
+/// BLOOD_STEP_TIMING=on/1/true/yes (s37): print one host-side line per decode step --
+/// `STEP_TIMING step=... half=... mode=... ms=...` (mode 0 eager, 1 capture, 2 replay) -- so a GPU
+/// window can measure ms/step eager vs graph. Default OFF: one bool check a step, nothing else.
+pub fn step_timing_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_STEP_TIMING"))
+}
+
 /// A decimal u64 out of an environment string, or `.None` when it is not all digits.
 priv fn env_u64_dec(s: str) -> Option<u64> {
     if std.text.len(s) == 0u64 {
