@@ -59,6 +59,13 @@ pub struct PhaseTime {
     pub sync_n: u64,
     /// Interleaved steps skipped under BLOOD_SKIP_IDLE_STEP=on.
     pub skipped_steps: u64,
+    /// Kernel launches the shim's counter reported around this lane's chunks and steps
+    /// (BLOOD_LAUNCH_COUNT=on).
+    pub launch_n: u64,
+    /// This lane's chunk launches only: the sum over its chunks, and the min/max (0 = unset).
+    pub chunk_launch_n: u64,
+    pub chunk_launch_min: u64,
+    pub chunk_launch_max: u64,
 }
 
 /// A timing that is off: every region through it is two bool checks.
@@ -70,6 +77,7 @@ pub fn phase_time_off() -> PhaseTime {
         head_ns: 0u64, head_n: 0u64, step_ns: 0u64, step_n: 0u64,
         alloc_ns: 0u64, alloc_n: 0u64, other_ns: 0u64, other_n: 0u64,
         sync_ns: 0u64, sync_n: 0u64, skipped_steps: 0u64,
+        launch_n: 0u64, chunk_launch_n: 0u64, chunk_launch_min: 0u64, chunk_launch_max: 0u64,
     }
 }
 
@@ -107,6 +115,28 @@ pub fn skip_idle_step_on() -> bool needs { std.sys.Env } {
 /// BLOOD_HEAD_LAST=on: run the LM head only on the chunk that finishes a prompt (default off).
 pub fn head_last_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_HEAD_LAST"))
+}
+
+/// BLOOD_PREFILL_FUSE=on: the chunk-64/wide prefill path runs the fused epilogue kernels
+/// (`res_norm_add64` for each norm+residual-add pair, `res_qkv64` for qk+value-copy) and, on
+/// the a4 path, one shared activation quantize for the ffn gate/up pair. Default off; the
+/// stock path is byte-identical when the flag is unset.
+pub fn prefill_fuse_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_PREFILL_FUSE"))
+}
+
+/// BLOOD_LAUNCH_COUNT=on: read the shim's kernel-launch counter around each chunk (a read
+/// resets it) and print per-chunk counts plus the process total at retirement/exit.
+pub fn launch_count_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_LAUNCH_COUNT"))
+}
+
+/// Launches one fused `layer_res64` call saves under BLOOD_PREFILL_FUSE: the two
+/// norm+residual-add pairs (2 launches) and the qk/value-copy pair (1) fuse into single
+/// kernels; on the a4 path the ffn gate/up pair also shares one quantize (1 more). Pure, so
+/// the CPU gate can assert the per-chunk saving the GPU run should measure.
+pub fn fuse_saves_per_layer(a4: bool) -> u64 {
+    if a4 { 4u64 } else { 3u64 }
 }
 
 /// The width of the chunk `left` prompt positions take: a wide chunk of up to CHUNK_WIDE when more
@@ -180,6 +210,14 @@ pub fn phase_end(mut t: PhaseTime, kind: PhaseKind, mark: u64)
         .Alloc => { t.alloc_ns = t.alloc_ns + d; t.alloc_n = t.alloc_n + 1u64 }
         .Other => { t.other_ns = t.other_ns + d; t.other_n = t.other_n + 1u64 }
     }
+}
+
+/// One BLOOD_LAUNCH_COUNT summary line for a retiring lane: the lane's chunk count, its
+/// chunk launches (sum, min, max, average), the launches measured around its chunks, and the
+/// process total `total` read at retirement. Pure so the CPU gate can assert the format.
+pub fn launch_count_line(lane: u64, t: PhaseTime, total: u64) -> str {
+    let avg = if t.chunks == 0u64 { 0u64 } else { t.chunk_launch_n / t.chunks }
+    "  lane ${lane} launch-count: chunks=${t.chunks} chunk_launches=${t.chunk_launch_n} (min=${t.chunk_launch_min} max=${t.chunk_launch_max} avg=${avg}) measured=${t.launch_n} process_total=${total}\n"
 }
 
 /// One summary line for a retiring lane: every phase's nanoseconds and launch count, the chunk and
