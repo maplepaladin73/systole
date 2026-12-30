@@ -1524,7 +1524,7 @@ fn serve_lanes(port: i32, lanes: u64)
                             kv_page_reset(mut kv0, at)
                             kv_page_reset(mut kv1, at)
                             if reuse >= PREFIX_MIN {
-                                prefix_set_take(pool, mut kv0, mut kv1, at)?
+                                prefix_set_take(mut pool, mut kv0, mut kv1, at)?
                                 slots[at].taken = reuse
                                 slots[at].pos = reuse
                                 std.sys.Stdio.write_out("  lane ${at}: ${reuse} of ${prompt.len()} tokens from the prefix pool\n") catch { _ => () }

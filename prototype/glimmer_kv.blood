@@ -1572,6 +1572,12 @@ pub fn kv_attend_dev64(
     wrapped: bool,
     rows: u64 = 64u64,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    // vibe/kv-paging-fix2: the batch reads positions 0..pos0+rows-1 (row j attends pos0+j+1), so
+    // the blocks through pos0+rows-1 are allocated HERE, before the launch that reads them, and
+    // the layer is re-read after: the growth may have swapped its buffers and physical cap, and
+    // the kernel must always get the CURRENT cap (no-op when the cache is not paged; the chunk
+    // path put has usually already ensured this span).
+    kv_page_ensure(mut c, lane, layer, pos0 + rows - 1u64)?
     let l = kv_layer_at(c, lane, layer)?
     let sc = c.lanes[lane].scratch
     if l.i16 {

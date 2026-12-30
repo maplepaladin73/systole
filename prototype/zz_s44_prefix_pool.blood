@@ -131,7 +131,7 @@ test "prefix pool set: LRU ring, budget and match rules, without the model" {
             let r = prefix_set_match(mut set, q[j].view_of())
             assert r == n
             let hitj = set.hit
-            prefix_set_take(set, mut c0, mut c1, 1u64 + j)?
+            prefix_set_take(mut set, mut c0, mut c1, 1u64 + j)?
             let bad = 0u64
             for l in 0..N_LAYER {
                 let da = c0.lanes[0u64].layers[l]
@@ -276,7 +276,7 @@ test "prefix pool set: N=1 with the default budget is byte-identical to main's s
         let single = prefix_pool_new()?
         let filled = prefix_fill(move single, mut c0, mut c1, 0u64, prompt.view_of(), n)?
         assert prefix_match(filled, prompt.view_of()) == n
-        prefix_take(filled, mut c0, mut c1, 1u64)?
+        prefix_take(mut filled, mut c0, mut c1, 1u64)?
 
         // The ring API with N=1 and the default budget: the flag-off path of this change.
         let set = prefix_set_new(1u64, prefix_pool_env_budget(false), false)?
@@ -286,7 +286,7 @@ test "prefix pool set: N=1 with the default budget is byte-identical to main's s
         assert got == n.to_i64()
         let reuse = prefix_set_match(mut set, prompt.view_of())
         assert reuse == n
-        prefix_set_take(set, mut c0, mut c1, 2u64)?
+        prefix_set_take(mut set, mut c0, mut c1, 2u64)?
 
         // The entry state agrees with the single pool, token for token.
         assert set.entries[0u64].pool.len == filled.len
@@ -486,7 +486,7 @@ test "prefix pool set N=4: four cached prompts, each reuse bit-identical to from
         for k in 0..npr {
             let r = prefix_set_match(mut set, prompts[k].view_of())
             assert r == cut
-            prefix_set_take(set, mut t0, mut t1, 0u64) catch { failure => { p.close()?; fail failure } }
+            prefix_set_take(mut set, mut t0, mut t1, 0u64) catch { failure => { p.close()?; fail failure } }
             let at = cut
             let got_b: Vec<f32> = Vec.with_capacity(0u64)
             while at < plen {
