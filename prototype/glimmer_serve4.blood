@@ -1314,6 +1314,9 @@ pub fn serve4(port: i32)
 
         let l = net.listen(port, true, 8)?
         std.sys.Stdio.write_out("  serving four lanes on 0.0.0.0:${port}\n")?
+        if prefill_timing_on() {
+            std.sys.Stdio.write_out("  prefill timing: BLOOD_PREFILL_TIMING=on -- one summary line per lane at retirement\n") catch { _ => () }
+        }
 
         // The lanes, and the bookkeeping a lane needs beyond its own state: which connection owes it an
         // answer, when it was admitted, and when its prompt finished. `-1` is a lane nobody owns.
@@ -1675,6 +1678,11 @@ pub fn serve4(port: i32)
                                 finish_lane(fds[i], shown, prompt_len, ms, tok_per_s, cut4[i], stopped4[i], chat4[i], maybe_tok)
                             }
                             std.sys.Stdio.write_out("  lane ${i}: ${out_len} tokens, ${ms} ms, ${tok_per_s} tok/s\n") catch { _ => () }
+                            if prefill_timing_on() {
+                                // One summary line per lane at retirement: the phase breakdown the
+                                // lane's chunks and steps accumulated (glimmer_timing.blood).
+                                std.sys.Stdio.write_out(phase_time_line(i, pace.timing[i])) catch { _ => () }
+                            }
                             fds[i] = -1i64
                             started[i] = 0u64
                             decode_at[i] = 0u64
