@@ -510,8 +510,13 @@ pub fn batch_step_duty(
     let head_last = head_last_on()
     let fuse_on = prefill_fuse_on()
     let lcount = launch_count_on()
+    // s29: the host-timing flag (BLOOD_HOST_TIMING=1) and the batched embedding dequant
+    // (BLOOD_EMBD_BATCH=on), both default off; read once an iteration like the others.
+    let ht_on = host_timing_on()
+    let embd_batch = embd_batch_on()
     for i in 0..4u64 {
         pace.timing[i].on = timing_on
+        pace.timing[i].ht_on = ht_on
     }
 
     // The step number this iteration runs under. It only ever goes up, which is what makes the gate below a
@@ -588,6 +593,10 @@ pub fn batch_step_duty(
     }
     let chunk_at = if allowed { pick_at } else { 4u64 }
     let chunked = chunk_at < 4u64
+    // s29: the whole chunk branch's host wall (tokens build, the chunk itself, the logits row
+    // copy) lands in the lane cell's `ht_chunk_ns`, so the per-chunk lines can be summed against
+    // it. One clock read when the flag is on; nothing otherwise.
+    let ht_t0 = if chunked && ht_on { std.sys.Clock.now() } else { 0u64 }
     if chunked {
         if slots[chunk_at].state is .Prefill {
             let start = slots[chunk_at].taken
@@ -607,6 +616,7 @@ pub fn batch_step_duty(
             // The lane's timing cell, copied out of the pace, threaded through the chunk, written back.
             let tc = pace.timing[chunk_at].clone()
             tc.on = timing_on
+            tc.ht_on = ht_on
             tc.chunks = tc.chunks + 1u64
             if run_head {
                 tc.heads = tc.heads + 1u64
@@ -629,7 +639,7 @@ pub fn batch_step_duty(
                 phase_end(mut tc, .Alloc, mark)?
                 let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
-                    chunk_at, true, run_head, fuse_on)?
+                    chunk_at, true, run_head, fuse_on, embd_batch)?
                 let mark = phase_begin(mut tc)?
                 res64_free(rw)
                 phase_end(mut tc, .Alloc, mark)?
@@ -638,7 +648,7 @@ pub fn batch_step_duty(
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
                     lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at,
-                    true, run_head, fuse_on)?
+                    true, run_head, fuse_on, embd_batch)?
             } else {
                 // The eight-position tail chunk: timed whole on a scratch (its internals are the
                 // 8-position path's, not the chunk-64 twins'), folded into the lane's `other` bucket.
@@ -726,6 +736,7 @@ pub fn batch_step_duty(
             phase_end(mut ts, .Other, mark)?
             let tc = pace.timing[chunk_at].clone()
             tc.on = timing_on
+            tc.ht_on = ht_on
             tc.chunks = tc.chunks + 1u64
             tc.heads = tc.heads + 1u64
             tc.other_ns = tc.other_ns + ts.other_ns
@@ -758,6 +769,11 @@ pub fn batch_step_duty(
             slots[chunk_at].pos = slots[chunk_at].pos + take
             pace.spec_runs = pace.spec_runs + 1u64
             pace.spec_toks = pace.spec_toks + take
+        }
+        // s29: close the chunk branch's host wall into the lane cell.
+        if ht_on {
+            pace.timing[chunk_at].ht_chunk_ns = pace.timing[chunk_at].ht_chunk_ns
+                + (std.sys.Clock.now() - ht_t0)
         }
         // The two stamps the next iterations read: this is when the schedule last spent a chunk, and this
         // is where the served lane goes in the queue -- behind every lane served before it, because every
