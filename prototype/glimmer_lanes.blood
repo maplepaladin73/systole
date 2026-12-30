@@ -578,6 +578,9 @@ pub fn batch_step_duty(
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
+    // R2-A3: the runtime prefill chunk width (BLOOD_PREFILL_CHUNK, default CHUNK_WIDE), read once
+    // an iteration like the others; the chunk branch below sizes its chunk with `chunk_w`.
+    let chunk_w = prefill_chunk_wide()
     for i in 0..4u64 {
         pace.timing[i].on = timing_on
         pace.timing[i].ht_on = ht_on
@@ -675,10 +678,11 @@ pub fn batch_step_duty(
             let left = plen - start
             let phases: Vec<f32> = Vec.with_capacity(0u64)
             // P1/P3: a full 64-position chunk when 64 prompt positions remain; more than 64 take a
-            // wide chunk of up to CHUNK_WIDE positions (the a4 GEMM and the generalized H32 grid);
+            // wide chunk of up to chunk_w positions (the a4 GEMM and the generalized H32 grid);
             // a shorter tail takes the 8-position path, then the step. The width rule is the pure
-            // `chunk_width`, which the CPU gate asserts.
-            let width = chunk_width(left)
+            // `chunk_width`, which the CPU gate asserts. chunk_w is BLOOD_PREFILL_CHUNK, default
+            // CHUNK_WIDE (2048), read once an iteration above.
+            let width = chunk_width(left, chunk_w)
             // BLOOD_HEAD_LAST: the head runs only on the chunk that finishes the prompt, because every
             // earlier chunk's last-row logits are overwritten by the step that follows.
             let final_chunk = start + width == plen
@@ -705,11 +709,11 @@ pub fn batch_step_duty(
                 // permanently (the 262K four-lane gates have no headroom for them). The alloc and
                 // the free are timed on the lane's cell.
                 let mark = phase_begin(mut tc)?
-                let rw = res64_new_sized(width, CHUNK64)?
+                let rw = res64_new_sized(width, CHUNK64, chunk_w)?
                 phase_end(mut tc, .Alloc, mark)?
                 let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
-                    chunk_at, true, run_head, fuse_on, embd_batch, embd_gpu, rope_async)?
+                    chunk_at, true, run_head, fuse_on, embd_batch, embd_gpu, rope_async, chunk_w)?
                 let mark = phase_begin(mut tc)?
                 res64_free(rw)
                 phase_end(mut tc, .Alloc, mark)?
@@ -718,7 +722,7 @@ pub fn batch_step_duty(
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
                     lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at,
-                    true, run_head, fuse_on, embd_batch, embd_gpu, rope_async)?
+                    true, run_head, fuse_on, embd_batch, embd_gpu, rope_async, chunk_w)?
             } else {
                 // The eight-position tail chunk: timed whole on a scratch (its internals are the
                 // 8-position path's, not the chunk-64 twins'), folded into the lane's `other` bucket.
@@ -1203,6 +1207,8 @@ pub fn batch_step_duty8(
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
+    // R2-A3: the runtime prefill chunk width, read once an iteration like the others.
+    let chunk_w = prefill_chunk_wide()
     for i in 0..LANES8 {
         pace.timing[i].on = timing_on
     }
@@ -1279,7 +1285,7 @@ pub fn batch_step_duty8(
             let plen = slots[chunk_at].prompt.len()
             let left = plen - start
             let phases: Vec<f32> = Vec.with_capacity(0u64)
-            let width = chunk_width(left)
+            let width = chunk_width(left, chunk_w)
             let final_chunk = start + width == plen
             let run_head = head_runs(head_last, final_chunk)
             let tc = pace.timing[chunk_at].clone()
@@ -1294,11 +1300,11 @@ pub fn batch_step_duty8(
             }
             let got = if width > CHUNK64 {
                 let mark = phase_begin(mut tc)?
-                let rw = res64_new_sized(width, CHUNK64)?
+                let rw = res64_new_sized(width, CHUNK64, chunk_w)?
                 phase_end(mut tc, .Alloc, mark)?
                 let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
-                    chunk_at, true, run_head)?
+                    chunk_at, true, run_head, false, false, false, false, chunk_w)?
                 let mark = phase_begin(mut tc)?
                 res64_free(rw)
                 phase_end(mut tc, .Alloc, mark)?
@@ -1307,7 +1313,7 @@ pub fn batch_step_duty8(
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
                     lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at,
-                    true, run_head)?
+                    true, run_head, false, false, false, false, chunk_w)?
             } else {
                 let ts = phase_time_scratch(timing_on)
                 let mark = phase_begin(mut ts)?
@@ -1664,6 +1670,8 @@ pub fn batch_step_duty16(
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
+    // R2-A3: the runtime prefill chunk width, read once an iteration like the others.
+    let chunk_w = prefill_chunk_wide()
     for i in 0..LANES16 {
         pace.timing[i].on = timing_on
     }
@@ -1740,7 +1748,7 @@ pub fn batch_step_duty16(
             let plen = slots[chunk_at].prompt.len()
             let left = plen - start
             let phases: Vec<f32> = Vec.with_capacity(0u64)
-            let width = chunk_width(left)
+            let width = chunk_width(left, chunk_w)
             let final_chunk = start + width == plen
             let run_head = head_runs(head_last, final_chunk)
             let tc = pace.timing[chunk_at].clone()
@@ -1755,11 +1763,11 @@ pub fn batch_step_duty16(
             }
             let got = if width > CHUNK64 {
                 let mark = phase_begin(mut tc)?
-                let rw = res64_new_sized(width, CHUNK64)?
+                let rw = res64_new_sized(width, CHUNK64, chunk_w)?
                 phase_end(mut tc, .Alloc, mark)?
                 let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
-                    chunk_at, true, run_head)?
+                    chunk_at, true, run_head, false, false, false, false, chunk_w)?
                 let mark = phase_begin(mut tc)?
                 res64_free(rw)
                 phase_end(mut tc, .Alloc, mark)?
@@ -1768,7 +1776,7 @@ pub fn batch_step_duty16(
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
                     lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at,
-                    true, run_head)?
+                    true, run_head, false, false, false, false, chunk_w)?
             } else {
                 let ts = phase_time_scratch(timing_on)
                 let mark = phase_begin(mut ts)?

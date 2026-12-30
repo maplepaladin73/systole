@@ -27,6 +27,39 @@ pub const CHUNK64: u64 = 64u64
 /// and runs with `a4 = true`, because the `p64` weight kernel caps at 64 tokens.
 pub const CHUNK_WIDE: u64 = 2048u64
 
+/// R2-A3 (WORKPLAN-R2 item A3, PR #91): the ceiling `BLOOD_PREFILL_CHUNK` may ask for. 8192 is
+/// the widest row count the *64 twins and the wide H32 grid are allowed to carry (the shim's row
+/// cap mirrors this bound); anything past it falls back to `CHUNK_WIDE`.
+pub const CHUNK_WIDE_MAX: u64 = 8192u64
+
+/// R2-A3: resolve a raw `BLOOD_PREFILL_CHUNK` string to the runtime wide-chunk cap. Accepted: a
+/// power of two in [`CHUNK64`, `CHUNK_WIDE_MAX`] (64..8192); anything else -- unset, empty,
+/// non-digits, past 8192, not a power of two, under 64 -- falls back to `CHUNK_WIDE` (2048), so
+/// the flag unset is the shipped 2048 exactly. Pure, so the CPU gate asserts the whole table with
+/// no environment. The parse is digits-only after `trim`, exactly the loop the shim runs in
+/// `bi_rows_max` (vendor/cuda/shim.c), so the two sides accept the same strings by construction.
+pub fn prefill_chunk_of(raw: Option<str>) -> u64 {
+    let .Some(text) = raw else { return CHUNK_WIDE }
+    let t = text.trim()
+    let n = t.len()
+    if n == 0u64 { return CHUNK_WIDE }
+    let v: u64 = 0u64
+    for i in 0..n {
+        let c = t.byte(i)
+        if c < 48u8 || c > 57u8 { return CHUNK_WIDE }
+        if v > CHUNK_WIDE_MAX { return CHUNK_WIDE }
+        v = v * 10u64 + (c - 48u8).to_u64()
+    }
+    if v < CHUNK64 || v > CHUNK_WIDE_MAX { return CHUNK_WIDE }
+    if (v & (v - 1u64)) != 0u64 { return CHUNK_WIDE }
+    v
+}
+
+/// R2-A3: the runtime wide-chunk cap: `BLOOD_PREFILL_CHUNK=<u64>`, default `CHUNK_WIDE` (2048).
+pub fn prefill_chunk_wide() -> u64 needs { std.sys.Env } {
+    prefill_chunk_of(std.sys.Env.var("BLOOD_PREFILL_CHUNK"))
+}
+
 /// Every activation a chunk needs, resident, as flat `[rows][n]` f32 buffers. Sizes are the
 /// widest each buffer is used at for the `rows` the set was created with (`res64_new_sized`;
 /// `res64_new` is the 64-position set the serving chunk carries), so one allocation set serves
@@ -78,7 +111,8 @@ pub struct Res64 {
     pub a4_scales: cuda.Buffer
     pub a4_gs: cuda.Buffer
     /// s30 (BLOOD_EMBD_GPU): staging buffer for the packed `[codes][scales]` blob the GPU
-    /// dequant kernel reads, sized once for the widest chunk (`embd_stage_bytes(CHUNK_WIDE, EMBED)`).
+    /// dequant kernel reads, sized once for the widest chunk (`embd_stage_bytes(wide, EMBED)`,
+    /// `wide` default `CHUNK_WIDE`).
     pub embd_stage: cuda.Buffer
     /// s30 (BLOOD_ROPE_ASYNC): wide-chunk rope keepalives, `[rows][HEAD_DIM/2]` each, so the
     /// async table uploads have a host source that lives as long as the chunk's set.
@@ -128,10 +162,12 @@ pub fn res64_new() -> Res64 needs { cuda.Gpu } fails { cuda.Error } {
     res64_new_sized(CHUNK64, CHUNK64)?
 }
 
-/// A chunk activation set sized for `rows` positions (<= `CHUNK_WIDE`), with room for
+/// A chunk activation set sized for `rows` positions (<= `wide`), with room for
 /// `logit_rows` logit rows in the head buffer. `head_all = true` over `rows` positions needs
-/// `logit_rows >= rows`.
-pub fn res64_new_sized(rows: u64, logit_rows: u64) -> Res64 needs { cuda.Gpu } fails { cuda.Error } {
+/// `logit_rows >= rows`. `wide` (default `CHUNK_WIDE`) is the runtime widest chunk
+/// (BLOOD_PREFILL_CHUNK): only `embd_stage` is sized by it, every activation buffer by `rows`.
+pub fn res64_new_sized(rows: u64, logit_rows: u64, wide: u64 = CHUNK_WIDE) -> Res64
+    needs { cuda.Gpu } fails { cuda.Error } {
     Res64 {
         resid: cuda.Gpu.alloc(rows * EMBED * 4u64)?,
         snap_a: cuda.Gpu.alloc(rows * EMBED * 4u64)?,
@@ -163,8 +199,8 @@ pub fn res64_new_sized(rows: u64, logit_rows: u64) -> Res64 needs { cuda.Gpu } f
         a4_scales: cuda.Gpu.alloc(rows * (FFN / 16u64))?,
         a4_gs: cuda.Gpu.alloc(rows * 4u64)?,
         // s30: the GPU-dequant staging blob, sized for the widest chunk once (BLOOD_EMBD_GPU) --
-        // off by default, and an unused 7.7 MB when the flag is off.
-        embd_stage: cuda.Gpu.alloc(embd_stage_bytes(CHUNK_WIDE, EMBED))?,
+        // off by default, and an unused 7.7 MB when the flag is off (wide == CHUNK_WIDE).
+        embd_stage: cuda.Gpu.alloc(embd_stage_bytes(wide, EMBED))?,
         // s30: the wide rope keepalives for the async uploads (BLOOD_ROPE_ASYNC).
         rope_cos_w: rope_keepalive(rows),
         rope_sin_w: rope_keepalive(rows),
@@ -361,13 +397,15 @@ pub fn layer_res64(
     a4: bool = false,
     fuse: bool = false,
     rope_async: bool = false,
+    wide: u64 = CHUNK_WIDE,
 ) -> () needs { cuda.Gpu, libm.Math, std.sys.Clock } fails { cuda.Error, KvError, LoadError } {
     let nb = l * 4u64 * EMBED
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
     let rope = is_window(l)
     // A wider-than-64 chunk runs the a4 GEMM: the p64 weight kernel caps at 64 tokens, and the
-    // caller coerces `a4` for exactly this case, so refuse only what no arm can carry.
-    if rows == 0u64 || rows > CHUNK_WIDE || (rows > CHUNK64 && !a4) {
+    // caller coerces `a4` for exactly this case, so refuse only what no arm can carry. `wide`
+    // (R2-A3, default CHUNK_WIDE) is the runtime row cap the caller's BLOOD_PREFILL_CHUNK set.
+    if rows == 0u64 || rows > wide || (rows > CHUNK64 && !a4) {
         fail LoadError.NoTokens
     }
     let mark = 0u64
@@ -436,16 +474,24 @@ pub fn layer_res64(
     // `kv_put_dev64` and `kv_attend_dev64` route the fmt-2 batched kernels internally (the H32
     // kernel itself stays int8/fp4-only), so the per-position arm below is only for a non-windowed
     // layer whose batch would reach past its cache.
-    let h32_ok = kvl.windowed || pos0 + rows <= kvl.ctx
+    // R2-A3: the wrapped-batch arm assumes the batch wraps a windowed ring at most once (the
+    // snapshot holds one row per batch slot), so a chunk wider than the ring cannot take it;
+    // past the stock CHUNK_WIDE the single-position arm below carries the rows in turn. With
+    // the flag unset (`wide` == CHUNK_WIDE == the serving ring) this is the shipped rule exactly.
+    let h32_ok = if kvl.windowed && rows > kvl.cap && wide > CHUNK_WIDE {
+        false
+    } else {
+        kvl.windowed || pos0 + rows <= kvl.ctx
+    }
     if h32_ok {
         mark = phase_begin(mut t)?
         if wrapped {
-            kv_snap_dev64(kv, lane, l, pos0, rows)?
+            kv_snap_dev64(kv, lane, l, pos0, rows, wide)?
         }
-        kv_put_dev64(mut kv, lane, l, pos0, rows, r.kvbuf)?
+        kv_put_dev64(mut kv, lane, l, pos0, rows, r.kvbuf, wide)?
         phase_end(mut t, .Kv, mark)?
         mark = phase_begin(mut t)?
-        kv_attend_dev64(mut kv, lane, l, r.q, r.attn, pos0, wrapped, rows)?
+        kv_attend_dev64(mut kv, lane, l, r.q, r.attn, pos0, wrapped, rows, wide)?
         phase_end(mut t, .Attn, mark)?
     } else {
         // A non-windowed layer whose batch would reach past the cache: H32's end_max is always
@@ -622,7 +668,7 @@ pub fn embd_gpu_rows(mut r: Res64, p: pack.Pack, g: pack.Section, tokens: [u32])
     cuda.Gpu.embd_dequant(r.resid, r.embd_stage, n, k, lay.scales_off, ts)?
 }
 
-/// The looped schedule for `rows` (<= `CHUNK_WIDE`) consecutive positions of one lane: pass 0,
+/// The looped schedule for `rows` (<= `wide`, default `CHUNK_WIDE`) consecutive positions of one lane: pass 0,
 /// the entry, the sixteen core steps with their adapters and mixers, the coda, and the head.
 /// A `rows` > 64 chunk runs the a4 GEMM and the wide H32 attention (`a4` is coerced, and `r`
 /// must be a wide set from `res64_new_sized`).
@@ -672,11 +718,13 @@ pub fn forward_prefill64(
     embd_batch: bool = false,
     embd_gpu: bool = false,
     rope_async: bool = false,
+    wide: u64 = CHUNK_WIDE,
 ) -> Vec<f32>
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let rows = tokens.len()
-    if rows == 0u64 || rows > CHUNK_WIDE {
+    // R2-A3: `wide` (default CHUNK_WIDE) is the runtime row cap from BLOOD_PREFILL_CHUNK.
+    if rows == 0u64 || rows > wide {
         fail LoadError.NoTokens
     }
     // A wider-than-64 chunk runs the a4 GEMM (the p64 kernel caps at 64 tokens); `layer_res64`
@@ -746,7 +794,7 @@ pub fn forward_prefill64(
                     rows * EMBED)?
             }
         }
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async)?
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async, wide)?
     }
     if looping {
     if lctx.card {
@@ -819,7 +867,7 @@ pub fn forward_prefill64(
                 phase_end(mut t, .Elem, mark)?
             }
         }
-        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, mut t, a4w, fuse, rope_async)?
+        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, mut t, a4w, fuse, rope_async, wide)?
     }
     if record {
         cuda.Gpu.sync()?
@@ -829,7 +877,7 @@ pub fn forward_prefill64(
     let t_coda = std.sys.Clock.now()
     // the coda: the layers after the core, once, on the stream pass 1 produced
     for l in CORE_END..N_LAYER {
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async)?
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async, wide)?
     }
     if record {
         cuda.Gpu.sync()?
