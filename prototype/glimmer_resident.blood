@@ -174,6 +174,54 @@ pub fn w8a16_enabled() -> bool needs { std.sys.Env } {
         || std.bytes.eq(b.view_of(), text_bytes("true").view_of())
 }
 
+/// BLOOD_W8A16_BISECT=on (debug only, gate zz_s26_w8a16_bisect) turns on the per-projection
+/// w8-vs-w4 trace inside `dev_matvec_into4`'s w8 arm: after the w8a16 launch the w4a16 launch is
+/// also issued into the `Dev`'s w8y planes, both sides are synced and downloaded, and one line per
+/// call prints the per-lane max|d| with the projection's name -- so a wire-gate divergence can be
+/// bisected to the first projection whose w8 and w4 outputs differ. Default (unset, or any value
+/// but on/1/true) is OFF and the shipped path is untouched -- same convention as BLOOD_W8A16.
+pub fn w8a16_bisect_enabled() -> bool needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var("BLOOD_W8A16_BISECT") else { return false }
+    let b = text_bytes(text)
+    std.bytes.eq(b.view_of(), text_bytes("on").view_of())
+        || std.bytes.eq(b.view_of(), text_bytes("1").view_of())
+        || std.bytes.eq(b.view_of(), text_bytes("true").view_of())
+}
+
+/// The name of a `layer_offset` family index (the F_* order of glimmer_shapes.blood), for the
+/// bisect log line.
+priv fn proj_family_name(f: u64) -> str {
+    match f {
+        0u64 => "attn_norm",
+        1u64 => "qgkv",
+        2u64 => "attn_out",
+        3u64 => "post_attn_norm",
+        4u64 => "ffn_norm",
+        5u64 => "ffn_gate",
+        6u64 => "ffn_up",
+        7u64 => "ffn_down",
+        _ => "post_ffw_norm",
+    }
+}
+
+/// The projection a weight `offset` names, so the bisect line names it: the global tensors by
+/// name, otherwise "L<layer>.<family>" by scanning `layer_offset` (host-side, N_LAYER x
+/// LAYER_FAMILIES entries, once a projection).
+priv fn proj_name_of(offset: u64) -> str {
+    if offset == global_offset(G_OUTPUT) { return "head" }
+    if offset == global_offset(G_TOKEN_EMBD) { return "embd" }
+    if offset == global_offset(G_OUTPUT_NORM) { return "onorm" }
+    for l in 0..N_LAYER {
+        for f in 0..LAYER_FAMILIES {
+            if layer_offset(l, f) == offset {
+                let fname = proj_family_name(f)
+                return "L${l}.${fname}"
+            }
+        }
+    }
+    "unknown"
+}
+
 /// Four products against one weight read, through the tensor-core GEMM `gemm_nvfp4_w4a16`: lanes
 /// 0..3 each get their own activation in and their own vector out, and the kernel reads the
 /// weights once as mma.sync f16 tiles with the E2M1 decode in registers (8.77-8.82, P0: the
@@ -197,6 +245,13 @@ pub fn w8a16_enabled() -> bool needs { std.sys.Env } {
 /// pair, the PR #55 follow-up), which is what this wiring prepares. The launcher's split-K ticket
 /// zeroing is a stream memset, capture-legal (8.56), so the launch records into the step graph
 /// like the w4a16 one it replaces.
+///
+/// BLOOD_W8A16_BISECT=on adds a debug trace in the w8 arm (gate zz_s26_w8a16_bisect): the w4a16
+/// launch is also issued into the `Dev`'s w8y planes, both sides are downloaded, and one line per
+/// call prints the per-lane max|d| with the projection's name -- zz_s25 proved the two kernels
+/// bit-identical on all five engine shapes incl. the head, so a nonzero |d| here is the engine
+/// around the call, not the kernel. Off by default (the shipped path is untouched), and eager-only:
+/// the trace's sync and downloads would not capture into a step graph.
 fn dev_matvec_into4(
     dev: Dev,
     offset: u64,
@@ -211,7 +266,7 @@ fn dev_matvec_into4(
     y1: cuda.Buffer,
     y2: cuda.Buffer,
     y3: cuda.Buffer,
-) -> () needs { cuda.Gpu } fails { cuda.Error } {
+) -> () needs { cuda.Gpu, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { cuda.Error, std.sys.IoError } {
     let .Some(i) = dev_index(dev, offset) else {
         fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
     }
@@ -221,6 +276,41 @@ fn dev_matvec_into4(
         cuda.Gpu.gemm_nvfp4_w8a16(y0, y1, y2, y3, dev.w8y[0u64], dev.w8y[1u64], dev.w8y[2u64],
             dev.w8y[3u64], dev.codes[i], dev.scales[i], x0, x1, x2, x3, dev.w8x[0u64], dev.w8x[1u64],
             dev.w8x[2u64], dev.w8x[3u64], rows, k, ts, 0u64)?
+        // BLOOD_W8A16_BISECT=on (debug only, zz_s26_w8a16_bisect): the engine-level
+        // per-projection bisect. After the w8 launch, also issue the w4 launch into the Dev's
+        // w8y planes (VOCAB_ROWS*4 bytes each -- big enough for every projection incl. the
+        // 202112-row head), then sync and download both sides: y0..y3 hold the w8 launch's lanes
+        // 0..3, w8y[0..3] hold the w4 launch's lanes. One line per call with the per-lane max|d|
+        // and the projection's name; ks is auto on both launches (0u64). Eager only -- the
+        // sync and downloads below would not capture into a step graph.
+        if w8a16_bisect_enabled() {
+            cuda.Gpu.gemm_nvfp4_w4a16(dev.w8y[0u64], dev.w8y[1u64], dev.w8y[2u64], dev.w8y[3u64],
+                dev.codes[i], dev.scales[i], x0, x1, x2, x3, rows, k, ts, 0u64)?
+            cuda.Gpu.sync()?
+            let a0: Vec<f32> = blood_inference.zeros(rows)
+            let b0: Vec<f32> = blood_inference.zeros(rows)
+            cuda.Gpu.download_at(mut a0.view_of_mut(), 0u64, y0, 0u64, rows)?
+            cuda.Gpu.download_at(mut b0.view_of_mut(), 0u64, dev.w8y[0u64], 0u64, rows)?
+            let d0 = blood_inference.max_abs_diff(a0.view_of(), b0.view_of())
+            let a1: Vec<f32> = blood_inference.zeros(rows)
+            let b1: Vec<f32> = blood_inference.zeros(rows)
+            cuda.Gpu.download_at(mut a1.view_of_mut(), 0u64, y1, 0u64, rows)?
+            cuda.Gpu.download_at(mut b1.view_of_mut(), 0u64, dev.w8y[1u64], 0u64, rows)?
+            let d1 = blood_inference.max_abs_diff(a1.view_of(), b1.view_of())
+            let a2: Vec<f32> = blood_inference.zeros(rows)
+            let b2: Vec<f32> = blood_inference.zeros(rows)
+            cuda.Gpu.download_at(mut a2.view_of_mut(), 0u64, y2, 0u64, rows)?
+            cuda.Gpu.download_at(mut b2.view_of_mut(), 0u64, dev.w8y[2u64], 0u64, rows)?
+            let d2 = blood_inference.max_abs_diff(a2.view_of(), b2.view_of())
+            let a3: Vec<f32> = blood_inference.zeros(rows)
+            let b3: Vec<f32> = blood_inference.zeros(rows)
+            cuda.Gpu.download_at(mut a3.view_of_mut(), 0u64, y3, 0u64, rows)?
+            cuda.Gpu.download_at(mut b3.view_of_mut(), 0u64, dev.w8y[3u64], 0u64, rows)?
+            let d3 = blood_inference.max_abs_diff(a3.view_of(), b3.view_of())
+            let name = proj_name_of(offset)
+            let tms = std.sys.Clock.now().to_f32() / 1.0e6f32
+            std.sys.Stdio.write_out("BISECT off=${offset} rows=${rows} k=${k} ks=auto d0=${d0} d1=${d1} d2=${d2} d3=${d3} name=${name} t=${tms}ms\n")?
+        }
     } else {
         cuda.Gpu.gemm_nvfp4_w4a16(y0, y1, y2, y3, dev.codes[i], dev.scales[i], x0, x1, x2, x3, rows, k,
             ts, 0u64)?
@@ -1326,7 +1416,7 @@ pub fn layer_res4(
     step: u64,
     lora: bool,
     tab: cuda.Buffer,
-) -> () needs { cuda.Gpu, libm.Math } fails { cuda.Error, KvError } {
+) -> () needs { cuda.Gpu, libm.Math, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { cuda.Error, KvError, std.sys.IoError } {
     let nb = l * 4u64 * EMBED
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
     let rope = is_window(l)

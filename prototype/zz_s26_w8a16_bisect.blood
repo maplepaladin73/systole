@@ -1,0 +1,118 @@
+/// s26: the engine-level w8a16 bisect gate (DRAFT). zz_s25 proved `gemm_nvfp4_w8a16` bit-identical
+/// to `gemm_nvfp4_w4a16` (worst |d| = 0.0) on ALL five engine shapes incl. the 202112x6656 head,
+/// at auto and forced ks -- but the end-to-end wire gate zz_s22 fails with logit |d| ~ 9.5. So the
+/// divergence is in the engine around the calls, not the kernel. With BLOOD_W8A16_BISECT=on,
+/// `dev_matvec_into4`'s w8 arm (glimmer_resident.blood) additionally issues the w4a16 launch into
+/// the Dev's w8y planes, syncs, downloads both sides, and prints one line per projection:
+///
+///   BISECT off=<offset> rows=<rows> k=<cols> ks=auto d0=.. d1=.. d2=.. d3=.. name=<proj> t=<ms>
+///
+/// The first BISECT line with any |d| > 1e-3 names the projection (name= is the layer_offset /
+/// global_offset mapping, e.g. L0.qgkv, L51.ffn_down, head) where the w8 wiring diverges from the
+/// w4 wiring. The trace is print-only: it never fails this test.
+///
+/// This gate is that run, cloned from zz_s22_w8a16_wire arm 1 at 64K: one four-token prompt a lane,
+/// `forward_looped_res4` with `dev.w8a16` off (shipped w4a16) against on (one w8a16 launch per
+/// projection, columns 4..7 idle, plus the bisect trace), at cap 65536. The logits parity bound
+/// 0.05 per lane is asserted as before; the BISECT lines in the log locate the first divergent
+/// projection.
+///
+/// Run with BLOOD_W8A16 UNSET (the step would otherwise force the wired arm on for both runs --
+/// this gate toggles `dev.w8a16` itself) and BLOOD_W8A16_BISECT=on:
+///
+///   cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+///   BLOOD_W8A16_BISECT=on BLOOD_PACK=<pack> blood test zz_s26_w8a16_bisect.blood --release --show-output
+///
+/// CPU-only hosts skip, as every cuda.Live test does.
+namespace glimmer
+
+test "w8a16 per-projection bisect at 65536: BISECT w8-vs-w4 max|d| lines on the wired step, logits parity bound 0.05 as zz_s22 arm 1" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let cap = 65536u64
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+
+        let (s0, s1) = kv_new_four_lane(cap) catch { failure => { p.close()?; fail failure } }
+        // One four-token prompt a lane, all four lanes present: the served 4-lane step's shape.
+        let t0: [u32; 4] = [954u32, 13796u32, 323u32, 373u32]
+        let t1: [u32; 4] = [13796u32, 954u32, 373u32, 323u32]
+        let t2: [u32; 4] = [323u32, 373u32, 954u32, 13796u32]
+        let t3: [u32; 4] = [373u32, 323u32, 13796u32, 954u32]
+        let at = cap - 4u64
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+
+        // Warm-up on the shipped path: compile the shim, first-touch every buffer, and write this
+        // span's cells so no arm below reads uninitialised memory at its own positions. Bisect is
+        // env-gated inside the w8 arm only, so this unwired warm-up prints no BISECT lines.
+        dev.w8a16 = false
+        let _warm = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+            at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        // Arm A: the shipped path, one gemm_nvfp4_w4a16 launch per projection and for the head.
+        let a = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+            at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        // Arm B: the wired path, dev.w8a16 on -- one gemm_nvfp4_w8a16 launch per projection, the
+        // four lanes in columns 0..3, columns 4..7 idle into the Dev's w8y scratch. With
+        // BLOOD_W8A16_BISECT=on every projection here also prints its BISECT line (w8 launch's
+        // lanes 0..3 vs the w4 launch issued into w8y), so the log names the first projection
+        // whose w8 and w4 outputs differ.
+        dev.w8a16 = true
+        let b = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+            at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        // Parity, wired against unwired, on the same prompt and span -- zz_s22 arm 1's bound, the
+        // #55 gate's 0.05 (kernel parity measured 6.87e-5), carried end-to-end here.
+        let d0 = blood_inference.max_abs_diff(a.l0.view_of(), b.l0.view_of())
+        let d1 = blood_inference.max_abs_diff(a.l1.view_of(), b.l1.view_of())
+        let d2 = blood_inference.max_abs_diff(a.l2.view_of(), b.l2.view_of())
+        let d3 = blood_inference.max_abs_diff(a.l3.view_of(), b.l3.view_of())
+        std.sys.Stdio.write_out("  wired vs unwired logits at 65536: worst |d| ${d0} ${d1} ${d2} ${d3} (bound 0.05; the BISECT lines above locate the first divergent projection)\n") catch { failure => { p.close()?; fail failure } }
+        assert d0 <= 0.05f32
+        assert d1 <= 0.05f32
+        assert d2 <= 0.05f32
+        assert d3 <= 0.05f32
+        let ag0 = if argmax(a.l0.view_of()) == argmax(b.l0.view_of()) { 1u64 } else { 0u64 }
+        let ag1 = if argmax(a.l1.view_of()) == argmax(b.l1.view_of()) { 1u64 } else { 0u64 }
+        let ag2 = if argmax(a.l2.view_of()) == argmax(b.l2.view_of()) { 1u64 } else { 0u64 }
+        let ag3 = if argmax(a.l3.view_of()) == argmax(b.l3.view_of()) { 1u64 } else { 0u64 }
+        let agree = ag0 + ag1 + ag2 + ag3
+        std.sys.Stdio.write_out("  argmax agreement: ${agree} of 4 lanes\n") catch { failure => { p.close()?; fail failure } }
+        assert agree >= 3u64
+        std.sys.Stdio.write_out("W8A16_BISECT_PARITY worst=${d0} ${d1} ${d2} ${d3} agree=${agree} at=65536 (bound 0.05; grep the BISECT lines for the first |d| > 1e-3)\n") catch { failure => { p.close()?; fail failure } }
+
+        kv_free(s0)
+        kv_free(s1)
+        res_free(r0)
+        res_free(r1)
+        res_free(r2)
+        res_free(r3)
+        p.close()?
+    }
+}

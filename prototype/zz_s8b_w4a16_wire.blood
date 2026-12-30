@@ -191,6 +191,10 @@ test "the W4A16 kernel wired into dev_matvec_into4: real-weight parity on every 
                 }
             }
         } catch {
+            // dev_matvec_into4's bisect trace can also fail std.sys.IoError (its BISECT line);
+            // fold that into the cuda.Error the rest of this gate records, so the shape loop's
+            // failure channel is unchanged.
+            std.sys.IoError { .. } => { failed = .Some(cuda.Error.AllocFailed { code: -2i32, bytes: 0u64 }) }
             failure => { failed = .Some(failure) }
         }
         for lane in 0..4u64 {
