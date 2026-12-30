@@ -166,6 +166,45 @@ pub extern service Sys {
                                 o4: i64, o5: i64, o6: i64, o7: i64,
                                 npos: i64, nbatch: i64, cap: i64, groups: i64,
                                 windowed: i64, snap_cells: i64, snap_scales: i64) -> i32 = "bi_kv_attn_batch_mp"
+    /// vibe/page-share (WORKPLAN 3.2): `bi_kv_attn` with the shared-prefix alias -- `sh_end`
+    /// positions at the head of a global layer read from `sh_cells`/`sh_scales` (another cache's
+    /// blocks, same offsets). sh_end == 0 is exactly `bi_kv_attn`.
+    priv fn bi_kv_attn_sh(cells: i64, scales: i64, sh_cells: i64, sh_scales: i64, sh_end: i64,
+                          q: i64, part: i64, out: i64, npos: i64, cap: i64, groups: i64,
+                          windowed: i64, fp4: i64) -> i32 = "bi_kv_attn_sh"
+    /// vibe/page-share: `bi_kv_attn_batch_m` with the shared-prefix alias (sh_end == 0 is the plain one).
+    priv fn bi_kv_attn_batch_m_sh(cells: i64, scales: i64, sh_cells: i64, sh_scales: i64,
+                                  sh_end: i64,
+                                  q0: i64, q1: i64, q2: i64, q3: i64,
+                                  q4: i64, q5: i64, q6: i64, q7: i64, part: i64,
+                                  o0: i64, o1: i64, o2: i64, o3: i64,
+                                  o4: i64, o5: i64, o6: i64, o7: i64,
+                                  npos: i64, nbatch: i64, cap: i64, groups: i64,
+                                  windowed: i64, fp4: i64) -> i32 = "bi_kv_attn_batch_m_sh"
+    /// vibe/page-share: `bi_kv_attn_batch_m_wrap` with the shared-prefix alias.
+    priv fn bi_kv_attn_batch_m_wrap_sh(cells: i64, scales: i64, sh_cells: i64, sh_scales: i64,
+                                       sh_end: i64,
+                                       q0: i64, q1: i64, q2: i64, q3: i64,
+                                       q4: i64, q5: i64, q6: i64, q7: i64, part: i64,
+                                       o0: i64, o1: i64, o2: i64, o3: i64,
+                                       o4: i64, o5: i64, o6: i64, o7: i64,
+                                       npos: i64, nbatch: i64, cap: i64, groups: i64,
+                                       windowed: i64, snap_cells: i64, snap_scales: i64,
+                                       fp4: i64) -> i32 = "bi_kv_attn_batch_m_wrap_sh"
+    /// vibe/page-share: `bi_kv_attn_batch_mp` with the shared-prefix alias.
+    priv fn bi_kv_attn_batch_mp_sh(depth: i64, cells: i64, scales: i64, sh_cells: i64,
+                                   sh_scales: i64, sh_end: i64,
+                                   q0: i64, q1: i64, q2: i64, q3: i64,
+                                   q4: i64, q5: i64, q6: i64, q7: i64, part: i64,
+                                   o0: i64, o1: i64, o2: i64, o3: i64,
+                                   o4: i64, o5: i64, o6: i64, o7: i64,
+                                   npos: i64, nbatch: i64, cap: i64, groups: i64,
+                                   windowed: i64, snap_cells: i64, snap_scales: i64) -> i32 = "bi_kv_attn_batch_mp_sh"
+    /// vibe/page-share: `bi_kv_attn_batch_h32` with the shared-prefix alias.
+    priv fn bi_kv_attn_batch_h32_sh(cells: i64, scales: i64, sh_cells: i64, sh_scales: i64,
+                                     sh_end: i64, q: i64, out: i64, part: i64, npos: i64,
+                                     nbatch: i64, cap: i64, groups: i64, windowed: i64,
+                                     snap_cells: i64, snap_scales: i64, fp4: i64) -> i32 = "bi_kv_attn_batch_h32_sh"
     /// `bi_kv_put_l4` with the positions read from the device table.
     priv fn bi_kv_put_l4_pos(cells0: i64, cells1: i64, cells2: i64, cells3: i64,
                              scales0: i64, scales1: i64, scales2: i64, scales3: i64,

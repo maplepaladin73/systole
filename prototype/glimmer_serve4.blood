@@ -1319,6 +1319,14 @@ fn serve_lanes(port: i32, lanes: u64)
             let lane_now = kv_lane_bytes_actual(kv0, 0u64)
             std.sys.Stdio.write_out("  kv paged: per lane at cap ${cap}: full-cap ${lane_full} B, allocated now ${lane_now} B (block ${KV_PAGE} positions, grown on first touch)\n") catch { _ => () }
         }
+        // vibe/page-share (WORKPLAN 3.2, BLOOD_PREFIX_SHARE=on with BLOOD_KV_PAGED=on): pool takes
+        // alias the entry's pages into the lane instead of the whole-entry D2D copy. The flag is
+        // refused (and printed) when the paging flag is off.
+        if prefix_share_refused() {
+            std.sys.Stdio.write_out("  prefix share: BLOOD_PREFIX_SHARE is set but BLOOD_KV_PAGED is not -- REFUSED, the pool copies as before\n") catch { _ => () }
+        } else if prefix_share_on() {
+            std.sys.Stdio.write_out("  prefix share: on (BLOOD_PREFIX_SHARE + BLOOD_KV_PAGED) -- pool takes alias the entry's pages, block ${KV_PAGE}, no D2D copy of the prefix\n") catch { _ => () }
+        }
         // vibe/spec-i16: the i16 rings' memory math at startup -- the windowed layers hold
         // 1024 + 16 B a position instead of int8's 512 + 16, so the delta is 512 B a ring
         // position a windowed layer, printed only when BLOOD_KV_I16 is on.
@@ -1521,13 +1529,19 @@ fn serve_lanes(port: i32, lanes: u64)
                             // block table (all blocks back on the free-list, device buffers kept
                             // at their high-water mark), and the pool take below allocates the
                             // entry's blocks on it.
-                            kv_page_reset(mut kv0, at)
-                            kv_page_reset(mut kv1, at)
+                            // vibe/page-share: the release also drops any shared-prefix alias the
+                            // lane held from a previous take (the pool entry's refcount), before
+                            // the reset clears the alias fields.
+                            prefix_set_release_lane(mut pool, mut kv0, mut kv1, at)
                             if reuse >= PREFIX_MIN {
                                 prefix_set_take(mut pool, mut kv0, mut kv1, at)?
                                 slots[at].taken = reuse
                                 slots[at].pos = reuse
-                                std.sys.Stdio.write_out("  lane ${at}: ${reuse} of ${prompt.len()} tokens from the prefix pool\n") catch { _ => () }
+                                if prefix_share_on() && kv0.lanes[at].sh_on {
+                                    std.sys.Stdio.write_out("  lane ${at}: ${reuse} of ${prompt.len()} tokens from the prefix pool (pages shared, no copy)\n") catch { _ => () }
+                                } else {
+                                    std.sys.Stdio.write_out("  lane ${at}: ${reuse} of ${prompt.len()} tokens from the prefix pool (copied)\n") catch { _ => () }
+                                }
                             } else {
                                 std.sys.Stdio.write_out("  lane ${at}: prefix pool miss, ${prompt.len()} tokens from empty\n") catch { _ => () }
                             }

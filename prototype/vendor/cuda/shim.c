@@ -1592,7 +1592,10 @@ static const char * BI_KERNEL_SRC =
     "                                           const float * __restrict__ q7,\n"
     "                                           float * __restrict__ part,\n"
     "                                           long long npos, long long cap, long long groups,\n"
-    "                                           long long windowed, long long nbatch, long long fp4) {\n"
+    "                                           long long windowed, long long nbatch, long long fp4,\n"
+    "    const signed char * __restrict__ sh_cells,\n"
+    "    const float * __restrict__ sh_scales,\n"
+    "    long long sh_end) {\n"
     "  // 512 threads: sc has exactly sixteen rows, one a warp, and a narrower block would leave eight\n"
     "  // of the sixteen query heads with no partial at all, which the combine would then fold as zeros.\n"
     "  if (blockDim.x != 512) return;\n"
@@ -1651,7 +1654,7 @@ static const char * BI_KERNEL_SRC =
     "      const long long slot = (windowed != 0) ? (p % cap) : p;\n"
     "      float dot = 0.0f;\n"
     "      if (fp4 == 1) {\n"
-    "        const unsigned long long kb8 = *(const unsigned long long *) (cells + slot * 256 + kvh * 64 + sub * 8);\n"
+    "        const unsigned long long kb8 = *(const unsigned long long *) (((windowed == 0 && slot < sh_end) ? sh_cells : cells) + slot * 256 + kvh * 64 + sub * 8);\n"
     "        float d0, d1;\n"
     "        kv4_pair((unsigned) (kb8 & 0xffu), &d0, &d1);\n"
     "        dot = qa.x * d0 + qa.y * d1;\n"
@@ -1669,9 +1672,9 @@ static const char * BI_KERNEL_SRC =
     "        dot += qd.x * d0 + qd.y * d1;\n"
     "        kv4_pair((unsigned) ((kb8 >> 56) & 0xffu), &d0, &d1);\n"
     "        dot += qd.z * d0 + qd.w * d1;\n"
-    "        dot *= kv4_sval(((const unsigned char *) scales)[slot * 32 + kvh * 16 + sub]);\n"
+    "        dot *= kv4_sval(((const unsigned char *) ((windowed == 0 && slot < sh_end) ? sh_scales : scales))[slot * 32 + kvh * 16 + sub]);\n"
     "      } else if (fp4 == 2) {\n"
-    "        const short * row = (const short *) cells + slot * 512 + kvh * KVC_DIM + qoff;\n"
+    "        const short * row = (const short *) ((windowed == 0 && slot < sh_end) ? sh_cells : cells) + slot * 512 + kvh * KVC_DIM + qoff;\n"
     "        const short4 ka = *(const short4 *) (row + 0);\n"
     "        const short4 kb = *(const short4 *) (row + 4);\n"
     "        const short4 kc = *(const short4 *) (row + 8);\n"
@@ -1684,9 +1687,9 @@ static const char * BI_KERNEL_SRC =
     "             + qc.w * (float) kc.w;\n"
     "        dot += qd.x * (float) kd.x + qd.y * (float) kd.y + qd.z * (float) kd.z\n"
     "             + qd.w * (float) kd.w;\n"
-    "        dot *= scales[slot * 4 + kvh];\n"
+    "        dot *= ((windowed == 0 && slot < sh_end) ? sh_scales : scales)[slot * 4 + kvh];\n"
     "      } else {\n"
-    "        const signed char * row = cells + slot * 512 + kvh * KVC_DIM + qoff;\n"
+    "        const signed char * row = ((windowed == 0 && slot < sh_end) ? sh_cells : cells) + slot * 512 + kvh * KVC_DIM + qoff;\n"
     "        const char4 ka = *(const char4 *) (row + 0);\n"
     "        const char4 kb = *(const char4 *) (row + 4);\n"
     "        const char4 kc = *(const char4 *) (row + 8);\n"
@@ -1699,7 +1702,7 @@ static const char * BI_KERNEL_SRC =
     "             + qc.w * (float) kc.w;\n"
     "        dot += qd.x * (float) kd.x + qd.y * (float) kd.y + qd.z * (float) kd.z\n"
     "             + qd.w * (float) kd.w;\n"
-    "        dot *= scales[slot * 4 + kvh];\n"
+    "        dot *= ((windowed == 0 && slot < sh_end) ? sh_scales : scales)[slot * 4 + kvh];\n"
     "      }\n"
     "      for (int off = 4; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);\n"
     "      if (sub == 0) mine[pi] = (pi < np) ? dot : -1.0e30f;\n"
@@ -1734,9 +1737,9 @@ static const char * BI_KERNEL_SRC =
     "        const long long slot = (windowed != 0) ? (p % cap) : p;\n"
     "        if (fp4 == 1) {\n"
     "          const int sg = qbase >> 4, so = qbase & 15;\n"
-    "          const unsigned short vb = *(const unsigned short *) (cells + slot * 256 + 128 + kvh * 64 + sg * 8 + (so >> 1));\n"
+    "          const unsigned short vb = *(const unsigned short *) (((windowed == 0 && slot < sh_end) ? sh_cells : cells) + slot * 256 + 128 + kvh * 64 + sg * 8 + (so >> 1));\n"
     "          const float w = (i + k < np)\n"
-    "              ? (mine[ip] * kv4_sval(((const unsigned char *) scales)[slot * 32 + kvh * 16 + 8 + sg])) : 0.0f;\n"
+    "              ? (mine[ip] * kv4_sval(((const unsigned char *) ((windowed == 0 && slot < sh_end) ? sh_scales : scales))[slot * 32 + kvh * 16 + 8 + sg])) : 0.0f;\n"
     "          float v0, v1, v2, v3;\n"
     "          kv4_pair((unsigned) (vb & 0xffu), &v0, &v1);\n"
     "          kv4_pair((unsigned) ((vb >> 8) & 0xffu), &v2, &v3);\n"
@@ -1745,16 +1748,16 @@ static const char * BI_KERNEL_SRC =
     "          acc2 += w * v2;\n"
     "          acc3 += w * v3;\n"
     "        } else if (fp4 == 2) {\n"
-    "          const short * row = (const short *) cells + slot * 512 + 256 + kvh * KVC_DIM;\n"
-    "          const float w = (i + k < np) ? (mine[ip] * scales[slot * 4 + 2 + kvh]) : 0.0f;\n"
+    "          const short * row = (const short *) ((windowed == 0 && slot < sh_end) ? sh_cells : cells) + slot * 512 + 256 + kvh * KVC_DIM;\n"
+    "          const float w = (i + k < np) ? (mine[ip] * ((windowed == 0 && slot < sh_end) ? sh_scales : scales)[slot * 4 + 2 + kvh]) : 0.0f;\n"
     "          const short4 pv = *(const short4 *) (row + qbase);\n"
     "          acc0 += w * (float) pv.x;\n"
     "          acc1 += w * (float) pv.y;\n"
     "          acc2 += w * (float) pv.z;\n"
     "          acc3 += w * (float) pv.w;\n"
     "        } else {\n"
-    "          const signed char * row = cells + slot * 512 + 256 + kvh * KVC_DIM;\n"
-    "          const float w = (i + k < np) ? (mine[ip] * scales[slot * 4 + 2 + kvh]) : 0.0f;\n"
+    "          const signed char * row = ((windowed == 0 && slot < sh_end) ? sh_cells : cells) + slot * 512 + 256 + kvh * KVC_DIM;\n"
+    "          const float w = (i + k < np) ? (mine[ip] * ((windowed == 0 && slot < sh_end) ? sh_scales : scales)[slot * 4 + 2 + kvh]) : 0.0f;\n"
     "          const char4 pv = *(const char4 *) (row + qbase);\n"
     "          acc0 += w * (float) pv.x;\n"
     "          acc1 += w * (float) pv.y;\n"
@@ -4621,7 +4624,10 @@ static const char * BI_KV_F_SRC =
     "    const float * __restrict__ q7,\n"
     "    float * __restrict__ part,\n"
     "    long long npos, long long cap, long long groups,\n"
-    "    long long windowed, long long nbatch) {\n"
+    "    long long windowed, long long nbatch,\n"
+    "    const signed char * __restrict__ sh_cells,\n"
+    "    const float * __restrict__ sh_scales,\n"
+    "    long long sh_end) {\n"
     "  if (blockDim.x != 512) return;\n"
     "  const int b = blockIdx.x;\n"
     "  const int warp = threadIdx.x >> 5;\n"
@@ -4656,21 +4662,21 @@ static const char * BI_KV_F_SRC =
     "    // A dead lane still reads a valid row so the warp stays whole; its weight is zero.\n"
     "    if (!live) p = begin;\n"
     "    const long long slot = (windowed != 0) ? (p % cap) : p;\n"
-    "    const signed char * krow = cells + slot * 512 + kvh * KVC_DIM + qoff;\n"
+    "    const signed char * krow = ((windowed == 0 && slot < sh_end) ? sh_cells : cells) + slot * 512 + kvh * KVC_DIM + qoff;\n"
     "    const char4 ka = *(const char4 *) (krow + 0);\n"
     "    const char4 kb = *(const char4 *) (krow + 4);\n"
     "    float dot = qa.x * (float) ka.x + qa.y * (float) ka.y + qa.z * (float) ka.z + qa.w * (float) ka.w\n"
     "              + qb.x * (float) kb.x + qb.y * (float) kb.y + qb.z * (float) kb.z + qb.w * (float) kb.w;\n"
     "    // Four shuffles stay inside the sixteen-lane half, so the two positions never mix.\n"
     "    for (int off = 8; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);\n"
-    "    const float s = live ? (dot * scales[slot * 4 + kvh]) : -1.0e30f;\n"
+    "    const float s = live ? (dot * ((windowed == 0 && slot < sh_end) ? sh_scales : scales)[slot * 4 + kvh]) : -1.0e30f;\n"
     "    const float mn = fmaxf(m, s);\n"
     "    const float corr = KV_EXP(m - mn);\n"
     "    const float pw = live ? KV_EXP(s - mn) : 0.0f;\n"
-    "    const signed char * vrow = cells + slot * 512 + 256 + kvh * KVC_DIM + qoff;\n"
+    "    const signed char * vrow = ((windowed == 0 && slot < sh_end) ? sh_cells : cells) + slot * 512 + 256 + kvh * KVC_DIM + qoff;\n"
     "    const char4 va = *(const char4 *) (vrow + 0);\n"
     "    const char4 vb = *(const char4 *) (vrow + 4);\n"
-    "    const float w = pw * scales[slot * 4 + 2 + kvh];\n"
+    "    const float w = pw * ((windowed == 0 && slot < sh_end) ? sh_scales : scales)[slot * 4 + 2 + kvh];\n"
     "    l = l * corr + pw;\n"
     "    a0 = a0 * corr + w * (float) va.x;\n"
     "    a1 = a1 * corr + w * (float) va.y;\n"
@@ -4769,7 +4775,10 @@ static const char * BI_KV_M_SRC =
     "    long long npos, long long cap, long long groups,\n"
     "    long long windowed, long long nbatch,\n"
     "    const signed char * __restrict__ snap_cells,\n"
-    "    const float * __restrict__ snap_scales, long long fp4) {\n"
+    "    const float * __restrict__ snap_scales, long long fp4,\n"
+    "    const signed char * __restrict__ sh_cells,\n"
+    "    const float * __restrict__ sh_scales,\n"
+    "    long long sh_end) {\n"
     "  // 8.72: an optional pre-batch snapshot, used only when a windowed ring has wrapped.\n"
     "  // The batch wrote all `nbatch` cells before any position attends, so a read of a\n"
     "  // window position whose slot the batch overwrote must resolve to the content that\n"
@@ -4868,8 +4877,8 @@ static const char * BI_KV_M_SRC =
     "      // The warps that should not see an old position mask it out (my_lo), and those that\n"
     "      // should not see a new position mask it out (my_live).  snap_cells == 0 is the\n"
     "      // shipped path and never enters the branch.\n"
-    "      const signed char * cptr = cells + slot * 512;\n"
-    "      const float * sptr = scales + slot * 4;\n"
+    "      const signed char * cptr = ((windowed == 0 && slot < sh_end) ? sh_cells : cells) + slot * 512;\n"
+    "      const float * sptr = ((windowed == 0 && slot < sh_end) ? sh_scales : scales) + slot * 4;\n"
     "      if (snap_cells != 0 && windowed != 0 && p < npos - 1) {\n"
     "        // npos is the first position's count (pos0 + 1), so the batch starts at npos - 1.\n"
     "        const long long k = (slot - ((npos - 1) % cap) + cap) % cap;\n"
@@ -4883,8 +4892,8 @@ static const char * BI_KV_M_SRC =
     "        // the int8 stride (256 B): K codes at 0, K scales at 64, V codes at 128, V scales at 192,\n"
     "        // so the QK and PV loops index the same `ktile` for both formats; ksf/vsf stay 1.0 and\n"
     "        // the group scales are folded into the decoded f16 values.\n"
-    "        const signed char * c4 = cells + slot * 256;\n"
-    "        const unsigned char * s4 = (const unsigned char *) scales + slot * 32 + kvh * 16;\n"
+    "        const signed char * c4 = ((windowed == 0 && slot < sh_end) ? sh_cells : cells) + slot * 256;\n"
+    "        const unsigned char * s4 = (const unsigned char *) ((windowed == 0 && slot < sh_end) ? sh_scales : scales) + slot * 32 + kvh * 16;\n"
     "        if (sub < 8) {\n"
     "          *(uint2 *) (ktile + ppos * 256 + sub * 8) =\n"
     "              *(const uint2 *) (c4 + kvh * 64 + sub * 8);\n"
@@ -5184,7 +5193,10 @@ static const char * BI_KV_MP_SRC =
     "    long long npos, long long cap, long long groups,\n"
     "    long long windowed, long long nbatch,\n"
     "    const signed char * __restrict__ snap_cells,\n"
-    "    const float * __restrict__ snap_scales) {\n"
+    "    const float * __restrict__ snap_scales,\n"
+    "    const signed char * __restrict__ sh_cells,\n"
+    "    const float * __restrict__ sh_scales,\n"
+    "    long long sh_end) {\n"
     "  // 8.72: an optional pre-batch snapshot, used only when a windowed ring has wrapped.\n"
     "  // The batch wrote all `nbatch` cells before any position attends, so a read of a\n"
     "  // window position whose slot the batch overwrote must resolve to the content that\n"
@@ -5279,8 +5291,8 @@ static const char * BI_KV_MP_SRC =
     "    long long pi = p0i + pposi; \\\n"
     "    if (pi >= end) pi = begin; \\\n"
     "    const long long sloti = (windowed != 0) ? (pi % cap) : pi; \\\n"
-    "    const signed char * cptri = cells + sloti * 512; \\\n"
-    "    const float * sptri = scales + sloti * 4; \\\n"
+    "    const signed char * cptri = ((windowed == 0 && sloti < sh_end) ? sh_cells : cells) + sloti * 512; \\\n"
+    "    const float * sptri = ((windowed == 0 && sloti < sh_end) ? sh_scales : scales) + sloti * 4; \\\n"
     "    if (snap_cells != 0 && windowed != 0 && pi < npos - 1) { \\\n"
     "      const long long ki = (sloti - ((npos - 1) % cap) + cap) % cap; \\\n"
     "      if (ki < nbatch) { \\\n"
@@ -5533,10 +5545,13 @@ static const char * BI_KV_MP_SRC =
     "    long long npos, long long cap, long long groups,\n"
     "    long long windowed, long long nbatch,\n"
     "    const signed char * __restrict__ snap_cells,\n"
-    "    const float * __restrict__ snap_scales) {\n"
+    "    const float * __restrict__ snap_scales,\n"
+    "    const signed char * __restrict__ sh_cells,\n"
+    "    const float * __restrict__ sh_scales,\n"
+    "    long long sh_end) {\n"
     "  kv_attn_mp_body<2>(cells, scales, q0, q1, q2, q3, q4, q5, q6, q7,\n"
     "                     part, npos, cap, groups, windowed, nbatch,\n"
-    "                     snap_cells, snap_scales);\n"
+    "                     snap_cells, snap_scales, sh_cells, sh_scales, sh_end);\n"
     "}\n"
     "\n"
     "extern \"C\" __global__ __launch_bounds__(256) void kv_attn_partial_mp4(\n"
@@ -5550,10 +5565,13 @@ static const char * BI_KV_MP_SRC =
     "    long long npos, long long cap, long long groups,\n"
     "    long long windowed, long long nbatch,\n"
     "    const signed char * __restrict__ snap_cells,\n"
-    "    const float * __restrict__ snap_scales) {\n"
+    "    const float * __restrict__ snap_scales,\n"
+    "    const signed char * __restrict__ sh_cells,\n"
+    "    const float * __restrict__ sh_scales,\n"
+    "    long long sh_end) {\n"
     "  kv_attn_mp_body<4>(cells, scales, q0, q1, q2, q3, q4, q5, q6, q7,\n"
     "                     part, npos, cap, groups, windowed, nbatch,\n"
-    "                     snap_cells, snap_scales);\n"
+    "                     snap_cells, snap_scales, sh_cells, sh_scales, sh_end);\n"
     "}\n"
     "\n"
     "extern \"C\" __global__ __launch_bounds__(256) void kv_attn_partial_mp8(\n"
@@ -5567,10 +5585,13 @@ static const char * BI_KV_MP_SRC =
     "    long long npos, long long cap, long long groups,\n"
     "    long long windowed, long long nbatch,\n"
     "    const signed char * __restrict__ snap_cells,\n"
-    "    const float * __restrict__ snap_scales) {\n"
+    "    const float * __restrict__ snap_scales,\n"
+    "    const signed char * __restrict__ sh_cells,\n"
+    "    const float * __restrict__ sh_scales,\n"
+    "    long long sh_end) {\n"
     "  kv_attn_mp_body<8>(cells, scales, q0, q1, q2, q3, q4, q5, q6, q7,\n"
     "                     part, npos, cap, groups, windowed, nbatch,\n"
-    "                     snap_cells, snap_scales);\n"
+    "                     snap_cells, snap_scales, sh_cells, sh_scales, sh_end);\n"
     "}\n";
 
 static const char * BI_KV_M4_SRC =
@@ -9332,7 +9353,10 @@ static const char * BI_ATTN_H32_SRC =
     "    long long windowed, long long nbatch,\n"
     "    const signed char * __restrict__ snap_cells,\n"
     "    const float * __restrict__ snap_scales,\n"
-    "    long long fp4) {\n"
+    "    long long fp4,\n"
+    "    const signed char * __restrict__ sh_cells,\n"
+    "    const float * __restrict__ sh_scales,\n"
+    "    long long sh_end) {\n"
     "  const int tid = threadIdx.x;\n"
     "  const int warp = tid >> 5;\n"
     "  const int lane = tid & 31;\n"
@@ -9413,8 +9437,8 @@ static const char * BI_ATTN_H32_SRC =
     "      // the int8 tile's bytes; codes into rawt[0, 4096) with the same XOR piece swizzle (4 pieces\n"
     "      // a 64-B half), scales into rawt[4096, 5120) double-buffered 16 B a cell. A global layer\n"
     "      // never wraps, so there is no snapshot row to resolve here.\n"
-    "      const signed char * c4 = cells + slots * 256 + kvh * 64;\n"
-    "      const char * s4 = (const char *) scales + slots * 32 + kvh * 16;\n"
+    "      const signed char * c4 = ((windowed == 0 && slots < sh_end) ? sh_cells : cells) + slots * 256 + kvh * 64;\n"
+    "      const char * s4 = (const char *) ((windowed == 0 && slots < sh_end) ? sh_scales : scales) + slots * 32 + kvh * 16;\n"
     "      const int sw = lr & 3;\n"
     "      h32_cp16(rawt + lr * 128 + (lq ^ sw) * 16, c4 + lq * 16);\n"
     "      h32_cp16(rawt + lr * 128 + 64 + (lq ^ sw) * 16, c4 + 128 + lq * 16);\n"
@@ -9426,8 +9450,8 @@ static const char * BI_ATTN_H32_SRC =
     "      h32_cp_commit();\n"
     "      return;\n"
     "    }\n"
-    "    const signed char * cps = cells + slots * 512;\n"
-    "    const float * sps = scales + slots * 4;\n"
+    "    const signed char * cps = ((windowed == 0 && slots < sh_end) ? sh_cells : cells) + slots * 512;\n"
+    "    const float * sps = ((windowed == 0 && slots < sh_end) ? sh_scales : scales) + slots * 4;\n"
     "    if (snap_cells != 0 && windowed != 0 && pis < npos - 1) {\n"
     "      const long long ks = (slots - snap_base + cap) % cap;\n"
     "      if (ks < nbatch) { cps = snap_cells + ks * 512; sps = snap_scales + ks * 4; }\n"
@@ -9692,7 +9716,10 @@ static const char * BI_ATTN_H32_F32_SRC =
     "    long long windowed, long long nbatch,\n"
     "    const signed char * __restrict__ snap_cells,\n"
     "    const float * __restrict__ snap_scales,\n"
-    "    long long fp4) {\n"
+    "    long long fp4,\n"
+    "    const signed char * __restrict__ sh_cells,\n"
+    "    const float * __restrict__ sh_scales,\n"
+    "    long long sh_end) {\n"
     "  const int tid = threadIdx.x;\n"
     "  const int warp = tid >> 5;\n"
     "  const int lane = tid & 31;\n"
@@ -9773,8 +9800,8 @@ static const char * BI_ATTN_H32_F32_SRC =
     "      // the int8 tile's bytes; codes into rawt[0, 4096) with the same XOR piece swizzle (4 pieces\n"
     "      // a 64-B half), scales into rawt[4096, 5120) double-buffered 16 B a cell. A global layer\n"
     "      // never wraps, so there is no snapshot row to resolve here.\n"
-    "      const signed char * c4 = cells + slots * 256 + kvh * 64;\n"
-    "      const char * s4 = (const char *) scales + slots * 32 + kvh * 16;\n"
+    "      const signed char * c4 = ((windowed == 0 && slots < sh_end) ? sh_cells : cells) + slots * 256 + kvh * 64;\n"
+    "      const char * s4 = (const char *) ((windowed == 0 && slots < sh_end) ? sh_scales : scales) + slots * 32 + kvh * 16;\n"
     "      const int sw = lr & 3;\n"
     "      h32_cp16(rawt + lr * 128 + (lq ^ sw) * 16, c4 + lq * 16);\n"
     "      h32_cp16(rawt + lr * 128 + 64 + (lq ^ sw) * 16, c4 + 128 + lq * 16);\n"
@@ -9786,8 +9813,8 @@ static const char * BI_ATTN_H32_F32_SRC =
     "      h32_cp_commit();\n"
     "      return;\n"
     "    }\n"
-    "    const signed char * cps = cells + slots * 512;\n"
-    "    const float * sps = scales + slots * 4;\n"
+    "    const signed char * cps = ((windowed == 0 && slots < sh_end) ? sh_cells : cells) + slots * 512;\n"
+    "    const float * sps = ((windowed == 0 && slots < sh_end) ? sh_scales : scales) + slots * 4;\n"
     "    if (snap_cells != 0 && windowed != 0 && pis < npos - 1) {\n"
     "      const long long ks = (slots - snap_base + cap) % cap;\n"
     "      if (ks < nbatch) { cps = snap_cells + ks * 512; sps = snap_scales + ks * 4; }\n"
@@ -10064,7 +10091,10 @@ static const char * BI_ATTN_H32_R16_SRC =
     "    long long windowed, long long nbatch,\n"
     "    const signed char * __restrict__ snap_cells,\n"
     "    const float * __restrict__ snap_scales,\n"
-    "    long long fp4) {\n"
+    "    long long fp4,\n"
+    "    const signed char * __restrict__ sh_cells,\n"
+    "    const float * __restrict__ sh_scales,\n"
+    "    long long sh_end) {\n"
     "  const int tid = threadIdx.x;\n"
     "  const int warp = tid >> 5;\n"
     "  const int lane = tid & 31;\n"
@@ -10157,8 +10187,8 @@ static const char * BI_ATTN_H32_R16_SRC =
     "      // the int8 tile's bytes; codes into rawt[0, 4096) with the same XOR piece swizzle (4 pieces\n"
     "      // a 64-B half), scales into rawt[4096, 5120) double-buffered 16 B a cell. A global layer\n"
     "      // never wraps, so there is no snapshot row to resolve here.\n"
-    "      const signed char * c4 = cells + slots * 256 + kvh * 64;\n"
-    "      const char * s4 = (const char *) scales + slots * 32 + kvh * 16;\n"
+    "      const signed char * c4 = ((windowed == 0 && slots < sh_end) ? sh_cells : cells) + slots * 256 + kvh * 64;\n"
+    "      const char * s4 = (const char *) ((windowed == 0 && slots < sh_end) ? sh_scales : scales) + slots * 32 + kvh * 16;\n"
     "      const int sw = lr & 3;\n"
     "      h32_cp16(rawt + lr * 128 + (lq ^ sw) * 16, c4 + lq * 16);\n"
     "      h32_cp16(rawt + lr * 128 + 64 + (lq ^ sw) * 16, c4 + 128 + lq * 16);\n"
@@ -10170,8 +10200,8 @@ static const char * BI_ATTN_H32_R16_SRC =
     "      h32_cp_commit();\n"
     "      return;\n"
     "    }\n"
-    "    const signed char * cps = cells + slots * 512;\n"
-    "    const float * sps = scales + slots * 4;\n"
+    "    const signed char * cps = ((windowed == 0 && slots < sh_end) ? sh_cells : cells) + slots * 512;\n"
+    "    const float * sps = ((windowed == 0 && slots < sh_end) ? sh_scales : scales) + slots * 4;\n"
     "    if (snap_cells != 0 && windowed != 0 && pis < npos - 1) {\n"
     "      const long long ks = (slots - snap_base + cap) % cap;\n"
     "      if (ks < nbatch) { cps = snap_cells + ks * 512; sps = snap_scales + ks * 4; }\n"
@@ -12435,7 +12465,8 @@ int32_t bi_kv_put_l4(int64_t cells0, int64_t cells1, int64_t cells2, int64_t cel
 static int32_t bi_kv_attn_launch(const int64_t * qs, const int64_t * outs, int64_t nbatch,
                                  int64_t cells, int64_t scales, int64_t part, int64_t npos,
                                  int64_t cap, int64_t groups, int64_t windowed,
-                                 int64_t fp4, void * kpartial) {
+                                 int64_t fp4, int64_t sh_cells, int64_t sh_scales, int64_t sh_end,
+                                 void * kpartial) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) {
         return ready;
@@ -12445,6 +12476,14 @@ static int32_t bi_kv_attn_launch(const int64_t * qs, const int64_t * outs, int64
     bi_slot * s_part = resolve(part);
     if (s_cells == 0 || s_scales == 0 || s_part == 0) {
         return BI_ERR_UNKNOWN_HANDLE;
+    }
+    // vibe/page-share (WORKPLAN 3.2): `sh_end` positions at the head of a global layer are aliased
+    // to another cache's blocks (`sh_cells`/`sh_scales`), readable at the SAME offsets (the block
+    // table's identity map), so the kernel picks the base per position. sh_end == 0 is the shipped
+    // path: the shared pointers are never resolved nor dereferenced. When set, both buffers are
+    // size-checked against sh_end positions in the layer's own format.
+    if (sh_end < 0) {
+        return BI_ERR_SIZE_MISMATCH;
     }
     // A windowed layer reads only the newest `cap` positions, so `npos` may run past `cap`; a global
     // one is addressed linearly, so `npos > cap` would read past its cells into uninitialised memory
@@ -12481,6 +12520,24 @@ static int32_t bi_kv_attn_launch(const int64_t * qs, const int64_t * outs, int64
     int64_t cells_addr = s_cells->address;
     int64_t scales_addr = s_scales->address;
     int64_t part_addr = s_part->address;
+    // vibe/page-share: with sh_end == 0 the shared pointers alias the layer's own (never dereferenced,
+    // the kernel's `slot < sh_end` is false for every position); with sh_end > 0 they are resolved
+    // and size-checked against sh_end positions in the layer's own format.
+    int64_t sh_cells_addr = cells_addr;
+    int64_t sh_scales_addr = scales_addr;
+    if (sh_end > 0) {
+        bi_slot * s_shc = resolve(sh_cells);
+        bi_slot * s_shs = resolve(sh_scales);
+        if (s_shc == 0 || s_shs == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+        if (s_shc->bytes < (bi_size_t) (sh_end * (fp4 == 1 ? 256 : (fp4 == 2 ? 1024 : 512))) ||
+            s_shs->bytes < (bi_size_t) (sh_end * (fp4 == 1 ? 32 : 16))) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        sh_cells_addr = s_shc->address;
+        sh_scales_addr = s_shs->address;
+    }
     // A kernel takes all eight pointers whatever the batch, so the unused ones repeat position 0's:
     // the launch signature is the same one, and the kernel never reads a position past `nbatch`.
     int64_t q_addr[BI_KV_BATCH];
@@ -12493,7 +12550,8 @@ static int32_t bi_kv_attn_launch(const int64_t * qs, const int64_t * outs, int64
     void * pargs[] = {&cells_addr, &scales_addr,
                       &q_addr[0], &q_addr[1], &q_addr[2], &q_addr[3],
                       &q_addr[4], &q_addr[5], &q_addr[6], &q_addr[7],
-                      &part_addr, &npos, &cap, &groups, &windowed, &nbatch, &fp4};
+                      &part_addr, &npos, &cap, &groups, &windowed, &nbatch, &fp4,
+                      &sh_cells_addr, &sh_scales_addr, &sh_end};
     int rc = launch(kpartial, (unsigned) nbatch, (unsigned) groups, BI_KV_HEADS, 512,
                     1, 1, 0, (void *) stream(), pargs, 0);
     if (rc != 0) {
@@ -12521,7 +12579,23 @@ int32_t bi_kv_attn(int64_t cells, int64_t scales, int64_t q, int64_t part, int64
         outs[b] = out;
     }
     return bi_kv_attn_launch(qs, outs, 1, cells, scales, part, npos, cap, groups, windowed, fp4,
-                               g_kernel_kv_partial);
+                               0, 0, 0, g_kernel_kv_partial);
+}
+
+// vibe/page-share (WORKPLAN 3.2): `bi_kv_attn` with the shared-prefix alias -- `sh_end` positions at
+// the head of a global layer read from `sh_cells`/`sh_scales` (another cache's blocks, same offsets)
+// instead of the layer's own. sh_end == 0 is exactly `bi_kv_attn` above.
+int32_t bi_kv_attn_sh(int64_t cells, int64_t scales, int64_t sh_cells, int64_t sh_scales,
+                      int64_t sh_end, int64_t q, int64_t part, int64_t out,
+                      int64_t npos, int64_t cap, int64_t groups, int64_t windowed, int64_t fp4) {
+    int64_t qs[BI_KV_BATCH];
+    int64_t outs[BI_KV_BATCH];
+    for (int b = 0; b < (int) BI_KV_BATCH; b++) {
+        qs[b] = q;
+        outs[b] = out;
+    }
+    return bi_kv_attn_launch(qs, outs, 1, cells, scales, part, npos, cap, groups, windowed, fp4,
+                               sh_cells, sh_scales, sh_end, g_kernel_kv_partial);
 }
 
 // The same, over eight consecutive positions of one prefill batch: `npos` is the first position's
@@ -12536,7 +12610,7 @@ int32_t bi_kv_attn_batch(int64_t cells, int64_t scales,
     int64_t qs[BI_KV_BATCH] = {q0, q1, q2, q3, q4, q5, q6, q7};
     int64_t outs[BI_KV_BATCH] = {o0, o1, o2, o3, o4, o5, o6, o7};
     return bi_kv_attn_launch(qs, outs, nbatch, cells, scales, part, npos, cap, groups, windowed, fp4,
-                             g_kernel_kv_partial);
+                             0, 0, 0, g_kernel_kv_partial);
 }
 
 
@@ -12770,7 +12844,8 @@ int32_t bi_kv_snap_xfer(int64_t cells, int64_t scales, int64_t snap_cells, int64
 static int32_t bi_kv_attn_launch_m(const int64_t * qs, const int64_t * outs, int64_t nbatch,
                                    int64_t cells, int64_t scales, int64_t part, int64_t npos,
                                    int64_t cap, int64_t groups, int64_t windowed,
-                                   int64_t snap_cells, int64_t snap_scales, int64_t fp4) {
+                                   int64_t snap_cells, int64_t snap_scales, int64_t fp4,
+                                   int64_t sh_cells, int64_t sh_scales, int64_t sh_end) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) {
         return ready;
@@ -12853,11 +12928,32 @@ static int32_t bi_kv_attn_launch_m(const int64_t * qs, const int64_t * outs, int
         }
         smem_ready = 1;
     }
+    // vibe/page-share: sh_end == 0 aliases the layer's own pointers (never dereferenced); past 0
+    // the shared buffers are resolved and size-checked against sh_end positions in the format.
+    int64_t sh_cells_addr = cells_addr;
+    int64_t sh_scales_addr = scales_addr;
+    if (sh_end < 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (sh_end > 0) {
+        bi_slot * s_shc = resolve(sh_cells);
+        bi_slot * s_shs = resolve(sh_scales);
+        if (s_shc == 0 || s_shs == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+        if (s_shc->bytes < (bi_size_t) (sh_end * (fp4 == 1 ? 256 : (fp4 == 2 ? 1024 : 512))) ||
+            s_shs->bytes < (bi_size_t) (sh_end * (fp4 == 1 ? 32 : 16))) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        sh_cells_addr = s_shc->address;
+        sh_scales_addr = s_shs->address;
+    }
     void * pargs[] = {&cells_addr, &scales_addr,
                       &q_addr[0], &q_addr[1], &q_addr[2], &q_addr[3],
                       &q_addr[4], &q_addr[5], &q_addr[6], &q_addr[7],
                       &part_addr, &npos, &cap, &groups, &windowed, &nbatch,
-                      &snap_c_addr, &snap_s_addr, &fp4};
+                      &snap_c_addr, &snap_s_addr, &fp4,
+                      &sh_cells_addr, &sh_scales_addr, &sh_end};
     int rc = launch(g_kernel_kv_partial_m, 2, (unsigned) groups, 1, 256, 1, 1, BI_KV_M_SMEM,
                     (void *) stream(), pargs, 0);
     if (rc != 0) {
@@ -12883,7 +12979,8 @@ static int32_t bi_kv_attn_launch_m(const int64_t * qs, const int64_t * outs, int
 static int32_t bi_kv_attn_launch_mp(const int64_t * qs, const int64_t * outs, int64_t nbatch,
                                     int64_t cells, int64_t scales, int64_t part, int64_t npos,
                                     int64_t cap, int64_t groups, int64_t windowed,
-                                    int64_t snap_cells, int64_t snap_scales, int64_t depth) {
+                                    int64_t snap_cells, int64_t snap_scales, int64_t depth,
+                                    int64_t sh_cells, int64_t sh_scales, int64_t sh_end) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) {
         return ready;
@@ -12981,11 +13078,32 @@ static int32_t bi_kv_attn_launch_mp(const int64_t * qs, const int64_t * outs, in
         }
         *flagp = 1;
     }
+    // vibe/page-share: sh_end == 0 aliases the layer's own pointers (never dereferenced); past 0
+    // the shared buffers are resolved and size-checked against sh_end positions (int8 rows here:
+    // the mp kernels are the int8/fp4 batch arms, and the sh check uses the fp4-capable widths).
+    int64_t sh_cells_addr = cells_addr;
+    int64_t sh_scales_addr = scales_addr;
+    if (sh_end < 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (sh_end > 0) {
+        bi_slot * s_shc = resolve(sh_cells);
+        bi_slot * s_shs = resolve(sh_scales);
+        if (s_shc == 0 || s_shs == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+        if (s_shc->bytes < (bi_size_t) (sh_end * 512) || s_shs->bytes < (bi_size_t) (sh_end * 16)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        sh_cells_addr = s_shc->address;
+        sh_scales_addr = s_shs->address;
+    }
     void * pargs[] = {&cells_addr, &scales_addr,
                       &q_addr[0], &q_addr[1], &q_addr[2], &q_addr[3],
                       &q_addr[4], &q_addr[5], &q_addr[6], &q_addr[7],
                       &part_addr, &npos, &cap, &groups, &windowed, &nbatch,
-                      &snap_c_addr, &snap_s_addr};
+                      &snap_c_addr, &snap_s_addr,
+                      &sh_cells_addr, &sh_scales_addr, &sh_end};
     int rc = launch(kern, 2, (unsigned) groups, 1, 256, 1, 1, smem,
                     (void *) stream(), pargs, 0);
     if (rc != 0) {
@@ -13015,16 +13133,50 @@ int32_t bi_kv_attn_batch_mp(int64_t depth, int64_t cells, int64_t scales,
     int64_t qs[BI_KV_BATCH] = {q0, q1, q2, q3, q4, q5, q6, q7};
     int64_t outs[BI_KV_BATCH] = {o0, o1, o2, o3, o4, o5, o6, o7};
     return bi_kv_attn_launch_mp(qs, outs, nbatch, cells, scales, part, npos, cap, groups, windowed,
-                               snap_cells, snap_scales, depth);
+                               snap_cells, snap_scales, depth, 0, 0, 0);
+}
+
+// vibe/page-share (WORKPLAN 3.2): `bi_kv_attn_batch_mp` with the shared-prefix alias.
+int32_t bi_kv_attn_batch_mp_sh(int64_t depth, int64_t cells, int64_t scales,
+                               int64_t sh_cells, int64_t sh_scales, int64_t sh_end,
+                               int64_t q0, int64_t q1, int64_t q2, int64_t q3,
+                               int64_t q4, int64_t q5, int64_t q6, int64_t q7, int64_t part,
+                               int64_t o0, int64_t o1, int64_t o2, int64_t o3,
+                               int64_t o4, int64_t o5, int64_t o6, int64_t o7,
+                               int64_t npos, int64_t nbatch, int64_t cap, int64_t groups,
+                               int64_t windowed, int64_t snap_cells, int64_t snap_scales) {
+    int64_t qs[BI_KV_BATCH] = {q0, q1, q2, q3, q4, q5, q6, q7};
+    int64_t outs[BI_KV_BATCH] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    return bi_kv_attn_launch_mp(qs, outs, nbatch, cells, scales, part, npos, cap, groups, windowed,
+                               snap_cells, snap_scales, depth, sh_cells, sh_scales, sh_end);
 }
 
 // The same arguments as `bi_kv_attn_batch_f`; the batch rides in the block's M dimension.
 // P1b 32-cell prefill attention launcher (H32): the partial kernel writes
 // part[npos][32][groups][130], then the contiguous-output combine kernel folds it.
+int32_t bi_kv_attn_batch_h32_sh(int64_t cells, int64_t scales, int64_t sh_cells,
+                                int64_t sh_scales, int64_t sh_end,
+                                int64_t q, int64_t out,
+                                int64_t part, int64_t npos, int64_t nbatch, int64_t cap,
+                                int64_t groups, int64_t windowed, int64_t snap_cells,
+                                int64_t snap_scales, int64_t fp4);
 int32_t bi_kv_attn_batch_h32(int64_t cells, int64_t scales, int64_t q, int64_t out,
                              int64_t part, int64_t npos, int64_t nbatch, int64_t cap,
                              int64_t groups, int64_t windowed, int64_t snap_cells,
                              int64_t snap_scales, int64_t fp4) {
+    return bi_kv_attn_batch_h32_sh(cells, scales, 0, 0, 0, q, out, part, npos, nbatch, cap,
+                                   groups, windowed, snap_cells, snap_scales, fp4);
+}
+
+// vibe/page-share (WORKPLAN 3.2): `bi_kv_attn_batch_h32` with the shared-prefix alias -- `sh_end`
+// positions at the head of a global layer read from `sh_cells`/`sh_scales` (same offsets) instead
+// of the layer's own. sh_end == 0 is exactly `bi_kv_attn_batch_h32` above.
+int32_t bi_kv_attn_batch_h32_sh(int64_t cells, int64_t scales, int64_t sh_cells,
+                                int64_t sh_scales, int64_t sh_end,
+                                int64_t q, int64_t out,
+                                int64_t part, int64_t npos, int64_t nbatch, int64_t cap,
+                                int64_t groups, int64_t windowed, int64_t snap_cells,
+                                int64_t snap_scales, int64_t fp4) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) {
         return ready;
@@ -13138,9 +13290,30 @@ int32_t bi_kv_attn_batch_h32(int64_t cells, int64_t scales, int64_t q, int64_t o
         }
         smem_ready_h32 = 1;
     }
+    // vibe/page-share: sh_end == 0 aliases the layer's own pointers (never dereferenced); past 0
+    // the shared buffers are resolved and size-checked against sh_end positions in the format.
+    int64_t sh_cells_addr = cells_addr;
+    int64_t sh_scales_addr = scales_addr;
+    if (sh_end < 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (sh_end > 0) {
+        bi_slot * s_shc = resolve(sh_cells);
+        bi_slot * s_shs = resolve(sh_scales);
+        if (s_shc == 0 || s_shs == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+        if (s_shc->bytes < (bi_size_t) (sh_end * (fp4 == 1 ? 256 : (fp4 == 2 ? 1024 : 512))) ||
+            s_shs->bytes < (bi_size_t) (sh_end * (fp4 == 1 ? 32 : 16))) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        sh_cells_addr = s_shc->address;
+        sh_scales_addr = s_shs->address;
+    }
     void * pargs[] = {&cells_addr, &scales_addr, &q_addr, &part_addr,
                       &npos, &cap, &groups, &windowed, &nbatch,
-                      &snap_c_addr, &snap_s_addr, &fp4};
+                      &snap_c_addr, &snap_s_addr, &fp4,
+                      &sh_cells_addr, &sh_scales_addr, &sh_end};
     /* wide batches: grid.x = 2 kv heads x ntiles query tiles of R positions -- R = 4 shipped
        (32 tiles at nbatch = 64, the shipped geometry), R = 16 under BLOOD_ATTN_R16; the kernel
        decodes tile/kvh with a runtime divide in both cases */
@@ -13188,7 +13361,23 @@ int32_t bi_kv_attn_batch_m(int64_t cells, int64_t scales,
     int64_t qs[BI_KV_BATCH] = {q0, q1, q2, q3, q4, q5, q6, q7};
     int64_t outs[BI_KV_BATCH] = {o0, o1, o2, o3, o4, o5, o6, o7};
     return bi_kv_attn_launch_m(qs, outs, nbatch, cells, scales, part, npos, cap, groups, windowed,
-                               0, 0, fp4);
+                               0, 0, fp4, 0, 0, 0);
+}
+
+// vibe/page-share (WORKPLAN 3.2): `bi_kv_attn_batch_m` with the shared-prefix alias -- sh_end == 0
+// is exactly the call above.
+int32_t bi_kv_attn_batch_m_sh(int64_t cells, int64_t scales, int64_t sh_cells, int64_t sh_scales,
+                             int64_t sh_end,
+                             int64_t q0, int64_t q1, int64_t q2, int64_t q3,
+                             int64_t q4, int64_t q5, int64_t q6, int64_t q7, int64_t part,
+                             int64_t o0, int64_t o1, int64_t o2, int64_t o3,
+                             int64_t o4, int64_t o5, int64_t o6, int64_t o7,
+                             int64_t npos, int64_t nbatch, int64_t cap, int64_t groups,
+                             int64_t windowed, int64_t fp4) {
+    int64_t qs[BI_KV_BATCH] = {q0, q1, q2, q3, q4, q5, q6, q7};
+    int64_t outs[BI_KV_BATCH] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    return bi_kv_attn_launch_m(qs, outs, nbatch, cells, scales, part, npos, cap, groups, windowed,
+                               0, 0, fp4, sh_cells, sh_scales, sh_end);
 }
 
 // 8.72: the wrapped-ring eight-position attention.  Same as `bi_kv_attn_batch_m`, with the
@@ -13206,7 +13395,23 @@ int32_t bi_kv_attn_batch_m_wrap(int64_t cells, int64_t scales,
     int64_t qs[BI_KV_BATCH] = {q0, q1, q2, q3, q4, q5, q6, q7};
     int64_t outs[BI_KV_BATCH] = {o0, o1, o2, o3, o4, o5, o6, o7};
     return bi_kv_attn_launch_m(qs, outs, nbatch, cells, scales, part, npos, cap, groups, windowed,
-                               snap_cells, snap_scales, fp4);
+                               snap_cells, snap_scales, fp4, 0, 0, 0);
+}
+
+// vibe/page-share (WORKPLAN 3.2): `bi_kv_attn_batch_m_wrap` with the shared-prefix alias.
+int32_t bi_kv_attn_batch_m_wrap_sh(int64_t cells, int64_t scales, int64_t sh_cells,
+                                   int64_t sh_scales, int64_t sh_end,
+                                   int64_t q0, int64_t q1, int64_t q2, int64_t q3,
+                                   int64_t q4, int64_t q5, int64_t q6, int64_t q7, int64_t part,
+                                   int64_t o0, int64_t o1, int64_t o2, int64_t o3,
+                                   int64_t o4, int64_t o5, int64_t o6, int64_t o7,
+                                   int64_t npos, int64_t nbatch, int64_t cap, int64_t groups,
+                                   int64_t windowed, int64_t snap_cells, int64_t snap_scales,
+                                   int64_t fp4) {
+    int64_t qs[BI_KV_BATCH] = {q0, q1, q2, q3, q4, q5, q6, q7};
+    int64_t outs[BI_KV_BATCH] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    return bi_kv_attn_launch_m(qs, outs, nbatch, cells, scales, part, npos, cap, groups, windowed,
+                               snap_cells, snap_scales, fp4, sh_cells, sh_scales, sh_end);
 }
 
 // The same eight positions through the fused single-walk kernel: one walk loads a position's key and
@@ -13222,7 +13427,7 @@ int32_t bi_kv_attn_batch_f(int64_t cells, int64_t scales,
     int64_t qs[BI_KV_BATCH] = {q0, q1, q2, q3, q4, q5, q6, q7};
     int64_t outs[BI_KV_BATCH] = {o0, o1, o2, o3, o4, o5, o6, o7};
     return bi_kv_attn_launch(qs, outs, nbatch, cells, scales, part, npos, cap, groups, windowed, 0,
-                             g_kernel_kv_partial_f);
+                             0, 0, 0, g_kernel_kv_partial_f);
 }
 
 // Attention over one layer of four lanes in two launches, the partial and the fold, instead of the

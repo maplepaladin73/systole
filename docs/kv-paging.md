@@ -131,3 +131,46 @@ BLOOD_PACK=$HOME/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
   `cap >= ceil((pos0+rows-1)/KV_PAGE) * KV_PAGE` with `cells.bytes >= cap * 256`; 6b captures
   n = 600 positions from a src lane holding only its initial block and asserts both block tables
   bill `ceil(n/KV_PAGE)` (pre-fix this arm dies with the same SizeMismatch).
+
+## Item 3.2 — cross-lane prefix page sharing (branch `vibe/page-share`, BLOOD_PREFIX_SHARE=on, default OFF)
+
+With `BLOOD_KV_PAGED=on` blocks are shareable, so a lane reusing a cached prefix no longer copies
+the whole entry: `prefix_set_take` (glimmer_prefix.blood) marks the destination lane's page-table
+blocks `0..ceil(len/KV_PAGE)-1` as SHARED aliases of the source entry's blocks instead of running
+`prefix_copy`'s D2D copy.
+
+- The alias hangs off the existing page table: `KvPageTable` gains `sh_cells`/`sh_scales`/
+  `sh_end` (the aliased prefix length in positions; 0 = none, the default and the flag-off state), and
+  `KvLane` gains `sh_on`/`sh_slot` (which pool entry the lane aliases). Because the paged layout is
+  the identity map -- block `b` at byte offset `b * KV_PAGE * row_bytes` in EVERY buffer -- the
+  entry's block `b` sits at the SAME offset in the entry's buffer, so a read of position `p < sh_end`
+  just switches base pointer: the read kernels (`kv_attn_partial`, `_f`, `_m`, the `mp` twins, and
+  the three `h32` kernels in vendor/cuda/shim.c) take `sh_cells`/`sh_scales`/`sh_end` and pick the base
+  per position (`slot < sh_end ? sh_cells : cells`); with `sh_end == 0` the ternary never fires, so
+  the flag-off path is byte-identical to main. New `bi_*_sh` shim entries and `cuda.Gpu.*_sh` service
+  fns carry the triple; the old entries pass 0 and are untouched. Bit-identity holds because the
+  same bytes are read in the same order by the same arithmetic -- only the base pointer differs.
+- Refcounted, free only when both drop: `PrefixSlot.refs` counts the lanes aliasing an entry.
+  `prefix_set_fill` skips slots with `refs > 0` (a capture would rewrite blocks lanes still read),
+  so an entry's blocks are only overwritten/freed once no lane aliases them;
+  `prefix_set_release_lane` (called at lane admission in serve4, before the block-table reset)
+  decrements the slot and clears the lane's alias fields.
+- Copy-on-write: any put to a position inside a shared block first materializes the shared blocks
+  from that block up into the lane's OWN buffer (`kv_page_cow`, one `res_copy` per format row over
+  the block range, offsets equal by the identity map) and shrinks `sh_end` to the block start, so a
+  shared block is never written through and the alias stays a prefix. In the serving flow this fires
+  exactly once per take -- the partial last block the first tail position lands in -- so the copy is
+  one block per layer, not the entry. All put wrappers call it after `kv_page_ensure` (`kv_write`,
+  `kv_put_dev`, `kv_put_dev8`, `kv_put_dev64`, `kv_put_dev4_tab`).
+- Windowed rings are not paged and stay copied as today (the ring is a snapshot, not a store).
+- The flag refuses to activate without paging: `prefix_share_on()` is
+  `BLOOD_PREFIX_SHARE && BLOOD_KV_PAGED`; serve4 prints the refusal when SHARE is set but PAGED is not.
+- Gate: `prototype/zz_s49_pageshare.blood` — arms 1-2 run without a pack (flags/alias/accounting/
+  read parity on scalar+batch_m+h32 / CoW pool-block hash / refcount+release), arm 3 with
+  BLOOD_PACK (cut=2000, partial last block: shared take vs copied take vs from-empty bit-identical
+  logits, pool prefix cells and taken-lane tail cells bit-identical, CoW'd pool block hash unchanged).
+  Run the file twice: with and without BLOOD_PREFIX_SHARE (the flag-off run is the
+  byte-identical-to-main arm). Served A/B: server from this worktree with
+  `BLOOD_KV_PAGED=1 BLOOD_PREFIX_SHARE=1 BLOOD_PREFIX_POOL=4` vs `BLOOD_KV_PAGED=1 BLOOD_PREFIX_POOL=4`,
+  bench the shared2_ext prompt's prefill wall/tps in both (the take log line says
+  'pages shared, no copy' vs '(copied)'); the copy path measured 15684 tps at s50 ppfix2.

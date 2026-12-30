@@ -1,0 +1,594 @@
+/// Cross-lane prefix PAGE sharing's gates (vibe/page-share, WORKPLAN 2026-12-30 item 3.2, the
+/// sglang RadixAttention analog on top of vibe/kv-paging's block table).
+///
+/// BLOOD_PREFIX_SHARE=on (default OFF) and BLOOD_KV_PAGED=on together make `prefix_set_take` mark
+/// the destination lane's page-table blocks 0..ceil(len/KV_PAGE)-1 as SHARED aliases of the pool
+/// entry's blocks (refcounted on the slot: freed/captured-over only when no lane aliases them,
+/// "both drop") instead of the whole-entry D2D copy (`prefix_copy`). Because the paged layout is the
+/// identity map -- block b at byte offset `b * KV_PAGE * row_bytes` in EVERY buffer -- the read
+/// kernels resolve the alias per position and read the entry's buffer at the SAME offset, so reuse
+/// is bit-identical to a copy; any put inside a shared block copy-on-writes first (`kv_page_cow`:
+/// materialize the block into the lane's own buffer, shrink the alias), so a shared block is never
+/// written through. Windowed rings are not paged and stay copied as today. The flag REFUSES to
+/// activate without BLOOD_KV_PAGED (`prefix_share_on` is false then, `prefix_share_refused` is true).
+///
+/// Arms:
+///   1. flags and defaults: the env parse, the refusal without paging, KV_PAGE, and that every
+///      default page table/lane carries no alias (sh_end == 0, sh_on == false, kv_page_sh zero).
+///   2. no pack: alias + accounting + read parity + CoW + refcount + release on the kv API.
+///      Capture n=600 positions (3 blocks, the cut NOT block-aligned so the last block is
+///      partial) into a paged pool, take into lane 1, then:
+///        - shared (flags on): lane 1's page table has sh_end == 768 aliasing the entry's buffers,
+///          the slot's refs == 1, blocks still billed ceil(600/256) == 3; scalar `kv_attend`,
+///          batched `kv_attend_dev8` and H32 `kv_attend_dev64` on lane 1 are BIT-identical to
+///          lane 0; a `kv_write` at pos 600 (inside shared block 2) copy-on-writes: the pool
+///          entry's block-2 hash is UNCHANGED, the lane's own block 2 equals the pool's except
+///          position 600, sh_end shrinks to 512; a second capture while refs == 1 is refused
+///          (-1); `prefix_set_release_lane` drops refs to 0 and clears the alias.
+///        - copied (flag off, this run's env): take copies -- sh_end == 0, refs == 0, and the
+///          take lane's cells equal the pool's (the byte-identical-to-main copy path).
+///   3. BLOOD_PACK: the engine claim. cut = 2000 (NOT a multiple of 256, so the take's last block
+///      is partial and the first tail write CoWs it), plen = 2064. From-empty prefill (arm A) vs a
+///      take (arm T, shared with the flags on / copied with them off) vs a copied take (arm C,
+///      prefix_take): the tail prefill's logits are bit-identical across all three, the pool entry's
+///      prefix cells are bit-identical to arm A's, arm T's tail cells (from the CoW'd block up)
+///      are bit-identical to arm A's, and the pool entry's CoW'd block-7 hash is unchanged after
+///      the whole tail prefill.
+///
+/// Commands (GPU window; run in this worktree's prototype dir; the arms read the flags from the
+/// env, so run the file twice -- with and without BLOOD_PREFIX_SHARE):
+///   export PATH=$HOME/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+///   BLOOD_KV_PAGED=1 BLOOD_PREFIX_SHARE=1 blood test zz_s49_pageshare.blood --release --show-output            # arms 1-2, shared
+///   BLOOD_KV_PAGED=1 BLOOD_PREFIX_SHARE=1 BLOOD_PACK=<pack> blood test zz_s49_pageshare.blood --release --show-output -k 'arm 3'  # engine, shared
+///   BLOOD_KV_PAGED=1 blood test zz_s49_pageshare.blood --release --show-output                                  # arms 1-2, flag off (copy)
+///   BLOOD_KV_PAGED=1 BLOOD_PACK=<pack> blood test zz_s49_pageshare.blood --release --show-output -k 'arm 3'      # engine, flag off
+///   # served A/B (shared2_ext prefill wall vs the copy path; the s50 ppfix2 copy hit measured
+///   # 15684 tps): start the server from this worktree's build, once per arm, and bench the
+///   # shared2_ext prompt (28000 tokens extending the captured entry):
+///   BLOOD_KV_PAGED=1 BLOOD_PREFIX_SHARE=1 BLOOD_PREFIX_POOL=4 BLOOD_PACK=<pack> BLOOD_SERVE4_PORT=8011 <server binary>  # logs 'pages shared, no copy'
+///   BLOOD_KV_PAGED=1 BLOOD_PREFIX_POOL=4 BLOOD_PACK=<pack> BLOOD_SERVE4_PORT=8011 <server binary>                       # logs '(copied)'
+///   grep the take lines; compare the shared2_ext request's prefill tps between the arms.
+namespace glimmer
+
+/// Bit-identity of two host vectors: every f32 exactly equal.
+priv fn s49_same(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// A hash over the f32 bits of a host slice (the CoW assert's "compare hashes"): each word's two
+/// 32-bit halves folded through the 31-bit LCG `mix`, so no product can overflow a guarded build.
+priv fn s49_hash(v: [f32]) -> u64 {
+    let acc: u64 = 88172645463325252u64 % 2147483648u64
+    for i in 0..v.len() {
+        let b = v[i].to_bits().to_u64()
+        let lo = b % 4294967296u64
+        let hi = b / 4294967296u64
+        let a1 = (acc ^ lo) % 2147483648u64
+        let a2 = (a1 * 1103515245u64 + 12345u64) % 2147483648u64
+        let a3 = (a2 ^ hi) % 2147483648u64
+        let acc2 = (a3 * 1103515245u64 + 12345u64) % 2147483648u64
+        acc = acc2
+    }
+    acc
+}
+
+/// Hash of one block of a layer's cells buffer: words `[b*KV_PAGE, (b+1)*KV_PAGE) * wpp`,
+/// downloaded from the card first.
+priv fn s49_block_hash(buf: cuda.Buffer, b: u64, wpp: u64) -> u64 needs { cuda.Gpu } fails { cuda.Error } {
+    let n = buf.bytes / 4u64
+    let got: Vec<f32> = blood_inference.zeros(n)
+    cuda.Gpu.download(buf, mut got.view_of_mut())?
+    let from = b * KV_PAGE * wpp
+    let to = (b + 1u64) * KV_PAGE * wpp
+    let slice: Vec<f32> = blood_inference.zeros(to - from)
+    for i in 0..to - from {
+        slice[i] = got[from + i]
+    }
+    s49_hash(slice.view_of())
+}
+
+test "s49 arm 1 (flags and defaults): env parse, refusal without paging, zero aliases by default" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        assert KV_PAGE == 256u64
+        // the flag itself: on only with paging; refused (but off) without it
+        match std.sys.Env.var("BLOOD_PREFIX_SHARE") {
+            .None => {
+                assert !prefix_share_on()
+                assert !prefix_share_refused()
+            },
+            .Some(_) => {
+                assert prefix_share_on() == kv_paged_on()
+                assert prefix_share_refused() == !kv_paged_on()
+                assert prefix_share_on() == (env_on(std.sys.Env.var("BLOOD_PREFIX_SHARE")) && env_on(std.sys.Env.var("BLOOD_KV_PAGED")))
+            },
+        }
+        // a default paged cache/lane carries no alias
+        let c = kv_new_sized(2u64, 1024u64, 64u64, 128u64, false, true)?
+        assert c.paged
+        for lane in 0..2u64 {
+            assert !c.lanes[lane].sh_on
+            for l in 0..N_LAYER {
+                let pt = c.lanes[lane].pages[l].clone()
+                assert pt.sh_end == 0u64
+                assert pt.sh_cells.handle == 0u64
+                assert pt.sh_scales.handle == 0u64
+                let (a, b, e) = kv_page_sh(c, lane, l)
+                assert e == 0u64 && a.handle == 0u64 && b.handle == 0u64
+            }
+        }
+        // unpaged cache: kv_page_sh is zeros too
+        let u = kv_new_sized(1u64, 512u64, 64u64, 128u64)?
+        let (a, b, e) = kv_page_sh(u, 0u64, 3u64)
+        assert e == 0u64 && a.handle == 0u64 && b.handle == 0u64
+        kv_free(u)
+        kv_free(c)
+        let on = prefix_share_on()
+        let refused = prefix_share_refused()
+        let paged = kv_paged_on()
+        std.sys.Stdio.write_out("  s49 arm 1: BLOOD_PREFIX_SHARE on=${on} refused=${refused} (paged on=${paged}); default page tables carry no alias\n") catch { _ => () }
+    }
+}
+
+/// Arm 2: the kv-API claim -- alias, accounting, bit-identical reads on all three read kernels,
+/// copy-on-write (pool block hash unchanged), refcount/refusal/release. Branches on the env so the
+/// same arm is the flag-off (copied, byte-identical-to-main) run when BLOOD_PREFIX_SHARE is unset.
+test "s49 arm 2: shared take aliases the pages; reads bit-identical; CoW leaves the pool block unchanged" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cap = 4096u64
+        let (kv0, kv1) = kv_new_lanes_fp4(2u64, cap, false, true)?
+        assert kv0.paged && kv1.paged
+        let gl = 3u64 // a global fp4 layer in kv0
+        let cl = 19u64 // a core layer in kv1
+        let n = 600u64 // the cut: NOT block-aligned (600 = 2*256 + 88), so block 2 is partial
+        let k = (n + KV_PAGE - 1u64) / KV_PAGE // 3 blocks
+
+        // lane 0 holds the prompt's first n positions on both caches' layers
+        for pos in 0..n {
+            let kk = blood_inference.pattern(KV_ROWS, 100u64 + pos)
+            let vv = blood_inference.pattern(KV_ROWS, 500u64 + pos)
+            kv_write(mut kv0, 0u64, gl, pos, kk.view_of(), vv.view_of())?
+            kv_write(mut kv1, 0u64, cl, pos, kk.view_of(), vv.view_of())?
+        }
+        assert kv0.lanes[0u64].pages[gl].blocks == k
+
+        // the prompt: n + 8 tokens, so the take is a strict extension
+        let plen = n + 8u64
+        let prompt: Vec<u32> = Vec.with_capacity(plen)
+        for i in 0..plen {
+            prompt.push((17u64 + i * 7919u64 % 200000u64).to_u32())
+        }
+        let eb = prefix_set_entry_bytes(false)
+        let set = prefix_set_new(1u64, eb, false, true)?
+        assert set.funded == 1u64
+        let got = prefix_set_fill(mut set, mut kv0, mut kv1, 0u64, prompt.view_of(), n)?
+        assert got == n.to_i64()
+        // the pool entry billed ceil(n/256) blocks on its paged layers
+        assert set.entries[0u64].pool.cache0.lanes[0u64].pages[gl].blocks == k
+        assert set.entries[0u64].pool.cache1.lanes[0u64].pages[cl].blocks == k
+
+        let m = prefix_set_match(mut set, prompt.view_of())
+        assert m == n
+        assert set.hit == 0u64
+
+        // the pool entry's block-2 hash BEFORE the take/CoW (fp4 cells: 64 words a position)
+        let pool_block2_before = s49_block_hash(set.entries[0u64].pool.cache0.lanes[0u64].layers[gl].cells, 2u64, 64u64)?
+
+        // the take into lane 1
+        prefix_set_take(mut set, mut kv0, mut kv1, 1u64)?
+        let shared = prefix_share_on()
+        let pt1 = kv0.lanes[1u64].pages[gl].clone()
+        if shared {
+            // ALIASED: blocks 0..2 of lane 1 are shared aliases of the entry's blocks; the slot is
+            // refcounted; the lane's own blocks over the range are still billed (for the CoW)
+            assert pt1.sh_end == k * KV_PAGE
+            assert pt1.sh_cells.handle == set.entries[0u64].pool.cache0.lanes[0u64].layers[gl].cells.handle
+            assert pt1.sh_scales.handle == set.entries[0u64].pool.cache0.lanes[0u64].layers[gl].scales.handle
+            assert pt1.blocks == k
+            assert kv0.lanes[1u64].sh_on && kv0.lanes[1u64].sh_slot == 0u64
+            assert set.entries[0u64].refs == 1u64
+            assert kv1.lanes[1u64].sh_on
+            assert kv1.lanes[1u64].pages[cl].sh_end == k * KV_PAGE
+            // the windowed rings are NOT aliased (they are copied)
+            let wl = 0u64
+            assert kv0.lanes[1u64].pages[wl].sh_end == 0u64
+        } else {
+            // flag off: the copied take -- no alias, no refcount
+            assert pt1.sh_end == 0u64
+            assert !kv0.lanes[1u64].sh_on
+            assert set.entries[0u64].refs == 0u64
+            assert pt1.blocks == k
+        }
+
+        // read parity on all three read kernels: lane 1 (alias or copy) vs lane 0, bit-identical
+        let q = blood_inference.pattern(32u64 * 128u64, 7u64)
+        let spans: Vec<u64> = Vec.with_capacity(5u64)
+        spans.push(1u64)
+        spans.push(255u64)
+        spans.push(256u64)
+        spans.push(300u64)
+        spans.push(n)
+        for s in 0..spans.len() {
+            let npos = spans[s]
+            let a = kv_attend(kv0, 0u64, gl, q.view_of(), npos)?
+            let b = kv_attend(kv0, 1u64, gl, q.view_of(), npos)?
+            assert s49_same(a.view_of(), b.view_of())
+        }
+        // the batched 8-position read (batch_m) at npos0 = n - 8
+        let qs: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let os0: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let os1: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for i in 0..8u64 {
+            let qb = cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?
+            cuda.Gpu.upload(qb, blood_inference.pattern(32u64 * 128u64, 71u64 + i).view_of())?
+            qs.push(qb)
+            os0.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+            os1.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+        }
+        kv_attend_dev8(kv0, 0u64, gl, qs[0u64], qs[1u64], qs[2u64], qs[3u64], qs[4u64], qs[5u64], qs[6u64], qs[7u64],
+            os0[0u64], os0[1u64], os0[2u64], os0[3u64], os0[4u64], os0[5u64], os0[6u64], os0[7u64], n - 8u64, 0u64)?
+        kv_attend_dev8(kv0, 1u64, gl, qs[0u64], qs[1u64], qs[2u64], qs[3u64], qs[4u64], qs[5u64], qs[6u64], qs[7u64],
+            os1[0u64], os1[1u64], os1[2u64], os1[3u64], os1[4u64], os1[5u64], os1[6u64], os1[7u64], n - 8u64, 0u64)?
+        cuda.Gpu.sync()?
+        for i in 0..8u64 {
+            let h0: Vec<f32> = blood_inference.zeros(32u64 * 128u64)
+            let h1: Vec<f32> = blood_inference.zeros(32u64 * 128u64)
+            cuda.Gpu.download(os0[i], mut h0.view_of_mut())?
+            cuda.Gpu.download(os1[i], mut h1.view_of_mut())?
+            assert s49_same(h0.view_of(), h1.view_of())
+        }
+        // the H32 chunk read at pos0 = n - 64, rows = 64 (attends up to n)
+        let rows = 64u64
+        let q64 = cuda.Gpu.alloc(rows * 32u64 * 128u64 * 4u64)?
+        cuda.Gpu.upload(q64, blood_inference.pattern(rows * 32u64 * 128u64, 11u64).view_of())?
+        let o64a = cuda.Gpu.alloc(rows * 32u64 * 128u64 * 4u64)?
+        let o64b = cuda.Gpu.alloc(rows * 32u64 * 128u64 * 4u64)?
+        kv_attend_dev64(mut kv0, 0u64, gl, q64, o64a, n - rows, false, rows)?
+        kv_attend_dev64(mut kv0, 1u64, gl, q64, o64b, n - rows, false, rows)?
+        cuda.Gpu.sync()?
+        let ha: Vec<f32> = blood_inference.zeros(rows * 32u64 * 128u64)
+        let hb: Vec<f32> = blood_inference.zeros(rows * 32u64 * 128u64)
+        cuda.Gpu.download(o64a, mut ha.view_of_mut())?
+        cuda.Gpu.download(o64b, mut hb.view_of_mut())?
+        assert s49_same(ha.view_of(), hb.view_of())
+        std.sys.Stdio.write_out("  s49 arm 2: scalar/batch_m/h32 reads on the taken lane bit-identical to lane 0 (shared=${shared})\n") catch { _ => () }
+
+        // the CoW assert: write position n (inside shared block 2 when shared) on lane 1
+        let k600 = blood_inference.pattern(KV_ROWS, 9001u64)
+        let v600 = blood_inference.pattern(KV_ROWS, 9002u64)
+        kv_write(mut kv0, 1u64, gl, n, k600.view_of(), v600.view_of())?
+        let pool_block2_after = s49_block_hash(set.entries[0u64].pool.cache0.lanes[0u64].layers[gl].cells, 2u64, 64u64)?
+        // the pool entry's block is UNCHANGED (never written through the alias)
+        assert pool_block2_after == pool_block2_before
+        if shared {
+            // the alias shrank to block 2's start: blocks 0..1 still alias, block 2 is the lane's own
+            let pt1b = kv0.lanes[1u64].pages[gl].clone()
+            assert pt1b.sh_end == 2u64 * KV_PAGE
+            assert pt1b.blocks == k
+            // the lane's own block 2 equals the pool's except position n (64 cell words)
+            let lay_l = kv0.lanes[1u64].layers[gl]
+            let lay_p = set.entries[0u64].pool.cache0.lanes[0u64].layers[gl]
+            let nl = lay_l.cells.bytes / 4u64
+            let gl_l: Vec<f32> = blood_inference.zeros(nl)
+            cuda.Gpu.download(lay_l.cells, mut gl_l.view_of_mut())?
+            let np = lay_p.cells.bytes / 4u64
+            let gl_p: Vec<f32> = blood_inference.zeros(np)
+            cuda.Gpu.download(lay_p.cells, mut gl_p.view_of_mut())?
+            let diff = 0u64
+            let diff_outside = 0u64
+            for i in 0..KV_PAGE * 64u64 {
+                let w = 2u64 * KV_PAGE * 64u64 + i
+                if gl_l[w].to_bits() != gl_p[w].to_bits() {
+                    diff = diff + 1u64
+                    let pos_in_block = i / 64u64
+                    if pos_in_block != n - 2u64 * KV_PAGE {
+                        diff_outside = diff_outside + 1u64
+                    }
+                }
+            }
+            assert diff == 64u64 // exactly position n's 64 cell words differ
+            assert diff_outside == 0u64
+            // a read up to n-1 still agrees with lane 0
+            let a = kv_attend(kv0, 0u64, gl, q.view_of(), n)?
+            let b = kv_attend(kv0, 1u64, gl, q.view_of(), n)?
+            assert s49_same(a.view_of(), b.view_of())
+            std.sys.Stdio.write_out("  s49 arm 2: CoW at pos ${n} inside shared block 2 -- pool block hash unchanged, lane own block differs in exactly pos ${n}'s 64 words, sh_end -> ${2u64 * KV_PAGE}\n") catch { _ => () }
+        } else {
+            // flag off: no alias to CoW; the write landed in the lane's own (copied) block
+            let pt1b = kv0.lanes[1u64].pages[gl].clone()
+            assert pt1b.sh_end == 0u64
+            std.sys.Stdio.write_out("  s49 arm 2 (flag off): take copied -- pool block hash unchanged, no alias, sh_end 0\n") catch { _ => () }
+        }
+
+        // refcount: while the lane aliases the entry (shared), a capture into the slot is refused
+        if shared {
+            let prompt2: Vec<u32> = Vec.with_capacity(plen)
+            for i in 0..plen {
+                prompt2.push((31u64 + i * 104729u64 % 200000u64).to_u32())
+            }
+            let got2 = prefix_set_fill(mut set, mut kv0, mut kv1, 0u64, prompt2.view_of(), n)?
+            assert got2 == -1i64 // the only funded slot has refs == 1: capture refused
+            // release the lane: refs drop, alias cleared, block tables reset
+            prefix_set_release_lane(mut set, mut kv0, mut kv1, 1u64)
+            assert set.entries[0u64].refs == 0u64
+            assert !kv0.lanes[1u64].sh_on
+            assert kv0.lanes[1u64].pages[gl].sh_end == 0u64
+            assert kv0.lanes[1u64].pages[gl].blocks == 0u64
+            // now the capture can land
+            let got3 = prefix_set_fill(mut set, mut kv0, mut kv1, 0u64, prompt2.view_of(), n)?
+            assert got3 == n.to_i64()
+            std.sys.Stdio.write_out("  s49 arm 2: capture refused while refs==1, accepted after release (refs back to 0)\n") catch { _ => () }
+        }
+
+        for i in 0..8u64 {
+            let _ = cuda.Gpu.release(qs[i]) catch { _ => () }
+            let _ = cuda.Gpu.release(os0[i]) catch { _ => () }
+            let _ = cuda.Gpu.release(os1[i]) catch { _ => () }
+        }
+        let _ = cuda.Gpu.release(q64) catch { _ => () }
+        let _ = cuda.Gpu.release(o64a) catch { _ => () }
+        let _ = cuda.Gpu.release(o64b) catch { _ => () }
+        kv_free(kv0)
+        kv_free(kv1)
+        prefix_set_free(set)
+    }
+}
+
+/// Arm 3 (BLOOD_PACK): the engine claim -- a take prefills the tail bit-identically to a
+/// from-empty prefill AND to a copied take, and the CoW'd block leaves the pool entry unchanged.
+/// cut = 2000 (partial last block: the first tail write CoWs it), plen = 2064. Run with the flags on
+/// for the shared arm; run again with BLOOD_PREFIX_SHARE unset for the copied arm (same asserts; the
+/// take copies).
+test "s49 arm 3 (BLOOD_PACK): reuse bit-identical logits/cells vs from-empty and vs copied reuse" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        let cut = 2000u64 // NOT a multiple of 256: the take's last block (7) is partial, the first tail write CoWs it
+        let plen = 2064u64
+        let prompt: Vec<u32> = Vec.with_capacity(plen)
+        let state = 88172645463325252u64 % 2147483648u64
+        for i in 0..plen {
+            state = (state * 1103515245u64 + 12345u64) % 2147483648u64
+            prompt.push((state % VOCAB_ROWS).to_u32())
+        }
+
+        let cap = 4096u64
+        let a0 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, 0u64, N_LAYER, false, true) catch { failure => { p.close()?; fail failure } }
+        let a1 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, CORE_START, CORE_END, false, true) catch { failure => { p.close()?; fail failure } }
+        let s0 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, 0u64, N_LAYER, false, true) catch { failure => { p.close()?; fail failure } }
+        let s1 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, CORE_START, CORE_END, false, true) catch { failure => { p.close()?; fail failure } }
+        let t0 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, 0u64, N_LAYER, false, true) catch { failure => { p.close()?; fail failure } }
+        let t1 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, CORE_START, CORE_END, false, true) catch { failure => { p.close()?; fail failure } }
+        let c0 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, 0u64, N_LAYER, false, true) catch { failure => { p.close()?; fail failure } }
+        let c1 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, CORE_START, CORE_END, false, true) catch { failure => { p.close()?; fail failure } }
+        assert a0.paged && t0.paged
+
+        // the paged pool (one funded entry)
+        let eb = prefix_set_entry_bytes(false)
+        let set = prefix_set_new(1u64, eb, false, true) catch { failure => { p.close()?; fail failure } }
+
+        let phases: Vec<f32> = Vec.with_capacity(0u64)
+        let run_chunk = false
+        let head_all = false
+
+        // arm A: from-empty prefill of the whole prompt
+        let gotA: Vec<f32> = Vec.with_capacity(0u64)
+        let at = 0u64
+        while at < plen {
+            let eight: Vec<u32> = Vec.with_capacity(PREFILL_K)
+            for j in 0..PREFILL_K {
+                eight.push(prompt[at + j])
+            }
+            gotA = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
+                dev, p, g, eight.view_of(), at, mut a0, mut a1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
+            at = at + PREFILL_K
+        }
+        std.sys.Stdio.write_out("  s49 arm 3: arm A from-empty prefill done (${plen} tokens)\n") catch { _ => () }
+
+        // capture at the cut from the shared pair's lane 0 (2000 = 250 chunks exactly, rings as-of cut)
+        let at2 = 0u64
+        while at2 < cut {
+            let eight: Vec<u32> = Vec.with_capacity(PREFILL_K)
+            for j in 0..PREFILL_K {
+                eight.push(prompt[at2 + j])
+            }
+            let _ = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
+                dev, p, g, eight.view_of(), at2, mut s0, mut s1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
+            at2 = at2 + PREFILL_K
+        }
+        let got = prefix_set_fill(mut set, mut s0, mut s1, 0u64, prompt.view_of(), cut) catch { failure => { p.close()?; fail failure } }
+        assert got == cut.to_i64()
+        let m = prefix_set_match(mut set, prompt.view_of())
+        assert m == cut
+        // the pool entry's block-7 hash BEFORE the tail prefill (the block the first tail write CoWs)
+        let pool_b7_before = s49_block_hash(set.entries[0u64].pool.cache0.lanes[0u64].layers[3u64].cells, 7u64, 64u64) catch { failure => { p.close()?; fail failure } }
+
+        // arm T: the take into pair T (shared with the flags on, copied with them off)
+        prefix_set_take(mut set, mut t0, mut t1, 0u64) catch { failure => { p.close()?; fail failure } }
+        let shared = prefix_share_on()
+        if shared {
+            assert t0.lanes[0u64].sh_on
+            assert t0.lanes[0u64].pages[3u64].sh_end == 8u64 * KV_PAGE // ceil(2000/256) = 8 blocks
+            assert set.entries[0u64].refs == 1u64
+        } else {
+            assert !t0.lanes[0u64].sh_on
+            assert t0.lanes[0u64].pages[3u64].sh_end == 0u64
+            assert set.entries[0u64].refs == 0u64
+        }
+        // arm C: the copied take (prefix_take, the single-pool copy API) into pair C
+        prefix_take(mut set.entries[set.hit].pool, mut c0, mut c1, 0u64) catch { failure => { p.close()?; fail failure } }
+        assert c0.lanes[0u64].pages[3u64].sh_end == 0u64
+
+        // the tail prefill on both taken lanes
+        let gotT: Vec<f32> = Vec.with_capacity(0u64)
+        let at3 = cut
+        while at3 < plen {
+            let eight: Vec<u32> = Vec.with_capacity(PREFILL_K)
+            for j in 0..PREFILL_K {
+                eight.push(prompt[at3 + j])
+            }
+            gotT = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
+                dev, p, g, eight.view_of(), at3, mut t0, mut t1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
+            at3 = at3 + PREFILL_K
+        }
+        let gotC: Vec<f32> = Vec.with_capacity(0u64)
+        let at4 = cut
+        while at4 < plen {
+            let eight: Vec<u32> = Vec.with_capacity(PREFILL_K)
+            for j in 0..PREFILL_K {
+                eight.push(prompt[at4 + j])
+            }
+            gotC = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
+                dev, p, g, eight.view_of(), at4, mut c0, mut c1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
+            at4 = at4 + PREFILL_K
+        }
+
+        // the pack is no longer needed: close it here so the download/compare phase below can use
+        // bare `?` (a failed assert exits the test without an open pack to leak)
+        p.close()?
+
+        // logits: take vs from-empty vs copied -- bit-identical
+        assert s49_same(gotA.view_of(), gotT.view_of())
+        assert s49_same(gotA.view_of(), gotC.view_of())
+        assert s49_same(gotT.view_of(), gotC.view_of())
+        let mode = if shared { "shared" } else { "copied" }
+        std.sys.Stdio.write_out("  s49 arm 3: logits bit-identical: take(${mode}) vs from-empty vs copied (${gotA.len()} logits)\n") catch { _ => () }
+
+        // the pool entry's CoW'd block 7 is UNCHANGED after the whole tail prefill
+        let pool_b7_after = s49_block_hash(set.entries[0u64].pool.cache0.lanes[0u64].layers[3u64].cells, 7u64, 64u64)?
+        assert pool_b7_after == pool_b7_before
+        if shared {
+            // the first tail write (pos 2000, inside shared block 7) copy-on-wrote it: the alias
+            // shrank to block 7's start
+            assert t0.lanes[0u64].pages[3u64].sh_end == 7u64 * KV_PAGE
+            std.sys.Stdio.write_out("  s49 arm 3: CoW on tail write at pos ${cut}: pool block 7 hash unchanged, alias shrank to ${7u64 * KV_PAGE}\n") catch { _ => () }
+        }
+
+        // cells, as f32 bits per layer (fp4 globals: 64 cell words + 8 scale words a position):
+        //   arm C (copied) over the WHOLE span [0, plen) must equal arm A;
+        //   the pool entry's prefix [0, cut) must equal arm A (the alias reads the right bytes);
+        //   arm T over the tail region [7*KV_PAGE, plen) must equal arm A (from the CoW'd block up).
+        let cw_c = 0u64
+        let cw_pool = 0u64
+        let cw_t = 0u64
+        for l in 0..N_LAYER {
+            let la = a0.lanes[0u64].layers[l]
+            let lt = t0.lanes[0u64].layers[l]
+            let lc = c0.lanes[0u64].layers[l]
+            let lp = set.entries[0u64].pool.cache0.lanes[0u64].layers[l]
+            if !la.present || !lt.present || !lc.present {
+                continue
+            }
+            let wpp = if la.fp4 { 64u64 } else { 128u64 }
+            let spp = if la.fp4 { 8u64 } else { 4u64 }
+            let na = la.cells.bytes / 4u64
+            let ga: Vec<f32> = blood_inference.zeros(na)
+            cuda.Gpu.download(la.cells, mut ga.view_of_mut())?
+            let nsa = la.scales.bytes / 4u64
+            let gsa: Vec<f32> = blood_inference.zeros(nsa)
+            cuda.Gpu.download(la.scales, mut gsa.view_of_mut())?
+            let nc = lc.cells.bytes / 4u64
+            let gc: Vec<f32> = blood_inference.zeros(nc)
+            cuda.Gpu.download(lc.cells, mut gc.view_of_mut())?
+            let nsc = lc.scales.bytes / 4u64
+            let gsc: Vec<f32> = blood_inference.zeros(nsc)
+            cuda.Gpu.download(lc.scales, mut gsc.view_of_mut())?
+            let nt = lt.cells.bytes / 4u64
+            let gt: Vec<f32> = blood_inference.zeros(nt)
+            cuda.Gpu.download(lt.cells, mut gt.view_of_mut())?
+            let nst = lt.scales.bytes / 4u64
+            let gst: Vec<f32> = blood_inference.zeros(nst)
+            cuda.Gpu.download(lt.scales, mut gst.view_of_mut())?
+            let npb = lp.cells.bytes / 4u64
+            let gp: Vec<f32> = blood_inference.zeros(npb)
+            cuda.Gpu.download(lp.cells, mut gp.view_of_mut())?
+            let nps = lp.scales.bytes / 4u64
+            let gps: Vec<f32> = blood_inference.zeros(nps)
+            cuda.Gpu.download(lp.scales, mut gps.view_of_mut())?
+            for i in 0..plen * wpp {
+                if ga[i].to_bits() != gc[i].to_bits() {
+                    cw_c = cw_c + 1u64
+                }
+            }
+            for i in 0..plen * spp {
+                if gsa[i].to_bits() != gsc[i].to_bits() {
+                    cw_c = cw_c + 1u64
+                }
+            }
+            for i in 0..cut * wpp {
+                if ga[i].to_bits() != gp[i].to_bits() {
+                    cw_pool = cw_pool + 1u64
+                }
+            }
+            for i in 0..cut * spp {
+                if gsa[i].to_bits() != gps[i].to_bits() {
+                    cw_pool = cw_pool + 1u64
+                }
+            }
+            let from = 7u64 * KV_PAGE
+            for i in 0..(plen - from) * wpp {
+                if ga[from * wpp + i].to_bits() != gt[from * wpp + i].to_bits() {
+                    cw_t = cw_t + 1u64
+                }
+            }
+            for i in 0..(plen - from) * spp {
+                if gsa[from * spp + i].to_bits() != gst[from * spp + i].to_bits() {
+                    cw_t = cw_t + 1u64
+                }
+            }
+        }
+        std.sys.Stdio.write_out("  s49 arm 3: differing words -- copied-vs-empty ${cw_c}, pool-prefix-vs-empty ${cw_pool}, take-tail-vs-empty ${cw_t} (take=${mode})\n") catch { _ => () }
+        assert cw_c == 0u64
+        assert cw_pool == 0u64
+        assert cw_t == 0u64
+
+        kv_free(a0)
+        kv_free(a1)
+        kv_free(s0)
+        kv_free(s1)
+        kv_free(t0)
+        kv_free(t1)
+        kv_free(c0)
+        kv_free(c1)
+        prefix_set_free(set)
+    }
+}

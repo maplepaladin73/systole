@@ -159,44 +159,91 @@ priv fn prefix_copy(mut dst: KvCache, mut src: KvCache, dl: u64, sl: u64, n: u64
         fail KvError.BadLane { lane: sl }
     }
     for l in 0..N_LAYER {
+        prefix_copy_layer(mut dst, mut src, dl, sl, l, n)?
+    }
+}
+
+/// vibe/page-share: one layer of `prefix_copy` -- extracted so the shared take can copy only the
+/// layers that are not aliased (the windowed rings) and alias the rest.
+priv fn prefix_copy_layer(mut dst: KvCache, mut src: KvCache, dl: u64, sl: u64, l: u64, n: u64)
+    needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let da = dst.lanes[dl].layers[l]
+    let sa = src.lanes[sl].layers[l]
+    if da.present && sa.present {
+        // vibe/kv-paging: BOTH sides blocks covering the copied span are allocated before the
+        // res_copy that reads them -- the dst for the write, the src for the READ
+        // (vibe/kv-paging-fix2: the src was never ensured, so a capture whose n ran past the
+        // src lane billed blocks -- the core-only kv1 under BLOOD_LOOP=off, which prefill never
+        // writes -- handed the shim a src buffer smaller than take positions, and the served run
+        // died SizeMismatch expected 8388608 actual 4194304 at the PREFIX_CAP capture, s49
+        // serve_B_on.log). take is bounded by the LOGICAL capacity ctx, not the physical cap.
+        // Both layers are re-read after the ensures: the growth may have swapped their buffers
+        // and physical caps. No-op when not paged.
+        if n > 0u64 {
+            if dst.paged {
+                kv_page_ensure(mut dst, dl, l, n - 1u64)?
+            }
+            if src.paged {
+                kv_page_ensure(mut src, sl, l, n - 1u64)?
+            }
+        }
         let da = dst.lanes[dl].layers[l]
         let sa = src.lanes[sl].layers[l]
-        if da.present && sa.present {
-            // vibe/kv-paging: BOTH sides blocks covering the copied span are allocated before the
-            // res_copy that reads them -- the dst for the write, the src for the READ
-            // (vibe/kv-paging-fix2: the src was never ensured, so a capture whose n ran past the
-            // src lane billed blocks -- the core-only kv1 under BLOOD_LOOP=off, which prefill never
-            // writes -- handed the shim a src buffer smaller than take positions, and the served run
-            // died SizeMismatch expected 8388608 actual 4194304 at the PREFIX_CAP capture, s49
-            // serve_B_on.log). take is bounded by the LOGICAL capacity ctx, not the physical cap.
-            // Both layers are re-read after the ensures: the growth may have swapped their buffers
-            // and physical caps. No-op when not paged.
-            if n > 0u64 {
-                if dst.paged {
-                    kv_page_ensure(mut dst, dl, l, n - 1u64)?
-                }
-                if src.paged {
-                    kv_page_ensure(mut src, sl, l, n - 1u64)?
-                }
+        let take = if n < da.ctx { n } else { da.ctx }
+        if take > 0u64 {
+            // Both sides come from the same constructor, so both are fp4 or both int8; a
+            // mismatched copy would be a silent layout error, so it is refused instead.
+            if da.fp4 != sa.fp4 {
+                fail KvError.BadShape
             }
-            let da = dst.lanes[dl].layers[l]
-            let sa = src.lanes[sl].layers[l]
-            let take = if n < da.ctx { n } else { da.ctx }
-            if take > 0u64 {
-                // Both sides come from the same constructor, so both are fp4 or both int8; a
-                // mismatched copy would be a silent layout error, so it is refused instead.
-                if da.fp4 != sa.fp4 {
-                    fail KvError.BadShape
-                }
-                // res_copy counts f32 words: an int8 position is 512 B cells + 16 B scales (128 + 4
-                // words), an NVFP4 one 256 B + 32 B (64 + 8 words).
-                if da.fp4 {
-                    cuda.Gpu.res_copy(da.cells, 0u64, sa.cells, 0u64, take * 64u64)?
-                    cuda.Gpu.res_copy(da.scales, 0u64, sa.scales, 0u64, take * 8u64)?
-                } else {
-                    cuda.Gpu.res_copy(da.cells, 0u64, sa.cells, 0u64, take * 128u64)?
-                    cuda.Gpu.res_copy(da.scales, 0u64, sa.scales, 0u64, take * 4u64)?
-                }
+            // res_copy counts f32 words: an int8 position is 512 B cells + 16 B scales (128 + 4
+            // words), an NVFP4 one 256 B + 32 B (64 + 8 words).
+            if da.fp4 {
+                cuda.Gpu.res_copy(da.cells, 0u64, sa.cells, 0u64, take * 64u64)?
+                cuda.Gpu.res_copy(da.scales, 0u64, sa.scales, 0u64, take * 8u64)?
+            } else {
+                cuda.Gpu.res_copy(da.cells, 0u64, sa.cells, 0u64, take * 128u64)?
+                cuda.Gpu.res_copy(da.scales, 0u64, sa.scales, 0u64, take * 4u64)?
+            }
+        }
+    }
+}
+
+/// vibe/page-share (WORKPLAN 3.2, BLOOD_PREFIX_SHARE with BLOOD_KV_PAGED): one side of a shared
+/// take. For every layer present in both caches: a PAGED global layer is ALIASED, not copied -- the
+/// destination lane's blocks 0..ceil(n/KV_PAGE)-1 are marked as shared aliases of the source
+/// entry's blocks (`sh_cells`/`sh_scales`/`sh_end` on its page table), which the read kernels resolve
+/// per position at the identity offsets, so no D2D copy of the entry happens; a WINDOWED ring (never
+/// paged) is copied exactly as `prefix_copy_layer` does, because the ring is a snapshot, not a store.
+/// The destination lane's own blocks over the aliased range are still billed (the buffer must cover
+/// them for the copy-on-write the first tail write triggers), so the accounting stays
+/// `blocks == ceil(positions / KV_PAGE)`.
+priv fn prefix_share_side(mut src: KvCache, mut dst: KvCache, lane: u64, n: u64)
+    needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if lane >= dst.lanes.len() {
+        fail KvError.BadLane { lane: lane }
+    }
+    if 0u64 >= src.lanes.len() {
+        fail KvError.BadLane { lane: 0u64 }
+    }
+    let k = (n + KV_PAGE - 1u64) / KV_PAGE
+    for l in 0..N_LAYER {
+        let da = dst.lanes[lane].layers[l]
+        let sa = src.lanes[0u64].layers[l]
+        if da.present && sa.present {
+            if da.paged && sa.paged && !da.windowed {
+                // bill the aliased blocks on the destination lane and grow its own buffer to cover
+                // them (needed for the CoW the first tail write triggers, and for the accounting)
+                kv_page_ensure(mut dst, lane, l, k * KV_PAGE - 1u64)?
+                let sa2 = src.lanes[0u64].layers[l]
+                let pt = dst.lanes[lane].pages[l].clone()
+                pt.sh_cells = sa2.cells
+                pt.sh_scales = sa2.scales
+                pt.sh_end = k * KV_PAGE
+                dst.lanes[lane].pages[l] = pt
+            } else {
+                // windowed ring (or unpaged layer): copied as today
+                prefix_copy_layer(mut dst, mut src, lane, 0u64, l, n)?
             }
         }
     }
@@ -222,11 +269,17 @@ priv fn prefix_copy(mut dst: KvCache, mut src: KvCache, dl: u64, sl: u64, n: u64
 ///
 /// One ring slot: a whole entry plus the LRU bookkeeping. `alloc` says the slot's caches are funded
 /// (inside the VRAM budget); an unfunded slot holds the empty cache and never captures.
+/// vibe/page-share: `refs` counts the serving lanes currently aliasing this entry's pages (shared
+/// takes). A slot with refs > 0 is never captured over or evicted -- its blocks are freed only when
+/// both sides drop them: the pool side on capture/eviction (refused while refs > 0) and the lane
+/// side on `prefix_set_release_lane` (refs decremented there).
 pub struct PrefixSlot {
     pub pool: PrefixPool
     pub alloc: bool
     /// The LRU stamp: the pool clock at this slot's last use (capture or reuse). 0 means never used.
     pub stamp: u64
+    /// How many serving lanes hold this entry's shared pages (vibe/page-share). 0 when none.
+    pub refs: u64
 }
 
 /// The ring: `cap` slots, of which `funded` hold allocated caches. `hit` is the slot the last
@@ -281,10 +334,10 @@ pub fn prefix_set_new(cap: u64, budget: u64, i16_window: bool = false, paged: bo
     for k in 0..n {
         if k < f {
             let pool = prefix_pool_new(i16_window, paged)?
-            entries.push(PrefixSlot { pool: pool, alloc: true, stamp: 0u64 })
+            entries.push(PrefixSlot { pool: pool, alloc: true, stamp: 0u64, refs: 0u64 })
         } else {
             let pool = prefix_entry_empty()?
-            entries.push(PrefixSlot { pool: pool, alloc: false, stamp: 0u64 })
+            entries.push(PrefixSlot { pool: pool, alloc: false, stamp: 0u64, refs: 0u64 })
         }
     }
     PrefixPoolSet {
@@ -342,15 +395,56 @@ pub fn prefix_set_match(mut set: PrefixPoolSet, prompt: [u32]) -> u64 {
 
 /// Copy the matched entry into lane `lane` of the serving caches: the slot `prefix_set_match` last
 /// chose. A no-op when nothing matched.
+///
+/// vibe/page-share (WORKPLAN 3.2): with BLOOD_PREFIX_SHARE on AND BLOOD_KV_PAGED on (the flag refuses
+/// otherwise -- `prefix_share_on`), the take ALIASES the entry's paged global blocks into the lane
+/// instead of copying them: the lane's page-table blocks 0..ceil(len/KV_PAGE)-1 are marked SHARED
+/// aliases of the entry's blocks (read-only, refcounted via the slot's `refs`), so the whole-entry
+/// D2D copy is skipped; the windowed rings are still copied (they are not paged). With the flag off
+/// this is exactly the copied take above, byte-identical to main.
 pub fn prefix_set_take(mut set: PrefixPoolSet, mut kv0: KvCache, mut kv1: KvCache, lane: u64)
-    needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    needs { cuda.Gpu, std.sys.Env } fails { cuda.Error, KvError } {
     if set.hit >= set.cap {
         return
     }
     if set.entries[set.hit].pool.len == 0u64 {
         return
     }
+    if prefix_share_on() && kv0.paged && kv1.paged {
+        let n = set.entries[set.hit].pool.len
+        prefix_share_side(mut set.entries[set.hit].pool.cache0, mut kv0, lane, n)?
+        prefix_share_side(mut set.entries[set.hit].pool.cache1, mut kv1, lane, n)?
+        // the lane now aliases this entry's pages: refcount it (free only when both drop)
+        set.entries[set.hit].refs = set.entries[set.hit].refs + 1u64
+        kv0.lanes[lane].sh_on = true
+        kv0.lanes[lane].sh_slot = set.hit
+        kv1.lanes[lane].sh_on = true
+        kv1.lanes[lane].sh_slot = set.hit
+        return
+    }
     prefix_take(mut set.entries[set.hit].pool, mut kv0, mut kv1, lane)?
+}
+
+/// vibe/page-share: drop lane `lane`'s shared-prefix alias back to the pool (decrement the owning
+/// slot's `refs`) and reset the lane's block tables, ready for a new request. The entry's blocks are
+/// only overwritten/freed once no lane aliases them (refs == 0), so a capture into the slot is
+/// refused while refs > 0 (`prefix_set_fill` skips such slots). No-op when the lane holds no alias.
+pub fn prefix_set_release_lane(mut set: PrefixPoolSet, mut kv0: KvCache, mut kv1: KvCache, lane: u64) -> () {
+    if lane < kv0.lanes.len() && kv0.lanes[lane].sh_on {
+        let slot = kv0.lanes[lane].sh_slot
+        if slot < set.cap && set.entries[slot].refs > 0u64 {
+            set.entries[slot].refs = set.entries[slot].refs - 1u64
+        }
+    }
+    if lane < kv1.lanes.len() && kv1.lanes[lane].sh_on {
+        let slot = kv1.lanes[lane].sh_slot
+        if slot < set.cap && set.entries[slot].refs > 0u64 {
+            set.entries[slot].refs = set.entries[slot].refs - 1u64
+        }
+    }
+    // the reset clears the lanes' alias fields (sh_end/sh_cells/sh_scales, sh_on/sh_slot)
+    kv_page_reset(mut kv0, lane)
+    kv_page_reset(mut kv1, lane)
 }
 
 /// Capture lane `lane`'s first `n` positions into the ring, with the prompt's first `n` tokens.
@@ -381,11 +475,18 @@ pub fn prefix_set_fill(mut set: PrefixPoolSet, mut kv0: KvCache, mut kv1: KvCach
             }
         }
     }
-    // The target: least-recently-used slot, funded slots winning ties at stamp 0.
+    // The target: least-recently-used slot, funded slots winning ties at stamp 0. A slot whose
+    // pages serving lanes still alias (refs > 0, vibe/page-share) is NOT a candidate: capturing over
+    // it would rewrite the blocks those lanes read, so it is skipped, and a capture that would
+    // land on such a slot only is refused (-1) -- the entry's blocks are freed only when both
+    // sides drop them.
     let target = set.cap
     let tstamp = 0u64
     let talloc = false
     for j in 0..set.cap {
+        if set.entries[j].refs > 0u64 {
+            continue
+        }
         let st = set.entries[j].stamp
         let al = set.entries[j].alloc
         if target == set.cap || st < tstamp || (st == tstamp && al && !talloc) {
@@ -431,6 +532,24 @@ priv fn prefix_env_parse(text: str) -> Option<u64> {
         n = n * 10u64 + (b - 48u8).to_u64()
     }
     Option.Some(n)
+}
+
+/// vibe/page-share (WORKPLAN 3.2): BLOOD_PREFIX_SHARE=on -- cross-lane prefix PAGE sharing instead of
+/// the whole-entry copy on take. Default OFF. It REQUIRES BLOOD_KV_PAGED=on: without the paged block
+/// table there are no shareable blocks, so the flag refuses to activate -- `prefix_share_on` is
+/// false whenever the paging flag is off, and the serving startup prints the refusal. With both on,
+/// `prefix_set_take` marks the destination lane's page-table blocks 0..ceil(len/KV_PAGE)-1 as
+/// SHARED aliases of the entry's blocks (refcounted on the slot) instead of the D2D copy; reads
+/// resolve the alias per position at the identity offsets (bit-identical), and any put inside a
+/// shared block copy-on-writes (`kv_page_cow`). Windowed rings are not paged and stay copied.
+pub fn prefix_share_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_PREFIX_SHARE")) && kv_paged_on()
+}
+
+/// vibe/page-share: true when BLOOD_PREFIX_SHARE is set but BLOOD_KV_PAGED is not -- the refusal the
+/// serving startup prints (the feature refuses to run unpaged, so it stays off and the pool copies).
+pub fn prefix_share_refused() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_PREFIX_SHARE")) && !kv_paged_on()
 }
 
 /// BLOOD_PREFIX_POOL: how many entries the ring holds. Default 1 -- main's single entry -- and 0 or

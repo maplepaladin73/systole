@@ -86,11 +86,23 @@ pub struct KvLayer {
 /// `map`, which is what the accounting assert checks against `ceil(positions / KV_PAGE)`. The
 /// device buffer's capacity in blocks is `KvLayer.cap / KV_PAGE` and is always >= `blocks`; the
 /// gap is headroom from the geometric growth, not billed memory.
+///
+/// vibe/page-share (WORKPLAN 3.2, BLOOD_PREFIX_SHARE with BLOOD_KV_PAGED): `sh_cells`/`sh_scales`
+/// name ANOTHER cache's buffers (a pool entry's) whose first `sh_end` positions this lane's blocks
+/// 0..sh_end/KV_PAGE-1 alias read-only: because the paged layout is the identity map (block b at byte
+/// offset `b * KV_PAGE * row_bytes` in every buffer), position p < sh_end reads the shared buffer at
+/// the SAME offset p, so the read kernels pick the base per position and the arithmetic is
+/// bit-identical to a copy. `sh_end == 0` (the default, and always the case with the flag off) means
+/// no alias: every read takes the lane's own buffers, byte-identical to main. A put into a shared
+/// block copy-on-writes first (`kv_page_cow`), so a shared block is never written through.
 pub struct KvPageTable {
     pub map: Vec<u64>
     pub free: Vec<u64>
     pub free_n: u64
     pub blocks: u64
+    pub sh_cells: cuda.Buffer
+    pub sh_scales: cuda.Buffer
+    pub sh_end: u64
 }
 
 /// The scratch one attention pass needs, owned by a single lane so that two lanes never share a
@@ -139,6 +151,11 @@ pub struct KvLane {
     /// paged (global, flag-on) layers use it; every other entry is an empty table. One per lane per
     /// layer, exactly as the flag describes.
     pub pages: Vec<KvPageTable>
+    /// vibe/page-share: while the lane holds a pool entry's shared pages, `sh_on` is true and
+    /// `sh_slot` is the entry's index in the owning `PrefixPoolSet` (its `refs` counts this lane).
+    /// `prefix_set_release_lane` drops it before the lane's block tables are reset.
+    pub sh_on: bool
+    pub sh_slot: u64
 }
 
 /// Every lane's cache. The scratch one attention pass needs belongs to each lane, not to the cache.
@@ -378,7 +395,7 @@ pub fn kv_new_ranged_split_kind(
                 pages.push(pt)
             }
         }
-        cache.lanes.push(KvLane { layers: layers, scratch: scratch, seen: 0u64, pages: pages })
+        cache.lanes.push(KvLane { layers: layers, scratch: scratch, seen: 0u64, pages: pages, sh_on: false, sh_slot: 0u64 })
     }
     cache
 }
@@ -669,7 +686,10 @@ priv fn kv_page_table(ctx: u64) -> KvPageTable {
     for _ in 0..words {
         map.push(0u64)
     }
-    KvPageTable { map: map, free: Vec.with_capacity(0u64), free_n: 0u64, blocks: 0u64 }
+    // vibe/page-share: no alias until a pool take names one (zero handle, sh_end 0).
+    let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+    KvPageTable { map: map, free: Vec.with_capacity(0u64), free_n: 0u64, blocks: 0u64,
+        sh_cells: none, sh_scales: none, sh_end: 0u64 }
 }
 
 /// Marks block `b` allocated in the table: bit set, billed count up.
@@ -893,9 +913,74 @@ pub fn kv_page_reset(mut c: KvCache, lane: u64) -> () {
                 b = b + 1u64
             }
             pt.free_n = 0u64
+            // vibe/page-share: a reset lane forgets its aliases too -- the pool side's refcount is
+            // dropped by `prefix_set_release_lane` BEFORE the reset, so the entry's blocks stay alive
+            // for the other lanes still aliasing them ("free only when both drop").
+            let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+            pt.sh_cells = none
+            pt.sh_scales = none
+            pt.sh_end = 0u64
             c.lanes[lane].pages[l] = pt
         }
     }
+    c.lanes[lane].sh_on = false
+    c.lanes[lane].sh_slot = 0u64
+}
+
+/// vibe/page-share (WORKPLAN 3.2): the shared-prefix alias of lane `lane`'s paged `layer`, if any --
+/// `(sh_cells, sh_scales, sh_end)` with `sh_end == 0` when the lane holds no alias (the default, and
+/// always the case with the flag off, so every existing reader is unchanged). Windowed rings are
+/// never aliased (their ring is not paged), so this is only ever non-zero on a paged global layer.
+pub fn kv_page_sh(c: KvCache, lane: u64, layer: u64) -> (cuda.Buffer, cuda.Buffer, u64) {
+    let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+    if !c.paged || lane >= c.lanes.len() || layer >= c.lanes[lane].pages.len() {
+        return (none, none, 0u64)
+    }
+    let pt = c.lanes[lane].pages[layer].clone()
+    if pt.sh_end == 0u64 {
+        return (none, none, 0u64)
+    }
+    (pt.sh_cells, pt.sh_scales, pt.sh_end)
+}
+
+/// vibe/page-share (WORKPLAN 3.2): copy-on-write for a shared block. A put to position `pos` inside
+/// the lane's shared prefix (`pos < sh_end`) must never write through the alias, so the blocks
+/// `pos/KV_PAGE .. sh_end/KV_PAGE-1` are materialized into the lane's OWN buffers first (one
+/// `res_copy` per format row over the block range -- the identity map makes source and destination
+/// offsets equal) and the alias shrinks to `sh_end = (pos/KV_PAGE) * KV_PAGE`, keeping the
+/// alias a prefix. In the serving flow this fires exactly once per take -- on the partial last block
+/// the first tail position lands in -- so the copy is one block per layer, not the whole entry.
+/// No-op when the cache is not paged, the layer is not paged, or `pos` is past the alias.
+pub fn kv_page_cow(mut c: KvCache, lane: u64, layer: u64, pos: u64)
+    needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if !c.paged || lane >= c.lanes.len() || layer >= c.lanes[lane].pages.len() {
+        return
+    }
+    let lay = c.lanes[lane].layers[layer]
+    if !lay.present || !lay.paged {
+        return
+    }
+    let pt = c.lanes[lane].pages[layer].clone()
+    if pt.sh_end == 0u64 || pos >= pt.sh_end {
+        return
+    }
+    let b = pos / KV_PAGE
+    let k = pt.sh_end / KV_PAGE
+    // the own buffer must physically cover the blocks being materialized (and the billed table
+    // must count them, so the accounting assert stays `blocks == ceil(positions / KV_PAGE)`)
+    kv_page_ensure(mut c, lane, layer, k * KV_PAGE - 1u64)?
+    let l = kv_layer_at(c, lane, layer)?
+    let fmt = kv_fmt(l)
+    let cb = if fmt == 1u64 { 256u64 } else if fmt == 2u64 { 1024u64 } else { 512u64 }
+    let sb = if fmt == 1u64 { 32u64 } else { 16u64 }
+    // res_copy counts f32 words; source and destination offsets are equal (identity map)
+    let cw = KV_PAGE * cb / 4u64
+    let sw = KV_PAGE * sb / 4u64
+    cuda.Gpu.res_copy(l.cells, b * cw, pt.sh_cells, b * cw, (k - b) * cw)?
+    cuda.Gpu.res_copy(l.scales, b * sw, pt.sh_scales, b * sw, (k - b) * sw)?
+    let pt2 = c.lanes[lane].pages[layer].clone()
+    pt2.sh_end = b * KV_PAGE
+    c.lanes[lane].pages[layer] = pt2
 }
 
 /// Bytes a lane's paged global layers actually hold on the device right now (physical blocks), next to
@@ -971,6 +1056,9 @@ pub fn kv_write(
     // vibe/kv-paging: allocate the blocks covering `pos` on first touch (no-op when not paged),
     // then re-read the layer: the growth may have swapped its buffers and physical cap.
     kv_page_ensure(mut c, lane, layer, pos)?
+    // vibe/page-share: a put inside a shared block copy-on-writes first -- the write never goes
+    // through the alias (no-op when the lane holds no shared prefix).
+    kv_page_cow(mut c, lane, layer, pos)?
     let l = kv_layer_at(c, lane, layer)?
     let both: Vec<f32> = Vec.with_capacity(512u64)
     for i in 0..KV_ROWS {
@@ -1038,6 +1126,8 @@ pub fn kv_put_dev(
         fail KvError.PastCapacity { pos: pos, cap: l.ctx }
     }
     kv_page_ensure(mut c, lane, layer, pos)?
+    // vibe/page-share: copy-on-write before any write into a shared block (no-op when unshared).
+    kv_page_cow(mut c, lane, layer, pos)?
     let l = kv_layer_at(c, lane, layer)?
     if l.i16 {
         cuda.Gpu.kv_put_fmt(l.cells, l.scales, both, pos, l.cap, 2u64)?
@@ -1155,6 +1245,9 @@ pub fn kv_put_dev8(
         fail KvError.PastCapacity { pos: p, cap: l.ctx }
     }
     kv_page_ensure(mut c, lane, layer, pos0 + 7u64)?
+    // vibe/page-share: copy-on-write if the batch's first position sits inside a shared block
+    // (materializes the shared blocks from that block up, so the whole batch writes own blocks).
+    kv_page_cow(mut c, lane, layer, pos0)?
     let l = kv_layer_at(c, lane, layer)?
     if l.i16 {
         // vibe/spec-i16: the b8 put kernel's fmt-2 arm -- one launch for the eight positions.
@@ -1312,17 +1405,32 @@ pub fn kv_attend_dev8(
     // The cp.async staged twin (`kv_attn_batch_mp`) is int8-only: an NVFP4 global layer takes the
     // m kernel at depth 0, which is fp4-capable (the windowed rings keep the staged batch, int8).
     let d = if l.fp4 { 0u64 } else { depth }
+    // vibe/page-share: a shared-prefix lane reads the aliased prefix from the entry's buffers
+    // (same offsets, bit-identical); sh_end == 0 is the plain calls below.
+    let (shc, shs, shend) = kv_page_sh(c, lane, layer)
     if d == 2u64 || d == 4u64 || d == 8u64 {
         // 8.76: the unwrapped batch has no pre-batch snapshot; a zero-handle pair is the
         // shim's "no snapshot" (the shipped kernel's own path).
         let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
-        cuda.Gpu.kv_attn_batch_mp(d, l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
-            c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
-            npos0, PREFILL_K, l.cap, groups, l.windowed, none, none)?
+        if shend > 0u64 && !l.windowed {
+            cuda.Gpu.kv_attn_batch_mp_sh(d, l.cells, l.scales, shc, shs, shend, q0, q1, q2, q3,
+                q4, q5, q6, q7, c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
+                npos0, PREFILL_K, l.cap, groups, l.windowed, none, none)?
+        } else {
+            cuda.Gpu.kv_attn_batch_mp(d, l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
+                c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
+                npos0, PREFILL_K, l.cap, groups, l.windowed, none, none)?
+        }
     } else {
-        cuda.Gpu.kv_attn_batch_m(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
-            c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
-            npos0, PREFILL_K, l.cap, groups, l.windowed, l.fp4)?
+        if shend > 0u64 && !l.windowed {
+            cuda.Gpu.kv_attn_batch_m_sh(l.cells, l.scales, shc, shs, shend, q0, q1, q2, q3,
+                q4, q5, q6, q7, c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
+                npos0, PREFILL_K, l.cap, groups, l.windowed, l.fp4)?
+        } else {
+            cuda.Gpu.kv_attn_batch_m(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
+                c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
+                npos0, PREFILL_K, l.cap, groups, l.windowed, l.fp4)?
+        }
     }
 }
 
@@ -1377,14 +1485,30 @@ pub fn kv_attend_dev8_wrap(
     let span = if npos0 < l.ctx { npos0 } else { l.ctx }
     let groups = kv_span_groups(l.groups, span)
     let sc = c.lanes[lane].scratch
+    // vibe/page-share: the wrapped arm is a windowed ring, which is never aliased; the sh triple is
+    // read anyway so a global layer routed here shares its prefix (defensive -- _wrap is called only
+    // for windowed layers).
+    let (shc, shs, shend) = kv_page_sh(c, lane, layer)
     if depth == 2u64 || depth == 4u64 || depth == 8u64 {
-        cuda.Gpu.kv_attn_batch_mp(depth, l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
-            sc.part8, o0, o1, o2, o3, o4, o5, o6, o7,
-            npos0, PREFILL_K, l.cap, groups, l.windowed, sc.snap_cells, sc.snap_scales)?
+        if shend > 0u64 && !l.windowed {
+            cuda.Gpu.kv_attn_batch_mp_sh(depth, l.cells, l.scales, shc, shs, shend, q0, q1, q2, q3,
+                q4, q5, q6, q7, sc.part8, o0, o1, o2, o3, o4, o5, o6, o7,
+                npos0, PREFILL_K, l.cap, groups, l.windowed, sc.snap_cells, sc.snap_scales)?
+        } else {
+            cuda.Gpu.kv_attn_batch_mp(depth, l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
+                sc.part8, o0, o1, o2, o3, o4, o5, o6, o7,
+                npos0, PREFILL_K, l.cap, groups, l.windowed, sc.snap_cells, sc.snap_scales)?
+        }
     } else {
-        cuda.Gpu.kv_attn_batch_m_wrap(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
-            sc.part8, o0, o1, o2, o3, o4, o5, o6, o7,
-            npos0, PREFILL_K, l.cap, groups, l.windowed, sc.snap_cells, sc.snap_scales)?
+        if shend > 0u64 && !l.windowed {
+            cuda.Gpu.kv_attn_batch_m_wrap_sh(l.cells, l.scales, shc, shs, shend, q0, q1, q2, q3,
+                q4, q5, q6, q7, sc.part8, o0, o1, o2, o3, o4, o5, o6, o7,
+                npos0, PREFILL_K, l.cap, groups, l.windowed, sc.snap_cells, sc.snap_scales, l.fp4)?
+        } else {
+            cuda.Gpu.kv_attn_batch_m_wrap(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
+                sc.part8, o0, o1, o2, o3, o4, o5, o6, o7,
+                npos0, PREFILL_K, l.cap, groups, l.windowed, sc.snap_cells, sc.snap_scales)?
+        }
     }
 }
 
@@ -1427,6 +1551,8 @@ pub fn kv_put_dev64(
         fail KvError.PastCapacity { pos: pos0 + rows - 1u64, cap: l.ctx }
     }
     kv_page_ensure(mut c, lane, layer, pos0 + rows - 1u64)?
+    // vibe/page-share: copy-on-write if the batch's first position sits inside a shared block.
+    kv_page_cow(mut c, lane, layer, pos0)?
     let l = kv_layer_at(c, lane, layer)?
     if l.i16 {
         // vibe/spec-i16: the b64 put kernel's fmt-2 arm -- one launch for all `rows` positions,
@@ -1624,8 +1750,16 @@ pub fn kv_attend_dev64(
         }
         c.part64 = cuda.Gpu.alloc(need)?
     }
-    cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q, out, c.part64, npos, rows, l.cap, groups,
-        l.windowed, snap_c, snap_s, l.fp4)?
+    // vibe/page-share: a shared-prefix lane reads the aliased prefix from the entry's buffers
+    // (same offsets, bit-identical); sh_end == 0 is the plain h32 call.
+    let (shc, shs, shend) = kv_page_sh(c, lane, layer)
+    if shend > 0u64 && !l.windowed {
+        cuda.Gpu.kv_attn_batch_h32_sh(l.cells, l.scales, shc, shs, shend, q, out, c.part64, npos,
+            rows, l.cap, groups, l.windowed, snap_c, snap_s, l.fp4)?
+    } else {
+        cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q, out, c.part64, npos, rows, l.cap, groups,
+            l.windowed, snap_c, snap_s, l.fp4)?
+    }
 }
 
 /// Attention over `npos` positions of one layer with the query and the answer both on the card: the weighted
@@ -1689,6 +1823,12 @@ pub fn kv_put_dev4_tab(
         kv_page_ensure(mut c, 1u64, layer, pos1)?
         kv_page_ensure(mut c, 2u64, layer, pos2)?
         kv_page_ensure(mut c, 3u64, layer, pos3)?
+        // vibe/page-share: copy-on-write each lane whose write position sits inside a shared block,
+        // so the l4_pos launch never writes through an alias.
+        kv_page_cow(mut c, 0u64, layer, pos0)?
+        kv_page_cow(mut c, 1u64, layer, pos1)?
+        kv_page_cow(mut c, 2u64, layer, pos2)?
+        kv_page_cow(mut c, 3u64, layer, pos3)?
         let common = c.lanes[0u64].layers[layer].cap
         for i in 1..4u64 {
             let cap = c.lanes[i].layers[layer].cap
@@ -1979,12 +2119,18 @@ pub fn kv_attend_dev(
     let l = kv_layer_at(c, lane, layer)?
     let span = if npos < l.ctx { npos } else { l.ctx }
     let groups = kv_span_groups(l.groups, span)
+    // vibe/page-share: a lane holding a pool entry's shared pages reads the aliased prefix from the
+    // entry's buffers (same offsets, so bit-identical); sh_end == 0 is the plain call below.
+    let (shc, shs, shend) = kv_page_sh(c, lane, layer)
     if l.i16 {
         // vibe/attn-prec (BLOOD_KV_I16): the int16 read arm is in the scalar partial kernel, so the
         // single-position attention goes through `kv_attn_fmt` with code 2 (default off: the
-        // `kv_attn` call below, byte-identical).
+        // `kv_attn` call below, byte-identical). i16 layers are windowed rings, never shared.
         cuda.Gpu.kv_attn_fmt(l.cells, l.scales, q, c.lanes[lane].scratch.part, out, npos, l.cap,
             groups, l.windowed, 2u64)?
+    } else if shend > 0u64 && !l.windowed {
+        cuda.Gpu.kv_attn_sh(l.cells, l.scales, shc, shs, shend, q, c.lanes[lane].scratch.part, out,
+            npos, l.cap, groups, l.windowed, l.fp4)?
     } else {
         cuda.Gpu.kv_attn(l.cells, l.scales, q, c.lanes[lane].scratch.part, out, npos, l.cap, groups, l.windowed, l.fp4)?
     }
@@ -2002,9 +2148,15 @@ pub fn kv_attend(
     let span = if npos < l.ctx { npos } else { l.ctx }
     let groups = kv_span_groups(l.groups, span)
     cuda.Gpu.upload(c.lanes[lane].scratch.q, q)?
+    // vibe/page-share: as `kv_attend_dev`, the shared prefix reads from the entry's buffers.
+    let (shc, shs, shend) = kv_page_sh(c, lane, layer)
     if l.i16 {
         cuda.Gpu.kv_attn_fmt(l.cells, l.scales, c.lanes[lane].scratch.q, c.lanes[lane].scratch.part,
             c.lanes[lane].scratch.out, npos, l.cap, groups, l.windowed, 2u64)?
+    } else if shend > 0u64 && !l.windowed {
+        cuda.Gpu.kv_attn_sh(l.cells, l.scales, shc, shs, shend, c.lanes[lane].scratch.q,
+            c.lanes[lane].scratch.part, c.lanes[lane].scratch.out, npos, l.cap, groups,
+            l.windowed, l.fp4)?
     } else {
         cuda.Gpu.kv_attn(l.cells, l.scales, c.lanes[lane].scratch.q, c.lanes[lane].scratch.part, c.lanes[lane].scratch.out, npos, l.cap, groups, l.windowed, l.fp4)?
     }
