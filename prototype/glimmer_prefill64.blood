@@ -32,20 +32,32 @@ pub const CHUNK_WIDE: u64 = 2048u64
 /// cap mirrors this bound); anything past it falls back to `CHUNK_WIDE`.
 pub const CHUNK_WIDE_MAX: u64 = 8192u64
 
+/// The whitespace set the shim's env parsers trim on both ends (vendor/cuda/shim.c's
+/// `bi_rows_max`): space, \t, \n, \r, \v, \f. Byte-wise, so the blood parse and the shim's parse
+/// trim exactly the same bytes of the same env string.
+priv fn is_env_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
 /// R2-A3: resolve a raw `BLOOD_PREFILL_CHUNK` string to the runtime wide-chunk cap. Accepted: a
 /// power of two in [`CHUNK64`, `CHUNK_WIDE_MAX`] (64..8192); anything else -- unset, empty,
 /// non-digits, past 8192, not a power of two, under 64 -- falls back to `CHUNK_WIDE` (2048), so
 /// the flag unset is the shipped 2048 exactly. Pure, so the CPU gate asserts the whole table with
-/// no environment. The parse is digits-only after `trim`, exactly the loop the shim runs in
-/// `bi_rows_max` (vendor/cuda/shim.c), so the two sides accept the same strings by construction.
+/// no environment. The parse is byte-wise digits-only after trimming exactly the shim's
+/// whitespace set -- the same loop `bi_rows_max` runs in vendor/cuda/shim.c over the same getenv
+/// bytes -- so the two sides accept the same strings by construction. (The wrapper layer takes
+/// the shim's value over the FFI via bi_rows_max_env; this parse is the schedule/alloc side.)
 pub fn prefill_chunk_of(raw: Option<str>) -> u64 {
     let .Some(text) = raw else { return CHUNK_WIDE }
-    let t = text.trim()
-    let n = t.len()
-    if n == 0u64 { return CHUNK_WIDE }
+    let n = text.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi && is_env_ws(text.byte(lo)) { lo = lo + 1u64 }
+    while hi > lo && is_env_ws(text.byte(hi - 1u64)) { hi = hi - 1u64 }
+    if hi == lo { return CHUNK_WIDE }
     let v: u64 = 0u64
-    for i in 0..n {
-        let c = t.byte(i)
+    for i in lo..hi {
+        let c = text.byte(i)
         if c < 48u8 || c > 57u8 { return CHUNK_WIDE }
         if v > CHUNK_WIDE_MAX { return CHUNK_WIDE }
         v = v * 10u64 + (c - 48u8).to_u64()

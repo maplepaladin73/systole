@@ -47,6 +47,11 @@ pub extern service Sys {
     priv fn bi_alloc_cache_budget() -> i64 = "bi_alloc_cache_budget";
     /// Blocks currently parked on the free-list.
     priv fn bi_alloc_cache_count() -> i32 = "bi_alloc_cache_count";
+    /// R2-A3: the shim's parsed BLOOD_PREFILL_CHUNK row cap (`bi_rows_max` in shim.c): a power of
+    /// two in [64, 8192], or the shipped 2048 when the flag is unset or refused. A pure read of
+    /// the shim's cached parse -- no driver call -- so the blood-side row cap (cuda.blood's
+    /// `rows_max`) and the shim's own checks can never disagree, unset included.
+    priv fn bi_rows_max_env() -> i64 = "bi_rows_max_env";
     /// Blocks until the shim's stream is drained.
     priv fn bi_sync() -> i32 = "bi_sync";
     /// Begins CUDA stream capture on the shim's stream; launches that follow are recorded.
