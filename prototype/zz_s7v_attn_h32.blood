@@ -26,7 +26,7 @@ test "s7v the 32-cell attention kernel (H32): parity + rate" {
         let c = kv_new_ranged_split(1u64, cap, ring, 128u64, 64u64, 0u64, 4u64)?
         let kw = blood_inference.pattern(KV_ROWS, 3u64)
         let vw = blood_inference.pattern(KV_ROWS, 5u64)
-        kv_write(c, 0u64, 3u64, cap - 1u64, kw.view_of(), vw.view_of())?
+        kv_write(mut c, 0u64, 3u64, cap - 1u64, kw.view_of(), vw.view_of())?
         let l = kv_layer_at(c, 0u64, 3u64)?
         let n = 32u64 * 128u64
         let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }

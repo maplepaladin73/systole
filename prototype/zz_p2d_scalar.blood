@@ -51,10 +51,10 @@ priv fn pds_worst(have: [f32], want: [f32], n: u64) -> f32 {
     most
 }
 
-priv fn pds_fill(c: KvCache, layer: u64, both: cuda.Buffer) needs { cuda.Gpu } fails { cuda.Error, KvError } {
+priv fn pds_fill(mut c: KvCache, layer: u64, both: cuda.Buffer) needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let n = PDS_CAP / 64u64
     for ch in 0..n {
-        kv_put_dev64(c, 0u64, layer, ch * 64u64, 64u64, both)?
+        kv_put_dev64(mut c, 0u64, layer, ch * 64u64, 64u64, both)?
     }
     cuda.Gpu.sync()?
 }
@@ -76,8 +76,8 @@ test "p2d_scalar deep-context scalar decode: rate vs group count (int8 and fp4, 
         }
         let both = cuda.Gpu.alloc(64u64 * 512u64 * 4u64)?
         cuda.Gpu.upload(both, bothv.view_of())?
-        pds_fill(c8, 3u64, both)?
-        pds_fill(c4, 3u64, both)?
+        pds_fill(mut c8, 3u64, both)?
+        pds_fill(mut c4, 3u64, both)?
 
         // one query position: 32 heads x 128, at the deepest step npos = cap
         let n = 32u64 * 128u64

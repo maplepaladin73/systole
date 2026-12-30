@@ -26,8 +26,8 @@ fn generate(
     dev: Dev,
     p: pack.Pack,
     g: pack.Section,
-    kv: KvCache,
-    kv1: KvCache,
+    mut kv: KvCache,
+    mut kv1: KvCache,
     mut r: Res,
     w: RunW,
     lctx: LoopDev,
@@ -48,7 +48,7 @@ fn generate(
     // The phase recorder is off while serving; it exists so a measurement can say where a token's time
     // goes without a second copy of this orchestration.
     let tail: Vec<f32> = Vec.with_capacity(0u64)
-    let logits = forward_looped_res(mut r, dev, p, g, prompt, 0u64, kv, kv1, w, lctx, false, mut sink,
+    let logits = forward_looped_res(mut r, dev, p, g, prompt, 0u64, mut kv, mut kv1, w, lctx, false, mut sink,
         mut tail, lane)?
     let prefill_done = std.sys.Clock.now()
     let position = prompt.len()
@@ -59,7 +59,7 @@ fn generate(
         out.push(tok.to_u32())
         // one token of work, at the position it belongs to
         let one: [u32; 1] = [tok.to_u32()]
-        let next = forward_looped_res(mut r, dev, p, g, one, position + t, kv, kv1, w, lctx, false,
+        let next = forward_looped_res(mut r, dev, p, g, one, position + t, mut kv, mut kv1, w, lctx, false,
             mut sink, mut tail, lane)?
         logits = next
         t = t + 1u64
@@ -127,7 +127,7 @@ pub struct Answer {
 
 /// Everything a request can ask for, decided from the parsed head and body alone — no socket, so this is
 /// testable directly.
-pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, kv: KvCache, kv1: KvCache, mut r: Res, w: RunW, lctx: LoopDev, raw: [u8], lane: u64) -> Answer
+pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, mut kv: KvCache, mut kv1: KvCache, mut r: Res, w: RunW, lctx: LoopDev, raw: [u8], lane: u64) -> Answer
     needs { std.sys.Fs, std.sys.Env, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
     let .Some(h) = parse_head(raw) else {
@@ -159,7 +159,7 @@ pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, kv: KvCache, kv1: KvCache
         let max_new = json_u64(body, text_bytes("max_tokens").view_of()) ?? 16u64
         let temperature = json_f64(body, text_bytes("temperature").view_of()) ?? 0.0f64
         let seed = json_u64(body, text_bytes("seed").view_of()) ?? 1u64
-        let done = generate(dev, p, g, kv, kv1, mut r, w, lctx, prompt.view_of(), max_new, temperature.to_f32(), seed, lane)?
+        let done = generate(dev, p, g, mut kv, mut kv1, mut r, w, lctx, prompt.view_of(), max_new, temperature.to_f32(), seed, lane)?
         return Answer { status: "200 OK", body: completion_json(done) }
     }
     Answer { status: "404 Not Found", body: "{\"error\":\"no such route\"}" }
@@ -183,14 +183,19 @@ pub fn serve(port: i32)
         let n = dev_load_all(mut dev, p, g)?
         std.sys.Stdio.write_out("  uploaded ${n} four-bit tensors\n")?
         // vibe/attn-prec (BLOOD_KV_I16, default off): int16 windowed rings.
-        let kv = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, 0u64, N_LAYER, kv_i16_on())?
+        let kv = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, 0u64, N_LAYER, kv_i16_on(), kv_paged_on())?
         // The second cache serves only the core pass — layers CORE_START..CORE_END — so it allocates
         // those and no others. With NVFP4 on the 13 global layers (P2) at four lanes two full caches
         // would be 8189116416 B of KV; a full cache plus a core-only one is 5354422272 B.
-        let kv1 = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, CORE_START, CORE_END, kv_i16_on())?
+        let kv1 = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, CORE_START, CORE_END, kv_i16_on(), kv_paged_on())?
         let full_bytes = kv_bytes(kv)
         let core_bytes = kv_bytes(kv1)
         std.sys.Stdio.write_out("  kv bytes: full ${full_bytes}, core only ${core_bytes}\n")?
+        if kv_paged_on() {
+            let lane_full = kv_lane_bytes_full(kv, 0u64)
+            let lane_now = kv_lane_bytes_actual(kv, 0u64)
+            std.sys.Stdio.write_out("  kv paged: per lane at cap ${KV_CONTEXT}: full-cap ${lane_full} B, allocated now ${lane_now} B (block ${KV_PAGE} positions, grown on first touch)\n")?
+        }
         // vibe/spec-i16: the i16 rings' memory math at startup (windowed layers 1024 + 16 B a
         // position instead of int8's 512 + 16), printed only when BLOOD_KV_I16 is on.
         if kv_i16_on() {
@@ -214,7 +219,7 @@ pub fn serve(port: i32)
             let c = net.accept(l)?
             net.set_timeout(c, 300000i32)?
             let raw = read_request(c)?
-            let a = answer(dev, p, g, kv, kv1, mut r, w, lctx, raw.view_of(), 0u64)?
+            let a = answer(dev, p, g, mut kv, mut kv1, mut r, w, lctx, raw.view_of(), 0u64)?
             let text = reply(a.status, a.body)
             net.write_all(c, text_bytes(text).view_of())?
             net.close(c)?

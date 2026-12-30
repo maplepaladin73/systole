@@ -49,20 +49,20 @@ test "a captured decode step answers what an eager step answers, and replaying i
         // Warm-up: compile, touch, and write this position's cells so nothing after it pays
         // a first-touch cost.
         let _warm = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
-            at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+            at, at, at, at, mut s0, mut s1, w, lctx, false, step_eager(),
             mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
 
         // The eager reference.
         let a = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
-            at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+            at, at, at, at, mut s0, mut s1, w, lctx, false, step_eager(),
             mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
 
         // The capture: the region recorded, then run once. Its logits ride the dead-handle
         // convention out; the graph handle is the capture's answer.
         let b = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
-            at, at, at, at, s0, s1, w, lctx, false, step_capture(tab),
+            at, at, at, at, mut s0, mut s1, w, lctx, false, step_capture(tab),
             mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
         assert b.graph.handle >= 0i64
@@ -96,7 +96,7 @@ test "a captured decode step answers what an eager step answers, and replaying i
         let t_e0 = std.sys.Clock.now()
         for _ in 0..rounds {
             let _e = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
-                at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+                at, at, at, at, mut s0, mut s1, w, lctx, false, step_eager(),
                 mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
             cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
         }

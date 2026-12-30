@@ -428,18 +428,21 @@ pub fn layer_res64(
     // when its last position has not passed the ring (pos0 + rows <= cap) and the wrapped arm
     // handles everything else (the kernel masks each query to its own window).
     let kvl = kv_layer_at(kv, lane, l)?
+    // vibe/kv-paging: `cap` is the physical block capacity on a paged global layer, so the wrap /
+    // batch-fit tests that ask about the LOGICAL context read `ctx` (windowed rings: `cap` is the
+    // ring and stays).
     let wrapped = kvl.windowed && pos0 + rows > kvl.cap
     // vibe/spec-i16: an i16 layer takes the same batched arm as int8 -- `kv_snap_dev64`,
     // `kv_put_dev64` and `kv_attend_dev64` route the fmt-2 batched kernels internally (the H32
     // kernel itself stays int8/fp4-only), so the per-position arm below is only for a non-windowed
     // layer whose batch would reach past its cache.
-    let h32_ok = kvl.windowed || pos0 + rows <= kvl.cap
+    let h32_ok = kvl.windowed || pos0 + rows <= kvl.ctx
     if h32_ok {
         mark = phase_begin(mut t)?
         if wrapped {
             kv_snap_dev64(kv, lane, l, pos0, rows)?
         }
-        kv_put_dev64(kv, lane, l, pos0, rows, r.kvbuf)?
+        kv_put_dev64(mut kv, lane, l, pos0, rows, r.kvbuf)?
         phase_end(mut t, .Kv, mark)?
         mark = phase_begin(mut t)?
         kv_attend_dev64(mut kv, lane, l, r.q, r.attn, pos0, wrapped, rows)?
@@ -453,7 +456,7 @@ pub fn layer_res64(
             cuda.Gpu.copy_flat64(r.kv1, 0u64, r.kvbuf, j * 2u64 * KV_ROWS, 2u64 * KV_ROWS)?
             phase_end(mut t, .Elem, mark)?
             mark = phase_begin(mut t)?
-            kv_put_dev(kv, lane, l, pos0 + j, r.kv1)?
+            kv_put_dev(mut kv, lane, l, pos0 + j, r.kv1)?
             phase_end(mut t, .Kv, mark)?
             mark = phase_begin(mut t)?
             kv_attend_dev(kv, lane, l, r.q1, r.out1, pos0 + j + 1u64)?
