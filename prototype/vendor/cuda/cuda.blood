@@ -530,6 +530,16 @@ pub service Gpu {
     /// is set for the process. Reading resets the counter.
     fn launch_ns() -> u64 fails { Error }
 
+    /// Bytes currently parked on the shim's BLOOD_ALLOC_CACHE exact-size free-list (0 while the
+    /// flag is off). Bounded by `alloc_cache_budget`; a pure counter read, no device call, so a
+    /// CPU-only check can poll it.
+    fn alloc_cache_parked_bytes() -> u64
+    /// The parked-byte ceiling the shim's `bi_free` evicts against (512 MiB): parking evicts the
+    /// oldest parked blocks through the real cudaFree once the budget would be exceeded.
+    fn alloc_cache_budget() -> u64
+    /// Blocks currently parked on the free-list (at most 64).
+    fn alloc_cache_count() -> u64
+
     /// The loop adapter's cross-pass mixer on the card: one block a lane, the whole
     /// mixer arithmetic fused, `r{j}` updated in place and `m{j}` the lane's `mprev`
     /// snapshot. The device twin of `loop_mixer` in `glimmer_loop.blood` (8.51).
@@ -3545,6 +3555,20 @@ fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffe
 
     fn launch_ns() -> u64 fails { Error } {
         Sys.bi_launch_ns().to_u64()
+    }
+
+    fn alloc_cache_parked_bytes() -> u64 {
+        // A byte count cannot be negative; no error branch is needed.
+        Sys.bi_alloc_cache_parked_bytes().to_u64()
+    }
+
+    fn alloc_cache_budget() -> u64 {
+        Sys.bi_alloc_cache_budget().to_u64()
+    }
+
+    fn alloc_cache_count() -> u64 {
+        // A parked-block count cannot be negative; no error branch is needed.
+        Sys.bi_alloc_cache_count().to_u64()
     }
 
     fn loop_mixer_l4(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
