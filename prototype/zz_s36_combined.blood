@@ -122,11 +122,11 @@ test "s36 arm 2 (CPU): byte math -- i16 rings add 512 B a ring position: +163577
 test "s36 arm 3 (CPU): kv_fmt is 0 int8, 1 NVFP4, 2 int16 -- exactly the layer's own flags" {
     let zero = cuda.Buffer { handle: 0u64, bytes: 0u64 }
     let l8 = KvLayer { cells: zero, scales: zero, cap: S36_RING, ctx: S36_RING, groups: 64u64,
-        windowed: true, fp4: false, i16: false, present: true, paged: false }
+        windowed: true, fp4: false, i16: false, present: true, paged: false, fp8: false }
     let l4 = KvLayer { cells: zero, scales: zero, cap: 262144u64, ctx: 262144u64, groups: 16u64,
-        windowed: false, fp4: true, i16: false, present: true, paged: false }
+        windowed: false, fp4: true, i16: false, present: true, paged: false, fp8: false }
     let l16 = KvLayer { cells: zero, scales: zero, cap: S36_RING, ctx: S36_RING, groups: 64u64,
-        windowed: true, fp4: false, i16: true, present: true, paged: false }
+        windowed: true, fp4: false, i16: true, present: true, paged: false, fp8: false }
     assert kv_fmt(l8) == 0u64
     assert kv_fmt(l4) == 1u64
     assert kv_fmt(l16) == 2u64

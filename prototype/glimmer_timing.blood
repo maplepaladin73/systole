@@ -171,6 +171,17 @@ pub fn kv_paged_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_KV_PAGED"))
 }
 
+/// vibe/kv-fp8 (WORKPLAN-R2 B2, PR #91) BLOOD_KV_FP8=on: the PAGED global layers (BLOOD_KV_PAGED)
+/// store their KV entries as E4M3 fp8 cells -- 512 B a position with the same 16 scale bytes as
+/// int8 (absmax/448 a 128-value group), format code 3 -- instead of NVFP4/int8, dequantised to
+/// f32/f16 on read by the shim kernels' fmt-3 arms (vendor/cuda/shim.c). Only paged layers take
+/// it (the constructors set `fp8 = fp8_paged && paged && !windowed`), so without BLOOD_KV_PAGED
+/// the flag changes nothing, and with BLOOD_KV_FP8 unset every cache, kernel call and byte is
+/// identical to main. Read once per cache build; the gate replays the parse.
+pub fn kv_fp8_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_KV_FP8"))
+}
+
 /// vibe/attn-prec BLOOD_ATTN_F32=on: the shim sets its g_kv_f32acc device global at kernel init,
 /// switching every attention kernel's softmax exp (KV_EXP / H32_EXP) from the fast __expf /
 /// ex2.approx.ftz to the accurate libdevice expf. Default off, byte-identical. This helper mirrors

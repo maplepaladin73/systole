@@ -503,9 +503,15 @@ pub service Gpu {
     fn kv_attn_batch_f(cells: Buffer, scales: Buffer, q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer, q4: Buffer, q5: Buffer, q6: Buffer, q7: Buffer, part: Buffer, o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer, o4: Buffer, o5: Buffer, o6: Buffer, o7: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool) fails { Error }
     /// The tensor-core spelling of the same call: one block a position group, the batch in M.
     fn kv_attn_batch_m(cells: Buffer, scales: Buffer, q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer, q4: Buffer, q5: Buffer, q6: Buffer, q7: Buffer, part: Buffer, o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer, o4: Buffer, o5: Buffer, o6: Buffer, o7: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool, fp4: bool) fails { Error }
+    /// vibe/kv-fp8 (BLOOD_KV_FP8=1, default off): `kv_attn_batch_m` with a format code in the
+    /// shim's `fp4` argument (0 int8, 1 NVFP4, 2 int16, 3 E4M3 fp8). At 0/1 identical to `kv_attn_batch_m`.
+    fn kv_attn_batch_m_fmt(cells: Buffer, scales: Buffer, q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer, q4: Buffer, q5: Buffer, q6: Buffer, q7: Buffer, part: Buffer, o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer, o4: Buffer, o5: Buffer, o6: Buffer, o7: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool, fmt: u64) fails { Error }
     /// P1b 32-cell prefill attention: one call serves up to 64 contiguous query positions
     /// q/o [npos][32][128] f32, part [npos][32][groups][130] f32.
     fn kv_attn_batch_h32(cells: Buffer, scales: Buffer, q: Buffer, o: Buffer, part: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool, snap_cells: Buffer, snap_scales: Buffer, fp4: bool) fails { Error }
+    /// vibe/kv-fp8 (BLOOD_KV_FP8=1, default off): `kv_attn_batch_h32` with a format code in the
+    /// shim's `fp4` argument (0 int8, 1 NVFP4, 3 E4M3 fp8). At 0/1 identical to `kv_attn_batch_h32`.
+    fn kv_attn_batch_h32_fmt(cells: Buffer, scales: Buffer, q: Buffer, o: Buffer, part: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool, snap_cells: Buffer, snap_scales: Buffer, fmt: u64) fails { Error }
     /// vibe/h32-prec BLOOD_ATTN_H32_F32 (default off): runtime override of the H32 prefill
     /// kernel selection the env var sets at the first `kv_attn_batch_h32` launch, so a gate
     /// can run the flag-off and flag-on arms in one process.
@@ -3297,6 +3303,70 @@ fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffe
         fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
 
+    /// vibe/kv-fp8 (BLOOD_KV_FP8=1, default off): `kv_attn_batch_m` with the format code `fmt`
+    /// (0 int8, 1 NVFP4, 2 int16, 3 E4M3 fp8) in the shim's `fp4` argument. The size rules follow
+    /// the code; at 0/1 this is byte-identical to `kv_attn_batch_m`.
+    fn kv_attn_batch_m_fmt(cells: Buffer, scales: Buffer,
+                           q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer,
+                           q4: Buffer, q5: Buffer, q6: Buffer, q7: Buffer, part: Buffer,
+                           o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer,
+                           o4: Buffer, o5: Buffer, o6: Buffer, o7: Buffer,
+                           npos: u64, nbatch: u64, cap: u64, groups: u64,
+                           windowed: bool, fmt: u64) fails { Error } {
+        let need = 32u64 * 128u64 * 4u64
+        let qs: Vec<Buffer> = Vec.with_capacity(8u64)
+        qs.push(q0)
+        qs.push(q1)
+        qs.push(q2)
+        qs.push(q3)
+        qs.push(q4)
+        qs.push(q5)
+        qs.push(q6)
+        qs.push(q7)
+        let os: Vec<Buffer> = Vec.with_capacity(8u64)
+        os.push(o0)
+        os.push(o1)
+        os.push(o2)
+        os.push(o3)
+        os.push(o4)
+        os.push(o5)
+        os.push(o6)
+        os.push(o7)
+        for i in 0..8u64 {
+            if qs[i].bytes < need {
+                fail Error.SizeMismatch { expected: need, actual: qs[i].bytes }
+            }
+            if os[i].bytes < need {
+                fail Error.SizeMismatch { expected: need, actual: os[i].bytes }
+            }
+        }
+        let part_need = nbatch * 32u64 * groups * 130u64 * 4u64
+        if part.bytes < part_need {
+            fail Error.SizeMismatch { expected: part_need, actual: part.bytes }
+        }
+        let cneed = if fmt == 1u64 { cap * 256u64 } else if fmt == 2u64 { cap * 1024u64 } else { cap * 512u64 }
+        if cells.bytes < cneed {
+            fail Error.SizeMismatch { expected: cneed, actual: cells.bytes }
+        }
+        let sneed = if fmt == 1u64 { cap * 32u64 } else { cap * 16u64 }
+        if scales.bytes < sneed {
+            fail Error.SizeMismatch { expected: sneed, actual: scales.bytes }
+        }
+        let flag = if windowed { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_attn_batch_m(cells.handle.to_i64(), scales.handle.to_i64(),
+            q0.handle.to_i64(), q1.handle.to_i64(), q2.handle.to_i64(), q3.handle.to_i64(),
+            q4.handle.to_i64(), q5.handle.to_i64(), q6.handle.to_i64(), q7.handle.to_i64(),
+            part.handle.to_i64(),
+            o0.handle.to_i64(), o1.handle.to_i64(), o2.handle.to_i64(), o3.handle.to_i64(),
+            o4.handle.to_i64(), o5.handle.to_i64(), o6.handle.to_i64(), o7.handle.to_i64(),
+            npos.to_i64(), nbatch.to_i64(), cap.to_i64(), groups.to_i64(), flag, fmt.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+
     /// P1b 32-cell prefill attention (H32): one call serves up to 64 contiguous query
     /// positions; q/o [npos][32][128] f32, part [npos][32][groups][130] f32.
     fn kv_attn_batch_h32(cells: Buffer, scales: Buffer, q: Buffer, o: Buffer,
@@ -3344,6 +3414,55 @@ fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffe
         }
         fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
+
+    /// vibe/kv-fp8 (BLOOD_KV_FP8=1, default off): `kv_attn_batch_h32` with the format code `fmt`
+    /// (0 int8, 1 NVFP4, 3 E4M3 fp8) in the shim's `fp4` argument. The size rules follow the
+    /// code; at 0/1 this is byte-identical to `kv_attn_batch_h32`.
+    fn kv_attn_batch_h32_fmt(cells: Buffer, scales: Buffer, q: Buffer, o: Buffer,
+                              part: Buffer, npos: u64, nbatch: u64, cap: u64,
+                              groups: u64, windowed: bool,
+                              snap_cells: Buffer, snap_scales: Buffer, fmt: u64) fails { Error } {
+        let need = nbatch * 32u64 * 128u64 * 4u64
+        if q.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: q.bytes }
+        }
+        if o.bytes < need {
+            fail Error.SizeMismatch { expected: need, actual: o.bytes }
+        }
+        let part_need = nbatch * 32u64 * groups * 130u64 * 4u64
+        if part.bytes < part_need {
+            fail Error.SizeMismatch { expected: part_need, actual: part.bytes }
+        }
+        let cneed = if fmt == 1u64 { cap * 256u64 } else if fmt == 2u64 { cap * 1024u64 } else { cap * 512u64 }
+        if cells.bytes < cneed {
+            fail Error.SizeMismatch { expected: cneed, actual: cells.bytes }
+        }
+        let sneed = if fmt == 1u64 { cap * 32u64 } else { cap * 16u64 }
+        if scales.bytes < sneed {
+            fail Error.SizeMismatch { expected: sneed, actual: scales.bytes }
+        }
+        if nbatch == 0u64 || nbatch > ROWS_MAX {
+            fail Error.SizeMismatch { expected: nbatch, actual: ROWS_MAX }
+        }
+        if snap_cells.handle != 0u64 {
+            if snap_cells.bytes < nbatch * 512u64 {
+                fail Error.SizeMismatch { expected: nbatch * 512u64, actual: snap_cells.bytes }
+            }
+            if snap_scales.bytes < nbatch * 16u64 {
+                fail Error.SizeMismatch { expected: nbatch * 16u64, actual: snap_scales.bytes }
+            }
+        }
+        let flag = if windowed { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_attn_batch_h32(cells.handle.to_i64(), scales.handle.to_i64(),
+            q.handle.to_i64(), o.handle.to_i64(), part.handle.to_i64(),
+            npos.to_i64(), nbatch.to_i64(), cap.to_i64(), groups.to_i64(), flag,
+            snap_cells.handle.to_i64(), snap_scales.handle.to_i64(), fmt.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
 
     /// vibe/h32-prec BLOOD_ATTN_H32_F32 (default off): `on` selects kv_attn_partial_h32_f32
     /// (split-f16 Q/P fragments, f32 accumulators) for the next `kv_attn_batch_h32` calls,
