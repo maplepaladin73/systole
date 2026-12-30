@@ -75,20 +75,20 @@ test "four lanes at 262144 positions: memory, and the split that decides the cos
             cuda.Gpu.upload(r2.resid, x2.view_of())?
             cuda.Gpu.upload(r3.resid, x3.view_of())?
             // warm, so the timed call is not paying for kernel load or a first touch
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, pos, pos, pos, pos, kv0, kv0, kv0, kv0, w,
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, pos, pos, pos, pos, mut kv0, kv0, kv0, kv0, w,
                 step, true, step_eager().tab)?
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lw, pos, pos, pos, pos, kv0, kv0, kv0, kv0, w,
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lw, pos, pos, pos, pos, mut kv0, kv0, kv0, kv0, w,
                 step, true, step_eager().tab)?
             cuda.Gpu.sync()?
 
             let t_g = std.sys.Clock.now()
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, pos, pos, pos, pos, kv0, kv0, kv0, kv0, w,
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, pos, pos, pos, pos, mut kv0, kv0, kv0, kv0, w,
                 step, true, step_eager().tab)?
             cuda.Gpu.sync()?
             let us_g = (std.sys.Clock.now() - t_g).to_f32() / 1.0e3f32
 
             let t_w = std.sys.Clock.now()
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lw, pos, pos, pos, pos, kv0, kv0, kv0, kv0, w,
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lw, pos, pos, pos, pos, mut kv0, kv0, kv0, kv0, w,
                 step, true, step_eager().tab)?
             cuda.Gpu.sync()?
             let us_w = (std.sys.Clock.now() - t_w).to_f32() / 1.0e3f32
@@ -124,18 +124,18 @@ test "four lanes at 262144 positions: memory, and the split that decides the cos
         cuda.Gpu.upload(r1.resid, x1.view_of())?
         cuda.Gpu.upload(r2.resid, x2.view_of())?
         cuda.Gpu.upload(r3.resid, x3.view_of())?
-        layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, pos, pos, pos, pos, s0, s0, s0, s0, w, step,
+        layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, pos, pos, pos, pos, mut s0, s0, s0, s0, w, step,
             true, step_eager().tab)?
-        layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lw, pos, pos, pos, pos, s0, s0, s0, s0, w, step,
+        layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lw, pos, pos, pos, pos, mut s0, s0, s0, s0, w, step,
             true, step_eager().tab)?
         cuda.Gpu.sync()?
         let t_sg = std.sys.Clock.now()
-        layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, pos, pos, pos, pos, s0, s0, s0, s0, w, step,
+        layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, pos, pos, pos, pos, mut s0, s0, s0, s0, w, step,
             true, step_eager().tab)?
         cuda.Gpu.sync()?
         let us_sg = (std.sys.Clock.now() - t_sg).to_f32() / 1.0e3f32
         let t_sw = std.sys.Clock.now()
-        layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lw, pos, pos, pos, pos, s0, s0, s0, s0, w, step,
+        layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lw, pos, pos, pos, pos, mut s0, s0, s0, s0, w, step,
             true, step_eager().tab)?
         cuda.Gpu.sync()?
         let us_sw = (std.sys.Clock.now() - t_sw).to_f32() / 1.0e3f32
@@ -150,11 +150,11 @@ test "four lanes at 262144 positions: memory, and the split that decides the cos
         for si in 0..4u64 {
             let sspan = spans[si]
             let at = sspan - 1u64
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, at, at, at, at, s0, s0, s0, s0, w,
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, at, at, at, at, mut s0, s0, s0, s0, w,
                 step, true, step_eager().tab)?
             cuda.Gpu.sync()?
             let t_ss = std.sys.Clock.now()
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, at, at, at, at, s0, s0, s0, s0, w,
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, lg, at, at, at, at, mut s0, s0, s0, s0, w,
                 step, true, step_eager().tab)?
             cuda.Gpu.sync()?
             let us_ss = (std.sys.Clock.now() - t_ss).to_f32() / 1.0e3f32
@@ -221,7 +221,7 @@ test "one token step at 262144, four lanes, timed whole" {
         // A warm-up pass first: it compiles the shim, touches every buffer, and writes each layer's cell
         // at this position, so the timed pass is a pass over a cache that is not uninitialised memory.
         let _warm = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
-            at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+            at, at, at, at, mut s0, mut s1, w, lctx, false, step_eager(),
             mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
 
@@ -229,7 +229,7 @@ test "one token step at 262144, four lanes, timed whole" {
         let _ln0 = cuda.Gpu.launch_ns() catch { _ => 0u64 }
         let t_start = std.sys.Clock.now()
         let _got = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
-            at, at, at, at, s0, s1, w, lctx, true, step_eager(),
+            at, at, at, at, mut s0, mut s1, w, lctx, true, step_eager(),
             mut sink, mut ph) catch { failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
         let us = (std.sys.Clock.now() - t_start).to_f32() / 1.0e3f32
@@ -251,12 +251,12 @@ test "one token step at 262144, four lanes, timed whole" {
         let q3: [u32; 8] = [373u32, 323u32, 11698u32, 13796u32, 954u32, 6996u32, 373u32, 13796u32]
         let at8 = cap - 8u64
         let _pwarm = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, q0, q1, q2, q3,
-            at8, at8, at8, at8, s0, s1, w, lctx, false, step_eager(),
+            at8, at8, at8, at8, mut s0, mut s1, w, lctx, false, step_eager(),
             mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
         let t_pre = std.sys.Clock.now()
         let _pgot = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, q0, q1, q2, q3,
-            at8, at8, at8, at8, s0, s1, w, lctx, false, step_eager(),
+            at8, at8, at8, at8, mut s0, mut s1, w, lctx, false, step_eager(),
             mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
         let us8 = (std.sys.Clock.now() - t_pre).to_f32() / 1.0e3f32
@@ -274,13 +274,13 @@ test "one token step at 262144, four lanes, timed whole" {
         let bph: Vec<f32> = Vec.with_capacity(8u64)
         let b0: [u32; 8] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32, 4242u32]
         let _bwarm = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-            mut r7, dev, p, g, b0, at8, s0, s1, w, lctx, false, false, mut bph) catch {
+            mut r7, dev, p, g, b0, at8, mut s0, mut s1, w, lctx, false, false, mut bph) catch {
             failure => { p.close()?; fail failure }
         }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
         let t_bat = std.sys.Clock.now()
         let _bgot = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-            mut r7, dev, p, g, b0, at8, s0, s1, w, lctx, true, false, mut bph) catch {
+            mut r7, dev, p, g, b0, at8, mut s0, mut s1, w, lctx, true, false, mut bph) catch {
             failure => { p.close()?; fail failure }
         }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }

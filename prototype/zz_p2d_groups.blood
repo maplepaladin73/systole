@@ -54,10 +54,10 @@ priv fn pd_worst(have: [f32], want: [f32], n: u64) -> f32 {
     most
 }
 
-priv fn pd_fill(c: KvCache, layer: u64, both: cuda.Buffer) needs { cuda.Gpu } fails { cuda.Error, KvError } {
+priv fn pd_fill(mut c: KvCache, layer: u64, both: cuda.Buffer) needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let n = PD_CAP / 64u64
     for ch in 0..n {
-        kv_put_dev64(c, 0u64, layer, ch * 64u64, 64u64, both)?
+        kv_put_dev64(mut c, 0u64, layer, ch * 64u64, 64u64, both)?
     }
     cuda.Gpu.sync()?
 }
@@ -79,8 +79,8 @@ test "p2d_a deep-context H32 prefill: rate vs group count (int8 and fp4, cap 262
         }
         let both = cuda.Gpu.alloc(64u64 * 512u64 * 4u64)?
         cuda.Gpu.upload(both, bothv.view_of())?
-        pd_fill(c8, 3u64, both)?
-        pd_fill(c4, 3u64, both)?
+        pd_fill(mut c8, 3u64, both)?
+        pd_fill(mut c4, 3u64, both)?
 
         let q64 = cuda.Gpu.alloc(64u64 * 32u64 * 128u64 * 4u64)?
         let o64 = cuda.Gpu.alloc(64u64 * 32u64 * 128u64 * 4u64)?
@@ -168,8 +168,8 @@ test "p2d_b kv_attend_dev64 deep-context cap: the 64-group launch bit for bit, r
         }
         let both = cuda.Gpu.alloc(64u64 * 512u64 * 4u64)?
         cuda.Gpu.upload(both, bothv.view_of())?
-        pd_fill(c8, 3u64, both)?
-        pd_fill(c4, 3u64, both)?
+        pd_fill(mut c8, 3u64, both)?
+        pd_fill(mut c4, 3u64, both)?
         let q64 = cuda.Gpu.alloc(64u64 * 32u64 * 128u64 * 4u64)?
         let out64 = cuda.Gpu.alloc(64u64 * 32u64 * 128u64 * 4u64)?
         let o64 = cuda.Gpu.alloc(64u64 * 32u64 * 128u64 * 4u64)?

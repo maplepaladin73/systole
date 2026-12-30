@@ -58,8 +58,8 @@ test "prefix pool set: LRU ring, budget and match rules, without the model" {
             let vw = blood_inference.pattern(KV_ROWS, 5u64 + 2u64 * write_pat)
             for l in 0..N_LAYER {
                 for pos in 0..n {
-                    kv_write(c0, write_lane, l, pos, kw.view_of(), vw.view_of())?
-                    kv_write(c1, write_lane, l, pos, kw.view_of(), vw.view_of())?
+                    kv_write(mut c0, write_lane, l, pos, kw.view_of(), vw.view_of())?
+                    kv_write(mut c1, write_lane, l, pos, kw.view_of(), vw.view_of())?
                 }
             }
             write_pat = write_pat + 1u64
@@ -71,9 +71,9 @@ test "prefix pool set: LRU ring, budget and match rules, without the model" {
         let set4 = prefix_set_new(4u64, 4u64 * eb, false)?
         assert set4.cap == 4u64
         assert set4.funded == 4u64
-        let got = prefix_set_fill(mut set4, c0, c1, 0u64, q[0u64].view_of(), n)?
+        let got = prefix_set_fill(mut set4, mut c0, mut c1, 0u64, q[0u64].view_of(), n)?
         assert got > 0i64
-        let again = prefix_set_fill(mut set4, c0, c1, 0u64, q[0u64].view_of(), n)?
+        let again = prefix_set_fill(mut set4, mut c0, mut c1, 0u64, q[0u64].view_of(), n)?
         assert again == 0i64
         assert set4.entries[0u64].pool.len == n
         prefix_set_free(set4)
@@ -85,11 +85,11 @@ test "prefix pool set: LRU ring, budget and match rules, without the model" {
             let vw2 = blood_inference.pattern(KV_ROWS, 5u64 + 2u64 * j)
             for l in 0..N_LAYER {
                 for pos in 0..n {
-                    kv_write(c0, write_lane, l, pos, kw2.view_of(), vw2.view_of())?
-                    kv_write(c1, write_lane, l, pos, kw2.view_of(), vw2.view_of())?
+                    kv_write(mut c0, write_lane, l, pos, kw2.view_of(), vw2.view_of())?
+                    kv_write(mut c1, write_lane, l, pos, kw2.view_of(), vw2.view_of())?
                 }
             }
-            let gotj = prefix_set_fill(mut set, c0, c1, 0u64, q[j].view_of(), n)?
+            let gotj = prefix_set_fill(mut set, mut c0, mut c1, 0u64, q[j].view_of(), n)?
             assert gotj == n.to_i64()
         }
         for j in 0..4u64 {
@@ -124,14 +124,14 @@ test "prefix pool set: LRU ring, budget and match rules, without the model" {
             let vwj = blood_inference.pattern(KV_ROWS, 5u64 + 2u64 * j)
             for l in 0..N_LAYER {
                 for pos in 0..n {
-                    kv_write(c0, write_lane, l, pos, kwj.view_of(), vwj.view_of())?
-                    kv_write(c1, write_lane, l, pos, kwj.view_of(), vwj.view_of())?
+                    kv_write(mut c0, write_lane, l, pos, kwj.view_of(), vwj.view_of())?
+                    kv_write(mut c1, write_lane, l, pos, kwj.view_of(), vwj.view_of())?
                 }
             }
             let r = prefix_set_match(mut set, q[j].view_of())
             assert r == n
             let hitj = set.hit
-            prefix_set_take(set, c0, c1, 1u64 + j)?
+            prefix_set_take(mut set, mut c0, mut c1, 1u64 + j)?
             let bad = 0u64
             for l in 0..N_LAYER {
                 let da = c0.lanes[0u64].layers[l]
@@ -202,11 +202,11 @@ test "prefix pool set: LRU ring, budget and match rules, without the model" {
         let vw5 = blood_inference.pattern(KV_ROWS, 101u64)
         for l in 0..N_LAYER {
             for pos in 0..n {
-                kv_write(c0, write_lane, l, pos, kw5.view_of(), vw5.view_of())?
-                kv_write(c1, write_lane, l, pos, kw5.view_of(), vw5.view_of())?
+                kv_write(mut c0, write_lane, l, pos, kw5.view_of(), vw5.view_of())?
+                kv_write(mut c1, write_lane, l, pos, kw5.view_of(), vw5.view_of())?
             }
         }
-        let got5 = prefix_set_fill(mut set, c0, c1, 0u64, q[4u64].view_of(), n)?
+        let got5 = prefix_set_fill(mut set, mut c0, mut c1, 0u64, q[4u64].view_of(), n)?
         assert got5 == n.to_i64()
         let e0 = prefix_set_match(mut set, q[0u64].view_of())
         let e1 = prefix_set_match(mut set, q[1u64].view_of())
@@ -221,9 +221,9 @@ test "prefix pool set: LRU ring, budget and match rules, without the model" {
         // distinct capture; a two-entry budget funds two and refuses the third.
         let setb = prefix_set_new(4u64, eb, false)?
         assert setb.funded == 1u64
-        let g0 = prefix_set_fill(mut setb, c0, c1, 0u64, q[0u64].view_of(), n)?
+        let g0 = prefix_set_fill(mut setb, mut c0, mut c1, 0u64, q[0u64].view_of(), n)?
         assert g0 == n.to_i64()
-        let g1 = prefix_set_fill(mut setb, c0, c1, 0u64, q[1u64].view_of(), n)?
+        let g1 = prefix_set_fill(mut setb, mut c0, mut c1, 0u64, q[1u64].view_of(), n)?
         assert g1 == -1i64
         let m0 = prefix_set_match(mut setb, q[0u64].view_of())
         let m1 = prefix_set_match(mut setb, q[1u64].view_of())
@@ -234,9 +234,9 @@ test "prefix pool set: LRU ring, budget and match rules, without the model" {
 
         let setc = prefix_set_new(4u64, 2u64 * eb, false)?
         assert setc.funded == 2u64
-        let h0 = prefix_set_fill(mut setc, c0, c1, 0u64, q[0u64].view_of(), n)?
-        let h1 = prefix_set_fill(mut setc, c0, c1, 0u64, q[1u64].view_of(), n)?
-        let h2 = prefix_set_fill(mut setc, c0, c1, 0u64, q[2u64].view_of(), n)?
+        let h0 = prefix_set_fill(mut setc, mut c0, mut c1, 0u64, q[0u64].view_of(), n)?
+        let h1 = prefix_set_fill(mut setc, mut c0, mut c1, 0u64, q[1u64].view_of(), n)?
+        let h2 = prefix_set_fill(mut setc, mut c0, mut c1, 0u64, q[2u64].view_of(), n)?
         assert h0 == n.to_i64()
         assert h1 == n.to_i64()
         assert h2 == -1i64
@@ -263,8 +263,8 @@ test "prefix pool set: N=1 with the default budget is byte-identical to main's s
         let vw = blood_inference.pattern(KV_ROWS, 5u64)
         for l in 0..N_LAYER {
             for pos in 0..n {
-                kv_write(c0, 0u64, l, pos, kw.view_of(), vw.view_of())?
-                kv_write(c1, 0u64, l, pos, kw.view_of(), vw.view_of())?
+                kv_write(mut c0, 0u64, l, pos, kw.view_of(), vw.view_of())?
+                kv_write(mut c1, 0u64, l, pos, kw.view_of(), vw.view_of())?
             }
         }
         let prompt: Vec<u32> = Vec.with_capacity(n + 8u64)
@@ -274,19 +274,19 @@ test "prefix pool set: N=1 with the default budget is byte-identical to main's s
 
         // Main's single-pool API: the exact calls serve4 makes on main.
         let single = prefix_pool_new()?
-        let filled = prefix_fill(move single, c0, c1, 0u64, prompt.view_of(), n)?
+        let filled = prefix_fill(move single, mut c0, mut c1, 0u64, prompt.view_of(), n)?
         assert prefix_match(filled, prompt.view_of()) == n
-        prefix_take(filled, c0, c1, 1u64)?
+        prefix_take(mut filled, mut c0, mut c1, 1u64)?
 
         // The ring API with N=1 and the default budget: the flag-off path of this change.
         let set = prefix_set_new(1u64, prefix_pool_env_budget(false), false)?
         assert set.cap == 1u64
         assert set.funded == 1u64
-        let got = prefix_set_fill(mut set, c0, c1, 0u64, prompt.view_of(), n)?
+        let got = prefix_set_fill(mut set, mut c0, mut c1, 0u64, prompt.view_of(), n)?
         assert got == n.to_i64()
         let reuse = prefix_set_match(mut set, prompt.view_of())
         assert reuse == n
-        prefix_set_take(set, c0, c1, 2u64)?
+        prefix_set_take(mut set, mut c0, mut c1, 2u64)?
 
         // The entry state agrees with the single pool, token for token.
         assert set.entries[0u64].pool.len == filled.len
@@ -440,8 +440,12 @@ test "prefix pool set N=4: four cached prompts, each reuse bit-identical to from
                 for j in 0..PREFILL_K {
                     eight.push(prompts[k][at + j])
                 }
+                // the two caches come from one Vec, so they are cloned into locals first: two
+                // arguments of one call may not lend the same place `mut`
+                let fk0 = fA[2u64 * k].clone()
+                let fk1 = fA[2u64 * k + 1u64].clone()
                 got = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-                    dev, p, g, eight.view_of(), at, fA[2u64 * k], fA[2u64 * k + 1u64], w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
+                    dev, p, g, eight.view_of(), at, mut fk0, mut fk1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
                 at = at + PREFILL_K
             }
             gotA.push(got)
@@ -460,10 +464,10 @@ test "prefix pool set N=4: four cached prompts, each reuse bit-identical to from
                     eight.push(prompts[k][at + j])
                 }
                 let _ = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-                    dev, p, g, eight.view_of(), at, s0, s1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
+                    dev, p, g, eight.view_of(), at, mut s0, mut s1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
                 at = at + PREFILL_K
             }
-            let got = prefix_set_fill(mut set, s0, s1, 0u64, prompts[k].view_of(), cut) catch { failure => { p.close()?; fail failure } }
+            let got = prefix_set_fill(mut set, mut s0, mut s1, 0u64, prompts[k].view_of(), cut) catch { failure => { p.close()?; fail failure } }
             assert got == cut.to_i64()
         }
 
@@ -482,7 +486,7 @@ test "prefix pool set N=4: four cached prompts, each reuse bit-identical to from
         for k in 0..npr {
             let r = prefix_set_match(mut set, prompts[k].view_of())
             assert r == cut
-            prefix_set_take(set, t0, t1, 0u64) catch { failure => { p.close()?; fail failure } }
+            prefix_set_take(mut set, mut t0, mut t1, 0u64) catch { failure => { p.close()?; fail failure } }
             let at = cut
             let got_b: Vec<f32> = Vec.with_capacity(0u64)
             while at < plen {
@@ -491,7 +495,7 @@ test "prefix pool set N=4: four cached prompts, each reuse bit-identical to from
                     eight.push(prompts[k][at + j])
                 }
                 got_b = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-                    dev, p, g, eight.view_of(), at, t0, t1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
+                    dev, p, g, eight.view_of(), at, mut t0, mut t1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
                 at = at + PREFILL_K
             }
             let lw: f32 = 0.0f32
@@ -566,10 +570,10 @@ test "prefix pool set N=4: four cached prompts, each reuse bit-identical to from
                 eight.push(prompts[npr][at + j])
             }
             let _ = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-                dev, p, g, eight.view_of(), at, s0, s1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
+                dev, p, g, eight.view_of(), at, mut s0, mut s1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
             at = at + PREFILL_K
         }
-        let got5 = prefix_set_fill(mut set, s0, s1, 0u64, prompts[npr].view_of(), cut) catch { failure => { p.close()?; fail failure } }
+        let got5 = prefix_set_fill(mut set, mut s0, mut s1, 0u64, prompts[npr].view_of(), cut) catch { failure => { p.close()?; fail failure } }
         assert got5 == cut.to_i64()
         let m0 = prefix_set_match(mut set, prompts[0u64].view_of())
         let m1 = prefix_set_match(mut set, prompts[1u64].view_of())

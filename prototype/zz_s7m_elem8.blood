@@ -318,14 +318,14 @@ test "s7m the fused prefill chunk at 262144 costs what 8.66 priced" {
         let ph: Vec<f32> = Vec.with_capacity(8u64)
 
         let _warm = forward_prefill(mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg,
-            mut rh, dev, p, g, q0, at8, s0, s1, w, lctx, false, true, mut ph) catch {
+            mut rh, dev, p, g, q0, at8, mut s0, mut s1, w, lctx, false, true, mut ph) catch {
             failure => { p.close()?; fail failure }
         }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
 
         let t0 = std.sys.Clock.now()
         let _got = forward_prefill(mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg,
-            mut rh, dev, p, g, q0, at8, s0, s1, w, lctx, false, true, mut ph) catch {
+            mut rh, dev, p, g, q0, at8, mut s0, mut s1, w, lctx, false, true, mut ph) catch {
             failure => { p.close()?; fail failure }
         }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }

@@ -121,12 +121,12 @@ test "s36 arm 2 (CPU): byte math -- i16 rings add 512 B a ring position: +163577
 
 test "s36 arm 3 (CPU): kv_fmt is 0 int8, 1 NVFP4, 2 int16 -- exactly the layer's own flags" {
     let zero = cuda.Buffer { handle: 0u64, bytes: 0u64 }
-    let l8 = KvLayer { cells: zero, scales: zero, cap: S36_RING, groups: 64u64,
-        windowed: true, fp4: false, i16: false, present: true }
-    let l4 = KvLayer { cells: zero, scales: zero, cap: 262144u64, groups: 16u64,
-        windowed: false, fp4: true, i16: false, present: true }
-    let l16 = KvLayer { cells: zero, scales: zero, cap: S36_RING, groups: 64u64,
-        windowed: true, fp4: false, i16: true, present: true }
+    let l8 = KvLayer { cells: zero, scales: zero, cap: S36_RING, ctx: S36_RING, groups: 64u64,
+        windowed: true, fp4: false, i16: false, present: true, paged: false }
+    let l4 = KvLayer { cells: zero, scales: zero, cap: 262144u64, ctx: 262144u64, groups: 16u64,
+        windowed: false, fp4: true, i16: false, present: true, paged: false }
+    let l16 = KvLayer { cells: zero, scales: zero, cap: S36_RING, ctx: S36_RING, groups: 64u64,
+        windowed: true, fp4: false, i16: true, present: true, paged: false }
     assert kv_fmt(l8) == 0u64
     assert kv_fmt(l4) == 1u64
     assert kv_fmt(l16) == 2u64
@@ -194,10 +194,10 @@ priv fn s36_q32() -> Vec<f32> {
 }
 
 /// Fills `c`'s `lane`, layer 0, with the toy rows, S36_NPOS positions (the 2048 ring wraps).
-priv fn s36_fill_lane(c: KvCache, lane: u64) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+priv fn s36_fill_lane(mut c: KvCache, lane: u64) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     for pos in 0..S36_NPOS {
         let (k, v) = s36_kv(pos)
-        kv_write(c, lane, 0u64, pos, k.view_of(), v.view_of())?
+        kv_write(mut c, lane, 0u64, pos, k.view_of(), v.view_of())?
     }
 }
 
@@ -390,7 +390,7 @@ test "s36 g2 (GPU): batched i16 at the wrap -- l4 fmt-2 and the wrapped 8-batch 
         assert c.lanes[0u64].layers[0u64].i16
         assert kv_fmt(c.lanes[0u64].layers[0u64]) == 2u64
         for lane in 0..4u64 {
-            s36_fill_lane(c, lane)?
+            s36_fill_lane(mut c, lane)?
         }
         let q = s36_q32()
 
@@ -456,7 +456,7 @@ test "s36 g2 (GPU): batched i16 at the wrap -- l4 fmt-2 and the wrapped 8-batch 
         let c8 = kv_new_ranged_split(1u64, 4096u64, S36_RING, 128u64, 64u64, 0u64, 1u64)?
         assert !c8.lanes[0u64].layers[0u64].i16
         assert kv_fmt(c8.lanes[0u64].layers[0u64]) == 0u64
-        s36_fill_lane(c8, 0u64)?
+        s36_fill_lane(mut c8, 0u64)?
         let out8 = kv_attend(c8, 0u64, 0u64, q.view_of(), S36_NPOS)?
         let d8 = blood_inference.max_abs_diff(out8.view_of(), ref.view_of())
         std.sys.Stdio.write_out("S36_G2 argmax ref=${amr} i16=${am16} worst16=${d16} worst8=${d8}\n")?
@@ -485,8 +485,8 @@ test "s36 g3 (GPU): int8 off path -- default caches are fmt 0, l4 batch bit-iden
         assert kv_fmt(cs.lanes[0u64].layers[0u64]) == 0u64
         kv_free(cs)
         for lane in 0..4u64 {
-            s36_fill_lane(c0, lane)?
-            s36_fill_lane(c1, lane)?
+            s36_fill_lane(mut c0, lane)?
+            s36_fill_lane(mut c1, lane)?
         }
         let q = s36_q32()
 
@@ -676,7 +676,7 @@ priv fn s36_g4_case(mut c: KvCache, mut c1: KvCache, pos0: u64, rows: u64, q: [f
     let ob = cuda.Gpu.alloc(rows * 32u64 * 128u64 * 4u64)?
     // the batched wrapped arm on c (a refusal here is the CopyFailed{-5} the gate exists for)
     kv_snap_dev64(c, 0u64, 0u64, pos0, rows)?
-    kv_put_dev64(c, 0u64, 0u64, pos0, rows, bothb)?
+    kv_put_dev64(mut c, 0u64, 0u64, pos0, rows, bothb)?
     kv_attend_dev64(mut c, 0u64, 0u64, qb, ob, pos0, true, rows)?
     // the interleaved arm on c1: put then attend, one position at a time
     let q1 = cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?
@@ -689,7 +689,7 @@ priv fn s36_g4_case(mut c: KvCache, mut c1: KvCache, pos0: u64, rows: u64, q: [f
         for i in 0..KV_ROWS { one.push(k[i]) }
         for i in 0..KV_ROWS { one.push(v[i]) }
         cuda.Gpu.upload(c1.lanes[0u64].scratch.kv, one.view_of())?
-        kv_put_dev(c1, 0u64, 0u64, pos0 + j, c1.lanes[0u64].scratch.kv)?
+        kv_put_dev(mut c1, 0u64, 0u64, pos0 + j, c1.lanes[0u64].scratch.kv)?
         kv_attend_dev(c1, 0u64, 0u64, q1, o1, pos0 + j + 1u64)?
         let got1 = blood_inference.zeros(32u64 * 128u64)
         cuda.Gpu.download(o1, mut got1.view_of_mut())?
@@ -709,9 +709,9 @@ test "s36 g4 (GPU): batched i16 snap+put+attend at pos0 = 2048 exactly and 2048+
         let c2 = kv_new_ranged_split(1u64, 4096u64, S36_RING, 128u64, 64u64, 0u64, 1u64, true)?
         assert c.lanes[0u64].layers[0u64].i16
         assert kv_fmt(c.lanes[0u64].layers[0u64]) == 2u64
-        s36_fill_lane(c, 0u64)?
-        s36_fill_lane(c1, 0u64)?
-        s36_fill_lane(c2, 0u64)?
+        s36_fill_lane(mut c, 0u64)?
+        s36_fill_lane(mut c1, 0u64)?
+        s36_fill_lane(mut c2, 0u64)?
         let q = s36_q32()
 
         // the verify snapshot round-trip first, while c is still pristine: vsnap the wrapped
@@ -729,7 +729,7 @@ test "s36 g4 (GPU): batched i16 snap+put+attend at pos0 = 2048 exactly and 2048+
         let bothb = cuda.Gpu.alloc(rows * 512u64 * 4u64)?
         cuda.Gpu.upload(bothb, both.view_of())?
         kv_vsnap_lane(mut c, 0u64, pos0, rows)?
-        kv_put_dev64(c, 0u64, 0u64, pos0, rows, bothb)?
+        kv_put_dev64(mut c, 0u64, 0u64, pos0, rows, bothb)?
         kv_snap_restore_lane(mut c, 0u64, pos0, 0u64, rows)?
         let q1 = cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?
         let o1 = cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?

@@ -36,13 +36,30 @@ pub const KV_CONTEXT: u64 = 262_144
 /// `cap` positions, so `cap` *is* the window, and 2048 here against a 4096 ring is a different model.
 pub const KV_RING: u64 = WINDOW
 
+/// vibe/kv-paging (WORKPLAN 3.1, BLOOD_KV_PAGED=on): positions a paged block covers. A global layer's
+/// KV under the flag is a block table of KV_PAGE-position blocks allocated on first touch; the
+/// device buffer is grown in whole blocks and the host keeps a bitmap per layer per lane, so a
+/// lane pays for the context it actually used instead of the full context cap up front. 256 is
+/// the block size: 288 B a position in NVFP4 makes a block 73728 B, and 262144 positions are 1024
+/// of them.
+pub const KV_PAGE: u64 = 256
+
 /// One layer's cache, in one lane.
 @derive(Copy)
 pub struct KvLayer {
     pub cells: cuda.Buffer
     pub scales: cuda.Buffer
     /// Positions the layer holds: the context for a global layer, the ring for a windowed one.
+    /// vibe/kv-paging: for a PAGED global layer this is the PHYSICAL capacity in positions -- the
+    /// device buffer's size in whole KV_PAGE blocks (`phys_blocks * KV_PAGE`) -- because every
+    /// kernel takes one `cap` and must be able to size-check the buffer it is handed. The logical
+    /// context cap lives in `ctx`. Unpaged layers keep `cap == ctx`, so every existing reader is
+    /// byte-identical to main with the flag off.
     pub cap: u64
+    /// The logical capacity: the context a global layer may address (`cap_global` at construction).
+    /// Always equals `cap` unless the layer is paged, so the capacity checks that ask "may this
+    /// position exist at all" read `ctx`, never the physical `cap`.
+    pub ctx: u64
     /// Position groups the attention splits into, `ceil(cap / KV_GROUP)`.
     pub groups: u64
     pub windowed: bool
@@ -57,6 +74,23 @@ pub struct KvLayer {
     /// range absent: their cells and scales are the zero handle, and every accessor refuses them
     /// through `kv_layer_at` before that handle can reach a kernel.
     pub present: bool
+    /// vibe/kv-paging: this layer is a paged global layer (BLOOD_KV_PAGED=on): its cells/scales
+    /// buffer holds whole KV_PAGE blocks and `cap` is the physical capacity. Windowed rings are
+    /// never paged -- their 2048 ring already is the paging -- and default false everywhere.
+    pub paged: bool
+}
+
+/// vibe/kv-paging: one lane's host-side block table for one layer. `map` is the allocation bitmap
+/// (block b allocated iff bit b is set, 64 blocks a word), `free` the free-list of released block
+/// indices (a stack: `free_n` is the pop cursor), and `blocks` the billed count -- the popcount of
+/// `map`, which is what the accounting assert checks against `ceil(positions / KV_PAGE)`. The
+/// device buffer's capacity in blocks is `KvLayer.cap / KV_PAGE` and is always >= `blocks`; the
+/// gap is headroom from the geometric growth, not billed memory.
+pub struct KvPageTable {
+    pub map: Vec<u64>
+    pub free: Vec<u64>
+    pub free_n: u64
+    pub blocks: u64
 }
 
 /// The scratch one attention pass needs, owned by a single lane so that two lanes never share a
@@ -101,6 +135,10 @@ pub struct KvLane {
     pub layers: Vec<KvLayer>
     pub scratch: KvScratch
     pub seen: u64
+    /// vibe/kv-paging: the host-side block table of each layer, `pages[l]` for `layers[l]`. Only
+    /// paged (global, flag-on) layers use it; every other entry is an empty table. One per lane per
+    /// layer, exactly as the flag describes.
+    pub pages: Vec<KvPageTable>
 }
 
 /// Every lane's cache. The scratch one attention pass needs belongs to each lane, not to the cache.
@@ -113,6 +151,13 @@ pub struct KvCache {
     /// cache built for a single-position or 8-position pass never needs it and a test's group
     /// count can put this in the gigabytes.
     pub part64: cuda.Buffer
+    /// vibe/kv-paging: this cache was built with BLOOD_KV_PAGED=on -- its global layers are paged.
+    /// False by default and then every code path is byte-identical to main.
+    pub paged: bool
+    /// True for a `kv_view4` view: a view's lanes are clones, so a page growth through a view could
+    /// not reach the real cache. Views never grow pages (`kv_page_ensure` refuses loudly instead);
+    /// the real cache is always ensured to the step's positions before a view is made.
+    pub view: bool
 }
 
 /// Bytes one layer of one lane takes: 512 int8 cells + 16 scales a position.
@@ -196,8 +241,9 @@ pub fn kv_new_ranged(
     first: u64,
     end: u64,
     i16_window: bool = false,
+    paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_ranged_split(lanes, cap_global, cap_window, group, group, first, end, i16_window)?
+    kv_new_ranged_split(lanes, cap_global, cap_window, group, group, first, end, i16_window, paged)?
 }
 
 /// A ranged cache whose two layer kinds may use different group sizes. This is the additive form
@@ -212,9 +258,10 @@ pub fn kv_new_ranged_split(
     first: u64,
     end: u64,
     i16_window: bool = false,
+    paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     kv_new_ranged_split_kind(lanes, cap_global, cap_window, group_global, group_window, first, end,
-        false, i16_window)?
+        false, i16_window, paged)?
 }
 
 /// As `kv_new_ranged_split`, with the global layers' cells in NVFP4 when `fp4_global` is true (P2):
@@ -232,6 +279,7 @@ pub fn kv_new_ranged_split_kind(
     end: u64,
     fp4_global: bool,
     i16_window: bool = false,
+    paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     if group_global == 0u64 {
         fail KvError.BadGroup { group: group_global }
@@ -249,6 +297,8 @@ pub fn kv_new_ranged_split_kind(
         lanes: Vec.with_capacity(lanes),
         group: group_global,
         part64: cuda.Buffer { handle: 0u64, bytes: 0u64 },
+        paged: paged,
+        view: false,
     }
     for _ in 0..lanes {
         // This lane's own scratch, allocated before its layers in the order the shared scratch used
@@ -270,6 +320,7 @@ pub fn kv_new_ranged_split_kind(
             vsnap_scales: cuda.Buffer { handle: 0u64, bytes: 0u64 },
         }
         let layers: Vec<KvLayer> = Vec.with_capacity(N_LAYER)
+        let pages: Vec<KvPageTable> = Vec.with_capacity(N_LAYER)
         for l in 0..N_LAYER {
             let windowed = is_window(l)
             let inside = l >= first && l < end
@@ -280,12 +331,15 @@ pub fn kv_new_ranged_split_kind(
                     cells: cuda.Buffer { handle: 0u64, bytes: 0u64 },
                     scales: cuda.Buffer { handle: 0u64, bytes: 0u64 },
                     cap: 0u64,
+                    ctx: 0u64,
                     groups: 0u64,
                     windowed: windowed,
                     fp4: false,
                     i16: false,
                     present: false,
+                    paged: false,
                 })
+                pages.push(kv_page_table(0u64))
             }
             if inside {
                 let cap = if windowed { cap_window } else { cap_global }
@@ -295,21 +349,36 @@ pub fn kv_new_ranged_split_kind(
                 // position) when asked; default false, and then the allocation and the layout
                 // are byte-identical to main.
                 let i16 = i16_window && windowed
-                let cells_bytes = if fp4 { cap * 256u64 } else if i16 { cap * 1024u64 } else { cap * 512u64 }
-                let scales_bytes = if fp4 { cap * 32u64 } else { cap * 16u64 }
+                // vibe/kv-paging (BLOOD_KV_PAGED): a global layer under the flag starts with ONE
+                // block (KV_PAGE positions) allocated and grows in whole blocks on first touch
+                // (`kv_page_ensure`); `cap` is the physical capacity, `ctx` the logical one. The
+                // windowed rings are never paged -- their ring already is the paging.
+                let do_page = paged && !windowed
+                let phys = if do_page { KV_PAGE } else { cap }
+                let cells_bytes = if fp4 { phys * 256u64 } else if i16 { phys * 1024u64 } else { phys * 512u64 }
+                let scales_bytes = if fp4 { phys * 32u64 } else { phys * 16u64 }
                 layers.push(KvLayer {
                     cells: cuda.Gpu.alloc(cells_bytes)?,
                     scales: cuda.Gpu.alloc(scales_bytes)?,
-                    cap: cap,
+                    cap: phys,
+                    ctx: cap,
                     groups: groups,
                     windowed: windowed,
                     fp4: fp4,
                     i16: i16,
                     present: true,
+                    paged: do_page,
                 })
+                let pt = kv_page_table(cap)
+                if do_page {
+                    // Block 0 is allocated from the start: the layer is present, so its buffers
+                    // are real, and the first KV_PAGE positions need no growth.
+                    kv_page_mark(mut pt, 0u64)
+                }
+                pages.push(pt)
             }
         }
-        cache.lanes.push(KvLane { layers: layers, scratch: scratch, seen: 0u64 })
+        cache.lanes.push(KvLane { layers: layers, scratch: scratch, seen: 0u64, pages: pages })
     }
     cache
 }
@@ -324,9 +393,10 @@ pub fn kv_new_ranged_split_fp4(
     first: u64,
     end: u64,
     i16_window: bool = false,
+    paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     kv_new_ranged_split_kind(lanes, cap_global, cap_window, group_global, group_window, first, end,
-        true, i16_window)?
+        true, i16_window, paged)?
 }
 
 /// A cache for `lanes` lanes with one group size per layer kind.
@@ -337,9 +407,10 @@ pub fn kv_new_split(
     group_global: u64,
     group_window: u64,
     i16_window: bool = false,
+    paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     kv_new_ranged_split(lanes, cap_global, cap_window, group_global, group_window, 0u64, N_LAYER,
-        i16_window)?
+        i16_window, paged)?
 }
 
 /// The global group size that puts one wave of `kv_attn_partial` on this device:
@@ -384,10 +455,11 @@ pub fn kv_new_auto(
     lanes: u64,
     cap_global: u64,
     cap_window: u64,
+    paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let group_global = kv_wave_group_global(cap_global)?
     let group_window = kv_wave_group_window(cap_window)?
-    kv_new_split(lanes, cap_global, cap_window, group_global, group_window)?
+    kv_new_split(lanes, cap_global, cap_window, group_global, group_window, false, paged)?
 }
 
 /// A cache for `lanes` lanes, every global layer at `cap_global` and every window layer at `cap_window`.
@@ -403,7 +475,7 @@ pub fn kv_new_auto(
 ///
 /// The second stream holds only the core's layers, because the core writes each of its layers once at the
 /// token's position and pass 0 and the coda need their own copy of those same sixteen layers.
-pub fn kv_new_four_lane(cap_global: u64) -> (KvCache, KvCache)
+pub fn kv_new_four_lane(cap_global: u64, paged: bool = false) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     // The wave-derived pair the auto paths already use, not a hardcoded one: the group sweep
     // (zz_s7i_groups.blood, PERFORMANCE.md 8.21) timed the same call over counts from 8 to 1024 and
@@ -411,16 +483,16 @@ pub fn kv_new_four_lane(cap_global: u64) -> (KvCache, KvCache)
     // over a 32768 span against 206.5 at the 32 this pair used to pick -- and at 64 groups for a 2048
     // window, 26.1 us against 34.1. The hardcoded pair sat at 256 and 32, both off the optimum, and the
     // four-lane cache is the path the server runs.
-    let kv0 = kv_new_ranged_auto(4u64, cap_global, KV_RING, 0u64, N_LAYER)?
-    let kv1 = kv_new_ranged_auto(4u64, cap_global, KV_RING, CORE_START, CORE_END)?
+    let kv0 = kv_new_ranged_auto(4u64, cap_global, KV_RING, 0u64, N_LAYER, false, paged)?
+    let kv1 = kv_new_ranged_auto(4u64, cap_global, KV_RING, CORE_START, CORE_END, false, paged)?
     (kv0, kv1)
 }
 
 /// The four-lane serving pair with NVFP4 global layers (P2): `kv_new_four_lane`'s geometry and the
 /// same wave-derived group sizes, at 288 bytes a position for the 13 global layers instead of 528.
-pub fn kv_new_four_lane_fp4(cap_global: u64, i16_window: bool = false) -> (KvCache, KvCache)
+pub fn kv_new_four_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_lanes_fp4(4u64, cap_global, i16_window)?
+    kv_new_lanes_fp4(4u64, cap_global, i16_window, paged)?
 }
 
 /// The serving pair for `lanes` lanes with NVFP4 global layers (P2): `kv_new_four_lane_fp4`'s geometry
@@ -429,22 +501,22 @@ pub fn kv_new_four_lane_fp4(cap_global: u64, i16_window: bool = false) -> (KvCac
 /// with 4. Bytes scale linearly in `lanes`: at 262144 a lane holds ~0.953 GiB in the full-width
 /// stream and ~0.293 GiB in the core-only one, so the pair is ~5.35 GB at 4 lanes and ~10.7 GB at 8
 /// (docs/serve8-design.md).
-pub fn kv_new_lanes_fp4(lanes: u64, cap_global: u64, i16_window: bool = false) -> (KvCache, KvCache)
+pub fn kv_new_lanes_fp4(lanes: u64, cap_global: u64, i16_window: bool = false, paged: bool = false) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let g_global = kv_wave_group_global(cap_global)?
     let g_window = kv_wave_group_window(KV_RING)?
     let kv0 = kv_new_ranged_split_kind(lanes, cap_global, KV_RING, g_global, g_window, 0u64,
-        N_LAYER, true, i16_window)?
+        N_LAYER, true, i16_window, paged)?
     let kv1 = kv_new_ranged_split_kind(lanes, cap_global, KV_RING, g_global, g_window, CORE_START,
-        CORE_END, true, i16_window)?
+        CORE_END, true, i16_window, paged)?
     (kv0, kv1)
 }
 
 /// The eight-lane serving pair (serve8, BLOOD_SERVE8=on): `kv_new_lanes_fp4` with 8 lanes. The full
 /// 262144-position context is the default; BLOOD_SERVE8_CTX caps it lower when the card is shared.
-pub fn kv_new_eight_lane_fp4(cap_global: u64, i16_window: bool = false) -> (KvCache, KvCache)
+pub fn kv_new_eight_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_lanes_fp4(8u64, cap_global, i16_window)?
+    kv_new_lanes_fp4(8u64, cap_global, i16_window, paged)?
 }
 
 /// A four-lane view of a wider cache: lanes 0..3 of the view are the cache's lanes `m0..m3`, so the
@@ -472,7 +544,7 @@ pub fn kv_view4(c: KvCache, m0: u64, m1: u64, m2: u64, m3: u64) -> KvCache fails
     lanes.push(c.lanes[m1].clone())
     lanes.push(c.lanes[m2].clone())
     lanes.push(c.lanes[m3].clone())
-    KvCache { lanes: lanes, group: c.group, part64: c.part64 }
+    KvCache { lanes: lanes, group: c.group, part64: c.part64, paged: c.paged, view: true }
 }
 
 pub fn kv_new_sized(
@@ -481,8 +553,9 @@ pub fn kv_new_sized(
     cap_window: u64,
     group: u64,
     i16_window: bool = false,
+    paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_ranged(lanes, cap_global, cap_window, group, 0u64, N_LAYER, i16_window)?
+    kv_new_ranged(lanes, cap_global, cap_window, group, 0u64, N_LAYER, i16_window, paged)?
 }
 
 /// A cache with no lanes and no scratch: what a caller passes to ask for the host path, which reads
@@ -494,12 +567,14 @@ pub fn kv_empty() -> KvCache needs { cuda.Gpu } fails { cuda.Error } {
         lanes: Vec.with_capacity(0u64),
         group: KV_GROUP,
         part64: cuda.Buffer { handle: 0u64, bytes: 0u64 },
+        paged: false,
+        view: false,
     }
 }
 
 /// The cache the finish line asks for: four lanes of 262144 positions.
-pub fn kv_new(lanes: u64) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_auto(lanes, KV_CONTEXT, KV_RING)?
+pub fn kv_new(lanes: u64, paged: bool = false) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    kv_new_auto(lanes, KV_CONTEXT, KV_RING, paged)?
 }
 
 /// A ranged cache whose group sizes are derived from the card, for the core-only second cache.
@@ -510,11 +585,12 @@ pub fn kv_new_ranged_auto(
     first: u64,
     end: u64,
     i16_window: bool = false,
+    paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let group_global = kv_wave_group_global(cap_global)?
     let group_window = kv_wave_group_window(cap_window)?
     kv_new_ranged_split(lanes, cap_global, cap_window, group_global, group_window, first, end,
-        i16_window)?
+        i16_window, paged)?
 }
 
 /// `kv_new_ranged_auto` with NVFP4 global layers (P2): the serving single-lane cache and the prompt
@@ -526,11 +602,12 @@ pub fn kv_new_ranged_auto_fp4(
     first: u64,
     end: u64,
     i16_window: bool = false,
+    paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let group_global = kv_wave_group_global(cap_global)?
     let group_window = kv_wave_group_window(cap_window)?
     kv_new_ranged_split_kind(lanes, cap_global, cap_window, group_global, group_window, first, end,
-        true, i16_window)?
+        true, i16_window, paged)?
 }
 
 /// Bytes the whole cache holds, so a budget can be printed rather than guessed. Only present layers
@@ -566,6 +643,292 @@ priv fn kv_layer_at(c: KvCache, lane: u64, layer: u64) -> KvLayer fails { KvErro
     l
 }
 
+// ------------------------------------------------------------------------------------------------
+// vibe/kv-paging (WORKPLAN 3.1, BLOOD_KV_PAGED=on, default off): the per-lane paged block table.
+//
+// A paged global layer's KV is a block table of KV_PAGE-position blocks. The device side stays ONE
+// contiguous buffer per layer -- block b lives at byte offset `b * KV_PAGE * row_bytes`, so the
+// position -> (block b = p / KV_PAGE, offset o = p % KV_PAGE) translation is the identity on the
+// buffer and every shim kernel is untouched: the wrappers hand the kernel the layer's PHYSICAL cap
+// (`phys_blocks * KV_PAGE`) instead of the logical one, and for a global layer `slot = pos` either
+// way, so attend and put are bit-identical to the unpaged layout at the same logical positions,
+// block boundaries included. What the table buys is the allocation: blocks are billed on first
+// touch (`kv_page_ensure`) and the buffer is grown in whole blocks (geometrically, so the copies
+// stay O(final size)), so a lane holds only the blocks its positions reach. The host bitmap
+// (`KvPageTable.map`) plus the free-list (`free`) are the accounting the gate asserts against
+// (`blocks == ceil(positions / KV_PAGE)`) and the structure item 3.2's cross-lane page sharing
+// will hang off. The windowed rings are not paged: their 2048 ring already is the paging.
+// ------------------------------------------------------------------------------------------------
+
+/// An empty block table for a layer whose logical capacity is `ctx` positions: a bitmap with room
+/// for `ceil(ctx / KV_PAGE)` blocks, an empty free-list, nothing billed. Pure host arithmetic.
+priv fn kv_page_table(ctx: u64) -> KvPageTable {
+    let maxb = (ctx + KV_PAGE - 1u64) / KV_PAGE
+    let words = (maxb + 63u64) / 64u64
+    let map: Vec<u64> = Vec.with_capacity(words)
+    for _ in 0..words {
+        map.push(0u64)
+    }
+    KvPageTable { map: map, free: Vec.with_capacity(0u64), free_n: 0u64, blocks: 0u64 }
+}
+
+/// Marks block `b` allocated in the table: bit set, billed count up.
+priv fn kv_page_mark(mut pt: KvPageTable, b: u64) -> () {
+    pt.map[b / 64u64] = pt.map[b / 64u64] | (1u64 << (b % 64u64))
+    pt.blocks = pt.blocks + 1u64
+}
+
+/// Whether block `b` is allocated in the table.
+priv fn kv_page_taken(pt: KvPageTable, b: u64) -> bool {
+    (pt.map[b / 64u64] >> (b % 64u64)) & 1u64 == 1u64
+}
+
+/// Grows lane `lane`'s paged `layer` device buffer to at least `target` blocks of PHYSICAL capacity
+/// (capped at the logical block count), copying the old blocks across device-to-device. The billed
+/// blocks are untouched -- this is headroom, not billing; the geometric doubling policy lives in
+/// `kv_page_grow`, which calls this. `res_copy` counts f32 words; `bi_alloc` is cudaMallocAsync, so
+/// the released pair is reusable without a device sync.
+priv fn kv_page_grow_phys(
+    mut c: KvCache,
+    lane: u64,
+    layer: u64,
+    target: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l = kv_layer_at(c, lane, layer)?
+    let phys = l.cap / KV_PAGE
+    if target <= phys {
+        return
+    }
+    let maxb = (l.ctx + KV_PAGE - 1u64) / KV_PAGE
+    let t = target
+    if t > maxb {
+        t = maxb
+    }
+    if t <= phys {
+        return
+    }
+    let fmt = kv_fmt(l)
+    let cb = if fmt == 1u64 { 256u64 } else if fmt == 2u64 { 1024u64 } else { 512u64 }
+    let sb = if fmt == 1u64 { 32u64 } else { 16u64 }
+    let new_cells = cuda.Gpu.alloc(t * KV_PAGE * cb)?
+    let new_scales = cuda.Gpu.alloc(t * KV_PAGE * sb)?
+    if l.cells.handle.to_i64() != 0i64 {
+        cuda.Gpu.res_copy(new_cells, 0u64, l.cells, 0u64, phys * KV_PAGE * cb / 4u64)?
+        cuda.Gpu.res_copy(new_scales, 0u64, l.scales, 0u64, phys * KV_PAGE * sb / 4u64)?
+        let _ = cuda.Gpu.release(l.cells) catch { _ => () }
+        let _ = cuda.Gpu.release(l.scales) catch { _ => () }
+    }
+    let nl = l
+    nl.cells = new_cells
+    nl.scales = new_scales
+    nl.cap = t * KV_PAGE
+    c.lanes[lane].layers[layer] = nl
+}
+
+/// Bills blocks up to `need` on lane `lane`'s paged `layer`, growing the device buffer first if the
+/// physical capacity does not reach `need` yet (geometrically). Blocks come off the free-list first,
+/// then from the first free bit of the bitmap.
+priv fn kv_page_grow(
+    mut c: KvCache,
+    lane: u64,
+    layer: u64,
+    need: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l = kv_layer_at(c, lane, layer)?
+    let phys = l.cap / KV_PAGE
+    if need > phys {
+        // Geometric capacity: double until the need is covered (capped at the logical count).
+        let maxb = (l.ctx + KV_PAGE - 1u64) / KV_PAGE
+        let t = if phys == 0u64 { 1u64 } else { phys }
+        while t < need {
+            t = t * 2u64
+        }
+        if t > maxb {
+            t = maxb
+        }
+        kv_page_grow_phys(mut c, lane, layer, t)?
+    }
+    let maxb = (l.ctx + KV_PAGE - 1u64) / KV_PAGE
+    let pt = c.lanes[lane].pages[layer].clone()
+    while pt.blocks < need {
+        let b = if pt.free_n < pt.free.len() {
+            let b = pt.free[pt.free_n]
+            pt.free_n = pt.free_n + 1u64
+            b
+        } else {
+            let b = 0u64
+            while b < maxb && kv_page_taken(pt, b) {
+                b = b + 1u64
+            }
+            if b >= maxb {
+                fail KvError.PastCapacity { pos: need * KV_PAGE - 1u64, cap: l.ctx }
+            }
+            b
+        }
+        kv_page_mark(mut pt, b)
+    }
+    c.lanes[lane].pages[layer] = pt
+}
+
+/// vibe/kv-paging: ensures lane `lane`'s paged `layer` has the blocks covering position `pos`
+/// allocated (block `pos / KV_PAGE`), growing the device buffer in whole blocks if not. No-op when
+/// the cache is not paged or the layer is not paged (windowed rings, absent layers). Refuses a
+/// position past the LOGICAL capacity (`ctx`), and -- on a `kv_view4` view -- a growth a view
+/// could not propagate: the real cache is always ensured to the step's positions before a view is
+/// made (see `kv_page_ensure_lane` in the lanes scheduler), so this refusal is a missed-ensure bug
+/// made loud, never a silent write into a buffer the next step would not read.
+pub fn kv_page_ensure(
+    mut c: KvCache,
+    lane: u64,
+    layer: u64,
+    pos: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if !c.paged {
+        return
+    }
+    if lane >= c.lanes.len() {
+        fail KvError.BadLane { lane: lane }
+    }
+    // vibe/kv-paging-fix: read the layer straight off the lane instead of through `kv_layer_at`:
+    // an ABSENT layer -- a ranged cache's outside-range entry, e.g. the core-only second stream's
+    // layers 0..CORE_START, which `kv_page_ensure_lane` walks on every step of a paged server --
+    // holds no blocks and needs no ensure, so it is a no-op here, not a refusal. Going through
+    // `kv_layer_at` failed NotPresent { layer: 0 } on the first served step with the flag on
+    // ('blood failure: NotPresent { layer: 0 }' in the s48 serve_B_on.log).
+    if layer >= c.lanes[lane].layers.len() {
+        fail KvError.NotPresent { layer: layer }
+    }
+    let l = c.lanes[lane].layers[layer]
+    if !l.present || !l.paged {
+        return
+    }
+    if pos >= l.ctx {
+        fail KvError.PastCapacity { pos: pos, cap: l.ctx }
+    }
+    let need = pos / KV_PAGE + 1u64
+    if need <= c.lanes[lane].pages[layer].blocks {
+        return
+    }
+    if c.view {
+        fail KvError.PastCapacity { pos: pos, cap: l.cap }
+    }
+    kv_page_grow(mut c, lane, layer, need)?
+}
+
+/// `kv_page_ensure` over every layer of a lane -- the scheduler's one call before a step, so the
+/// four-lane views made for serve8's second half never need to grow. No-op when not paged.
+pub fn kv_page_ensure_lane(
+    mut c: KvCache,
+    lane: u64,
+    pos: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if !c.paged || lane >= c.lanes.len() {
+        return
+    }
+    for l in 0..N_LAYER {
+        kv_page_ensure(mut c, lane, l, pos)?
+    }
+}
+
+/// vibe/kv-paging: the scheduler's pre-step call for a four-lane group (`lane0..lane0+3`): each
+/// lane's paged layers are ensured to that lane's own `p{i}` (billed per lane), then the four lanes'
+/// physical capacities are leveled to the widest, per layer -- the l4_pos put kernel of the spec
+/// path takes a single `cap` for all four buffers. Leveling is headroom only; it never bills.
+/// Called on the REAL cache before any `kv_view4` is made, so views never grow. No-op when not paged.
+pub fn kv_page_step_lanes4(
+    mut c: KvCache,
+    lane0: u64,
+    p0: u64,
+    p1: u64,
+    p2: u64,
+    p3: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if !c.paged {
+        return
+    }
+    for i in 0..4u64 {
+        let pos = if i == 0u64 { p0 } else if i == 1u64 { p1 } else if i == 2u64 { p2 } else { p3 }
+        kv_page_ensure_lane(mut c, lane0 + i, pos)?
+    }
+    for l in 0..N_LAYER {
+        if c.lanes[lane0].layers[l].paged {
+            let common = 0u64
+            for i in 0..4u64 {
+                let cap = c.lanes[lane0 + i].layers[l].cap
+                if cap > common {
+                    common = cap
+                }
+            }
+            for i in 0..4u64 {
+                let cap = c.lanes[lane0 + i].layers[l].cap
+                if cap < common {
+                    kv_page_grow_phys(mut c, lane0 + i, l, common / KV_PAGE)?
+                }
+            }
+        }
+    }
+}
+
+/// vibe/kv-paging: releases every allocated block of lane `lane`'s paged layers to their free-lists
+/// (billed count to zero, bitmap cleared). The device buffers keep their high-water capacity --
+/// the memory is retained for the lane's next request, which re-allocates from the free-list
+/// without growing. No-op when the cache is not paged.
+pub fn kv_page_reset(mut c: KvCache, lane: u64) -> () {
+    if !c.paged || lane >= c.lanes.len() {
+        return
+    }
+    for l in 0..N_LAYER {
+        let lay = c.lanes[lane].layers[l]
+        if lay.paged {
+            let maxb = (lay.ctx + KV_PAGE - 1u64) / KV_PAGE
+            let pt = c.lanes[lane].pages[l].clone()
+            let b = 0u64
+            while b < maxb {
+                if kv_page_taken(pt, b) {
+                    // clear the bit by subtracting it (the bit is set, so this clears exactly it; `!` is bool-only)
+                    pt.map[b / 64u64] = pt.map[b / 64u64] - (1u64 << (b % 64u64))
+                    pt.free.push(b)
+                    pt.blocks = pt.blocks - 1u64
+                }
+                b = b + 1u64
+            }
+            pt.free_n = 0u64
+            c.lanes[lane].pages[l] = pt
+        }
+    }
+}
+
+/// Bytes a lane's paged global layers actually hold on the device right now (physical blocks), next to
+/// the logical full-cap bytes the same lane would hold unpaged -- the VRAM line the startup print
+/// and the zz_s46 gate report at 262144 with the flag on vs off.
+pub fn kv_lane_bytes_actual(c: KvCache, lane: u64) -> u64 {
+    let total: u64 = 0u64
+    if lane < c.lanes.len() {
+        for l in 0..N_LAYER {
+            let lay = c.lanes[lane].layers[l]
+            if lay.present {
+                total = total + kv_layer_bytes_fmt(lay.cap, kv_fmt(lay))
+            }
+        }
+    }
+    total
+}
+
+/// The logical full-cap bytes a lane would hold if no layer were paged: what the flag-off layout
+/// costs at the same context. Pure arithmetic, no allocation.
+pub fn kv_lane_bytes_full(c: KvCache, lane: u64) -> u64 {
+    let total: u64 = 0u64
+    if lane < c.lanes.len() {
+        for l in 0..N_LAYER {
+            let lay = c.lanes[lane].layers[l]
+            if lay.present {
+                total = total + kv_layer_bytes_fmt(lay.ctx, kv_fmt(lay))
+            }
+        }
+    }
+    total
+}
+
 /// The smallest capacity among a lane's present non-windowed (linear) layers: the headroom a
 /// batched KV put at `pos` must fit inside (`pos + rows <= cap`). Windowed rings wrap, so they
 /// bound nothing. A cache with no such layer -- or no lanes at all -- is unbounded here, exactly
@@ -577,8 +940,10 @@ pub fn kv_cap_lane(c: KvCache, lane: u64) -> u64 {
     let cap = 1u64 << 63u64
     for l in 0..N_LAYER {
         let lay = c.lanes[lane].layers[l]
-        if lay.present && !lay.windowed && lay.cap < cap {
-            cap = lay.cap
+        // vibe/kv-paging: the headroom is the LOGICAL capacity (`ctx`); a paged layer's `cap` is its
+        // physical block capacity, which grows and must not bound a write.
+        if lay.present && !lay.windowed && lay.ctx < cap {
+            cap = lay.ctx
         }
     }
     cap
@@ -586,7 +951,7 @@ pub fn kv_cap_lane(c: KvCache, lane: u64) -> u64 {
 
 /// Writes one position's keys and values: `k` is `N_HEAD_KV` heads of `HEAD_DIM`, then `v` the same.
 pub fn kv_write(
-    c: KvCache,
+    mut c: KvCache,
     lane: u64,
     layer: u64,
     pos: u64,
@@ -599,9 +964,14 @@ pub fn kv_write(
     let l = kv_layer_at(c, lane, layer)?
     // A ring wraps, so any position is fine; a linear layer would address past its cells and the read
     // would land in the slack after them, which is uninitialised rather than out of bounds.
-    if !l.windowed && pos >= l.cap {
-        fail KvError.PastCapacity { pos: pos, cap: l.cap }
+    // vibe/kv-paging: the bound is the LOGICAL capacity (`ctx`), not the physical `cap`.
+    if !l.windowed && pos >= l.ctx {
+        fail KvError.PastCapacity { pos: pos, cap: l.ctx }
     }
+    // vibe/kv-paging: allocate the blocks covering `pos` on first touch (no-op when not paged),
+    // then re-read the layer: the growth may have swapped its buffers and physical cap.
+    kv_page_ensure(mut c, lane, layer, pos)?
+    let l = kv_layer_at(c, lane, layer)?
     let both: Vec<f32> = Vec.with_capacity(512u64)
     for i in 0..KV_ROWS {
         both.push(k[i])
@@ -654,16 +1024,21 @@ pub fn kv_free(c: KvCache) -> () needs { cuda.Gpu } {
 /// Writes one layer's keys and values from a buffer that already holds them, `k | v`, so the resident path
 /// never builds the pair on the host.
 pub fn kv_put_dev(
-    c: KvCache,
+    mut c: KvCache,
     lane: u64,
     layer: u64,
     pos: u64,
     both: cuda.Buffer,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
-    if !l.windowed && pos >= l.cap {
-        fail KvError.PastCapacity { pos: pos, cap: l.cap }
+    // vibe/kv-paging: the capacity bound is the logical `ctx`; `kv_page_ensure` then allocates the
+    // blocks covering `pos` on first touch (no-op when not paged) and the layer is re-read, because
+    // the growth may have swapped its buffers and physical cap.
+    if !l.windowed && pos >= l.ctx {
+        fail KvError.PastCapacity { pos: pos, cap: l.ctx }
     }
+    kv_page_ensure(mut c, lane, layer, pos)?
+    let l = kv_layer_at(c, lane, layer)?
     if l.i16 {
         cuda.Gpu.kv_put_fmt(l.cells, l.scales, both, pos, l.cap, 2u64)?
     } else {
@@ -675,7 +1050,7 @@ pub fn kv_put_dev(
 /// bit-identical to the four `kv_put_dev` calls it replaces. The checks are those calls'
 /// own, so a refusal names the same condition it always did.
 pub fn kv_put_dev4(
-    c: KvCache,
+    mut c: KvCache,
     layer: u64,
     pos0: u64,
     pos1: u64,
@@ -686,14 +1061,14 @@ pub fn kv_put_dev4(
     both2: cuda.Buffer,
     both3: cuda.Buffer,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_put_dev4_at(c, 0u64, layer, pos0, pos1, pos2, pos3, both0, both1, both2, both3)?
+    kv_put_dev4_at(mut c, 0u64, layer, pos0, pos1, pos2, pos3, both0, both1, both2, both3)?
 }
 
 /// `kv_put_dev4` for the cache lanes `lane0..lane0+3` instead of 0..3 (serve8: the second half of an
 /// eight-lane cache is written with `lane0 = 4`). Same launch, same checks, on the lanes the offset
 /// names; the per-lane scratch is not touched by a put.
 pub fn kv_put_dev4_at(
-    c: KvCache,
+    mut c: KvCache,
     lane0: u64,
     layer: u64,
     pos0: u64,
@@ -709,17 +1084,29 @@ pub fn kv_put_dev4_at(
     let l1 = kv_layer_at(c, lane0 + 1u64, layer)?
     let l2 = kv_layer_at(c, lane0 + 2u64, layer)?
     let l3 = kv_layer_at(c, lane0 + 3u64, layer)?
-    if !l0.windowed && pos0 >= l0.cap {
-        fail KvError.PastCapacity { pos: pos0, cap: l0.cap }
+    // vibe/kv-paging: the capacity bounds are the logical `ctx`s; each lane's blocks covering its
+    // own position are allocated below. With paging on, the four per-lane writes run instead of the
+    // one l4 launch: the l4 kernel takes a single `cap` for all four buffers, and paged lanes can
+    // hold different physical capacities -- the per-lane calls are bit-identical to it (the l4
+    // kernel's own doc), each with its own cap.
+    if !l0.windowed && pos0 >= l0.ctx {
+        fail KvError.PastCapacity { pos: pos0, cap: l0.ctx }
     }
-    if !l1.windowed && pos1 >= l1.cap {
-        fail KvError.PastCapacity { pos: pos1, cap: l1.cap }
+    if !l1.windowed && pos1 >= l1.ctx {
+        fail KvError.PastCapacity { pos: pos1, cap: l1.ctx }
     }
-    if !l2.windowed && pos2 >= l2.cap {
-        fail KvError.PastCapacity { pos: pos2, cap: l2.cap }
+    if !l2.windowed && pos2 >= l2.ctx {
+        fail KvError.PastCapacity { pos: pos2, cap: l2.ctx }
     }
-    if !l3.windowed && pos3 >= l3.cap {
-        fail KvError.PastCapacity { pos: pos3, cap: l3.cap }
+    if !l3.windowed && pos3 >= l3.ctx {
+        fail KvError.PastCapacity { pos: pos3, cap: l3.ctx }
+    }
+    if c.paged {
+        kv_put_dev(mut c, lane0, layer, pos0, both0)?
+        kv_put_dev(mut c, lane0 + 1u64, layer, pos1, both1)?
+        kv_put_dev(mut c, lane0 + 2u64, layer, pos2, both2)?
+        kv_put_dev(mut c, lane0 + 3u64, layer, pos3, both3)?
+        return
     }
     if l0.i16 {
         // vibe/spec-i16: the l4 put kernel's fmt-2 arm writes the same cells the four scalar
@@ -738,7 +1125,7 @@ pub fn kv_put_dev4_at(
 /// position, bit-identical to the eight `kv_put_dev` calls it replaces. The checks are those
 /// calls' own (one lane, one layer, the same cap), so a refusal names the same condition.
 pub fn kv_put_dev8(
-    c: KvCache,
+    mut c: KvCache,
     lane: u64,
     layer: u64,
     pos0: u64,
@@ -752,18 +1139,23 @@ pub fn kv_put_dev8(
     both7: cuda.Buffer,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
-    if !l.windowed && pos0 + 7u64 >= l.cap {
+    // vibe/kv-paging: the capacity bound is the logical `ctx`; the blocks covering the eight
+    // positions pos0..pos0+7 are allocated on first touch below (no-op when not paged), and the layer
+    // is re-read after, since the growth may have swapped its buffers and physical cap.
+    if !l.windowed && pos0 + 7u64 >= l.ctx {
         // Name the first position that is past a linear layer's capacity, as the eight calls did.
-        let p = if pos0 >= l.cap { pos0 }
-            else if pos0 + 1u64 >= l.cap { pos0 + 1u64 }
-            else if pos0 + 2u64 >= l.cap { pos0 + 2u64 }
-            else if pos0 + 3u64 >= l.cap { pos0 + 3u64 }
-            else if pos0 + 4u64 >= l.cap { pos0 + 4u64 }
-            else if pos0 + 5u64 >= l.cap { pos0 + 5u64 }
-            else if pos0 + 6u64 >= l.cap { pos0 + 6u64 }
+        let p = if pos0 >= l.ctx { pos0 }
+            else if pos0 + 1u64 >= l.ctx { pos0 + 1u64 }
+            else if pos0 + 2u64 >= l.ctx { pos0 + 2u64 }
+            else if pos0 + 3u64 >= l.ctx { pos0 + 3u64 }
+            else if pos0 + 4u64 >= l.ctx { pos0 + 4u64 }
+            else if pos0 + 5u64 >= l.ctx { pos0 + 5u64 }
+            else if pos0 + 6u64 >= l.ctx { pos0 + 6u64 }
             else { pos0 + 7u64 }
-        fail KvError.PastCapacity { pos: p, cap: l.cap }
+        fail KvError.PastCapacity { pos: p, cap: l.ctx }
     }
+    kv_page_ensure(mut c, lane, layer, pos0 + 7u64)?
+    let l = kv_layer_at(c, lane, layer)?
     if l.i16 {
         // vibe/spec-i16: the b8 put kernel's fmt-2 arm -- one launch for the eight positions.
         cuda.Gpu.kv_put_b8_fmt(l.cells, l.cells, l.cells, l.cells, l.cells, l.cells, l.cells, l.cells,
@@ -845,8 +1237,11 @@ pub fn kv_batch_ok(c: KvCache, lane: u64, layer: u64, pos0: u64, n: u64) -> bool
     if l.windowed && pos0 + n > l.cap {
         return false
     }
-    let first = kv_span_groups(l.groups, if pos0 + 1u64 < l.cap { pos0 + 1u64 } else { l.cap })
-    let last = kv_span_groups(l.groups, if pos0 + n < l.cap { pos0 + n } else { l.cap })
+    // vibe/kv-paging-fix: the span clamps below read the LOGICAL `ctx`, not the physical `cap`
+    // (a paged global layer's `cap` is its block-buffer capacity): unpaged `ctx == cap`, so the
+    // default path is unchanged, and paged now picks exactly the unpaged group counts.
+    let first = kv_span_groups(l.groups, if pos0 + 1u64 < l.ctx { pos0 + 1u64 } else { l.ctx })
+    let last = kv_span_groups(l.groups, if pos0 + n < l.ctx { pos0 + n } else { l.ctx })
     first == last
 }
 
@@ -860,8 +1255,8 @@ pub fn kv_batch_wrap_ok(c: KvCache, lane: u64, layer: u64, pos0: u64, n: u64) ->
     if !l.windowed || pos0 + n <= l.cap {
         return false
     }
-    let first = kv_span_groups(l.groups, if pos0 + 1u64 < l.cap { pos0 + 1u64 } else { l.cap })
-    let last = kv_span_groups(l.groups, if pos0 + n < l.cap { pos0 + n } else { l.cap })
+    let first = kv_span_groups(l.groups, if pos0 + 1u64 < l.ctx { pos0 + 1u64 } else { l.ctx })
+    let last = kv_span_groups(l.groups, if pos0 + n < l.ctx { pos0 + n } else { l.ctx })
     first == last
 }
 
@@ -896,7 +1291,7 @@ pub fn kv_attend_dev8(
         // vibe/spec-i16: the batched int16 ring kernel -- one launch over the eight positions
         // (blockIdx.x a position, row j attends `npos0 + j`, the same convention as before), no
         // snapshot on the unwrapped batch. Same arithmetic per position as the scalar calls.
-        let span = if npos0 < l.cap { npos0 } else { l.cap }
+        let span = if npos0 < l.ctx { npos0 } else { l.ctx }
         let groups = kv_span_groups(l.groups, span)
         let sc = c.lanes[lane].scratch
         let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
@@ -910,7 +1305,7 @@ pub fn kv_attend_dev8(
     }
     // `kv_batch_ok` has already refused a batch whose spans split into different counts, so the
     // first position's count serves all eight.
-    let span = if npos0 < l.cap { npos0 } else { l.cap }
+    let span = if npos0 < l.ctx { npos0 } else { l.ctx }
     let groups = kv_span_groups(l.groups, span)
     // 8.76: depth 2, 4 or 8 selects the cp.async staging-ring twin of the shipped kernel; 0
     // (the default) is the shipped single-stage kernel.
@@ -965,7 +1360,7 @@ pub fn kv_attend_dev8_wrap(
         // the snapshot `kv_snap_dev8` took before the put (eight rows of 1024 B + 16 B): a window
         // position whose slot a later batch write overwrote resolves to its snapshot row, the same
         // resolution the 8.72 m kernels do (snap_pos0 = the batch's first position).
-        let span = if npos0 < l.cap { npos0 } else { l.cap }
+        let span = if npos0 < l.ctx { npos0 } else { l.ctx }
         let groups = kv_span_groups(l.groups, span)
         let sc = c.lanes[lane].scratch
         cuda.Gpu.kv_attn_batch_i16(l.cells, l.scales,
@@ -979,7 +1374,7 @@ pub fn kv_attend_dev8_wrap(
     }
     // A wrapped ringed layer's eight positions all have span cap (all past the ring), so one group
     // count serves all eight exactly as the unwrapped batch's does.
-    let span = if npos0 < l.cap { npos0 } else { l.cap }
+    let span = if npos0 < l.ctx { npos0 } else { l.ctx }
     let groups = kv_span_groups(l.groups, span)
     let sc = c.lanes[lane].scratch
     if depth == 2u64 || depth == 4u64 || depth == 8u64 {
@@ -1015,7 +1410,7 @@ pub fn kv_snap_dev8(
 /// chunk-64 (P1): write `rows` consecutive positions of one layer in one launch (the kv_put_b64
 /// twin of `kv_put_dev8`): `both` is [rows][512] f32 (k | v a row), positions `pos0 .. pos0+rows-1`.
 pub fn kv_put_dev64(
-    c: KvCache,
+    mut c: KvCache,
     lane: u64,
     layer: u64,
     pos0: u64,
@@ -1026,9 +1421,13 @@ pub fn kv_put_dev64(
     if rows == 0u64 || rows > CHUNK_WIDE {
         fail KvError.BadGroup { group: rows }
     }
-    if !l.windowed && pos0 + rows > l.cap {
-        fail KvError.PastCapacity { pos: pos0 + rows - 1u64, cap: l.cap }
+    // vibe/kv-paging: the capacity bound is the logical `ctx`; the blocks covering pos0..pos0+rows-1
+    // are allocated on first touch below (no-op when not paged), and the layer is re-read after.
+    if !l.windowed && pos0 + rows > l.ctx {
+        fail KvError.PastCapacity { pos: pos0 + rows - 1u64, cap: l.ctx }
     }
+    kv_page_ensure(mut c, lane, layer, pos0 + rows - 1u64)?
+    let l = kv_layer_at(c, lane, layer)?
     if l.i16 {
         // vibe/spec-i16: the b64 put kernel's fmt-2 arm -- one launch for all `rows` positions,
         // no per-row copy into the single-position scratch.
@@ -1173,6 +1572,12 @@ pub fn kv_attend_dev64(
     wrapped: bool,
     rows: u64 = 64u64,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    // vibe/kv-paging-fix2: the batch reads positions 0..pos0+rows-1 (row j attends pos0+j+1), so
+    // the blocks through pos0+rows-1 are allocated HERE, before the launch that reads them, and
+    // the layer is re-read after: the growth may have swapped its buffers and physical cap, and
+    // the kernel must always get the CURRENT cap (no-op when the cache is not paged; the chunk
+    // path put has usually already ensured this span).
+    kv_page_ensure(mut c, lane, layer, pos0 + rows - 1u64)?
     let l = kv_layer_at(c, lane, layer)?
     let sc = c.lanes[lane].scratch
     if l.i16 {
@@ -1188,7 +1593,7 @@ pub fn kv_attend_dev64(
         while s < rows {
             let nb = if rows - s < PREFILL_K { rows - s } else { PREFILL_K }
             let nps = pos0 + s + 1u64
-            let span = if nps < l.cap { nps } else { l.cap }
+            let span = if nps < l.ctx { nps } else { l.ctx }
             let groups = kv_span_groups(l.groups, span)
             cuda.Gpu.kv_attn_batch_i16(l.cells, l.scales,
                 sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q,
@@ -1201,7 +1606,7 @@ pub fn kv_attend_dev64(
         return
     }
     let npos = pos0 + 1u64
-    let span0 = if pos0 + rows < l.cap { pos0 + rows } else { l.cap }
+    let span0 = if pos0 + rows < l.ctx { pos0 + rows } else { l.ctx }
     let gfull = kv_span_groups_h32(l.groups, span0)
     let groups = if rows > 64u64 {
         let gc = 2048u64 / rows
@@ -1247,7 +1652,7 @@ pub fn kv_attend_dev64(
 /// nothing dynamic in it and a captured graph can replay it. The `pos` arguments still run
 /// the range checks a caller owes its cache.
 pub fn kv_put_dev4_tab(
-    c: KvCache,
+    mut c: KvCache,
     layer: u64,
     pos0: u64,
     pos1: u64,
@@ -1263,17 +1668,54 @@ pub fn kv_put_dev4_tab(
     let l1 = kv_layer_at(c, 1u64, layer)?
     let l2 = kv_layer_at(c, 2u64, layer)?
     let l3 = kv_layer_at(c, 3u64, layer)?
-    if !l0.windowed && pos0 >= l0.cap {
-        fail KvError.PastCapacity { pos: pos0, cap: l0.cap }
+    // vibe/kv-paging: the capacity bounds are the logical `ctx`s. With paging on, each lane's blocks
+    // covering its own position are allocated first, then the lanes' physical capacities are leveled
+    // to the widest of them, because the l4_pos kernel takes a single `cap` for all four buffers --
+    // the shim size-checks every buffer against it. Leveling grows headroom only, never bills.
+    if !l0.windowed && pos0 >= l0.ctx {
+        fail KvError.PastCapacity { pos: pos0, cap: l0.ctx }
     }
-    if !l1.windowed && pos1 >= l1.cap {
-        fail KvError.PastCapacity { pos: pos1, cap: l1.cap }
+    if !l1.windowed && pos1 >= l1.ctx {
+        fail KvError.PastCapacity { pos: pos1, cap: l1.ctx }
     }
-    if !l2.windowed && pos2 >= l2.cap {
-        fail KvError.PastCapacity { pos: pos2, cap: l2.cap }
+    if !l2.windowed && pos2 >= l2.ctx {
+        fail KvError.PastCapacity { pos: pos2, cap: l2.ctx }
     }
-    if !l3.windowed && pos3 >= l3.cap {
-        fail KvError.PastCapacity { pos: pos3, cap: l3.cap }
+    if !l3.windowed && pos3 >= l3.ctx {
+        fail KvError.PastCapacity { pos: pos3, cap: l3.ctx }
+    }
+    if c.paged {
+        kv_page_ensure(mut c, 0u64, layer, pos0)?
+        kv_page_ensure(mut c, 1u64, layer, pos1)?
+        kv_page_ensure(mut c, 2u64, layer, pos2)?
+        kv_page_ensure(mut c, 3u64, layer, pos3)?
+        let common = c.lanes[0u64].layers[layer].cap
+        for i in 1..4u64 {
+            let cap = c.lanes[i].layers[layer].cap
+            if cap > common {
+                common = cap
+            }
+        }
+        for i in 0..4u64 {
+            let cap = c.lanes[i].layers[layer].cap
+            if cap < common {
+                kv_page_grow_phys(mut c, i, layer, common / KV_PAGE)?
+            }
+        }
+        let l0 = kv_layer_at(c, 0u64, layer)?
+        let l1 = kv_layer_at(c, 1u64, layer)?
+        let l2 = kv_layer_at(c, 2u64, layer)?
+        let l3 = kv_layer_at(c, 3u64, layer)?
+        if l0.i16 {
+            cuda.Gpu.kv_put_l4_pos_fmt(l0.cells, l1.cells, l2.cells, l3.cells,
+                l0.scales, l1.scales, l2.scales, l3.scales,
+                both0, both1, both2, both3, table, common, 2u64)?
+            return
+        }
+        cuda.Gpu.kv_put_l4_pos(l0.cells, l1.cells, l2.cells, l3.cells,
+            l0.scales, l1.scales, l2.scales, l3.scales,
+            both0, both1, both2, both3, table, common, l0.fp4)?
+        return
     }
     if l0.i16 {
         // vibe/spec-i16: the l4_pos put kernel's fmt-2 arm -- one launch, positions from the table.
@@ -1312,14 +1754,26 @@ pub fn kv_attend_dev4_tab(
     let l1 = kv_layer_at(c, 1u64, layer)?
     let l2 = kv_layer_at(c, 2u64, layer)?
     let l3 = kv_layer_at(c, 3u64, layer)?
+    // vibe/kv-paging: with paging on, the four lanes attend per-lane instead of through the one l4/m4
+    // launch -- that kernel takes a single `cap` for all four buffers and paged lanes can hold
+    // different physical capacities. The per-lane calls are bit-identical to the batched ones (the
+    // l4 kernel's own doc), each with its own cap; the span/group/wave arithmetic below stays for the
+    // unpaged path.
+    if c.paged {
+        kv_attend_dev(c, 0u64, layer, q0, o0, npos0)?
+        kv_attend_dev(c, 1u64, layer, q1, o1, npos1)?
+        kv_attend_dev(c, 2u64, layer, q2, o2, npos2)?
+        kv_attend_dev(c, 3u64, layer, q3, o3, npos3)?
+        return
+    }
     if l0.i16 {
         // vibe/spec-i16: the l4_pos kernel's fmt-2 read arm -- one pair of launches for the four
         // lanes (the m4 tensor-core twin has no int16 arm, so at or above the wave the scalar
         // calls stay; windowed rings never reach it).
-        let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
-        let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
-        let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
-        let s3 = if npos3 < l3.cap { npos3 } else { l3.cap }
+        let s0 = if npos0 < l0.ctx { npos0 } else { l0.ctx }
+        let s1 = if npos1 < l1.ctx { npos1 } else { l1.ctx }
+        let s2 = if npos2 < l2.ctx { npos2 } else { l2.ctx }
+        let s3 = if npos3 < l3.ctx { npos3 } else { l3.ctx }
         let g0 = kv_span_groups(l0.groups, s0)
         let g1 = kv_span_groups(l1.groups, s1)
         let g2 = kv_span_groups(l2.groups, s2)
@@ -1345,10 +1799,10 @@ pub fn kv_attend_dev4_tab(
             table, g0, g1, g2, g3, l0.cap, l0.windowed, 2u64)?
         return
     }
-    let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
-    let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
-    let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
-    let s3 = if npos3 < l3.cap { npos3 } else { l3.cap }
+    let s0 = if npos0 < l0.ctx { npos0 } else { l0.ctx }
+    let s1 = if npos1 < l1.ctx { npos1 } else { l1.ctx }
+    let s2 = if npos2 < l2.ctx { npos2 } else { l2.ctx }
+    let s3 = if npos3 < l3.ctx { npos3 } else { l3.ctx }
     let g0 = kv_span_groups(l0.groups, s0)
     let g1 = kv_span_groups(l1.groups, s1)
     let g2 = kv_span_groups(l2.groups, s2)
@@ -1424,14 +1878,23 @@ pub fn kv_attend_dev4_at(
     let l1 = kv_layer_at(c, lane0 + 1u64, layer)?
     let l2 = kv_layer_at(c, lane0 + 2u64, layer)?
     let l3 = kv_layer_at(c, lane0 + 3u64, layer)?
+    // vibe/kv-paging: with paging on, the four lanes attend per-lane instead of through the one
+    // l4/m4 launch (single shared `cap` vs per-lane physical capacities); bit-identical either way.
+    if c.paged {
+        kv_attend_dev(c, lane0, layer, q0, o0, npos0)?
+        kv_attend_dev(c, lane0 + 1u64, layer, q1, o1, npos1)?
+        kv_attend_dev(c, lane0 + 2u64, layer, q2, o2, npos2)?
+        kv_attend_dev(c, lane0 + 3u64, layer, q3, o3, npos3)?
+        return
+    }
     if l0.i16 {
         // vibe/spec-i16: the l4 kernel's fmt-2 read arm -- one pair of launches for the four lanes
         // (the m4 tensor-core twin has no int16 arm, so at or above the wave the scalar calls
         // stay; windowed rings never reach it).
-        let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
-        let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
-        let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
-        let s3 = if npos3 < l3.cap { npos3 } else { l3.cap }
+        let s0 = if npos0 < l0.ctx { npos0 } else { l0.ctx }
+        let s1 = if npos1 < l1.ctx { npos1 } else { l1.ctx }
+        let s2 = if npos2 < l2.ctx { npos2 } else { l2.ctx }
+        let s3 = if npos3 < l3.ctx { npos3 } else { l3.ctx }
         let g0 = kv_span_groups(l0.groups, s0)
         let g1 = kv_span_groups(l1.groups, s1)
         let g2 = kv_span_groups(l2.groups, s2)
@@ -1458,10 +1921,10 @@ pub fn kv_attend_dev4_at(
             g0, g1, g2, g3, l0.cap, l0.windowed, 2u64)?
         return
     }
-    let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
-    let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
-    let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
-    let s3 = if npos3 < l3.cap { npos3 } else { l3.cap }
+    let s0 = if npos0 < l0.ctx { npos0 } else { l0.ctx }
+    let s1 = if npos1 < l1.ctx { npos1 } else { l1.ctx }
+    let s2 = if npos2 < l2.ctx { npos2 } else { l2.ctx }
+    let s3 = if npos3 < l3.ctx { npos3 } else { l3.ctx }
     let g0 = kv_span_groups(l0.groups, s0)
     let g1 = kv_span_groups(l1.groups, s1)
     let g2 = kv_span_groups(l2.groups, s2)
@@ -1514,7 +1977,7 @@ pub fn kv_attend_dev(
     npos: u64,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
-    let span = if npos < l.cap { npos } else { l.cap }
+    let span = if npos < l.ctx { npos } else { l.ctx }
     let groups = kv_span_groups(l.groups, span)
     if l.i16 {
         // vibe/attn-prec (BLOOD_KV_I16): the int16 read arm is in the scalar partial kernel, so the
@@ -1536,7 +1999,7 @@ pub fn kv_attend(
     npos: u64,
 ) -> Vec<f32> needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
-    let span = if npos < l.cap { npos } else { l.cap }
+    let span = if npos < l.ctx { npos } else { l.ctx }
     let groups = kv_span_groups(l.groups, span)
     cuda.Gpu.upload(c.lanes[lane].scratch.q, q)?
     if l.i16 {
@@ -1788,8 +2251,8 @@ test "the int8 cache matches a float reference, chunks and ring included" {
                 k.push(probe(pos, i) * key_scale_factor(head))
                 v.push(probe(pos + 1000u64, i) * value_scale_factor(head))
             }
-            kv_write(cache, 0u64, 3u64, pos, k.view_of(), v.view_of())?
-            kv_write(cache, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut cache, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut cache, 0u64, 0u64, pos, k.view_of(), v.view_of())?
         }
 
         // One position on its own: the output must be that position's values exactly, which separates
@@ -1901,7 +2364,7 @@ test "the NVFP4 cache matches an fp4 float reference, chunks included" {
                 k.push(probe(pos, i) * key_scale_factor(head))
                 v.push(probe(pos + 1000u64, i) * value_scale_factor(head))
             }
-            kv_write(cache, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut cache, 0u64, 3u64, pos, k.view_of(), v.view_of())?
         }
 
         // One position on its own: the output must be that position's decoded values exactly.
@@ -1989,7 +2452,7 @@ test "a head of zeros and a head of ones quantise to what the rule says" {
             k.push(if head == 0u64 { 0.0f32 } else { 1.0f32 })
             v.push(if head == 0u64 { 1.0f32 } else { 0.0f32 })
         }
-        kv_write(cache, 0u64, 3u64, 0u64, k.view_of(), v.view_of())?
+        kv_write(mut cache, 0u64, 3u64, 0u64, k.view_of(), v.view_of())?
         let q: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
         for i in 0..32u64 * 128u64 {
             q.push(1.0f32)
@@ -2129,7 +2592,7 @@ test "a ranged cache refuses a layer it never allocated, at every accessor" {
 
         // Each accessor refuses an absent layer with NotPresent naming it.
         let w_below: bool = try {
-            kv_write(core, 0u64, 0u64, 0u64, k.view_of(), v.view_of())?
+            kv_write(mut core, 0u64, 0u64, 0u64, k.view_of(), v.view_of())?
             false
         } catch {
             KvError.NotPresent { layer } => layer == 0u64,
@@ -2137,7 +2600,7 @@ test "a ranged cache refuses a layer it never allocated, at every accessor" {
         }
         assert w_below
         let w_above: bool = try {
-            kv_write(core, 0u64, CORE_END, 0u64, k.view_of(), v.view_of())?
+            kv_write(mut core, 0u64, CORE_END, 0u64, k.view_of(), v.view_of())?
             false
         } catch {
             KvError.NotPresent { layer } => layer == CORE_END,
@@ -2145,7 +2608,7 @@ test "a ranged cache refuses a layer it never allocated, at every accessor" {
         }
         assert w_above
         let p_below: bool = try {
-            kv_put_dev(core, 0u64, 0u64, 0u64, both)?
+            kv_put_dev(mut core, 0u64, 0u64, 0u64, both)?
             false
         } catch {
             KvError.NotPresent { layer } => layer == 0u64,
@@ -2170,8 +2633,8 @@ test "a ranged cache refuses a layer it never allocated, at every accessor" {
         assert h_above
 
         // A present layer still serves through the same accessors.
-        kv_write(core, 0u64, CORE_START, 0u64, k.view_of(), v.view_of())?
-        kv_put_dev(core, 0u64, CORE_START, 1u64, both)?
+        kv_write(mut core, 0u64, CORE_START, 0u64, k.view_of(), v.view_of())?
+        kv_put_dev(mut core, 0u64, CORE_START, 1u64, both)?
         kv_attend_dev(core, 0u64, CORE_START, dq, dout, 2u64)?
         let _host = kv_attend(core, 0u64, CORE_START, q.view_of(), 2u64)?
 
@@ -2195,17 +2658,17 @@ test "a ranged cache keeps each present layer's capacity and ring" {
             v.push(0.25f32)
         }
         let past: bool = try {
-            kv_write(core, 0u64, 19u64, 64u64, k.view_of(), v.view_of())?
+            kv_write(mut core, 0u64, 19u64, 64u64, k.view_of(), v.view_of())?
             false
         } catch {
             KvError.PastCapacity { pos, cap } => pos == 64u64 && cap == 64u64,
             _ => ?,
         }
         assert past
-        kv_write(core, 0u64, 19u64, 63u64, k.view_of(), v.view_of())?
+        kv_write(mut core, 0u64, 19u64, 63u64, k.view_of(), v.view_of())?
         // Twenty positions into a sixteen-slot ring all succeed: the ring wraps, it does not refuse.
         for pos in 0..20u64 {
-            kv_write(core, 0u64, 18u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut core, 0u64, 18u64, pos, k.view_of(), v.view_of())?
         }
         // Every value written was 0.25, so the attention over the wrapped ring answers 0.25 up to the
         // int8 rounding; a ring that read unwritten cells would move the answer.
@@ -2245,8 +2708,8 @@ test "the base and adapted core histories sit in distinct buffers" {
             v_base.push(1.0f32)
             v_adapted.push(2.0f32)
         }
-        kv_write(base, 0u64, 19u64, 0u64, k.view_of(), v_base.view_of())?
-        kv_write(adapted, 0u64, 19u64, 0u64, k.view_of(), v_adapted.view_of())?
+        kv_write(mut base, 0u64, 19u64, 0u64, k.view_of(), v_base.view_of())?
+        kv_write(mut adapted, 0u64, 19u64, 0u64, k.view_of(), v_adapted.view_of())?
         let q: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
         for i in 0..32u64 * 128u64 {
             q.push(0.125f32)
@@ -2281,10 +2744,10 @@ test "a core-only cache answers bit for bit what a full cache answers" {
             }
             // Layers 18 and 19: the windowed and the global kind, both inside the core range. The
             // window ring wraps at 64 positions, so both layer kinds are exercised past a boundary.
-            kv_write(full, 0u64, 19u64, pos, k.view_of(), v.view_of())?
-            kv_write(core, 0u64, 19u64, pos, k.view_of(), v.view_of())?
-            kv_write(full, 0u64, 18u64, pos, k.view_of(), v.view_of())?
-            kv_write(core, 0u64, 18u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut full, 0u64, 19u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut core, 0u64, 19u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut full, 0u64, 18u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut core, 0u64, 18u64, pos, k.view_of(), v.view_of())?
         }
         let q: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
         for i in 0..32u64 * 128u64 {
@@ -2390,7 +2853,7 @@ test "a cache refuses a lane it does not hold" {
         let dout = cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?
         // One lane holds: lane 1 is already past the end, and lane 7 is further out.
         let bad_at_end: bool = try {
-            kv_write(core, 1u64, CORE_START, 0u64, k.view_of(), v.view_of())?
+            kv_write(mut core, 1u64, CORE_START, 0u64, k.view_of(), v.view_of())?
             false
         } catch {
             KvError.BadLane { lane } => lane == 1u64,
@@ -2406,7 +2869,7 @@ test "a cache refuses a lane it does not hold" {
         }
         assert bad_far
         // The lane that exists still serves.
-        kv_write(core, 0u64, CORE_START, 0u64, k.view_of(), v.view_of())?
+        kv_write(mut core, 0u64, CORE_START, 0u64, k.view_of(), v.view_of())?
         let _ = cuda.Gpu.release(dq) catch { _ => () }
         let _ = cuda.Gpu.release(dout) catch { _ => () }
         kv_free(core)
@@ -2439,7 +2902,7 @@ test "S1b: a zero-lane cache allocates no scratch and refuses lane zero" {
             q.push(0.125f32)
         }
         let w_refused: bool = try {
-            kv_write(cache, 0u64, 0u64, 0u64, k.view_of(), v.view_of())?
+            kv_write(mut cache, 0u64, 0u64, 0u64, k.view_of(), v.view_of())?
             false
         } catch {
             KvError.BadLane { lane } => lane == 0u64,
@@ -2504,7 +2967,7 @@ test "S1b: one lane owns and frees its attention scratch" {
             k.push(0.5f32)
             v.push(0.25f32)
         }
-        kv_write(cache, 0u64, 3u64, 0u64, k.view_of(), v.view_of())?
+        kv_write(mut cache, 0u64, 3u64, 0u64, k.view_of(), v.view_of())?
         let q: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
         for i in 0..32u64 * 128u64 {
             q.push(0.125f32)

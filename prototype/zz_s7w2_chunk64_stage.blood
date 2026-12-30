@@ -57,7 +57,7 @@ priv fn w64s_layer(
             toks[j].to_u64(), global_scale(G_TOKEN_EMBD))?
         cuda.Gpu.upload(rr.resid, row.view_of())?
         cuda.Gpu.res_norm(rr.resid, rr.resid, zero, 0u64, EMBED, RMS_EPS)?
-        layer_res(mut rr, dev, l, j, ra, 0u64, w, 0u64, false, j + 1u64)?
+        layer_res(mut rr, dev, l, j, mut ra, 0u64, w, 0u64, false, j + 1u64)?
         let got = blood_inference.zeros(EMBED)
         cuda.Gpu.download_at(mut got.view_of_mut(), 0u64, rr.resid, 0u64, EMBED)?
         for i in 0..EMBED {

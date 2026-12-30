@@ -10,8 +10,8 @@ test "p2p four-lane m4 at 262144, int8 then fp4" {
         let k: Vec<f32> = blood_inference.pattern(256u64, 3u64)
         let v: Vec<f32> = blood_inference.pattern(256u64, 7u64)
         for lane in 0..4u64 {
-            kv_write(c8, lane, 3u64, cap - 1u64, k.view_of(), v.view_of())?
-            kv_write(c4, lane, 3u64, cap - 1u64, k.view_of(), v.view_of())?
+            kv_write(mut c8, lane, 3u64, cap - 1u64, k.view_of(), v.view_of())?
+            kv_write(mut c4, lane, 3u64, cap - 1u64, k.view_of(), v.view_of())?
         }
         let qh = blood_inference.pattern(32u64 * 128u64, 11u64)
         for lane in 0..4u64 {

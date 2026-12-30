@@ -34,9 +34,9 @@ test "s2 attention split parity at long context" {
         for pos in 0..npos {
             let k = blood_inference.pattern(KV_ROWS, pos + 1u64)
             let v = blood_inference.pattern(KV_ROWS, pos + 100u64)
-            kv_write(old, 0u64, 3u64, pos, k.view_of(), v.view_of())?
-            kv_write(new, 0u64, 3u64, pos, k.view_of(), v.view_of())?
-            kv_write(ctl, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut old, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut new, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut ctl, 0u64, 3u64, pos, k.view_of(), v.view_of())?
         }
         let g_old = kv_attend(old, 0u64, 3u64, q.view_of(), npos)?
         let g_new = kv_attend(new, 0u64, 3u64, q.view_of(), npos)?
@@ -48,9 +48,9 @@ test "s2 attention split parity at long context" {
         for pos in 0..KV_RING {
             let k = blood_inference.pattern(KV_ROWS, pos + 1u64)
             let v = blood_inference.pattern(KV_ROWS, pos + 100u64)
-            kv_write(old, 0u64, 0u64, pos, k.view_of(), v.view_of())?
-            kv_write(new, 0u64, 0u64, pos, k.view_of(), v.view_of())?
-            kv_write(ctl, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut old, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut new, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut ctl, 0u64, 0u64, pos, k.view_of(), v.view_of())?
         }
         let w_old = kv_attend(old, 0u64, 0u64, q.view_of(), KV_RING)?
         let w_new = kv_attend(new, 0u64, 0u64, q.view_of(), KV_RING)?
