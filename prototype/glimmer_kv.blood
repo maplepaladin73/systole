@@ -385,6 +385,34 @@ pub fn kv_new_eight_lane_fp4(cap_global: u64) -> (KvCache, KvCache)
     kv_new_lanes_fp4(8u64, cap_global)?
 }
 
+/// A four-lane view of a wider cache: lanes 0..3 of the view are the cache's lanes `m0..m3`, so the
+/// stock four-lane path -- whose `kv_put_dev4` / `kv_attend_dev4` address the cache's lanes 0..3 --
+/// writes and reads exactly the rows the view names, each with its own per-lane scratch. serve8's
+/// fallback runs the second half of an eight-lane batch (slots 4..7) through `kv_view4(c, 4, 5, 6, 7)`,
+/// which is what makes that half the stock four-lane step on the right rows instead of on lanes 0..3.
+/// The view clones the lane handles, not the cells: no bytes move, and nothing is freed twice because
+/// the view is a transient argument, never handed to `kv_free`.
+pub fn kv_view4(c: KvCache, m0: u64, m1: u64, m2: u64, m3: u64) -> KvCache fails { KvError } {
+    if m0 >= c.lanes.len() {
+        fail KvError.BadLane { lane: m0 }
+    }
+    if m1 >= c.lanes.len() {
+        fail KvError.BadLane { lane: m1 }
+    }
+    if m2 >= c.lanes.len() {
+        fail KvError.BadLane { lane: m2 }
+    }
+    if m3 >= c.lanes.len() {
+        fail KvError.BadLane { lane: m3 }
+    }
+    let lanes: Vec<KvLane> = Vec.with_capacity(4u64)
+    lanes.push(c.lanes[m0].clone())
+    lanes.push(c.lanes[m1].clone())
+    lanes.push(c.lanes[m2].clone())
+    lanes.push(c.lanes[m3].clone())
+    KvCache { lanes: lanes, group: c.group, part64: c.part64 }
+}
+
 pub fn kv_new_sized(
     lanes: u64,
     cap_global: u64,

@@ -91,19 +91,40 @@ window with comfy off that GPU.
   `dev_matvec_into_l8`, with all eight columns live: 8 real activations in, 8 real lane outputs out.
   Unlike the parked PR #69 wiring there is **no `w8y` idle-column scratch and no x aliasing** —
   columns 4..7 are lanes 4..7.
-- **otherwise** → the untouched 4-lane path: `forward_looped_res4` run as two halves (lanes
-  0..3, then 4..7), i.e. two `gemm_nvfp4_w4a16` reads per step — exactly what 8 requests cost on
-  the shipped server today. The w8a16 kernel is therefore never dispatched with idle columns, which
-  sidesteps the un-diagnosed PR #69 race entirely at <8 lanes.
+- **otherwise** → the **EXACT stock 4-lane path over just the live lanes**: one
+  `forward_looped_res4` per half (slots 0..3, 4..7) that holds at least one live lane
+  (`half_live` / `fallback_calls`, pure and CPU-gated in zz_s28). Lanes 0..3 run on the cache
+  itself — byte-identical to main's `forward_looped_res4` at that live count — and lanes 4..7 run
+  through `kv_view4(kv, 4, 5, 6, 7)`, a four-lane *view* of the eight-lane cache, so the stock
+  call's `kv_put_dev4`/`kv_attend_dev4` (which address the passed cache's lanes 0..3) land on rows
+  4..7 with those lanes' own scratch. A half with no live lane is not run at all, so **a single
+  live lane costs exactly one shipped w4a16 step** — the 4-lane server's own cost at that live
+  count — and the w8a16 kernel is still never dispatched with idle columns.
 
-What stays at 4-lane width (issued twice, over lanes 0..3 and 4..7): `res_norm4`, `res_qk4`,
-`res_copy4`, `res_gate4`, `elem_add4`, `elem_silu4`, the LoRA `*_l4` halves, `loop_entry_l4`,
-`loop_mixer_l4`, and the KV put/attend through the new lane-offset forms `kv_put_dev4_at` /
-`kv_attend_dev4_at` (lane0 = 0 and 4 — `kv_put_dev4`/`kv_attend_dev4` now delegate with lane0=0,
-so the 4-lane path is byte-identical). These launches read no weights, so issuing them twice
-costs launch overhead only; all of the saving is in the projections. `layer_res_l8` mirrors
-`layer_res4` line for line. `forward_looped_res_l8` is **eager only** (no StepMode/graph): the
-8-lane step-graph capture/replay (8.56) is a follow-up; the server runs eager steps today.
+  The first skeleton's fallback ran both halves unconditionally *and* passed the eight-lane cache
+  to both, so the second half's `kv_put_dev4` wrote lanes 0..3 again: parked lanes replayed
+  (token 0 at position 0) over live rows, and lanes 4..7's writes clobbered rows 0..3 while their
+  attention read rows 0..3. That cross-contamination — not the l8 path — is the root cause of
+  the s28 window's concurrency-8 eval failures (20/24, parse-level): any iteration with <8 live
+  lanes (ramp-up, retirement drain) corrupted KV rows that attention never re-reads cleanly.
+  Gate zz_s29 proves both sides at engine shapes: l8 vs the two fixed 4-lane calls vs the
+  single-lane reference, logits lane by lane.
+
+What stays at 4-lane width inside the l8 step (issued twice, over lanes 0..3 and 4..7): `res_norm4`,
+`res_qk4`, `res_copy4`, `res_gate4`, `elem_add4`, `elem_silu4`, the LoRA `*_l4` halves,
+`loop_entry_l4`, `loop_mixer_l4`, and the KV put/attend through the lane-offset forms
+`kv_put_dev4_at` / `kv_attend_dev4_at` (lane0 = 0 and 4 — `kv_put_dev4`/`kv_attend_dev4` delegate
+with lane0=0, so the 4-lane path is byte-identical). These launches read no weights, so issuing
+them twice costs launch overhead only; all of the weight saving is in the projections.
+`BLOOD_SERVE8_ELEM8=on` (default off) instead issues each elementwise site that has an eight-lane
+kernel — `res_norm8`, `res_qk8`, `res_copy8`, `res_gate8`, `elem_add8`, `elem_silu8`,
+`loop_entry_l8`, `loop_mixer_l8` — once per site (`layer_res_l8`/`forward_looped_res_l8`'s
+trailing `elem8` parameter). Those kernels are bit-identical per lane to the four-lane pair
+(zz_s7m), so this halves the elementwise launch count with no numerical change; zz_s29 prints
+what it saves a step. KV put/attend and LoRA stay at their four-lane forms (no eight-lane-lane
+kernel exists). `layer_res_l8` mirrors `layer_res4` line for line. `forward_looped_res_l8` is
+**eager only** (no StepMode/graph): the 8-lane step-graph capture/replay (8.56) is a follow-up; the
+server runs eager steps today.
 
 ## 5. Weight-read bytes per step (printed by the gate)
 
@@ -130,18 +151,28 @@ NVFP4 weight read of a rows x cols tensor = rows*(cols/2 + cols/16) bytes (codes
 
 ## 7. Files changed on this branch
 
-- `prototype/glimmer_timing.blood` — `serve8_on()`, `serve8_ctx()` (BLOOD_SERVE8 / BLOOD_SERVE8_CTX).
+- `prototype/glimmer_timing.blood` — `serve8_on()`, `serve8_ctx()` (BLOOD_SERVE8 / BLOOD_SERVE8_CTX),
+  `serve8_elem8_on()` (BLOOD_SERVE8_ELEM8, default off).
 - `prototype/glimmer_kv.blood` — `kv_new_lanes_fp4` / `kv_new_eight_lane_fp4`; `kv_put_dev4_at` /
-  `kv_attend_dev4_at` lane-offset forms (`kv_put_dev4`/`kv_attend_dev4` delegate with lane0=0).
-- `prototype/glimmer_lanes.blood` — `LANES8`, `Pace` arrays at 8, `lanes_live`,
-  `w8_step_dispatch`, `batch_step_duty8` (chunk policy widened, step dispatch per §4).
+  `kv_attend_dev4_at` lane-offset forms (`kv_put_dev4`/`kv_attend_dev4` delegate with lane0=0);
+  `kv_view4` — a four-lane view of a wider cache, which is what lets the *stock* four-lane call
+  address rows 4..7.
+- `prototype/glimmer_lanes.blood` — `LANES8`, `Pace` arrays at 8, `lanes_live`, `w8_step_dispatch`,
+  `half_live` / `fallback_calls` (the fallback plan, pure), `batch_step_duty8` (chunk policy widened,
+  step dispatch per §4: l8 iff serve8 on and 8 live, else one stock `forward_looped_res4` per live half
+  on its own KV rows).
 - `prototype/glimmer_resident.blood` — `dev_matvec_into_l8` (one w8a16, all columns live),
-  `layer_res_l8`, `LogitsL8`, `forward_looped_res_l8` (eager). (Names carry `_l8` = lanes:
-  `dev_matvec_into8`/`layer_res8` are the prefill 8-position functions.)
+  `layer_res_l8`, `LogitsL8`, `forward_looped_res_l8` (eager, trailing `elem8` parameter for the
+  `*_8` elementwise kernels). (Names carry `_l8` = lanes: `dev_matvec_into8`/`layer_res8` are the
+  prefill 8-position functions.)
 - `prototype/glimmer_serve4.blood` — `decide4`/`admit4` trailing `max_lanes`/`ctx` params;
   `serve_lanes(port, lanes)` with `serve4`/`serve8` wrappers; 8-lane KV pair + cap; step dispatch.
 - `prototype/main.blood` — `BLOOD_SERVE8_PORT` entry.
-- `prototype/zz_s28_serve8.blood` — the gate (below).
+- `prototype/zz_s28_serve8.blood` — dispatch + fallback-plan truth tables (CPU), KV budget (CPU),
+  toy w8a16-vs-two-w4a16 step (GPU).
+- `prototype/zz_s29_serve8_engine.blood` — engine-shape gate (needs BLOOD_PACK): l8 vs two 4-lane
+  steps (views) vs single-lane reference, logits lane by lane over the 202112-row output, plus the
+  elem8 parity and the per-phase / per-step timing breakdown (below).
 - `docs/serve8-design.md` — this doc.
 
 No vendor/shim.c change: the w8a16 kernel is already merged (PR #68); serve8 reuses the existing
@@ -149,14 +180,32 @@ No vendor/shim.c change: the w8a16 kernel is already merged (PR #68); serve8 reu
 
 ## 8. Gate and GPU-window validation
 
-Gate `prototype/zz_s28_serve8.blood` (passes `blood check`; CPU arms run anywhere):
+Gates `prototype/zz_s28_serve8.blood` and `prototype/zz_s29_serve8_engine.blood` (both pass
+`blood check`; CPU arms run anywhere):
 
-1. CPU: `w8_step_dispatch` truth table + `lanes_live` on 8 slots.
+`zz_s28_serve8.blood`:
+1. CPU: `w8_step_dispatch` truth table + `lanes_live`; the fallback plan `half_live` /
+   `fallback_calls` (0 live → 0 steps, one live lane → exactly 1 stock w4a16 step, live lanes
+   spanning both halves → 2).
 2. CPU: KV budget at 262144 asserted against `kv_range_bytes_kind` (per-lane 1,023,639,552 B full +
    314,966,016 B core; pair 8 lanes = 10,708,844,544 B).
 3. GPU (run with `BLOOD_SERVE8=1`): toy 8-lane step — one `gemm_nvfp4_w8a16` vs two
    `gemm_nvfp4_w4a16` at 64x512 — worst |d| <= 0.05 per lane, argmax 8/8, and per-step
    weight-read bytes printed for the toy shape and the engine shapes.
+
+`zz_s29_serve8_engine.blood` (GPU, needs `BLOOD_PACK`): real weights, real KV at a small cap
+(2048), eight lanes prefilled by the single-lane path into each arm's own pair, then ONE decode
+step per arm and the logits compared **lane by lane over the whole 202112-row output**:
+4. arm A `forward_looped_res_l8` (elem4) vs arm B the two stock `forward_looped_res4` calls (lanes
+   0..3 on the cache, 4..7 through `kv_view4`) — worst |d| <= 0.05, argmax 8/8 (expected ~1e-4);
+5. arm A vs arm D (l8 with elem8) — worst |d| <= 0.05, argmax 8/8 (expected ~0);
+6. both batched arms vs arm C, the single-lane reference per lane — printed, bounded at the
+   batch-noise scale 0.28;
+7. timing: S29_STEPS=5 decode steps per kind, printed as ms/step for l8-elem4, l8-elem8 and the
+   two-4-lane fallback, plus the recorded per-phase breakdown (pass 0/entry/core/coda/head) of one
+   l8 step and of the fallback — the step-time answer: only the projections shrink with w8a16;
+   elementwise/KV/launch overhead is paid in full in every arm, and elem8 halves the elementwise
+   launch count inside the l8 step.
 
 Exact validation steps in a GPU window (do NOT run while comfy/basalt hold the card unless you
 pick a cap that fits, §2):
@@ -165,31 +214,50 @@ pick a cap that fits, §2):
 cd prototype
 export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
 blood check                                    # must print: ok: check
-# 1. the serve8 gate (CPU arms + toy GPU step):
+# 1. the serve8 dispatch/fallback gate (CPU arms + toy GPU step):
 BLOOD_SERVE8=1 blood test zz_s28_serve8.blood --release --show-output
-#    grep: 'SERVE8_TOY worst=... agree=8 ...'  and  'weight-read bytes per step, engine: 8-lane ... = ... B; two 4-lane steps = ... B'
-# 2. build the server binary:
+#    grep: 'SERVE8_TOY worst=... agree=8 ...', 'weight-read bytes per step, engine: ...',
+#          and the fallback-plan test passing
+# 2. the engine-shape gate (needs the pack):
+BLOOD_SERVE8=1 BLOOD_PACK=<pack> blood test zz_s29_serve8_engine.blood --release --show-output
+#    grep: 'SERVE8_ENGINE worst_l8_vs_4lane=... agree=8 ...'  (bound 0.05, expect ~1e-4)
+#          'SERVE8_STEP ... l8_elem4_ms=... l8_elem8_ms=... fallback_2x4_ms=...'
+#          'l8 phases (ms...)' / 'fallback phases (ms...)' / 'lane i: |d| ...'
+# 3. build the server binary:
 blood build blood_inference.main --release      # must print: ok: built
-# 3. end-to-end serve8 parity + rate (follow-up gate, needs BLOOD_PACK): 8 lanes x short prompts
-#    through serve8 vs the 4-lane server, same prompts -- logits parity per lane and tok/s aggregate.
-#    Server smoke: BLOOD_SERVE8=1 BLOOD_SERVE8_CTX=65536 BLOOD_SERVE8_PORT=8012 BLOOD_PACK=<pack> \
-#      ./blood_inference   -> then GET /health (lanes_free:8), 9th request gets 503 naming 8 busy.
+# 4. server smoke + rate (ctx capped to fit beside a co-resident workload):
+#    BLOOD_SERVE8=1 BLOOD_SERVE8_CTX=65536 BLOOD_SERVE8_PORT=8012 BLOOD_PACK=<pack> \
+#      ./blood_inference   -> GET /health (lanes_free:8), 9th request gets 503 naming 8 busy;
+#      single-stream bench should be back at the 4-lane server's ~48 tok/s (one stock step per
+#      iteration at 1 live lane), 8-lane aggregate ~2x the 4-lane aggregate per step.
+#    With BLOOD_SERVE8_ELEM8=1 the 8-lane step's elementwise issues once per site (zz_s29's
+#    elem8_saving_ms says what that is worth).
 ```
 
 Env vars: `BLOOD_SERVE8=1` (gate/server flag, default OFF), `BLOOD_SERVE8_PORT` (entry),
 `BLOOD_SERVE8_CTX` (KV cap, default 262144; use 65536/131072 when ~8 GB is co-resident),
-`BLOOD_PACK` (model pack). Grep the gate output for `SERVE8_TOY`, `weight-read bytes per step`,
-and the KV line `serving pair 4 lanes ... 8 lanes ...`.
+`BLOOD_SERVE8_ELEM8=on` (eight-lane elementwise kernels inside the l8 step, default OFF),
+`BLOOD_PACK` (model pack). Grep the gate output for `SERVE8_TOY`, `SERVE8_ENGINE`, `SERVE8_STEP`,
+`weight-read bytes per step`, and the KV line `serving pair 4 lanes ... 8 lanes ...`.
 
 ## 9. Open items / risks
 
-- The PR #69/#74 wired-4-lane race (~9.5 logit divergence, non-deterministic) was never root-caused;
-  serve8 only dispatches w8a16 with 8 live columns and never mixes kernels inside one step, but the
-  first 8-lane end-to-end run should still parity-check `forward_looped_res_l8` against two
-  `forward_looped_res4` halves on pack shapes before perf claims (extend zz_s28 or a zz_s29).
+- The s28 window's concurrency-8 eval failures (20/24) are root-caused on this branch: the skeleton's
+  fallback passed the eight-lane cache to both four-lane halves, so the second half wrote and read
+  KV lanes 0..3 — parked replays clobbered live rows at position 0 and lanes 4..7 cross-read rows
+  0..3. Fixed by running each half on its own rows (`kv_view4` for 4..7) and skipping halves with no
+  live lane; zz_s29 asserts l8 == two 4-lane calls == (within batch noise) the single-lane
+  reference at engine shapes. The parked PR #69/#74 ~9.5 divergence is a different wiring (idle
+  columns into `w8y` scratch at 4 lanes); this branch never dispatches w8a16 with idle columns.
 - 8-lane step-graph capture/replay (8.56) is not wired; serve8 runs eager steps (as serve4 does).
-- With <8 live lanes the fallback costs two weight reads per step — serve8 is a perf mode for
-  8 concurrent requests, a correctness fallback otherwise.
+- Step time at 8 live lanes: only the projections shrink with w8a16 (kernel-level ~1.58x for two
+  w4a16 launches); the elementwise/KV/launch overhead is paid in full in the l8 step too, so the
+  whole step does not scale by 1.58x. `BLOOD_SERVE8_ELEM8=on` halves the elementwise launch count
+  inside the l8 step (bit-identical per zz_s7m); zz_s29 prints the per-phase breakdown and the
+  measured saving so the flag's worth is a number, not a guess.
 - Attention at 8 lanes: two `kv_attend_dev4_at` calls (lanes 0..3, 4..7) — attention reads no
-  weights; batching them into one 8-lane launch is a possible later win, not needed for the
+  weights; an eight-lane-lane attend kernel is a possible later win, not needed for the
   weight-read saving.
+- With <8 live lanes the fallback costs one weight read per live half (1 call at <=4 live lanes
+  in one half, 2 when live lanes span both halves) — serve8 remains a perf mode for 8 concurrent
+  requests, and at any lower live count it is now exactly the shipped 4-lane cost, never more.
