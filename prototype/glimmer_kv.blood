@@ -85,6 +85,14 @@ pub struct KvScratch {
     /// (P3) grow them to `CHUNK_WIDE` slots.
     pub snap_cells: cuda.Buffer
     pub snap_scales: cuda.Buffer
+    /// vibe/spec-i16-fix: the verify's per-layer snapshot (`kv_vsnap_lane` /
+    /// `kv_snap_restore_lane`), held apart from the shipped transient `snap_cells`/`snap_scales`
+    /// so a snapshot survives the layer loop of a verify's forward: region `l` sits at byte
+    /// offset `l * CHUNK64 * cbytes` (cells) and `l * CHUNK64 * 16` (scales), `cbytes` the ring's
+    /// cell row size (512 int8, 1024 int16). Zero handle until the first wrapped verify asks
+    /// for one, so the default path allocates exactly what it always did.
+    pub vsnap_cells: cuda.Buffer
+    pub vsnap_scales: cuda.Buffer
 }
 
 /// One lane's fifty-two layers, the scratch its attention passes use, and how many positions have
@@ -256,6 +264,10 @@ pub fn kv_new_ranged_split_kind(
             // wide chunks (P3) snapshot up to CHUNK_WIDE ring slots a wrapped batch overwrites
             snap_cells: cuda.Gpu.alloc(snap_bytes)?,
             snap_scales: cuda.Gpu.alloc(CHUNK_WIDE * 16u64)?,
+            // vibe/spec-i16-fix: the verify's per-layer snapshot buffers stay unallocated
+            // until the first wrapped verify (kv_vsnap_lane allocates them then).
+            vsnap_cells: cuda.Buffer { handle: 0u64, bytes: 0u64 },
+            vsnap_scales: cuda.Buffer { handle: 0u64, bytes: 0u64 },
         }
         let layers: Vec<KvLayer> = Vec.with_capacity(N_LAYER)
         for l in 0..N_LAYER {
@@ -627,6 +639,12 @@ pub fn kv_free(c: KvCache) -> () needs { cuda.Gpu } {
         let _ = cuda.Gpu.release(c.lanes[lane].scratch.kv) catch { _ => () }
         let _ = cuda.Gpu.release(c.lanes[lane].scratch.snap_cells) catch { _ => () }
         let _ = cuda.Gpu.release(c.lanes[lane].scratch.snap_scales) catch { _ => () }
+        if c.lanes[lane].scratch.vsnap_cells.handle.to_i64() != 0i64 {
+            let _ = cuda.Gpu.release(c.lanes[lane].scratch.vsnap_cells) catch { _ => () }
+        }
+        if c.lanes[lane].scratch.vsnap_scales.handle.to_i64() != 0i64 {
+            let _ = cuda.Gpu.release(c.lanes[lane].scratch.vsnap_scales) catch { _ => () }
+        }
     }
     if c.part64.handle.to_i64() != 0i64 {
         let _ = cuda.Gpu.release(c.part64) catch { _ => () }
@@ -1040,6 +1058,90 @@ pub fn kv_snap_dev64(
         return
     }
     cuda.Gpu.kv_snap_b64(l.cells, l.scales, sc.snap_cells, sc.snap_scales, pos0, l.cap, rows)?
+}
+
+/// vibe/spec-i16-fix: snapshot the ring slots `pos0 .. pos0+rows-1` of every present windowed
+/// layer whose ring the batch wraps (`pos0 + rows > cap`), each into its OWN region of the
+/// lane's verify-snapshot buffers (region `l`, at byte offset `l * CHUNK64 * cbytes` in cells
+/// and `l * CHUNK64 * 16` in scales), so the snapshot survives the layer loop of a verify's
+/// forward and a rejected tail can be written back after acceptance (`kv_snap_restore_lane`).
+/// `rows` is the verify width, clamped to CHUNK64 by `spec_w_parse`, so one CHUNK64-row region
+/// a layer serves. One launch a wrapped windowed layer, and none at all -- and no allocation
+/// either, the buffers stay zero until the first wrapped verify -- when no windowed layer wraps,
+/// so the default path launches and allocates exactly what it did before.
+pub fn kv_vsnap_lane(
+    mut c: KvCache,
+    lane: u64,
+    pos0: u64,
+    rows: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if lane >= c.lanes.len() {
+        fail KvError.BadLane { lane: lane }
+    }
+    if rows == 0u64 || rows > CHUNK64 {
+        fail KvError.BadGroup { group: rows }
+    }
+    // The first wrapped windowed layer decides the row size (a cache's windowed layers are
+    // homogeneous: int8 or int16 together) and whether anything runs at all.
+    let cbytes: u64 = 0u64
+    for l in 0..N_LAYER {
+        let lay = c.lanes[lane].layers[l]
+        if lay.present && lay.windowed && pos0 + rows > lay.cap {
+            cbytes = if lay.i16 { 1024u64 } else { 512u64 }
+            break
+        }
+    }
+    if cbytes == 0u64 {
+        return
+    }
+    if c.lanes[lane].scratch.vsnap_cells.handle.to_i64() == 0i64 {
+        let sc = c.lanes[lane].scratch
+        sc.vsnap_cells = cuda.Gpu.alloc(N_LAYER * CHUNK64 * cbytes)?
+        sc.vsnap_scales = cuda.Gpu.alloc(N_LAYER * CHUNK64 * 16u64)?
+        c.lanes[lane].scratch = sc
+    }
+    for l in 0..N_LAYER {
+        let lay = c.lanes[lane].layers[l]
+        if lay.present && lay.windowed && pos0 + rows > lay.cap {
+            let cb = if lay.i16 { 1024u64 } else { 512u64 }
+            cuda.Gpu.kv_snap_xfer(lay.cells, lay.scales,
+                c.lanes[lane].scratch.vsnap_cells, c.lanes[lane].scratch.vsnap_scales,
+                pos0, lay.cap, 0u64, rows, l * CHUNK64 * cb, l * CHUNK64 * 16u64, 0u64, cb)?
+        }
+    }
+}
+
+/// vibe/spec-i16-fix: the twin restore. After a verify of width `rows` starting at `pos0`
+/// accepted only `from` of them, write the snapshot rows `from .. rows-1` back into the ring
+/// slots they were taken from, so the rejected tail's stale cells do not sit in slots the next
+/// step's window reads as real positions (on a wrapped ring those slots alias the window's
+/// oldest positions). One launch a wrapped windowed layer; nothing when the ring did not wrap
+/// or `from >= rows`, so the default path launches exactly what it launched before.
+pub fn kv_snap_restore_lane(
+    mut c: KvCache,
+    lane: u64,
+    pos0: u64,
+    from: u64,
+    rows: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if lane >= c.lanes.len() {
+        fail KvError.BadLane { lane: lane }
+    }
+    if rows == 0u64 || rows > CHUNK64 || from >= rows {
+        return
+    }
+    for l in 0..N_LAYER {
+        let lay = c.lanes[lane].layers[l]
+        if lay.present && lay.windowed && pos0 + rows > lay.cap {
+            let cb = if lay.i16 { 1024u64 } else { 512u64 }
+            if c.lanes[lane].scratch.vsnap_cells.handle.to_i64() == 0i64 {
+                continue
+            }
+            cuda.Gpu.kv_snap_xfer(lay.cells, lay.scales,
+                c.lanes[lane].scratch.vsnap_cells, c.lanes[lane].scratch.vsnap_scales,
+                pos0, lay.cap, from, rows, l * CHUNK64 * cb, l * CHUNK64 * 16u64, 1u64, cb)?
+        }
+    }
 }
 
 /// chunk-64 (P1) and wide chunks (P3): attention over `rows` consecutive positions in ONE call

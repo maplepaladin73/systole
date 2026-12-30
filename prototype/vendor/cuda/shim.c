@@ -2010,6 +2010,36 @@ static const char * BI_KERNEL_SRC =
     "  if (t < 4) snap_scales[k * 4 + t] = scales[slot * 4 + t];\n"
     "}\n"
     "\n"
+    "// vibe/spec-i16-fix: the verify snapshot transfer, both directions, format-aware. dir 0 copies\n"
+    "// the ring slot of pos0+k into snapshot row k; dir 1 writes snapshot rows from..rows-1 back\n"
+    "// into the ring slots they were taken from, undoing a wrapped verify batch's rejected tail.\n"
+    "// The snapshot base is pre-offset by the caller (a per-layer region of a larger buffer), so\n"
+    "// one allocation holds every layer's snapshot across a forward's layer loop. `cbytes` is the\n"
+    "// ring's cell row size: 512 for int8, 1024 for int16 (scales are 16 B a row either way).\n"
+    "extern \"C\" __global__ __launch_bounds__(256) void kv_snap_xfer(\n"
+    "    const signed char * __restrict__ cells, const float * __restrict__ scales,\n"
+    "    signed char * __restrict__ snap_cells, float * __restrict__ snap_scales,\n"
+    "    long long pos0, long long cap, long long from, long long rows,\n"
+    "    long long dir, long long cbytes) {\n"
+    "  const int k = blockIdx.x;\n"
+    "  if (k >= rows) return;\n"
+    "  if (dir != 0 && k < from) return;\n"
+    "  const int t = threadIdx.x;\n"
+    "  if ((long long) t * 4 >= cbytes) return;\n"
+    "  const long long slot = (pos0 + k) % cap;\n"
+    "  signed char * cb = (signed char *) cells + slot * cbytes + (long long) t * 4;\n"
+    "  float * sb = (float *) scales + slot * 4;\n"
+    "  signed char * nb = snap_cells + (long long) k * cbytes + (long long) t * 4;\n"
+    "  float * ns = snap_scales + k * 4;\n"
+    "  if (dir == 0) {\n"
+    "    nb[0] = cb[0]; nb[1] = cb[1]; nb[2] = cb[2]; nb[3] = cb[3];\n"
+    "    if (t < 4) ns[t] = sb[t];\n"
+    "  } else {\n"
+    "    cb[0] = nb[0]; cb[1] = nb[1]; cb[2] = nb[2]; cb[3] = nb[3];\n"
+    "    if (t < 4) sb[t] = ns[t];\n"
+    "  }\n"
+    "}\n"
+    "\n"
     "\n"
     "// Four lanes at once: the same weights, four activation vectors, so one pass over 17.1 GB of codes\n"
     "// answers four sequences instead of one. Decode is bound by reading the weights, not by arithmetic,\n"
@@ -4466,6 +4496,7 @@ static void * g_kernel_kv_put_l4_pos = 0;
 static void * g_kernel_kv_put_b8 = 0;
 static void * g_kernel_kv_snap_b8 = 0;
 static void * g_kernel_kv_snap_i16 = 0;
+static void * g_kernel_kv_snap_xfer = 0;
 static void * g_kernel_kv_partial_l4_pos = 0;
 static void * g_kernel_kv_partial_m4_pos = 0;
 static void * g_kernel_loop_mixer_l4 = 0;
@@ -10706,6 +10737,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_kv_partial_i16 = 0;
     void * fn_kv_combine_i16 = 0;
     void * fn_kv_snap_i16 = 0;
+    void * fn_kv_snap_xfer = 0;
     void * fn_gemv_nv4_l4 = 0;
     void * fn_gemv_nv4_k4m = 0;
     void * fn_gemv_nv4_k8m = 0;
@@ -10811,6 +10843,7 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_kv_partial_i16, mod, "kv_attn_partial_i16") != 0
         || cu_fn(&fn_kv_combine_i16, mod, "kv_attn_combine_i16") != 0
         || cu_fn(&fn_kv_snap_i16, mod, "kv_snap_i16") != 0
+        || cu_fn(&fn_kv_snap_xfer, mod, "kv_snap_xfer") != 0
         || cu_fn(&fn_gemv_nv4_l4, mod, "gemv_nvfp4_l4") != 0
         || cu_fn(&fn_gemv_nv4_k4m, mod, "gemv_nvfp4_k4m") != 0
         || cu_fn(&fn_gemv_nv4_k8m, mod, "gemv_nvfp4_k8m") != 0
@@ -10922,6 +10955,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_kv_partial_i16 = fn_kv_partial_i16;
     g_kernel_kv_combine_i16 = fn_kv_combine_i16;
     g_kernel_kv_snap_i16 = fn_kv_snap_i16;
+    g_kernel_kv_snap_xfer = fn_kv_snap_xfer;
     g_kernel_gemv_nv4_l4 = fn_gemv_nv4_l4;
     g_kernel_gemv_nv4_k4m = fn_gemv_nv4_k4m;
     g_kernel_gemv_nv4_k8m = fn_gemv_nv4_k8m;
@@ -12266,6 +12300,53 @@ int32_t bi_kv_snap_i16(int64_t cells, int64_t scales, int64_t snap_cells, int64_
         return BI_ERR_NO_NVRTC;
     }
     rc = launch(g_kernel_kv_snap_i16, (unsigned) rows, 1, 1, 256, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// vibe/spec-i16-fix: snapshot/restore transfer between a ring and a (per-layer) region of a
+// larger verify-snapshot buffer. dir 0 copies the ring slots (pos0+k)%cap into snapshot rows
+// k (k in 0..rows-1); dir 1 writes snapshot rows from..rows-1 back into those ring slots.
+// `offc`/`offs` are byte offsets into the snap buffers, added to the resolved base addresses,
+// so one allocation holds a region per layer and the snapshot survives a forward's layer loop.
+// `cbytes` is the ring's cell row size (512 int8, 1024 int16). The checks are bi_kv_snap_i16's
+// with the region offsets and the format-aware row size.
+int32_t bi_kv_snap_xfer(int64_t cells, int64_t scales, int64_t snap_cells, int64_t snap_scales,
+                        int64_t pos0, int64_t cap, int64_t from, int64_t rows,
+                        int64_t offc, int64_t offs, int64_t dir, int64_t cbytes) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (cap <= 0 || pos0 < 0 || rows <= 0 || rows > BI_ROWS_MAX || from < 0 || from > rows ||
+        dir < 0 || dir > 1 || offc < 0 || offs < 0 || (cbytes != 512 && cbytes != 1024)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_slot * sc = 0;
+    bi_slot * ss = 0;
+    bi_slot * san = 0;
+    bi_slot * sas = 0;
+    int32_t rc = res_size(cells, &sc, cap * cbytes);
+    if (rc != 0) return rc;
+    rc = res_size(scales, &ss, cap * 16);
+    if (rc != 0) return rc;
+    rc = res_size(snap_cells, &san, offc + rows * cbytes);
+    if (rc != 0) return rc;
+    rc = res_size(snap_scales, &sas, offs + rows * 16);
+    if (rc != 0) return rc;
+    int64_t c_addr = sc->address, s_addr = ss->address;
+    int64_t san_addr = san->address + offc, sas_addr = sas->address + offs;
+    int64_t i_pos = pos0, i_cap = cap, i_from = from, i_rows = rows, i_dir = dir, i_cb = cbytes;
+    void * args[] = {&c_addr, &s_addr, &san_addr, &sas_addr, &i_pos, &i_cap, &i_from, &i_rows,
+                     &i_dir, &i_cb};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    rc = launch(g_kernel_kv_snap_xfer, (unsigned) rows, 1, 1, (unsigned) (cbytes / 4), 1, 1, 0,
+                (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }
@@ -17394,9 +17475,13 @@ int32_t bi_kv_put_b64(int64_t cells, int64_t scales, int64_t kv, int64_t pos0, i
     bi_slot * sc = 0;
     bi_slot * ss = 0;
     bi_slot * sk = 0;
-    int32_t rc = res_size(cells, &sc, fp4 ? cap * 256 : cap * 512);
+    // vibe/spec-i16-fix: the last arg is the format code (0 int8, 1 NVFP4, 2 int16), not a
+    // boolean -- the fmt-2 arm of the kernel needs cap*1024 cell bytes and cap*16 scale bytes,
+    // and the old `fp4 ? ... : ...` checks demanded cap*32 scales for fmt 2, refusing every
+    // batched int16 put with BI_ERR_SIZE_MISMATCH (-5, seen as CopyFailed{code:-5} served).
+    int32_t rc = res_size(cells, &sc, cap * (fp4 == 1 ? 256 : (fp4 == 2 ? 1024 : 512)));
     if (rc != 0) return rc;
-    rc = res_size(scales, &ss, fp4 ? cap * 32 : cap * 16);
+    rc = res_size(scales, &ss, cap * (fp4 == 1 ? 32 : 16));
     if (rc != 0) return rc;
     rc = res_size(kv, &sk, rows * 512 * 4);
     if (rc != 0) return rc;
