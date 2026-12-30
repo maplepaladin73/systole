@@ -508,6 +508,8 @@ pub fn batch_step_duty(
     let timing_on = prefill_timing_on()
     let skip_on = skip_idle_step_on()
     let head_last = head_last_on()
+    let fuse_on = prefill_fuse_on()
+    let lcount = launch_count_on()
     for i in 0..4u64 {
         pace.timing[i].on = timing_on
     }
@@ -614,6 +616,9 @@ pub fn batch_step_duty(
                 tokens.push(slots[chunk_at].prompt[start + j])
             }
             // head_all = false: the step that follows picks the next token from the last position's logits.
+            // s27: BLOOD_LAUNCH_COUNT -- the read resets the shim's counter, so lc0 catches any
+            // stragglers since the last read and lc1 (below) is exactly this chunk's launches.
+            let lc0 = if lcount { cuda.Gpu.launch_count()? } else { 0u64 }
             let got = if width > CHUNK64 {
                 // A wide chunk carries its own wide activation set, allocated for the chunk and
                 // released after it: the serving seat never holds 2048 rows of activations
@@ -624,7 +629,7 @@ pub fn batch_step_duty(
                 phase_end(mut tc, .Alloc, mark)?
                 let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
-                    chunk_at, true, run_head)?
+                    chunk_at, true, run_head, fuse_on)?
                 let mark = phase_begin(mut tc)?
                 res64_free(rw)
                 phase_end(mut tc, .Alloc, mark)?
@@ -633,7 +638,7 @@ pub fn batch_step_duty(
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
                     lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at,
-                    true, run_head)?
+                    true, run_head, fuse_on)?
             } else {
                 // The eight-position tail chunk: timed whole on a scratch (its internals are the
                 // 8-position path's, not the chunk-64 twins'), folded into the lane's `other` bucket.
@@ -646,6 +651,18 @@ pub fn batch_step_duty(
                 tc.other_ns = tc.other_ns + ts.other_ns
                 tc.other_n = tc.other_n + ts.other_n
                 got8
+            }
+            if lcount {
+                // Per-chunk launches: lc1 is this chunk's, lc0 the stragglers since the last read.
+                let lc1 = cuda.Gpu.launch_count()?
+                tc.launch_n = tc.launch_n + lc0 + lc1
+                tc.chunk_launch_n = tc.chunk_launch_n + lc1
+                if tc.chunk_launch_min == 0u64 || lc1 < tc.chunk_launch_min {
+                    tc.chunk_launch_min = lc1
+                }
+                if lc1 > tc.chunk_launch_max {
+                    tc.chunk_launch_max = lc1
+                }
             }
             pace.timing[chunk_at] = tc
             let last = tokens[width - 1u64]
@@ -807,6 +824,13 @@ pub fn batch_step_duty(
         lane_apply(mut slots, 1u64, a1, move out.l1)
         lane_apply(mut slots, 2u64, a2, move out.l2)
         lane_apply(mut slots, 3u64, a3, move out.l3)
+    }
+    if lcount && chunked {
+        // The interleaved step's launches land in the chunk lane's measured total, so no
+        // launch is lost between reads (a lane that never chunks again is covered by the
+        // process total printed at retirement).
+        let lc2 = cuda.Gpu.launch_count()?
+        pace.timing[chunk_at].launch_n = pace.timing[chunk_at].launch_n + lc2
     }
     StepOut { slots: slots, chunked: chunked, step_skipped: skip, pace: pace }
 }

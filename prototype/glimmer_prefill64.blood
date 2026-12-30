@@ -225,6 +225,28 @@ fn dev_matvec_into64(
     }
 }
 
+/// s27 (BLOOD_PREFILL_FUSE): the a4 GEMM alone, over activations a caller already quantized
+/// into `acodes`/`ascales`/`gs` -- the second of two projections that read the same input
+/// reuses the first one's codes instead of re-quantizing (the quantize kernel is
+/// deterministic, one block a token, so the reuse is bit-identical).
+priv fn dev_gemm_a4_into64(
+    dev: Dev,
+    offset: u64,
+    k: u64,
+    rows: u64,
+    ts: f32,
+    y: cuda.Buffer,
+    nrows: u64,
+    acodes: cuda.Buffer,
+    ascales: cuda.Buffer,
+    gs: cuda.Buffer,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    let .Some(i) = dev_index(dev, offset) else {
+        fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
+    }
+    cuda.Gpu.gemm_nvfp4_a4(dev.codes[i], dev.scales[i], acodes, ascales, gs, y, rows, k, ts, nrows)?
+}
+
 /// One layer over `rows` (<= 64) consecutive positions, `pos0` to `pos0 + rows - 1`.
 ///
 /// The order of operations is `layer_res8`'s exactly: the same norms at the same offsets, the
@@ -250,6 +272,7 @@ pub fn layer_res64(
     gates: cuda.Buffer,
     mut t: PhaseTime,
     a4: bool = false,
+    fuse: bool = false,
 ) -> () needs { cuda.Gpu, libm.Math, std.sys.Clock } fails { cuda.Error, KvError, LoadError } {
     let nb = l * 4u64 * EMBED
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
@@ -297,10 +320,19 @@ pub fn layer_res64(
     // queries and keys normed a head at a time, the queries scaled and rotated on window
     // layers, the values copied beside the keys
     mark = phase_begin(mut t)?
-    cuda.Gpu.res_qk64(r.q, r.kvbuf, r.qg, QGKV_ROWS, 2u64 * Q_ROWS, 2u64 * KV_ROWS, q_scale,
-        r.cos, r.sin, HEAD_DIM, N_HEAD, N_HEAD_KV, rope, RMS_EPS, rows)?
-    cuda.Gpu.res_copy64(r.kvbuf, KV_ROWS, r.qg, 2u64 * Q_ROWS + KV_ROWS, KV_ROWS,
-        2u64 * KV_ROWS, QGKV_ROWS, rows)?
+    if fuse {
+        // s27: the qk twin with the value copy riding as `nk` extra blocks -- one launch
+        // instead of two, bit-identical (the copy arm is the same d[i] = s[i] over the same
+        // range res_copy64 covered).
+        cuda.Gpu.res_qkv64(r.q, r.kvbuf, r.qg, QGKV_ROWS, 2u64 * Q_ROWS, 2u64 * KV_ROWS,
+            KV_ROWS, 2u64 * Q_ROWS + KV_ROWS, q_scale,
+            r.cos, r.sin, HEAD_DIM, N_HEAD, N_HEAD_KV, rope, RMS_EPS, rows)?
+    } else {
+        cuda.Gpu.res_qk64(r.q, r.kvbuf, r.qg, QGKV_ROWS, 2u64 * Q_ROWS, 2u64 * KV_ROWS, q_scale,
+            r.cos, r.sin, HEAD_DIM, N_HEAD, N_HEAD_KV, rope, RMS_EPS, rows)?
+        cuda.Gpu.res_copy64(r.kvbuf, KV_ROWS, r.qg, 2u64 * Q_ROWS + KV_ROWS, KV_ROWS,
+            2u64 * KV_ROWS, QGKV_ROWS, rows)?
+    }
     phase_end(mut t, .Elem, mark)?
 
     // The ring is one write and one attention over the batch. A wrapped windowed ring needs the
@@ -360,8 +392,13 @@ pub fn layer_res64(
         phase_end(mut t, .Elem, mark)?
     }
     mark = phase_begin(mut t)?
-    cuda.Gpu.res_norm64(r.post, r.o, norms, nb + EMBED, EMBED, rows, POST_EPS)?
-    cuda.Gpu.elem_add64(r.resid, r.post, EMBED, rows)?
+    if fuse {
+        // s27: norm + residual add in one launch (res_norm_add64), bit-identical.
+        cuda.Gpu.res_norm_add64(r.resid, r.o, norms, r.post, nb + EMBED, EMBED, rows, POST_EPS)?
+    } else {
+        cuda.Gpu.res_norm64(r.post, r.o, norms, nb + EMBED, EMBED, rows, POST_EPS)?
+        cuda.Gpu.elem_add64(r.resid, r.post, EMBED, rows)?
+    }
     phase_end(mut t, .Elem, mark)?
 
     // the ffn: gate and up read the same normed activation
@@ -369,15 +406,28 @@ pub fn layer_res64(
     cuda.Gpu.res_norm64(r.m, r.resid, norms, nb + 2u64 * EMBED, EMBED, rows, RMS_EPS)?
     phase_end(mut t, .Elem, mark)?
     let (kg, rg) = layer_shape(l, F_FFN_GATE)
-    mark = phase_begin(mut t)?
-    dev_matvec_into64(dev, layer_offset(l, F_FFN_GATE), kg, rg, layer_scale(l, F_FFN_GATE),
-        r.m, r.gu, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs)?
-    phase_end(mut t, .Gemm, mark)?
     let (ku, ru) = layer_shape(l, F_FFN_UP)
-    mark = phase_begin(mut t)?
-    dev_matvec_into64(dev, layer_offset(l, F_FFN_UP), ku, ru, layer_scale(l, F_FFN_UP),
-        r.m, r.uu, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs)?
-    phase_end(mut t, .Gemm, mark)?
+    if fuse && a4 && kg == ku {
+        // s27: gate and up read the same normed row at the same width, so one quantize serves
+        // both. The stock path re-ran the deterministic quantize into the same scratch before
+        // the up GEMM; reusing the first pass's codes is bit-identical and one launch cheaper.
+        mark = phase_begin(mut t)?
+        cuda.Gpu.a4_quantize(r.m, r.a4_codes, r.a4_scales, r.a4_gs, kg, rows)?
+        dev_gemm_a4_into64(dev, layer_offset(l, F_FFN_GATE), kg, rg, layer_scale(l, F_FFN_GATE),
+            r.gu, rows, r.a4_codes, r.a4_scales, r.a4_gs)?
+        dev_gemm_a4_into64(dev, layer_offset(l, F_FFN_UP), ku, ru, layer_scale(l, F_FFN_UP),
+            r.uu, rows, r.a4_codes, r.a4_scales, r.a4_gs)?
+        phase_end(mut t, .Gemm, mark)?
+    } else {
+        mark = phase_begin(mut t)?
+        dev_matvec_into64(dev, layer_offset(l, F_FFN_GATE), kg, rg, layer_scale(l, F_FFN_GATE),
+            r.m, r.gu, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs)?
+        phase_end(mut t, .Gemm, mark)?
+        mark = phase_begin(mut t)?
+        dev_matvec_into64(dev, layer_offset(l, F_FFN_UP), ku, ru, layer_scale(l, F_FFN_UP),
+            r.m, r.uu, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs)?
+        phase_end(mut t, .Gemm, mark)?
+    }
     if lora {
         let pg = run_proj(w, step, 4u64)
         let pu = run_proj(w, step, 5u64)
@@ -410,8 +460,13 @@ pub fn layer_res64(
         phase_end(mut t, .Elem, mark)?
     }
     mark = phase_begin(mut t)?
-    cuda.Gpu.res_norm64(r.post, r.mlp, norms, nb + 3u64 * EMBED, EMBED, rows, POST_EPS)?
-    cuda.Gpu.elem_add64(r.resid, r.post, EMBED, rows)?
+    if fuse {
+        // s27: norm + residual add in one launch (res_norm_add64), bit-identical.
+        cuda.Gpu.res_norm_add64(r.resid, r.mlp, norms, r.post, nb + 3u64 * EMBED, EMBED, rows, POST_EPS)?
+    } else {
+        cuda.Gpu.res_norm64(r.post, r.mlp, norms, nb + 3u64 * EMBED, EMBED, rows, POST_EPS)?
+        cuda.Gpu.elem_add64(r.resid, r.post, EMBED, rows)?
+    }
     phase_end(mut t, .Elem, mark)?
 }
 
@@ -455,6 +510,7 @@ pub fn forward_prefill64(
     lane: u64 = 0u64,
     a4: bool = false,
     head_run: bool = true,
+    fuse: bool = false,
 ) -> Vec<f32>
     needs { std.sys.Fs, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -503,7 +559,7 @@ pub fn forward_prefill64(
                     rows * EMBED)?
             }
         }
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w)?
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse)?
     }
     if looping {
     if lctx.card {
@@ -576,7 +632,7 @@ pub fn forward_prefill64(
                 phase_end(mut t, .Elem, mark)?
             }
         }
-        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, mut t, a4w)?
+        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, mut t, a4w, fuse)?
     }
     if record {
         cuda.Gpu.sync()?
@@ -586,7 +642,7 @@ pub fn forward_prefill64(
     let t_coda = std.sys.Clock.now()
     // the coda: the layers after the core, once, on the stream pass 1 produced
     for l in CORE_END..N_LAYER {
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w)?
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse)?
     }
     if record {
         cuda.Gpu.sync()?

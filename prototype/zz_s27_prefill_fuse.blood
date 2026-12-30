@@ -1,0 +1,182 @@
+/// zz_s27: the gate for BLOOD_PREFILL_FUSE (branch vibe/s27-prefill-fuse) and BLOOD_LAUNCH_COUNT.
+///
+/// The fuse flag (default OFF -- the stock path is untouched) swaps three adjacent launch pairs in
+/// the chunk-64/wide prefill layer for single fused kernels, all bit-identical by construction
+/// (each fused kernel is the stock kernel's body verbatim plus one arm, so every output element is
+/// computed by the same f32 expression as the two launches it replaces):
+///
+///   * `res_norm_add64` = `res_norm64` + `elem_add64` (both residual-add sites), grid/block and
+///     reduction copied verbatim -- 2 launches a layer saved.
+///   * `res_qkv64` = `res_qk64` + `res_copy64` (the value copy rides as `nk` extra blocks) --
+///     1 launch a layer saved.
+///   * on the a4 path, the ffn gate/up pair reads the same normed row, so one `a4_quantize` serves
+///     both projections instead of two identical ones (the quantize kernel is deterministic,
+///     one block a token) -- 1 more launch a layer saved on a4 only.
+///
+/// That is `fuse_saves_per_layer`: 4 launches a layer on a wide/a4 chunk, 3 on a 64-position p64
+/// chunk, so a 52-layer chunk measures exactly 208 (a4) resp. 156 (p64) fewer kernel launches.
+///
+/// The CPU half asserts the flag parsing, the savings model and the launch-count line format with
+/// no card. The GPU half runs three small prefills twice each -- stock (fuse=false) and fused
+/// (fuse=true) on identical caches -- and asserts (a) the last position's logits are bit-identical
+/// (worst == 0.0, not a tolerance: the fusions cannot change a single bit), (b) the shim's launch
+/// counter reports exactly the modeled saving, and (c) prints the per-chunk launches and the
+/// process total at exit, which is what BLOOD_LAUNCH_COUNT=1 prints per lane in the server.
+///
+/// Arms: A = one 128-position wide (a4) chunk at pos0 0; B = one 64-position p64 chunk at pos0 0;
+/// C = one 128-position wide chunk at pos0 2048 on a windowed ring, so the wrapped snapshot
+/// (`kv_snap_dev64`) path runs too. All use head_all = false (the serving arm) and a few hundred
+/// tokens at most.
+///
+/// Command (GPU window, BLOOD_PACK set):
+///   blood test zz_s27_prefill_fuse.blood --release --show-output
+namespace glimmer
+
+priv fn s27_worst(a: [f32], aoff: u64, b: [f32], boff: u64, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (a[aoff + i] - b[boff + i]).abs()
+        if d.is_nan() { return std.f32.INFINITY }
+        if d > most { most = d }
+    }
+    most
+}
+
+test "s27 env_on parses the new flags' values, unset and off both mean off" {
+    assert env_on(Option.Some("on"))
+    assert env_on(Option.Some("1"))
+    assert env_on(Option.Some("true"))
+    assert env_on(Option.Some("yes"))
+    assert !env_on(Option.Some("off"))
+    assert !env_on(Option.Some("0"))
+    assert !env_on(Option.Some(""))
+    assert !env_on(Option.None)
+}
+
+test "s27 fuse savings model: 4 launches a layer on a4, 3 on p64, 52 layers a chunk" {
+    assert fuse_saves_per_layer(true) == 4u64
+    assert fuse_saves_per_layer(false) == 3u64
+    assert fuse_saves_per_layer(true) * N_LAYER == 208u64
+    assert fuse_saves_per_layer(false) * N_LAYER == 156u64
+}
+
+test "s27 launch-count line formats the zeros when nothing was measured" {
+    let line = launch_count_line(2u64, phase_time_off(), 999u64)
+    let want = "  lane 2 launch-count: chunks=0 chunk_launches=0 (min=0 max=0 avg=0) measured=0 process_total=999\n"
+    assert std.bytes.eq(text_bytes(line).view_of(), text_bytes(want).view_of())
+}
+
+test "s27 GPU: fused prefill is bit-identical to stock and launches exactly the modeled fewer" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+
+        let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
+            4242u32, 279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32]
+        let toks: Vec<u32> = Vec.with_capacity(128u64)
+        for i in 0..128u64 { toks.push(base[i % 16u64]) }
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+
+        // Warm both arms once: the first launch in a process compiles the NVRTC module (the
+        // fused kernels included), and that is not part of any measured count.
+        let w0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let w1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let _ = forward_prefill64(mut r64, mut w0, mut w1, dev, p, g, toks[0u64..64u64], 0u64, w,
+            lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+            false, true, false) catch { failure => { p.close()?; fail failure } }
+        let _ = forward_prefill64(mut r64, mut w0, mut w1, dev, p, g, toks[0u64..64u64], 64u64, w,
+            lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+            false, true, true) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        // ------------------------------------------------------------- arm A: wide 128, a4
+        // stock
+        let ra0 = res64_new_sized(128u64, CHUNK64) catch { failure => { p.close()?; fail failure } }
+        let ka0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ka1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let _ = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
+        let offA = forward_prefill64(mut ra0, mut ka0, mut ka1, dev, p, g, toks[0u64..128u64], 0u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+            true, true, false) catch { failure => { p.close()?; fail failure } }
+        let nA_off = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
+        // fused
+        let rb0 = res64_new_sized(128u64, CHUNK64) catch { failure => { p.close()?; fail failure } }
+        let kb0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kb1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let _ = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
+        let onA = forward_prefill64(mut rb0, mut kb0, mut kb1, dev, p, g, toks[0u64..128u64], 0u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+            true, true, true) catch { failure => { p.close()?; fail failure } }
+        let nA_on = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
+        // head_all = false puts the last row at (rows - 1) * VOCAB_ROWS: 127 for a 128-row chunk.
+        let lrow = 127u64 * VOCAB_ROWS
+        let worstA = s27_worst(offA.view_of(), lrow, onA.view_of(), lrow, VOCAB_ROWS)
+        std.sys.Stdio.write_out("  s27 arm A wide-128 a4 pos0=0: launches stock=${nA_off} fuse=${nA_on} saved=${nA_off - nA_on} worst=${worstA}\n") catch { _ => () }
+        assert worstA == 0.0f32
+        assert nA_on < nA_off
+        assert nA_off - nA_on == fuse_saves_per_layer(true) * N_LAYER
+
+        // ------------------------------------------------------------- arm B: 64-position p64
+        let bc0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let bc1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let _ = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
+        let offB = forward_prefill64(mut r64, mut bc0, mut bc1, dev, p, g, toks[0u64..64u64], 0u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+            false, true, false) catch { failure => { p.close()?; fail failure } }
+        let nB_off = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
+        let bd0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let bd1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let _ = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
+        let onB = forward_prefill64(mut r64, mut bd0, mut bd1, dev, p, g, toks[0u64..64u64], 0u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+            false, true, true) catch { failure => { p.close()?; fail failure } }
+        let nB_on = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
+        let lrowB = 63u64 * VOCAB_ROWS
+        let worstB = s27_worst(offB.view_of(), lrowB, onB.view_of(), lrowB, VOCAB_ROWS)
+        std.sys.Stdio.write_out("  s27 arm B p64-64 pos0=0: launches stock=${nB_off} fuse=${nB_on} saved=${nB_off - nB_on} worst=${worstB}\n") catch { _ => () }
+        assert worstB == 0.0f32
+        assert nB_on < nB_off
+        assert nB_off - nB_on == fuse_saves_per_layer(false) * N_LAYER
+
+        // ------------------------------------------------------------- arm C: wrapped wide ring
+        // pos0 = 2048 = KV_RING, cap_global 8192: the windowed layers wrap mid-chunk and take the
+        // wide snapshot; global layers stay unwrapped. Exercises kv_snap_dev64 under the fuse.
+        let rc0 = res64_new_sized(128u64, CHUNK64) catch { failure => { p.close()?; fail failure } }
+        let ca0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ca1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let _ = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
+        let offC = forward_prefill64(mut rc0, mut ca0, mut ca1, dev, p, g, toks[0u64..128u64], 2048u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+            true, true, false) catch { failure => { p.close()?; fail failure } }
+        let nC_off = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
+        let rd0 = res64_new_sized(128u64, CHUNK64) catch { failure => { p.close()?; fail failure } }
+        let cb0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let cb1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let _ = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
+        let onC = forward_prefill64(mut rd0, mut cb0, mut cb1, dev, p, g, toks[0u64..128u64], 2048u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+            true, true, true) catch { failure => { p.close()?; fail failure } }
+        let nC_on = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
+        let worstC = s27_worst(offC.view_of(), lrow, onC.view_of(), lrow, VOCAB_ROWS)
+        std.sys.Stdio.write_out("  s27 arm C wide-128 a4 pos0=2048 wrapped: launches stock=${nC_off} fuse=${nC_on} saved=${nC_off - nC_on} worst=${worstC}\n") catch { _ => () }
+        assert worstC == 0.0f32
+        assert nC_on < nC_off
+        assert nC_off - nC_on == fuse_saves_per_layer(true) * N_LAYER
+
+        // ------------------------------------------------------------- exit totals
+        let total = cuda.Gpu.launch_count_total() catch { failure => { p.close()?; fail failure } }
+        std.sys.Stdio.write_out("  s27 gate exit: process launch total=${total} (per-chunk counts above; BLOOD_LAUNCH_COUNT=1 prints these per lane in the server)\n") catch { _ => () }
+        p.close()?
+    }
+}
