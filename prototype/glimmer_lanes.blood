@@ -747,8 +747,14 @@ pub fn batch_step_duty(
             // the draft never exceeds the rows the chunk returns.
             let k_req = slots[chunk_at].spec_k
             let k_base = if k_req > 0u64 { k_req } else { spec_k }
-            let k = spec_k_eff(k_base, spec_w)
-            let vw = spec_w
+            // s35: the verify width is also clamped to the lane's own KV headroom -- a verify
+            // writes pos..pos+vw-1 in ONE batched put, so it needs `cap - pos` positions of room
+            // on the lane's non-windowed layers or the put is refused (KvError.PastCapacity; a
+            // W=16 verify near the context end needs sixteen where the stock eight needed eight).
+            // The draft cap then clamps to that width, so draft, tokens and rows all agree in
+            // length. With the default width this is the stock 8 either way.
+            let vw = spec_w_clamp(spec_w, kv_cap_lane(kv0, chunk_at), slots[chunk_at].pos)
+            let k = spec_k_eff(k_base, vw)
             let m = slots[chunk_at].out.len()
             let smp = slots[chunk_at].temperature > 0.0f32
             let draft = if smp {
@@ -789,11 +795,18 @@ pub fn batch_step_duty(
                 // rows on the loop's own 64-row activation set -- no per-verify alloc, and the
                 // head's 64-row logit buffer holds all `vw` of them -- timed on the lane cell like
                 // the prompt chunks.
+                // s35: `a4` is coerced to `vw > CHUNK64`, not forced on: a verify of at most 64
+                // rows runs the p64 weight kernel (W4A16, f16 activations -- the 8-position
+                // verify's tma kernel is f16 too), and only a wider-than-64 verify needs the a4
+                // GEMM. Acceptance reads EVERY row's argmax against the draft, and fp4-quantized
+                // activations (W4A4, §8.38) perturb the logits far past the near-tied argmax of
+                // periodic text, which is what held acceptance near one token a verify; the
+                // f16-activation kernels keep the rows in the same parity class as the step.
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     slots[chunk_at].pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, true,
-                    mut phases, mut tc, chunk_at, true, true, fuse_on, embd_batch, embd_gpu,
-                    rope_async)?
+                    mut phases, mut tc, chunk_at, vw > CHUNK64, true, fuse_on, embd_batch,
+                    embd_gpu, rope_async)?
             }
             pace.timing[chunk_at] = tc
             let acc = if smp {
@@ -1050,6 +1063,13 @@ pub fn batch_step_duty8(
     let timing_on = prefill_timing_on()
     let skip_on = skip_idle_step_on()
     let head_last = head_last_on()
+    // s35: the chunk-shape flags too, so the eight-lane schedule's prompt chunks and its wide
+    // verify ride the same kernel selections as the four-lane schedule's (they were read only in
+    // `batch_step_duty` before, so duty8's wide verify ran the unfused, host-dequant forms).
+    let fuse_on = prefill_fuse_on()
+    let embd_batch = embd_batch_on()
+    let embd_gpu = embd_gpu_on()
+    let rope_async = rope_async_on()
     // s34: the spec tuning flags, same defaults as the four-lane schedule's.
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
@@ -1200,8 +1220,14 @@ pub fn batch_step_duty8(
             // the draft never exceeds the rows the chunk returns.
             let k_req = slots[chunk_at].spec_k
             let k_base = if k_req > 0u64 { k_req } else { spec_k }
-            let k = spec_k_eff(k_base, spec_w)
-            let vw = spec_w
+            // s35: the verify width is also clamped to the lane's own KV headroom -- a verify
+            // writes pos..pos+vw-1 in ONE batched put, so it needs `cap - pos` positions of room
+            // on the lane's non-windowed layers or the put is refused (KvError.PastCapacity; a
+            // W=16 verify near the context end needs sixteen where the stock eight needed eight).
+            // The draft cap then clamps to that width, so draft, tokens and rows all agree in
+            // length. With the default width this is the stock 8 either way.
+            let vw = spec_w_clamp(spec_w, kv_cap_lane(kv0, chunk_at), slots[chunk_at].pos)
+            let k = spec_k_eff(k_base, vw)
             let m = slots[chunk_at].out.len()
             let smp = slots[chunk_at].temperature > 0.0f32
             let draft = if smp {
@@ -1233,10 +1259,16 @@ pub fn batch_step_duty8(
                 // s34: a wider verify (BLOOD_SPEC_W > 8) runs the chunk-64 kernel set over `vw`
                 // rows on the loop's own 64-row activation set, timed on the lane cell like the
                 // prompt chunks.
+                // s35: `a4` is coerced to `vw > CHUNK64`, not forced on (see the four-lane arm): a
+                // verify of at most 64 rows runs the p64 W4A16 kernel -- f16 activations, the same
+                // parity class as the 8-position verify and the step -- so the rows' argmax can
+                // agree with the draft on periodic text instead of flipping on fp4-activation
+                // noise. This arm also passes the same fuse/embd/rope flags as the four-lane one.
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     slots[chunk_at].pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, true,
-                    mut phases, mut tc, chunk_at, true, true)?
+                    mut phases, mut tc, chunk_at, vw > CHUNK64, true, fuse_on, embd_batch,
+                    embd_gpu, rope_async)?
             }
             pace.timing[chunk_at] = tc
             let acc = if smp {

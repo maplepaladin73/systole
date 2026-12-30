@@ -500,6 +500,24 @@ priv fn kv_layer_at(c: KvCache, lane: u64, layer: u64) -> KvLayer fails { KvErro
     l
 }
 
+/// The smallest capacity among a lane's present non-windowed (linear) layers: the headroom a
+/// batched KV put at `pos` must fit inside (`pos + rows <= cap`). Windowed rings wrap, so they
+/// bound nothing. A cache with no such layer -- or no lanes at all -- is unbounded here, exactly
+/// because nothing in it would refuse a write either. Pure over the cache's layer table.
+pub fn kv_cap_lane(c: KvCache, lane: u64) -> u64 {
+    if lane >= c.lanes.len() {
+        return 1u64 << 63u64
+    }
+    let cap = 1u64 << 63u64
+    for l in 0..N_LAYER {
+        let lay = c.lanes[lane].layers[l]
+        if lay.present && !lay.windowed && lay.cap < cap {
+            cap = lay.cap
+        }
+    }
+    cap
+}
+
 /// Writes one position's keys and values: `k` is `N_HEAD_KV` heads of `HEAD_DIM`, then `v` the same.
 pub fn kv_write(
     c: KvCache,
