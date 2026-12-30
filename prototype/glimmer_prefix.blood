@@ -58,7 +58,7 @@ pub struct PrefixPool {
 }
 
 /// The empty pool, its caches already allocated so no request path ever allocates.
-pub fn prefix_pool_new(i16_window: bool = false, paged: bool = false, fp8_paged: bool = false) -> PrefixPool
+pub fn prefix_pool_new(i16_window: bool = false, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> PrefixPool
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     PrefixPool {
         len: 0u64,
@@ -68,8 +68,8 @@ pub fn prefix_pool_new(i16_window: bool = false, paged: bool = false, fp8_paged:
         // env) decides; default false keeps the pool byte-identical to main.
         // vibe/kv-paging (BLOOD_KV_PAGED): the pool's own caches are paged too when asked, so an
         // entry costs only the blocks its captured length reaches.
-        cache0: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, 0u64, N_LAYER, i16_window, paged, fp8_paged)?,
-        cache1: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, CORE_START, CORE_END, i16_window, paged, fp8_paged)?,
+        cache0: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, 0u64, N_LAYER, i16_window, paged, fp8_paged, wide)?,
+        cache1: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, CORE_START, CORE_END, i16_window, paged, fp8_paged, wide)?,
     }
 }
 
@@ -272,7 +272,7 @@ priv fn prefix_entry_empty() -> PrefixPool needs { cuda.Gpu } fails { cuda.Error
 /// The ring of `cap` entries with `budget` bytes of device memory: slots `0..funded` are allocated
 /// now (so no request path ever allocates), the rest stay empty and refuse capture. `cap` of 0 is
 /// refused as 1: a pool that holds nothing would silently never capture.
-pub fn prefix_set_new(cap: u64, budget: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false) -> PrefixPoolSet
+pub fn prefix_set_new(cap: u64, budget: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> PrefixPoolSet
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let n = if cap == 0u64 { 1u64 } else { cap }
     let eb = prefix_set_entry_bytes(i16_window, fp8_paged)
@@ -281,7 +281,7 @@ pub fn prefix_set_new(cap: u64, budget: u64, i16_window: bool = false, paged: bo
     let entries: Vec<PrefixSlot> = Vec.with_capacity(n)
     for k in 0..n {
         if k < f {
-            let pool = prefix_pool_new(i16_window, paged, fp8_paged)?
+            let pool = prefix_pool_new(i16_window, paged, fp8_paged, wide)?
             entries.push(PrefixSlot { pool: pool, alloc: true, stamp: 0u64 })
         } else {
             let pool = prefix_entry_empty()?

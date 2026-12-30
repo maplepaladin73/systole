@@ -1343,7 +1343,9 @@ fn serve_lanes(port: i32, lanes: u64)
         // vibe/kv-fp8 (WORKPLAN-R2 B2, BLOOD_KV_FP8=on, default off): the paged global layers of
         // the serving pair store E4M3 fp8 cells (fmt 3) instead of NVFP4 -- no effect unless
         // BLOOD_KV_PAGED is also on, since only paged layers can be fp8.
-        let (kv0, kv1) = kv_new_lanes_fp4(lanes, cap, kv_i16_on(), kv_paged_on(), kv_fp8_on())?
+        // R2-A3: the serving pair's snapshot buffers are sized for the runtime widest chunk
+        // (BLOOD_PREFILL_CHUNK, default CHUNK_WIDE = 2048, which is what main allocates).
+        let (kv0, kv1) = kv_new_lanes_fp4(lanes, cap, kv_i16_on(), kv_paged_on(), kv_fp8_on(), prefill_chunk_wide())?
         // The prompt-prefix pool: cached prompts' KV, so a request that extends one starts prefill
         // at the cut instead of from empty. Allocated once here so no request path ever allocates.
         // vibe/prefix-pool (PR #84, WORKPLAN 1.3): BLOOD_PREFIX_POOL=N (default 1) makes it an LRU
@@ -1353,7 +1355,7 @@ fn serve_lanes(port: i32, lanes: u64)
         // main's single entry -- the zz_s44 gate proves the two byte-identical.
         let pool_n = prefix_pool_env_n()
         let pool_budget = prefix_pool_env_budget(kv_i16_on(), kv_fp8_on())
-        let pool = prefix_set_new(pool_n, pool_budget, kv_i16_on(), kv_paged_on(), kv_fp8_on())?
+        let pool = prefix_set_new(pool_n, pool_budget, kv_i16_on(), kv_paged_on(), kv_fp8_on(), prefill_chunk_wide())?
         if pool_n > 1u64 || pool_budget != pool.entry_bytes {
             std.sys.Stdio.write_out("  prefix pool: ${pool.cap} entries, ${pool.funded} funded, entry ${pool.entry_bytes} B, budget ${pool.budget} B\n") catch { _ => () }
         }

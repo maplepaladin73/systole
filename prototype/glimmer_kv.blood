@@ -122,7 +122,7 @@ pub struct KvScratch {
     /// `kv_put_b8` overwrites, `8 * 512` bytes of cells and `8 * 16` bytes of scales, indexed by the
     /// batch offset k. Only the wrapped-ring arm fills and reads these.
     /// chunk-64 grows them to the 64 slots a 64-position batch's wrapped arm needs; wide chunks
-    /// (P3) grow them to `CHUNK_WIDE` slots.
+    /// (P3) grow them to `wide` slots (the runtime BLOOD_PREFILL_CHUNK cap, default `CHUNK_WIDE`).
     pub snap_cells: cuda.Buffer
     pub snap_scales: cuda.Buffer
     /// vibe/spec-i16-fix: the verify's per-layer snapshot (`kv_vsnap_lane` /
@@ -253,8 +253,9 @@ pub fn kv_new_ranged(
     i16_window: bool = false,
     paged: bool = false,
     fp8_paged: bool = false,
+    wide: u64 = CHUNK_WIDE,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_ranged_split(lanes, cap_global, cap_window, group, group, first, end, i16_window, paged, fp8_paged)?
+    kv_new_ranged_split(lanes, cap_global, cap_window, group, group, first, end, i16_window, paged, fp8_paged, wide)?
 }
 
 /// A ranged cache whose two layer kinds may use different group sizes. This is the additive form
@@ -271,9 +272,10 @@ pub fn kv_new_ranged_split(
     i16_window: bool = false,
     paged: bool = false,
     fp8_paged: bool = false,
+    wide: u64 = CHUNK_WIDE,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     kv_new_ranged_split_kind(lanes, cap_global, cap_window, group_global, group_window, first, end,
-        false, i16_window, paged, fp8_paged)?
+        false, i16_window, paged, fp8_paged, wide)?
 }
 
 /// As `kv_new_ranged_split`, with the global layers' cells in NVFP4 when `fp4_global` is true (P2):
@@ -293,6 +295,7 @@ pub fn kv_new_ranged_split_kind(
     i16_window: bool = false,
     paged: bool = false,
     fp8_paged: bool = false,
+    wide: u64 = CHUNK_WIDE,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     if group_global == 0u64 {
         fail KvError.BadGroup { group: group_global }
@@ -316,7 +319,10 @@ pub fn kv_new_ranged_split_kind(
     for _ in 0..lanes {
         // This lane's own scratch, allocated before its layers in the order the shared scratch used
         // to be allocated: q, out, part, kv. One part buffer covers whichever kind needs more groups.
-        let snap_bytes = if i16_window { CHUNK_WIDE * 1024u64 } else { CHUNK_WIDE * 512u64 }
+        // R2-A3: the snapshot buffers hold one row a batch slot of the runtime widest chunk
+        // (`wide`, BLOOD_PREFILL_CHUNK, default CHUNK_WIDE) -- a wrapped wide batch snapshots
+        // up to `wide` ring slots.
+        let snap_bytes = if i16_window { wide * 1024u64 } else { wide * 512u64 }
         let scratch = KvScratch {
             q: cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
             out: cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
@@ -324,9 +330,9 @@ pub fn kv_new_ranged_split_kind(
             part8: cuda.Gpu.alloc(PREFILL_K * 32u64 * gmax * 130u64 * 4u64)?,
             part64: cuda.Buffer { handle: 0u64, bytes: 0u64 },
             kv: cuda.Gpu.alloc(512u64 * 4u64)?,
-            // wide chunks (P3) snapshot up to CHUNK_WIDE ring slots a wrapped batch overwrites
+            // wide chunks (P3) snapshot up to `wide` ring slots a wrapped batch overwrites
             snap_cells: cuda.Gpu.alloc(snap_bytes)?,
-            snap_scales: cuda.Gpu.alloc(CHUNK_WIDE * 16u64)?,
+            snap_scales: cuda.Gpu.alloc(wide * 16u64)?,
             // vibe/spec-i16-fix: the verify's per-layer snapshot buffers stay unallocated
             // until the first wrapped verify (kv_vsnap_lane allocates them then).
             vsnap_cells: cuda.Buffer { handle: 0u64, bytes: 0u64 },
@@ -415,9 +421,10 @@ pub fn kv_new_ranged_split_fp4(
     i16_window: bool = false,
     paged: bool = false,
     fp8_paged: bool = false,
+    wide: u64 = CHUNK_WIDE,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     kv_new_ranged_split_kind(lanes, cap_global, cap_window, group_global, group_window, first, end,
-        true, i16_window, paged, fp8_paged)?
+        true, i16_window, paged, fp8_paged, wide)?
 }
 
 /// A cache for `lanes` lanes with one group size per layer kind.
@@ -430,9 +437,10 @@ pub fn kv_new_split(
     i16_window: bool = false,
     paged: bool = false,
     fp8_paged: bool = false,
+    wide: u64 = CHUNK_WIDE,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     kv_new_ranged_split(lanes, cap_global, cap_window, group_global, group_window, 0u64, N_LAYER,
-        i16_window, paged, fp8_paged)?
+        i16_window, paged, fp8_paged, wide)?
 }
 
 /// The global group size that puts one wave of `kv_attn_partial` on this device:
@@ -479,10 +487,11 @@ pub fn kv_new_auto(
     cap_window: u64,
     paged: bool = false,
     fp8_paged: bool = false,
+    wide: u64 = CHUNK_WIDE,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let group_global = kv_wave_group_global(cap_global)?
     let group_window = kv_wave_group_window(cap_window)?
-    kv_new_split(lanes, cap_global, cap_window, group_global, group_window, false, paged, fp8_paged)?
+    kv_new_split(lanes, cap_global, cap_window, group_global, group_window, false, paged, fp8_paged, wide)?
 }
 
 /// A cache for `lanes` lanes, every global layer at `cap_global` and every window layer at `cap_window`.
@@ -498,7 +507,7 @@ pub fn kv_new_auto(
 ///
 /// The second stream holds only the core's layers, because the core writes each of its layers once at the
 /// token's position and pass 0 and the coda need their own copy of those same sixteen layers.
-pub fn kv_new_four_lane(cap_global: u64, paged: bool = false, fp8_paged: bool = false) -> (KvCache, KvCache)
+pub fn kv_new_four_lane(cap_global: u64, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     // The wave-derived pair the auto paths already use, not a hardcoded one: the group sweep
     // (zz_s7i_groups.blood, PERFORMANCE.md 8.21) timed the same call over counts from 8 to 1024 and
@@ -506,16 +515,16 @@ pub fn kv_new_four_lane(cap_global: u64, paged: bool = false, fp8_paged: bool = 
     // over a 32768 span against 206.5 at the 32 this pair used to pick -- and at 64 groups for a 2048
     // window, 26.1 us against 34.1. The hardcoded pair sat at 256 and 32, both off the optimum, and the
     // four-lane cache is the path the server runs.
-    let kv0 = kv_new_ranged_auto(4u64, cap_global, KV_RING, 0u64, N_LAYER, false, paged, fp8_paged)?
-    let kv1 = kv_new_ranged_auto(4u64, cap_global, KV_RING, CORE_START, CORE_END, false, paged, fp8_paged)?
+    let kv0 = kv_new_ranged_auto(4u64, cap_global, KV_RING, 0u64, N_LAYER, false, paged, fp8_paged, wide)?
+    let kv1 = kv_new_ranged_auto(4u64, cap_global, KV_RING, CORE_START, CORE_END, false, paged, fp8_paged, wide)?
     (kv0, kv1)
 }
 
 /// The four-lane serving pair with NVFP4 global layers (P2): `kv_new_four_lane`'s geometry and the
 /// same wave-derived group sizes, at 288 bytes a position for the 13 global layers instead of 528.
-pub fn kv_new_four_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false) -> (KvCache, KvCache)
+pub fn kv_new_four_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_lanes_fp4(4u64, cap_global, i16_window, paged, fp8_paged)?
+    kv_new_lanes_fp4(4u64, cap_global, i16_window, paged, fp8_paged, wide)?
 }
 
 /// The serving pair for `lanes` lanes with NVFP4 global layers (P2): `kv_new_four_lane_fp4`'s geometry
@@ -524,31 +533,31 @@ pub fn kv_new_four_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bo
 /// with 4. Bytes scale linearly in `lanes`: at 262144 a lane holds ~0.953 GiB in the full-width
 /// stream and ~0.293 GiB in the core-only one, so the pair is ~5.35 GB at 4 lanes and ~10.7 GB at 8
 /// (docs/serve8-design.md).
-pub fn kv_new_lanes_fp4(lanes: u64, cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false) -> (KvCache, KvCache)
+pub fn kv_new_lanes_fp4(lanes: u64, cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let g_global = kv_wave_group_global(cap_global)?
     let g_window = kv_wave_group_window(KV_RING)?
     let kv0 = kv_new_ranged_split_kind(lanes, cap_global, KV_RING, g_global, g_window, 0u64,
-        N_LAYER, true, i16_window, paged, fp8_paged)?
+        N_LAYER, true, i16_window, paged, fp8_paged, wide)?
     let kv1 = kv_new_ranged_split_kind(lanes, cap_global, KV_RING, g_global, g_window, CORE_START,
-        CORE_END, true, i16_window, paged, fp8_paged)?
+        CORE_END, true, i16_window, paged, fp8_paged, wide)?
     (kv0, kv1)
 }
 
 /// The eight-lane serving pair (serve8, BLOOD_SERVE8=on): `kv_new_lanes_fp4` with 8 lanes. The full
 /// 262144-position context is the default; BLOOD_SERVE8_CTX caps it lower when the card is shared.
-pub fn kv_new_eight_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false) -> (KvCache, KvCache)
+pub fn kv_new_eight_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_lanes_fp4(8u64, cap_global, i16_window, paged, fp8_paged)?
+    kv_new_lanes_fp4(8u64, cap_global, i16_window, paged, fp8_paged, wide)?
 }
 
 /// The sixteen-lane serving pair (serve16, BLOOD_SERVE16=on, WORKPLAN 4.2): `kv_new_lanes_fp4`
 /// with 16 lanes. Unpaged at the full 262144 context the pair is ~21.4 GB, which does not fit
 /// beside the weights on a 32.6 GB card, so the 262144 serve runs with paged=true
 /// (BLOOD_KV_PAGED=on, PR #88): each lane's global-layer blocks are allocated on first touch.
-pub fn kv_new_sixteen_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false) -> (KvCache, KvCache)
+pub fn kv_new_sixteen_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_lanes_fp4(16u64, cap_global, i16_window, paged, fp8_paged)?
+    kv_new_lanes_fp4(16u64, cap_global, i16_window, paged, fp8_paged, wide)?
 }
 
 /// A four-lane view of a wider cache: lanes 0..3 of the view are the cache's lanes `m0..m3`, so the
@@ -643,8 +652,9 @@ pub fn kv_new_sized(
     i16_window: bool = false,
     paged: bool = false,
     fp8_paged: bool = false,
+    wide: u64 = CHUNK_WIDE,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_ranged(lanes, cap_global, cap_window, group, 0u64, N_LAYER, i16_window, paged, fp8_paged)?
+    kv_new_ranged(lanes, cap_global, cap_window, group, 0u64, N_LAYER, i16_window, paged, fp8_paged, wide)?
 }
 
 /// A cache with no lanes and no scratch: what a caller passes to ask for the host path, which reads
@@ -662,8 +672,8 @@ pub fn kv_empty() -> KvCache needs { cuda.Gpu } fails { cuda.Error } {
 }
 
 /// The cache the finish line asks for: four lanes of 262144 positions.
-pub fn kv_new(lanes: u64, paged: bool = false, fp8_paged: bool = false) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_auto(lanes, KV_CONTEXT, KV_RING, paged, fp8_paged)?
+pub fn kv_new(lanes: u64, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    kv_new_auto(lanes, KV_CONTEXT, KV_RING, paged, fp8_paged, wide)?
 }
 
 /// A ranged cache whose group sizes are derived from the card, for the core-only second cache.
@@ -676,11 +686,12 @@ pub fn kv_new_ranged_auto(
     i16_window: bool = false,
     paged: bool = false,
     fp8_paged: bool = false,
+    wide: u64 = CHUNK_WIDE,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let group_global = kv_wave_group_global(cap_global)?
     let group_window = kv_wave_group_window(cap_window)?
     kv_new_ranged_split(lanes, cap_global, cap_window, group_global, group_window, first, end,
-        i16_window, paged, fp8_paged)?
+        i16_window, paged, fp8_paged, wide)?
 }
 
 /// `kv_new_ranged_auto` with NVFP4 global layers (P2): the serving single-lane cache and the prompt
@@ -694,11 +705,12 @@ pub fn kv_new_ranged_auto_fp4(
     i16_window: bool = false,
     paged: bool = false,
     fp8_paged: bool = false,
+    wide: u64 = CHUNK_WIDE,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let group_global = kv_wave_group_global(cap_global)?
     let group_window = kv_wave_group_window(cap_window)?
     kv_new_ranged_split_kind(lanes, cap_global, cap_window, group_global, group_window, first, end,
-        true, i16_window, paged, fp8_paged)?
+        true, i16_window, paged, fp8_paged, wide)?
 }
 
 /// Bytes the whole cache holds, so a budget can be printed rather than guessed. Only present layers
@@ -1531,9 +1543,11 @@ pub fn kv_put_dev64(
     pos0: u64,
     rows: u64,
     both: cuda.Buffer,
+    wide: u64 = CHUNK_WIDE,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
-    if rows == 0u64 || rows > CHUNK_WIDE {
+    // R2-A3: `wide` (default CHUNK_WIDE) is the runtime row cap from BLOOD_PREFILL_CHUNK.
+    if rows == 0u64 || rows > wide {
         fail KvError.BadGroup { group: rows }
     }
     // vibe/kv-paging: the capacity bound is the logical `ctx`; the blocks covering pos0..pos0+rows-1
@@ -1564,10 +1578,12 @@ pub fn kv_snap_dev64(
     layer: u64,
     pos0: u64,
     rows: u64,
+    wide: u64 = CHUNK_WIDE,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
     let sc = c.lanes[lane].scratch
-    if rows == 0u64 || rows > CHUNK_WIDE {
+    // R2-A3: `wide` (default CHUNK_WIDE) is the runtime row cap from BLOOD_PREFILL_CHUNK.
+    if rows == 0u64 || rows > wide {
         fail KvError.BadGroup { group: rows }
     }
     if l.i16 {
@@ -1666,7 +1682,8 @@ pub fn kv_snap_restore_lane(
 /// chunk-64 (P1) and wide chunks (P3): attention over `rows` consecutive positions in ONE call
 /// (`kv_attn_batch_h32`): the query rows `[rows][32][128]` f32 (row j the position `pos0 + j`)
 /// and the answer in the caller's `[rows][32][128]` output buffer. `rows` defaults to 64, the shape
-/// the serving chunk uses; up to `CHUNK_WIDE` (2048) runs the same kernel on a wider grid -- the
+/// the serving chunk uses; up to `wide` (default `CHUNK_WIDE`, 2048, the runtime BLOOD_PREFILL_CHUNK
+/// cap) runs the same kernel on a wider grid -- the
 /// kernel decodes its 4-position query tiles from a runtime tile count, so the 64-row call is
 /// unchanged.
 ///
@@ -1675,7 +1692,7 @@ pub fn kv_snap_restore_lane(
 /// `kv_span_groups_h32` of `min(pos0 + rows, cap)` -- one count for the whole call, which the kernel
 /// takes as one launch. Past `KV_SPAN_DEEP` that count is capped at `KV_H32_DEEP_GROUPS` (64).
 /// A wide batch already fills the card through its query tiles (2 * ceil(rows/4) blocks in x),
-/// so for `rows` > 64 the count is additionally capped at `2048 / rows` (never below 1): past that
+/// so for `rows` > 64 the count is additionally capped at `wide / rows` (never below 1): past that
 /// the split only grows the partial buffer, not the parallelism.
 /// `wrapped` selects the wrapped-ring arm: the snapshot `kv_snap_dev64` took before `kv_put_dev64`
 /// is read for positions the batch overwrote.
@@ -1691,6 +1708,7 @@ pub fn kv_attend_dev64(
     pos0: u64,
     wrapped: bool,
     rows: u64 = 64u64,
+    wide: u64 = CHUNK_WIDE,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     // vibe/kv-paging-fix2: the batch reads positions 0..pos0+rows-1 (row j attends pos0+j+1), so
     // the blocks through pos0+rows-1 are allocated HERE, before the launch that reads them, and
@@ -1729,7 +1747,8 @@ pub fn kv_attend_dev64(
     let span0 = if pos0 + rows < l.ctx { pos0 + rows } else { l.ctx }
     let gfull = kv_span_groups_h32(l.groups, span0)
     let groups = if rows > 64u64 {
-        let gc = 2048u64 / rows
+        // R2-A3: the fill cap is the runtime widest chunk, `wide` (default CHUNK_WIDE).
+        let gc = wide / rows
         if gc < 1u64 { 1u64 } else if gfull < gc { gfull } else { gc }
     } else {
         gfull

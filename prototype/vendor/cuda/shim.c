@@ -95,7 +95,51 @@ _Static_assert(sizeof(int) == 4, "cudaError_t/cublasStatus_t are 4-byte enums");
 // moment another allocation lands on it — and releasing it would then free live memory. Bumping
 // the slot's generation on every issue makes a stale handle permanently refused.
 #define BI_MAX_BUFFERS 4096
-#define BI_ROWS_MAX 2048   /* widest row-batched (chunk) launch the *64 twins and the wide H32 accept */
+#define BI_ROWS_MAX_STOCK 2048  /* the shipped widest row-batched (chunk) launch */
+#define BI_ROWS_MAX_CAP 8192    /* BLOOD_PREFILL_CHUNK's ceiling: the *64 twins and the wide H32
+                                  accept at most this many rows (mirrors CHUNK_WIDE_MAX in
+                                  prototype/glimmer_prefill64.blood) */
+/* R2-A3 (WORKPLAN-R2 item A3, PR #91): the widest row-batched (chunk) launch the *64 twins and
+   the wide H32 accept, from BLOOD_PREFILL_CHUNK=<u64>. Accepted: a power of two in
+   [64, BI_ROWS_MAX_CAP]; anything else -- unset, malformed, past the ceiling, not a power of two,
+   under 64 -- falls back to 2048, so an unset flag keeps every cap exactly as shipped. Parsed
+   once and cached; whitespace is trimmed on both ends byte-wise over the same six-byte set
+   the blood side's is_env_ws (glimmer_prefill64.blood) trims. The final accept re-asserts the
+   BI_ROWS_MAX_CAP ceiling: the running guard below (p > BI_ROWS_MAX_CAP before each digit
+   folds in) alone still lets 16384/32768/65536 through as powers of two past the cap, which
+   the blood-side parse (prefill_chunk_of) refuses -- both parsers enforce the cap at the end
+   so they accept exactly the same strings. */
+static int64_t bi_rows_max(void) {
+    static int64_t cached = -1;
+    if (cached < 0) {
+        int64_t v = BI_ROWS_MAX_STOCK;
+        const char * e = getenv("BLOOD_PREFILL_CHUNK");
+        if (e != 0) {
+            while (*e == ' ' || *e == '\t' || *e == '\n' || *e == '\r' || *e == '\v' || *e == '\f') ++e;
+            const char * end = e + strlen(e);
+            while (end > e && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\n' || end[-1] == '\r'
+                               || end[-1] == '\v' || end[-1] == '\f')) --end;
+            int64_t p = 0;
+            int ok = (*e != 0 && end > e);
+            for (const char * s = e; ok && s < end; ++s) {
+                if (*s < '0' || *s > '9' || p > BI_ROWS_MAX_CAP) { ok = 0; break; }
+                p = p * 10 + (int64_t) (*s - '0');
+            }
+            if (ok && p >= 64 && p <= BI_ROWS_MAX_CAP && (p & (p - 1)) == 0) v = p;
+        }
+        cached = v;
+    }
+    return cached;
+}
+
+/* R2-A3: exported query of the parsed BLOOD_PREFILL_CHUNK cap, so the blood-side wrapper layer
+   (vendor/cuda/cuda.blood's rows_max) can take the shim's own value over the FFI instead of
+   replaying the parse -- the wrapper and the shim then agree on every string by construction,
+   unset included (BI_ROWS_MAX_STOCK, 2048, on both sides). A pure read of the cached parse:
+   no driver call. */
+int64_t bi_rows_max_env(void) {
+    return bi_rows_max();
+}
 #define BI_SLOT_BITS 12
 #define BI_SLOT_MASK ((1 << BI_SLOT_BITS) - 1)
 #define BI_GEN_MASK 0xFFFFF
@@ -12955,7 +12999,7 @@ int32_t bi_kv_attn_batch_i16(int64_t cells, int64_t scales,
         if (s_sc == 0 || s_ss == 0) {
             return BI_ERR_UNKNOWN_HANDLE;
         }
-        if (snap_pos0 < 0 || snap_n < 1 || snap_n > BI_ROWS_MAX) {
+        if (snap_pos0 < 0 || snap_n < 1 || snap_n > bi_rows_max()) {
             return BI_ERR_SIZE_MISMATCH;
         }
         if ((bi_size_t) s_sc->bytes < (bi_size_t) (snap_n * 1024) ||
@@ -13013,7 +13057,7 @@ int32_t bi_kv_snap_i16(int64_t cells, int64_t scales, int64_t snap_cells, int64_
     if (ready != 0) {
         return ready;
     }
-    if (cap <= 0 || pos0 < 0 || rows <= 0 || rows > BI_ROWS_MAX) {
+    if (cap <= 0 || pos0 < 0 || rows <= 0 || rows > bi_rows_max()) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sc = 0;
@@ -13057,7 +13101,7 @@ int32_t bi_kv_snap_xfer(int64_t cells, int64_t scales, int64_t snap_cells, int64
     if (ready != 0) {
         return ready;
     }
-    if (cap <= 0 || pos0 < 0 || rows <= 0 || rows > BI_ROWS_MAX || from < 0 || from > rows ||
+    if (cap <= 0 || pos0 < 0 || rows <= 0 || rows > bi_rows_max() || from < 0 || from > rows ||
         dir < 0 || dir > 1 || offc < 0 || offs < 0 || (cbytes != 512 && cbytes != 1024)) {
         return BI_ERR_SIZE_MISMATCH;
     }
@@ -13369,7 +13413,7 @@ int32_t bi_kv_attn_batch_h32(int64_t cells, int64_t scales, int64_t q, int64_t o
     if (npos < 0 || cap <= 0 || groups <= 0 || groups > 4096) {
         return BI_ERR_SIZE_MISMATCH;
     }
-    if (nbatch < 1 || nbatch > BI_ROWS_MAX) {
+    if (nbatch < 1 || nbatch > bi_rows_max()) {
         return BI_ERR_SIZE_MISMATCH;
     }
     if (windowed == 0 && npos + nbatch - 1 > cap) {
@@ -15910,7 +15954,7 @@ int32_t bi_embd_dequant(int64_t out, int64_t stage, int64_t n, int64_t k,
     if (ready != 0) {
         return ready;
     }
-    if (n <= 0 || n > BI_ROWS_MAX || k <= 0 || (k & 31) != 0 || scales_off < 0) {
+    if (n <= 0 || n > bi_rows_max() || k <= 0 || (k & 31) != 0 || scales_off < 0) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * so = 0;
@@ -17966,7 +18010,7 @@ int32_t bi_res_norm64(int64_t d, int64_t s, int64_t w, int64_t woff, int64_t n, 
     if (ready != 0) {
         return ready;
     }
-    if (n <= 0 || rows <= 0 || rows > BI_ROWS_MAX) {
+    if (n <= 0 || rows <= 0 || rows > bi_rows_max()) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sd = 0;
@@ -18002,7 +18046,7 @@ int32_t bi_elem_add64(int64_t x, int64_t y, int64_t n, int64_t rows) {
     if (ready != 0) {
         return ready;
     }
-    if (n <= 0 || rows <= 0 || rows > BI_ROWS_MAX) {
+    if (n <= 0 || rows <= 0 || rows > bi_rows_max()) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sx = 0;
@@ -18029,7 +18073,7 @@ int32_t bi_elem_silu64(int64_t d, int64_t g, int64_t u, int64_t n, int64_t rows)
     if (ready != 0) {
         return ready;
     }
-    if (n <= 0 || rows <= 0 || rows > BI_ROWS_MAX) {
+    if (n <= 0 || rows <= 0 || rows > bi_rows_max()) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sd = 0;
@@ -18060,7 +18104,7 @@ int32_t bi_res_gate64(int64_t o, int64_t s, int64_t goff, int64_t n, int64_t qro
     if (ready != 0) {
         return ready;
     }
-    if (n <= 0 || rows <= 0 || rows > BI_ROWS_MAX) {
+    if (n <= 0 || rows <= 0 || rows > bi_rows_max()) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * so = 0;
@@ -18089,7 +18133,7 @@ int32_t bi_res_copy64(int64_t d, int64_t doff, int64_t s, int64_t soff, int64_t 
     if (ready != 0) {
         return ready;
     }
-    if (n <= 0 || rows <= 0 || rows > BI_ROWS_MAX) {
+    if (n <= 0 || rows <= 0 || rows > bi_rows_max()) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sd = 0;
@@ -18120,7 +18164,7 @@ int32_t bi_res_qk64(int64_t q, int64_t k, int64_t src, int64_t src_rows,
     if (ready != 0) {
         return ready;
     }
-    if (dim <= 0 || dim % 2 != 0 || nq <= 0 || nk <= 0 || rows <= 0 || rows > BI_ROWS_MAX || krows < nk * dim) {
+    if (dim <= 0 || dim % 2 != 0 || nq <= 0 || nk <= 0 || rows <= 0 || rows > bi_rows_max() || krows < nk * dim) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sq = 0;
@@ -18179,7 +18223,7 @@ int32_t bi_res_norm_add64(int64_t x, int64_t s, int64_t w, int64_t dst, int64_t 
     if (ready != 0) {
         return ready;
     }
-    if (n <= 0 || rows <= 0 || rows > BI_ROWS_MAX) {
+    if (n <= 0 || rows <= 0 || rows > bi_rows_max()) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sx = 0;
@@ -18230,7 +18274,7 @@ int32_t bi_res_qkv64(int64_t q, int64_t k, int64_t src, int64_t src_rows,
     if (ready != 0) {
         return ready;
     }
-    if (dim <= 0 || dim % 2 != 0 || nq <= 0 || nk <= 0 || rows <= 0 || rows > BI_ROWS_MAX
+    if (dim <= 0 || dim % 2 != 0 || nq <= 0 || nk <= 0 || rows <= 0 || rows > bi_rows_max()
         || krows < nk * dim) {
         return BI_ERR_SIZE_MISMATCH;
     }
@@ -18281,7 +18325,7 @@ int32_t bi_kv_put_b64(int64_t cells, int64_t scales, int64_t kv, int64_t pos0, i
     if (ready != 0) {
         return ready;
     }
-    if (cap <= 0 || pos0 < 0 || rows <= 0 || rows > BI_ROWS_MAX) {
+    if (cap <= 0 || pos0 < 0 || rows <= 0 || rows > bi_rows_max()) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sc = 0;
@@ -18317,7 +18361,7 @@ int32_t bi_kv_snap_b64(int64_t cells, int64_t scales, int64_t snap_cells, int64_
     if (ready != 0) {
         return ready;
     }
-    if (cap <= 0 || pos0 < 0 || rows <= 0 || rows > BI_ROWS_MAX) {
+    if (cap <= 0 || pos0 < 0 || rows <= 0 || rows > bi_rows_max()) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sc = 0;
@@ -18353,7 +18397,7 @@ int32_t bi_kv_attn_combine_p64b(int64_t part, int64_t out, int64_t groups, int64
     if (ready != 0) {
         return ready;
     }
-    if (groups <= 0 || npos <= 0 || npos > BI_ROWS_MAX) {
+    if (groups <= 0 || npos <= 0 || npos > bi_rows_max()) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_slot * sp = 0;
@@ -18408,7 +18452,7 @@ int32_t bi_loop_mixer_64(int64_t r, int64_t m, int64_t norm, int64_t mix_a, int6
                          int64_t rows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) return ready;
-    if (h <= 0 || rank <= 0 || rank > 32 || (h % 16) != 0 || rows <= 0 || rows > BI_ROWS_MAX)
+    if (h <= 0 || rank <= 0 || rank > 32 || (h % 16) != 0 || rows <= 0 || rows > bi_rows_max())
         return BI_ERR_SIZE_MISMATCH;
     bi_slot * sr = resolve(r), * sm = resolve(m);
     if (sr == 0 || sm == 0) return BI_ERR_UNKNOWN_HANDLE;
@@ -18448,7 +18492,7 @@ int32_t bi_loop_entry_64(int64_t r, int64_t a, int64_t m,
                          int64_t rows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) return ready;
-    if (h <= 0 || rank <= 0 || rank > 32 || (h % 16) != 0 || rows <= 0 || rows > BI_ROWS_MAX)
+    if (h <= 0 || rank <= 0 || rank > 32 || (h % 16) != 0 || rows <= 0 || rows > bi_rows_max())
         return BI_ERR_SIZE_MISMATCH;
     bi_slot * sr = resolve(r), * sa = resolve(a), * sm = resolve(m);
     if (sr == 0 || sa == 0 || sm == 0) return BI_ERR_UNKNOWN_HANDLE;
@@ -18492,7 +18536,7 @@ int32_t bi_res_lora_a3_64(int64_t h, int64_t x, int64_t a0, int64_t a1, int64_t 
                           int64_t rows, int64_t hrows, int64_t xrows, int64_t grows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) return ready;
-    if (rank <= 0 || rank > 32 || k <= 0 || rows <= 0 || rows > BI_ROWS_MAX) return BI_ERR_SIZE_MISMATCH;
+    if (rank <= 0 || rank > 32 || k <= 0 || rows <= 0 || rows > bi_rows_max()) return BI_ERR_SIZE_MISMATCH;
     bi_slot * sh = resolve(h), * sx = resolve(x), * sg = resolve(gate);
     bi_slot * sa[3] = {resolve(a0), resolve(a1), resolve(a2)};
     if (sh == 0 || sx == 0 || sg == 0 || sa[0] == 0 || sa[1] == 0 || sa[2] == 0)
@@ -18519,7 +18563,7 @@ int32_t bi_res_lora_b3_64(int64_t y, int64_t h, int64_t b0, int64_t b1, int64_t 
                           int64_t rows, int64_t yrows, int64_t hrows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) return ready;
-    if (rank <= 0 || rank > 32 || rows <= 0 || rows > BI_ROWS_MAX || widest <= 0)
+    if (rank <= 0 || rank > 32 || rows <= 0 || rows > bi_rows_max() || widest <= 0)
         return BI_ERR_SIZE_MISMATCH;
     bi_slot * sy = resolve(y), * sh = resolve(h);
     bi_slot * sb[3] = {resolve(b0), resolve(b1), resolve(b2)};
@@ -18553,7 +18597,7 @@ int32_t bi_res_lora_a2_64(int64_t h, int64_t x, int64_t a0, int64_t a1,
                           int64_t rows, int64_t hrows, int64_t xrows, int64_t grows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) return ready;
-    if (rank <= 0 || rank > 32 || k <= 0 || rows <= 0 || rows > BI_ROWS_MAX) return BI_ERR_SIZE_MISMATCH;
+    if (rank <= 0 || rank > 32 || k <= 0 || rows <= 0 || rows > bi_rows_max()) return BI_ERR_SIZE_MISMATCH;
     bi_slot * sh = resolve(h), * sx = resolve(x), * sg = resolve(gate);
     bi_slot * sa0 = resolve(a0), * sa1 = resolve(a1);
     if (sh == 0 || sx == 0 || sg == 0 || sa0 == 0 || sa1 == 0) return BI_ERR_UNKNOWN_HANDLE;
@@ -18576,7 +18620,7 @@ int32_t bi_res_lora_b2_64(int64_t y0, int64_t y1, int64_t h, int64_t b0, int64_t
                           int64_t rows, int64_t yrows, int64_t hrows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) return ready;
-    if (rank <= 0 || rank > 32 || out <= 0 || rows <= 0 || rows > BI_ROWS_MAX)
+    if (rank <= 0 || rank > 32 || out <= 0 || rows <= 0 || rows > bi_rows_max())
         return BI_ERR_SIZE_MISMATCH;
     bi_slot * sy0 = resolve(y0), * sy1 = resolve(y1), * sh = resolve(h);
     bi_slot * sb0 = resolve(b0), * sb1 = resolve(b1);
@@ -18606,7 +18650,7 @@ int32_t bi_res_lora_a_64(int64_t h, int64_t x, int64_t a, int64_t gate,
                          int64_t rows, int64_t hrows, int64_t xrows, int64_t grows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) return ready;
-    if (rank <= 0 || rank > 32 || k <= 0 || rows <= 0 || rows > BI_ROWS_MAX) return BI_ERR_SIZE_MISMATCH;
+    if (rank <= 0 || rank > 32 || k <= 0 || rows <= 0 || rows > bi_rows_max()) return BI_ERR_SIZE_MISMATCH;
     bi_slot * sh = resolve(h), * sx = resolve(x), * sg = resolve(gate), * sa = resolve(a);
     if (sh == 0 || sx == 0 || sg == 0 || sa == 0) return BI_ERR_UNKNOWN_HANDLE;
     if ((bi_size_t) sh->bytes < (bi_size_t) (rows * hrows * 4) ||
@@ -18626,7 +18670,7 @@ int32_t bi_res_lora_b_64(int64_t y, int64_t h, int64_t b, int64_t rank, int64_t 
                          int64_t rows, int64_t yrows, int64_t hrows) {
     int32_t ready = bi_kernels_init();
     if (ready != 0) return ready;
-    if (rank <= 0 || rank > 32 || out <= 0 || rows <= 0 || rows > BI_ROWS_MAX)
+    if (rank <= 0 || rank > 32 || out <= 0 || rows <= 0 || rows > bi_rows_max())
         return BI_ERR_SIZE_MISMATCH;
     bi_slot * sy = resolve(y), * sh = resolve(h), * sb = resolve(b);
     if (sy == 0 || sh == 0 || sb == 0) return BI_ERR_UNKNOWN_HANDLE;
