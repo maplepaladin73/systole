@@ -114,3 +114,7 @@ MiB free, never kill comfy pid 1064000, restore systole-muse after; sub-agents m
   A1: W=16 vs W=8 at CTX=65536 — W16 spec 142.5 tok/s @458 (acc 6.76) vs W8 131.1 (acc 4.95); @2158 W16 44.6 (1.59) vs W8 49.7 (1.51). No OOM at 65k served. No change (prod W=16).
   A2: vibe/step-opt zz_s33 parity FAILS with flags off AND on (worst |d| logits 12.0) -> PARKED negative; served gains (+2.6% agg) moot, not mergeable.
   Sub-agents: B3 -> PR #92 (vibe/r2-prefill-f32), B1 -> PR #93 (vibe/r2-spec-pmin); B2 + D1 in flight.
+
+- 2026-12-30 15:18 — window_s56 (s56_logs/20261230_151807), batch R2-B.
+  B3 (#92, PREFILL_F32): gates s51 4/4 OFF+ON, s36 8/8 both, s9 8/8. Served @65k: WIN-only spec 94.3 @458 (acc 4.02) / 56.1 @2158 (acc 2.37); WIN+PREFILL_F32 142.1 @458 (acc 6.76, full restore) / 46.2 @2158 (acc 1.72), prefill @65k 4856->4213 (-13%). MERGED as #92 (main 5e37178), opt-in; prod env unchanged (long-ctx + prefill cost).
+  B1 (#93, SPEC_PMIN): gates green but served NEGATIVE — PMIN 0.9/0.5 collapse acceptance to 1.0 (38.7 @458 / 35.1 @2158 vs 141.7/44.5 unset). PR #93 closed unmerged with evidence; pmin slot reserved for a real draft model (D1).
