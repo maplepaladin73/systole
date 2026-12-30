@@ -197,6 +197,16 @@ pub fn attn_h32_f32_win_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_ATTN_H32_F32_WIN"))
 }
 
+/// WORKPLAN-R2 item B3 BLOOD_ATTN_PREFILL_F32=on: the shim's bi_kv_attn_batch_h32 selects
+/// kv_attn_partial_h32_f32 (split-f16 Q/P fragments over the f32 mma accumulators) on EVERY
+/// layer -- windowed and global alike -- so the prefill chunk attention runs in f32 on all
+/// layers (extends BLOOD_ATTN_H32_F32_WIN beyond the windowed layers).  Default off, and
+/// with it off every launch is byte-identical to main.  This helper mirrors the shim's
+/// getenv test for gates and prints; the shim reads the variable itself.
+pub fn attn_prefill_f32_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_ATTN_PREFILL_F32"))
+}
+
 /// BLOOD_SKIP_IDLE_STEP=on: skip the interleaved four-lane step when no lane is decoding after the
 /// chunk ran, the iteration spent a chunk, and no short prompt tail is pending (default off).
 pub fn skip_idle_step_on() -> bool needs { std.sys.Env } {
