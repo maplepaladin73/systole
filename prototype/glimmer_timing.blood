@@ -217,6 +217,15 @@ pub fn prefill_fuse_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_PREFILL_FUSE"))
 }
 
+/// BLOOD_PREFILL_GEMM_V2=on (s31): the wide (>64-row) chunk's a4 projections run the v2
+/// W4A4 GEMM (`gemm_nvfp4_a4_v2`, tile 64 rows x 128 tokens a block, 4-slot cp.async ring,
+/// two blocks a SM) instead of the stock `gemm_nvfp4_a4`. Same buffers and same per-element
+/// mma sequence, so the outputs match within the 0.05 reassociation bound the zz_s31 gate
+/// asserts; default off leaves the stock kernel byte-identical.
+pub fn prefill_gemm_v2_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_PREFILL_GEMM_V2"))
+}
+
 /// BLOOD_LAUNCH_COUNT=on: read the shim's kernel-launch counter around each chunk (a read
 /// resets it) and print per-chunk counts plus the process total at retirement/exit.
 pub fn launch_count_on() -> bool needs { std.sys.Env } {

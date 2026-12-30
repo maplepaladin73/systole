@@ -523,6 +523,10 @@ pub extern service Sys {
     priv fn bi_gemm_nvfp4_a4(wcodes: i64, wscales: i64, acodes: i64, ascales: i64,
                              gs: i64, y: i64, rows: i64, cols: i64, ts_bits: i64,
                              tokens: i64) -> i32 = "bi_gemm_nvfp4_a4";
+    /// s31 BLOOD_PREFILL_GEMM_V2 twin of `bi_gemm_nvfp4_a4`: same buffers, same outputs.
+    priv fn bi_gemm_nvfp4_a4_v2(wcodes: i64, wscales: i64, acodes: i64, ascales: i64,
+                                gs: i64, y: i64, rows: i64, cols: i64, ts_bits: i64,
+                                tokens: i64) -> i32 = "bi_gemm_nvfp4_a4_v2";
     priv fn bi_a4_ref(wcodes: i64, wscales: i64, acodes: i64, ascales: i64,
                       gs: i64, y: i64, rows: i64, cols: i64, ts_bits: i64,
                       tokens: i64) -> i32 = "bi_a4_ref";

@@ -92,6 +92,7 @@ Package {
             "bi_gemm_nvfp4_p64",
             "bi_a4_quantize",
             "bi_gemm_nvfp4_a4",
+            "bi_gemm_nvfp4_a4_v2",
             "bi_a4_ref",
             "bi_elem_norm",
             "bi_elem_silu",

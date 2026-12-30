@@ -349,6 +349,11 @@ pub service Gpu {
     /// P3 W4A4 prefill GEMM: y[t][r] = ts*gs[t] * sum_k dequant_w[r,k] * dequant_x[t,k]
     /// through mma mxf4nvf4 m16n8k64 block-scale (128 weight rows x 64 tokens a block).
     fn gemm_nvfp4_a4(wcodes: Buffer, wscales: Buffer, acodes: Buffer, ascales: Buffer, gs: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64) fails { Error }
+    /// s31 BLOOD_PREFILL_GEMM_V2 twin of `gemm_nvfp4_a4` (default off): same buffers,
+    /// arguments and per-element mma sequence, tile 64 rows x 128 tokens a block with a
+    /// 4-slot cp.async ring (49,152 B dynamic smem -> two blocks a SM on sm_120), scales
+    /// read straight from global. Numerics may reassociate, so the parity bound is 0.05.
+    fn gemm_nvfp4_a4_v2(wcodes: Buffer, wscales: Buffer, acodes: Buffer, ascales: Buffer, gs: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64) fails { Error }
     /// The scalar reference of `gemm_nvfp4_a4` (reads the same device planes).
     fn a4_ref(wcodes: Buffer, wscales: Buffer, acodes: Buffer, ascales: Buffer, gs: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64) fails { Error }
     /// The eight-lane twin of `gemm_nvfp4_w4a16` (P4): eight decode lanes through one read
@@ -2287,6 +2292,29 @@ pub layer Live: Gpu needs { Sys } {
             fail Error.SizeMismatch { expected: tokens * rows * 4u64, actual: y.bytes }
         }
         let rc = Sys.bi_gemm_nvfp4_a4(wcodes.handle.to_i64(), wscales.handle.to_i64(),
+            acodes.handle.to_i64(), ascales.handle.to_i64(), gs.handle.to_i64(), y.handle.to_i64(),
+            rows.to_i64(), cols.to_i64(), ts.to_bits().to_i64(), tokens.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// s31: the v2 wide-chunk W4A4 GEMM behind BLOOD_PREFILL_GEMM_V2 -- same size checks
+    /// and same shim call shape as `gemm_nvfp4_a4`, routed to `bi_gemm_nvfp4_a4_v2`.
+    fn gemm_nvfp4_a4_v2(wcodes: Buffer, wscales: Buffer, acodes: Buffer, ascales: Buffer, gs: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64) fails { Error } {
+        if cols % 128u64 != 0u64 {
+            fail Error.SizeMismatch { expected: cols, actual: 128u64 }
+        }
+        if rows == 0u64 || tokens == 0u64 {
+            fail Error.SizeMismatch { expected: tokens, actual: 1u64 }
+        }
+        if rows * (cols / 2u64) > wcodes.bytes || rows * (cols / 16u64) > wscales.bytes
+            || tokens * (cols / 2u64) > acodes.bytes || tokens * (cols / 16u64) > ascales.bytes
+            || tokens * 4u64 > gs.bytes || tokens * rows * 4u64 > y.bytes {
+            fail Error.SizeMismatch { expected: tokens * rows * 4u64, actual: y.bytes }
+        }
+        let rc = Sys.bi_gemm_nvfp4_a4_v2(wcodes.handle.to_i64(), wscales.handle.to_i64(),
             acodes.handle.to_i64(), ascales.handle.to_i64(), gs.handle.to_i64(), y.handle.to_i64(),
             rows.to_i64(), cols.to_i64(), ts.to_bits().to_i64(), tokens.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
