@@ -109,6 +109,9 @@ pub enum Decision {
         /// The draft cap this request asked for with `"spec_k"`; 0 (absent) leaves the schedule's
         /// own cap (BLOOD_SPEC_K) in force. The schedule clamps it to the verify width either way.
         spec_k: u64
+        /// WORKPLAN 4.3 (BLOOD_FSMM_JSON): the FSMM request kind `chat_fsm_mode4` read from the body,
+        /// or FSM_MODE_NONE when the flag is off. The lane's slot carries it into `fsm_lane_new`.
+        fsm: u8
     }
 }
 
@@ -752,7 +755,7 @@ priv fn schedule4() -> Sched needs { std.sys.Env } {
 /// `tok` is the tokenizer loaded at startup, or `None` when the pack carried no tokenizer sections: it is
 /// a parameter rather than a global so that the whole decision stays a pure function of the request bytes
 /// and can be tested without a pack, a card or a socket.
-pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_on: bool, today: str, max_lanes: u64 = LANES4, ctx: u64 = KV_CONTEXT) -> Decision {
+pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_on: bool, today: str, max_lanes: u64 = LANES4, ctx: u64 = KV_CONTEXT, fsm_on: bool = false) -> Decision {
     let .Some(h) = parse_head(raw) else {
         return Decision.Reply { status: "400 Bad Request", body: "{\"error\":\"incomplete request head\"}" }
     }
@@ -831,7 +834,7 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_o
                 if prompt.len() == 0u64 {
                     return Decision.Reply { status: "400 Bad Request", body: "{\"error\":\"tokens is empty\"}" }
                 }
-                admit4(body, move prompt, false, ctx)
+                admit4(body, move prompt, false, ctx, fsm_on)
             },
             .NotString => {
                 // The key is there and its value is a number, an array, null: the client meant a prompt and
@@ -878,7 +881,7 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_o
                         body: "{\"error\":\"text encodes to zero tokens: send at least one character, a single space is one id\"}",
                     }
                 }
-                admit4(body, move prompt, false, ctx)
+                admit4(body, move prompt, false, ctx, fsm_on)
             },
         }
     }
@@ -916,7 +919,7 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_o
                         body: "{\"error\":\"the messages render to zero tokens\"}",
                     }
                 }
-                admit4(body, move tokens, true, ctx)
+                admit4(body, move tokens, true, ctx, fsm_on)
             },
         }
     }
@@ -941,7 +944,7 @@ priv fn clamp_penalty4(x: f64) -> f32 {
     }
 }
 
-priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool, ctx: u64) -> Decision {
+priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool, ctx: u64, fsm_on: bool) -> Decision {
     let want = json_u64(body, text_bytes("max_tokens").view_of())
         ?? (json_u64(body, text_bytes("max_completion_tokens").view_of()) ?? 16u64)
     if prompt.len() + want > ctx {
@@ -967,7 +970,11 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool, ctx: u64) -> Decis
     let told_fre = json_f64(body, text_bytes("frequency_penalty").view_of()) ?? 0.0f64
     let presence = clamp_penalty4(told_pre)
     let frequency = clamp_penalty4(told_fre)
-    let spec = json_true4(body, text_bytes("spec").view_of())
+    // WORKPLAN 4.3: the FSMM kind, only when BLOOD_FSMM_JSON is on -- otherwise every request is
+    // admitted with FSM_MODE_NONE and the sampling path is byte-identical to before the feature.
+    // A constrained lane never speculates: the verify path emits drafted tokens without the mask.
+    let fsm = if fsm_on { chat_fsm_mode4(body) } else { FSM_MODE_NONE }
+    let spec = json_true4(body, text_bytes("spec").view_of()) && fsm == FSM_MODE_NONE
     // s34: a request may also name its own draft cap; absent or 0 leaves the schedule's BLOOD_SPEC_K.
     let spec_k = json_u64(body, text_bytes("spec_k").view_of()) ?? 0u64
     let no_ids: Vec<u32> = Vec.with_capacity(0u64)
@@ -1006,6 +1013,7 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool, ctx: u64) -> Decis
             frequency: frequency,
             spec: spec,
             spec_k: spec_k,
+            fsm: fsm,
         },
         .Got { strings } => Decision.Admit {
             prompt: prompt,
@@ -1022,6 +1030,7 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool, ctx: u64) -> Decis
             frequency: frequency,
             spec: spec,
             spec_k: spec_k,
+            fsm: fsm,
         },
     }
 }
@@ -1307,6 +1316,9 @@ fn serve_lanes(port: i32, lanes: u64)
     // zeroed, so the gates stay inert on any path that reads them.
     let today = current_date4()?
     let loop_on = loop_enabled()
+    // WORKPLAN 4.3: BLOOD_FSMM_JSON, read once at startup like the other serve flags. Off (the default)
+    // admits every request with FSM_MODE_NONE, so sampling is byte-identical to before.
+    let fsm_on = fsmm_json_on()
     let loop_txt0 = if loop_on { "on" } else { "off" }
     std.sys.Stdio.write_out("  loop: ${loop_txt0}\n")?
     let p = pack.open(path)?
@@ -1571,7 +1583,7 @@ fn serve_lanes(port: i32, lanes: u64)
                     // A peer that connected and left, or one that stalled past HEAD_MS. Nothing to answer.
                     net.close(got) catch { _ => () }
                 } else {
-                    match decide4(raw.view_of(), busy, last_step_ns, maybe_tok, loop_on, today, lanes, cap) {
+                    match decide4(raw.view_of(), busy, last_step_ns, maybe_tok, loop_on, today, lanes, cap, fsm_on) {
                         .Reply { status, body } => {
                             // Refusals are logged, because a client that gets a 400 and the server that
                             // sent it should agree on which one it was; an admitted request already has its
@@ -1588,11 +1600,14 @@ fn serve_lanes(port: i32, lanes: u64)
                             net.write_all(got, out.view_of()) catch { _ => () }
                             net.close(got) catch { _ => () }
                         },
-                        .Admit { prompt, want, temperature, seed, stream, top_k, top_p, stops, stop_ids, chat, presence, frequency, spec, spec_k } => {
+                        .Admit { prompt, want, temperature, seed, stream, top_k, top_p, stops, stop_ids, chat, presence, frequency, spec, spec_k, fsm } => {
                             let at = free_lane(slots.view_of())
                             slots[at] = slot_open_p(prompt.view_of(), want, temperature, seed, top_k, top_p, presence, frequency)
                             slots[at].spec = spec
                             slots[at].spec_k = spec_k
+                            // WORKPLAN 4.3: arm the lane's FSMM when the request kind says so and the
+                            // flag is on (fsm is FSM_MODE_NONE otherwise).
+                            slots[at].fsm = fsm_lane_new(fsm)
                             // A prompt that extends a cached entry takes the pool: its cells
                             // land in the lane and prefill resumes at the cut, which is what the
                             // seconds a shared system prompt costs come down to -- one device copy.
@@ -1689,7 +1704,7 @@ fn serve_lanes(port: i32, lanes: u64)
                     batch_step_duty16(dev, p, g, mut kv0, mut kv1, w, lctx, duty, pick, pace,
                         mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
                         mut r8, mut r9, mut r10, mut r11, mut r12, mut r13, mut r14, mut r15,
-                        move slots, spec_on, spec_k4)?
+                        move slots, spec_on, spec_k4, maybe_tok)?
                 } else if lanes == LANES8 {
                     // serve8's iteration: one chunk at the same duty, then ONE eight-lane step --
                     // `forward_looped_res_l8` through the w8a16 kernel when BLOOD_SERVE8=on and all
@@ -1697,11 +1712,11 @@ fn serve_lanes(port: i32, lanes: u64)
                     // (one call per half that holds a lane, on that half's own KV rows).
                     batch_step_duty8(dev, p, g, mut kv0, mut kv1, w, lctx, duty, pick, pace,
                         mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots,
-                        spec_on, spec_k4)?
+                        spec_on, spec_k4, maybe_tok)?
                 } else {
                     batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, duty, pick, pace,
                         mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots,
-                        spec_on, spec_k4)?
+                        spec_on, spec_k4, maybe_tok)?
                 }
                 slots = stepped.slots
                 pace = stepped.pace
