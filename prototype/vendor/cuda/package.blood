@@ -49,6 +49,8 @@ Package {
             "bi_kv_attn_batch_f",
             "bi_kv_attn_batch_m",
             "bi_kv_attn_batch_h32",
+            "bi_kv_set_h32_f32",
+            "bi_kv_set_h32_f32_win",
             "bi_kv_attn_batch_m_wrap",
             "bi_kv_attn_batch_mp",
             "bi_kv_attn_batch_i16",
