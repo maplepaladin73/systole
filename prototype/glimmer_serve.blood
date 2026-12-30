@@ -182,14 +182,23 @@ pub fn serve(port: i32)
         let dev = dev_new()?
         let n = dev_load_all(mut dev, p, g)?
         std.sys.Stdio.write_out("  uploaded ${n} four-bit tensors\n")?
-        let kv = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, 0u64, N_LAYER)?
+        // vibe/attn-prec (BLOOD_KV_I16, default off): int16 windowed rings.
+        let kv = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, 0u64, N_LAYER, kv_i16_on())?
         // The second cache serves only the core pass — layers CORE_START..CORE_END — so it allocates
         // those and no others. With NVFP4 on the 13 global layers (P2) at four lanes two full caches
         // would be 8189116416 B of KV; a full cache plus a core-only one is 5354422272 B.
-        let kv1 = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, CORE_START, CORE_END)?
+        let kv1 = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, CORE_START, CORE_END, kv_i16_on())?
         let full_bytes = kv_bytes(kv)
         let core_bytes = kv_bytes(kv1)
         std.sys.Stdio.write_out("  kv bytes: full ${full_bytes}, core only ${core_bytes}\n")?
+        // vibe/spec-i16: the i16 rings' memory math at startup (windowed layers 1024 + 16 B a
+        // position instead of int8's 512 + 16), printed only when BLOOD_KV_I16 is on.
+        if kv_i16_on() {
+            let d8 = kv_range_bytes_kind_i16(0u64, N_LAYER, KV_CONTEXT, KV_RING, true, false)
+            let d16 = kv_range_bytes_kind_i16(0u64, N_LAYER, KV_CONTEXT, KV_RING, true, true)
+            let delta = d16 - d8
+            std.sys.Stdio.write_out("  kv i16 rings: +${delta} B (+${delta / 1048576u64} MiB) at 1 lane, cap ${KV_CONTEXT}, ring ${KV_RING} (windowed layers int16 1040 B/pos vs int8 528 B/pos)\n")?
+        }
         let lctx = loop_dev(true)?
         let gk = golden_open("tools/loop_ckpt")?
         let w = loop_run_load(gk, lctx, 1.0f32)?

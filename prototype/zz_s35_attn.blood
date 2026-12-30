@@ -1,0 +1,567 @@
+/// s35 gate for branch vibe/attn-prec: the two long-context precision flags, both default OFF
+/// and byte-identical off.
+///
+///   BLOOD_KV_I16=1   windowed rings store int16 cells (1024 + 16 B a position) instead of int8
+///                    (512 + 16).  shim.c: the fmt-2 arm in the five kv_put* kernels (absmax/32767
+///                    a scale) and in the three scalar partial kernels' int8 read path
+///                    (kv_attn_partial, _l4, _l4_pos); glimmer_kv.blood routes i16 layers to the
+///                    single-position fmt entries (kv_put_fmt / kv_attn_fmt in cuda.blood) and the
+///                    prefill chunk loops interleave write+attend a position at a time (the scalar
+///                    path has no ring-snapshot arm).  Serving caches opt in through
+///                    kv_i16_on() at the serve/prefix call sites; tests pass i16_window explicitly.
+///   BLOOD_ATTN_F32=1 the shim sets its g_kv_f32acc device global once at kernel init, and every
+///                    attention kernel's softmax exp (KV_EXP in the partials and combines, H32_EXP
+///                    in the H32 kernels) switches from the fast __expf / ex2.approx.ftz to the
+///                    accurate libdevice expf.  Scores were already fp32 (mma f32 accumulators and
+///                    fp32 scalar dots), so this flag is the softmax half of "fp32 attention".
+///
+/// Why (the analysis this gate guards): at 2158 ctx most positions live in the windowed rings
+/// (KV_RING = WINDOW = 2048), which are int8 in every shipped configuration -- BLOOD_KV_F16 on the
+/// global layers did not move acceptance (1.44 vs 1.59) because the global layers are the minority
+/// of attention mass there.  int8 absmax cells have a ~0.4% of absmax per-element error, ~8x
+/// f16's, and over a 2048-position span that perturbs the long-tail logits enough to flip near-tied
+/// argmaxes -- the spec-acceptance collapse.  The H32 prefill kernel additionally keeps Q and P
+/// as SINGLE f16 fragments (the m kernels split both hi/lo), so prefill scores carry a ~2^-11 Q
+/// error; BLOOD_ATTN_F32 does not change that (a follow-up would split them like the m kernels).
+///
+/// Arms:
+///   arm 1 (CPU): the two env flags default off, mirroring env_on / the shim's getenv test.
+///   arm 2 (CPU): format byte math at the 262144 cap, 4 lanes, and the i16 ring delta.
+///   arm 3 (CPU): toy attention at a wrapping span (2112 positions over the 2048 ring): on a
+///        near-tied periodic pair the f32 reference argmax is position 2111, the int8 (fmt 0)
+///        simulation FLIPS to 2047, and the int16 (fmt 2) simulation agrees with the reference;
+///        the i16 score error is > 8x smaller than the int8 one.  This is the mechanism the
+///        flags fix, simulated with the exact kv_put quantizers from shim.c.
+///   g1 (GPU): off-path bit-identical at the wrapping span -- two identically filled int8 caches
+///        and a repeat attend: every pairwise max_abs_diff == 0.0.
+///   g2 (GPU): on-path vs an f32 host reference at the same wrapping span -- an i16-ring cache's
+///        output argmax equals the reference's and its worst |diff| is <= the int8 cache's.
+///   g3 (GPU, run with BLOOD_ATTN_F32=1 in the environment): the same reference check on the
+///        int8 cache with the accurate-exp softmax; compare the printed worst |diff| against the
+///        g2 int8 run without the flag (two processes -- the shim reads the env once at init).
+///
+/// GPU window commands (never run in a CPU window; the GPU is busy):
+///   cd prototype && BLOOD_PACK=/home/robert/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
+///     blood test zz_s35_attn.blood --release --show-output -k "s35"
+///   BLOOD_KV_I16=1 ... -k "s35 g2"        (i16 arms; also exercises the fmt-2 put/attend paths)
+///   BLOOD_ATTN_F32=1 ... -k "s35 g3"     (accurate-exp arm; compare against the same run off)
+namespace glimmer
+
+/// The toy ring: the model's own window, so the toy wraps exactly where production wraps.
+priv const S35_RING: u64 = KV_RING          // 2048
+/// The toy span: 2048 + 64 positions, past the ring, so every window read resolves a wrapped slot.
+priv const S35_NPOS: u64 = 2048u64 + 64u64 // 2112
+/// The near-tie gap of the crafted contender pair (found by search; see arm 3).
+priv const S35_GAP: f32 = 1.73634489580270216e-04f32
+
+// ------------------------------------------------------------------------------------------------
+// CPU helpers: the shim.c kv_put quantizers (int8 arm absmax/127, i16 arm absmax/32767, ties away
+// from zero) and a plain f32 dot, in the same order arm 3 uses.
+// ------------------------------------------------------------------------------------------------
+
+priv fn s35_absmax(v: [f32]) -> f32 {
+    let m: f32 = 0.0f32
+    for i in 0..v.len() {
+        if v[i].abs() > m { m = v[i].abs() }
+    }
+    m
+}
+
+/// Dequantizes `v` the way `kv_put` quantizes it at `levels` (127 int8, 32767 int16): returns the
+/// dequantized row, cell * (absmax / levels).
+priv fn s35_quant_row(v: [f32], levels: f32) -> Vec<f32> {
+    let m = s35_absmax(v)
+    let s = m / levels
+    let out: Vec<f32> = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        let q = if m > 0.0f32 { v[i] * levels / m } else { 0.0f32 }
+        let cell = if q >= 0.0f32 {
+            (q + 0.5f32).to_i64().to_f32()
+        } else {
+            (-((-q + 0.5f32).to_i64())).to_f32()
+        }
+        out.push(cell * s)
+    }
+    out
+}
+
+priv fn s35_dot(a: [f32], b: [f32]) -> f32 {
+    let s: f32 = 0.0f32
+    for i in 0..a.len() {
+        s = s + a[i] * b[i]
+    }
+    s
+}
+
+/// The toy query, 128 dims of one kv head (heads 0..15 share kv head 0).
+priv fn s35_q() -> Vec<f32> {
+    let q: Vec<f32> = Vec.with_capacity(128u64)
+    for d in 0..128u64 {
+        q.push(1.0f32 + (d % 7u64).to_f32() * 0.01f32)
+    }
+    q
+}
+
+/// The crafted contender row B (position S35_NPOS - 1 - 64): near-tied with A in f32 (gap
+/// S35_GAP), but its int8 quantization error lands on the other side of A's, flipping the int8
+/// argmax, while its int16 error is ~74x smaller and keeps the f32 argmax.  Found by a seeded
+/// search over gap x noise; the literals are the exact f32 values.
+priv fn s35_b_row() -> Vec<f32> {
+    let b: Vec<f32> = Vec.with_capacity(128u64)
+    b.push(1.0008285f32)
+    b.push(1.01081383f32)
+    b.push(1.02128303f32)
+    b.push(1.02896476f32)
+    b.push(1.04168165f32)
+    b.push(1.05008459f32)
+    b.push(1.06080544f32)
+    b.push(1.00084591f32)
+    b.push(1.01154149f32)
+    b.push(1.01891923f32)
+    b.push(1.0292877f32)
+    b.push(1.04068875f32)
+    b.push(1.05015886f32)
+    b.push(1.06081736f32)
+    b.push(0.999283552f32)
+    b.push(1.01164556f32)
+    b.push(1.01786792f32)
+    b.push(1.03070784f32)
+    b.push(1.03931761f32)
+    b.push(1.04791856f32)
+    b.push(1.06051624f32)
+    b.push(0.998032689f32)
+    b.push(1.00876319f32)
+    b.push(1.01912284f32)
+    b.push(1.0284493f32)
+    b.push(1.03847587f32)
+    b.push(1.04811215f32)
+    b.push(1.06120026f32)
+    b.push(0.998158634f32)
+    b.push(1.00846791f32)
+    b.push(1.01813078f32)
+    b.push(1.03145885f32)
+    b.push(1.04000282f32)
+    b.push(1.05110765f32)
+    b.push(1.06170571f32)
+    b.push(0.999807358f32)
+    b.push(1.0094043f32)
+    b.push(1.01937854f32)
+    b.push(1.02887976f32)
+    b.push(1.04019845f32)
+    b.push(1.05168283f32)
+    b.push(1.05982947f32)
+    b.push(1.00085294f32)
+    b.push(1.01138055f32)
+    b.push(1.0211432f32)
+    b.push(1.03050399f32)
+    b.push(1.04001272f32)
+    b.push(1.04820907f32)
+    b.push(1.05932534f32)
+    b.push(1.00123906f32)
+    b.push(1.00959337f32)
+    b.push(1.02054596f32)
+    b.push(1.02886009f32)
+    b.push(1.0401516f32)
+    b.push(1.04869461f32)
+    b.push(1.06095946f32)
+    b.push(1.00108016f32)
+    b.push(1.00789678f32)
+    b.push(1.02048385f32)
+    b.push(1.02819932f32)
+    b.push(1.04161584f32)
+    b.push(1.04851985f32)
+    b.push(1.05833137f32)
+    b.push(1.00139678f32)
+    b.push(1.01028335f32)
+    b.push(1.01786625f32)
+    b.push(1.0296849f32)
+    b.push(1.04113519f32)
+    b.push(1.04847872f32)
+    b.push(1.06082642f32)
+    b.push(0.998995304f32)
+    b.push(1.00959253f32)
+    b.push(1.01940548f32)
+    b.push(1.02803564f32)
+    b.push(1.03937829f32)
+    b.push(1.04990673f32)
+    b.push(1.06029093f32)
+    b.push(0.999985456f32)
+    b.push(1.00850356f32)
+    b.push(1.02024531f32)
+    b.push(1.02898121f32)
+    b.push(1.04141963f32)
+    b.push(1.04821038f32)
+    b.push(1.06092238f32)
+    b.push(0.998167932f32)
+    b.push(1.010077f32)
+    b.push(1.01922762f32)
+    b.push(1.02965987f32)
+    b.push(1.04056859f32)
+    b.push(1.05100989f32)
+    b.push(1.05783057f32)
+    b.push(1.00136232f32)
+    b.push(1.01043141f32)
+    b.push(1.01823533f32)
+    b.push(1.0306071f32)
+    b.push(1.04105842f32)
+    b.push(1.04930663f32)
+    b.push(1.06132913f32)
+    b.push(0.998474836f32)
+    b.push(1.00964689f32)
+    b.push(1.01879549f32)
+    b.push(1.03111494f32)
+    b.push(1.03903937f32)
+    b.push(1.04881489f32)
+    b.push(1.06181145f32)
+    b.push(0.999475062f32)
+    b.push(1.00968134f32)
+    b.push(1.02062893f32)
+    b.push(1.02853835f32)
+    b.push(1.04105794f32)
+    b.push(1.05057657f32)
+    b.push(1.05978942f32)
+    b.push(1.00102079f32)
+    b.push(1.01133204f32)
+    b.push(1.01821566f32)
+    b.push(1.03166342f32)
+    b.push(1.0399071f32)
+    b.push(1.05094445f32)
+    b.push(1.06052101f32)
+    b.push(1.00167751f32)
+    b.push(1.01088417f32)
+    b.push(1.01879561f32)
+    b.push(1.02840102f32)
+    b.push(1.03941643f32)
+    b.push(1.04885006f32)
+    b.push(1.05873346f32)
+    b.push(1.00000167f32)
+    b.push(1.00983417f32)
+    b
+}
+
+/// The toy key row of `pos`: the newest position is the f32 argmax (row A = q), position 64 back
+/// is the near-tied contender B, everything else is ~0.01 background, periodic in `pos`.
+priv fn s35_k_row(pos: u64) -> Vec<f32> {
+    if pos == S35_NPOS - 1u64 {
+        return s35_q()
+    }
+    if pos == S35_NPOS - 1u64 - 64u64 {
+        return s35_b_row()
+    }
+    let row: Vec<f32> = Vec.with_capacity(128u64)
+    for d in 0..128u64 {
+        row.push(0.001f32 * ((pos % 5u64).to_f32() + 1.0f32) * ((d % 3u64).to_f32() + 1.0f32) * 0.01f32)
+    }
+    row
+}
+
+/// The score of one window position under a format: 0 = f32 reference (no quantization),
+/// 1 = int8 cells, 2 = int16 cells.
+priv fn s35_score(q: [f32], k: [f32], mode: u64) -> f32 {
+    if mode == 0u64 {
+        return s35_dot(q, k)
+    }
+    let levels = if mode == 1u64 { 127.0f32 } else { 32767.0f32 }
+    let dq = s35_quant_row(k, levels)
+    s35_dot(q, dq.view_of())
+}
+
+/// argmax over the wrapping window [S35_NPOS - S35_RING, S35_NPOS), ring slot p % S35_RING.
+priv fn s35_argmax(q: [f32], mode: u64) -> u64 {
+    let lo = S35_NPOS - S35_RING
+    let best_p: u64 = lo
+    let best_s: f32 = -1.0e30f32
+    for p in lo..S35_NPOS {
+        let k = s35_k_row(p)
+        let s = s35_score(q, k.view_of(), mode)
+        if s > best_s {
+            best_s = s
+            best_p = p
+        }
+    }
+    best_p
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 1: flag defaults
+// ------------------------------------------------------------------------------------------------
+
+test "s35 arm 1 (CPU): BLOOD_KV_I16 and BLOOD_ATTN_F32 default off (env_on / shim getenv mirror)" {
+    provide { std.sys.Host } {
+        let vi = std.sys.Env.var("BLOOD_KV_I16")
+        let vf = std.sys.Env.var("BLOOD_ATTN_F32")
+        let want_i = env_on(vi)
+        let want_f = env_on(vf)
+        assert kv_i16_on() == want_i
+        assert attn_f32_on() == want_f
+        // unset / empty / 0 are off, matching both the shim's getenv test and env_on
+        assert !env_on(.None)
+        assert !env_on(.Some(""))
+        assert !env_on(.Some("0"))
+        assert !env_on(.Some("off"))
+        assert env_on(.Some("1"))
+        assert env_on(.Some("on"))
+        assert env_on(.Some("true"))
+        assert env_on(.Some("yes"))
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 2: byte math at the 262144 cap, 4 lanes
+// ------------------------------------------------------------------------------------------------
+
+test "s35 arm 2 (CPU): format byte math at 262144 cap / 4 lanes, i16 ring delta" {
+    // a position: int8 512+16, NVFP4 256+32, int16 1024+16
+    assert kv_layer_bytes_fmt(1u64, 0u64) == 528u64
+    assert kv_layer_bytes_fmt(1u64, 1u64) == 288u64
+    assert kv_layer_bytes_fmt(1u64, 2u64) == 1040u64
+    assert kv_layer_bytes_fmt(S35_RING, 0u64) == 2048u64 * 528u64
+    assert kv_layer_bytes_fmt(S35_RING, 2u64) == 2048u64 * 1040u64
+
+    let nwin: u64 = 0u64
+    for l in 0..N_LAYER {
+        if is_window(l) { nwin = nwin + 1u64 }
+    }
+    assert nwin == 39u64
+    assert N_LAYER - nwin == 13u64
+
+    let g8 = 13u64 * KV_CONTEXT * 528u64          // global layers, int8, a lane
+    let r8 = 39u64 * KV_RING * 528u64              // windowed rings, int8, a lane
+    let g4 = 13u64 * KV_CONTEXT * 288u64          // global layers, NVFP4, a lane
+    let r16 = 39u64 * KV_RING * 1040u64           // windowed rings, int16, a lane
+    // the shipped budget functions agree with the hand math
+    assert kv_range_bytes_kind(0u64, N_LAYER, KV_CONTEXT, KV_RING, false) == g8 + r8
+    assert kv_range_bytes_kind(0u64, N_LAYER, KV_CONTEXT, KV_RING, true) == g4 + r8
+    assert kv_range_bytes_kind_i16(0u64, N_LAYER, KV_CONTEXT, KV_RING, false, false) == g8 + r8
+    assert kv_range_bytes_kind_i16(0u64, N_LAYER, KV_CONTEXT, KV_RING, false, true) == g8 + r16
+    assert kv_range_bytes_kind_i16(0u64, N_LAYER, KV_CONTEXT, KV_RING, true, true) == g4 + r16
+    // exact numbers at 262144, 4 lanes: int8 7,366,115,328 B (6.86 GiB); i16 rings add
+    // 163,577,856 B (156 MiB) -> 7,529,693,184 B (7.01 GiB); the global layers stay int8/fp4
+    assert (g8 + r8) * 4u64 == 7366115328u64
+    assert (g8 + r16) * 4u64 == 7529693184u64
+    assert (r16 - r8) * 4u64 == 163577856u64
+    assert g8 == 1799356416u64
+    assert r8 == 42172416u64
+    assert r16 == 83066880u64
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 3: the toy wrapping-span attention -- int8 flips, i16 tracks the f32 reference
+// ------------------------------------------------------------------------------------------------
+
+test "s35 arm 3 (CPU): wrapping span 2112/2048 -- int8 argmax flips the near-tied pair, i16 agrees with f32" {
+    let q = s35_q()
+    // f32 reference: the newest position (S35_NPOS - 1) wins
+    let am_ref = s35_argmax(q.view_of(), 0u64)
+    assert am_ref == S35_NPOS - 1u64
+    // int8 (the shipped off path): the near-tied contender wins instead -- the flip
+    let am_i8 = s35_argmax(q.view_of(), 1u64)
+    assert am_i8 == S35_NPOS - 1u64 - 64u64
+    // int16 (BLOOD_KV_I16 on path): agrees with the f32 reference
+    let am_i16 = s35_argmax(q.view_of(), 2u64)
+    assert am_i16 == am_ref
+    // and the i16 score error is far below the int8 one (> 8x here; the levels ratio is 258x)
+    let lo = S35_NPOS - S35_RING
+    let e8: f32 = 0.0f32
+    let e16: f32 = 0.0f32
+    for p in lo..S35_NPOS {
+        let k = s35_k_row(p)
+        let r = s35_score(q.view_of(), k.view_of(), 0u64)
+        let s8 = s35_score(q.view_of(), k.view_of(), 1u64)
+        let s16 = s35_score(q.view_of(), k.view_of(), 2u64)
+        if (s8 - r).abs() > e8 { e8 = (s8 - r).abs() }
+        if (s16 - r).abs() > e16 { e16 = (s16 - r).abs() }
+    }
+    assert e16 * 8.0f32 <= e8
+}
+
+// ------------------------------------------------------------------------------------------------
+// GPU arms (run in a GPU window; see the header).  exp for the host reference: range-reduced
+// Taylor, good to ~1e-7 relative over [-40, 0], plenty for a toy reference.
+// ------------------------------------------------------------------------------------------------
+
+priv fn s35_exp(x: f32) -> f32 {
+    let ln2: f32 = 0.6931471805599453f32
+    let half: f32 = 0.34657359027997264f32
+    let k: i64 = 0i64
+    let r: f32 = x
+    while r < -half { r = r + ln2; k = k - 1i64 }
+    while r > half { r = r - ln2; k = k + 1i64 }
+    let term: f32 = 1.0f32
+    let sum: f32 = 1.0f32
+    for i in 1..19u64 {
+        term = term * r / i.to_f32()
+        sum = sum + term
+    }
+    let scale: f32 = 1.0f32
+    let n: i64 = if k >= 0i64 { k } else { -k }
+    let i: i64 = 0i64
+    while i < n {
+        if k >= 0i64 { scale = scale * 2.0f32 } else { scale = scale / 2.0f32 }
+        i = i + 1i64
+    }
+    sum * scale
+}
+
+/// The toy V row of `pos`: the newest position carries 1.0 at dim 0 so the output argmax is dim 0
+/// of head 0 with a wide margin; everything else is tiny.
+priv fn s35_v_row(pos: u64) -> Vec<f32> {
+    let row: Vec<f32> = Vec.with_capacity(128u64)
+    for d in 0..128u64 {
+        if pos == S35_NPOS - 1u64 && d == 0u64 {
+            row.push(1.0f32)
+        } else {
+            row.push(0.001f32 * ((pos % 5u64).to_f32() + 1.0f32))
+        }
+    }
+    row
+}
+
+/// kv_write's `k`/`v` arguments for `pos`: KV_ROWS = 256 = two kv heads of 128, so kv head 1 rides
+/// the same toy row (heads 16..31 attend it).
+priv fn s35_kv(pos: u64) -> (Vec<f32>, Vec<f32>) {
+    let k = s35_k_row(pos)
+    let k2: Vec<f32> = Vec.with_capacity(KV_ROWS)
+    for d in 0..128u64 { k2.push(k[d]) }
+    for d in 0..128u64 { k2.push(k[d]) }
+    let v = s35_v_row(pos)
+    let v2: Vec<f32> = Vec.with_capacity(KV_ROWS)
+    for d in 0..128u64 { v2.push(v[d]) }
+    for d in 0..128u64 { v2.push(v[d]) }
+    (k2, v2)
+}
+
+/// The f32 host reference for kv_attend over the wrapping window: 32 heads, kvh = h / 16,
+/// scores in f32, softmax with s35_exp, weighted V.
+priv fn s35_ref_attn(q: [f32]) -> Vec<f32> {
+    let lo = S35_NPOS - S35_RING
+    let out: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+    for h in 0..32u64 {
+        let kvh = h / 16u64
+        // scores over the window
+        let m: f32 = -1.0e30f32
+        let scores: Vec<f32> = Vec.with_capacity(S35_RING)
+        for p in lo..S35_NPOS {
+            let k = s35_k_row(p)
+            let kb = k.view_of()
+            let s: f32 = 0.0f32
+            for d in 0..128u64 {
+                s = s + q[h * 128u64 + d] * kb[d]
+            }
+            if s > m { m = s }
+            scores.push(s)
+        }
+        let l: f32 = 0.0f32
+        for i in 0..scores.len() {
+            let e = s35_exp(scores[i] - m)
+            scores[i] = e
+            l = l + e
+        }
+        for d in 0..128u64 {
+            let acc: f32 = 0.0f32
+            for i in 0..scores.len() {
+                let p = lo + i
+                let v = s35_v_row(p)
+                acc = acc + scores[i] * v[d]
+            }
+            out.push(acc / l)
+        }
+    }
+    out
+}
+
+priv fn s35_q32() -> Vec<f32> {
+    let q: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+    let base = s35_q()
+    for h in 0..32u64 {
+        for d in 0..128u64 {
+            // head 0 gets the full toy query; the other heads a scaled-down copy
+            if h == 0u64 {
+                q.push(base[d])
+            } else {
+                q.push(base[d] * 0.001f32)
+            }
+        }
+    }
+    q
+}
+
+/// Fills `c`'s lane 0 layer 0 with the toy rows, S35_NPOS positions (the 2048 ring wraps).
+priv fn s35_fill(c: KvCache) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    for pos in 0..S35_NPOS {
+        let (k, v) = s35_kv(pos)
+        kv_write(c, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+    }
+}
+
+test "s35 g1 (GPU): off-path bit-identical at the wrapping span (2112 over the 2048 ring)" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let c0 = kv_new_ranged_split(1u64, 4096u64, S35_RING, 128u64, 64u64, 0u64, 1u64)?
+        let c1 = kv_new_ranged_split(1u64, 4096u64, S35_RING, 128u64, 64u64, 0u64, 1u64)?
+        // default construction: int8, fmt 0 -- byte-identical layout to main
+        assert !c0.lanes[0u64].layers[0u64].i16
+        assert !c0.lanes[0u64].layers[0u64].fp4
+        assert kv_fmt(c0.lanes[0u64].layers[0u64]) == 0u64
+        s35_fill(c0)?
+        s35_fill(c1)?
+        let q = s35_q32()
+        let a0 = kv_attend(c0, 0u64, 0u64, q.view_of(), S35_NPOS)?
+        let a1 = kv_attend(c0, 0u64, 0u64, q.view_of(), S35_NPOS)?
+        let b0 = kv_attend(c1, 0u64, 0u64, q.view_of(), S35_NPOS)?
+        let d_aa = blood_inference.max_abs_diff(a0.view_of(), a1.view_of())
+        let d_ab = blood_inference.max_abs_diff(a0.view_of(), b0.view_of())
+        std.sys.Stdio.write_out("S35_G1 repeat_max_abs_diff=${d_aa} cross_cache_max_abs_diff=${d_ab}\n")?
+        assert d_aa == 0.0f32
+        assert d_ab == 0.0f32
+        kv_free(c0)
+        kv_free(c1)
+    }
+}
+
+test "s35 g2 (GPU): i16 ring (BLOOD_KV_I16 path) argmax agrees with the f32 reference at the wrapping span" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        // the i16 construction: same geometry, i16_window = true
+        let ci = kv_new_ranged_split(1u64, 4096u64, S35_RING, 128u64, 64u64, 0u64, 1u64, true)?
+        let c8 = kv_new_ranged_split(1u64, 4096u64, S35_RING, 128u64, 64u64, 0u64, 1u64)?
+        assert ci.lanes[0u64].layers[0u64].i16
+        assert kv_fmt(ci.lanes[0u64].layers[0u64]) == 2u64
+        assert kv_fmt(c8.lanes[0u64].layers[0u64]) == 0u64
+        s35_fill(ci)?
+        s35_fill(c8)?
+        let q = s35_q32()
+        let out16 = kv_attend(ci, 0u64, 0u64, q.view_of(), S35_NPOS)?
+        let out8 = kv_attend(c8, 0u64, 0u64, q.view_of(), S35_NPOS)?
+        let ref = s35_ref_attn(q.view_of())
+        let am16 = argmax(out16.view_of())
+        let am8 = argmax(out8.view_of())
+        let amr = argmax(ref.view_of())
+        let d16 = blood_inference.max_abs_diff(out16.view_of(), ref.view_of())
+        let d8 = blood_inference.max_abs_diff(out8.view_of(), ref.view_of())
+        std.sys.Stdio.write_out("S35_G2 argmax ref=${amr} i16=${am16} i8=${am8} worst16=${d16} worst8=${d8}\n")?
+        // on-path argmax agrees with the f32 reference on the near-tied periodic rows
+        assert am16 == amr
+        // and the i16 output is no farther from the reference than the int8 one
+        assert d16 <= d8
+        kv_free(ci)
+        kv_free(c8)
+    }
+}
+
+test "s35 g3 (GPU, BLOOD_ATTN_F32=1 in env): accurate-exp softmax vs the f32 reference at the wrapping span" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let f32on = attn_f32_on()
+        std.sys.Stdio.write_out("S35_G3 attn_f32_on=${f32on}\n")?
+        let c = kv_new_ranged_split(1u64, 4096u64, S35_RING, 128u64, 64u64, 0u64, 1u64)?
+        s35_fill(c)?
+        let q = s35_q32()
+        let out = kv_attend(c, 0u64, 0u64, q.view_of(), S35_NPOS)?
+        let ref = s35_ref_attn(q.view_of())
+        let d = blood_inference.max_abs_diff(out.view_of(), ref.view_of())
+        let am = argmax(out.view_of())
+        let amr = argmax(ref.view_of())
+        std.sys.Stdio.write_out("S35_G3 worst_abs_diff=${d} argmax=${am} ref=${amr}\n")?
+        assert am == amr
+        assert d <= 0.05f32
+        kv_free(c)
+    }
+}
