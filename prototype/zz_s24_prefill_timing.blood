@@ -4,14 +4,25 @@
 /// four-lane step is skipped under BLOOD_SKIP_IDLE_STEP, and on which chunks the LM head runs under
 /// BLOOD_HEAD_LAST.
 ///
+/// BLOOD_SKIP_IDLE_STEP never skips a step that has a write the chunk left behind: not on the iteration
+/// whose chunk finishes a prompt (the Prefill-to-Decode flip -- that step writes the first decode token
+/// and its KV position), and not while any lane's prompt tail is shorter than PREFILL_K (a short tail
+/// carries no chunk, so the step is its only writer). The simulation counts such skips as `bad_skips`
+/// and every test asserts it is zero; with the flag off nothing is ever skipped.
+///
 /// The simulation below mirrors `batch_step_duty`'s pick / gate / chunk / step on slots alone, using the
 /// same helpers the scheduler uses, so what is asserted here is the schedule the GPU run will follow.
+/// The duty gate reads the lanes as they were when the iteration began; the skip decision reads them
+/// again after the chunk, exactly as `batch_step_duty` does.
 namespace glimmer
 
-/// One simulated schedule: a `plen`-token prompt on lane 0 wanting `want` tokens, a second lane that is
-/// already decoding when `decode_want` > 0 (its wait is what holds the duty gate shut), and the two candidate
-/// flags. Returns (chunks, heads, steps, skipped, widths, done).
-priv fn simulate(plen: u64, want: u64, decode_want: u64, skip_on: bool, head_last: bool) -> (u64, u64, u64, u64, Vec<u64>, bool) {
+/// One simulated schedule: a `plen`-token prompt on lane 0 wanting `want` tokens, plus one of: a second
+/// lane already decoding when `decode_want` > 0 (its wait is what holds the duty gate shut), or a second
+/// prompt shorter than PREFILL_K on lane 1 when `tail_plen` > 0 (it never carries a chunk, so its
+/// positions are written only by the step). Returns (chunks, heads, steps, skipped, widths, done,
+/// bad_skips): `bad_skips` counts the skips that dropped a write the chunk left behind -- a chunk lane
+/// that decodes next, or a pending short tail.
+priv fn simulate(plen: u64, want: u64, decode_want: u64, tail_plen: u64, skip_on: bool, head_last: bool) -> (u64, u64, u64, u64, Vec<u64>, bool, u64) {
     let prompt: Vec<u32> = Vec.with_capacity(plen)
     for i in 0..plen {
         prompt.push((i % 97u64).to_u32() + 1u32)
@@ -29,6 +40,14 @@ priv fn simulate(plen: u64, want: u64, decode_want: u64, skip_on: bool, head_las
         slots[1u64].pos = 4u64
         slots[1u64].state = SlotState.Decode
         slots[1u64].out.push(11u32)
+    } else if tail_plen > 0u64 {
+        let p2: Vec<u32> = Vec.with_capacity(tail_plen)
+        for i in 0..tail_plen {
+            p2.push((i % 89u64).to_u32() + 1u32)
+        }
+        // A second prompt shorter than PREFILL_K: it never carries a chunk. `want` is 0, so once its
+        // prompt is read the lane is done and parks instead of holding the step back.
+        slots.push(slot_open(p2.view_of(), 0u64, 0.0f32, 2u64))
     } else {
         slots.push(slot_empty())
     }
@@ -36,7 +55,7 @@ priv fn simulate(plen: u64, want: u64, decode_want: u64, skip_on: bool, head_las
     slots.push(slot_empty())
     let pace = pace_new()
     pace = pace_open(pace_admit(pace, 0u64), PREFILL_DUTY)
-    if decode_want > 0u64 {
+    if decode_want > 0u64 || tail_plen > 0u64 {
         pace = pace_admit(pace, 1u64)
     }
     let duty = PREFILL_DUTY
@@ -44,6 +63,7 @@ priv fn simulate(plen: u64, want: u64, decode_want: u64, skip_on: bool, head_las
     let heads = 0u64
     let steps = 0u64
     let skipped = 0u64
+    let bad_skips = 0u64
     let widths: Vec<u64> = Vec.with_capacity(0u64)
     let guard_cap = 100000u64
     let guard = 0u64
@@ -64,6 +84,7 @@ priv fn simulate(plen: u64, want: u64, decode_want: u64, skip_on: bool, head_las
                 }
             }
         }
+        // The duty gate reads the lanes as they were when the iteration began, as batch_step_duty does.
         let idle = !any_decoding(slots.view_of())
         let allowed = if pick_at == 4u64 {
             false
@@ -73,28 +94,44 @@ priv fn simulate(plen: u64, want: u64, decode_want: u64, skip_on: bool, head_las
             now - pace.last_chunk >= duty
         }
         let chunked = allowed && pick_at < 4u64
+        let chunk_decodes = false
         if chunked {
             let i = pick_at
             let start = slots[i].taken
-            let plen = slots[i].prompt.len()
-            let left = plen - start
+            let lane_plen = slots[i].prompt.len()
+            let left = lane_plen - start
             let w = chunk_width(left)
             widths.push(w)
             chunks = chunks + 1u64
-            let final_chunk = start + w == plen
+            let final_chunk = start + w == lane_plen
             if head_runs(head_last, final_chunk) {
                 heads = heads + 1u64
             }
             slots[i].taken = start + w
             slots[i].pos = slots[i].pos + w
-            if slots[i].taken == plen {
+            if slots[i].taken == lane_plen {
                 slots[i].state = SlotState.Decode
             }
+            // Whether the chunk lane decodes next: it flipped to Decode with tokens still owed, so
+            // the step that follows is the one that writes its first token.
+            chunk_decodes = slots[i].state is .Decode && slots[i].out.len() < slots[i].want
             pace.last_chunk = now
             pace.due_at[i] = now + duty
         }
-        if step_skipped(skip_on, idle, chunked) {
+        // The skip decision reads the lanes as they are after the chunk, as batch_step_duty does: a
+        // chunk that finished a prompt turned its lane into a decoding one, and a short tail carries
+        // no chunk at all.
+        let idle_after = !any_decoding(slots.view_of())
+        let tail_pending = short_tail_pending(slots.view_of())
+        let skip = step_skipped(skip_on, idle_after, chunked, tail_pending)
+        if skip {
             skipped = skipped + 1u64
+            // A skip is unsafe when it drops a write the chunk left behind: the chunk lane decodes
+            // next (its first token and KV position are written only by the step), or a short tail
+            // is pending (its positions are written only by the step).
+            if chunk_decodes || tail_pending {
+                bad_skips = bad_skips + 1u64
+            }
         } else {
             steps = steps + 1u64
             // The step writes one position a lane: a prefilling lane advances one prompt position,
@@ -113,7 +150,7 @@ priv fn simulate(plen: u64, want: u64, decode_want: u64, skip_on: bool, head_las
         }
         guard = guard + 1u64
     }
-    (chunks, heads, steps, skipped, widths, all_done(slots.view_of()))
+    (chunks, heads, steps, skipped, widths, all_done(slots.view_of()), bad_skips)
 }
 
 test "env_on parses the flag values, unset and off both mean off" {
@@ -137,11 +174,20 @@ test "chunk_width splits a prompt the way the chunk paths take it" {
     assert chunk_width(8u64) == PREFILL_K
 }
 
-test "step_skipped only skips a chunk-bearing iteration with no lane decoding" {
-    assert step_skipped(true, true, true)
-    assert !step_skipped(true, false, true)
-    assert !step_skipped(true, true, false)
-    assert !step_skipped(false, true, true)
+test "step_skipped skips only a chunk-bearing idle iteration with no short tail pending" {
+    // A plain idle chunk iteration: skip.
+    assert step_skipped(true, true, true, false)
+    // Post-chunk a lane is decoding (the chunk flipped a prompt lane to Decode): that step writes
+    // the lane's first decode token and its KV position, so no skip.
+    assert !step_skipped(true, false, true, false)
+    // A short tail (< PREFILL_K) is pending: its positions are written only by the step, so no skip.
+    assert !step_skipped(true, true, true, true)
+    // No chunk spent: no skip, with or without a tail pending.
+    assert !step_skipped(true, true, false, false)
+    assert !step_skipped(true, true, false, true)
+    // Flag off: never skip.
+    assert !step_skipped(false, true, true, false)
+    assert !step_skipped(false, true, true, true)
 }
 
 test "head_runs runs the head on every chunk unless HEAD_LAST and not the final one" {
@@ -151,27 +197,30 @@ test "head_runs runs the head on every chunk unless HEAD_LAST and not the final 
     assert !head_runs(true, false)
 }
 
-test "a 16k prompt is eight 2048-wide chunks, each skipping the idle step, head only on the last" {
-    let (chunks, heads, steps, skipped, widths, done) = simulate(16384u64, 1u64, 0u64, true, true)
+test "a 16k prompt is eight 2048-wide chunks, idle steps skipped except the Prefill-to-Decode one" {
+    let (chunks, heads, steps, skipped, widths, done, bad_skips) = simulate(16384u64, 1u64, 0u64, 0u64, true, true)
     assert done
     assert chunks == 8u64
     for j in 0..widths.len() {
         assert widths[j] == CHUNK_WIDE
     }
     // BLOOD_SKIP_IDLE_STEP: no lane is decoding while only the prompt is being read, so the
-    // interleaved four-lane step is skipped on every one of the eight chunk iterations.
-    assert skipped == 8u64
-    // The one step that runs is the decode step that emits the token after the prompt is read.
+    // interleaved four-lane step is skipped on the first seven chunk iterations. The eighth chunk
+    // finishes the prompt and flips its lane to Decode, so that iteration keeps its step: it is the
+    // step that emits the token.
+    assert skipped == 7u64
     assert steps == 1u64
+    assert bad_skips == 0u64
     // BLOOD_HEAD_LAST: only the chunk that finishes the prompt runs the LM head.
     assert heads == 1u64
 }
 
 test "with the skip flag off the step runs on every chunk iteration and the head on every chunk" {
-    let (chunks, heads, steps, skipped, widths, done) = simulate(16384u64, 1u64, 0u64, false, false)
+    let (chunks, heads, steps, skipped, widths, done, bad_skips) = simulate(16384u64, 1u64, 0u64, 0u64, false, false)
     assert done
     assert chunks == 8u64
     assert skipped == 0u64
+    assert bad_skips == 0u64
     // Eight chunk iterations each ran their step too (the step also walks one prompt position a
     // lane, so the last chunk is 2041 wide), and the eighth step emits the token.
     assert steps == 8u64
@@ -182,45 +231,112 @@ test "with the skip flag off the step runs on every chunk iteration and the head
 test "a decoding co-lane holds the step: nothing is skipped while anyone waits on a token" {
     // The co-lane wants 5000 tokens, far more than the prefill takes, so it is decoding for the
     // whole run and the idle rule never fires: every iteration keeps its step.
-    let (chunks, heads, steps, skipped, widths, done) = simulate(16384u64, 1u64, 5000u64, true, true)
+    let (chunks, heads, steps, skipped, widths, done, bad_skips) = simulate(16384u64, 1u64, 5000u64, 0u64, true, true)
     assert done
     assert chunks == 8u64
     assert skipped == 0u64
+    assert bad_skips == 0u64
     assert heads == 1u64
     assert steps > 8u64
 }
 
 test "once the co-lane has its tokens and only the prompt remains, the idle rule takes over" {
     // The co-lane wants 5 and is done after four steps, so from then on no lane is decoding: the
-    // remaining chunk iterations skip their step. Iterations 1-4 (while it waits) never skip.
-    let (chunks, heads, steps, skipped, widths, done) = simulate(16384u64, 1u64, 5u64, true, true)
+    // chunk iterations skip their step -- except the last chunk, which finishes the prompt and
+    // flips its lane to Decode, so its step runs and emits the token. Iterations 1-4 (while it
+    // waits) never skip.
+    let (chunks, heads, steps, skipped, widths, done, bad_skips) = simulate(16384u64, 1u64, 5u64, 0u64, true, true)
     assert done
     assert chunks == 8u64
-    assert skipped == 7u64
+    assert skipped == 6u64
     assert steps == 5u64
+    assert bad_skips == 0u64
     assert heads == 1u64
 }
 
 test "a tail shorter than PREFILL_K carries no chunk: the step finishes it, so no chunk head runs" {
-    let (chunks, heads, steps, skipped, widths, done) = simulate(2050u64, 1u64, 0u64, true, true)
+    let (chunks, heads, steps, skipped, widths, done, bad_skips) = simulate(2050u64, 1u64, 0u64, 0u64, true, true)
     assert done
     assert chunks == 1u64
     assert widths[0u64] == CHUNK_WIDE
     // The one chunk did not finish the prompt, so under BLOOD_HEAD_LAST it runs no head; the tail's
     // logits come from the step's own head when the step finishes the prompt.
     assert heads == 0u64
-    assert skipped == 1u64
+    // The chunk leaves a 2-position tail pending (< PREFILL_K), so even that chunk iteration runs
+    // its step; the tail and the token come from steps too.
+    assert skipped == 0u64
     assert steps == 3u64
+    assert bad_skips == 0u64
 }
 
 test "a 63-token prompt chunks eight at a time and finishes its 7-token tail in steps" {
-    let (chunks, heads, steps, skipped, widths, done) = simulate(63u64, 1u64, 0u64, true, true)
+    let (chunks, heads, steps, skipped, widths, done, bad_skips) = simulate(63u64, 1u64, 0u64, 0u64, true, true)
     assert done
     assert chunks == 7u64
     for j in 0..widths.len() {
         assert widths[j] == PREFILL_K
     }
-    assert skipped == 7u64
     assert heads == 0u64
+    // The seventh chunk leaves a 7-position tail pending, so that iteration runs its step as well;
+    // the tail and the token come from steps.
+    assert skipped == 6u64
     assert steps == 8u64
+    assert bad_skips == 0u64
+}
+
+test "no skip on the iteration whose chunk finishes the prompt: the Prefill-to-Decode flip keeps its step" {
+    // One 2048-wide chunk is the whole prompt: the chunk flips lane 0 to Decode, and the step that
+    // follows is what writes the first decode token and its KV position, so it must run.
+    let (chunks, heads, steps, skipped, widths, done, bad_skips) = simulate(2048u64, 1u64, 0u64, 0u64, true, true)
+    assert done
+    assert chunks == 1u64
+    assert widths[0u64] == CHUNK_WIDE
+    assert skipped == 0u64
+    assert steps == 1u64
+    assert bad_skips == 0u64
+    assert heads == 1u64
+    // The same for a chunk-64 prompt: its single 64-position chunk finishes it.
+    let (chunks, heads, steps, skipped, widths, done, bad_skips) = simulate(64u64, 1u64, 0u64, 0u64, true, true)
+    assert done
+    assert chunks == 1u64
+    assert widths[0u64] == CHUNK64
+    assert skipped == 0u64
+    assert steps == 1u64
+    assert bad_skips == 0u64
+    assert heads == 1u64
+}
+
+test "no skip while another lane's short tail is pending: the tail is written only by the step" {
+    // Lane 1 holds a 5-token prompt (< PREFILL_K): it never carries a chunk, so its positions are
+    // written only by the interleaved step. While that tail is pending no iteration skips, even
+    // though lane 0's chunk keeps the iteration chunked and idle.
+    let (chunks, heads, steps, skipped, widths, done, bad_skips) = simulate(16384u64, 1u64, 0u64, 5u64, true, true)
+    assert done
+    assert chunks == 8u64
+    // Iterations 1-5 run their steps (each walks the tail a position); only the two chunk
+    // iterations after the tail is read and before the final chunk skip, and the final chunk's own
+    // step runs because it flips lane 0 to Decode.
+    assert skipped == 2u64
+    assert steps == 6u64
+    assert bad_skips == 0u64
+    assert heads == 1u64
+    // A short prompt beside a 2050 one: the chunk leaves both a 2-position tail and the 5-token
+    // prompt pending, so nothing skips until the steps have walked them.
+    let (chunks, heads, steps, skipped, widths, done, bad_skips) = simulate(2050u64, 1u64, 0u64, 5u64, true, true)
+    assert done
+    assert chunks == 1u64
+    assert skipped == 0u64
+    assert steps == 5u64
+    assert bad_skips == 0u64
+    assert heads == 0u64
+}
+
+test "flag off with a short tail pending: every iteration still runs its step" {
+    let (chunks, heads, steps, skipped, widths, done, bad_skips) = simulate(2050u64, 1u64, 0u64, 5u64, false, false)
+    assert done
+    assert chunks == 1u64
+    assert skipped == 0u64
+    assert bad_skips == 0u64
+    assert steps == 5u64
+    assert heads == 1u64
 }

@@ -213,7 +213,7 @@ pub struct StepOut {
     pub slots: Vec<Slot>
     pub chunked: bool
     /// True when BLOOD_SKIP_IDLE_STEP=on skipped this iteration's interleaved four-lane step (no lane
-    /// was decoding and the iteration spent a chunk).
+    /// was decoding after the chunk ran, the iteration spent a chunk, and no short tail was pending).
     pub step_skipped: bool
     /// The schedule this iteration ran under, carried out so a caller can hand it back. A server that keeps
     /// no `Pace` is a server that forgets which lane it served last and how many steps are left in the duty
@@ -227,6 +227,18 @@ pub struct StepOut {
 priv fn any_decoding(slots: [Slot]) -> bool {
     for i in 0..slots.len() {
         if slots[i].state is .Decode && slots[i].out.len() < slots[i].want {
+            return true
+        }
+    }
+    false
+}
+
+/// True when any lane is still reading its prompt with fewer than PREFILL_K positions left. A tail
+/// that short never carries a chunk (the pick gate only admits `rem >= PREFILL_K`), so its remaining
+/// positions are written only by the interleaved step.
+priv fn short_tail_pending(slots: [Slot]) -> bool {
+    for i in 0..slots.len() {
+        if slots[i].state is .Prefill && slot_remaining(slots[i]) < PREFILL_K {
             return true
         }
     }
@@ -453,8 +465,8 @@ pub fn batch_step(
 ///
 /// Three candidate knobs ride this iteration, all default off (glimmer_timing.blood): BLOOD_PREFILL_TIMING
 /// fills the pace's per-lane phase accumulators, BLOOD_SKIP_IDLE_STEP skips the interleaved step when no
-/// lane is decoding and a chunk was spent, and BLOOD_HEAD_LAST runs the LM head only on the chunk that
-/// finishes a prompt.
+/// lane is decoding after the chunk ran, a chunk was spent and no short tail is pending, and
+/// BLOOD_HEAD_LAST runs the LM head only on the chunk that finishes a prompt.
 pub fn batch_step_duty(
     dev: Dev,
     p: pack.Pack,
@@ -506,8 +518,8 @@ pub fn batch_step_duty(
     pace.step = now
 
     // Whether any lane is waiting on a token, read before the chunk runs: the chunk may finish a
-    // prompt and turn its lane into a decoding one, and the skip decision below must see the lanes
-    // as they were when the iteration began.
+    // prompt and turn its lane into a decoding one, and the duty gate below must see the lanes as
+    // they were when the iteration began. The skip decision reads them again after the chunk.
     let idle = !any_decoding(slots.view_of())
 
     // Which lane would carry the chunk, by the choice this schedule was asked for.
@@ -742,12 +754,19 @@ pub fn batch_step_duty(
     // a chunk, which is why the duty cycle costs a decoding lane the price of a step and not its token: a
     // chunk in the same iteration delays the token by the chunk and never skips it.
     //
-    // BLOOD_SKIP_IDLE_STEP=on skips it when no lane was decoding when the iteration began and the chunk was
-    // spent: the only writes the step would make then are one prompt position the next chunk covers anyway
-    // (positions stay consecutive -- the step writes after the chunk within an iteration) and park replays,
-    // which are idempotent. A short tail that carries no chunk still gets its step, because its positions
-    // are written only by the step.
-    let skip = step_skipped(skip_on, idle, chunked)
+    // BLOOD_SKIP_IDLE_STEP=on skips it only when the chunk lane will not decode next and no short tail
+    // is pending, and both are read after the chunk ran, not before: a chunk that finishes a prompt
+    // flips its lane to Decode, and the step is what writes that lane's first decode token and its KV
+    // position, so skipping there leaves the lane unwritten and the server waiting on a token that was
+    // never produced. A lane with fewer than PREFILL_K prompt positions left never carries a chunk, so
+    // its positions are written only by the step: skipping while such a tail is pending starves that
+    // lane for as long as any other lane keeps the iteration chunked. Otherwise the only writes the
+    // step would make are one prompt position the next chunk covers anyway (positions stay
+    // consecutive -- the step writes after the chunk within an iteration) and park replays, which are
+    // idempotent.
+    let idle_after = !any_decoding(slots.view_of())
+    let tail_pending = short_tail_pending(slots.view_of())
+    let skip = step_skipped(skip_on, idle_after, chunked, tail_pending)
     if skip {
         for i in 0..4u64 {
             if slots[i].state is .Prefill || slots[i].state is .Decode {

@@ -98,7 +98,8 @@ pub fn prefill_timing_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_PREFILL_TIMING"))
 }
 
-/// BLOOD_SKIP_IDLE_STEP=on: skip the interleaved four-lane step when no lane is decoding (default off).
+/// BLOOD_SKIP_IDLE_STEP=on: skip the interleaved four-lane step when no lane is decoding after the
+/// chunk ran, the iteration spent a chunk, and no short prompt tail is pending (default off).
 pub fn skip_idle_step_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_SKIP_IDLE_STEP"))
 }
@@ -124,11 +125,14 @@ pub fn chunk_width(left: u64) -> u64 {
 }
 
 /// Whether this iteration's interleaved step is skipped under BLOOD_SKIP_IDLE_STEP: only when the
-/// flag is on, no lane was decoding when the iteration began, and the iteration actually spent a
-/// chunk -- a short prompt tail (< PREFILL_K left) never carries a chunk, and its positions are
-/// written by the step, so the step must run there.
-pub fn step_skipped(skip_on: bool, idle: bool, chunked: bool) -> bool {
-    skip_on && idle && chunked
+/// flag is on, the iteration actually spent a chunk, no lane was decoding *after the chunk ran*
+/// (`idle_after` is sampled post-chunk, so a chunk that finished a prompt and turned its lane into
+/// a decoding one never skips -- that step is the one that writes the lane's first decode token and
+/// its KV position), and no prompt tail shorter than PREFILL_K is pending (`tail_pending`: a short
+/// tail never carries a chunk, and its positions are written only by the step, so the step must
+/// run there while one is outstanding).
+pub fn step_skipped(skip_on: bool, idle_after: bool, chunked: bool, tail_pending: bool) -> bool {
+    skip_on && idle_after && chunked && !tail_pending
 }
 
 /// Whether the LM head runs on this chunk under BLOOD_HEAD_LAST: always by default; with the flag,
