@@ -16,11 +16,22 @@
 /// The two candidate fixes keep their decisions in pure helpers here (`chunk_width`,
 /// `step_skipped`, `head_runs`) so the CPU gate `zz_s24_prefill_timing` can assert the schedule they
 /// imply with no card and no pack.
+///
+/// s29 adds the HOST side of the same path, behind `BLOOD_HOST_TIMING=1` (default off): every
+/// `phase_begin`/`phase_end` bracket also stamps a plain clock mark and closes the region's host
+/// wall into the `ht_*` fields of the same `PhaseTime` -- no sync is issued for it, so the
+/// instrumented run measures host time without changing the GPU schedule. `forward_prefill64`
+/// prints one `host_chunk_line` per chunk; the server prints `host_total_line` per lane at
+/// retirement. The shim's launch ns (`cuda.Gpu.launch_ns`, BI_LAUNCH_TIME=1) is read only under
+/// the flag. `embd_batch_on` is the pre-coded fix for the largest host stage (the token-row
+/// dequant), default off.
 namespace glimmer
 
 /// Which phase a timed region belongs to. `Other` is anything timed whole rather than per launch
-/// (the eight-position tail chunk, a speculative verify).
-pub enum PhaseKind { Gemm, Attn, Kv, Elem, Head, Step, Alloc, Other }
+/// (the eight-position tail chunk, a speculative verify). `Embd` is the token-row dequant and upload
+/// at the head of a chunk; `Rope` is the rotation-table build and upload (s29: host-side stages the
+/// prefill wall was suspected of hiding).
+pub enum PhaseKind { Gemm, Attn, Kv, Elem, Head, Step, Alloc, Other, Embd, Rope }
 
 /// One lane's accumulated phase times in nanoseconds, with a launch count beside each. Not `Copy`:
 /// it travels through `mut` parameters so the callee's updates land in the caller's cell.
@@ -66,6 +77,34 @@ pub struct PhaseTime {
     pub chunk_launch_n: u64,
     pub chunk_launch_min: u64,
     pub chunk_launch_max: u64,
+    /// ---- host-side timing (s29), behind BLOOD_HOST_TIMING=1; all zero when off ----
+    /// The flag itself. When off, every host stage below costs one bool check and nothing is read.
+    pub ht_on: bool,
+    /// The in-flight host mark: `phase_begin` stamps it when `ht_on`, `phase_end` closes it.
+    pub ht_mark: u64,
+    /// Token-row dequant (row_nvfp4 loop) + the resid upload: host wall, no syncs added.
+    pub ht_embd_ns: u64,
+    /// The rotation-table build (host trig) around the rope uploads.
+    pub ht_rope_ns: u64,
+    /// Of `ht_rope_ns`, the part spent inside the two upload calls (the wide path's are
+    /// synchronous, so they drain the stream).
+    pub ht_rope_up_ns: u64,
+    /// Host enqueue time of the gemm-region launches (a bracket spans several launches).
+    pub ht_gemm_ns: u64,
+    pub ht_attn_ns: u64,
+    pub ht_kv_ns: u64,
+    pub ht_elem_ns: u64,
+    /// The head incl. its logits D2H download (synchronous: drains the stream).
+    pub ht_head_ns: u64,
+    pub ht_step_ns: u64,
+    pub ht_alloc_ns: u64,
+    pub ht_other_ns: u64,
+    /// Host ns inside cuLaunchKernel, from the shim's counter (BI_LAUNCH_TIME=1; the counter
+    /// resets on read, so only the host-timing path reads it).
+    pub ht_launch_ns: u64,
+    /// Whole chunk-branch host wall in `batch_step_duty` (tokens build, chunk, logits row copy).
+    pub ht_chunk_ns: u64,
+    pub ht_chunks: u64,
 }
 
 /// A timing that is off: every region through it is two bool checks.
@@ -78,6 +117,11 @@ pub fn phase_time_off() -> PhaseTime {
         alloc_ns: 0u64, alloc_n: 0u64, other_ns: 0u64, other_n: 0u64,
         sync_ns: 0u64, sync_n: 0u64, skipped_steps: 0u64,
         launch_n: 0u64, chunk_launch_n: 0u64, chunk_launch_min: 0u64, chunk_launch_max: 0u64,
+        ht_on: false, ht_mark: 0u64,
+        ht_embd_ns: 0u64, ht_rope_ns: 0u64, ht_rope_up_ns: 0u64,
+        ht_gemm_ns: 0u64, ht_attn_ns: 0u64, ht_kv_ns: 0u64, ht_elem_ns: 0u64,
+        ht_head_ns: 0u64, ht_step_ns: 0u64, ht_alloc_ns: 0u64, ht_other_ns: 0u64,
+        ht_launch_ns: 0u64, ht_chunk_ns: 0u64, ht_chunks: 0u64,
     }
 }
 
@@ -115,6 +159,25 @@ pub fn skip_idle_step_on() -> bool needs { std.sys.Env } {
 /// BLOOD_HEAD_LAST=on: run the LM head only on the chunk that finishes a prompt (default off).
 pub fn head_last_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_HEAD_LAST"))
+}
+
+/// BLOOD_HOST_TIMING=on (s29): time the HOST side of the per-chunk path -- the token-row dequant,
+/// the rope build/uploads, each launch region's enqueue time, the alloc, the head drain and the
+/// step -- with clock reads only (no syncs added), print one line per chunk and one total per lane.
+/// Default off: `ht_on` stays false and every stage is one bool check, so the stock path is
+/// untouched. The shim's launch-ns counter is read only under this flag (it needs BI_LAUNCH_TIME=1
+/// in the environment to be non-zero; the read resets it).
+pub fn host_timing_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_HOST_TIMING"))
+}
+
+/// BLOOD_EMBD_BATCH=on (s29): the chunk's token rows are dequantised through `rows_nvfp4`, which
+/// reads each 128-row scale tile once per block and pulls the row's scales straight out of the
+/// tile instead of re-reading and re-untiling the whole tile per row. Bit-identical to the stock
+/// `row_nvfp4` loop (the gate asserts the extraction equals `pack.untile` and the logits match
+/// worst == 0.0); default off leaves the stock loop byte-identical.
+pub fn embd_batch_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_EMBD_BATCH"))
 }
 
 /// BLOOD_PREFILL_FUSE=on: the chunk-64/wide prefill path runs the fused epilogue kernels
@@ -174,9 +237,14 @@ pub fn head_runs(head_last: bool, final_chunk: bool) -> bool {
 }
 
 /// Opens a timed region: syncs the stream (counted in `sync_ns`) so the region's nanoseconds are
-/// GPU wall time, and returns the clock mark -- 0 when the timing is off.
+/// GPU wall time, and returns the clock mark -- 0 when the timing is off. Under host timing
+/// (s29) alone it also stamps `ht_mark` (a plain clock read, no sync), so `phase_end` can close
+/// the region's HOST wall time into the matching `ht_*` field.
 pub fn phase_begin(mut t: PhaseTime) -> u64
     needs { cuda.Gpu, std.sys.Clock } fails { cuda.Error } {
+    if t.ht_on {
+        t.ht_mark = std.sys.Clock.now()
+    }
     if !t.on {
         return 0u64
     }
@@ -188,9 +256,27 @@ pub fn phase_begin(mut t: PhaseTime) -> u64
     s1
 }
 
-/// Closes the region `mark` opened: syncs (counted), then adds the nanoseconds to `kind`.
+/// Closes the region `mark` opened: under host timing, adds the host wall nanoseconds to `kind`'s
+/// `ht_*` field (no sync involved); then, as before, syncs (counted) and adds the GPU wall
+/// nanoseconds to `kind`'s phase bucket when the timing is on. `.Embd` and `.Rope` count into
+/// `elem` on the GPU-timing path, exactly where the rope region was counted before s29.
 pub fn phase_end(mut t: PhaseTime, kind: PhaseKind, mark: u64)
     needs { cuda.Gpu, std.sys.Clock } fails { cuda.Error } {
+    if t.ht_on {
+        let d = std.sys.Clock.now() - t.ht_mark
+        match kind {
+            .Gemm => { t.ht_gemm_ns = t.ht_gemm_ns + d }
+            .Attn => { t.ht_attn_ns = t.ht_attn_ns + d }
+            .Kv => { t.ht_kv_ns = t.ht_kv_ns + d }
+            .Elem => { t.ht_elem_ns = t.ht_elem_ns + d }
+            .Head => { t.ht_head_ns = t.ht_head_ns + d }
+            .Step => { t.ht_step_ns = t.ht_step_ns + d }
+            .Alloc => { t.ht_alloc_ns = t.ht_alloc_ns + d }
+            .Other => { t.ht_other_ns = t.ht_other_ns + d }
+            .Embd => { t.ht_embd_ns = t.ht_embd_ns + d }
+            .Rope => { t.ht_rope_ns = t.ht_rope_ns + d }
+        }
+    }
     if !t.on || mark == 0u64 {
         return
     }
@@ -209,7 +295,40 @@ pub fn phase_end(mut t: PhaseTime, kind: PhaseKind, mark: u64)
         .Step => { t.step_ns = t.step_ns + d; t.step_n = t.step_n + 1u64 }
         .Alloc => { t.alloc_ns = t.alloc_ns + d; t.alloc_n = t.alloc_n + 1u64 }
         .Other => { t.other_ns = t.other_ns + d; t.other_n = t.other_n + 1u64 }
+        .Embd => { t.elem_ns = t.elem_ns + d; t.elem_n = t.elem_n + 1u64 }
+        .Rope => { t.elem_ns = t.elem_ns + d; t.elem_n = t.elem_n + 1u64 }
     }
+}
+
+/// The per-stage host nanoseconds of `t` as one sum: what the per-chunk and total lines report as
+/// their parts. Pure, so the s29 CPU gate can assert the sum rule on hand-built cells.
+pub fn ht_stage_sum(t: PhaseTime) -> u64 {
+    t.ht_embd_ns + t.ht_rope_ns + t.ht_gemm_ns + t.ht_attn_ns + t.ht_kv_ns + t.ht_elem_ns
+        + t.ht_head_ns + t.ht_step_ns + t.ht_alloc_ns + t.ht_other_ns
+}
+
+/// `after` minus `before`, per host-timing field (saturating): the deltas one chunk added to a
+/// lane's cell, which is what the per-chunk line prints. Pure, so the s29 CPU gate can assert it.
+priv fn ht_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+pub fn ht_diff(mut after: PhaseTime, before: PhaseTime) -> PhaseTime {
+    after.ht_embd_ns = ht_sub(after.ht_embd_ns, before.ht_embd_ns)
+    after.ht_rope_ns = ht_sub(after.ht_rope_ns, before.ht_rope_ns)
+    after.ht_rope_up_ns = ht_sub(after.ht_rope_up_ns, before.ht_rope_up_ns)
+    after.ht_gemm_ns = ht_sub(after.ht_gemm_ns, before.ht_gemm_ns)
+    after.ht_attn_ns = ht_sub(after.ht_attn_ns, before.ht_attn_ns)
+    after.ht_kv_ns = ht_sub(after.ht_kv_ns, before.ht_kv_ns)
+    after.ht_elem_ns = ht_sub(after.ht_elem_ns, before.ht_elem_ns)
+    after.ht_head_ns = ht_sub(after.ht_head_ns, before.ht_head_ns)
+    after.ht_step_ns = ht_sub(after.ht_step_ns, before.ht_step_ns)
+    after.ht_alloc_ns = ht_sub(after.ht_alloc_ns, before.ht_alloc_ns)
+    after.ht_other_ns = ht_sub(after.ht_other_ns, before.ht_other_ns)
+    after.ht_launch_ns = ht_sub(after.ht_launch_ns, before.ht_launch_ns)
+    after.ht_chunk_ns = ht_sub(after.ht_chunk_ns, before.ht_chunk_ns)
+    after.ht_chunks = ht_sub(after.ht_chunks, before.ht_chunks)
+    after
 }
 
 /// One BLOOD_LAUNCH_COUNT summary line for a retiring lane: the lane's chunk count, its
@@ -224,4 +343,24 @@ pub fn launch_count_line(lane: u64, t: PhaseTime, total: u64) -> str {
 /// head counts, the step share and the skipped-step count. Raw ns, the log's usual unit.
 pub fn phase_time_line(lane: u64, t: PhaseTime) -> str {
     "  lane ${lane} prefill-timing: chunks=${t.chunks} heads=${t.heads} steps=${t.step_n} skipped=${t.skipped_steps} | gemm=${t.gemm_ns}ns/${t.gemm_n} attn=${t.attn_ns}ns/${t.attn_n} kv=${t.kv_ns}ns/${t.kv_n} elem=${t.elem_ns}ns/${t.elem_n} head=${t.head_ns}ns/${t.head_n} step=${t.step_ns}ns other=${t.other_ns}ns/${t.other_n} sync=${t.sync_ns}ns/${t.sync_n} alloc=${t.alloc_ns}ns/${t.alloc_n}\n"
+}
+
+/// Milliseconds from nanoseconds, for the host lines (the s29 lines report ms, the unit the
+/// prefill wall is discussed in).
+priv fn ht_ms(ns: u64) -> f32 {
+    ns.to_f32() / 1.0e6f32
+}
+
+/// s29: one line per chunk, printed by `forward_prefill64` under BLOOD_HOST_TIMING=1. `d` is the
+/// per-chunk delta of the lane's cell (`ht_diff`), `chunk_ns` the whole-chunk host wall,
+/// `launch_ns` the shim's cuLaunchKernel ns over the same span (BI_LAUNCH_TIME=1; 0 without it).
+/// Stage times are HOST wall (enqueue + the drains the sync copies cause), not GPU time.
+pub fn host_chunk_line(lane: u64, chunks: u64, width: u64, d: PhaseTime, chunk_ns: u64, launch_ns: u64) -> str {
+    "  host chunk lane=${lane} #${chunks} w=${width}: embd=${ht_ms(d.ht_embd_ns)}ms rope=${ht_ms(d.ht_rope_ns)}ms(upe=${ht_ms(d.ht_rope_up_ns)}ms) gemm=${ht_ms(d.ht_gemm_ns)}ms attn=${ht_ms(d.ht_attn_ns)}ms kv=${ht_ms(d.ht_kv_ns)}ms elem=${ht_ms(d.ht_elem_ns)}ms head=${ht_ms(d.ht_head_ns)}ms alloc=${ht_ms(d.ht_alloc_ns)}ms other=${ht_ms(d.ht_other_ns)}ms stages=${ht_ms(ht_stage_sum(d))}ms launch=${ht_ms(launch_ns)}ms chunk_host=${ht_ms(chunk_ns)}ms\n"
+}
+
+/// s29: one total line per retiring lane, printed by the server under BLOOD_HOST_TIMING=1 next
+/// to `phase_time_line`. Same stages, accumulated over every chunk and step the lane ran.
+pub fn host_total_line(lane: u64, t: PhaseTime) -> str {
+    "  lane ${lane} host-timing: chunks=${t.ht_chunks} | embd=${ht_ms(t.ht_embd_ns)}ms rope=${ht_ms(t.ht_rope_ns)}ms(upe=${ht_ms(t.ht_rope_up_ns)}ms) gemm=${ht_ms(t.ht_gemm_ns)}ms attn=${ht_ms(t.ht_attn_ns)}ms kv=${ht_ms(t.ht_kv_ns)}ms elem=${ht_ms(t.ht_elem_ns)}ms head=${ht_ms(t.ht_head_ns)}ms step=${ht_ms(t.ht_step_ns)}ms alloc=${ht_ms(t.ht_alloc_ns)}ms other=${ht_ms(t.ht_other_ns)}ms stages=${ht_ms(ht_stage_sum(t))}ms launch=${ht_ms(t.ht_launch_ns)}ms chunk_host=${ht_ms(t.ht_chunk_ns)}ms\n"
 }
