@@ -684,10 +684,10 @@ priv fn kv_page_taken(pt: KvPageTable, b: u64) -> bool {
 }
 
 /// Grows lane `lane`'s paged `layer` device buffer to at least `target` blocks of PHYSICAL capacity
-/// (geometric doubling from the current capacity, capped at the logical block count), copying the
-/// old blocks across device-to-device. The billed blocks are untouched -- this is headroom, not
-/// billing. `res_copy` counts f32 words; `bi_alloc` is cudaMallocAsync, so the released pair is
-/// reusable without a device sync.
+/// (capped at the logical block count), copying the old blocks across device-to-device. The billed
+/// blocks are untouched -- this is headroom, not billing; the geometric doubling policy lives in
+/// `kv_page_grow`, which calls this. `res_copy` counts f32 words; `bi_alloc` is cudaMallocAsync, so
+/// the released pair is reusable without a device sync.
 priv fn kv_page_grow_phys(
     mut c: KvCache,
     lane: u64,
