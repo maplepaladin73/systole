@@ -58,7 +58,7 @@ pub struct PrefixPool {
 }
 
 /// The empty pool, its caches already allocated so no request path ever allocates.
-pub fn prefix_pool_new(i16_window: bool = false, paged: bool = false) -> PrefixPool
+pub fn prefix_pool_new(i16_window: bool = false, paged: bool = false, fp8_paged: bool = false) -> PrefixPool
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     PrefixPool {
         len: 0u64,
@@ -68,8 +68,8 @@ pub fn prefix_pool_new(i16_window: bool = false, paged: bool = false) -> PrefixP
         // env) decides; default false keeps the pool byte-identical to main.
         // vibe/kv-paging (BLOOD_KV_PAGED): the pool's own caches are paged too when asked, so an
         // entry costs only the blocks its captured length reaches.
-        cache0: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, 0u64, N_LAYER, i16_window, paged)?,
-        cache1: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, CORE_START, CORE_END, i16_window, paged)?,
+        cache0: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, 0u64, N_LAYER, i16_window, paged, fp8_paged)?,
+        cache1: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, CORE_START, CORE_END, i16_window, paged, fp8_paged)?,
     }
 }
 
@@ -183,9 +183,10 @@ priv fn prefix_copy(mut dst: KvCache, mut src: KvCache, dl: u64, sl: u64, n: u64
             let sa = src.lanes[sl].layers[l]
             let take = if n < da.ctx { n } else { da.ctx }
             if take > 0u64 {
-                // Both sides come from the same constructor, so both are fp4 or both int8; a
+                // Both sides come from the same constructor, so both are the same format; a
                 // mismatched copy would be a silent layout error, so it is refused instead.
-                if da.fp4 != sa.fp4 {
+                // (vibe/kv-fp8: fmt 3 cells are the int8 size, so the copy below is unchanged.)
+                if kv_fmt(da) != kv_fmt(sa) {
                     fail KvError.BadShape
                 }
                 // res_copy counts f32 words: an int8 position is 512 B cells + 16 B scales (128 + 4
@@ -251,9 +252,9 @@ pub struct PrefixPoolSet {
 /// PREFIX_CAP, computed without allocating anything (the same arithmetic `kv_bytes` reports for an
 /// allocated pool). This is the PREFIX_CAP-scaled per-entry cost the VRAM budget is counted in;
 /// the per-lane scratch is the same small constant for every one-lane cache and is not counted.
-pub fn prefix_set_entry_bytes(i16_window: bool) -> u64 {
-    kv_range_bytes_kind_i16(0u64, N_LAYER, PREFIX_CAP, KV_RING, true, i16_window)
-        + kv_range_bytes_kind_i16(CORE_START, CORE_END, PREFIX_CAP, KV_RING, true, i16_window)
+pub fn prefix_set_entry_bytes(i16_window: bool, fp8_paged: bool = false) -> u64 {
+    kv_range_bytes_kind_i16(0u64, N_LAYER, PREFIX_CAP, KV_RING, true, i16_window, fp8_paged)
+        + kv_range_bytes_kind_i16(CORE_START, CORE_END, PREFIX_CAP, KV_RING, true, i16_window, fp8_paged)
 }
 
 /// An entry with no caches: the unfunded slot's placeholder, refused by `prefix_copy`'s lane check
@@ -271,16 +272,16 @@ priv fn prefix_entry_empty() -> PrefixPool needs { cuda.Gpu } fails { cuda.Error
 /// The ring of `cap` entries with `budget` bytes of device memory: slots `0..funded` are allocated
 /// now (so no request path ever allocates), the rest stay empty and refuse capture. `cap` of 0 is
 /// refused as 1: a pool that holds nothing would silently never capture.
-pub fn prefix_set_new(cap: u64, budget: u64, i16_window: bool = false, paged: bool = false) -> PrefixPoolSet
+pub fn prefix_set_new(cap: u64, budget: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false) -> PrefixPoolSet
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let n = if cap == 0u64 { 1u64 } else { cap }
-    let eb = prefix_set_entry_bytes(i16_window)
+    let eb = prefix_set_entry_bytes(i16_window, fp8_paged)
     let funded_raw = if eb == 0u64 { n } else { budget / eb }
     let f = if funded_raw > n { n } else { funded_raw }
     let entries: Vec<PrefixSlot> = Vec.with_capacity(n)
     for k in 0..n {
         if k < f {
-            let pool = prefix_pool_new(i16_window, paged)?
+            let pool = prefix_pool_new(i16_window, paged, fp8_paged)?
             entries.push(PrefixSlot { pool: pool, alloc: true, stamp: 0u64 })
         } else {
             let pool = prefix_entry_empty()?
@@ -446,8 +447,8 @@ pub fn prefix_pool_env_n() -> u64 needs { std.sys.Env } {
 /// The pool's VRAM budget in bytes from BLOOD_PREFIX_VRAM_MIB (MiB). Unset, empty or not a number
 /// means the current single-entry budget: exactly one entry's `prefix_set_entry_bytes`, which is
 /// what main's pool holds, so the default funds one slot and the default ring is the single entry.
-pub fn prefix_pool_env_budget(i16_window: bool) -> u64 needs { std.sys.Env } {
-    let one = prefix_set_entry_bytes(i16_window)
+pub fn prefix_pool_env_budget(i16_window: bool, fp8_paged: bool = false) -> u64 needs { std.sys.Env } {
+    let one = prefix_set_entry_bytes(i16_window, fp8_paged)
     match std.sys.Env.var("BLOOD_PREFIX_VRAM_MIB") {
         .Some(text) => match prefix_env_parse(text) {
             .Some(mib) => mib * 1048576u64,

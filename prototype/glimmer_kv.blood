@@ -78,6 +78,12 @@ pub struct KvLayer {
     /// buffer holds whole KV_PAGE blocks and `cap` is the physical capacity. Windowed rings are
     /// never paged -- their 2048 ring already is the paging -- and default false everywhere.
     pub paged: bool
+    /// vibe/kv-fp8 (WORKPLAN-R2 B2, BLOOD_KV_FP8=1, default off): this layer's cells are E4M3
+    /// fp8 -- 512 B a position with the same 16 scale bytes as int8 (absmax/448 a 128-value
+    /// group), format code 3 -- instead of NVFP4/int8. Only a PAGED global layer can be fp8
+    /// (the constructors set `fp8 = fp8_paged && paged && !windowed`), so the default is
+    /// false everywhere and every reader is byte-identical to main with the flag off.
+    pub fp8: bool
 }
 
 /// vibe/kv-paging: one lane's host-side block table for one layer. `map` is the allocation bitmap
@@ -172,17 +178,17 @@ pub fn kv_layer_bytes_kind(cap: u64, fp4: bool) -> u64 {
 }
 
 /// vibe/attn-prec: bytes one layer of one lane takes in a format code -- 0 int8 (512 + 16),
-/// 1 NVFP4 (256 + 32), 2 int16 (1024 + 16) a position.
+/// 1 NVFP4 (256 + 32), 2 int16 (1024 + 16), 3 E4M3 fp8 (512 + 16, the int8 size) a position.
 pub fn kv_layer_bytes_fmt(cap: u64, fmt: u64) -> u64 {
     if fmt == 1u64 { cap * 256u64 + cap * 32u64 }
     else if fmt == 2u64 { cap * 1024u64 + cap * 16u64 }
     else { cap * 512u64 + cap * 16u64 }
 }
 
-/// The format code of a layer: 0 int8, 1 NVFP4, 2 int16. What the `kv_put_fmt`/`kv_attn_fmt`
-/// shim entries take in the `fp4` argument's place.
+/// The format code of a layer: 0 int8, 1 NVFP4, 2 int16, 3 E4M3 fp8 (vibe/kv-fp8). What the
+/// `kv_put_fmt`/`kv_attn_fmt` shim entries take in the `fp4` argument's place.
 pub fn kv_fmt(l: KvLayer) -> u64 {
-    if l.fp4 { 1u64 } else if l.i16 { 2u64 } else { 0u64 }
+    if l.fp8 { 3u64 } else if l.fp4 { 1u64 } else if l.i16 { 2u64 } else { 0u64 }
 }
 
 /// Bytes a lane of a cache holding only the layers `first..end` takes, computed without allocating
@@ -194,13 +200,16 @@ pub fn kv_range_bytes(first: u64, end: u64, cap_global: u64, cap_window: u64) ->
 
 /// `kv_range_bytes` for a cache whose global layers are NVFP4 (P2): 288 bytes a position a global
 /// layer, 528 a windowed one. Pure arithmetic, no allocation: the budget a serving cache prints.
-pub fn kv_range_bytes_kind(first: u64, end: u64, cap_global: u64, cap_window: u64, fp4_global: bool) -> u64 {
+pub fn kv_range_bytes_kind(first: u64, end: u64, cap_global: u64, cap_window: u64, fp4_global: bool, fp8_global: bool = false) -> u64 {
     let total: u64 = 0u64
     for l in 0..N_LAYER {
         if l >= first && l < end {
             let windowed = is_window(l)
             let cap = if windowed { cap_window } else { cap_global }
-            total = total + kv_layer_bytes_kind(cap, fp4_global && !windowed)
+            // vibe/kv-fp8: a global layer under BLOOD_KV_FP8 holds E4M3 fp8 (528 B a position);
+            // it wins over fp4 here exactly as it does at construction.
+            let fmt = if windowed { 0u64 } else if fp8_global { 3u64 } else if fp4_global { 1u64 } else { 0u64 }
+            total = total + kv_layer_bytes_fmt(cap, fmt)
         }
     }
     total
@@ -209,16 +218,17 @@ pub fn kv_range_bytes_kind(first: u64, end: u64, cap_global: u64, cap_window: u6
 /// vibe/attn-prec: `kv_range_bytes_kind` with int16 windowed rings (BLOOD_KV_I16 on): the budget a
 /// serving cache with i16 rings prints. Pure arithmetic, no allocation.
 pub fn kv_range_bytes_kind_i16(first: u64, end: u64, cap_global: u64, cap_window: u64,
-    fp4_global: bool, i16_window: bool,
+    fp4_global: bool, i16_window: bool, fp8_global: bool = false,
 ) -> u64 {
     let total: u64 = 0u64
     for l in 0..N_LAYER {
         if l >= first && l < end {
             let windowed = is_window(l)
             let cap = if windowed { cap_window } else { cap_global }
+            // vibe/kv-fp8: fp8 wins over fp4 on global layers, as at construction.
             let fmt = if windowed {
                 if i16_window { 2u64 } else { 0u64 }
-            } else if fp4_global { 1u64 } else { 0u64 }
+            } else if fp8_global { 3u64 } else if fp4_global { 1u64 } else { 0u64 }
             total = total + kv_layer_bytes_fmt(cap, fmt)
         }
     }
@@ -242,8 +252,9 @@ pub fn kv_new_ranged(
     end: u64,
     i16_window: bool = false,
     paged: bool = false,
+    fp8_paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_ranged_split(lanes, cap_global, cap_window, group, group, first, end, i16_window, paged)?
+    kv_new_ranged_split(lanes, cap_global, cap_window, group, group, first, end, i16_window, paged, fp8_paged)?
 }
 
 /// A ranged cache whose two layer kinds may use different group sizes. This is the additive form
@@ -259,9 +270,10 @@ pub fn kv_new_ranged_split(
     end: u64,
     i16_window: bool = false,
     paged: bool = false,
+    fp8_paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     kv_new_ranged_split_kind(lanes, cap_global, cap_window, group_global, group_window, first, end,
-        false, i16_window, paged)?
+        false, i16_window, paged, fp8_paged)?
 }
 
 /// As `kv_new_ranged_split`, with the global layers' cells in NVFP4 when `fp4_global` is true (P2):
@@ -280,6 +292,7 @@ pub fn kv_new_ranged_split_kind(
     fp4_global: bool,
     i16_window: bool = false,
     paged: bool = false,
+    fp8_paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     if group_global == 0u64 {
         fail KvError.BadGroup { group: group_global }
@@ -338,13 +351,19 @@ pub fn kv_new_ranged_split_kind(
                     i16: false,
                     present: false,
                     paged: false,
+                    fp8: false,
                 })
                 pages.push(kv_page_table(0u64))
             }
             if inside {
                 let cap = if windowed { cap_window } else { cap_global }
                 let groups = if windowed { g_window } else { g_global }
-                let fp4 = fp4_global && !windowed
+                // vibe/kv-fp8 (WORKPLAN-R2 B2, BLOOD_KV_FP8=1, default off): a PAGED global layer
+                // stores E4M3 fp8 cells (512 + 16 B a position, format code 3) instead of
+                // NVFP4/int8. fp8 without paging is off -- unpaged layers and windowed rings keep
+                // their format exactly -- so with the flag unset every layer is main's own.
+                let fp8 = fp8_paged && paged && !windowed
+                let fp4 = fp4_global && !windowed && !fp8
                 // vibe/attn-prec (BLOOD_KV_I16): windowed rings in int16 cells (1024 + 16 B a
                 // position) when asked; default false, and then the allocation and the layout
                 // are byte-identical to main.
@@ -368,6 +387,7 @@ pub fn kv_new_ranged_split_kind(
                     i16: i16,
                     present: true,
                     paged: do_page,
+                    fp8: fp8,
                 })
                 let pt = kv_page_table(cap)
                 if do_page {
@@ -394,9 +414,10 @@ pub fn kv_new_ranged_split_fp4(
     end: u64,
     i16_window: bool = false,
     paged: bool = false,
+    fp8_paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     kv_new_ranged_split_kind(lanes, cap_global, cap_window, group_global, group_window, first, end,
-        true, i16_window, paged)?
+        true, i16_window, paged, fp8_paged)?
 }
 
 /// A cache for `lanes` lanes with one group size per layer kind.
@@ -408,9 +429,10 @@ pub fn kv_new_split(
     group_window: u64,
     i16_window: bool = false,
     paged: bool = false,
+    fp8_paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     kv_new_ranged_split(lanes, cap_global, cap_window, group_global, group_window, 0u64, N_LAYER,
-        i16_window, paged)?
+        i16_window, paged, fp8_paged)?
 }
 
 /// The global group size that puts one wave of `kv_attn_partial` on this device:
@@ -456,10 +478,11 @@ pub fn kv_new_auto(
     cap_global: u64,
     cap_window: u64,
     paged: bool = false,
+    fp8_paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let group_global = kv_wave_group_global(cap_global)?
     let group_window = kv_wave_group_window(cap_window)?
-    kv_new_split(lanes, cap_global, cap_window, group_global, group_window, false, paged)?
+    kv_new_split(lanes, cap_global, cap_window, group_global, group_window, false, paged, fp8_paged)?
 }
 
 /// A cache for `lanes` lanes, every global layer at `cap_global` and every window layer at `cap_window`.
@@ -475,7 +498,7 @@ pub fn kv_new_auto(
 ///
 /// The second stream holds only the core's layers, because the core writes each of its layers once at the
 /// token's position and pass 0 and the coda need their own copy of those same sixteen layers.
-pub fn kv_new_four_lane(cap_global: u64, paged: bool = false) -> (KvCache, KvCache)
+pub fn kv_new_four_lane(cap_global: u64, paged: bool = false, fp8_paged: bool = false) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     // The wave-derived pair the auto paths already use, not a hardcoded one: the group sweep
     // (zz_s7i_groups.blood, PERFORMANCE.md 8.21) timed the same call over counts from 8 to 1024 and
@@ -483,16 +506,16 @@ pub fn kv_new_four_lane(cap_global: u64, paged: bool = false) -> (KvCache, KvCac
     // over a 32768 span against 206.5 at the 32 this pair used to pick -- and at 64 groups for a 2048
     // window, 26.1 us against 34.1. The hardcoded pair sat at 256 and 32, both off the optimum, and the
     // four-lane cache is the path the server runs.
-    let kv0 = kv_new_ranged_auto(4u64, cap_global, KV_RING, 0u64, N_LAYER, false, paged)?
-    let kv1 = kv_new_ranged_auto(4u64, cap_global, KV_RING, CORE_START, CORE_END, false, paged)?
+    let kv0 = kv_new_ranged_auto(4u64, cap_global, KV_RING, 0u64, N_LAYER, false, paged, fp8_paged)?
+    let kv1 = kv_new_ranged_auto(4u64, cap_global, KV_RING, CORE_START, CORE_END, false, paged, fp8_paged)?
     (kv0, kv1)
 }
 
 /// The four-lane serving pair with NVFP4 global layers (P2): `kv_new_four_lane`'s geometry and the
 /// same wave-derived group sizes, at 288 bytes a position for the 13 global layers instead of 528.
-pub fn kv_new_four_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false) -> (KvCache, KvCache)
+pub fn kv_new_four_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_lanes_fp4(4u64, cap_global, i16_window, paged)?
+    kv_new_lanes_fp4(4u64, cap_global, i16_window, paged, fp8_paged)?
 }
 
 /// The serving pair for `lanes` lanes with NVFP4 global layers (P2): `kv_new_four_lane_fp4`'s geometry
@@ -501,31 +524,31 @@ pub fn kv_new_four_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bo
 /// with 4. Bytes scale linearly in `lanes`: at 262144 a lane holds ~0.953 GiB in the full-width
 /// stream and ~0.293 GiB in the core-only one, so the pair is ~5.35 GB at 4 lanes and ~10.7 GB at 8
 /// (docs/serve8-design.md).
-pub fn kv_new_lanes_fp4(lanes: u64, cap_global: u64, i16_window: bool = false, paged: bool = false) -> (KvCache, KvCache)
+pub fn kv_new_lanes_fp4(lanes: u64, cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let g_global = kv_wave_group_global(cap_global)?
     let g_window = kv_wave_group_window(KV_RING)?
     let kv0 = kv_new_ranged_split_kind(lanes, cap_global, KV_RING, g_global, g_window, 0u64,
-        N_LAYER, true, i16_window, paged)?
+        N_LAYER, true, i16_window, paged, fp8_paged)?
     let kv1 = kv_new_ranged_split_kind(lanes, cap_global, KV_RING, g_global, g_window, CORE_START,
-        CORE_END, true, i16_window, paged)?
+        CORE_END, true, i16_window, paged, fp8_paged)?
     (kv0, kv1)
 }
 
 /// The eight-lane serving pair (serve8, BLOOD_SERVE8=on): `kv_new_lanes_fp4` with 8 lanes. The full
 /// 262144-position context is the default; BLOOD_SERVE8_CTX caps it lower when the card is shared.
-pub fn kv_new_eight_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false) -> (KvCache, KvCache)
+pub fn kv_new_eight_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_lanes_fp4(8u64, cap_global, i16_window, paged)?
+    kv_new_lanes_fp4(8u64, cap_global, i16_window, paged, fp8_paged)?
 }
 
 /// The sixteen-lane serving pair (serve16, BLOOD_SERVE16=on, WORKPLAN 4.2): `kv_new_lanes_fp4`
 /// with 16 lanes. Unpaged at the full 262144 context the pair is ~21.4 GB, which does not fit
 /// beside the weights on a 32.6 GB card, so the 262144 serve runs with paged=true
 /// (BLOOD_KV_PAGED=on, PR #88): each lane's global-layer blocks are allocated on first touch.
-pub fn kv_new_sixteen_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false) -> (KvCache, KvCache)
+pub fn kv_new_sixteen_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_lanes_fp4(16u64, cap_global, i16_window, paged)?
+    kv_new_lanes_fp4(16u64, cap_global, i16_window, paged, fp8_paged)?
 }
 
 /// A four-lane view of a wider cache: lanes 0..3 of the view are the cache's lanes `m0..m3`, so the
@@ -619,8 +642,9 @@ pub fn kv_new_sized(
     group: u64,
     i16_window: bool = false,
     paged: bool = false,
+    fp8_paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_ranged(lanes, cap_global, cap_window, group, 0u64, N_LAYER, i16_window, paged)?
+    kv_new_ranged(lanes, cap_global, cap_window, group, 0u64, N_LAYER, i16_window, paged, fp8_paged)?
 }
 
 /// A cache with no lanes and no scratch: what a caller passes to ask for the host path, which reads
@@ -638,8 +662,8 @@ pub fn kv_empty() -> KvCache needs { cuda.Gpu } fails { cuda.Error } {
 }
 
 /// The cache the finish line asks for: four lanes of 262144 positions.
-pub fn kv_new(lanes: u64, paged: bool = false) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_auto(lanes, KV_CONTEXT, KV_RING, paged)?
+pub fn kv_new(lanes: u64, paged: bool = false, fp8_paged: bool = false) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    kv_new_auto(lanes, KV_CONTEXT, KV_RING, paged, fp8_paged)?
 }
 
 /// A ranged cache whose group sizes are derived from the card, for the core-only second cache.
@@ -651,11 +675,12 @@ pub fn kv_new_ranged_auto(
     end: u64,
     i16_window: bool = false,
     paged: bool = false,
+    fp8_paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let group_global = kv_wave_group_global(cap_global)?
     let group_window = kv_wave_group_window(cap_window)?
     kv_new_ranged_split(lanes, cap_global, cap_window, group_global, group_window, first, end,
-        i16_window, paged)?
+        i16_window, paged, fp8_paged)?
 }
 
 /// `kv_new_ranged_auto` with NVFP4 global layers (P2): the serving single-lane cache and the prompt
@@ -668,11 +693,12 @@ pub fn kv_new_ranged_auto_fp4(
     end: u64,
     i16_window: bool = false,
     paged: bool = false,
+    fp8_paged: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let group_global = kv_wave_group_global(cap_global)?
     let group_window = kv_wave_group_window(cap_window)?
     kv_new_ranged_split_kind(lanes, cap_global, cap_window, group_global, group_window, first, end,
-        true, i16_window, paged)?
+        true, i16_window, paged, fp8_paged)?
 }
 
 /// Bytes the whole cache holds, so a budget can be printed rather than guessed. Only present layers
@@ -1045,7 +1071,10 @@ pub fn kv_write(
         both.push(v[i])
     }
     cuda.Gpu.upload(c.lanes[lane].scratch.kv, both.view_of())?
-    if l.i16 {
+    if l.fp8 {
+        // vibe/kv-fp8: fmt 3, E4M3 cells (the same 512 + 16 B a position as int8).
+        cuda.Gpu.kv_put_fmt(l.cells, l.scales, c.lanes[lane].scratch.kv, pos, l.cap, 3u64)?
+    } else if l.i16 {
         cuda.Gpu.kv_put_fmt(l.cells, l.scales, c.lanes[lane].scratch.kv, pos, l.cap, 2u64)?
     } else {
         cuda.Gpu.kv_put(l.cells, l.scales, c.lanes[lane].scratch.kv, pos, l.cap, l.fp4)?
@@ -1104,7 +1133,10 @@ pub fn kv_put_dev(
     }
     kv_page_ensure(mut c, lane, layer, pos)?
     let l = kv_layer_at(c, lane, layer)?
-    if l.i16 {
+    if l.fp8 {
+        // vibe/kv-fp8: fmt 3, E4M3 cells (the same 512 + 16 B a position as int8).
+        cuda.Gpu.kv_put_fmt(l.cells, l.scales, both, pos, l.cap, 3u64)?
+    } else if l.i16 {
         cuda.Gpu.kv_put_fmt(l.cells, l.scales, both, pos, l.cap, 2u64)?
     } else {
         cuda.Gpu.kv_put(l.cells, l.scales, both, pos, l.cap, l.fp4)?
@@ -1221,6 +1253,15 @@ pub fn kv_put_dev8(
     }
     kv_page_ensure(mut c, lane, layer, pos0 + 7u64)?
     let l = kv_layer_at(c, lane, layer)?
+    if l.fp8 {
+        // vibe/kv-fp8: the b8 put kernel's fmt-3 arm -- one launch for the eight positions.
+        cuda.Gpu.kv_put_b8_fmt(l.cells, l.cells, l.cells, l.cells, l.cells, l.cells, l.cells, l.cells,
+            l.scales, l.scales, l.scales, l.scales, l.scales, l.scales, l.scales, l.scales,
+            both0, both1, both2, both3, both4, both5, both6, both7,
+            pos0, pos0 + 1u64, pos0 + 2u64, pos0 + 3u64,
+            pos0 + 4u64, pos0 + 5u64, pos0 + 6u64, pos0 + 7u64, l.cap, 3u64)?
+        return
+    }
     if l.i16 {
         // vibe/spec-i16: the b8 put kernel's fmt-2 arm -- one launch for the eight positions.
         cuda.Gpu.kv_put_b8_fmt(l.cells, l.cells, l.cells, l.cells, l.cells, l.cells, l.cells, l.cells,
@@ -1376,7 +1417,9 @@ pub fn kv_attend_dev8(
     // (the default) is the shipped single-stage kernel.
     // The cp.async staged twin (`kv_attn_batch_mp`) is int8-only: an NVFP4 global layer takes the
     // m kernel at depth 0, which is fp4-capable (the windowed rings keep the staged batch, int8).
-    let d = if l.fp4 { 0u64 } else { depth }
+    // vibe/kv-fp8: the staged cp.async twins are int8-only, so an fp8 layer takes the m kernel
+    // at depth 0 exactly as an NVFP4 layer does.
+    let d = if l.fp4 || l.fp8 { 0u64 } else { depth }
     if d == 2u64 || d == 4u64 || d == 8u64 {
         // 8.76: the unwrapped batch has no pre-batch snapshot; a zero-handle pair is the
         // shim's "no snapshot" (the shipped kernel's own path).
@@ -1385,9 +1428,16 @@ pub fn kv_attend_dev8(
             c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
             npos0, PREFILL_K, l.cap, groups, l.windowed, none, none)?
     } else {
-        cuda.Gpu.kv_attn_batch_m(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
-            c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
-            npos0, PREFILL_K, l.cap, groups, l.windowed, l.fp4)?
+        if l.fp8 {
+            // vibe/kv-fp8: fmt 3 through the m kernel's fp8 arm.
+            cuda.Gpu.kv_attn_batch_m_fmt(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
+                c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
+                npos0, PREFILL_K, l.cap, groups, l.windowed, 3u64)?
+        } else {
+            cuda.Gpu.kv_attn_batch_m(l.cells, l.scales, q0, q1, q2, q3, q4, q5, q6, q7,
+                c.lanes[lane].scratch.part8, o0, o1, o2, o3, o4, o5, o6, o7,
+                npos0, PREFILL_K, l.cap, groups, l.windowed, l.fp4)?
+        }
     }
 }
 
@@ -1493,6 +1543,11 @@ pub fn kv_put_dev64(
     }
     kv_page_ensure(mut c, lane, layer, pos0 + rows - 1u64)?
     let l = kv_layer_at(c, lane, layer)?
+    if l.fp8 {
+        // vibe/kv-fp8: the b64 put kernel's fmt-3 arm -- one launch for all `rows` positions.
+        cuda.Gpu.kv_put_b64_fmt(l.cells, l.scales, both, pos0, l.cap, rows, 3u64)?
+        return
+    }
     if l.i16 {
         // vibe/spec-i16: the b64 put kernel's fmt-2 arm -- one launch for all `rows` positions,
         // no per-row copy into the single-position scratch.
@@ -1689,8 +1744,14 @@ pub fn kv_attend_dev64(
         }
         c.part64 = cuda.Gpu.alloc(need)?
     }
-    cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q, out, c.part64, npos, rows, l.cap, groups,
-        l.windowed, snap_c, snap_s, l.fp4)?
+    if l.fp8 {
+        // vibe/kv-fp8: fmt 3 through the h32 kernel's fp8 arm (the f16 tile is the exact decode).
+        cuda.Gpu.kv_attn_batch_h32_fmt(l.cells, l.scales, q, out, c.part64, npos, rows, l.cap, groups,
+            l.windowed, snap_c, snap_s, 3u64)?
+    } else {
+        cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q, out, c.part64, npos, rows, l.cap, groups,
+            l.windowed, snap_c, snap_s, l.fp4)?
+    }
 }
 
 /// Attention over `npos` positions of one layer with the query and the answer both on the card: the weighted
@@ -1771,6 +1832,13 @@ pub fn kv_put_dev4_tab(
         let l1 = kv_layer_at(c, 1u64, layer)?
         let l2 = kv_layer_at(c, 2u64, layer)?
         let l3 = kv_layer_at(c, 3u64, layer)?
+        if l0.fp8 {
+            // vibe/kv-fp8: fmt 3 through the l4_pos put kernel's fp8 arm.
+            cuda.Gpu.kv_put_l4_pos_fmt(l0.cells, l1.cells, l2.cells, l3.cells,
+                l0.scales, l1.scales, l2.scales, l3.scales,
+                both0, both1, both2, both3, table, common, 3u64)?
+            return
+        }
         if l0.i16 {
             cuda.Gpu.kv_put_l4_pos_fmt(l0.cells, l1.cells, l2.cells, l3.cells,
                 l0.scales, l1.scales, l2.scales, l3.scales,
@@ -2044,7 +2112,12 @@ pub fn kv_attend_dev(
     let l = kv_layer_at(c, lane, layer)?
     let span = if npos < l.ctx { npos } else { l.ctx }
     let groups = kv_span_groups(l.groups, span)
-    if l.i16 {
+    if l.fp8 {
+        // vibe/kv-fp8: fmt 3 through the scalar partial kernel's fp8 arm (default off: the
+        // `kv_attn` call below, byte-identical).
+        cuda.Gpu.kv_attn_fmt(l.cells, l.scales, q, c.lanes[lane].scratch.part, out, npos, l.cap,
+            groups, l.windowed, 3u64)?
+    } else if l.i16 {
         // vibe/attn-prec (BLOOD_KV_I16): the int16 read arm is in the scalar partial kernel, so the
         // single-position attention goes through `kv_attn_fmt` with code 2 (default off: the
         // `kv_attn` call below, byte-identical).
@@ -2067,7 +2140,10 @@ pub fn kv_attend(
     let span = if npos < l.ctx { npos } else { l.ctx }
     let groups = kv_span_groups(l.groups, span)
     cuda.Gpu.upload(c.lanes[lane].scratch.q, q)?
-    if l.i16 {
+    if l.fp8 {
+        cuda.Gpu.kv_attn_fmt(l.cells, l.scales, c.lanes[lane].scratch.q, c.lanes[lane].scratch.part,
+            c.lanes[lane].scratch.out, npos, l.cap, groups, l.windowed, 3u64)?
+    } else if l.i16 {
         cuda.Gpu.kv_attn_fmt(l.cells, l.scales, c.lanes[lane].scratch.q, c.lanes[lane].scratch.part,
             c.lanes[lane].scratch.out, npos, l.cap, groups, l.windowed, 2u64)?
     } else {
@@ -2272,6 +2348,71 @@ priv fn fp4_reference_cells(vals: [f32]) -> (Vec<u8>, Vec<u8>) {
         }
     }
     (cells, scales)
+}
+
+// ------------------------------------------------------------------------------------------------
+// E4M3 fp8 KV cells (vibe/kv-fp8, WORKPLAN-R2 B2, BLOOD_KV_FP8=1, fmt 3). The rules the kernels'
+// fp8 branches implement, written out on the host so the tests can be an independent oracle:
+// `fp8_val` is `kv8_val` (the h32_kv4_sval bit-splice rule) and `fp8_code` is `kv8_code`
+// (round-to-nearest-even on the f32 mantissa's top three bits, saturating at +-448).
+// ------------------------------------------------------------------------------------------------
+
+/// The value an E4M3 cell byte decodes to: e = b>>3, m = b&7, e == 0 is the subnormal
+/// m * 2^-9, otherwise 2^(e-7) * (1 + m/8), sign in bit 7. The mirror of `kv8_val`.
+priv fn fp8_val(b: u64) -> f32 {
+    let m = (b & 7u64).to_f32()
+    let e = (b >> 3u64) & 15u64
+    let mag = if e == 0u64 {
+        m / 512.0f32
+    } else {
+        fp4_pow2(e.to_i64() - 7i64) * (1.0f32 + m / 8.0f32)
+    }
+    if (b & 128u64) != 0u64 { -mag } else { mag }
+}
+
+/// The E4M3 code of `v` for |v| <= 448: the nearest of the 254 finite codes by value, ties to
+/// the even code (round-to-nearest-even), which is what `kv8_code`'s bit trick computes. The
+/// mirror exists so the CPU gate can pin the device encoder's exact rule.
+priv fn fp8_code(v: f32) -> u8 {
+    let a = v.abs()
+    let x = if a > 448.0f32 { 448.0f32 } else { a }
+    let best = 0u64
+    let bd = (fp8_val(0u64) - x).abs()
+    let b = 1u64
+    while b < 127u64 {
+        let d = (fp8_val(b) - x).abs()
+        if d < bd || (d == bd && (b & 1u64) == 0u64) {
+            best = b
+            bd = d
+        }
+        b = b + 1u64
+    }
+    if v < 0.0f32 { (best | 128u64).to_u8() } else { best.to_u8() }
+}
+
+/// `v` quantised the way the fp8 `kv_put` writes it and the attention kernels decode it: per
+/// 128-value group (the four quadrants K h0, K h1, V h0, V h1 of a position) the scale is the
+/// group's absmax/448, each value to its E4M3 code against that scale and back to a value.
+priv fn quantised_fp8(v: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(v.len())
+    for i in 0..v.len() { out.push(0.0f32) }
+    let g = 0u64
+    while g + 128u64 <= v.len() {
+        let hi: f32 = 0.0f32
+        for i in 0..128u64 {
+            if v[g + i].abs() > hi {
+                hi = v[g + i].abs()
+            }
+        }
+        let s = hi / 448.0f32
+        for i in 0..128u64 {
+            let q = if hi > 0.0f32 { v[g + i] * 448.0f32 / hi } else { 0.0f32 }
+            let q = if q > 448.0f32 { 448.0f32 } else if q < -448.0f32 { -448.0f32 } else { q }
+            out[g + i] = fp8_val(fp8_code(q).to_u64()) * s
+        }
+        g = g + 128u64
+    }
+    out
 }
 
 /// A deterministic value in a small range, so a position and a channel are told apart.

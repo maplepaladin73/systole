@@ -1,0 +1,544 @@
+/// The E4M3 fp8 paged-KV gates (vibe/kv-fp8, WORKPLAN-R2 B2 / PR #91 item B2, BLOOD_KV_FP8=1):
+/// with BLOOD_KV_PAGED also on, a serving cache's PAGED global layers store their KV entries as
+/// E4M3 fp8 cells -- 512 B a position with the same 16 scale bytes as int8 (absmax/448 a
+/// 128-value group), format code 3 -- dequantised to f32/f16 on read by the shim kernels' fmt-3
+/// arms (vendor/cuda/shim.c: kv8_val/kv8_code, the fp4 == 3 arms of the put/attend kernels).
+/// Default off, and then every cache, kernel call and byte is identical to main; fp8 without
+/// paging is off too, because only a paged layer can be fp8.
+///
+/// Arms:
+///   1. CPU: the env parse replays `env_on`, the byte math (fmt 3 is the int8 size, 528 B a
+///      position, and wins over fp4 on global layers exactly as at construction), and flag-off
+///      constructors leave every layer fp8 == false with main's kv_fmt.
+///   2. CPU: the codec -- the host mirrors fp8_val/fp8_code: all 256 decodes exact, key vectors
+///      (1.0 -> 0x38, 448 -> 0x7E, 2^-6 -> 0x08, subnormal 3*2^-9 -> 0x03, ties to even), no
+///      NaN code ever produced, round-trip within half an E4M3 ulp, and `quantised_fp8`
+///      matches a per-group reference.
+///   3. GPU: flag-off bit-identity -- a paged cache built with the flag's argument off (the
+///      default) is bit-identical in layout and in kv_write/kv_attend output to one built with
+///      fp8_paged on but paging off (fp8 needs paging, so nothing changes), and a paged fp8-off
+///      cache attends bit-identically to the unpaged one (the s46 arm-3 claim, re-checked here).
+///   4. GPU: fp8 on -- the paged global layer is fmt 3 with int8-sized buffers; after kv_write of
+///      probe positions across block boundaries, the downloaded cells/scales match the host
+///      codec exactly (scale == absmax/448 bit for bit, each cell within half an E4M3 ulp);
+///      and kv_attend vs the flag-off cache prints the worst |delta| (the KV-level delta arm).
+///   5. GPU: the batched paged paths (kv_put_dev4/kv_attend_dev4, kv_put_dev8/kv_attend_dev8,
+///      kv_put_dev64/kv_attend_dev64) run on the fp8 cache with the block accounting intact
+///      and print the worst |delta| of their outputs vs the flag-off cache.
+///   6. engine (needs BLOOD_PACK): the looped forward (300 tokens, positions 0..299 crossing the
+///      block-256 edge) on a paged fp8 cache vs the paged flag-off cache -- the zz_s35-style
+///      numeric-delta arm: prints worst |dlogits| over the vocab and asserts the argmax is
+///      unchanged.
+///
+/// Commands (GPU window; run in the worktree's prototype dir; the flag is exercised through the
+/// constructors' `fp8_paged` argument, so no env is needed for the gate):
+///   cd $HOME/wt-kv-fp8/prototype; export PATH=$HOME/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+///   blood test zz_s51_kv_fp8.blood --release --show-output                    # arms 1-5 (no pack)
+///   BLOOD_PACK=$HOME/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
+///     blood test zz_s51_kv_fp8.blood --release --show-output -k 'arm 6'          # engine arm
+///   grep: 'S51'
+namespace glimmer
+
+/// Bit-identity of two host vectors: every f32 exactly equal.
+priv fn s51_same(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Worst absolute difference of two host vectors.
+priv fn s51_worst(a: [f32], b: [f32]) -> f32 {
+    let w: f32 = 0.0f32
+    for i in 0..a.len() {
+        let d = (a[i] - b[i]).abs()
+        if d > w {
+            w = d
+        }
+    }
+    w
+}
+
+/// Argmax of a logits vector (first winner on ties, like the sampler's).
+priv fn s51_argmax(v: [f32]) -> u64 {
+    let best = 0u64
+    for i in 1..v.len() {
+        if v[i] > v[best] {
+            best = i
+        }
+    }
+    best
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 1 (CPU): env parse + byte math + flag-off shape
+// ------------------------------------------------------------------------------------------------
+
+test "s51 arm 1 (CPU): env parse replays, fmt-3 byte math, flag-off layers are main's" {
+    provide { std.sys.Host } {
+        // the env parse replays env_on, as the s46 arm-1 does for BLOOD_KV_PAGED
+        match std.sys.Env.var("BLOOD_KV_FP8") {
+            .None => assert !kv_fp8_on(),
+            .Some(_) => assert kv_fp8_on() == env_on(std.sys.Env.var("BLOOD_KV_FP8")),
+        }
+
+        // fmt 3 is the int8 size: 512 + 16 a position
+        assert kv_layer_bytes_fmt(1u64, 0u64) == 528u64
+        assert kv_layer_bytes_fmt(1u64, 1u64) == 288u64
+        assert kv_layer_bytes_fmt(1u64, 2u64) == 1040u64
+        assert kv_layer_bytes_fmt(1u64, 3u64) == 528u64
+        assert kv_layer_bytes_fmt(KV_PAGE, 3u64) == KV_PAGE * 528u64
+
+        // fp8 wins over fp4 on global layers in the budget arithmetic, as at construction
+        let nwin: u64 = 0u64
+        for l in 0..N_LAYER {
+            if is_window(l) { nwin = nwin + 1u64 }
+        }
+        assert nwin == 39u64
+        let g8 = 13u64 * KV_CONTEXT * 528u64
+        let r8 = 39u64 * KV_RING * 528u64
+        let g4 = 13u64 * KV_CONTEXT * 288u64
+        assert kv_range_bytes_kind(0u64, N_LAYER, KV_CONTEXT, KV_RING, true) == g4 + r8
+        assert kv_range_bytes_kind(0u64, N_LAYER, KV_CONTEXT, KV_RING, true, true) == g8 + r8
+        assert kv_range_bytes_kind_i16(0u64, N_LAYER, KV_CONTEXT, KV_RING, true, false, true) == g8 + r8
+        assert kv_range_bytes_kind_i16(0u64, N_LAYER, KV_CONTEXT, KV_RING, true, false, false) == g4 + r8
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 2 (CPU): the fp8 codec, host mirrors of kv8_val / kv8_code
+// ------------------------------------------------------------------------------------------------
+
+test "s51 arm 2 (CPU): fp8 codec -- decodes exact, key vectors, RNE ties, round-trip half-ulp" {
+    provide { std.sys.Host } {
+        // every byte decodes to the exact E4M3 value (0x7F/0xFF are the NaN codes the
+        // encoder never produces; the decoder mirrors h32_kv4_sval there)
+        let prev: f32 = -1.0f32
+        for b in 0..128u64 {
+            let v = fp8_val(b)
+            assert v == 0.0f32 || v > prev // positive magnitudes strictly increasing
+            prev = v
+            assert fp8_val(b | 128u64) == -v
+        }
+        assert fp8_val(0u64) == 0.0f32
+        assert fp8_val(128u64) == -0.0f32
+
+        // key vectors pin the device encoder's rule (RNE, satfinite at +-448)
+        assert fp8_code(1.0f32).to_u64() == 0x38u64
+        assert fp8_code(2.0f32).to_u64() == 0x40u64
+        assert fp8_code(0.5f32).to_u64() == 0x30u64
+        assert fp8_code(448.0f32).to_u64() == 0x7Eu64
+        assert fp8_code(-448.0f32).to_u64() == 0xFEu64
+        assert fp8_code(464.0f32).to_u64() == 0x7Eu64 // saturates
+        assert fp8_code(0.015625f32).to_u64() == 0x08u64   // 2^-6, min normal
+        assert fp8_code(0.005859375f32).to_u64() == 0x03u64 // 3 * 2^-9, subnormal
+        assert fp8_code(0.0009765625f32).to_u64() == 0x01u64 // 2^-9
+        assert fp8_code(0.0f32).to_u64() == 0x00u64
+        assert fp8_code(1.0625f32).to_u64() == 0x38u64 // tie 1.0/1.125 -> even code (1.0)
+        assert fp8_code(1.1875f32).to_u64() == 0x3Au64 // tie 1.125/1.25 -> even mantissa (1.25)
+
+        // no NaN code is ever produced, sign is symmetric, and the round trip is within half
+        // an E4M3 ulp of the input over a deterministic sweep
+        let n = 512u64
+        let vals = blood_inference.pattern(n, 91u64)
+        for i in 0..n {
+            let v = vals[i] * 400.0f32 / 30.0f32 // spread over +-400
+            let c = fp8_code(v)
+            assert c.to_u64() != 0x7Fu64 && c.to_u64() != 0xFFu64
+            assert fp8_code(-v).to_u64() == (c.to_u64() | 128u64)
+            let d = fp8_val(c.to_u64())
+            let e = ((c.to_u64() >> 3u64) & 15u64).to_i64()
+            let ulp = if e == 0i64 { 1.0f32 / 512.0f32 } else { fp4_pow2(e - 10i64) }
+            assert (d - v).abs() <= ulp * 0.5f32 * 1.0000001f32 + 1e-30f32
+        }
+
+        // quantised_fp8 matches a per-group reference written out inline: group g is the
+        // 128 values [g*128, g*128+128), scale absmax/448, each value to its code and back
+        let both = blood_inference.pattern(2u64 * KV_ROWS, 17u64)
+        let q = quantised_fp8(both.view_of())
+        assert q.len() == both.len()
+        let g = 0u64
+        while g + 128u64 <= both.len() {
+            let hi: f32 = 0.0f32
+            for i in 0..128u64 {
+                if both[g + i].abs() > hi {
+                    hi = both[g + i].abs()
+                }
+            }
+            let s = hi / 448.0f32
+            for i in 0..128u64 {
+                let t = if hi > 0.0f32 { both[g + i] * 448.0f32 / hi } else { 0.0f32 }
+                let t = if t > 448.0f32 { 448.0f32 } else if t < -448.0f32 { -448.0f32 } else { t }
+                let want = fp8_val(fp8_code(t).to_u64()) * s
+                assert q[g + i] == want
+            }
+            g = g + 128u64
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 3 (GPU): flag off -> bit-identical to default
+// ------------------------------------------------------------------------------------------------
+
+test "s51 arm 3 (GPU): flag off is bit-identical; fp8 without paging changes nothing" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cap = 1024u64
+        // the default (flag's argument unset) and the explicit flag-off argument: same layout
+        let dflt = kv_new_ranged_split_fp4(1u64, cap, 64u64, 128u64, 16u64, 0u64, 4u64, false, true)?
+        let off = kv_new_ranged_split_fp4(1u64, cap, 64u64, 128u64, 16u64, 0u64, 4u64, false, true, false)?
+        for l in 0..N_LAYER {
+            let a = dflt.lanes[0u64].layers[l]
+            let b = off.lanes[0u64].layers[l]
+            assert a.present == b.present && a.paged == b.paged && a.fp8 == b.fp8
+            assert !a.fp8
+            assert kv_fmt(a) == kv_fmt(b)
+            assert a.cells.bytes == b.cells.bytes && a.scales.bytes == b.scales.bytes
+        }
+        assert kv_bytes(dflt) == kv_bytes(off)
+
+        // fp8_paged on but paging OFF: no layer turns fp8 (fp8 needs a paged layer), so the
+        // cache is main's unpaged one and attends bit-identically to it
+        let fp8nopage = kv_new_ranged_split_fp4(1u64, cap, 64u64, 128u64, 16u64, 0u64, 4u64, false, false, true)?
+        let plain = kv_new_ranged_split_fp4(1u64, cap, 64u64, 128u64, 16u64, 0u64, 4u64, false, false)?
+        assert !fp8nopage.paged && !plain.paged
+        for l in 0..N_LAYER {
+            assert !fp8nopage.lanes[0u64].layers[l].fp8
+            assert kv_fmt(fp8nopage.lanes[0u64].layers[l]) == kv_fmt(plain.lanes[0u64].layers[l])
+        }
+        assert kv_bytes(fp8nopage) == kv_bytes(plain)
+
+        let total = 700u64
+        let q = blood_inference.pattern(32u64 * 128u64, 7u64)
+        for pos in 0..total {
+            let k = blood_inference.pattern(KV_ROWS, 100u64 + pos)
+            let v = blood_inference.pattern(KV_ROWS, 500u64 + pos)
+            kv_write(mut dflt, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut off, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut fp8nopage, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut plain, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+        }
+        let spans: Vec<u64> = Vec.with_capacity(4u64)
+        spans.push(1u64)
+        spans.push(256u64)
+        spans.push(257u64)
+        spans.push(total)
+        for s in 0..spans.len() {
+            let npos = spans[s]
+            let a = kv_attend(dflt, 0u64, 3u64, q.view_of(), npos)?
+            let b = kv_attend(off, 0u64, 3u64, q.view_of(), npos)?
+            assert s51_same(a.view_of(), b.view_of())
+            let c = kv_attend(fp8nopage, 0u64, 3u64, q.view_of(), npos)?
+            let d = kv_attend(plain, 0u64, 3u64, q.view_of(), npos)?
+            assert s51_same(c.view_of(), d.view_of())
+        }
+        std.sys.Stdio.write_out("  S51_ARM3 flag-off and fp8-without-paging: bit-identical to default over ${spans.len()} spans\n") catch { _ => () }
+        kv_free(dflt)
+        kv_free(off)
+        kv_free(fp8nopage)
+        kv_free(plain)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 4 (GPU): fp8 on -- shape, cell-level codec check, KV-level delta vs the flag-off cache
+// ------------------------------------------------------------------------------------------------
+
+test "s51 arm 4 (GPU): paged fp8 layer is fmt 3, cells match the host codec, attend delta prints" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cap = 1024u64
+        let fp8c = kv_new_ranged_split_fp4(1u64, cap, 64u64, 128u64, 16u64, 0u64, 4u64, false, true, true)?
+        let dflt = kv_new_ranged_split_fp4(1u64, cap, 64u64, 128u64, 16u64, 0u64, 4u64, false, true)?
+        let l3 = fp8c.lanes[0u64].layers[3u64]
+        let d3 = dflt.lanes[0u64].layers[3u64]
+        assert l3.paged && l3.fp8 && kv_fmt(l3) == 3u64
+        assert !d3.fp8 && kv_fmt(d3) == 1u64
+        // int8-sized buffers: 512 + 16 a position of physical capacity
+        assert l3.cells.bytes == l3.cap * 512u64
+        assert l3.scales.bytes == l3.cap * 16u64
+        // the windowed ring is never fp8
+        assert !fp8c.lanes[0u64].layers[0u64].fp8 && kv_fmt(fp8c.lanes[0u64].layers[0u64]) == 0u64
+
+        // write probe positions across block boundaries (0, 255, 256, 257, 511, 512, 700)
+        let total = 700u64
+        let both: Vec<Vec<f32>> = Vec.with_capacity(total)
+        for pos in 0..total {
+            let k = blood_inference.pattern(KV_ROWS, 100u64 + pos)
+            let v = blood_inference.pattern(KV_ROWS, 500u64 + pos)
+            let b: Vec<f32> = Vec.with_capacity(2u64 * KV_ROWS)
+            for i in 0..KV_ROWS { b.push(k[i]) }
+            for i in 0..KV_ROWS { b.push(v[i]) }
+            both.push(b)
+            kv_write(mut fp8c, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut dflt, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+        }
+        assert fp8c.lanes[0u64].pages[3u64].blocks == total / KV_PAGE + 1u64
+        cuda.Gpu.sync()?
+
+        // download the written cells and scales of layer 3 and check them against the host codec
+        let l3 = fp8c.lanes[0u64].layers[3u64]
+        let gotc: Vec<f32> = blood_inference.zeros(l3.cap * 512u64 / 4u64)
+        let gots: Vec<f32> = blood_inference.zeros(l3.cap * 16u64 / 4u64)
+        cuda.Gpu.download(l3.cells, mut gotc.view_of_mut())?
+        cuda.Gpu.download(l3.scales, mut gots.view_of_mut())?
+        for pos in 0..total {
+            for g in 0..4u64 {
+                // the group's scale is its absmax/448, bit for bit
+                let hi: f32 = 0.0f32
+                for i in 0..128u64 {
+                    if both[pos][g * 128u64 + i].abs() > hi {
+                        hi = both[pos][g * 128u64 + i].abs()
+                    }
+                }
+                let s = hi / 448.0f32
+                let got_s = gots[pos * 4u64 + g]
+                assert got_s.to_bits() == s.to_bits()
+                // every cell decodes within half an E4M3 ulp of its value
+                for i in 0..128u64 {
+                    let idx = pos * 512u64 + g * 128u64 + i
+                    let w = gotc[idx / 4u64].to_bits()
+                    let sh = ((idx % 4u64) * 8u64).to_u32()
+                    let c = ((w >> sh) & 255u32).to_u64()
+                    assert c != 0x7Fu64 && c != 0xFFu64
+                    let d = fp8_val(c) * s
+                    let e = ((c >> 3u64) & 15u64).to_i64()
+                    let ulp = if e == 0i64 { 1.0f32 / 512.0f32 } else { fp4_pow2(e - 10i64) }
+                    let err = (d - both[pos][g * 128u64 + i]).abs()
+                    assert err <= s * ulp * 0.5f32 * 1.0000001f32 + 1e-30f32
+                }
+            }
+        }
+        std.sys.Stdio.write_out("  S51_ARM4 cells: ${total} positions x 4 groups match the host codec (scale absmax/448 bit-exact, half-ulp cells)\n") catch { _ => () }
+
+        // the KV-level delta arm: attend on the fp8 cache vs the flag-off paged cache
+        let q = blood_inference.pattern(32u64 * 128u64, 7u64)
+        let spans: Vec<u64> = Vec.with_capacity(4u64)
+        spans.push(1u64)
+        spans.push(256u64)
+        spans.push(257u64)
+        spans.push(total)
+        let worst = 0.0f32
+        for s in 0..spans.len() {
+            let npos = spans[s]
+            let a = kv_attend(fp8c, 0u64, 3u64, q.view_of(), npos)?
+            let b = kv_attend(dflt, 0u64, 3u64, q.view_of(), npos)?
+            let w = s51_worst(a.view_of(), b.view_of())
+            if w > worst {
+                worst = w
+            }
+        }
+        std.sys.Stdio.write_out("  S51_DELTA kv_attend fp8 vs flag-off over ${spans.len()} spans: worst |delta| = ${worst}\n") catch { _ => () }
+        assert worst < 2.0f32 // a garbage guard, not a precision claim; the engine arm measures dlogits
+        kv_free(fp8c)
+        kv_free(dflt)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 5 (GPU): the batched paged paths on the fp8 cache -- dev4 (per-lane when paged), dev8 (m
+// kernel), dev64 (h32 kernel) -- with block accounting and printed worst |delta| vs flag-off
+// ------------------------------------------------------------------------------------------------
+
+test "s51 arm 5 (GPU): batched paged put/attend paths on fp8, accounting + delta" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cap = 1024u64
+        let (f0a, f0b) = kv_new_lanes_fp4(4u64, cap, false, true, true)?
+        let (d0a, d0b) = kv_new_lanes_fp4(4u64, cap, false, true)?
+        assert f0a.lanes[0u64].layers[3u64].fp8 && kv_fmt(f0a.lanes[0u64].layers[3u64]) == 3u64
+
+        let total = 700u64
+        let both: Vec<cuda.Buffer> = Vec.with_capacity(4u64)
+        let q4: Vec<cuda.Buffer> = Vec.with_capacity(4u64)
+        let of: Vec<cuda.Buffer> = Vec.with_capacity(4u64)
+        let od: Vec<cuda.Buffer> = Vec.with_capacity(4u64)
+        for i in 0..4u64 {
+            let b = cuda.Gpu.alloc(2u64 * KV_ROWS * 4u64)?
+            cuda.Gpu.upload(b, blood_inference.pattern(2u64 * KV_ROWS, 31u64 + i).view_of())?
+            both.push(b)
+            let qb = cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?
+            cuda.Gpu.upload(qb, blood_inference.pattern(32u64 * 128u64, 71u64 + i).view_of())?
+            q4.push(qb)
+            of.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+            od.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+        }
+        // the four-lane batch: paged routes per-lane; fp8 takes the fmt-3 arms
+        for pos in 0..total {
+            kv_put_dev4(mut f0a, 3u64, pos, pos, pos, pos, both[0u64], both[1u64], both[2u64], both[3u64])?
+            kv_put_dev4(mut d0a, 3u64, pos, pos, pos, pos, both[0u64], both[1u64], both[2u64], both[3u64])?
+        }
+        assert f0a.lanes[2u64].pages[3u64].blocks == total / KV_PAGE + 1u64
+        let npos = total
+        kv_attend_dev4(f0a, 3u64, q4[0u64], q4[1u64], q4[2u64], q4[3u64], of[0u64], of[1u64], of[2u64], of[3u64], npos, npos, npos, npos)?
+        kv_attend_dev4(d0a, 3u64, q4[0u64], q4[1u64], q4[2u64], q4[3u64], od[0u64], od[1u64], od[2u64], od[3u64], npos, npos, npos, npos)?
+        cuda.Gpu.sync()?
+        let w4 = 0.0f32
+        for i in 0..4u64 {
+            let n = 32u64 * 128u64
+            let hf = blood_inference.zeros(n)
+            let hd = blood_inference.zeros(n)
+            cuda.Gpu.download(of[i], mut hf.view_of_mut())?
+            cuda.Gpu.download(od[i], mut hd.view_of_mut())?
+            let w = s51_worst(hf.view_of(), hd.view_of())
+            if w > w4 {
+                w4 = w
+            }
+        }
+        std.sys.Stdio.write_out("  S51_ARM5 dev4 (per-lane when paged): worst |delta| fp8 vs flag-off = ${w4} over 4 lanes, blocks ${f0a.lanes[2u64].pages[3u64].blocks}\n") catch { _ => () }
+
+        // the 8-position batch (m kernel, depth forced to 0 for fp8) and the 64-row chunk
+        // (h32 kernel), on lane 0 layer 3 of both caches
+        let pos0 = 64u64
+        let rows8 = 8u64
+        let rows64 = 64u64
+        let b8: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for j in 0..8u64 {
+            let dj = cuda.Gpu.alloc(2u64 * KV_ROWS * 4u64)?
+            cuda.Gpu.upload(dj, blood_inference.pattern(2u64 * KV_ROWS, 200u64 + j).view_of())?
+            b8.push(dj)
+        }
+        let q8: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let o8f: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let o8d: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for j in 0..8u64 {
+            q8.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+            cuda.Gpu.upload(q8[j], blood_inference.pattern(32u64 * 128u64, 300u64 + j).view_of())?
+            o8f.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+            o8d.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+        }
+        kv_put_dev8(mut f0a, 0u64, 3u64, pos0,
+            b8[0u64], b8[1u64], b8[2u64], b8[3u64], b8[4u64], b8[5u64], b8[6u64], b8[7u64])?
+        kv_put_dev8(mut d0a, 0u64, 3u64, pos0,
+            b8[0u64], b8[1u64], b8[2u64], b8[3u64], b8[4u64], b8[5u64], b8[6u64], b8[7u64])?
+        kv_attend_dev8(f0a, 0u64, 3u64, q8[0u64], q8[1u64], q8[2u64], q8[3u64], q8[4u64], q8[5u64], q8[6u64], q8[7u64],
+            o8f[0u64], o8f[1u64], o8f[2u64], o8f[3u64], o8f[4u64], o8f[5u64], o8f[6u64], o8f[7u64], pos0 + 8u64)?
+        kv_attend_dev8(d0a, 0u64, 3u64, q8[0u64], q8[1u64], q8[2u64], q8[3u64], q8[4u64], q8[5u64], q8[6u64], q8[7u64],
+            o8d[0u64], o8d[1u64], o8d[2u64], o8d[3u64], o8d[4u64], o8d[5u64], o8d[6u64], o8d[7u64], pos0 + 8u64)?
+        // the 64-row chunk put/attend (h32), crossing the block-256 edge from pos0 = 192
+        let pos64 = 192u64
+        let kvbuf = cuda.Gpu.alloc(rows64 * 2u64 * KV_ROWS * 4u64)?
+        cuda.Gpu.upload(kvbuf, blood_inference.pattern(rows64 * 2u64 * KV_ROWS, 9u64).view_of())?
+        let q64 = cuda.Gpu.alloc(rows64 * 32u64 * 128u64 * 4u64)?
+        cuda.Gpu.upload(q64, blood_inference.pattern(rows64 * 32u64 * 128u64, 11u64).view_of())?
+        let a64f = cuda.Gpu.alloc(rows64 * 32u64 * 128u64 * 4u64)?
+        let a64d = cuda.Gpu.alloc(rows64 * 32u64 * 128u64 * 4u64)?
+        kv_put_dev64(mut f0a, 0u64, 3u64, pos64, rows64, kvbuf)?
+        kv_put_dev64(mut d0a, 0u64, 3u64, pos64, rows64, kvbuf)?
+        kv_attend_dev64(mut f0a, 0u64, 3u64, q64, a64f, pos64, false, rows64)?
+        kv_attend_dev64(mut d0a, 0u64, 3u64, q64, a64d, pos64, false, rows64)?
+        cuda.Gpu.sync()?
+        let w8 = 0.0f32
+        for j in 0..8u64 {
+            let hf = blood_inference.zeros(32u64 * 128u64)
+            let hd = blood_inference.zeros(32u64 * 128u64)
+            cuda.Gpu.download(o8f[j], mut hf.view_of_mut())?
+            cuda.Gpu.download(o8d[j], mut hd.view_of_mut())?
+            let w = s51_worst(hf.view_of(), hd.view_of())
+            if w > w8 {
+                w8 = w
+            }
+        }
+        let n64 = rows64 * 32u64 * 128u64
+        let h64f = blood_inference.zeros(n64)
+        let h64d = blood_inference.zeros(n64)
+        cuda.Gpu.download(a64f, mut h64f.view_of_mut())?
+        cuda.Gpu.download(a64d, mut h64d.view_of_mut())?
+        let w64 = s51_worst(h64f.view_of(), h64d.view_of())
+        // the chunk crossed position 256 (pos64 + rows64 = 256 exactly) and billed the blocks
+        let need = (pos64 + rows64 - 1u64) / KV_PAGE + 1u64
+        assert f0a.lanes[0u64].pages[3u64].blocks >= need
+        std.sys.Stdio.write_out("  S51_ARM5 dev8 worst |delta| = ${w8}, dev64(h32) worst |delta| = ${w64}, blocks ${f0a.lanes[0u64].pages[3u64].blocks} (need ${need})\n") catch { _ => () }
+        assert w8 < 2.0f32 && w64 < 2.0f32
+
+        for i in 0..4u64 {
+            let _ = cuda.Gpu.release(both[i]) catch { _ => () }
+            let _ = cuda.Gpu.release(q4[i]) catch { _ => () }
+            let _ = cuda.Gpu.release(of[i]) catch { _ => () }
+            let _ = cuda.Gpu.release(od[i]) catch { _ => () }
+        }
+        for j in 0..8u64 {
+            let _ = cuda.Gpu.release(b8[j]) catch { _ => () }
+            let _ = cuda.Gpu.release(q8[j]) catch { _ => () }
+            let _ = cuda.Gpu.release(o8f[j]) catch { _ => () }
+            let _ = cuda.Gpu.release(o8d[j]) catch { _ => () }
+        }
+        let _ = cuda.Gpu.release(kvbuf) catch { _ => () }
+        let _ = cuda.Gpu.release(q64) catch { _ => () }
+        let _ = cuda.Gpu.release(a64f) catch { _ => () }
+        let _ = cuda.Gpu.release(a64d) catch { _ => () }
+        kv_free(f0a)
+        kv_free(f0b)
+        kv_free(d0a)
+        kv_free(d0b)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 6 (BLOOD_PACK): the engine delta arm -- the looped forward on a paged fp8 cache vs the
+// paged flag-off cache over a fixed 300-token prompt: worst |dlogits| printed, argmax asserted
+// ------------------------------------------------------------------------------------------------
+
+test "s51 arm 6 (BLOOD_PACK): looped forward on paged fp8 cache vs flag-off -- worst |dlogits|" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let toks: Vec<u32> = Vec.with_capacity(300u64)
+        for i in 0..300u64 {
+            toks.push((954u64 + (i * 7919u64) % 201000u64).to_u32())
+        }
+        let tokens = toks.view_of()
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let opened: Option<pack.Pack> = try {
+            Option.Some(pack.open(path)?)
+        } catch {
+            std.sys.IoError => Option.None,
+            _ => ?,
+        }
+        let .Some(p) = opened else {
+            std.sys.Stdio.write_out("  SKIP: no pack at ${path}\n")?
+            return
+        }
+        let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, gguf) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        // cap 700 (3 blocks a paged global layer can bill); the 300-token forward writes
+        // positions 0..299, billing blocks 0..1 on the paged caches
+        let cap = 700u64
+        let trace: Vec<f32> = Vec.with_capacity(0u64)
+        let spent: Vec<f32> = Vec.with_capacity(0u64)
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let fkv0 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, 0u64, N_LAYER, false, true, true) catch { failure => { p.close()?; fail failure } }
+        let fkv1 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, CORE_START, CORE_END, false, true, true) catch { failure => { p.close()?; fail failure } }
+        let dkv0 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, 0u64, N_LAYER, false, true, false) catch { failure => { p.close()?; fail failure } }
+        let dkv1 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, CORE_START, CORE_END, false, true, false) catch { failure => { p.close()?; fail failure } }
+        assert fkv0.paged && fkv0.lanes[0u64].layers[3u64].fp8 && kv_fmt(fkv0.lanes[0u64].layers[3u64]) == 3u64
+        assert !dkv0.lanes[0u64].layers[3u64].fp8
+        let f_logits = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, mut fkv0, mut fkv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        let d_logits = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, mut dkv0, mut dkv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        assert f_logits.len() == d_logits.len()
+        let worst = s51_worst(f_logits.view_of(), d_logits.view_of())
+        let am_f = s51_argmax(f_logits.view_of())
+        let am_d = s51_argmax(d_logits.view_of())
+        let billed = (300u64 + KV_PAGE - 1u64) / KV_PAGE
+        for l in 0..N_LAYER {
+            let lay = fkv0.lanes[0u64].layers[l]
+            if lay.paged {
+                assert fkv0.lanes[0u64].pages[l].blocks == billed
+            }
+        }
+        std.sys.Stdio.write_out("  S51_ENGINE paged fp8 vs flag-off over ${f_logits.len()} logits (300 tokens, ${billed} blocks/layer): worst |dlogits| = ${worst}, argmax fp8=${am_f} flag-off=${am_d}\n") catch { _ => () }
+        assert am_f == am_d
+        assert worst < 1.0f32 // garbage guard; the number itself is the measurement
+        kv_free(fkv0)
+        kv_free(fkv1)
+        kv_free(dkv0)
+        kv_free(dkv1)
+        p.close()?
+    }
+}

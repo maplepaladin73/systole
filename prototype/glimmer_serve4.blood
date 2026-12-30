@@ -1340,7 +1340,10 @@ fn serve_lanes(port: i32, lanes: u64)
         // vibe/kv-paging (WORKPLAN 3.1, BLOOD_KV_PAGED=on, default off): the serving pair's global
         // layers are paged block tables -- blocks of KV_PAGE=256 positions allocated on first
         // touch -- so a lane pays for the context it uses, not the full cap up front.
-        let (kv0, kv1) = kv_new_lanes_fp4(lanes, cap, kv_i16_on(), kv_paged_on())?
+        // vibe/kv-fp8 (WORKPLAN-R2 B2, BLOOD_KV_FP8=on, default off): the paged global layers of
+        // the serving pair store E4M3 fp8 cells (fmt 3) instead of NVFP4 -- no effect unless
+        // BLOOD_KV_PAGED is also on, since only paged layers can be fp8.
+        let (kv0, kv1) = kv_new_lanes_fp4(lanes, cap, kv_i16_on(), kv_paged_on(), kv_fp8_on())?
         // The prompt-prefix pool: cached prompts' KV, so a request that extends one starts prefill
         // at the cut instead of from empty. Allocated once here so no request path ever allocates.
         // vibe/prefix-pool (PR #84, WORKPLAN 1.3): BLOOD_PREFIX_POOL=N (default 1) makes it an LRU
@@ -1349,8 +1352,8 @@ fn serve_lanes(port: i32, lanes: u64)
         // slot and captures past that are refused). Default N=1 allocates and behaves exactly like
         // main's single entry -- the zz_s44 gate proves the two byte-identical.
         let pool_n = prefix_pool_env_n()
-        let pool_budget = prefix_pool_env_budget(kv_i16_on())
-        let pool = prefix_set_new(pool_n, pool_budget, kv_i16_on(), kv_paged_on())?
+        let pool_budget = prefix_pool_env_budget(kv_i16_on(), kv_fp8_on())
+        let pool = prefix_set_new(pool_n, pool_budget, kv_i16_on(), kv_paged_on(), kv_fp8_on())?
         if pool_n > 1u64 || pool_budget != pool.entry_bytes {
             std.sys.Stdio.write_out("  prefix pool: ${pool.cap} entries, ${pool.funded} funded, entry ${pool.entry_bytes} B, budget ${pool.budget} B\n") catch { _ => () }
         }
@@ -1363,6 +1366,13 @@ fn serve_lanes(port: i32, lanes: u64)
             let lane_full = kv_lane_bytes_full(kv0, 0u64)
             let lane_now = kv_lane_bytes_actual(kv0, 0u64)
             std.sys.Stdio.write_out("  kv paged: per lane at cap ${cap}: full-cap ${lane_full} B, allocated now ${lane_now} B (block ${KV_PAGE} positions, grown on first touch)\n") catch { _ => () }
+        }
+        // vibe/kv-fp8: with BLOOD_KV_FP8=on the paged global layers hold E4M3 cells (528 B a
+        // position, the int8 size) instead of NVFP4's 288, printed only when the flag is on.
+        if kv_fp8_on() {
+            let f8 = kv_range_bytes_kind_i16(0u64, N_LAYER, cap, KV_RING, true, false, true)
+            let f4 = kv_range_bytes_kind_i16(0u64, N_LAYER, cap, KV_RING, true, false, false)
+            std.sys.Stdio.write_out("  kv fp8: paged global layers E4M3 (fmt 3, 528 B/pos) vs NVFP4 288 B/pos at cap ${cap}: ${f8} B vs ${f4} B per lane\n") catch { _ => () }
         }
         // vibe/spec-i16: the i16 rings' memory math at startup -- the windowed layers hold
         // 1024 + 16 B a position instead of int8's 512 + 16, so the delta is 512 B a ring
