@@ -98,6 +98,8 @@ Package {
             "bi_a4_quantize",
             "bi_gemm_nvfp4_a4",
             "bi_a4_ref",
+            "bi_a4_set_tile",
+            "bi_a4_tile_mode",
             "bi_elem_norm",
             "bi_elem_silu",
             "bi_elem_add",

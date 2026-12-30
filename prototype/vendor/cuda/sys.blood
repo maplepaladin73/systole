@@ -523,6 +523,12 @@ pub extern service Sys {
     priv fn bi_gemm_nvfp4_a4(wcodes: i64, wscales: i64, acodes: i64, ascales: i64,
                              gs: i64, y: i64, rows: i64, cols: i64, ts_bits: i64,
                              tokens: i64) -> i32 = "bi_gemm_nvfp4_a4";
+    /// WORKPLAN-R2 item C1 BLOOD_GEMM_A4_TILE (default unset): runtime override of the
+    /// gemm_nvfp4_a4 mode bi_kernels_init derived from the env -- v != 0 selects the tile
+    /// twin gemm_nvfp4_a4_t (compiled only when the env var was set), 0 the stock kernel.
+    priv fn bi_a4_set_tile(v: i64) -> i32 = "bi_a4_set_tile";
+    /// The effective gemm_nvfp4_a4 mode: 0 stock, 1 tile twin.
+    priv fn bi_a4_tile_mode() -> i32 = "bi_a4_tile_mode";
     priv fn bi_a4_ref(wcodes: i64, wscales: i64, acodes: i64, ascales: i64,
                       gs: i64, y: i64, rows: i64, cols: i64, ts_bits: i64,
                       tokens: i64) -> i32 = "bi_a4_ref";

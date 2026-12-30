@@ -1,0 +1,484 @@
+/// s58 gate: WORKPLAN-R2 item C1 (PR #91) -- BLOOD_GEMM_A4_TILE, the tile/ring/block-order
+/// twin of the prefill W4A4 GEMM `gemm_nvfp4_a4` (shim.c), default OFF.
+///
+/// The change: with BLOOD_GEMM_A4_TILE="BRxBTxSTxPFxTHREADS[xMINB[xGORDER]]" set to a valid
+/// non-default config, bi_kernels_init appends a renamed second copy of BI_A4_SRC to the
+/// NVRTC translation unit (prelude overrides the A4_* tile macros, every a4_* identifier
+/// is #define-renamed to a4t_*), producing `gemm_nvfp4_a4_t`; bi_gemm_nvfp4_a4 launches it
+/// with its own tile/threads/smem/grid geometry.  Unset (or stock-valued, or invalid): no
+/// twin is compiled, the source string is exactly the flag-off one, and the flag-off PTX
+/// was verified byte-identical to origin/main's (CPU-side NVRTC diff), so flag-off logits
+/// are byte-identical to main by construction -- the served s36/s9 gates with the env
+/// unset re-check that on engine-scale shapes.
+///
+/// Why the twin is bit-identical to the stock kernel on the same inputs: the only thing a
+/// config changes is the tile shape (BR weight rows x BT tokens a block), the ring depth
+/// (ST stages / PF prefetch), the block size, the launch_bounds min-blocks and the
+/// blockIdx decomposition (GORDER).  The per-element mma order is untouched: every output
+/// element still accumulates the same mma.sync mxf4nvf4 m16n8k64 sequence over the same
+/// K chunks (A4_CH = 128 = 2 x k64, ascending c, the only non-parameterizable macro), and
+/// each fragment still maps lane -> (row, k) identically.  Tile shape does not reorder a
+/// single accumulator.  g1 asserts this empirically: worst |d| == 0 AND bit-mismatch
+/// count == 0 (to_bits) vs the stock kernel on the same device planes.
+///
+/// Arms:
+///   arm 1 (CPU): the blood mirror of bi_a4_tile_fields/bi_a4_tile_config -- grammar,
+///        constraints (BR == THREADS/2, BT multiple of 16 and <= THREADS, 1 <= PF < ST <= 8,
+///        MINB 1..4, GORDER 0/1, smem <= 227 KiB) and the stock-valued/invalid -> mode 0.
+///   g1 (GPU): a4_tile_mode() == the mirror of the env; then bit-identity twin-vs-stock on
+///        the five engine layer shapes (rows,cols) = (8704,6656) (6656,4096) (19968,6656)
+///        (19968,6656) (6656,19968) at 512 and 2048 tokens with quantized activations, plus
+///        the 48-row tail shape at 100/512 tokens against the scalar a4_ref (<= 0.05).
+///        With the env unset (mode 0) the twin does not exist and the arm only checks mode.
+///   g2 (GPU): rate -- per-shape us / weight MB/s / TFLOPS for stock and twin at 512 and
+///        2048 tokens (flush between reps, flush minimum subtracted), the per-chunk projection
+///        (68 layer calls, 18.51 GB a w=2048 chunk), and the guard: at 2048 tokens the twin's
+///        five-shape total must not exceed 1.10x stock (the s32 guard).
+///
+/// GPU window commands (never run in a CPU window; `blood check` type-checks this file):
+///   cd prototype
+///   blood test zz_s58_gemm_a4_tile.blood --release --show-output -k "s58"            (flag off)
+///   BLOOD_GEMM_A4_TILE=128x128x4x3x256 blood test zz_s58_gemm_a4_tile.blood --release --show-output -k "s58"
+///   BLOOD_GEMM_A4_TILE=128x128x3x2x256x2 ...   BLOOD_GEMM_A4_TILE=256x128x3x2x512x1 ...
+///   BLOOD_GEMM_A4_TILE=128x64x4x3x256x1x1 ...   (GORDER=1 launch-geometry arm)
+namespace glimmer
+
+priv const S58_TS: f32 = 0.00016421f32
+priv const S58_REPS: u64 = 4u64
+/// Layer calls one w=2048 chunk runs: 52 (pass 0 + coda) + 16 (the core re-run) = 68.
+priv const S58_LAYER_CALLS: f32 = 68.0f32
+/// Weight bytes those 68 calls stream: 68 x 272,203,776 B (the five projections).
+priv const S58_CHUNK_BYTES: u64 = 18_509_856_768u64
+priv const S58_FLUSH_ROWS: u64 = 16384u64
+priv const S58_FLUSH_COLS: u64 = 19968u64
+priv const S58_PAR_ROWS: u64 = 48u64
+priv const S58_PAR_COLS: u64 = 6656u64
+
+/// The five layer projection shapes (rows, cols), the order `layer_shape` produces them.
+priv fn s58_shape_rows(i: u64) -> u64 {
+    match i {
+        0u64 => 8704u64,    // attn q|gate|k|v
+        1u64 => 6656u64,    // attn output
+        2u64 => 19968u64,   // ffn gate
+        3u64 => 19968u64,   // ffn up
+        _ => 6656u64,      // ffn down
+    }
+}
+priv fn s58_shape_cols(i: u64) -> u64 {
+    match i {
+        0u64 => 6656u64,
+        1u64 => 4096u64,
+        2u64 => 6656u64,
+        3u64 => 6656u64,
+        _ => 19968u64,
+    }
+}
+priv fn s58_shape_name(i: u64) -> str {
+    match i {
+        0u64 => "attn q|gate|k|v",
+        1u64 => "attn output    ",
+        2u64 => "ffn gate       ",
+        3u64 => "ffn up         ",
+        _ => "ffn down       ",
+    }
+}
+
+/// Made-up NVFP4 planes (device code order), varied enough that a wrong index cannot hide.
+priv struct S58Planes {
+    codes: Vec<u8>
+    scales: Vec<u8>
+}
+priv fn s58_planes(rows: u64, cols: u64) -> S58Planes {
+    let codes: Vec<u8> = Vec.with_capacity(rows * cols / 2u64)
+    for i in 0..rows * cols / 2u64 {
+        codes.push(((i * 37u64 + (i / 8u64) * 11u64) % 256u64).to_u8())
+    }
+    let groups = cols / 16u64
+    let scales: Vec<u8> = Vec.with_capacity(rows * groups)
+    for r in 0..rows {
+        for g in 0..groups {
+            scales.push(((r * 13u64 + g * 29u64) % 256u64).to_u8())
+        }
+    }
+    S58Planes { codes: codes, scales: scales }
+}
+
+priv fn s58_product_bytes(rows: u64, cols: u64) -> u64 {
+    rows * (cols / 2u64) + rows * (cols / 16u64)
+}
+
+/// Fill a device buffer with a repeating 4096-float pattern (host upload, one chunk a time).
+priv fn s58_fill(dev: cuda.Buffer, chunk: [f32]) needs { cuda.Gpu } fails { cuda.Error } {
+    let total = dev.bytes / 4u64
+    let at: u64 = 0u64
+    while at < total {
+        cuda.Gpu.upload_at(dev, at, chunk)?
+        at = at + chunk.len()
+    }
+}
+
+priv fn s58_gemm(wcodes: cuda.Buffer, wscales: cuda.Buffer, acodes: cuda.Buffer,
+                 ascales: cuda.Buffer, gs: cuda.Buffer, y: cuda.Buffer,
+                 rows: u64, cols: u64, tokens: u64) needs { cuda.Gpu } fails { cuda.Error } {
+    cuda.Gpu.gemm_nvfp4_a4(wcodes, wscales, acodes, ascales, gs, y, rows, cols, S58_TS, tokens)?
+}
+priv fn s58_ref(wcodes: cuda.Buffer, wscales: cuda.Buffer, acodes: cuda.Buffer,
+                ascales: cuda.Buffer, gs: cuda.Buffer, y: cuda.Buffer,
+                rows: u64, cols: u64, tokens: u64) needs { cuda.Gpu } fails { cuda.Error } {
+    cuda.Gpu.a4_ref(wcodes, wscales, acodes, ascales, gs, y, rows, cols, S58_TS, tokens)?
+}
+priv fn s58_quant(x: cuda.Buffer, codes: cuda.Buffer, scales: cuda.Buffer, gs: cuda.Buffer,
+                  cols: u64, tokens: u64) needs { cuda.Gpu } fails { cuda.Error } {
+    cuda.Gpu.a4_quantize(x, codes, scales, gs, cols, tokens)?
+}
+
+/// Worst |a - b| over the n floats at the two offsets.
+priv fn s58_worst(a: [f32], aoff: u64, b: [f32], boff: u64, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (a[aoff + i] - b[boff + i]).abs()
+        if d > most { most = d }
+    }
+    most
+}
+
+/// Count of bit-level mismatches (to_bits) -- the bit-identity measure.
+priv fn s58_mismatch(a: [f32], b: [f32], n: u64) -> u64 {
+    let bad: u64 = 0u64
+    for i in 0..n {
+        if a[i].to_bits() != b[i].to_bits() { bad = bad + 1u64 }
+    }
+    bad
+}
+
+/// The repeating f32 fill pattern (4096 values, varied enough that a wrong offset shows).
+priv fn s58_chunk_pattern() -> Vec<f32> {
+    let a: Vec<f32> = Vec.with_capacity(4096u64)
+    for i in 0..4096u64 {
+        a.push((i % 23u64).to_f32() * 0.03125f32 - 0.34375f32)
+    }
+    a
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 1 (CPU): the blood mirror of bi_a4_tile_fields / bi_a4_tile_config (shim.c)
+// ------------------------------------------------------------------------------------------------
+
+/// "BRxBTxSTxPFxTHREADS[xMINB[xGORDER]]" -- 5 to 7 numeric fields; a missing tail keeps the
+/// stock default.  Returns the 7 values, or none when the string is not a config.
+priv fn s58_parse(e: Option<str>) -> Option<[i64; 7]> {
+    match e {
+        Option.None => { return Option.Some([128i64, 64i64, 4i64, 3i64, 256i64, 1i64, 0i64]) }
+        Option.Some(s) => {
+            if s.is_empty() { return Option.None }
+            let parts = s.split("x")
+            let n = parts.len()
+            if n < 5u64 || n > 7u64 { return Option.None }
+            let v: [i64; 7] = [128i64, 64i64, 4i64, 3i64, 256i64, 1i64, 0i64]
+            for i in 0..n {
+                let x = std.num.parse_u64(parts[i].trim()) ?? 4097u64
+                if x > 4096u64 { return Option.None }
+                v[i] = x.to_i64()
+            }
+            return Option.Some(v)
+        }
+    }
+}
+
+/// The mode bi_a4_read_env derives: 1 only for a valid NON-default config, else 0.
+priv fn s58_env_mode(e: Option<str>) -> i32 {
+    match s58_parse(e) {
+        Option.None => { return 0i32 }
+        Option.Some(v) => {
+            let th = v[4]
+            if th != 128i64 && th != 256i64 && th != 512i64 { return 0i32 }
+            if v[0] != th / 2i64 { return 0i32 }                       // BR == THREADS/2
+            if v[1] <= 0i64 || v[1] % 16i64 != 0i64 || v[1] > th { return 0i32 }
+            if v[2] < 2i64 || v[2] > 8i64 { return 0i32 }
+            if v[3] < 1i64 || v[3] >= v[2] { return 0i32 }             // 1 <= PF < ST
+            if v[5] < 1i64 || v[5] > 4i64 { return 0i32 }
+            if v[6] != 0i64 && v[6] != 1i64 { return 0i32 }
+            let sm = v[2] * (72i64 * v[0] + 72i64 * v[1])
+            if sm > 232448i64 { return 0i32 }                        // 227 KiB opt-in cap
+            if v[0] == 128i64 && v[1] == 64i64 && v[2] == 4i64 && v[3] == 3i64
+                && v[4] == 256i64 && v[5] == 1i64 && v[6] == 0i64 { return 0i32 }
+            return 1i32
+        }
+    }
+}
+
+test "s58 arm 1 (CPU): BLOOD_GEMM_A4_TILE grammar mirror -- valid non-default configs give mode 1, everything else mode 0" {
+    provide { std.sys.Host } {
+        assert s58_env_mode(Option.None) == 0i32
+        assert s58_env_mode(Option.Some("")) == 0i32
+        assert s58_env_mode(Option.Some("bogus")) == 0i32
+        assert s58_env_mode(Option.Some("128x64x4x3")) == 0i32          // too few fields
+        assert s58_env_mode(Option.Some("128x64x4x3x256")) == 0i32     // stock values -> off
+        assert s58_env_mode(Option.Some("128x64x4x3x256x1")) == 0i32
+        assert s58_env_mode(Option.Some("128x64x4x3x256x1x0")) == 0i32
+        assert s58_env_mode(Option.Some("128x128x4x3x256")) == 1i32
+        assert s58_env_mode(Option.Some("128x128x3x2x256x2")) == 1i32
+        assert s58_env_mode(Option.Some("256x128x3x2x512x1x1")) == 1i32
+        assert s58_env_mode(Option.Some("64x64x4x3x128")) == 1i32
+        assert s58_env_mode(Option.Some("128x64x6x5x256")) == 1i32
+        assert s58_env_mode(Option.Some("129x64x4x3x256")) == 0i32       // BR != THREADS/2
+        assert s58_env_mode(Option.Some("128x64x4x3x384")) == 0i32       // bad thread count
+        assert s58_env_mode(Option.Some("128x48x4x3x256")) == 0i32       // BT not a multiple of 16
+        assert s58_env_mode(Option.Some("128x256x4x3x256")) == 0i32      // BT > THREADS
+        assert s58_env_mode(Option.Some("128x64x4x4x256")) == 0i32       // PF >= ST
+        assert s58_env_mode(Option.Some("128x64x9x3x256")) == 0i32       // ST > 8
+        assert s58_env_mode(Option.Some("128x64x4x0x256")) == 0i32       // PF < 1
+        assert s58_env_mode(Option.Some("128x64x4x3x256x5")) == 0i32     // MINB > 4
+        assert s58_env_mode(Option.Some("128x64x4x3x256x1x2")) == 0i32   // GORDER > 1
+        assert s58_env_mode(Option.Some("256x256x8x7x512")) == 0i32     // smem over the cap
+        assert s58_env_mode(Option.Some("128x64x4x3x256x1x0x1")) == 0i32 // 8 fields
+        let e = std.sys.Env.var("BLOOD_GEMM_A4_TILE")
+        assert s58_env_mode(e) == s58_env_mode(std.sys.Env.var("BLOOD_GEMM_A4_TILE"))
+        let estr = match e { Option.Some(s) => s, Option.None => "<unset>" }
+        std.sys.Stdio.write_out("  s58 arm 1: BLOOD_GEMM_A4_TILE=${estr} -> mode ${s58_env_mode(e)}\n") catch { _ => () }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// g1 (GPU): bit-identity of the twin vs the stock kernel on the same device planes
+// ------------------------------------------------------------------------------------------------
+
+test "s58 g1 (GPU): gemm_nvfp4_a4_t is bit-identical to stock gemm_nvfp4_a4 (engine shapes + tail)" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        let e = std.sys.Env.var("BLOOD_GEMM_A4_TILE")
+        let mode = cuda.Gpu.a4_tile_mode()?
+        let estr = match e { Option.Some(s) => s, Option.None => "<unset>" }
+        std.sys.Stdio.write_out("  s58 g1: BLOOD_GEMM_A4_TILE=${estr} shim mode=${mode} mirror=${s58_env_mode(e)}\n")?
+        assert mode == s58_env_mode(e)
+        if mode == 0 {
+            std.sys.Stdio.write_out("  flag off: no twin compiled; the stock launch IS the flag-off path (flag-off PTX byte-identical to origin/main, verified CPU-side)\n")?
+        } else {
+            let chunk = s58_chunk_pattern()
+            // the five layer shapes' weight planes
+            let wc: Vec<cuda.Buffer> = Vec.with_capacity(5u64)
+            let ws: Vec<cuda.Buffer> = Vec.with_capacity(5u64)
+            for i in 0..5u64 {
+                let rows = s58_shape_rows(i)
+                let cols = s58_shape_cols(i)
+                let pl = s58_planes(rows, cols)
+                let dc = cuda.Gpu.alloc(pl.codes.len())?
+                let ds = cuda.Gpu.alloc(pl.scales.len())?
+                cuda.Gpu.upload_bytes(dc, pl.codes.view_of())?
+                cuda.Gpu.upload_bytes(ds, pl.scales.view_of())?
+                wc.push(dc)
+                ws.push(ds)
+            }
+            // the widest activation/output set (shared across shapes, as in zz_s32)
+            let x = cuda.Gpu.alloc(2048u64 * S58_FLUSH_COLS * 4u64)?
+            let acodes = cuda.Gpu.alloc(2048u64 * (S58_FLUSH_COLS / 2u64))?
+            let ascales = cuda.Gpu.alloc(2048u64 * (S58_FLUSH_COLS / 16u64))?
+            let gs = cuda.Gpu.alloc(2048u64 * 4u64)?
+            let y0 = cuda.Gpu.alloc(2048u64 * 19968u64 * 4u64)?
+            let y1 = cuda.Gpu.alloc(2048u64 * 19968u64 * 4u64)?
+            s58_fill(x, chunk.view_of())?
+            // the small parity shape (48 rows: narrower than one 128-row tile)
+            let ppl = s58_planes(S58_PAR_ROWS, S58_PAR_COLS)
+            let pcodes = cuda.Gpu.alloc(ppl.codes.len())?
+            let pscales = cuda.Gpu.alloc(ppl.scales.len())?
+            cuda.Gpu.upload_bytes(pcodes, ppl.codes.view_of())?
+            cuda.Gpu.upload_bytes(pscales, ppl.scales.view_of())?
+            let px = cuda.Gpu.alloc(512u64 * S58_PAR_COLS * 4u64)?
+            let pacodes = cuda.Gpu.alloc(512u64 * (S58_PAR_COLS / 2u64))?
+            let pascales = cuda.Gpu.alloc(512u64 * (S58_PAR_COLS / 16u64))?
+            let pgs = cuda.Gpu.alloc(512u64 * 4u64)?
+            let py0 = cuda.Gpu.alloc(512u64 * S58_PAR_ROWS * 4u64)?
+            let py1 = cuda.Gpu.alloc(512u64 * S58_PAR_ROWS * 4u64)?
+            let pyref = cuda.Gpu.alloc(512u64 * S58_PAR_ROWS * 4u64)?
+            s58_fill(px, chunk.view_of())?
+            cuda.Gpu.sync()?
+
+            // ---- engine shapes at 512 and 2048 tokens: twin vs stock, bit-identical --------
+            let ptoks: [u64; 2] = [512u64, 2048u64]
+            for ki in 0..2u64 {
+                let tk = ptoks[ki]
+                for i in 0..5u64 {
+                    let rows = s58_shape_rows(i)
+                    let cols = s58_shape_cols(i)
+                    s58_quant(x, acodes, ascales, gs, cols, tk)?
+                    cuda.Gpu.a4_set_tile(false)?
+                    s58_gemm(wc[i], ws[i], acodes, ascales, gs, y0, rows, cols, tk)?
+                    cuda.Gpu.a4_set_tile(true)?
+                    s58_gemm(wc[i], ws[i], acodes, ascales, gs, y1, rows, cols, tk)?
+                    cuda.Gpu.a4_set_tile(false)?
+                    cuda.Gpu.sync()?
+                    let n = tk * rows
+                    let a = blood_inference.zeros(n)
+                    let b = blood_inference.zeros(n)
+                    cuda.Gpu.download_at(mut a.view_of_mut(), 0u64, y0, 0u64, n)?
+                    cuda.Gpu.download_at(mut b.view_of_mut(), 0u64, y1, 0u64, n)?
+                    let bad = s58_mismatch(a.view_of(), b.view_of(), n)
+                    let w = s58_worst(a.view_of(), 0u64, b.view_of(), 0u64, n)
+                    std.sys.Stdio.write_out("  parity ${s58_shape_name(i)} ${rows}x${cols} @ ${tk}: twin-vs-stock worst ${w}, bit-mismatch ${bad}/${n}\n")?
+                    assert w == 0.0f32
+                    assert bad == 0u64
+                }
+            }
+            // ---- the 48-row tail shape at 100/512 tokens, twin vs stock AND scalar a4_ref ---
+            let ttoks: [u64; 2] = [100u64, 512u64]
+            for ki in 0..2u64 {
+                let tk = ttoks[ki]
+                s58_quant(px, pacodes, pascales, pgs, S58_PAR_COLS, tk)?
+                cuda.Gpu.a4_set_tile(false)?
+                s58_gemm(pcodes, pscales, pacodes, pascales, pgs, py0, S58_PAR_ROWS, S58_PAR_COLS, tk)?
+                s58_ref(pcodes, pscales, pacodes, pascales, pgs, pyref, S58_PAR_ROWS, S58_PAR_COLS, tk)?
+                cuda.Gpu.a4_set_tile(true)?
+                s58_gemm(pcodes, pscales, pacodes, pascales, pgs, py1, S58_PAR_ROWS, S58_PAR_COLS, tk)?
+                cuda.Gpu.a4_set_tile(false)?
+                cuda.Gpu.sync()?
+                let n = tk * S58_PAR_ROWS
+                let a = blood_inference.zeros(n)
+                let b = blood_inference.zeros(n)
+                let r = blood_inference.zeros(n)
+                cuda.Gpu.download_at(mut a.view_of_mut(), 0u64, py0, 0u64, n)?
+                cuda.Gpu.download_at(mut b.view_of_mut(), 0u64, py1, 0u64, n)?
+                cuda.Gpu.download_at(mut r.view_of_mut(), 0u64, pyref, 0u64, n)?
+                let bad = s58_mismatch(a.view_of(), b.view_of(), n)
+                let w_ts = s58_worst(a.view_of(), 0u64, b.view_of(), 0u64, n)
+                let w_sr = s58_worst(a.view_of(), 0u64, r.view_of(), 0u64, n)
+                let w_tr = s58_worst(b.view_of(), 0u64, r.view_of(), 0u64, n)
+                std.sys.Stdio.write_out("  parity tail ${S58_PAR_ROWS}x${S58_PAR_COLS} @ ${tk}: twin-stock ${w_ts} (bits ${bad}), stock-ref ${w_sr}, twin-ref ${w_tr}\n")?
+                assert bad == 0u64
+                assert w_ts == 0.0f32
+                assert w_sr <= 0.05f32
+                assert w_tr <= 0.05f32
+            }
+            // the runtime switch round-trips
+            cuda.Gpu.a4_set_tile(true)?
+            assert cuda.Gpu.a4_tile_mode()? == 1i32
+            cuda.Gpu.a4_set_tile(false)?
+            assert cuda.Gpu.a4_tile_mode()? == 0i32
+            let _ = blood_inference.try_release(x)
+            let _ = blood_inference.try_release(acodes)
+            let _ = blood_inference.try_release(ascales)
+            let _ = blood_inference.try_release(gs)
+            let _ = blood_inference.try_release(y0)
+            let _ = blood_inference.try_release(y1)
+            let _ = blood_inference.try_release(px)
+            let _ = blood_inference.try_release(pacodes)
+            let _ = blood_inference.try_release(pascales)
+            let _ = blood_inference.try_release(pgs)
+            let _ = blood_inference.try_release(py0)
+            let _ = blood_inference.try_release(py1)
+            let _ = blood_inference.try_release(pyref)
+            let _ = blood_inference.try_release(pcodes)
+            let _ = blood_inference.try_release(pscales)
+            for i in 0..5u64 {
+                let _ = blood_inference.try_release(wc[i])
+                let _ = blood_inference.try_release(ws[i])
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// g2 (GPU): rate -- stock vs twin per shape, per-chunk projection, 1.10x guard at 2048
+// ------------------------------------------------------------------------------------------------
+
+test "s58 g2 (GPU): per-shape gemm us / weight MB/s / TFLOPS, stock vs twin, and the per-chunk projection" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        let mode = cuda.Gpu.a4_tile_mode()?
+        if mode == 0 {
+            std.sys.Stdio.write_out("  s58 g2: flag off (mode 0), no twin to race -- run with BLOOD_GEMM_A4_TILE=<config>\n")?
+        } else {
+            let chunk = s58_chunk_pattern()
+            let wc: Vec<cuda.Buffer> = Vec.with_capacity(5u64)
+            let ws: Vec<cuda.Buffer> = Vec.with_capacity(5u64)
+            for i in 0..5u64 {
+                let rows = s58_shape_rows(i)
+                let cols = s58_shape_cols(i)
+                let pl = s58_planes(rows, cols)
+                let dc = cuda.Gpu.alloc(pl.codes.len())?
+                let ds = cuda.Gpu.alloc(pl.scales.len())?
+                cuda.Gpu.upload_bytes(dc, pl.codes.view_of())?
+                cuda.Gpu.upload_bytes(ds, pl.scales.view_of())?
+                wc.push(dc)
+                ws.push(ds)
+            }
+            let fpl = s58_planes(S58_FLUSH_ROWS, S58_FLUSH_COLS)
+            let fcodes = cuda.Gpu.alloc(fpl.codes.len())?
+            let fscales = cuda.Gpu.alloc(fpl.scales.len())?
+            cuda.Gpu.upload_bytes(fcodes, fpl.codes.view_of())?
+            cuda.Gpu.upload_bytes(fscales, fpl.scales.view_of())?
+            let x = cuda.Gpu.alloc(2048u64 * S58_FLUSH_COLS * 4u64)?
+            let acodes = cuda.Gpu.alloc(2048u64 * (S58_FLUSH_COLS / 2u64))?
+            let ascales = cuda.Gpu.alloc(2048u64 * (S58_FLUSH_COLS / 16u64))?
+            let gs = cuda.Gpu.alloc(2048u64 * 4u64)?
+            let y0 = cuda.Gpu.alloc(2048u64 * 19968u64 * 4u64)?
+            let y1 = cuda.Gpu.alloc(2048u64 * 19968u64 * 4u64)?
+            s58_fill(x, chunk.view_of())?
+            cuda.Gpu.sync()?
+            // flush minimum: the first launches JIT, so take the MINIMUM per-rep flush time
+            let fmin: f32 = 1.0e30f32
+            for _ in 0..S58_REPS {
+                let t0 = std.sys.Clock.now()
+                s58_gemm(fcodes, fscales, acodes, ascales, gs, y0, S58_FLUSH_ROWS, S58_FLUSH_COLS, 64u64)?
+                cuda.Gpu.sync()?
+                let dt = (std.sys.Clock.now() - t0).to_f32() / 1000.0f32
+                if dt < fmin { fmin = dt }
+            }
+            let ttoks: [u64; 2] = [512u64, 2048u64]
+            for ki in 0..2u64 {
+                let tk = ttoks[ki]
+                let sum_s: f32 = 0.0f32
+                let sum_t: f32 = 0.0f32
+                for i in 0..5u64 {
+                    let rows = s58_shape_rows(i)
+                    let cols = s58_shape_cols(i)
+                    s58_quant(x, acodes, ascales, gs, cols, tk)?
+                    cuda.Gpu.a4_set_tile(false)?
+                    let t1 = std.sys.Clock.now()
+                    for _ in 0..S58_REPS {
+                        s58_gemm(wc[i], ws[i], acodes, ascales, gs, y0, rows, cols, tk)?
+                        s58_gemm(fcodes, fscales, acodes, ascales, gs, y0, S58_FLUSH_ROWS, S58_FLUSH_COLS, 64u64)?
+                    }
+                    cuda.Gpu.sync()?
+                    let us_s = ((std.sys.Clock.now() - t1).to_f32() / S58_REPS.to_f32() - fmin) / 1000.0f32
+                    cuda.Gpu.a4_set_tile(true)?
+                    let t2 = std.sys.Clock.now()
+                    for _ in 0..S58_REPS {
+                        s58_gemm(wc[i], ws[i], acodes, ascales, gs, y1, rows, cols, tk)?
+                        s58_gemm(fcodes, fscales, acodes, ascales, gs, y0, S58_FLUSH_ROWS, S58_FLUSH_COLS, 64u64)?
+                    }
+                    cuda.Gpu.sync()?
+                    let us_t = ((std.sys.Clock.now() - t2).to_f32() / S58_REPS.to_f32() - fmin) / 1000.0f32
+                    cuda.Gpu.a4_set_tile(false)?
+                    sum_s = sum_s + us_s
+                    sum_t = sum_t + us_t
+                    let bytes = s58_product_bytes(rows, cols)
+                    let mbs = bytes.to_f32() / us_s
+                    let mbt = bytes.to_f32() / us_t
+                    let flops = 2.0f32 * rows.to_f32() * cols.to_f32() * tk.to_f32()
+                    let tfs = flops / (us_s * 1000000.0f32)
+                    let tft = flops / (us_t * 1000000.0f32)
+                    std.sys.Stdio.write_out("  ${s58_shape_name(i)} ${rows}x${cols} @ ${tk}: stock ${us_s} us (${mbs} MB/s, ${tfs} TFLOPS) | twin ${us_t} us (${mbt} MB/s, ${tft} TFLOPS)\n")?
+                }
+                // the per-chunk projection: 68 layer calls over the five shapes
+                let cs = sum_s * S58_LAYER_CALLS / 1000.0f32
+                let ct = sum_t * S58_LAYER_CALLS / 1000.0f32
+                let gbs = S58_CHUNK_BYTES.to_f32() / (cs * 1000.0f32)
+                let gbt = S58_CHUNK_BYTES.to_f32() / (ct * 1000.0f32)
+                std.sys.Stdio.write_out("  per-chunk gemm @ ${tk} (68 layer calls): stock ${cs} ms (${gbs} GB/s) | twin ${ct} ms (${gbt} GB/s), ratio ${(cs / ct)}\n")?
+                if tk == 2048u64 {
+                    assert ct <= cs * 1.1f32
+                }
+            }
+            let _ = blood_inference.try_release(x)
+            let _ = blood_inference.try_release(acodes)
+            let _ = blood_inference.try_release(ascales)
+            let _ = blood_inference.try_release(gs)
+            let _ = blood_inference.try_release(y0)
+            let _ = blood_inference.try_release(y1)
+            let _ = blood_inference.try_release(fcodes)
+            let _ = blood_inference.try_release(fscales)
+            for i in 0..5u64 {
+                let _ = blood_inference.try_release(wc[i])
+                let _ = blood_inference.try_release(ws[i])
+            }
+        }
+    }
+}

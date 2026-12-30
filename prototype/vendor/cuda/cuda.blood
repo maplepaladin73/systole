@@ -352,6 +352,13 @@ pub service Gpu {
     /// P3 W4A4 prefill GEMM: y[t][r] = ts*gs[t] * sum_k dequant_w[r,k] * dequant_x[t,k]
     /// through mma mxf4nvf4 m16n8k64 block-scale (128 weight rows x 64 tokens a block).
     fn gemm_nvfp4_a4(wcodes: Buffer, wscales: Buffer, acodes: Buffer, ascales: Buffer, gs: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64) fails { Error }
+    /// WORKPLAN-R2 item C1 BLOOD_GEMM_A4_TILE (default unset): `on` switches every
+    /// `gemm_nvfp4_a4` launch to the tile twin `gemm_nvfp4_a4_t` (compiled only when the
+    /// env var was set at startup); off restores the stock kernel.  For gate A/B in one
+    /// process; the env var sets the initial mode.
+    fn a4_set_tile(on: bool) fails { Error }
+    /// The effective `gemm_nvfp4_a4` mode: 0 stock, 1 tile twin.
+    fn a4_tile_mode() -> i32 fails { Error }
     /// The scalar reference of `gemm_nvfp4_a4` (reads the same device planes).
     fn a4_ref(wcodes: Buffer, wscales: Buffer, acodes: Buffer, ascales: Buffer, gs: Buffer, y: Buffer, rows: u64, cols: u64, ts: f32, tokens: u64) fails { Error }
     /// The eight-lane twin of `gemm_nvfp4_w4a16` (P4): eight decode lanes through one read
@@ -2409,6 +2416,24 @@ pub layer Live: Gpu needs { Sys } {
             fail Error.KernelLoadFailed { code: rc }
         }
         fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// WORKPLAN-R2 item C1 BLOOD_GEMM_A4_TILE (default unset): `on` selects the tile twin
+    /// gemm_nvfp4_a4_t for the next `gemm_nvfp4_a4` calls, off the stock kernel (the env
+    /// var set the initial mode).
+    fn a4_set_tile(on: bool) fails { Error } {
+        let v = if on { 1i64 } else { 0i64 }
+        let rc = Sys.bi_a4_set_tile(v)
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// The effective `gemm_nvfp4_a4` mode: 0 stock, 1 tile twin.
+    fn a4_tile_mode() -> i32 fails { Error } {
+        let rc = Sys.bi_a4_tile_mode()
+        if rc < 0 {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        return rc
     }
 
     /// The scalar reference of `gemm_nvfp4_a4` (one block a token, 128 threads).
