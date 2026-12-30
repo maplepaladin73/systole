@@ -889,6 +889,44 @@ fn ascii_lower4(s: str) -> str {
     r
 }
 
+/// WORKPLAN 4.3 (BLOOD_FSMM_JSON): the FSMM request kind this body asks for -- `FSM_MODE_JSON` when it
+/// carries a `response_format` of type json_object or json_schema, `FSM_MODE_TOOLS` when it carries a
+/// non-empty `tools` array, else `FSM_MODE_NONE`. Read once at admission; with the flag off the server
+/// maps every body to NONE, which leaves the sampling path byte-identical.
+pub fn chat_fsm_mode4(body: [u8]) -> u8 {
+    let rkey = text_bytes("response_format")
+    let r_at = value_at4(body, rkey.view_of())
+    if r_at is .Some(at) {
+        if at < body.len() && body[at] == 123u8 {
+            let .Some(end) = value_end4(body, at) else { return chat_fsm_tools4(body) }
+            let obj = body[at..end]
+            let tkey = text_bytes("type")
+            let t_at = value_at4(obj, tkey.view_of())
+            if t_at is .Some(tat) {
+                if tat < obj.len() && obj[tat] == 34u8 {
+                    let .Some(tv) = str_at4(obj, tat) else { return chat_fsm_tools4(body) }
+                    if tv == "json_object" || tv == "json_schema" {
+                        return FSM_MODE_JSON
+                    }
+                }
+            }
+        }
+    }
+    chat_fsm_tools4(body)
+}
+
+/// The tools half of `chat_fsm_mode4`: `FSM_MODE_TOOLS` for a non-empty `tools` array, else NONE.
+priv fn chat_fsm_tools4(body: [u8]) -> u8 {
+    let key = text_bytes("tools")
+    let .Some(at) = value_at4(body, key.view_of()) else { return FSM_MODE_NONE }
+    if at >= body.len() || body[at] != 91u8 { return FSM_MODE_NONE }
+    let i = skip_ws4(body, at + 1u64)
+    if i < body.len() && body[i] != 93u8 {
+        return FSM_MODE_TOOLS
+    }
+    FSM_MODE_NONE
+}
+
 /// The template's `response_format` system part, when the request carries a json_schema one.
 fn response_format_part4(body: [u8]) -> Option<str> {
     let rkey = text_bytes("response_format")
