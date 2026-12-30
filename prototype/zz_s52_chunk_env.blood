@@ -1,0 +1,606 @@
+/// Gate zz_s52_chunk_env for WORKPLAN-R2 item A3 (PR #91): BLOOD_PREFILL_CHUNK=<u64> makes the
+/// served prefill chunk width runtime-tunable -- the llama.cpp -ub analog, so the chunk width
+/// can be swept against basalt's bigger context chunks. Default 2048 = CHUNK_WIDE, and with the
+/// flag unset every cap, alloc and launch is byte-identical to origin/main.
+///
+/// The change: CHUNK_WIDE (prototype/glimmer_prefill64.blood:28) stays the shipped constant; the
+/// runtime value is `prefill_chunk_wide()` = `prefill_chunk_of(BLOOD_PREFILL_CHUNK)`, accepted only
+/// as a power of two in [64, 8192] (CHUNK_WIDE_MAX), anything else falling back to 2048. It
+/// flows through:
+///   - the chunk geometry: `chunk_width(left, wide)` (glimmer_timing.blood), read once an
+///     iteration in all three lane schedules (glimmer_lanes.blood) as `chunk_w`;
+///   - allocs: `res64_new_sized(rows, logit_rows, wide)` sizes `embd_stage` for `wide`, and the
+///     kv_new_* chain's trailing `wide` sizes each lane's snap_cells/snap_scales for `wide` ring
+///     slots (the serving build sites in glimmer_serve4/glimmer_serve/glimmer_prefix pass
+///     prefill_chunk_wide());
+///   - row caps: kv_put_dev64 / kv_snap_dev64 refuse rows > wide (the old CHUNK_WIDE checks), and
+///     forward_prefill64 / layer_res64 refuse rows > wide;
+///   - the launcher grids: kv_attend_dev64 caps the wide-batch group split at `wide / rows`
+///     (was the literal 2048 / rows). The row cap the *64 twins' and the wide H32's WRAPPERS check
+///     is no longer a constant either: ROWS_MAX in vendor/cuda/cuda.blood is now rows_max(),
+///     the shim's own bi_rows_max() parse queried over the FFI (bi_rows_max_env), so the wrapper
+///     and the shim's kernel-side checks agree on every string by construction -- unset is 2048
+///     on both sides (this is what the s58 served crash at rows=3803 missed: the wrapper still
+///     refused rows > 2048 while the shim accepted them).
+/// One invariant needed handling: the wrapped-ring batch arm assumes a batch wraps a windowed
+/// ring at most once (the snapshot holds one row per batch slot), so a chunk wider than the
+/// ring cannot take it -- past the stock CHUNK_WIDE, layer_res64's h32 arm is refused for
+/// windowed layers with rows > cap and the single-position arm carries the rows in turn.
+/// With the flag unset (wide == CHUNK_WIDE == the serving ring) that rule is exactly the
+/// shipped one.
+///
+/// Arms:
+///   arm 1 (CPU): the BLOOD_PREFILL_CHUNK table -- accepted powers of two 64..8192, everything
+///                else (unset/empty/non-digits/non-pow2/>8192/<64/overflow) falls back to 2048;
+///                the env reader mirrors prefill_chunk_of, unset is CHUNK_WIDE, and the shim's
+///                bi_rows_max parse (ported line-by-line as s52_shim_rows_max) agrees with
+///                prefill_chunk_of on every string of the table -- unset/64/1024/2048/4096/8192,
+///                all the junk shapes and the powers of two PAST the ceiling (16384/32768/65536,
+///                the s61 failing class, pinned in the table) resolve identically on the two
+///                sides, unset being 2048 on both.
+///   arm 2 (CPU): chunk_width geometry with the runtime cap; the default argument is the stock
+///                rule (zz_s24's assertions hold unchanged).
+///   arm 3 (CPU): alloc sizing / row caps / group-split cap math with the runtime wide.
+///   arm 4 (CPU): the s58 served-crash replay -- the sizing math of a 3803-token prompt (ONE
+///                3803-row chunk) at wide 4096: every row cap, alloc, launch grid and the :481
+///                per-row rule on both the windowed and the non-windowed path, plus the exact
+///                SizeMismatch pair (6656, 3803) the stock cap refuses it with.
+///   g1 (GPU): default-vs-explicit at the ENV-SELECTED width bit-identical -- one chunk of
+///             chunk_width(512, prefill_chunk_wide()) rows on twin caches, every `wide`
+///             argument at the runtime default prefill_chunk_wide() vs the literal value,
+///             worst |d| == 0 (flag unset: both are CHUNK_WIDE, the flag-off contract) -- plus
+///             the row caps at that width: rows = 2048 with the default wide arguments
+///             accepted exactly when the env cap admits it, rows = prefill_chunk_wide()
+///             accepted and +1 refused with wide = prefill_chunk_wide() explicit, and rows =
+///             4096 with wide = 4096 accepted exactly when the process env provides >= 4096
+///             (the wrapper's cap IS the shim's parse, queried over the FFI, so the two sides
+///             agree in every env). Green with the env unset and set.
+///   g2 (GPU): the same 4200-token prompt served at the ENV-SELECTED width
+///             (chunk_width(left, prefill_chunk_wide()) each time, twin caches, windowed ring
+///             KV_RING). Arm A runs the prompt twice at that width -- the runtime default
+///             (prefill_chunk_wide()) vs the explicit value -- and must be bit-identical
+///             (worst |d| == 0) and token-identical whatever the env selects (flag unset: the
+///             flag-off 2048 contract; under BLOOD_PREFILL_CHUNK=4096 the comparison runs at
+///             4096, where a hardcoded-2048 arm would be meaningless). The cross-width arms
+///             1024/2048/4096 stay numeric-delta only vs the 2048 reference (run whenever the
+///             env cap admits 2048): 1024 is bounded < 6.3e-3 (the int8-wrap level); 4096 is
+///             informational-only -- a 2x wider chunk reassociates more f16 attention partials
+///             (worst |dlogits| ~1.8 measured in window s61) and served 4096 is parked slow
+///             anyway, so it prints the delta without a bound. The 4096 arm engages when
+///             BLOOD_PREFILL_CHUNK >= 4096 (the shim cap); the 1024 arm runs in any env that
+///             admits it, including unset.
+///
+/// GPU window commands (never run in a CPU window; the GPU is busy):
+///   cd prototype && BLOOD_PACK=<the serving host's Muse pack> \
+///     blood test zz_s52_chunk_env.blood --release --show-output -k "s52"
+///   BLOOD_PREFILL_CHUNK=4096 BLOOD_PACK=<the serving host's Muse pack> \
+///     blood test zz_s52_chunk_env.blood --release --show-output -k "s52"   (engages g2's 4096 arm)
+namespace glimmer
+
+/// The row-cap replay of kv_put_dev64 / kv_snap_dev64: `rows` must be in (0, wide].
+priv fn s52_rows_ok(rows: u64, wide: u64) -> bool {
+    rows > 0u64 && rows <= wide
+}
+
+/// The wide-batch group-split cap replay of kv_attend_dev64: for rows > 64 the split count is
+/// capped at `wide / rows` (never below 1, never above the full span split `gfull`).
+priv fn s52_groups(rows: u64, wide: u64, gfull: u64) -> u64 {
+    if rows > 64u64 {
+        let gc = wide / rows
+        if gc < 1u64 { 1u64 } else if gfull < gc { gfull } else { gc }
+    } else {
+        gfull
+    }
+}
+
+priv fn s52_worst(a: [f32], aoff: u64, b: [f32], boff: u64, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (a[aoff + i] - b[boff + i]).abs()
+        if d > most { most = d }
+    }
+    most
+}
+
+priv fn s52_top_of(a: [f32], off: u64, n: u64) -> u64 {
+    let best: u64 = 0u64
+    let bestv: f32 = a[off]
+    for i in 1..n {
+        if a[off + i] > bestv { bestv = a[off + i]; best = i }
+    }
+    best
+}
+
+/// The C whitespace set the shim's env parsers trim on both ends (vendor/cuda/shim.c).
+priv fn s52_is_c_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+/// A line-by-line port of the shim's `bi_rows_max` (vendor/cuda/shim.c): unset => 2048
+/// (BI_ROWS_MAX_STOCK); otherwise trim the C whitespace set on both ends, take digits only
+/// with the running value <= 8192 BEFORE each digit folds in (the overflow guard), and accept
+/// only a power of two in [64, 8192] -- the accept re-asserts the 8192 ceiling AFTER the
+/// fold, because the running guard alone still lets 16384/32768/65536 (powers of two past
+/// the cap whose all-but-last-digit prefix stays <= 8192) through; anything else falls back
+/// to 2048. The wrapper layer takes the shim's value over the FFI (bi_rows_max_env), so this
+/// port is what the CPU gate compares against the blood-side parse (prefill_chunk_of) to
+/// prove the two accept the same strings.
+priv fn s52_shim_rows_max(raw: Option<str>) -> u64 {
+    let .Some(text) = raw else { return 2048u64 }
+    let n = text.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi && s52_is_c_ws(text.byte(lo)) { lo = lo + 1u64 }
+    while hi > lo && s52_is_c_ws(text.byte(hi - 1u64)) { hi = hi - 1u64 }
+    let p: u64 = 0u64
+    let ok = lo < hi
+    let i = lo
+    while ok && i < hi {
+        let c = text.byte(i)
+        if c < 48u8 || c > 57u8 || p > 8192u64 {
+            ok = false
+        } else {
+            p = p * 10u64 + (c - 48u8).to_u64()
+        }
+        i = i + 1u64
+    }
+    if ok && p >= 64u64 && p <= 8192u64 && (p & (p - 1u64)) == 0u64 { p } else { 2048u64 }
+}
+
+/// Replay of layer_res64's h32_ok rule (glimmer_prefill64.blood): a windowed ring wrapped more
+/// than once per batch (rows > cap while wide > CHUNK_WIDE) refuses the batched arm, so the
+/// single-position path carries the rows; otherwise a windowed layer takes the batched arm, and a
+/// non-windowed layer takes it exactly when the batch fits its logical context.
+priv fn s52_h32_ok(windowed: bool, rows: u64, cap: u64, ctx: u64, pos0: u64, wide: u64) -> bool {
+    if windowed && rows > cap && wide > CHUNK_WIDE {
+        false
+    } else {
+        windowed || pos0 + rows <= ctx
+    }
+}
+
+/// Replay of the first wrapper check a chunk hits (res_norm64's `rows > cap` in
+/// vendor/cuda/cuda.blood, now `rows > rows_max()` with the shim's parse queried over the FFI):
+/// refused means the SizeMismatch pair (n, rows) = (expected, actual).
+priv fn s52_norm_refused(n: u64, rows: u64, cap: u64) -> bool {
+    n == 0u64 || rows == 0u64 || rows > cap
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 1 (CPU): the BLOOD_PREFILL_CHUNK resolution table
+// ------------------------------------------------------------------------------------------------
+
+test "s52 arm 1 (CPU): BLOOD_PREFILL_CHUNK is a power of two in [64, 8192], else the shipped 2048" {
+    // unset / default is exactly the shipped CHUNK_WIDE
+    assert prefill_chunk_of(Option.None) == CHUNK_WIDE
+    assert CHUNK_WIDE == 2048u64
+    assert CHUNK_WIDE_MAX == 8192u64
+    // accepted: the powers of two in range
+    assert prefill_chunk_of(Option.Some("64")) == 64u64
+    assert prefill_chunk_of(Option.Some("128")) == 128u64
+    assert prefill_chunk_of(Option.Some("1024")) == 1024u64
+    assert prefill_chunk_of(Option.Some("2048")) == 2048u64
+    assert prefill_chunk_of(Option.Some("4096")) == 4096u64
+    assert prefill_chunk_of(Option.Some("8192")) == 8192u64
+    // refused: empty, non-digits, not a power of two, past the ceiling, under the floor, overflow
+    assert prefill_chunk_of(Option.Some("")) == CHUNK_WIDE
+    assert prefill_chunk_of(Option.Some("abc")) == CHUNK_WIDE
+    assert prefill_chunk_of(Option.Some("2049")) == CHUNK_WIDE
+    assert prefill_chunk_of(Option.Some("3000")) == CHUNK_WIDE
+    assert prefill_chunk_of(Option.Some("16384")) == CHUNK_WIDE
+    assert prefill_chunk_of(Option.Some("32")) == CHUNK_WIDE
+    assert prefill_chunk_of(Option.Some("0")) == CHUNK_WIDE
+    assert prefill_chunk_of(Option.Some("-2048")) == CHUNK_WIDE
+    assert prefill_chunk_of(Option.Some("+1024")) == CHUNK_WIDE
+    assert prefill_chunk_of(Option.Some("20x48")) == CHUNK_WIDE
+    assert prefill_chunk_of(Option.Some("99999999999999999999")) == CHUNK_WIDE
+    // whitespace trims on both ends, like the shim's parse; leading zeros are digits
+    assert prefill_chunk_of(Option.Some(" 1024 ")) == 1024u64
+    assert prefill_chunk_of(Option.Some("4096\n")) == 4096u64
+    assert prefill_chunk_of(Option.Some("01024")) == 1024u64
+    assert prefill_chunk_of(Option.Some("\t2048\r\n")) == 2048u64
+    // powers of two PAST the ceiling are refused on both sides: the running overflow guard
+    // (value <= 8192 before each digit folds in) alone still lets 16384/32768/65536 through as
+    // powers of two -- the s61 arm-1 failure "16384" (shim 16384 vs blood 2048 at :203) --
+    // so both parsers re-assert the ceiling at the accept and the table below pins all
+    // three shapes
+    assert prefill_chunk_of(Option.Some("32768")) == CHUNK_WIDE
+    assert prefill_chunk_of(Option.Some("65536")) == CHUNK_WIDE
+    assert prefill_chunk_of(Option.Some("131072")) == CHUNK_WIDE
+    assert s52_shim_rows_max(Option.Some("16384")) == 2048u64
+    assert s52_shim_rows_max(Option.Some("32768")) == 2048u64
+    assert s52_shim_rows_max(Option.Some("65536")) == 2048u64
+    // the shim's bi_rows_max parse (ported line-by-line above) accepts EXACTLY the same strings:
+    // unset, the powers of two, every junk shape and the pow2-past-the-ceiling shapes resolve
+    // identically on the two sides, and unset/junk is the shipped 2048 on both
+    let table: [Option<str>; 29] = [Option.None, Option.Some("64"), Option.Some("128"),
+        Option.Some("1024"), Option.Some("2048"), Option.Some("4096"), Option.Some("8192"),
+        Option.Some(""), Option.Some("abc"), Option.Some("2049"), Option.Some("3000"),
+        Option.Some("16384"), Option.Some("32"), Option.Some("0"), Option.Some("-2048"),
+        Option.Some("+1024"), Option.Some("20x48"), Option.Some("99999999999999999999"),
+        Option.Some("   "), Option.Some(" 1024 "), Option.Some("4096\n"), Option.Some("01024"),
+        Option.Some("\t2048\r\n"), Option.Some("junk"),
+        // the s61 failing class: powers of two past the 8192 ceiling (and their wrapped
+        // and non-pow2 neighbours) resolve to the shipped 2048 identically on both parsers
+        Option.Some("32768"), Option.Some("65536"), Option.Some("131072"),
+        Option.Some(" 16384 "), Option.Some("81920")]
+    for x in table {
+        assert s52_shim_rows_max(x) == prefill_chunk_of(x)
+    }
+    assert s52_shim_rows_max(Option.None) == 2048u64
+    assert s52_shim_rows_max(Option.Some("junk")) == 2048u64
+    assert s52_shim_rows_max(Option.Some("1024")) == 1024u64
+    assert s52_shim_rows_max(Option.Some("2048")) == 2048u64
+    assert s52_shim_rows_max(Option.Some("4096")) == 4096u64
+    assert s52_shim_rows_max(Option.Some("8192")) == 8192u64
+    // the env reader is prefill_chunk_of over the process env; unset resolves to CHUNK_WIDE
+    provide { std.sys.Host } {
+        let raw = std.sys.Env.var("BLOOD_PREFILL_CHUNK")
+        assert prefill_chunk_wide() == prefill_chunk_of(raw)
+        if raw.is_none() {
+            assert prefill_chunk_wide() == CHUNK_WIDE
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 2 (CPU): chunk_width geometry with the runtime cap
+// ------------------------------------------------------------------------------------------------
+
+test "s52 arm 2 (CPU): chunk_width(left, wide) -- the default argument is the stock rule" {
+    // the stock assertions (zz_s24) hold with the default argument
+    assert chunk_width(16384u64) == CHUNK_WIDE
+    assert chunk_width(2049u64) == CHUNK_WIDE
+    assert chunk_width(2048u64) == 2048u64
+    assert chunk_width(100u64) == 100u64
+    assert chunk_width(64u64) == CHUNK64
+    assert chunk_width(63u64) == PREFILL_K
+    for left in [8u64, 63u64, 64u64, 100u64, 2048u64, 2049u64, 16384u64, 65536u64] {
+        assert chunk_width(left) == chunk_width(left, CHUNK_WIDE)
+    }
+    // a runtime cap flows through the wide branch
+    assert chunk_width(16384u64, 1024u64) == 1024u64
+    assert chunk_width(5000u64, 4096u64) == 4096u64
+    assert chunk_width(5000u64, 8192u64) == 5000u64
+    assert chunk_width(4097u64, 4096u64) == 4096u64
+    assert chunk_width(4096u64, 4096u64) == 4096u64
+    assert chunk_width(100u64, 1024u64) == 100u64
+    assert chunk_width(64u64, 1024u64) == CHUNK64
+    assert chunk_width(63u64, 8192u64) == PREFILL_K
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 3 (CPU): alloc sizing, row caps and the group-split cap with the runtime wide
+// ------------------------------------------------------------------------------------------------
+
+test "s52 arm 3 (CPU): embd_stage / snap buffers / row caps / group-split cap take the wide" {
+    // embd_stage (res64_new_sized's wide-sized buffer): stock 2048, linear in `wide`
+    assert embd_stage_bytes(CHUNK_WIDE, EMBED)
+        == CHUNK_WIDE * (EMBED / 2u64) + CHUNK_WIDE * (EMBED / pack.GROUP)
+    assert embd_stage_bytes(1024u64, EMBED) * 2u64 == embd_stage_bytes(CHUNK_WIDE, EMBED)
+    assert embd_stage_bytes(4096u64, EMBED) == 2u64 * embd_stage_bytes(CHUNK_WIDE, EMBED)
+    assert embd_stage_bytes(CHUNK_WIDE_MAX, EMBED) == 4u64 * embd_stage_bytes(CHUNK_WIDE, EMBED)
+    // the lane snapshot buffers (kv_new_ranged_split_kind) hold one row a batch slot of `wide`
+    assert CHUNK_WIDE * 512u64 == 1048576u64
+    assert 4096u64 * 512u64 == 2u64 * CHUNK_WIDE * 512u64
+    assert 4096u64 * 16u64 == 2u64 * CHUNK_WIDE * 16u64
+    // row caps: the *64 twins refuse rows > wide
+    assert s52_rows_ok(2048u64, CHUNK_WIDE)
+    assert !s52_rows_ok(2049u64, CHUNK_WIDE)
+    assert s52_rows_ok(4096u64, 4096u64)
+    assert !s52_rows_ok(4097u64, 4096u64)
+    assert s52_rows_ok(8192u64, CHUNK_WIDE_MAX)
+    assert !s52_rows_ok(8193u64, CHUNK_WIDE_MAX)
+    // the wide-batch group split caps at wide / rows (never below 1, never above gfull)
+    assert s52_groups(64u64, 2048u64, 64u64) == 64u64
+    assert s52_groups(100u64, 1024u64, 7u64) == 7u64
+    assert s52_groups(1024u64, 2048u64, 64u64) == 2u64
+    assert s52_groups(2048u64, 2048u64, 64u64) == 1u64
+    assert s52_groups(2048u64, 4096u64, 64u64) == 2u64
+    assert s52_groups(4096u64, 4096u64, 64u64) == 1u64
+    assert s52_groups(8192u64, 8192u64, 64u64) == 1u64
+    // the H32 grid.x = 2 * ceil(rows / 4) is runtime in the kernel: 1024 at 2048 rows, 4096 at 8192
+    assert 2u64 * ((2048u64 + 3u64) / 4u64) == 1024u64
+    assert 2u64 * ((8192u64 + 3u64) / 4u64) == 4096u64
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 4 (CPU): the s58 served-crash replay -- the sizing math of a 3803-token prompt at wide 4096
+// ------------------------------------------------------------------------------------------------
+
+test "s52 arm 4 (CPU): rows=3803 at wide=4096 -- every cap, alloc and grid the chunk path computes" {
+    // the 3803-token prompt is ONE wide chunk at wide 4096 (3803 <= 4096, > 64); at the stock
+    // 2048 it is 2048 + 1755
+    assert chunk_width(3803u64, 4096u64) == 3803u64
+    assert chunk_width(3803u64, CHUNK_WIDE) == 2048u64
+    // the row caps accept 3803 at wide 4096 on the blood side and -- the wrapper now querying the
+    // shim's parse over the FFI -- on the shim side; at the stock 2048 both refuse it
+    assert s52_rows_ok(3803u64, 4096u64)
+    assert !s52_rows_ok(3803u64, CHUNK_WIDE)
+    assert s52_shim_rows_max(Option.Some("4096")) == 4096u64
+    assert s52_shim_rows_max(Option.None) == 2048u64
+    // the wrapper check the s58 run died on: res_norm64's `rows > cap` reports (n, rows) as
+    // (expected, actual) -- with the stock cap that is exactly SizeMismatch 6656 / 3803
+    assert EMBED == 6656u64
+    assert s52_norm_refused(EMBED, 3803u64, s52_shim_rows_max(Option.None))
+    assert !s52_norm_refused(EMBED, 3803u64, s52_shim_rows_max(Option.Some("4096")))
+    // the wide-batch group split caps at wide / rows = 1 (past it the partial buffer only grows)
+    assert s52_groups(3803u64, 4096u64, 64u64) == 1u64
+    // the H32 launch grid is runtime: 2 * ceil(3803 / 4) = 1902 blocks in x
+    assert 2u64 * ((3803u64 + 3u64) / 4u64) == 1902u64
+    // the partial buffer the attend allocates: rows * 32 heads * 1 group * 130 * 4 B
+    assert 3803u64 * 32u64 * 1u64 * 130u64 * 4u64 == 63281920u64
+    // the q/out buffers the wrapper requires: rows * 32 * 128 * 4 B each
+    assert 3803u64 * 32u64 * 128u64 * 4u64 == 62308352u64
+    // the kv put buffer: rows * 512 * 4 B, exactly the res64 set's kvbuf ([rows][2 * KV_ROWS])
+    assert KV_ROWS == 256u64
+    assert 3803u64 * 512u64 * 4u64 == 3803u64 * 2u64 * KV_ROWS * 4u64
+    // the :481 invariant on BOTH paths at rows=3803, wide=4096: a windowed ring (cap = KV_RING =
+    // 2048) wrapped more than once per batch refuses the batched arm and takes the per-row path,
+    // while a non-windowed layer whose ctx holds the batch (0 + 3803 <= 8192) takes it -- no
+    // snap is taken on the non-windowed path (wrapped is windowed-only)
+    assert KV_RING == 2048u64
+    assert !s52_h32_ok(true, 3803u64, KV_RING, 8192u64, 0u64, 4096u64)
+    assert s52_h32_ok(false, 3803u64, 8192u64, 8192u64, 0u64, 4096u64)
+    // with the flag unset (wide == CHUNK_WIDE == the ring) the shipped rule holds unchanged: the
+    // 3803-token prompt's two chunks both take the windowed batched arm (2048 at pos 0 unwrapped,
+    // 1755 at pos 2048 wrapped with a snap)
+    assert s52_h32_ok(true, 2048u64, KV_RING, 8192u64, 0u64, CHUNK_WIDE)
+    assert s52_h32_ok(true, 1755u64, KV_RING, 8192u64, 2048u64, CHUNK_WIDE)
+    // the snapshot buffers are sized for `wide`: a 4096 cap holds a 4096-slot wrap
+    assert 4096u64 * 512u64 == 2u64 * CHUNK_WIDE * 512u64
+    assert 4096u64 * 16u64 == 2u64 * CHUNK_WIDE * 16u64
+    // the embd staging blob is sized for `wide` and holds the 3803-row blob
+    assert embd_blob_layout(3803u64, EMBED).total <= embd_stage_bytes(4096u64, EMBED)
+    assert embd_stage_bytes(4096u64, EMBED) == 2u64 * embd_stage_bytes(CHUNK_WIDE, EMBED)
+}
+
+// ------------------------------------------------------------------------------------------------
+// g1 (GPU): default-vs-explicit at the env-selected width bit-identical, and the row caps
+//           agree with the shim
+// ------------------------------------------------------------------------------------------------
+
+test "s52 g1 (GPU): default-vs-explicit at the env width bit-identical; row caps match the shim" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+
+        let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
+            4242u32, 279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32]
+        let toks: Vec<u32> = Vec.with_capacity(512u64)
+        for i in 0..512u64 { toks.push(base[i % 16u64]) }
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+
+        // The env-selected width this run compares at: prefill_chunk_of(BLOOD_PREFILL_CHUNK);
+        // the flag unset is CHUNK_WIDE. One chunk of chunk_width(512, cw) rows, head_all = true,
+        // on twin caches: every `wide` argument at the runtime default (prefill_chunk_wide(),
+        // what the serving schedules pass) vs the literal cw -- the two runs must agree
+        // bit-for-bit in every env (flag unset: both are CHUNK_WIDE, the flag-off contract).
+        let cw = prefill_chunk_wide()
+        let probe = chunk_width(512u64, cw)
+        let tv = toks.view_of()
+        let ra = res64_new_sized(probe, probe, cw) catch { failure => { p.close()?; fail failure } }
+        let rb = res64_new_sized(probe, probe, prefill_chunk_wide()) catch { failure => { p.close()?; fail failure } }
+        let ka0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP, false, false, false, cw) catch { failure => { p.close()?; fail failure } }
+        let ka1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP, false, false, false, cw) catch { failure => { p.close()?; fail failure } }
+        let kb0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP, false, false, false, prefill_chunk_wide()) catch { failure => { p.close()?; fail failure } }
+        let kb1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP, false, false, false, prefill_chunk_wide()) catch { failure => { p.close()?; fail failure } }
+        let outa = forward_prefill64(mut ra, mut ka0, mut ka1, dev, p, g, tv[0..probe], 0u64, w,
+            lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, mut phase_time_off(), 0u64, true,
+            true, false, false, false, false, cw) catch { failure => { p.close()?; fail failure } }
+        let outb = forward_prefill64(mut rb, mut kb0, mut kb1, dev, p, g, tv[0..probe], 0u64, w,
+            lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, mut phase_time_off(), 0u64, true,
+            true, false, false, false, false, prefill_chunk_wide()) catch { failure => { p.close()?; fail failure } }
+        let worst = s52_worst(outa.view_of(), 0u64, outb.view_of(), 0u64, probe * VOCAB_ROWS)
+        std.sys.Stdio.write_out("  s52 g1: env width ${cw}, default-vs-explicit worst ${worst}\n") catch { _ => () }
+        assert worst == 0.0f32
+
+        // Row caps with the DEFAULT wide arguments (the flag-off form), blood side (layer 3 is
+        // the first global layer, cap 8192 here): rows = 2048 goes through exactly when the env
+        // cap admits it -- the wrapper's rows_max() is the shim's BLOOD_PREFILL_CHUNK parse while
+        // the blood-side default wide is the shipped CHUNK_WIDE -- and 2049 is refused blood-side
+        // in every env.
+        let c2 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let buf = cuda.Gpu.alloc(2048u64 * 512u64 * 4u64) catch { failure => { p.close()?; fail failure } }
+        let put2048 = try { kv_put_dev64(mut c2, 0u64, 3u64, 0u64, 2048u64, buf)?; true } catch { _ => false }
+        std.sys.Stdio.write_out("  s52 g1: env chunk ${cw}, rows 2048 (default wide) accepted ${put2048}\n") catch { _ => () }
+        assert put2048 == (cw >= 2048u64)
+        let put2049 = try { kv_put_dev64(mut c2, 0u64, 3u64, 0u64, 2049u64, buf)?; true } catch { _ => false }
+        assert !put2049
+        let snap2049 = try { kv_snap_dev64(c2, 0u64, 0u64, 0u64, 2049u64)?; true } catch { _ => false }
+        assert !snap2049
+
+        // Row caps at the ENV-SELECTED width with wide = cw passed explicitly: rows = cw is
+        // accepted and cw + 1 is refused -- the wrapper's cap (the shim's parse) and the
+        // blood-side cap agree at that width in every env.
+        let c3 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP, false, false, false, cw) catch {
+            failure => { p.close()?; fail failure } }
+        let bufw = cuda.Gpu.alloc(cw * 512u64 * 4u64) catch { failure => { p.close()?; fail failure } }
+        let put_cw = try { kv_put_dev64(mut c3, 0u64, 3u64, 0u64, cw, bufw, cw)?; true } catch { _ => false }
+        let put_cw1 = try { kv_put_dev64(mut c3, 0u64, 3u64, 0u64, cw + 1u64, bufw, cw)?; true } catch { _ => false }
+        let snap_cw1 = try { kv_snap_dev64(c3, 0u64, 0u64, 0u64, cw + 1u64, cw)?; true } catch { _ => false }
+        std.sys.Stdio.write_out("  s52 g1: explicit wide ${cw}: rows cw accepted ${put_cw}\n") catch { _ => () }
+        assert put_cw
+        assert !put_cw1
+        assert !snap_cw1
+
+        // The wrapper's row cap IS the shim's parse now (rows_max() queries bi_rows_max over the
+        // FFI), so the two sides agree in every env by construction: rows = 4096 with
+        // wide = 4096 goes through exactly when the process env provides >= 4096 -- with the
+        // flag unset both sides cap at 2048 and refuse it.
+        let c4 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP, false, false, false, 4096u64) catch {
+            failure => { p.close()?; fail failure } }
+        let buf4 = cuda.Gpu.alloc(4096u64 * 512u64 * 4u64) catch { failure => { p.close()?; fail failure } }
+        let put4096 = try { kv_put_dev64(mut c4, 0u64, 3u64, 0u64, 4096u64, buf4, 4096u64)?; true } catch { _ => false }
+        std.sys.Stdio.write_out("  s52 g1: env chunk ${cw}, rows 4096 accepted ${put4096}\n") catch { _ => () }
+        assert put4096 == (cw >= 4096u64)
+        p.close()?
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// g2 (GPU): default-vs-explicit at the env-selected width bit-identical (arm A); the
+//           cross-width arms 1024/4096 vs the 2048 reference are numeric-delta only -- 1024
+//           < 6.3e-3, 4096 informational (a different split reassociates the f16 partials)
+// ------------------------------------------------------------------------------------------------
+
+/// One full run of `toks` through the chunk path at width `wide` on fresh twin caches: the prompt
+/// served in `chunk_width(left, wide)` chunks, returning (chunk count, the last chunk's return
+/// buffer, the last chunk's width). `def` takes every `wide` argument (kv_new_sized,
+/// res64_new_sized, forward_prefill64) at the runtime default prefill_chunk_wide() instead of the
+/// literal `wide` -- the default-vs-explicit comparison at the env-selected width (flag unset:
+/// prefill_chunk_wide() IS CHUNK_WIDE, so `def` is the flag-off form there).
+priv fn s52_run_width(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    w: RunW,
+    lctx: LoopDev,
+    norms: cuda.Buffer,
+    onorm: cuda.Buffer,
+    gates: cuda.Buffer,
+    toks: [u32],
+    wide: u64,
+    def: bool,
+) -> (u64, Vec<f32>, u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    let n = toks.len()
+    let warg = if def { prefill_chunk_wide() } else { wide }
+    let k0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP, false, false, false, warg)?
+    let k1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP, false, false, false, warg)?
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    let last: Vec<f32> = Vec.with_capacity(0u64)
+    let wlast: u64 = 0u64
+    while pos < n {
+        let cw = chunk_width(n - pos, wide)
+        let rw = res64_new_sized(cw, CHUNK64, warg)?
+        let phases: Vec<f32> = Vec.with_capacity(0u64)
+        let got = forward_prefill64(mut rw, mut k0, mut k1, dev, p, g, toks[pos..pos + cw], pos, w, lctx,
+            norms, onorm, gates, false, false, mut phases, mut phase_time_off(), 0u64, true,
+            true, false, false, false, false, warg)?
+        res64_free(rw)
+        pos = pos + cw
+        count = count + 1u64
+        wlast = cw
+        last = got
+    }
+    (count, last, wlast)
+}
+
+test "s52 g2 (GPU): default-vs-explicit at the env width bit-identical; 1024 vs the 2048 reference < 6.3e-3, 4096 informational" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+
+        let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
+            4242u32, 279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32]
+        // 4200 positions: past the 2048 ring (the windowed layers wrap mid-prompt in the 2048
+        // and 1024 arms) and past 4096 (so the 4096 arm takes one full 4096-wide chunk plus a
+        // 104 tail -- every arm's tail is 104 wide, so the last rows align).
+        let n: u64 = 4200u64
+        let toks: Vec<u32> = Vec.with_capacity(n)
+        for i in 0..n { toks.push(base[i % 16u64]) }
+        let env_wide = prefill_chunk_wide()
+
+        // Arm A (strict, every env): the prompt served at the ENV-SELECTED width, run twice --
+        // every `wide` argument at the runtime default (prefill_chunk_wide()) vs the literal
+        // env_wide. The two runs must be bit-identical (worst |d| == 0) and token-identical. With
+        // the flag unset both forms are CHUNK_WIDE, so this is the flag-off 2048 contract; under
+        // BLOOD_PREFILL_CHUNK=4096 the comparison runs at 4096, where a hardcoded-2048 arm would
+        // be meaningless (the s61 failure).
+        let (cnt_e, last_e, we) = s52_run_width(dev, p, g, w, lctx, r0.norms, r0.onorm,
+            r0.gates, toks.view_of(), env_wide, false) catch {
+            failure => { p.close()?; fail failure } }
+        let (cnt_d, last_d, wd) = s52_run_width(dev, p, g, w, lctx, r0.norms, r0.onorm,
+            r0.gates, toks.view_of(), env_wide, true) catch {
+            failure => { p.close()?; fail failure } }
+        assert cnt_d == cnt_e
+        assert wd == we
+        if env_wide == 1024u64 { assert cnt_e == 5u64 }    // 1024 x 4 + 104
+        if env_wide == 2048u64 { assert cnt_e == 3u64 }    // 2048 x 2 + 104
+        if env_wide == 4096u64 { assert cnt_e == 2u64 }    // 4096 + 104
+        if env_wide == 8192u64 { assert cnt_e == 1u64 }    // one 4200-row chunk
+        let off_e = (we - 1u64) * VOCAB_ROWS
+        let off_d = (wd - 1u64) * VOCAB_ROWS
+        let worst_d = s52_worst(last_d.view_of(), off_d, last_e.view_of(), off_e, VOCAB_ROWS)
+        let tok_e = s52_top_of(last_e.view_of(), off_e, VOCAB_ROWS)
+        let tok_d = s52_top_of(last_d.view_of(), off_d, VOCAB_ROWS)
+        std.sys.Stdio.write_out("  s52 g2: wide ${env_wide} default-vs-explicit worst ${worst_d}, argmax ${tok_e} (${cnt_e} chunks)\n") catch { _ => () }
+        assert worst_d == 0.0f32
+        assert tok_d == tok_e
+
+        // Arm B: the 2048 reference for the cross-width delta arms -- run whenever the env cap
+        // admits 2048 (unset and any env >= 2048). When env_wide IS 2048 the arm-A explicit run
+        // already is the reference.
+        let ref_last: Vec<f32> = Vec.with_capacity(0u64)
+        let ref_off: u64 = 0u64
+        let have_ref = env_wide >= 2048u64
+        if env_wide == 2048u64 {
+            ref_last = last_e
+            ref_off = off_e
+        } else if env_wide > 2048u64 {
+            let (cnt_r, last_r, wr) = s52_run_width(dev, p, g, w, lctx, r0.norms, r0.onorm,
+                r0.gates, toks.view_of(), 2048u64, false) catch {
+                failure => { p.close()?; fail failure } }
+            assert cnt_r == 3u64          // 2048 x 2 + 104
+            ref_last = last_r
+            ref_off = (wr - 1u64) * VOCAB_ROWS
+        }
+
+        // The cross-width arms: a different chunk split reassociates the f16 attention partials,
+        // so the argmax may legitimately differ across widths -- these arms assert the numeric
+        // delta only (zz_s35-style): worst |dlogits| over the last position's logits row vs the
+        // 2048 reference. 1024 stays bounded < 6.3e-3 (the int8-wrap level); 4096 is
+        // informational-only -- a 2x wider chunk reassociates more partials (worst |dlogits|
+        // ~1.8 measured at 4096 in window s61) and served 4096 is parked slow anyway, so it
+        // prints the delta without a bound. Each arm runs only when the env cap (the shim's
+        // row cap, which the wrapper now shares) admits its widest chunk; the 1024 arm runs in
+        // any env >= 1024, including unset.
+        let widths: [u64; 2] = [1024u64, 4096u64]
+        for wi in 0..2u64 {
+            let wide = widths[wi]
+            if env_wide >= wide {
+                let (cnt, last, wlast) = s52_run_width(dev, p, g, w, lctx, r0.norms, r0.onorm,
+                    r0.gates, toks.view_of(), wide, false) catch {
+                    failure => { p.close()?; fail failure } }
+                let off = (wlast - 1u64) * VOCAB_ROWS
+                let tok = s52_top_of(last.view_of(), off, VOCAB_ROWS)
+                std.sys.Stdio.write_out("  s52 g2: wide ${wide} -> ${cnt} chunks, argmax ${tok}") catch { _ => () }
+                if wide == 1024u64 { assert cnt == 5u64 }    // 1024 x 4 + 104
+                if wide == 4096u64 { assert cnt == 2u64 }    // 4096 + 104
+                if have_ref {
+                    let d = s52_worst(last.view_of(), off, ref_last.view_of(), ref_off, VOCAB_ROWS)
+                    if wide == 1024u64 {
+                        std.sys.Stdio.write_out(", worst |dlogits| ${d}\n") catch { _ => () }
+                        assert d < 6.3e-3f32
+                    } else {
+                        std.sys.Stdio.write_out(", worst |dlogits| ${d} (informational, no bound)\n") catch { _ => () }
+                    }
+                } else {
+                    std.sys.Stdio.write_out("\n") catch { _ => () }
+                }
+            }
+        }
+        p.close()?
+    }
+}

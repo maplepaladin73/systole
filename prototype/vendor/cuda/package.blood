@@ -18,6 +18,7 @@ Package {
             "bi_alloc_cache_parked_bytes",
             "bi_alloc_cache_budget",
             "bi_alloc_cache_count",
+            "bi_rows_max_env",
             "bi_sync",
             "bi_graph_begin",
             "bi_graph_end",

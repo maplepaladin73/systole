@@ -710,8 +710,19 @@ priv const SHIM_UNKNOWN_HANDLE: i32 = -4i32
 priv const SHIM_SIZE_MISMATCH: i32 = -5i32
 priv const SHIM_LIVE_BUFFERS: i32 = -7i32
 priv const SHIM_BAD_LENGTH: i32 = -8i32
-// Widest row-batched (chunk) launch the *64 twins and the wide H32 attention accept (P3 wide chunks).
-priv const ROWS_MAX: u64 = 2048u64
+// The shipped widest row-batched (chunk) launch (P3 wide chunks): 2048 = CHUNK_WIDE, the value
+// both sides fall back to when BLOOD_PREFILL_CHUNK is unset or refused.
+priv const ROWS_MAX_STOCK: u64 = 2048u64
+/// Widest row-batched (chunk) launch the *64 twins and the wide H32 attention accept (P3 wide
+/// chunks). R2-A3: this is the SHIM's own BLOOD_PREFILL_CHUNK parse (`bi_rows_max`, shim.c),
+/// queried over the FFI rather than replayed here, so this wrapper layer and the shim's
+/// kernel-side checks agree on every string by construction -- unset resolves to
+/// ROWS_MAX_STOCK (2048) on both sides exactly. A pure read of the shim's cached parse:
+/// no driver call.
+priv fn rows_max() -> u64 needs { Sys } {
+    let v = Sys.bi_rows_max_env()
+    if v < 64i64 { ROWS_MAX_STOCK } else { v.to_u64() }
+}
 priv const SHIM_NO_NVRTC: i32 = -9i32
 priv const SHIM_KERNEL_LOAD: i32 = -10i32
 priv const SHIM_KERNEL_LAUNCH: i32 = -11i32
@@ -1276,7 +1287,7 @@ pub layer Live: Gpu needs { Sys } {
     }
 
     fn res_norm64(d: Buffer, s: Buffer, w: Buffer, woff: u64, n: u64, rows: u64, eps: f32) fails { Error } {
-        if n == 0u64 || rows == 0u64 || rows > ROWS_MAX {
+        if n == 0u64 || rows == 0u64 || rows > rows_max() {
             fail Error.SizeMismatch { expected: n, actual: rows }
         }
         if d.bytes < rows * n * 4u64 {
@@ -1300,7 +1311,7 @@ pub layer Live: Gpu needs { Sys } {
     }
 
     fn elem_add64(x: Buffer, y: Buffer, n: u64, rows: u64) fails { Error } {
-        if n == 0u64 || rows == 0u64 || rows > ROWS_MAX {
+        if n == 0u64 || rows == 0u64 || rows > rows_max() {
             fail Error.SizeMismatch { expected: n, actual: rows }
         }
         if x.bytes < rows * n * 4u64 {
@@ -1320,7 +1331,7 @@ pub layer Live: Gpu needs { Sys } {
     }
 
     fn elem_silu64(d: Buffer, g: Buffer, u: Buffer, n: u64, rows: u64) fails { Error } {
-        if n == 0u64 || rows == 0u64 || rows > ROWS_MAX {
+        if n == 0u64 || rows == 0u64 || rows > rows_max() {
             fail Error.SizeMismatch { expected: n, actual: rows }
         }
         if d.bytes < rows * n * 4u64 || g.bytes < rows * n * 4u64 || u.bytes < rows * n * 4u64 {
@@ -1338,7 +1349,7 @@ pub layer Live: Gpu needs { Sys } {
     }
 
     fn res_gate64(o: Buffer, s: Buffer, goff: u64, n: u64, qrows: u64, rows: u64) fails { Error } {
-        if n == 0u64 || rows == 0u64 || rows > ROWS_MAX {
+        if n == 0u64 || rows == 0u64 || rows > rows_max() {
             fail Error.SizeMismatch { expected: n, actual: rows }
         }
         if o.bytes < rows * n * 4u64 {
@@ -1360,7 +1371,7 @@ pub layer Live: Gpu needs { Sys } {
 
     fn res_copy64(d: Buffer, doff: u64, s: Buffer, soff: u64, n: u64, drows: u64, srows: u64,
         rows: u64) fails { Error } {
-        if n == 0u64 || rows == 0u64 || rows > ROWS_MAX {
+        if n == 0u64 || rows == 0u64 || rows > rows_max() {
             fail Error.SizeMismatch { expected: n, actual: rows }
         }
         if d.bytes < rows * drows * 4u64 {
@@ -1383,7 +1394,7 @@ pub layer Live: Gpu needs { Sys } {
     fn res_qk64(q: Buffer, k: Buffer, src: Buffer, src_rows: u64, koff: u64, krows: u64,
         qscale: f32, cos: Buffer, sin: Buffer, dim: u64, nq: u64, nk: u64, rope: bool,
         eps: f32, rows: u64) fails { Error } {
-        if dim % 2u64 != 0u64 || nq == 0u64 || nk == 0u64 || rows == 0u64 || rows > ROWS_MAX {
+        if dim % 2u64 != 0u64 || nq == 0u64 || nk == 0u64 || rows == 0u64 || rows > rows_max() {
             fail Error.SizeMismatch { expected: dim, actual: rows }
         }
         if q.bytes < rows * nq * dim * 4u64 {
@@ -1414,7 +1425,7 @@ pub layer Live: Gpu needs { Sys } {
 
     fn res_norm_add64(x: Buffer, s: Buffer, w: Buffer, dst: Buffer, woff: u64, n: u64,
         rows: u64, eps: f32) fails { Error } {
-        if n == 0u64 || rows == 0u64 || rows > ROWS_MAX {
+        if n == 0u64 || rows == 0u64 || rows > rows_max() {
             fail Error.SizeMismatch { expected: n, actual: rows }
         }
         if x.bytes < rows * n * 4u64 {
@@ -1443,7 +1454,7 @@ pub layer Live: Gpu needs { Sys } {
     fn res_qkv64(q: Buffer, k: Buffer, src: Buffer, src_rows: u64, koff: u64, krows: u64,
         voff: u64, vsoff: u64, qscale: f32, cos: Buffer, sin: Buffer, dim: u64, nq: u64,
         nk: u64, rope: bool, eps: f32, rows: u64) fails { Error } {
-        if dim % 2u64 != 0u64 || nq == 0u64 || nk == 0u64 || rows == 0u64 || rows > ROWS_MAX {
+        if dim % 2u64 != 0u64 || nq == 0u64 || nk == 0u64 || rows == 0u64 || rows > rows_max() {
             fail Error.SizeMismatch { expected: dim, actual: rows }
         }
         if krows < nk * dim || voff + nk * dim > krows || vsoff + nk * dim > src_rows {
@@ -1476,7 +1487,7 @@ pub layer Live: Gpu needs { Sys } {
     }
 
     fn kv_put_b64(cells: Buffer, scales: Buffer, kv: Buffer, pos0: u64, cap: u64, rows: u64, fp4: bool) fails { Error } {
-        if cap == 0u64 || rows == 0u64 || rows > ROWS_MAX {
+        if cap == 0u64 || rows == 0u64 || rows > rows_max() {
             fail Error.SizeMismatch { expected: rows, actual: 64u64 }
         }
         let cneed = if fp4 { cap * 256u64 } else { cap * 512u64 }
@@ -1505,7 +1516,7 @@ pub layer Live: Gpu needs { Sys } {
     /// vibe/spec-i16: `kv_put_b64` with a format code in the shim's `fp4` argument; the size rules
     /// follow the code. At 0/1 identical to `kv_put_b64`.
     fn kv_put_b64_fmt(cells: Buffer, scales: Buffer, kv: Buffer, pos0: u64, cap: u64, rows: u64, fmt: u64) fails { Error } {
-        if cap == 0u64 || rows == 0u64 || rows > ROWS_MAX {
+        if cap == 0u64 || rows == 0u64 || rows > rows_max() {
             fail Error.SizeMismatch { expected: rows, actual: 64u64 }
         }
         let cneed = if fmt == 1u64 { cap * 256u64 } else if fmt == 2u64 { cap * 1024u64 } else { cap * 512u64 }
@@ -1532,7 +1543,7 @@ pub layer Live: Gpu needs { Sys } {
 
     fn kv_snap_b64(cells: Buffer, scales: Buffer, snap_cells: Buffer, snap_scales: Buffer,
         pos0: u64, cap: u64, rows: u64) fails { Error } {
-        if cap == 0u64 || rows == 0u64 || rows > ROWS_MAX {
+        if cap == 0u64 || rows == 0u64 || rows > rows_max() {
             fail Error.SizeMismatch { expected: rows, actual: 64u64 }
         }
         if cells.bytes < cap * 512u64 {
@@ -1560,8 +1571,8 @@ pub layer Live: Gpu needs { Sys } {
     }
 
     fn kv_attn_combine_p64b(part: Buffer, out: Buffer, groups: u64, npos: u64) fails { Error } {
-        if groups == 0u64 || npos == 0u64 || npos > ROWS_MAX {
-            fail Error.SizeMismatch { expected: npos, actual: ROWS_MAX }
+        if groups == 0u64 || npos == 0u64 || npos > rows_max() {
+            fail Error.SizeMismatch { expected: npos, actual: rows_max() }
         }
         if part.bytes < npos * 32u64 * groups * 130u64 * 4u64 {
             fail Error.SizeMismatch { expected: npos * 32u64 * groups * 130u64 * 4u64, actual: part.bytes }
@@ -1599,8 +1610,8 @@ pub layer Live: Gpu needs { Sys } {
         gamma: Buffer, gamma_p: Buffer, gamma_r: Buffer,
         dkap: Buffer, dkap_p: Buffer, dkap_r: Buffer,
         h: u64, rank: u64, amp: f32, eps: f32, rows: u64) fails { Error } {
-        if rows == 0u64 || rows > ROWS_MAX || rank == 0u64 || rank > 32u64 {
-            fail Error.SizeMismatch { expected: ROWS_MAX, actual: rows }
+        if rows == 0u64 || rows > rows_max() || rank == 0u64 || rank > 32u64 {
+            fail Error.SizeMismatch { expected: rows_max(), actual: rows }
         }
         if r.bytes < rows * h * 4u64 || m.bytes < rows * h * 4u64 {
             fail Error.SizeMismatch { expected: rows * h * 4u64, actual: r.bytes }
@@ -1623,8 +1634,8 @@ pub layer Live: Gpu needs { Sys } {
         entry_a: Buffer, entry_b: Buffer, gs_b: Buffer, gs_p: Buffer, gs_r: Buffer,
         gm_b: Buffer, gm_p: Buffer, gm_r: Buffer,
         h: u64, rank: u64, amp: f32, eps: f32, rows: u64) fails { Error } {
-        if rows == 0u64 || rows > ROWS_MAX || rank == 0u64 || rank > 32u64 {
-            fail Error.SizeMismatch { expected: ROWS_MAX, actual: rows }
+        if rows == 0u64 || rows > rows_max() || rank == 0u64 || rank > 32u64 {
+            fail Error.SizeMismatch { expected: rows_max(), actual: rows }
         }
         if r.bytes < rows * h * 4u64 || a.bytes < rows * h * 4u64 || m.bytes < rows * h * 4u64 {
             fail Error.SizeMismatch { expected: rows * h * 4u64, actual: r.bytes }
@@ -1646,8 +1657,8 @@ pub layer Live: Gpu needs { Sys } {
 
     fn res_lora_a3_64(h: Buffer, x: Buffer, a0: Buffer, a1: Buffer, a2: Buffer, gate: Buffer,
         goff: u64, k: u64, rank: u64, rows: u64, hrows: u64, xrows: u64, grows: u64) fails { Error } {
-        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > ROWS_MAX {
-            fail Error.SizeMismatch { expected: ROWS_MAX, actual: rows }
+        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > rows_max() {
+            fail Error.SizeMismatch { expected: rows_max(), actual: rows }
         }
         if h.bytes < rows * hrows * 4u64 || x.bytes < rows * xrows * 4u64 ||
             gate.bytes < rows * grows * 4u64 {
@@ -1669,8 +1680,8 @@ pub layer Live: Gpu needs { Sys } {
     fn res_lora_b3_64(y: Buffer, h: Buffer, b0: Buffer, b1: Buffer, b2: Buffer, rank: u64,
         out0: u64, out1: u64, out2: u64, yoff0: u64, yoff1: u64, yoff2: u64,
         widest: u64, scale: f32, rows: u64, yrows: u64, hrows: u64) fails { Error } {
-        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > ROWS_MAX || widest == 0u64 {
-            fail Error.SizeMismatch { expected: ROWS_MAX, actual: rows }
+        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > rows_max() || widest == 0u64 {
+            fail Error.SizeMismatch { expected: rows_max(), actual: rows }
         }
         if y.bytes < rows * yrows * 4u64 || h.bytes < rows * hrows * 4u64 {
             fail Error.SizeMismatch { expected: rows * yrows * 4u64, actual: y.bytes }
@@ -1690,8 +1701,8 @@ pub layer Live: Gpu needs { Sys } {
 
     fn res_lora_a2_64(h: Buffer, x: Buffer, a0: Buffer, a1: Buffer, gate: Buffer, goff: u64,
         k: u64, rank: u64, rows: u64, hrows: u64, xrows: u64, grows: u64) fails { Error } {
-        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > ROWS_MAX {
-            fail Error.SizeMismatch { expected: ROWS_MAX, actual: rows }
+        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > rows_max() {
+            fail Error.SizeMismatch { expected: rows_max(), actual: rows }
         }
         if h.bytes < rows * hrows * 4u64 || x.bytes < rows * xrows * 4u64 ||
             gate.bytes < rows * grows * 4u64 {
@@ -1711,8 +1722,8 @@ pub layer Live: Gpu needs { Sys } {
 
     fn res_lora_b2_64(y0: Buffer, y1: Buffer, h: Buffer, b0: Buffer, b1: Buffer, rank: u64,
         out: u64, yoff: u64, scale: f32, rows: u64, yrows: u64, hrows: u64) fails { Error } {
-        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > ROWS_MAX || out == 0u64 {
-            fail Error.SizeMismatch { expected: ROWS_MAX, actual: rows }
+        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > rows_max() || out == 0u64 {
+            fail Error.SizeMismatch { expected: rows_max(), actual: rows }
         }
         if y0.bytes < rows * yrows * 4u64 || y1.bytes < rows * yrows * 4u64 ||
             h.bytes < rows * hrows * 4u64 {
@@ -1732,8 +1743,8 @@ pub layer Live: Gpu needs { Sys } {
 
     fn res_lora_a_64(h: Buffer, x: Buffer, a: Buffer, gate: Buffer, goff: u64, k: u64,
         rank: u64, rows: u64, hrows: u64, xrows: u64, grows: u64) fails { Error } {
-        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > ROWS_MAX {
-            fail Error.SizeMismatch { expected: ROWS_MAX, actual: rows }
+        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > rows_max() {
+            fail Error.SizeMismatch { expected: rows_max(), actual: rows }
         }
         if h.bytes < rows * hrows * 4u64 || x.bytes < rows * xrows * 4u64 ||
             gate.bytes < rows * grows * 4u64 {
@@ -1753,8 +1764,8 @@ pub layer Live: Gpu needs { Sys } {
 
     fn res_lora_b_64(y: Buffer, h: Buffer, b: Buffer, rank: u64, out: u64, yoff: u64,
         scale: f32, rows: u64, yrows: u64, hrows: u64) fails { Error } {
-        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > ROWS_MAX || out == 0u64 {
-            fail Error.SizeMismatch { expected: ROWS_MAX, actual: rows }
+        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > rows_max() || out == 0u64 {
+            fail Error.SizeMismatch { expected: rows_max(), actual: rows }
         }
         if y.bytes < rows * yrows * 4u64 || h.bytes < rows * hrows * 4u64 {
             fail Error.SizeMismatch { expected: rows * yrows * 4u64, actual: y.bytes }
@@ -3398,8 +3409,8 @@ fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffe
         if scales.bytes < sneed {
             fail Error.SizeMismatch { expected: sneed, actual: scales.bytes }
         }
-        if nbatch == 0u64 || nbatch > ROWS_MAX {
-            fail Error.SizeMismatch { expected: nbatch, actual: ROWS_MAX }
+        if nbatch == 0u64 || nbatch > rows_max() {
+            fail Error.SizeMismatch { expected: nbatch, actual: rows_max() }
         }
         if snap_cells.handle != 0u64 {
             if snap_cells.bytes < nbatch * 512u64 {
@@ -3447,8 +3458,8 @@ fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffe
         if scales.bytes < sneed {
             fail Error.SizeMismatch { expected: sneed, actual: scales.bytes }
         }
-        if nbatch == 0u64 || nbatch > ROWS_MAX {
-            fail Error.SizeMismatch { expected: nbatch, actual: ROWS_MAX }
+        if nbatch == 0u64 || nbatch > rows_max() {
+            fail Error.SizeMismatch { expected: nbatch, actual: rows_max() }
         }
         if snap_cells.handle != 0u64 {
             if snap_cells.bytes < nbatch * 512u64 {
@@ -3541,7 +3552,7 @@ fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffe
 
     fn kv_snap_xfer(cells: Buffer, scales: Buffer, snap_cells: Buffer, snap_scales: Buffer,
         pos0: u64, cap: u64, from: u64, rows: u64, off_cells: u64, off_scales: u64, dir: u64, cbytes: u64) fails { Error } {
-        if cap == 0u64 || rows == 0u64 || rows > ROWS_MAX || from > rows || dir > 1u64
+        if cap == 0u64 || rows == 0u64 || rows > rows_max() || from > rows || dir > 1u64
             || (cbytes != 512u64 && cbytes != 1024u64) {
             fail Error.SizeMismatch { expected: rows, actual: 64u64 }
         }
