@@ -1,0 +1,205 @@
+/// serve8 gate (BLOOD_SERVE8=1): a toy eight-lane decode step against two four-lane steps, on small
+/// synthetic shapes, plus the dispatch truth table and the KV memory math on the CPU.
+///
+/// What this proves before a GPU window spends a seat on the full engine:
+///
+///   1. dispatch (CPU): `w8_step_dispatch` sends the step to the eight-lane `gemm_nvfp4_w8a16` kernel
+///      only when serve8 is on AND all eight lanes are live; every other count takes the shipped
+///      four-lane path. `lanes_live` is the count the dispatch reads off the slots.
+///   2. KV budget (CPU): the per-lane and per-pair KV bytes at 262144 for 4 and 8 lanes, asserted
+///      against `kv_range_bytes_kind` -- the numbers docs/serve8-design.md's memory table carries.
+///   3. toy step parity (GPU): one `gemm_nvfp4_w8a16` launch with all eight columns live against two
+///      `gemm_nvfp4_w4a16` launches (lanes 0..3 and 4..7) on the same weights and activations,
+///      64 x 512. Worst |d| <= 0.05 per lane (the repo's end-to-end bound; the kernel gate zz_s18
+///      measured 6.87e-5 and zz_s25 found it bit-identical at all engine shapes) and 8 of 8 lanes
+///      agree on the argmax. This is the exact call pattern `dev_matvec_into_l8` issues inside
+///      `layer_res_l8`/`forward_looped_res_l8` -- every projection of the 8-lane step.
+///   4. weight-read bytes (GPU print): per step, 8-lane reads the weight matrix once, two 4-lane steps
+///      read it twice -- printed for the toy shape and for the engine's real shapes
+///      (52 layers x five projections + the 202112 x 6656 head).
+///
+/// The kernel itself is already proven (zz_s18_w8a16, PR #68): this gate proves the serve8 *dispatch*
+/// and the *all-columns-live call pattern* on a toy step, and prints the bytes the 8-lane step saves
+/// per step.
+///
+/// Commands (GPU window; run with BLOOD_SERVE8=1 as this header says; CPU-only hosts run arms 1-2
+/// only, as every cuda.Live test is skipped there):
+///   cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+///   BLOOD_SERVE8=1 blood test zz_s28_serve8.blood --release --show-output
+namespace glimmer
+
+/// Bytes one weight read of a `rows` x `cols` NVFP4 tensor moves: codes plus scales.
+priv fn s28_weight_bytes(rows: u64, cols: u64) -> u64 {
+    rows * (cols / 2u64) + rows * (cols / 16u64)
+}
+
+test "serve8 dispatch: w8a16 only when the flag is on and all eight lanes are live" {
+    assert w8_step_dispatch(true, 8u64)
+    assert !w8_step_dispatch(true, 7u64)
+    assert !w8_step_dispatch(true, 4u64)
+    assert !w8_step_dispatch(true, 0u64)
+    assert !w8_step_dispatch(false, 8u64)
+    assert !w8_step_dispatch(false, 4u64)
+    // lanes_live is what the dispatch reads: non-Empty slots.
+    let slots: Vec<Slot> = Vec.with_capacity(LANES8)
+    for _ in 0..LANES8 {
+        slots.push(slot_empty())
+    }
+    assert lanes_live(slots.view_of()) == 0u64
+    let prompt: [u32; 2] = [954u32, 373u32]
+    for i in 0..5u64 {
+        slots[i] = slot_open(prompt, 4u64, 0.0f32, 1u64)
+    }
+    assert lanes_live(slots.view_of()) == 5u64
+    assert !w8_step_dispatch(true, lanes_live(slots.view_of()))
+    for i in 5..8u64 {
+        slots[i] = slot_open(prompt, 4u64, 0.0f32, 1u64)
+    }
+    assert lanes_live(slots.view_of()) == LANES8
+    assert w8_step_dispatch(true, lanes_live(slots.view_of()))
+}
+
+test "serve8 KV budget: per-lane and per-pair bytes at 262144, 4 vs 8 lanes (the design doc's math)" {
+    provide { std.sys.Host } {
+        // One lane, full stream (all 52 layers), NVFP4 globals at 262144, int8 2048-rings: the 13
+        // global layers at 288 B a position, the 39 windowed ones at 528 B a ring position.
+        let per_lane_full = kv_range_bytes_kind(0u64, N_LAYER, KV_CONTEXT, KV_RING, true)
+        assert per_lane_full == 13u64 * 262144u64 * 288u64 + 39u64 * 2048u64 * 528u64
+        // The core-only second stream (layers 18..34: 4 global, 12 windowed).
+        let per_lane_core = kv_range_bytes_kind(CORE_START, CORE_END, KV_CONTEXT, KV_RING, true)
+        assert per_lane_core == 4u64 * 262144u64 * 288u64 + 12u64 * 2048u64 * 528u64
+        // The serving pair at 4 and 8 lanes: the pair scales linearly, and at 262144 the 8-lane
+        // pair is ~10.7 GB -- the number the memory table in docs/serve8-design.md carries.
+        let pair4 = 4u64 * (per_lane_full + per_lane_core)
+        let pair8 = 8u64 * (per_lane_full + per_lane_core)
+        assert pair8 == 2u64 * pair4
+        assert pair8 == 10708844544u64
+        std.sys.Stdio.write_out("  KV at 262144: per lane full ${per_lane_full} B, core ${per_lane_core} B; serving pair 4 lanes ${pair4 / 1000000000u64} GB, 8 lanes ${pair8 / 1000000000u64} GB\n")?
+    }
+}
+
+/// Synthetic NVFP4 planes, varied enough that a wrong index cannot hide (nvfp4_gemv.blood's pattern).
+priv fn s28_planes(rows: u64, cols: u64) -> (Vec<u8>, Vec<u8>) {
+    let codes: Vec<u8> = Vec.with_capacity(rows * cols / 2u64)
+    for i in 0..rows * cols / 2u64 {
+        codes.push(((i * 37u64 + (i / 8u64) * 11u64) % 256u64).to_u8())
+    }
+    let groups = cols / 16u64
+    let scales: Vec<u8> = Vec.with_capacity(rows * groups)
+    for r in 0..rows {
+        for g in 0..groups {
+            scales.push(((r * 13u64 + g * 29u64) % 256u64).to_u8())
+        }
+    }
+    (codes, scales)
+}
+
+test "serve8 toy step (BLOOD_SERVE8=1): one w8a16 launch for 8 lanes vs two w4a16 launches -- parity, argmax, weight-read bytes" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        // This gate's run mode: the flag must be on, read exactly as the server reads it.
+        assert serve8_on()
+
+        let rows = 64u64
+        let cols = 512u64
+        let ts: f32 = 0.00016421f32
+        let (codes, scales) = s28_planes(rows, cols)
+
+        let dev_codes = cuda.Gpu.alloc(codes.len())?
+        let dev_scales = cuda.Gpu.alloc(scales.len())?
+        cuda.Gpu.upload_bytes(dev_codes, codes)?
+        cuda.Gpu.upload_bytes(dev_scales, scales)?
+
+        // Eight lanes' activations, distinct per lane so a swapped column shows up as a mismatch.
+        let xs: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(cols * 4u64)?, cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?, cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?, cuda.Gpu.alloc(cols * 4u64)?,
+            cuda.Gpu.alloc(cols * 4u64)?, cuda.Gpu.alloc(cols * 4u64)?,
+        ]
+        let ys_a: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+        ]
+        let ys_b: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+            cuda.Gpu.alloc(rows * 4u64)?, cuda.Gpu.alloc(rows * 4u64)?,
+        ]
+        for lane in 0..8u64 {
+            let x = blood_inference.zeros(cols)
+            for i in 0..cols {
+                x[i] = ((i + lane * 61u64) % 19u64).to_f32() * 0.0625f32 - 0.5f32
+            }
+            cuda.Gpu.upload_at(xs[lane], 0u64, x)?
+        }
+
+        // Warm the kernels (the first launch pays NVRTC), then the two arms.
+        cuda.Gpu.gemm_nvfp4_w8a16(ys_a[0u64], ys_a[1u64], ys_a[2u64], ys_a[3u64], ys_a[4u64],
+            ys_a[5u64], ys_a[6u64], ys_a[7u64], dev_codes, dev_scales,
+            xs[0u64], xs[1u64], xs[2u64], xs[3u64], xs[4u64], xs[5u64], xs[6u64], xs[7u64],
+            rows, cols, ts, 0u64)?
+        cuda.Gpu.sync()?
+
+        // Arm A -- the serve8 step's call pattern (`dev_matvec_into_l8`): ONE launch, eight live columns.
+        cuda.Gpu.gemm_nvfp4_w8a16(ys_a[0u64], ys_a[1u64], ys_a[2u64], ys_a[3u64], ys_a[4u64],
+            ys_a[5u64], ys_a[6u64], ys_a[7u64], dev_codes, dev_scales,
+            xs[0u64], xs[1u64], xs[2u64], xs[3u64], xs[4u64], xs[5u64], xs[6u64], xs[7u64],
+            rows, cols, ts, 0u64)?
+        cuda.Gpu.sync()?
+
+        // Arm B -- the shipped 4-lane path over the same eight lanes: TWO w4a16 launches (two weight reads).
+        cuda.Gpu.gemm_nvfp4_w4a16(ys_b[0u64], ys_b[1u64], ys_b[2u64], ys_b[3u64], dev_codes,
+            dev_scales, xs[0u64], xs[1u64], xs[2u64], xs[3u64], rows, cols, ts, 0u64)?
+        cuda.Gpu.gemm_nvfp4_w4a16(ys_b[4u64], ys_b[5u64], ys_b[6u64], ys_b[7u64], dev_codes,
+            dev_scales, xs[4u64], xs[5u64], xs[6u64], xs[7u64], rows, cols, ts, 0u64)?
+        cuda.Gpu.sync()?
+
+        // Parity, per lane, against the repo's 0.05 bound.
+        let w = s28_weight_bytes(rows, cols)
+        let worst = 0.0f32
+        let agree = 0u64
+        for lane in 0..8u64 {
+            let a = blood_inference.zeros(rows)
+            let b = blood_inference.zeros(rows)
+            cuda.Gpu.download(ys_a[lane], mut a.view_of_mut())?
+            cuda.Gpu.download(ys_b[lane], mut b.view_of_mut())?
+            let d = blood_inference.max_abs_diff(a.view_of(), b.view_of())
+            if d > worst {
+                worst = d
+            }
+            if argmax(a.view_of()) == argmax(b.view_of()) {
+                agree = agree + 1u64
+            }
+        }
+        cuda.Gpu.sync()?
+        std.sys.Stdio.write_out("  toy step ${rows}x${cols}: one w8a16 vs two w4a16, worst |d| ${worst} (bound 0.05), argmax ${agree} of 8\n")?
+        assert worst <= 0.05f32
+        assert agree == 8u64
+
+        // Per-step weight-read bytes: the toy shape, then the engine's real shapes.
+        std.sys.Stdio.write_out("  weight-read bytes per step, toy ${rows}x${cols}: 8-lane one w8a16 = ${w} B; two 4-lane steps = ${2u64 * w} B (2x)\n")?
+        let shapes_rows: [u64; 6] = [8704u64, 6656u64, 19968u64, 19968u64, 6656u64, 202112u64]
+        let shapes_cols: [u64; 6] = [6656u64, 4096u64, 6656u64, 6656u64, 19968u64, 6656u64]
+        let per_layer = s28_weight_bytes(shapes_rows[0u64], shapes_cols[0u64])
+            + s28_weight_bytes(shapes_rows[1u64], shapes_cols[1u64])
+            + s28_weight_bytes(shapes_rows[2u64], shapes_cols[2u64])
+            + s28_weight_bytes(shapes_rows[3u64], shapes_cols[3u64])
+            + s28_weight_bytes(shapes_rows[4u64], shapes_cols[4u64])
+        let head = s28_weight_bytes(shapes_rows[5u64], shapes_cols[5u64])
+        let step = N_LAYER * per_layer + head
+        std.sys.Stdio.write_out("  engine shapes: a layer's five projections ${per_layer / 1000000u64} MB, the head ${head / 1000000u64} MB\n")?
+        std.sys.Stdio.write_out("  weight-read bytes per step, engine: 8-lane one w8a16 = ${step} B (${step / 1000000000u64} GB); two 4-lane steps = ${2u64 * step} B (${2u64 * step / 1000000000u64} GB)\n")?
+        std.sys.Stdio.write_out("SERVE8_TOY worst=${worst} agree=${agree} toy_w=${w} step_w8=${step} step_w4x2=${2u64 * step}\n")?
+
+        cuda.Gpu.release(dev_codes)?
+        cuda.Gpu.release(dev_scales)?
+        for lane in 0..8u64 {
+            cuda.Gpu.release(xs[lane])?
+            cuda.Gpu.release(ys_a[lane])?
+            cuda.Gpu.release(ys_b[lane])?
+        }
+    }
+}

@@ -153,6 +153,17 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fa
         return
     }
 
+    // Eight lanes: the same binary and the same listener, but eight requests in flight through one
+    // decode step, with the step's weight reads through the eight-lane W4A16 kernel when
+    // BLOOD_SERVE8=on and all eight lanes are live. A separate variable rather than a flag on the
+    // four-lane one, so the shipped server stays an explicit choice (docs/serve8-design.md).
+    if std.sys.Env.var("BLOOD_SERVE8_PORT") is .Some(serve8_text) {
+        provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live, net.Sys } {
+            glimmer.serve8(parse_port(serve8_text))?
+        }
+        return
+    }
+
     let path = "LFM3-Omni-2B-Q8_0.gguf"
     std.sys.Stdio.write_out("Reading GGUF file: ${path}\n")?
 
