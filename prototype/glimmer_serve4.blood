@@ -1329,6 +1329,21 @@ fn serve_lanes(port: i32, lanes: u64)
         let dev = dev_new()?
         let n = dev_load_all(mut dev, p, g)?
         std.sys.Stdio.write_out("  uploaded ${n} four-bit tensors\n")?
+        // vibe/r2-draft (PR #94 study, WORKPLAN-R2 item D1): BLOOD_SPEC_DRAFT=on loads the pack's
+        // `dflash.*` tensor group in addition to the main one -- the DFlash-2 assistant's NVFP4
+        // weights go to the card through `dev_load_dflash` exactly as `dev_load_all` does the main
+        // group (its BF16 norms/convs/selector load to host on the first verify under the flag).
+        // Flag unset: nothing is read or uploaded here, byte-identical to main.
+        let dflash_on = spec_draft_on()
+        let nd = if dflash_on {
+            dev_load_dflash(mut dev, p, g)?
+        } else {
+            0u64
+        }
+        if nd > 0u64 {
+            let db = dflash_nvfp4_bytes()
+            std.sys.Stdio.write_out("  dflash (BLOOD_SPEC_DRAFT=on): uploaded ${nd} draft groups, ${db} bytes on the card\n") catch { _ => () }
+        }
         // The serving KV pair at width `lanes`: a full-width stream and one that holds only the core's
         // layers, split by the group sizes measured for each layer kind. serve8 (lanes = 8) takes its
         // context cap from BLOOD_SERVE8_CTX / BLOOD_SERVE16_CTX, default KV_CONTEXT -- 262144 x 8

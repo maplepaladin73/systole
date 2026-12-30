@@ -129,7 +129,7 @@ pub fn spec_accept(draft: [u32], rows: [f32], vocab: u64) -> u64 {
 /// schedule gives that position, which is `seed + out.len()` when `at` is how many tokens
 /// the lane has already emitted. This is the exact token the step path emits there, which
 /// is what makes the acceptance below lossless rather than approximate.
-priv fn spec_draw(logits: [f32], temperature: f32, top_k: u64, top_p: f32, seed: u64, at: u64) -> u64
+pub fn spec_draw(logits: [f32], temperature: f32, top_k: u64, top_p: f32, seed: u64, at: u64) -> u64
     needs { libm.Math } {
     let none: Vec<u32> = Vec.with_capacity(0u64)
     pick_n(logits, temperature, top_k, top_p, 0.0f32, 0.0f32, none.view_of(), seed + at)
