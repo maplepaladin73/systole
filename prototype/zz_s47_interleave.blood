@@ -1,0 +1,464 @@
+/// Gate zz_s47_interleave for branch vibe/prefill-interleave (WORKPLAN 2026-12-30 batch 4.1):
+/// BLOOD_PREFILL_INTERLEAVE=on interleaves a waiting prompt's next chunk (at most CHUNK64) into
+/// the SAME iteration as the live lanes' decode step, every step while a lane decodes, instead of
+/// spacing wide chunks `duty` steps apart. Default OFF: with the flag unset every decision below
+/// is the stock one (`interleave_admit` is false, `interleave_width` is `chunk_width`), so the
+/// default path is byte-identical to origin/main.
+///
+/// The change lives in glimmer_lanes.blood `batch_step_duty` / `batch_step_duty8` (the gate read
+/// `il_ok = interleave_admit(il_on, idle, pick_verify, pickable)` OR-ed into `allowed`, and the
+/// chunk width `interleave_width(il_on, left)`); the pure rules are in glimmer_timing.blood.
+///
+/// Arms:
+///   g0a (CPU): `interleave_width` / `interleave_admit` tables -- flag off is exactly stock.
+///   g0b (CPU): the env read -- `prefill_interleave_on()` parses BLOOD_PREFILL_INTERLEAVE like the
+///              other on/off flags, unset means off.
+///   g0c (CPU): a schedule simulation over slots alone (the zz_s24 pattern) mirroring
+///              `batch_step_duty`'s pick / gate / chunk / step with the s47 helpers. Scenario:
+///              lane 1 decodes 64 tokens; once it is decoding (iteration 5), an 8k prompt is
+///              admitted on lane 0 -- the "new request waits while lanes decode" case. Flag on:
+///              a chunk rides EVERY decoding iteration (widths capped at CHUNK64); flag off:
+///              chunks while decoding are spaced >= duty and the first is CHUNK_WIDE.
+///   g1 (GPU): the same scenario for real -- lane 1 decodes 64 tokens, the 8k request is admitted
+///              once lane 1 is decoding -- run three ways: mixed (both lanes), no-prefill (the
+///              decode request alone) and solo prefill (the 8k request alone). With the flag ON:
+///              the decode lane's 64 tokens are bit-identical to the no-prefill run, the prefill
+///              lane's final logits (snapshot at the iteration its prompt finishes) are
+///              bit-identical (worst |d| == 0.0) to the solo prefill, every decoding iteration
+///              carried a chunk and every chunk width is <= CHUNK64. With the flag OFF (unset):
+///              the decode tokens are still bit-identical to the no-prefill run (the stock path
+///              never touches the decoding lane), while chunks while decoding are duty-spaced and
+///              the first is CHUNK_WIDE -- the shipped schedule, unchanged.
+///
+/// Run in the GPU window with the pack and NO other flags (the bit-identity arms need the step to
+/// run every iteration, so BLOOD_SKIP_IDLE_STEP stays unset), twice:
+///   BLOOD_PACK=<pack> blood test zz_s47_interleave.blood --release --show-output -k "s47 g1"   # flag off
+///   BLOOD_PACK=<pack> BLOOD_PREFILL_INTERLEAVE=1 blood test zz_s47_interleave.blood --release --show-output -k "s47 g1"  # flag on
+namespace glimmer
+
+/// Whether any lane is waiting on a token at this instant (the `any_decoding` of glimmer_lanes.blood,
+/// which is file-private there; re-derived here for the simulations).
+priv fn s47_any_decoding(slots: [Slot]) -> bool {
+    for i in 0..slots.len() {
+        if slots[i].state is .Decode && slots[i].out.len() < slots[i].want {
+            return true
+        }
+    }
+    false
+}
+
+test "s47 g0a (CPU): interleave_width is chunk_width capped at CHUNK64, and flag off is exactly chunk_width" {
+    // Flag off: every input is the stock width, byte-identical rule to main.
+    assert interleave_width(false, 4u64) == chunk_width(4u64)
+    assert interleave_width(false, 8u64) == chunk_width(8u64)
+    assert interleave_width(false, 63u64) == chunk_width(63u64)
+    assert interleave_width(false, 64u64) == chunk_width(64u64)
+    assert interleave_width(false, 100u64) == chunk_width(100u64)
+    assert interleave_width(false, 2048u64) == chunk_width(2048u64)
+    assert interleave_width(false, 8192u64) == chunk_width(8192u64)
+    assert interleave_width(false, 65536u64) == chunk_width(65536u64)
+    assert interleave_width(false, 8192u64) == CHUNK_WIDE
+    // Flag on: the cap at CHUNK64, whatever the stock width above it was.
+    assert interleave_width(true, 8192u64) == CHUNK64
+    assert interleave_width(true, 65536u64) == CHUNK64
+    assert interleave_width(true, 2048u64) == CHUNK64
+    assert interleave_width(true, 100u64) == CHUNK64
+    assert interleave_width(true, 64u64) == CHUNK64
+    // Below 64 the stock rule already applies (the eight-position tail path).
+    assert interleave_width(true, 63u64) == PREFILL_K
+    assert interleave_width(true, 8u64) == PREFILL_K
+}
+
+test "s47 g0a (CPU): interleave_admit bypasses the duty gate only for a prompt pick while a lane decodes" {
+    // Flag off: never, whatever the lanes look like -- the stock chunk_gate alone decides.
+    assert !interleave_admit(false, false, false, true)
+    assert !interleave_admit(false, false, true, true)
+    assert !interleave_admit(false, true, false, true)
+    assert !interleave_admit(false, false, false, false)
+    // Flag on: only a pickable PROMPT chunk while some lane is decoding rides the step slot.
+    assert interleave_admit(true, false, false, true)
+    // No lane decoding (idle): the stock gate already opens every step, no bypass needed.
+    assert !interleave_admit(true, true, false, true)
+    // A speculative verify pick keeps its duty-cycle price exactly as stock.
+    assert !interleave_admit(true, false, true, true)
+    // Nothing picked: nothing to admit.
+    assert !interleave_admit(true, false, false, false)
+}
+
+test "s47 g0b (CPU): BLOOD_PREFILL_INTERLEAVE parses like the other on/off flags, unset means off" {
+  provide { std.sys.Host } {
+    assert env_on(Option.Some("on"))
+    assert env_on(Option.Some("1"))
+    assert env_on(Option.Some("true"))
+    assert env_on(Option.Some("yes"))
+    assert !env_on(Option.Some("off"))
+    assert !env_on(Option.Some("0"))
+    assert !env_on(Option.None)
+    // The env reader is exactly env_on over the variable, so the gate run with the variable unset
+    // sees the stock schedule and the run with =1 sees the interleave one.
+    assert prefill_interleave_on() == env_on(std.sys.Env.var("BLOOD_PREFILL_INTERLEAVE"))
+  }
+}
+
+/// One simulated `batch_step_duty` schedule over slots alone (the zz_s24 pattern), with the s47
+/// rules in it: pick the unfinished prompt with rem >= PREFILL_K and the smallest due_at, admit it
+/// through `chunk_gate(...) || interleave_admit(il, idle, false, pickable)`, take
+/// `interleave_width(il, left)` positions, then the step writes one position a lane.
+///
+/// Scenario: lane 1 holds a `dec_plen`-token prompt wanting `dec_want` tokens and runs alone
+/// until it is decoding; at iteration `admit_at` (= dec_plen + 1) an `plen`-token prompt wanting
+/// nothing is admitted on lane 0 -- a new request arriving while a lane decodes.
+/// Returns (iterations, chunked-while-decoding, decoding-iterations-with-pickable-prompt,
+/// min chunk gap while decoding, widths, done).
+priv fn s47_sim(plen: u64, dec_plen: u64, dec_want: u64, il: bool, duty: u64, admit_at: u64)
+    -> (u64, u64, u64, u64, Vec<u64>, bool) {
+    let dprompt: Vec<u32> = Vec.with_capacity(dec_plen)
+    for i in 0..dec_plen {
+        dprompt.push((i % 13u64).to_u32() + 40u32)
+    }
+    let slots: Vec<Slot> = Vec.with_capacity(4u64)
+    slots.push(slot_empty())
+    slots.push(slot_open(dprompt.view_of(), dec_want, 0.0f32, 7u64))
+    slots.push(slot_empty())
+    slots.push(slot_empty())
+    let pace = pace_open(pace_admit(pace_new(), 1u64), duty)
+    let iters = 0u64
+    let cwd = 0u64
+    let pwd = 0u64
+    let min_gap = 1000000u64
+    let last_cwd = 0u64
+    let widths: Vec<u64> = Vec.with_capacity(0u64)
+    let guard = 0u64
+    while !all_done(slots.view_of()) && guard < 1000000u64 {
+        let now = pace.step + 1u64
+        pace.step = now
+        if now == admit_at {
+            // The new request arrives on lane 0 while lane 1 is decoding; it joins the back of
+            // the queue and opens the gate for the next iteration, exactly as the server's
+            // `pace_open(pace_admit(pace, at), duty)` does.
+            let prompt: Vec<u32> = Vec.with_capacity(plen)
+            for i in 0..plen {
+                prompt.push((i % 251u64).to_u32() + 1u32)
+            }
+            slots[0u64] = slot_open(prompt.view_of(), 0u64, 0.0f32, 1u64)
+            pace = pace_open(pace_admit(pace, 0u64), duty)
+        }
+        // The lanes as the iteration began, exactly where batch_step_duty reads them.
+        let dec = s47_any_decoding(slots.view_of())
+        let rem0 = slot_remaining(slots[0u64])
+        // Pick: the unfinished prompt with rem >= PREFILL_K and the smallest due_at (LeastRecent).
+        let pick_at = 4u64
+        let least_due = 0u64
+        for i in 0..4u64 {
+            let rem = slot_remaining(slots[i])
+            if rem >= PREFILL_K {
+                let due = pace.due_at[i]
+                if pick_at == 4u64 || due < least_due {
+                    least_due = due
+                    pick_at = i
+                }
+            }
+        }
+        let idle = !dec
+        let due_ok = now - pace.last_chunk >= duty
+        let il_ok = interleave_admit(il, idle, false, pick_at != 4u64)
+        let allowed = if pick_at == 4u64 {
+            false
+        } else {
+            chunk_gate(idle, false, false, due_ok) || il_ok
+        }
+        let chunked_now = allowed
+        if allowed {
+            let start = slots[pick_at].taken
+            let left = slots[pick_at].prompt.len() - start
+            let width = interleave_width(il, left)
+            widths.push(width)
+            slots[pick_at].taken = start + width
+            slots[pick_at].pos = slots[pick_at].pos + width
+            if slots[pick_at].taken == slots[pick_at].prompt.len() {
+                slots[pick_at].state = SlotState.Decode
+            }
+            pace.last_chunk = now
+            pace.due_at[pick_at] = now + duty
+        }
+        // The step (SKIP_IDLE_STEP off): one position a lane.
+        for i in 0..4u64 {
+            if slots[i].state is .Prefill {
+                slots[i].taken = slots[i].taken + 1u64
+                slots[i].pos = slots[i].pos + 1u64
+                if slots[i].taken == slots[i].prompt.len() {
+                    slots[i].state = SlotState.Decode
+                }
+            } else if slots[i].state is .Decode && slots[i].out.len() < slots[i].want {
+                slots[i].out.push(99u32)
+                slots[i].pos = slots[i].pos + 1u64
+            }
+        }
+        if dec {
+            pwd = pwd + 1u64
+            if rem0 >= PREFILL_K && chunked_now {
+                cwd = cwd + 1u64
+                let gap = now - last_cwd
+                if cwd > 1u64 && gap < min_gap {
+                    min_gap = gap
+                }
+                last_cwd = now
+            }
+        }
+        iters = iters + 1u64
+        guard = guard + 1u64
+    }
+    (iters, cwd, pwd, min_gap, widths, all_done(slots.view_of()))
+}
+
+test "s47 g0c (CPU): flag on, a chunk rides EVERY decoding iteration at width <= CHUNK64; flag off, chunks while decoding are duty-spaced and wide" {
+  provide { std.sys.Host } {
+    let duty = PREFILL_DUTY
+    // Lane 1 decodes 64 tokens; the 8k prompt is admitted on lane 0 at iteration 5, once lane 1 is
+    // decoding (its 4-token prompt is read by the step in the first four iterations).
+    let admit_at = 5u64
+    let (iters_on, cwd_on, pwd_on, gap_on, widths_on, done_on) = s47_sim(8192u64, 4u64, 64u64, true, duty, admit_at)
+    assert done_on
+    assert pwd_on == 64u64
+    // Flag on: every one of the 64 decoding iterations carried a chunk (gap 1), at width 64.
+    assert cwd_on == pwd_on
+    assert gap_on == 1u64
+    assert widths_on[0u64] == CHUNK64
+    for j in 0..widths_on.len() {
+        assert widths_on[j] <= CHUNK64
+    }
+    // Flag off: the same arrival under the stock rules -- the 8k prompt takes wide chunks spaced
+    // `duty` steps apart while the lane decodes, so only a fraction of the decoding iterations
+    // carry a chunk, and the first chunk is the 2048-wide one.
+    let (iters_off, cwd_off, pwd_off, gap_off, widths_off, done_off) = s47_sim(8192u64, 4u64, 64u64, false, duty, admit_at)
+    assert done_off
+    assert pwd_off == 64u64
+    assert cwd_off < pwd_off
+    assert cwd_off <= pwd_off / duty + 1u64
+    assert gap_off >= duty
+    assert widths_off[0u64] == CHUNK_WIDE
+    std.sys.Stdio.write_out("  s47 sim: on iters=${iters_on} chunked_while_dec=${cwd_on}/${pwd_on} gap=${gap_on} | off iters=${iters_off} chunked_while_dec=${cwd_off}/${pwd_off} gap=${gap_off}\n") catch { _ => () }
+  }
+}
+
+// ------------------------------------------------------------------------------------------------
+// g1 (GPU): the load-bearing gate. Run twice in the window (flag unset, then =1).
+// ------------------------------------------------------------------------------------------------
+
+/// One arm of g1: drive `slots` through `batch_step_duty` at the stock duty, admitting the 8k prompt
+/// on lane 0 at iteration `admit_at` (once lane 1 is decoding), recording per-iteration chunk flags
+/// and widths (the taken delta minus the step's one position), and snapshotting lane 0's logits row
+/// at the iteration its prompt finishes. Returns (out-lane tokens, prefill lane final logits,
+/// chunked-while-decoding, decoding-iterations, widths, iterations).
+priv fn s47_run_arm(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
+    w: RunW,
+    lctx: LoopDev,
+    mut r0: Res,
+    mut r1: Res,
+    mut r2: Res,
+    mut r3: Res,
+    mut r4: Res,
+    mut r5: Res,
+    mut r6: Res,
+    mut r7: Res,
+    move slots: Vec<Slot>,
+    duty: u64,
+    prefill_lane: u64,
+    out_lane: u64,
+    admit_at: u64,
+    big: [u32],
+) -> (Vec<u32>, Vec<f32>, u64, u64, Vec<u64>, u64)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    let pace = pace_open(pace_admit(pace_new(), out_lane), duty)
+    let cwd = 0u64
+    let pwd = 0u64
+    let widths: Vec<u64> = Vec.with_capacity(0u64)
+    let pre_logits: Vec<f32> = Vec.with_capacity(0u64)
+    let iters = 0u64
+    let guard = 0u64
+    let was_rem = slot_remaining(slots[prefill_lane])
+    while !all_done(slots.view_of()) && guard < 1000000u64 {
+        let now = pace.step + 1u64
+        if admit_at > 0u64 && now == admit_at {
+            // The new request arrives while lane 1 is decoding: it joins the back of the queue
+            // and opens the gate for this iteration, as the server's admission does.
+            slots[prefill_lane] = slot_open(big, 0u64, 0.0f32, 1u64)
+            pace = pace_open(pace_admit(pace, prefill_lane), duty)
+        }
+        let dec = s47_any_decoding(slots.view_of())
+        let rem_pre = slot_remaining(slots[prefill_lane])
+        let taken_before = slots[prefill_lane].taken
+        let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, duty,
+            ChunkPick.LeastRecent, move pace, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
+            mut r6, mut r7, move slots, false)?
+        slots = stepped.slots
+        pace = stepped.pace
+        if stepped.chunked {
+            // The chunk's width is the taken delta minus the step's one position.
+            let width = slots[prefill_lane].taken - taken_before - 1u64
+            widths.push(width)
+        }
+        if dec {
+            pwd = pwd + 1u64
+            if rem_pre >= PREFILL_K && stepped.chunked {
+                cwd = cwd + 1u64
+            }
+        }
+        if was_rem > 0u64 && slot_remaining(slots[prefill_lane]) == 0u64 {
+            // The iteration the prompt finished: the lane's logits row as that iteration left
+            // them (the step's write for a tail finish, the park replay for a chunk finish).
+            for j in 0..VOCAB_ROWS {
+                pre_logits.push(slots[prefill_lane].logits[j])
+            }
+        }
+        was_rem = slot_remaining(slots[prefill_lane])
+        iters = iters + 1u64
+        guard = guard + 1u64
+    }
+    let out: Vec<u32> = Vec.with_capacity(slots[out_lane].out.len())
+    for j in 0..slots[out_lane].out.len() {
+        out.push(slots[out_lane].out[j])
+    }
+    (out, pre_logits, cwd, pwd, widths, iters)
+}
+
+test "s47 g1 (GPU): interleaved 8k prefill beside a 64-token decode -- decode tokens and prefill logits bit-identical to the solo runs; schedule per the flag" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let il = prefill_interleave_on()
+        std.sys.Stdio.write_out("  s47 g1 env: BLOOD_PREFILL_INTERLEAVE=${il}\n") catch { _ => () }
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        // The 8k prompt (admitted on lane 0 once lane 1 decodes) and the short decode prompt.
+        let plen = 8192u64
+        let big: Vec<u32> = Vec.with_capacity(plen)
+        for i in 0..plen {
+            big.push((i % 251u64).to_u32() + 1u32)
+        }
+        let dec_plen = 4u64
+        let dec_want = 64u64
+        let dpr: Vec<u32> = Vec.with_capacity(dec_plen)
+        for i in 0..dec_plen {
+            dpr.push((i % 13u64).to_u32() + 40u32)
+        }
+        // cap covers the 8k prompt plus chunk/step headroom; the rings wrap at KV_RING.
+        let cap = 16384u64
+        let duty = PREFILL_DUTY
+        // Lane 1's 4-token prompt is read by the step in the first 4 iterations, so from
+        // iteration 5 it is decoding; the 8k request is admitted then.
+        let admit_at = 5u64
+
+        // Arm A (mixed): lane 1 decodes 64; the 8k prompt arrives on lane 0 at iteration 5.
+        let kv0a = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, false) catch { failure => { p.close()?; fail failure } }
+        let kv1a = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, false) catch { failure => { p.close()?; fail failure } }
+        let slots_a: Vec<Slot> = Vec.with_capacity(4u64)
+        slots_a.push(slot_empty())
+        slots_a.push(slot_open(dpr.view_of(), dec_want, 0.0f32, 7u64))
+        slots_a.push(slot_empty())
+        slots_a.push(slot_empty())
+        let (out_a, logits_a, cwd_a, pwd_a, widths_a, iters_a) = s47_run_arm(dev, p, g,
+            mut kv0a, mut kv1a, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
+            mut r6, mut r7, move slots_a, duty, 0u64, 1u64, admit_at, big.view_of()) catch { failure => { p.close()?; fail failure } }
+
+        // Arm B (no-prefill reference): the decode request alone.
+        let kv0b = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, false) catch { failure => { p.close()?; fail failure } }
+        let kv1b = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, false) catch { failure => { p.close()?; fail failure } }
+        let slots_b: Vec<Slot> = Vec.with_capacity(4u64)
+        slots_b.push(slot_open(dpr.view_of(), dec_want, 0.0f32, 7u64))
+        slots_b.push(slot_empty())
+        slots_b.push(slot_empty())
+        slots_b.push(slot_empty())
+        let (out_b, _logits_b, _cwd_b, _pwd_b, _widths_b, _iters_b) = s47_run_arm(dev, p, g,
+            mut kv0b, mut kv1b, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
+            mut r6, mut r7, move slots_b, duty, 0u64, 0u64, 0u64, big.view_of()) catch { failure => { p.close()?; fail failure } }
+
+        // Arm C (solo prefill reference): the 8k request alone, from the first iteration.
+        let kv0c = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, false) catch { failure => { p.close()?; fail failure } }
+        let kv1c = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, false) catch { failure => { p.close()?; fail failure } }
+        let slots_c: Vec<Slot> = Vec.with_capacity(4u64)
+        slots_c.push(slot_open(big.view_of(), 0u64, 0.0f32, 1u64))
+        slots_c.push(slot_empty())
+        slots_c.push(slot_empty())
+        slots_c.push(slot_empty())
+        let (_out_c, logits_c, _cwd_c, _pwd_c, widths_c, iters_c) = s47_run_arm(dev, p, g,
+            mut kv0c, mut kv1c, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
+            mut r6, mut r7, move slots_c, duty, 0u64, 0u64, 0u64, big.view_of()) catch { failure => { p.close()?; fail failure } }
+
+        std.sys.Stdio.write_out("  s47 g1 mixed: iters=${iters_a} chunked_while_dec=${cwd_a}/${pwd_a} solo_prefill_iters=${iters_c} width0=${widths_a[0u64]}\n") catch { _ => () }
+
+        // The decode lane produced exactly the tokens it asked for, bit-identical to the
+        // no-prefill run -- the chunks never touch the decoding lane's KV or its column of the
+        // step, with the flag on or off.
+        assert out_a.len() == dec_want
+        assert out_b.len() == dec_want
+        for j in 0..dec_want {
+            assert out_a[j] == out_b[j]
+        }
+        assert logits_a.len() == VOCAB_ROWS
+        assert logits_c.len() == VOCAB_ROWS
+        let d_logits = blood_inference.max_abs_diff(logits_a.view_of(), logits_c.view_of())
+        std.sys.Stdio.write_out("  s47 g1 prefill final logits mixed vs solo: worst |d| = ${d_logits}\n") catch { _ => () }
+        if il {
+            // Flag on: the prefill lane's final logits are bit-identical to the solo prefill's --
+            // both arms admit a chunk every iteration and split the 8k prompt into the same
+            // widths, so the chunk sequence (and every KV write) is the same.
+            assert d_logits == 0.0f32
+            assert cwd_a == pwd_a
+            for j in 0..widths_a.len() {
+                assert widths_a[j] <= CHUNK64
+            }
+            assert widths_a[0u64] == CHUNK64
+            assert widths_c.len() == widths_a.len()
+            for j in 0..widths_a.len() {
+                assert widths_c[j] == widths_a[j]
+            }
+        } else {
+            // Flag off (stock): the decode tokens above are still bit-identical (nothing about
+            // the decoding lane changed), while the prefill took the wide chunks spaced `duty`
+            // steps apart -- fewer chunked decoding iterations than there were decoding ones,
+            // and the first chunk was the 2048-wide one.
+            assert cwd_a < pwd_a
+            assert cwd_a <= pwd_a / duty + 1u64
+            assert widths_a[0u64] == CHUNK_WIDE
+        }
+
+        p.close()?
+    }
+}

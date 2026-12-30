@@ -546,6 +546,11 @@ pub fn batch_step_duty(
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
+    // s47 (BLOOD_PREFILL_INTERLEAVE, default off): while a lane is decoding, a waiting prompt's
+    // next chunk rides this SAME iteration as the decode step -- one chunk of at most CHUNK64
+    // positions every step, the duty rate gate bypassed -- so a 16k-65k prefill advances inside
+    // the decode steps instead of stalling them behind wide chunks spaced `duty` steps apart.
+    let il_on = prefill_interleave_on()
     for i in 0..4u64 {
         pace.timing[i].on = timing_on
         pace.timing[i].ht_on = ht_on
@@ -624,10 +629,16 @@ pub fn batch_step_duty(
     // s34: the pure gate in glimmer_timing.blood. With BLOOD_SPEC_ALWAYS off this is exactly the
     // shipped rule above; with it on, only a verify pick bypasses the duty cycle.
     let due_ok = now - pace.last_chunk >= duty
+    // s47: BLOOD_PREFILL_INTERLEAVE admits the picked prompt chunk beyond the duty rate gate while
+    // a lane is decoding: the chunk rides the same iteration as the step below (chunked prefill
+    // in the decode step's slot) instead of a wide chunk every `duty` steps. The pure
+    // `interleave_admit` carries the rule; with the flag off it is false and `allowed` is exactly
+    // the stock `chunk_gate`, byte-identical to main.
+    let il_ok = interleave_admit(il_on, idle, pick_verify, pick_at != 4u64)
     let allowed = if pick_at == 4u64 {
         false
     } else {
-        chunk_gate(idle, pick_verify, spec_always, due_ok)
+        chunk_gate(idle, pick_verify, spec_always, due_ok) || il_ok
     }
     let chunk_at = if allowed { pick_at } else { 4u64 }
     let chunked = chunk_at < 4u64
@@ -646,7 +657,12 @@ pub fn batch_step_duty(
             // wide chunk of up to CHUNK_WIDE positions (the a4 GEMM and the generalized H32 grid);
             // a shorter tail takes the 8-position path, then the step. The width rule is the pure
             // `chunk_width`, which the CPU gate asserts.
-            let width = chunk_width(left)
+            // s47: under BLOOD_PREFILL_INTERLEAVE the width is the pure `interleave_width` -- the
+            // stock rule capped at CHUNK64 -- so the chunk interleaved into a decode step is one
+            // 64-position batch, and a prefill splits into the same chunk sequence whether or not
+            // a lane decodes beside it (what the zz_s47 gate's solo arm compares bit-identically).
+            // Flag off this is exactly `chunk_width`.
+            let width = interleave_width(il_on, left)
             // BLOOD_HEAD_LAST: the head runs only on the chunk that finishes the prompt, because every
             // earlier chunk's last-row logits are overwritten by the step that follows.
             let final_chunk = start + width == plen
@@ -1099,6 +1115,10 @@ pub fn batch_step_duty8(
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
+    // s47 (BLOOD_PREFILL_INTERLEAVE, default off): same rule as the four-lane schedule's -- while a
+    // lane is decoding, a waiting prompt's next chunk (at most CHUNK64) rides this same iteration
+    // as the eight-lane step, every step, the duty rate gate bypassed.
+    let il_on = prefill_interleave_on()
     for i in 0..LANES8 {
         pace.timing[i].on = timing_on
     }
@@ -1161,10 +1181,14 @@ pub fn batch_step_duty8(
     // The gate: identical to the four-lane schedule's -- the same pure helper, with
     // BLOOD_SPEC_ALWAYS bypassing the duty cycle for verify picks only.
     let due_ok = now - pace.last_chunk >= duty
+    // s47: BLOOD_PREFILL_INTERLEAVE admits the picked prompt chunk beyond the duty rate gate while
+    // a lane is decoding (the pure `interleave_admit`); with the flag off `allowed` is exactly
+    // the stock `chunk_gate`, byte-identical to main.
+    let il_ok = interleave_admit(il_on, idle, pick_verify, pick_at != LANES8)
     let allowed = if pick_at == LANES8 {
         false
     } else {
-        chunk_gate(idle, pick_verify, spec_always, due_ok)
+        chunk_gate(idle, pick_verify, spec_always, due_ok) || il_ok
     }
     let chunk_at = if allowed { pick_at } else { LANES8 }
     let chunked = chunk_at < LANES8
@@ -1175,7 +1199,9 @@ pub fn batch_step_duty8(
             let plen = slots[chunk_at].prompt.len()
             let left = plen - start
             let phases: Vec<f32> = Vec.with_capacity(0u64)
-            let width = chunk_width(left)
+            // s47: under BLOOD_PREFILL_INTERLEAVE the width is the pure `interleave_width` (the
+            // stock `chunk_width` capped at CHUNK64); flag off this is exactly `chunk_width`.
+            let width = interleave_width(il_on, left)
             let final_chunk = start + width == plen
             let run_head = head_runs(head_last, final_chunk)
             let tc = pace.timing[chunk_at].clone()

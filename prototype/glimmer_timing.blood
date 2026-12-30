@@ -349,6 +349,41 @@ pub fn step_skipped(skip_on: bool, idle_after: bool, chunked: bool, tail_pending
     skip_on && idle_after && chunked && !tail_pending
 }
 
+/// BLOOD_PREFILL_INTERLEAVE=on/1/true/yes (WORKPLAN batch 4.1, vllm chunked-prefill scheduling):
+/// while a lane is decoding, a waiting prompt's next chunk rides the SAME iteration as the decode
+/// step -- one chunk of at most CHUNK64 positions every step, the duty rate gate bypassed --
+/// instead of a wide chunk spaced `duty` steps apart. Default OFF: unset leaves every decision
+/// below stock, so the default path is byte-identical to main.
+pub fn prefill_interleave_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_PREFILL_INTERLEAVE"))
+}
+
+/// The width a prompt with `left` positions left takes under the interleave flag: the stock
+/// `chunk_width` capped at CHUNK64, so a chunk interleaved into a decode step never costs more
+/// than one 64-position batch (a 16k-65k prompt advances 64 positions a step, not a 2048-wide
+/// chunk). The cap applies whenever the flag is on -- idle or decoding -- so a prefill run under
+/// the flag splits into the same chunk sequence whether or not another lane decodes beside it,
+/// which is what makes the gate's solo-prefill comparison bit-identical. With the flag off this
+/// is exactly `chunk_width`. Pure, so the CPU gate asserts both arms.
+pub fn interleave_width(interleave: bool, left: u64) -> u64 {
+    let w = chunk_width(left)
+    if interleave && w > CHUNK64 {
+        CHUNK64
+    } else {
+        w
+    }
+}
+
+/// Whether the interleave flag admits the picked prompt chunk this iteration BEYOND the duty
+/// rate gate: only when the flag is on, some lane is decoding (`!idle`, so the chunk really does
+/// ride a decode step), and the pick is a prompt chunk, not a speculative verify (a verify
+/// keeps its duty-cycle price exactly as stock). With the flag off, or while no lane decodes,
+/// this is always false and `chunk_gate` alone decides, exactly as shipped. Pure, so the CPU
+/// gate asserts the whole table.
+pub fn interleave_admit(interleave: bool, idle: bool, pick_verify: bool, pickable: bool) -> bool {
+    interleave && !idle && !pick_verify && pickable
+}
+
 /// Whether the LM head runs on this chunk under BLOOD_HEAD_LAST: always by default; with the flag,
 /// only on the chunk that finishes the prompt, because every earlier chunk's last-row logits are
 /// overwritten by the step that follows (and a tail finished in steps gets its logits from the
