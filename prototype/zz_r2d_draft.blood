@@ -399,6 +399,13 @@ priv fn r2d_prompt(plen: u64) -> Vec<u32> {
 
 test "r2d g1 (GPU, flag-off window): at prompts 2100 and 4200 (ring wrap), spec output is token-identical to non-spec with BLOOD_SPEC_DRAFT unset" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        // s64 fix: this is the flag-OFF window arm -- with BLOOD_SPEC_DRAFT on there is
+        // nothing to compare here (the flag-on window runs g2), so the arm refuses/skips
+        // instead of failing, like the other flag-conditional arms (zz_s48_serve16).
+        if spec_draft_on() {
+            std.sys.Stdio.write_out("  SKIP: BLOOD_SPEC_DRAFT on -- the flag-off arm runs in the flag-off window; the flag-on window runs g2\n")?
+            return
+        }
         assert !spec_draft_on()
         let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
@@ -451,6 +458,14 @@ test "r2d g1 (GPU, flag-off window): at prompts 2100 and 4200 (ring wrap), spec 
 
 test "r2d g2 (GPU, flag-on window BLOOD_SPEC_DRAFT=1): at prompts 2100 and 4200, the DFlash-proposed spec lane is still token-identical to non-spec greedy" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        // s64 fix: this is the flag-ON window arm -- with BLOOD_SPEC_DRAFT unset the
+        // DFlash propose never runs (the flag-off path is the stock n-gram drafter,
+        // covered by g1 and arm 4), so the arm refuses/skips instead of failing,
+        // like the other flag-conditional arms (zz_s48_serve16).
+        if !spec_draft_on() {
+            std.sys.Stdio.write_out("  SKIP: BLOOD_SPEC_DRAFT unset -- the DFlash arm runs in the flag-on window (BLOOD_SPEC_DRAFT=1); flag-off propose is the stock n-gram drafter (g1, arm 4)\n")?
+            return
+        }
         assert spec_draft_on()
         let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?

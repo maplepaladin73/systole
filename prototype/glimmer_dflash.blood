@@ -1010,7 +1010,7 @@ pub fn dflash_propose(
         let gi = df_fc_w(j)
         let grp = dflash_group(gi)
         dev_product64(dev, grp.offset, grp.k, grp.rows, w.scale[gi], r.o, r.post, 1u64)?
-        let yj: Vec<f32> = Vec.with_capacity(EMBED)
+        let yj: Vec<f32> = blood_inference.zeros(EMBED)   // s64: sized, not capacity-only -- a len-0 host vec is refused by download_at (SizeMismatch expected EMBED actual 0)
         cuda.Gpu.download_at(mut yj.view_of_mut(), 0u64, r.post, 0u64, EMBED)?
         for i in 0..EMBED {
             hsum[i] = hsum[i] + yj[i]
@@ -1025,8 +1025,8 @@ pub fn dflash_propose(
         let gv = dflash_group(df_blk(b, DF_ATTN_V))
         dev_product64(dev, gk.offset, gk.k, gk.rows, w.scale[df_blk(b, DF_ATTN_K)], r.o, r.attn, 1u64)?
         dev_product64(dev, gv.offset, gv.k, gv.rows, w.scale[df_blk(b, DF_ATTN_V)], r.o, r.q, 1u64)?
-        let kh: Vec<f32> = Vec.with_capacity(DFLASH_KV_DIM)
-        let vh: Vec<f32> = Vec.with_capacity(DFLASH_KV_DIM)
+        let kh: Vec<f32> = blood_inference.zeros(DFLASH_KV_DIM)
+        let vh: Vec<f32> = blood_inference.zeros(DFLASH_KV_DIM)
         cuda.Gpu.download_at(mut kh.view_of_mut(), 0u64, r.attn, 0u64, DFLASH_KV_DIM)?
         cuda.Gpu.download_at(mut vh.view_of_mut(), 0u64, r.q, 0u64, DFLASH_KV_DIM)?
         for hh in 0..DFLASH_N_HEAD_KV {
@@ -1068,9 +1068,9 @@ pub fn dflash_propose(
         dev_product64(dev, gq.offset, gq.k, gq.rows, w.scale[df_blk(b, DF_ATTN_Q)], r.normed, r.q, rows)?
         dev_product64(dev, gk.offset, gk.k, gk.rows, w.scale[df_blk(b, DF_ATTN_K)], r.normed, r.attn, rows)?
         dev_product64(dev, gv.offset, gv.k, gv.rows, w.scale[df_blk(b, DF_ATTN_V)], r.normed, r.o, rows)?
-        let qh: Vec<f32> = Vec.with_capacity(rows * DFLASH_Q_DIM)
-        let kxh: Vec<f32> = Vec.with_capacity(rows * DFLASH_KV_DIM)
-        let vxh: Vec<f32> = Vec.with_capacity(rows * DFLASH_KV_DIM)
+        let qh: Vec<f32> = blood_inference.zeros(rows * DFLASH_Q_DIM)
+        let kxh: Vec<f32> = blood_inference.zeros(rows * DFLASH_KV_DIM)
+        let vxh: Vec<f32> = blood_inference.zeros(rows * DFLASH_KV_DIM)
         cuda.Gpu.download_at(mut qh.view_of_mut(), 0u64, r.q, 0u64, rows * DFLASH_Q_DIM)?
         cuda.Gpu.download_at(mut kxh.view_of_mut(), 0u64, r.attn, 0u64, rows * DFLASH_KV_DIM)?
         cuda.Gpu.download_at(mut vxh.view_of_mut(), 0u64, r.o, 0u64, rows * DFLASH_KV_DIM)?
@@ -1126,7 +1126,7 @@ pub fn dflash_propose(
         cuda.Gpu.upload_at(r.attn, 0u64, oc.view_of())?
         let go = dflash_group(df_blk(b, DF_ATTN_O))
         dev_product64(dev, go.offset, go.k, go.rows, w.scale[df_blk(b, DF_ATTN_O)], r.attn, r.normed, rows)?
-        let oh: Vec<f32> = Vec.with_capacity(rows * EMBED)
+        let oh: Vec<f32> = blood_inference.zeros(rows * EMBED)
         cuda.Gpu.download_at(mut oh.view_of_mut(), 0u64, r.normed, 0u64, rows * EMBED)?
         // residual + post-attention norm; MLP conv prepare (side 0)
         let res: Vec<f32> = Vec.with_capacity(rows * EMBED)
@@ -1145,8 +1145,8 @@ pub fn dflash_propose(
         let gd = dflash_group(df_blk(b, DF_FFN_DOWN))
         dev_product64(dev, gg.offset, gg.k, gg.rows, w.scale[df_blk(b, DF_FFN_GATE)], r.resid, r.gu, rows)?
         dev_product64(dev, gu.offset, gu.k, gu.rows, w.scale[df_blk(b, DF_FFN_UP)], r.resid, r.uu, rows)?
-        let gh: Vec<f32> = Vec.with_capacity(rows * FFN)
-        let uh: Vec<f32> = Vec.with_capacity(rows * FFN)
+        let gh: Vec<f32> = blood_inference.zeros(rows * FFN)
+        let uh: Vec<f32> = blood_inference.zeros(rows * FFN)
         cuda.Gpu.download_at(mut gh.view_of_mut(), 0u64, r.gu, 0u64, rows * FFN)?
         cuda.Gpu.download_at(mut uh.view_of_mut(), 0u64, r.uu, 0u64, rows * FFN)?
         let sh: Vec<f32> = Vec.with_capacity(rows * FFN)
@@ -1156,7 +1156,7 @@ pub fn dflash_propose(
         }
         cuda.Gpu.upload_at(r.s, 0u64, sh.view_of())?
         dev_product64(dev, gd.offset, gd.k, gd.rows, w.scale[df_blk(b, DF_FFN_DOWN)], r.s, r.mlp, rows)?
-        let mh: Vec<f32> = Vec.with_capacity(rows * EMBED)
+        let mh: Vec<f32> = blood_inference.zeros(rows * EMBED)
         cuda.Gpu.download_at(mut mh.view_of_mut(), 0u64, r.mlp, 0u64, rows * EMBED)?
         // MLP conv finish (side 1), residual, next block input
         let mc = dflash_conv(mh.view_of(), rows, dm.view_of(), mb, 1u64)
@@ -1173,7 +1173,7 @@ pub fn dflash_propose(
     cuda.Gpu.upload_at(r.resid, 0u64, hf.view_of())?
     dev_product64(dev, global_offset(G_OUTPUT), EMBED, VOCAB_ROWS, global_scale(G_OUTPUT),
         r.resid, r.logit, rows)?
-    let logits: Vec<f32> = Vec.with_capacity(rows * VOCAB_ROWS)
+    let logits: Vec<f32> = blood_inference.zeros(rows * VOCAB_ROWS)
     cuda.Gpu.download_at(mut logits.view_of_mut(), 0u64, r.logit, 0u64, rows * VOCAB_ROWS)?
 
     // The selector walk: per row, the top-16 candidates by unary (head) logits; the chain picks
