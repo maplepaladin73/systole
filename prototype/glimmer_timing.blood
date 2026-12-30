@@ -333,6 +333,40 @@ pub fn serve8_elem8_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_SERVE8_ELEM8"))
 }
 
+/// BLOOD_SERVE16=on/1/true/yes: the sixteen-lane serve (`serve16`, WORKPLAN 4.2). Default OFF --
+/// unset, or any other value, leaves the four/eight-lane servers and their steps exactly as they
+/// are. The flag gates the whole serve16 path: sixteen admitted lanes, the sixteen-lane KV pair
+/// (allocated on demand per lane when BLOOD_KV_PAGED=on, PR #88), and the step's dispatch of TWO
+/// eight-lane `forward_looped_res_l8` halves (one `gemm_nvfp4_w8a16` launch per projection per
+/// half -- two weight reads per step for sixteen requests) when all sixteen lanes are live.
+/// Otherwise the step is the shipped four-lane path over just the live lanes -- one
+/// `forward_looped_res4` per quarter (slots 0..3, 4..7, 8..11, 12..15) that holds a live lane, each
+/// quarter on its own KV rows through `kv_view4`/`kv_view8` -- so a single live lane pays exactly
+/// one shipped w4a16 step and the flag-off path is byte-identical to main.
+pub fn serve16_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_SERVE16"))
+}
+
+/// BLOOD_SERVE16_CTX: the KV context cap the sixteen-lane serve allocates its lanes at, default
+/// KV_CONTEXT (262144). Unpaged, 262144 x 16 lanes is ~21.4 GB of KV and cannot fit beside the
+/// weights on a 32.6 GB card, so the 262144 measurement runs with BLOOD_KV_PAGED=1 (PR #88:
+/// -5.0 GB at 262144 for 8 lanes; paged lanes allocate blocks on first touch), which is what
+/// makes sixteen lanes at full context fit. A shared card can still cap lower (131072/65536).
+pub fn serve16_ctx() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("BLOOD_SERVE16_CTX") {
+        .Some(text) => env_u64_dec(text) ?? KV_CONTEXT,
+        .None => KV_CONTEXT,
+    }
+}
+
+/// BLOOD_SERVE16_ELEM8=on/1/true/yes: inside each eight-lane half of the sixteen-lane step
+/// (`forward_looped_res_l8`), issue the eight-lane elementwise kernels once per site instead of
+/// the four-lane pair twice. Default OFF. Bit-identical per lane (zz_s7m), a launch-count change
+/// only; only read when BLOOD_SERVE16 is on.
+pub fn serve16_elem8_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_SERVE16_ELEM8"))
+}
+
 /// The width of the chunk `left` prompt positions take: a wide chunk of up to CHUNK_WIDE when more
 /// than 64 remain, 64 when at least 64 do, else the eight-position path. Pure, so the CPU gate can
 /// assert the chunk count a prompt implies; the pick gate only calls it with `left >= PREFILL_K`.

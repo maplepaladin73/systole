@@ -84,6 +84,14 @@ pub const PREFILL_DUTY: u64 = CHUNK_STEPS + 1u64
 /// server's width stays 4 (glimmer_serve4.blood's `LANES4`); nothing here changes its schedule.
 pub const LANES8: u64 = 8u64
 
+/// The width of the serve16 batch: sixteen lane slots on one schedule, served by TWO eight-lane
+/// decode steps when all sixteen are live (BLOOD_SERVE16=on, see `w16_step_dispatch` and
+/// `batch_step_duty16`) -- one `forward_looped_res_l8` per half (slots 0..7 on the cache's lanes
+/// 0..7, slots 8..15 through `kv_view8` on lanes 8..15), so two weight reads per step serve sixteen
+/// requests. The four- and eight-lane servers' widths stay 4 and 8; nothing here changes their
+/// schedules.
+pub const LANES16: u64 = 16u64
+
 /// What a slot is doing. `Empty` is a slot nobody owns; `Parked` is not a state a request ends in, it is
 /// what a lane does in a step where the request it holds has no position to write.
 pub enum SlotState { Empty, Prefill, Decode }
@@ -169,15 +177,16 @@ pub struct Pace {
     /// workload offers is `spec_toks` against `spec_runs` and the draft length.
     pub spec_runs: u64
     pub spec_toks: u64
-    /// Per-lane BLOOD_PREFILL_TIMING accumulators, one per lane. Sized for the serve8 batch
-    /// (LANES8); the four-lane loops index 0..4 of the same array, so the 4-lane path is unchanged.
-    pub timing: [PhaseTime; 8],
+    /// Per-lane BLOOD_PREFILL_TIMING accumulators, one per lane. Sized for the serve16 batch
+    /// (LANES16); the four- and eight-lane loops index 0..4 / 0..8 of the same array, so their
+    /// paths are unchanged.
+    pub timing: [PhaseTime; 16],
 }
 
 /// A fresh schedule: step 0, no chunk yet, every lane due at once.
 pub fn pace_new() -> Pace {
-    let due: Vec<u64> = Vec.with_capacity(8u64)
-    for i in 0..8u64 {
+    let due: Vec<u64> = Vec.with_capacity(LANES16)
+    for i in 0..LANES16 {
         due.push(0u64)
     }
     Pace {
@@ -187,6 +196,8 @@ pub fn pace_new() -> Pace {
         spec_runs: 0u64,
         spec_toks: 0u64,
         timing: [phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off(),
+            phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off(),
+            phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off(),
             phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off()],
     }
 }
@@ -1044,6 +1055,71 @@ pub fn fallback_calls(slots: [Slot]) -> u64 {
     n
 }
 
+/// The serve16 step's kernel dispatch, as a pure function so the CPU gate can assert the whole
+/// truth table: the TWO eight-lane halves (`forward_looped_res_l8` each, one `gemm_nvfp4_w8a16`
+/// launch per projection per half) run only when serve16 is on AND all sixteen lanes are live.
+/// Otherwise the step is the shipped four-lane path over just the live lanes (per quarter, see
+/// `fallback_calls16`), with a full eight-lane half still taking one l8 step when serve16 is on.
+pub fn w16_step_dispatch(enabled: bool, live: u64) -> bool {
+    enabled && live == LANES16
+}
+
+/// The per-half dispatch inside the serve16 fallback: an eight-lane half that is completely live
+/// takes ONE l8 step (the serve8 dispatch's own rule) when serve16 is on; with the flag off no
+/// half ever takes the l8 path, so the flag-off step is the stock four-lane path at any live
+/// count. Pure, so the CPU gate asserts it.
+pub fn w8_half_dispatch(enabled: bool, live_in_half: u64) -> bool {
+    enabled && live_in_half == LANES8
+}
+
+/// Whether the eight-lane half of the batch starting at slot `base` (0 or 8) holds at least one
+/// live lane. Pure, so the CPU gate asserts the plan with no card.
+pub fn half8_live(slots: [Slot], base: u64) -> bool {
+    for i in base..base + LANES8 {
+        if slots[i].state is .Empty {
+            // not live
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// How many of the `n` slots starting at `base` hold a request right now. Pure.
+pub fn lanes_live_from(slots: [Slot], base: u64, n: u64) -> u64 {
+    let c = 0u64
+    for i in base..base + n {
+        if slots[i].state is .Empty {
+            // not live
+        } else {
+            c = c + 1u64
+        }
+    }
+    c
+}
+
+/// How many stock four-lane steps the serve16 fallback runs for these slots: one per quarter
+/// (base 0, 4, 8, 12) that holds a live lane, so 0 when nothing is live, 1 when every live lane
+/// sits in one quarter (the single-request case costs exactly one shipped w4a16 step, the 4-lane
+/// server's own cost), up to 4 when live lanes span all four quarters. Pure, so the CPU gate
+/// asserts the whole plan -- this is the flag-off path, byte-identical to main's per-lane step.
+pub fn fallback_calls16(slots: [Slot]) -> u64 {
+    let n = 0u64
+    if half_live(slots, 0u64) {
+        n = n + 1u64
+    }
+    if half_live(slots, 4u64) {
+        n = n + 1u64
+    }
+    if half_live(slots, 8u64) {
+        n = n + 1u64
+    }
+    if half_live(slots, 12u64) {
+        n = n + 1u64
+    }
+    n
+}
+
 /// One iteration of the serve8 schedule: the same chunk policy as `batch_step_duty` over eight slots,
 /// then one step for all eight lanes -- `forward_looped_res_l8` (one `gemm_nvfp4_w8a16` launch per
 /// projection, one weight read per step for eight requests) when BLOOD_SERVE8=on and all eight lanes
@@ -1469,6 +1545,577 @@ pub fn batch_step_duty8(
             }
             phase_end(mut ts, .Step, mark)?
             for i in 0..LANES8 {
+                if slots[i].state is .Prefill || slots[i].state is .Decode {
+                    pace.timing[i].step_ns = pace.timing[i].step_ns + ts.step_ns
+                    pace.timing[i].step_n = pace.timing[i].step_n + ts.step_n
+                }
+            }
+        }
+    }
+    StepOut { slots: slots, chunked: chunked, step_skipped: skip, pace: pace }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Sixteen lanes on one schedule (serve16, BLOOD_SERVE16=on, WORKPLAN 4.2). The chunk phase is the
+// serve8 schedule's own, widened again: one chunk per iteration at most, to the unfinished prompt
+// with the smallest `due_at` over sixteen slots, gated by the same duty cycle; the chunk writes to
+// KV lane `chunk_at` of the sixteen-lane pair directly (the prefill paths take the lane index).
+// The step phase is the two-halves approach: with all sixteen lanes live and BLOOD_SERVE16=on it
+// is TWO eight-lane decode steps -- one `forward_looped_res_l8` for slots 0..7 on the cache's own
+// lanes 0..7, one for slots 8..15 through `kv_view8(kv, 8..15)` on lanes 8..15 -- so each half's
+// every projection is a single `gemm_nvfp4_w8a16` launch and the whole step reads the weight
+// matrices twice for sixteen requests (vs four times as four 4-lane quarters). With fewer than
+// sixteen live lanes a full eight-lane half still takes its one l8 step when serve16 is on; every
+// other quarter takes the EXACT stock four-lane `forward_looped_res4` on its own KV rows (through
+// `kv_view4`), skipping quarters with no live lane -- so with BLOOD_SERVE16 unset the step is the
+// stock w4a16 path over just the live lanes, byte-identical to main's per-lane step, and a single
+// live lane pays exactly one shipped w4a16 step.
+// ------------------------------------------------------------------------------------------------
+
+/// One iteration of the serve16 schedule, mirroring `batch_step_duty8` at width 16: the same chunk
+/// policy over sixteen slots, then the step for all sixteen lanes -- TWO `forward_looped_res_l8`
+/// halves (one `gemm_nvfp4_w8a16` launch per projection per half, two weight reads per step for
+/// sixteen requests) when BLOOD_SERVE16=on and all sixteen lanes are live; otherwise a full
+/// eight-lane half takes one l8 step when the flag is on, and every quarter with a live lane takes
+/// the untouched stock four-lane `forward_looped_res4` on its own KV rows (quarters 4..7, 8..11,
+/// 12..15 through `kv_view4`; the second half's l8 through `kv_view8`). With the flag off this is
+/// exactly the shipped four-lane path at that live count, never more.
+///
+/// `r0..r15` carry the sixteen lanes of the step and the eight positions of a chunk, so the same
+/// buffers serve both phases, as in `batch_step_duty8`. Parked lanes replay their last position,
+/// idempotent, exactly as the four- and eight-lane steps do.
+pub fn batch_step_duty16(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
+    w: RunW,
+    lctx: LoopDev,
+    duty: u64,
+    pick_by: ChunkPick,
+    move pace: Pace,
+    mut r0: Res,
+    mut r1: Res,
+    mut r2: Res,
+    mut r3: Res,
+    mut r4: Res,
+    mut r5: Res,
+    mut r6: Res,
+    mut r7: Res,
+    mut r8: Res,
+    mut r9: Res,
+    mut r10: Res,
+    mut r11: Res,
+    mut r12: Res,
+    mut r13: Res,
+    mut r14: Res,
+    mut r15: Res,
+    move slots: Vec<Slot>,
+    spec: bool = false,
+    spec_k: u64 = 8u64,
+) -> StepOut
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    if slots.len() != LANES16 {
+        // Sixteen slots is the width the serve16 schedule has. A narrower engine is a different schedule.
+        fail LoadError.NoTokens
+    }
+    if duty == 0u64 {
+        fail LoadError.NoTokens
+    }
+
+    // The candidate knobs, read once an iteration, exactly as `batch_step_duty` reads them.
+    let timing_on = prefill_timing_on()
+    let skip_on = skip_idle_step_on()
+    let head_last = head_last_on()
+    // s35: the chunk-shape flags too, so the eight-lane schedule's prompt chunks and its wide
+    // verify ride the same kernel selections as the four-lane schedule's (they were read only in
+    // `batch_step_duty` before, so duty8's wide verify ran the unfused, host-dequant forms).
+    let fuse_on = prefill_fuse_on()
+    let embd_batch = embd_batch_on()
+    let embd_gpu = embd_gpu_on()
+    let rope_async = rope_async_on()
+    // s34: the spec tuning flags, same defaults as the four-lane schedule's.
+    let spec_w = spec_w_env()
+    let spec_feed = spec_feed_on()
+    let spec_always = spec_always_on()
+    for i in 0..LANES16 {
+        pace.timing[i].on = timing_on
+    }
+
+    let now = pace.step + 1u64
+    pace.step = now
+
+    let idle = !any_decoding(slots.view_of())
+
+    // Which lane would carry the chunk: the same pick, over sixteen slots. `pick_verify` says the
+    // pick came from the speculative loop below (s34's gate treats a verify differently under
+    // BLOOD_SPEC_ALWAYS).
+    let pick_at = LANES16
+    let pick_verify = false
+    let most_rem = 0u64
+    let least_due = 0u64
+    for i in 0..LANES16 {
+        let rem = slot_remaining(slots[i])
+        let due = pace.due_at[i]
+        if rem >= PREFILL_K {
+            if pick_by is .LeastRecent {
+                if pick_at == LANES16 || due < least_due {
+                    least_due = due
+                    pick_at = i
+                }
+            } else {
+                if pick_at == LANES16 || rem > most_rem {
+                    most_rem = rem
+                    pick_at = i
+                }
+            }
+        }
+    }
+
+    // Speculative verify chunks (8.37), same eligibility, over eight slots.
+    if spec && pick_at == LANES16 {
+        for i in 0..LANES16 {
+            if slots[i].state is .Decode && slots[i].want - slots[i].out.len() >= 2u64
+                && slots[i].counts.len() == 0u64
+                && slots[i].spec && slots[i].logits.len() == VOCAB_ROWS {
+                let due = pace.due_at[i]
+                if pick_by is .LeastRecent {
+                    if pick_at == LANES16 || due < least_due {
+                        least_due = due
+                        pick_at = i
+                        pick_verify = true
+                    }
+                } else {
+                    let rem = slots[i].want - slots[i].out.len()
+                    if pick_at == LANES16 || rem > most_rem {
+                        most_rem = rem
+                        pick_at = i
+                        pick_verify = true
+                    }
+                }
+            }
+        }
+    }
+
+    // The gate: identical to the four-lane schedule's -- the same pure helper, with
+    // BLOOD_SPEC_ALWAYS bypassing the duty cycle for verify picks only.
+    let due_ok = now - pace.last_chunk >= duty
+    let allowed = if pick_at == LANES16 {
+        false
+    } else {
+        chunk_gate(idle, pick_verify, spec_always, due_ok)
+    }
+    let chunk_at = if allowed { pick_at } else { LANES16 }
+    let chunked = chunk_at < LANES16
+    if chunked {
+        if slots[chunk_at].state is .Prefill {
+            let start = slots[chunk_at].taken
+            let pos = slots[chunk_at].pos
+            let plen = slots[chunk_at].prompt.len()
+            let left = plen - start
+            let phases: Vec<f32> = Vec.with_capacity(0u64)
+            let width = chunk_width(left)
+            let final_chunk = start + width == plen
+            let run_head = head_runs(head_last, final_chunk)
+            let tc = pace.timing[chunk_at].clone()
+            tc.on = timing_on
+            tc.chunks = tc.chunks + 1u64
+            if run_head {
+                tc.heads = tc.heads + 1u64
+            }
+            let tokens: Vec<u32> = Vec.with_capacity(width)
+            for j in 0..width {
+                tokens.push(slots[chunk_at].prompt[start + j])
+            }
+            let got = if width > CHUNK64 {
+                let mark = phase_begin(mut tc)?
+                let rw = res64_new_sized(width, CHUNK64)?
+                phase_end(mut tc, .Alloc, mark)?
+                let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
+                    pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
+                    chunk_at, true, run_head)?
+                let mark = phase_begin(mut tc)?
+                res64_free(rw)
+                phase_end(mut tc, .Alloc, mark)?
+                gotw
+            } else if width == CHUNK64 {
+                let r64 = lctx.r64.clone()
+                forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
+                    lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at,
+                    true, run_head)?
+            } else {
+                let ts = phase_time_scratch(timing_on)
+                let mark = phase_begin(mut ts)?
+                let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
+                    mut r7, dev, p, g, tokens.view_of(), pos, mut kv0, mut kv1, w, lctx, false, false,
+                    mut phases, chunk_at, run_head)?
+                phase_end(mut ts, .Other, mark)?
+                tc.other_ns = tc.other_ns + ts.other_ns
+                tc.other_n = tc.other_n + ts.other_n
+                got8
+            }
+            pace.timing[chunk_at] = tc
+            let last = tokens[width - 1u64]
+            let after = start + width
+            slots[chunk_at].taken = after
+            slots[chunk_at].pos = pos + width
+            slots[chunk_at].park_tok = last
+            slots[chunk_at].park_pos = after - 1u64
+            let row: Vec<f32> = Vec.with_capacity(VOCAB_ROWS)
+            for j in 0..VOCAB_ROWS {
+                row.push(got[(width - 1u64) * VOCAB_ROWS + j])
+            }
+            slots[chunk_at].logits = row
+            if after == plen {
+                slots[chunk_at].state = SlotState.Decode
+            }
+        } else {
+            // A speculative verify (8.37): same as the four-lane schedule's arm.
+            let ctx: Vec<u32> = Vec.with_capacity(slots[chunk_at].prompt.len()
+                + slots[chunk_at].out.len())
+            for j in 0..slots[chunk_at].prompt.len() {
+                ctx.push(slots[chunk_at].prompt[j])
+            }
+            for j in 0..slots[chunk_at].out.len() {
+                ctx.push(slots[chunk_at].out[j])
+            }
+            // s34: the draft cap is the lane's own "spec_k" when its request named one, else the
+            // schedule's `spec_k` (the server passes BLOOD_SPEC_K), clamped to the verify width so
+            // the draft never exceeds the rows the chunk returns.
+            let k_req = slots[chunk_at].spec_k
+            let k_base = if k_req > 0u64 { k_req } else { spec_k }
+            // s35: the verify width is also clamped to the lane's own KV headroom -- a verify
+            // writes pos..pos+vw-1 in ONE batched put, so it needs `cap - pos` positions of room
+            // on the lane's non-windowed layers or the put is refused (KvError.PastCapacity; a
+            // W=16 verify near the context end needs sixteen where the stock eight needed eight).
+            // The draft cap then clamps to that width, so draft, tokens and rows all agree in
+            // length. With the default width this is the stock 8 either way.
+            let vw = spec_w_clamp(spec_w, kv_cap_lane(kv0, chunk_at), slots[chunk_at].pos)
+            let k = spec_k_eff(k_base, vw)
+            let m = slots[chunk_at].out.len()
+            let smp = slots[chunk_at].temperature > 0.0f32
+            let draft = if smp {
+                spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
+                    slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
+                    slots[chunk_at].seed, m)
+            } else {
+                spec_draft(ctx.view_of(), slots[chunk_at].logits.view_of(), k)
+            }
+            // s34: the verify chunk's tokens, the pure `spec_tokens` (the draft where it reaches
+            // under BLOOD_SPEC_FEED, the greedy first token as the pad; flag off = the stock pads).
+            let tokens = spec_tokens(draft.view_of(), vw, spec_feed)
+            // vibe/spec-i16-fix: snapshot the wrapped windowed rings BEFORE the verify's
+            // batched put overwrites them, one region per layer (kv_vsnap_lane), so a rejected
+            // tail can be written back after acceptance: a wrapped verify leaves stale cells at
+            // pos+take..pos+vw-1 whose ring slots alias real window positions the next step
+            // reads. When no windowed layer wraps this launches nothing and allocates nothing,
+            // so the default path is unchanged.
+            kv_vsnap_lane(mut kv0, chunk_at, slots[chunk_at].pos, vw)?
+            kv_vsnap_lane(mut kv1, chunk_at, slots[chunk_at].pos, vw)?
+            let phases: Vec<f32> = Vec.with_capacity(0u64)
+            let tc = pace.timing[chunk_at].clone()
+            tc.on = timing_on
+            tc.chunks = tc.chunks + 1u64
+            tc.heads = tc.heads + 1u64
+            let got = if vw <= PREFILL_K {
+                let ts = phase_time_scratch(timing_on)
+                let mark = phase_begin(mut ts)?
+                let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
+                    mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, mut kv0, mut kv1, w, lctx,
+                    false, true, mut phases, chunk_at, true)?
+                phase_end(mut ts, .Other, mark)?
+                tc.other_ns = tc.other_ns + ts.other_ns
+                tc.other_n = tc.other_n + ts.other_n
+                got8
+            } else {
+                // s34: a wider verify (BLOOD_SPEC_W > 8) runs the chunk-64 kernel set over `vw`
+                // rows on the loop's own 64-row activation set, timed on the lane cell like the
+                // prompt chunks.
+                // s35: `a4` is coerced to `vw > CHUNK64`, not forced on (see the four-lane arm): a
+                // verify of at most 64 rows runs the p64 W4A16 kernel -- f16 activations, the same
+                // parity class as the 8-position verify and the step -- so the rows' argmax can
+                // agree with the draft on periodic text instead of flipping on fp4-activation
+                // noise. This arm also passes the same fuse/embd/rope flags as the four-lane one.
+                let r64 = lctx.r64.clone()
+                forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
+                    slots[chunk_at].pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, true,
+                    mut phases, mut tc, chunk_at, vw > CHUNK64, true, fuse_on, embd_batch,
+                    embd_gpu, rope_async)?
+            }
+            pace.timing[chunk_at] = tc
+            let acc = if smp {
+                spec_accept_s(draft.view_of(), got.view_of(), VOCAB_ROWS,
+                    slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
+                    slots[chunk_at].seed, m)
+            } else {
+                spec_accept(draft.view_of(), got.view_of(), VOCAB_ROWS)
+            }
+            let room = slots[chunk_at].want - slots[chunk_at].out.len()
+            // vibe/spec-i16-fix2: the accepted length, through the pure `spec_take`
+            // (glimmer_timing.blood). With the stock pads (FEED off) every verify position is fed
+            // the greedy first token, so only row 0 runs against the true history: a take past 1
+            // would leave pad cells at pos+1..pos+take-1 inside the accepted span, which the
+            // next step reads as those positions' real cells -- on a wrapped ring those slots
+            // alias live window positions -- and greedy spec diverges from non-spec (the zz_s36 g1
+            // default-env failure). A pad-fed verify keeps the one sound token; a draft-fed
+            // verify (FEED on) keeps min(acc, room) as before. This line is inside the spec-verify
+            // branch, so with spec off it is unreachable and the default path is unchanged.
+            let take = spec_take(acc, room, spec_feed)
+            // vibe/spec-i16-fix: write the rejected tail's ring slots back from the snapshot
+            // taken above, so the stale cells a take<vw verify leaves at pos+take..pos+vw-1 do
+            // not sit in slots the next step's window reads as real positions on a wrapped ring.
+            // Unwrapped rings (and take==vw) launch nothing, so the default path is unchanged.
+            if take < vw {
+                kv_snap_restore_lane(mut kv0, chunk_at, slots[chunk_at].pos, take, vw)?
+                kv_snap_restore_lane(mut kv1, chunk_at, slots[chunk_at].pos, take, vw)?
+            }
+            for j in 0..take {
+                slots[chunk_at].out.push(draft[j])
+            }
+            // The lane's stored logits become the row of the last position it emitted, exactly as a
+            // prompt chunk hands the last position's logits to the step (four-lane schedule's own arm).
+            let keep = take - 1u64
+            let row: Vec<f32> = Vec.with_capacity(VOCAB_ROWS)
+            for j in 0..VOCAB_ROWS {
+                row.push(got[keep * VOCAB_ROWS + j])
+            }
+            slots[chunk_at].park_tok = draft[take - 1u64]
+            slots[chunk_at].park_pos = slots[chunk_at].pos + keep
+            slots[chunk_at].logits = row
+            slots[chunk_at].pos = slots[chunk_at].pos + take
+            pace.spec_runs = pace.spec_runs + 1u64
+            pace.spec_toks = pace.spec_toks + take
+            pace.timing[chunk_at].spec_runs = pace.timing[chunk_at].spec_runs + 1u64
+            pace.timing[chunk_at].spec_toks = pace.timing[chunk_at].spec_toks + take
+        }
+        let next_due = now + duty
+        pace.last_chunk = now
+        pace.due_at[chunk_at] = next_due
+    }
+
+    // The step. Same skip rule as the four-lane schedule's, over sixteen slots.
+    let idle_after = !any_decoding(slots.view_of())
+    let tail_pending = short_tail_pending(slots.view_of())
+    let skip = step_skipped(skip_on, idle_after, chunked, tail_pending)
+    if skip {
+        for i in 0..LANES16 {
+            if slots[i].state is .Prefill || slots[i].state is .Decode {
+                pace.timing[i].skipped_steps = pace.timing[i].skipped_steps + 1u64
+            }
+        }
+    } else {
+        let a0 = lane_action(slots[0u64])
+        let a1 = lane_action(slots[1u64])
+        let a2 = lane_action(slots[2u64])
+        let a3 = lane_action(slots[3u64])
+        let a4 = lane_action(slots[4u64])
+        let a5 = lane_action(slots[5u64])
+        let a6 = lane_action(slots[6u64])
+        let a7 = lane_action(slots[7u64])
+        let a8 = lane_action(slots[8u64])
+        let a9 = lane_action(slots[9u64])
+        let a10 = lane_action(slots[10u64])
+        let a11 = lane_action(slots[11u64])
+        let a12 = lane_action(slots[12u64])
+        let a13 = lane_action(slots[13u64])
+        let a14 = lane_action(slots[14u64])
+        let a15 = lane_action(slots[15u64])
+        let t0: Vec<u32> = Vec.with_capacity(1u64)
+        let t1: Vec<u32> = Vec.with_capacity(1u64)
+        let t2: Vec<u32> = Vec.with_capacity(1u64)
+        let t3: Vec<u32> = Vec.with_capacity(1u64)
+        let t4: Vec<u32> = Vec.with_capacity(1u64)
+        let t5: Vec<u32> = Vec.with_capacity(1u64)
+        let t6: Vec<u32> = Vec.with_capacity(1u64)
+        let t7: Vec<u32> = Vec.with_capacity(1u64)
+        let t8: Vec<u32> = Vec.with_capacity(1u64)
+        let t9: Vec<u32> = Vec.with_capacity(1u64)
+        let t10: Vec<u32> = Vec.with_capacity(1u64)
+        let t11: Vec<u32> = Vec.with_capacity(1u64)
+        let t12: Vec<u32> = Vec.with_capacity(1u64)
+        let t13: Vec<u32> = Vec.with_capacity(1u64)
+        let t14: Vec<u32> = Vec.with_capacity(1u64)
+        let t15: Vec<u32> = Vec.with_capacity(1u64)
+        t0.push(a0.tok)
+        t1.push(a1.tok)
+        t2.push(a2.tok)
+        t3.push(a3.tok)
+        t4.push(a4.tok)
+        t5.push(a5.tok)
+        t6.push(a6.tok)
+        t7.push(a7.tok)
+        t8.push(a8.tok)
+        t9.push(a9.tok)
+        t10.push(a10.tok)
+        t11.push(a11.tok)
+        t12.push(a12.tok)
+        t13.push(a13.tok)
+        t14.push(a14.tok)
+        t15.push(a15.tok)
+        let core: Vec<f32> = Vec.with_capacity(0u64)
+        let phases: Vec<f32> = Vec.with_capacity(0u64)
+        let ts = phase_time_scratch(timing_on)
+        let mark = phase_begin(mut ts)?
+        // vibe/kv-paging: the step's paged blocks are allocated on the REAL cache before the
+        // dispatch, all four quarters, so the `kv_view4`/`kv_view8` views made for the other
+        // quarters never need to grow (a view's lanes are clones; `kv_page_ensure` refuses a
+        // growth through one). No-op when not paged.
+        kv_page_step_lanes4(mut kv0, 0u64, slots[0u64].pos + CHUNK64, slots[1u64].pos + CHUNK64, slots[2u64].pos + CHUNK64, slots[3u64].pos + CHUNK64)?
+        kv_page_step_lanes4(mut kv1, 0u64, slots[0u64].pos + CHUNK64, slots[1u64].pos + CHUNK64, slots[2u64].pos + CHUNK64, slots[3u64].pos + CHUNK64)?
+        kv_page_step_lanes4(mut kv0, 4u64, slots[4u64].pos + CHUNK64, slots[5u64].pos + CHUNK64, slots[6u64].pos + CHUNK64, slots[7u64].pos + CHUNK64)?
+        kv_page_step_lanes4(mut kv1, 4u64, slots[4u64].pos + CHUNK64, slots[5u64].pos + CHUNK64, slots[6u64].pos + CHUNK64, slots[7u64].pos + CHUNK64)?
+        kv_page_step_lanes4(mut kv0, 8u64, slots[8u64].pos + CHUNK64, slots[9u64].pos + CHUNK64, slots[10u64].pos + CHUNK64, slots[11u64].pos + CHUNK64)?
+        kv_page_step_lanes4(mut kv1, 8u64, slots[8u64].pos + CHUNK64, slots[9u64].pos + CHUNK64, slots[10u64].pos + CHUNK64, slots[11u64].pos + CHUNK64)?
+        kv_page_step_lanes4(mut kv0, 12u64, slots[12u64].pos + CHUNK64, slots[13u64].pos + CHUNK64, slots[14u64].pos + CHUNK64, slots[15u64].pos + CHUNK64)?
+        kv_page_step_lanes4(mut kv1, 12u64, slots[12u64].pos + CHUNK64, slots[13u64].pos + CHUNK64, slots[14u64].pos + CHUNK64, slots[15u64].pos + CHUNK64)?
+        // THE DISPATCH: with BLOOD_SERVE16=on and all sixteen lanes live, TWO eight-lane steps --
+        // `forward_looped_res_l8` for slots 0..7 on the cache's own lanes 0..7, then slots 8..15
+        // through `kv_view8(kv, 8..15)` so that call's lane-0..7 accesses land on rows 8..15. Each
+        // half's every projection is one `gemm_nvfp4_w8a16` launch, so the step reads the whole
+        // weight set twice for sixteen requests. Otherwise (flag off, or any lane idle) each
+        // eight-lane half that is FULL still takes its one l8 step when the flag is on, and every
+        // quarter holding a live lane takes the stock four-lane `forward_looped_res4` on its own
+        // KV rows -- quarter 0..3 on the cache itself (byte-identical to the shipped call), the
+        // others through `kv_view4`. A quarter with no live lane runs nothing, so a single live
+        // lane costs exactly one shipped w4a16 step; with the flag unset the w8a16 kernel is never
+        // dispatched with idle columns and the step is the stock path at that live count.
+        let live = lanes_live(slots.view_of())
+        let s16 = serve16_on()
+        if w16_step_dispatch(s16, live) {
+            let outA = forward_looped_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
+                mut r7, dev, p, g, t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
+                t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
+                a0.at, a1.at, a2.at, a3.at, a4.at, a5.at, a6.at, a7.at, mut kv0, mut kv1, w, lctx, false,
+                mut core, mut phases, serve16_elem8_on())?
+            let v0 = kv_view8(kv0, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64)?
+            let v1 = kv_view8(kv1, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64)?
+            let outB = forward_looped_res_l8(mut r8, mut r9, mut r10, mut r11, mut r12, mut r13,
+                mut r14, mut r15, dev, p, g, t8.view_of(), t9.view_of(), t10.view_of(), t11.view_of(),
+                t12.view_of(), t13.view_of(), t14.view_of(), t15.view_of(),
+                a8.at, a9.at, a10.at, a11.at, a12.at, a13.at, a14.at, a15.at, mut v0, mut v1, w, lctx, false,
+                mut core, mut phases, serve16_elem8_on())?
+            phase_end(mut ts, .Step, mark)?
+            for i in 0..LANES16 {
+                if slots[i].state is .Prefill || slots[i].state is .Decode {
+                    pace.timing[i].step_ns = pace.timing[i].step_ns + ts.step_ns
+                    pace.timing[i].step_n = pace.timing[i].step_n + ts.step_n
+                }
+            }
+            lane_apply(mut slots, 0u64, a0, move outA.l0)
+            lane_apply(mut slots, 1u64, a1, move outA.l1)
+            lane_apply(mut slots, 2u64, a2, move outA.l2)
+            lane_apply(mut slots, 3u64, a3, move outA.l3)
+            lane_apply(mut slots, 4u64, a4, move outA.l4)
+            lane_apply(mut slots, 5u64, a5, move outA.l5)
+            lane_apply(mut slots, 6u64, a6, move outA.l6)
+            lane_apply(mut slots, 7u64, a7, move outA.l7)
+            lane_apply(mut slots, 8u64, a8, move outB.l0)
+            lane_apply(mut slots, 9u64, a9, move outB.l1)
+            lane_apply(mut slots, 10u64, a10, move outB.l2)
+            lane_apply(mut slots, 11u64, a11, move outB.l3)
+            lane_apply(mut slots, 12u64, a12, move outB.l4)
+            lane_apply(mut slots, 13u64, a13, move outB.l5)
+            lane_apply(mut slots, 14u64, a14, move outB.l6)
+            lane_apply(mut slots, 15u64, a15, move outB.l7)
+        } else {
+            // The fallback: per eight-lane half, one l8 step when the flag is on and the half is
+            // full, else the stock four-lane step per quarter that holds a live lane. Every lane
+            // still advances exactly one position this iteration; parked lanes replay, exactly as
+            // in the shipped four-lane schedule. With no live lane at all there is no step to run.
+            let h0 = half8_live(slots.view_of(), 0u64)
+            let h1 = half8_live(slots.view_of(), 8u64)
+            if h0 {
+                if w8_half_dispatch(s16, lanes_live_from(slots.view_of(), 0u64, LANES8)) {
+                    // Lanes 0..7 full: one l8 step on the cache itself.
+                    let out = forward_looped_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
+                        mut r6, mut r7, dev, p, g, t0.view_of(), t1.view_of(), t2.view_of(),
+                        t3.view_of(), t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
+                        a0.at, a1.at, a2.at, a3.at, a4.at, a5.at, a6.at, a7.at, mut kv0, mut kv1, w,
+                        lctx, false, mut core, mut phases, serve16_elem8_on())?
+                    lane_apply(mut slots, 0u64, a0, move out.l0)
+                    lane_apply(mut slots, 1u64, a1, move out.l1)
+                    lane_apply(mut slots, 2u64, a2, move out.l2)
+                    lane_apply(mut slots, 3u64, a3, move out.l3)
+                    lane_apply(mut slots, 4u64, a4, move out.l4)
+                    lane_apply(mut slots, 5u64, a5, move out.l5)
+                    lane_apply(mut slots, 6u64, a6, move out.l6)
+                    lane_apply(mut slots, 7u64, a7, move out.l7)
+                } else {
+                    if half_live(slots.view_of(), 0u64) {
+                        // Quarter 0..3 on the cache itself: byte-identical to the shipped call.
+                        let q = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g,
+                            t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
+                            a0.at, a1.at, a2.at, a3.at, mut kv0, mut kv1, w, lctx, false, step_eager(),
+                            mut core, mut phases)?
+                        lane_apply(mut slots, 0u64, a0, move q.l0)
+                        lane_apply(mut slots, 1u64, a1, move q.l1)
+                        lane_apply(mut slots, 2u64, a2, move q.l2)
+                        lane_apply(mut slots, 3u64, a3, move q.l3)
+                    }
+                    if half_live(slots.view_of(), 4u64) {
+                        // Quarter 4..7 through the four-lane view of the same cache.
+                        let v0 = kv_view4(kv0, 4u64, 5u64, 6u64, 7u64)?
+                        let v1 = kv_view4(kv1, 4u64, 5u64, 6u64, 7u64)?
+                        let q = forward_looped_res4(mut r4, mut r5, mut r6, mut r7, dev, p, g,
+                            t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
+                            a4.at, a5.at, a6.at, a7.at, mut v0, mut v1, w, lctx, false, step_eager(),
+                            mut core, mut phases)?
+                        lane_apply(mut slots, 4u64, a4, move q.l0)
+                        lane_apply(mut slots, 5u64, a5, move q.l1)
+                        lane_apply(mut slots, 6u64, a6, move q.l2)
+                        lane_apply(mut slots, 7u64, a7, move q.l3)
+                    }
+                }
+            }
+            if h1 {
+                if w8_half_dispatch(s16, lanes_live_from(slots.view_of(), 8u64, LANES8)) {
+                    // Lanes 8..15 full: one l8 step through the eight-lane view of the cache.
+                    let v0 = kv_view8(kv0, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64)?
+                    let v1 = kv_view8(kv1, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64)?
+                    let out = forward_looped_res_l8(mut r8, mut r9, mut r10, mut r11, mut r12, mut r13,
+                        mut r14, mut r15, dev, p, g, t8.view_of(), t9.view_of(), t10.view_of(),
+                        t11.view_of(), t12.view_of(), t13.view_of(), t14.view_of(), t15.view_of(),
+                        a8.at, a9.at, a10.at, a11.at, a12.at, a13.at, a14.at, a15.at, mut v0, mut v1, w,
+                        lctx, false, mut core, mut phases, serve16_elem8_on())?
+                    lane_apply(mut slots, 8u64, a8, move out.l0)
+                    lane_apply(mut slots, 9u64, a9, move out.l1)
+                    lane_apply(mut slots, 10u64, a10, move out.l2)
+                    lane_apply(mut slots, 11u64, a11, move out.l3)
+                    lane_apply(mut slots, 12u64, a12, move out.l4)
+                    lane_apply(mut slots, 13u64, a13, move out.l5)
+                    lane_apply(mut slots, 14u64, a14, move out.l6)
+                    lane_apply(mut slots, 15u64, a15, move out.l7)
+                } else {
+                    if half_live(slots.view_of(), 8u64) {
+                        let v0 = kv_view4(kv0, 8u64, 9u64, 10u64, 11u64)?
+                        let v1 = kv_view4(kv1, 8u64, 9u64, 10u64, 11u64)?
+                        let q = forward_looped_res4(mut r8, mut r9, mut r10, mut r11, dev, p, g,
+                            t8.view_of(), t9.view_of(), t10.view_of(), t11.view_of(),
+                            a8.at, a9.at, a10.at, a11.at, mut v0, mut v1, w, lctx, false, step_eager(),
+                            mut core, mut phases)?
+                        lane_apply(mut slots, 8u64, a8, move q.l0)
+                        lane_apply(mut slots, 9u64, a9, move q.l1)
+                        lane_apply(mut slots, 10u64, a10, move q.l2)
+                        lane_apply(mut slots, 11u64, a11, move q.l3)
+                    }
+                    if half_live(slots.view_of(), 12u64) {
+                        let v0 = kv_view4(kv0, 12u64, 13u64, 14u64, 15u64)?
+                        let v1 = kv_view4(kv1, 12u64, 13u64, 14u64, 15u64)?
+                        let q = forward_looped_res4(mut r12, mut r13, mut r14, mut r15, dev, p, g,
+                            t12.view_of(), t13.view_of(), t14.view_of(), t15.view_of(),
+                            a12.at, a13.at, a14.at, a15.at, mut v0, mut v1, w, lctx, false, step_eager(),
+                            mut core, mut phases)?
+                        lane_apply(mut slots, 12u64, a12, move q.l0)
+                        lane_apply(mut slots, 13u64, a13, move q.l1)
+                        lane_apply(mut slots, 14u64, a14, move q.l2)
+                        lane_apply(mut slots, 15u64, a15, move q.l3)
+                    }
+                }
+            }
+            phase_end(mut ts, .Step, mark)?
+            for i in 0..LANES16 {
                 if slots[i].state is .Prefill || slots[i].state is .Decode {
                     pace.timing[i].step_ns = pace.timing[i].step_ns + ts.step_ns
                     pace.timing[i].step_n = pace.timing[i].step_n + ts.step_n
