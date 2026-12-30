@@ -100,7 +100,7 @@ test "s7x chunk-64 vs the shipped 8-position prefill path on the same 64 tokens"
 
         // Subject A: one chunk-64 call, all 64 rows of logits.
         let chunk = forward_prefill64(mut r64, mut b0, mut b1, dev, p, g, toks64.view_of(), 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, 0u64) catch {
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, mut phase_time_off(), 0u64) catch {
             failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
 

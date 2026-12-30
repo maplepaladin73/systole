@@ -136,7 +136,7 @@ test "s7w the 64-position prefill chunk: parity + rate" {
 
         // Subject: one chunk-64 call over the same 64 positions, all logits.
         let batched = forward_prefill64(mut r64, mut ba0, mut ba1, dev, p, g, toks64.view_of(), 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, 0u64) catch {
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, mut phase_time_off(), 0u64) catch {
             failure => { p.close()?; fail failure } }
 
         let worst: f32 = 0.0f32
@@ -194,13 +194,13 @@ test "s7w the 64-position prefill chunk: parity + rate" {
         let r1c = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         // warm both arms
         let _ = forward_prefill64(mut r64, mut r0c, mut r1c, dev, p, g, toks64.view_of(), 0u64, w,
-            lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, 0u64) catch {
+            lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64) catch {
             failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
         let t0 = std.sys.Clock.now()
         for _k in 0..3u64 {
             let _ = forward_prefill64(mut r64, mut r0c, mut r1c, dev, p, g, toks64.view_of(), 0u64,
-                w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, 0u64) catch {
+                w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64) catch {
                 failure => { p.close()?; fail failure } }
             cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
         }

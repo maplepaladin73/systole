@@ -2911,6 +2911,10 @@ priv fn attn_depth_env() -> u64 needs { std.sys.Env } {
 /// `head_all` asks the head for all eight positions or only the last: the prefill benchmark's arm
 /// against the one-lane path wants what that path computes, and the parity test wants every position's
 /// logits. A position whose head was not computed is left at zero in the result.
+///
+/// `head_run = false` (BLOOD_HEAD_LAST=on, on a chunk that does not finish its prompt) skips the
+/// head entirely and leaves `out` zero, which is safe because the step that follows overwrites the
+/// lane's logits anyway -- only the chunk that finishes a prompt needs its own last-row logits.
 pub fn forward_prefill(
     mut r0: Res,
     mut r1: Res,
@@ -2933,6 +2937,7 @@ pub fn forward_prefill(
     head_all: bool,
     mut phases: Vec<f32>,
     lane: u64 = 0u64,
+    head_run: bool = true,
 ) -> Vec<f32>
     needs { std.sys.Fs, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -3197,6 +3202,9 @@ pub fn forward_prefill(
     }
 
     let t_head = std.sys.Clock.now()
+    // BLOOD_HEAD_LAST: `head_run` is false on a chunk that does not finish its prompt, and then the
+    // head is skipped whole (`out` stays zero, safe as the doc above says).
+    if head_run {
     let (ko, ro) = global_shape(G_OUTPUT)
     // The head is 202112 rows, so it is one batched product over all eight positions or one pass
     // for the last of them, and its cap rides on the card either way.
@@ -3246,6 +3254,7 @@ pub fn forward_prefill(
         cuda.Gpu.res_softcap(r7.logit, r7.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
         cuda.Gpu.download_at(mut out.view_of_mut(), 7u64 * VOCAB_ROWS, r7.logit, 0u64,
             VOCAB_ROWS)?
+    }
     }
     if record {
         cuda.Gpu.sync()?
