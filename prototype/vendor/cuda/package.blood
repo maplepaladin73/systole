@@ -15,6 +15,9 @@ Package {
             "bi_alloc",
             "bi_buffer_bytes",
             "bi_free",
+            "bi_alloc_cache_parked_bytes",
+            "bi_alloc_cache_budget",
+            "bi_alloc_cache_count",
             "bi_sync",
             "bi_graph_begin",
             "bi_graph_end",
@@ -141,6 +144,8 @@ Package {
             "bi_gemv_nvfp4_probe",
             "bi_gemv_nvfp4_r",
             "bi_gemv_nvfp4_kt",
+            "bi_copy_h2d_bytes_at_async",
+            "bi_embd_dequant",
         ]
         linux: Link {
             c_sources: ["shim.c"]

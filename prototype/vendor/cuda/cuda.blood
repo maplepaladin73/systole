@@ -497,6 +497,15 @@ pub service Gpu {
     /// Enqueues the download without waiting: `dst` must stay valid and a later wait (sync or a
     /// blocking copy) must precede reading it.
     fn download_at_async(mut dst: [f32], dst_elem: u64, src: Buffer, src_elem: u64, elems: u64) fails { Error }
+    /// Uploads raw bytes into `buffer` at byte offset `dst_byte` and returns immediately (s30
+    /// BLOOD_EMBD_GPU): the copy is ordered on the stream, the source must stay alive until a
+    /// later wait.
+    fn upload_bytes_at_async(buffer: Buffer, dst_byte: u64, src: [u8]) fails { Error }
+    /// Dequantises `n` NVFP4 token rows staged in `stage` into f32 `out` (`n * k` values) on the
+    /// stream, bit-identical to the host `pack.dequant` (s30 BLOOD_EMBD_GPU): `stage` holds the
+    /// `n` rows' code bytes (`n * k / 2`) at offset 0 and their untiled scale bytes (`n * k / 16`,
+    /// row-major per token) at `scales_off`; `ts` is the tensor scale.
+    fn embd_dequant(out: Buffer, stage: Buffer, n: u64, k: u64, scales_off: u64, ts: f32) fails { Error }
     /// Row-major `c = a * b` over windows of three allocations, so one scratch serves many shapes.
     fn gemm_at(m: u64, n: u64, k: u64, a: Buffer, a_elem: u64, b: Buffer, b_elem: u64, c: Buffer, c_elem: u64) fails { Error }
     /// `0` when NVRTC produced the dequant kernel, else the negative failure code.
@@ -520,6 +529,16 @@ pub service Gpu {
     /// Host nanoseconds spent submitting kernels since the last read, when BI_LAUNCH_TIME=1
     /// is set for the process. Reading resets the counter.
     fn launch_ns() -> u64 fails { Error }
+
+    /// Bytes currently parked on the shim's BLOOD_ALLOC_CACHE exact-size free-list (0 while the
+    /// flag is off). Bounded by `alloc_cache_budget`; a pure counter read, no device call, so a
+    /// CPU-only check can poll it.
+    fn alloc_cache_parked_bytes() -> u64
+    /// The parked-byte ceiling the shim's `bi_free` evicts against (512 MiB): parking evicts the
+    /// oldest parked blocks through the real cudaFree once the budget would be exceeded.
+    fn alloc_cache_budget() -> u64
+    /// Blocks currently parked on the free-list (at most 64).
+    fn alloc_cache_count() -> u64
 
     /// The loop adapter's cross-pass mixer on the card: one block a lane, the whole
     /// mixer arithmetic fused, `r{j}` updated in place and `m{j}` the lane's `mprev`
@@ -770,6 +789,36 @@ pub layer Live: Gpu needs { Sys } {
         }
         let rc = Sys.bi_copy_h2d_bytes(buffer.handle.to_i64(), src, actual.to_i64())
         fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    /// s30 (BLOOD_EMBD_GPU): the byte twin of `upload_at_async` -- enqueued, not drained.
+    fn upload_bytes_at_async(buffer: Buffer, dst_byte: u64, src: [u8]) fails { Error } {
+        let actual = src.len()
+        if dst_byte + actual > buffer.bytes {
+            fail Error.SizeMismatch { expected: buffer.bytes, actual: dst_byte + actual }
+        }
+        let rc = Sys.bi_copy_h2d_bytes_at_async(buffer.handle.to_i64(), dst_byte.to_i64(), src, actual.to_i64())
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    /// s30 (BLOOD_EMBD_GPU): the GPU token-row dequant, bit-identical to the host `pack.dequant`.
+    fn embd_dequant(out: Buffer, stage: Buffer, n: u64, k: u64, scales_off: u64, ts: f32) fails { Error } {
+        if n == 0u64 || k == 0u64 || k % 32u64 != 0u64 {
+            fail Error.SizeMismatch { expected: 1u64, actual: k }
+        }
+        if n * k * 4u64 > out.bytes || scales_off + n * (k / 16u64) > stage.bytes
+            || scales_off < n * (k / 2u64) {
+            fail Error.SizeMismatch { expected: stage.bytes, actual: scales_off + n * (k / 16u64) }
+        }
+        let rc = Sys.bi_embd_dequant(out.handle.to_i64(), stage.handle.to_i64(), n.to_i64(), k.to_i64(),
+            scales_off.to_i64(), ts.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
 
     fn dequant_q8_0(dst: Buffer, dst_block: u64, src: Buffer, src_block: u64, blocks: u64) fails { Error } {
@@ -3506,6 +3555,20 @@ fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffe
 
     fn launch_ns() -> u64 fails { Error } {
         Sys.bi_launch_ns().to_u64()
+    }
+
+    fn alloc_cache_parked_bytes() -> u64 {
+        // A byte count cannot be negative; no error branch is needed.
+        Sys.bi_alloc_cache_parked_bytes().to_u64()
+    }
+
+    fn alloc_cache_budget() -> u64 {
+        Sys.bi_alloc_cache_budget().to_u64()
+    }
+
+    fn alloc_cache_count() -> u64 {
+        // A parked-block count cannot be negative; no error branch is needed.
+        Sys.bi_alloc_cache_count().to_u64()
     }
 
     fn loop_mixer_l4(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,

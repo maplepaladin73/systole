@@ -180,6 +180,35 @@ pub fn embd_batch_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_EMBD_BATCH"))
 }
 
+/// BLOOD_EMBD_GPU=1 (s30): the chunk's token rows are dequantised ON THE CARD by the shim's
+/// `embd_dequant_rows` NVRTC kernel (codes + untiled per-row scales staged with one async byte
+/// upload) straight into the chunk's residual buffer, instead of the host `row_nvfp4` /
+/// `rows_nvfp4` loop. The kernel evaluates `e2m1(nib) * (ue4m3(scale) * ts)` in the same operand
+/// order in f32 as `pack.dequant`, so the uploaded residual is bit-identical (the zz_s30 gate
+/// asserts worst == 0.0 over full chunk logits and over the dequant itself). Default off: the
+/// stock host loop runs and nothing changes.
+pub fn embd_gpu_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_EMBD_GPU"))
+}
+
+/// BLOOD_ROPE_ASYNC=1 (s30): the wide (>64-row) chunk's rotation table is uploaded with the two
+/// `upload_at_async` calls (no `cudaStreamSynchronize`), from keepalive vectors held in the
+/// chunk's own `Res64`, instead of the two synchronous `upload` calls that drain the stream once
+/// per chunk. The table values are the same host `rope_table` output, so the kernels reading
+/// `r.cos`/`r.sin` see bit-identical data. Default off: the stock synchronous uploads run.
+pub fn rope_async_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_ROPE_ASYNC"))
+}
+
+/// BLOOD_ALLOC_CACHE=1 (s30, shim-side): `bi_free` parks a released block on the shim's
+/// exact-size free-list and `bi_alloc` reissues it, so the wide chunk's per-chunk
+/// `res64_new_sized`/`res64_free` (24 cudaMalloc + 24 cudaFree) performs no driver allocation in
+/// steady state. Read here only so the gate can report it; the shim reads the env itself.
+/// Default off: every alloc/free goes to the driver exactly as before.
+pub fn alloc_cache_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_ALLOC_CACHE"))
+}
+
 /// BLOOD_PREFILL_FUSE=on: the chunk-64/wide prefill path runs the fused epilogue kernels
 /// (`res_norm_add64` for each norm+residual-add pair, `res_qkv64` for qk+value-copy) and, on
 /// the a4 path, one shared activation quantize for the ffn gate/up pair. Default off; the
