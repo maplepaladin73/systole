@@ -231,6 +231,41 @@ pub fn fuse_saves_per_layer(a4: bool) -> u64 {
     if a4 { 4u64 } else { 3u64 }
 }
 
+/// BLOOD_SERVE8=on/1/true/yes: the eight-lane serve (`serve8`). Default OFF -- unset, or any other
+/// value, leaves the four-lane server and its `gemm_nvfp4_w4a16` step exactly as they are. The flag
+/// gates the whole serve8 path: eight admitted lanes, the eight-lane KV pair, and the step's dispatch
+/// of the eight-lane W4A16 kernel `gemm_nvfp4_w8a16` when all eight lanes are live (docs/serve8-design.md).
+pub fn serve8_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_SERVE8"))
+}
+
+/// A decimal u64 out of an environment string, or `.None` when it is not all digits.
+priv fn env_u64_dec(s: str) -> Option<u64> {
+    if std.text.len(s) == 0u64 {
+        return .None
+    }
+    let n = 0u64
+    for i in 0..std.text.len(s) {
+        let b = std.text.byte(s, i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        n = n * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(n)
+}
+
+/// BLOOD_SERVE8_CTX: the KV context cap the eight-lane serve allocates its lanes at, default
+/// KV_CONTEXT (262144). 262144 x 8 lanes is ~10.7 GB of KV and does not fit beside another resident
+/// workload on a 32.6 GB card (docs/serve8-design.md's memory math), so a shared card caps it lower
+/// (131072 fits with ~8 GB co-resident).
+pub fn serve8_ctx() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("BLOOD_SERVE8_CTX") {
+        .Some(text) => env_u64_dec(text) ?? KV_CONTEXT,
+        .None => KV_CONTEXT,
+    }
+}
+
 /// The width of the chunk `left` prompt positions take: a wide chunk of up to CHUNK_WIDE when more
 /// than 64 remain, 64 when at least 64 do, else the eight-position path. Pure, so the CPU gate can
 /// assert the chunk count a prompt implies; the pick gate only calls it with `left >= PREFILL_K`.
