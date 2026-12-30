@@ -4498,6 +4498,14 @@ static int g_attn_h32_f32 = -1;
    both are set.  bi_kv_set_h32_f32_win overrides it at runtime so a gate can run both arms
    in one process. */
 static int g_attn_h32_f32_win = -1;
+/* BLOOD_ATTN_PREFILL_F32 (default off): -1 until the first launch reads the env, then 0/1 --
+   1 selects kv_attn_partial_h32_f32 in bi_kv_attn_batch_h32 on EVERY layer, windowed and
+   global alike (WORKPLAN-R2 item B3: extends BLOOD_ATTN_H32_F32_WIN beyond the windowed
+   layers, so the prefill chunk attention runs in f32 on all layers and the stored KV is
+   not degraded by f16 prefill chunks).  BLOOD_ATTN_H32_F32 (all layers) is the same
+   selection; BLOOD_ATTN_H32_F32_WIN still applies only when both all-layer flags are off.
+   bi_kv_set_prefill_f32 overrides it at runtime so a gate can run both arms in one process. */
+static int g_attn_prefill_f32 = -1;
 static void * g_kernel_kv_partial_mp2 = 0;
 static void * g_kernel_kv_partial_mp4 = 0;
 static void * g_kernel_kv_partial_mp8 = 0;
@@ -13105,7 +13113,20 @@ int32_t bi_kv_attn_batch_h32(int64_t cells, int64_t scales, int64_t q, int64_t o
         g_attn_h32_f32 = (e != 0 && (strcmp(e, "on") == 0 || strcmp(e, "1") == 0 ||
                                      strcmp(e, "true") == 0 || strcmp(e, "yes") == 0)) ? 1 : 0;
     }
-    if (g_attn_h32_f32 > 0) {
+    /* BLOOD_ATTN_PREFILL_F32 (default off, WORKPLAN-R2 item B3): the f32 kernel on ALL
+       prefill layers -- bi_kv_attn_batch_h32 is the prefill chunk-attention launcher (its
+       only caller is the chunk path's kv_attend_dev64), so one flag reaches every layer's
+       chunk attention, windowed and global alike.  It is the same all-layers selection
+       BLOOD_ATTN_H32_F32 makes; with PREFILL_F32 unset g_attn_prefill_f32 is 0 and both
+       tests below reduce to the flag-off selection -- the launch and its output stay
+       byte-identical to main.  bi_kv_set_prefill_f32 overrides the env-derived value at
+       runtime (gate use). */
+    if (g_attn_prefill_f32 < 0) {
+        const char * e = getenv("BLOOD_ATTN_PREFILL_F32");
+        g_attn_prefill_f32 = (e != 0 && (strcmp(e, "on") == 0 || strcmp(e, "1") == 0 ||
+                                         strcmp(e, "true") == 0 || strcmp(e, "yes") == 0)) ? 1 : 0;
+    }
+    if (g_attn_h32_f32 > 0 || g_attn_prefill_f32 > 0) {
         h32_fn = g_kernel_kv_partial_h32_f32;
     }
     /* BLOOD_ATTN_H32_F32_WIN (default off): the per-layer hybrid (workplan 2.2) -- the f32
@@ -13113,16 +13134,16 @@ int32_t bi_kv_attn_batch_h32(int64_t cells, int64_t scales, int64_t q, int64_t o
        bi_kv_attn_batch_h32 call and `windowed` is that layer's is_window flag (the caller
        passes l.windowed from kv_layer_at), so the host picks the kernel per layer right
        here: a windowed launch gets kv_attn_partial_h32_f32, a global launch keeps the
-       shipped kernel.  BLOOD_ATTN_H32_F32 (all layers) takes precedence when both are set,
-       and with both flags off h32_fn is exactly the selection above -- the launch and its
-       output are byte-identical to main.  bi_kv_set_h32_f32_win overrides the env-derived
-       value at runtime (gate use). */
+       shipped kernel.  BLOOD_ATTN_H32_F32 and BLOOD_ATTN_PREFILL_F32 (both all layers)
+       take precedence when either is set, and with all three flags off h32_fn is exactly
+       the selection above -- the launch and its output are byte-identical to main.
+       bi_kv_set_h32_f32_win overrides the env-derived value at runtime (gate use). */
     if (g_attn_h32_f32_win < 0) {
         const char * e = getenv("BLOOD_ATTN_H32_F32_WIN");
         g_attn_h32_f32_win = (e != 0 && (strcmp(e, "on") == 0 || strcmp(e, "1") == 0 ||
                                         strcmp(e, "true") == 0 || strcmp(e, "yes") == 0)) ? 1 : 0;
     }
-    if (g_attn_h32_f32 <= 0 && g_attn_h32_f32_win > 0 && windowed != 0) {
+    if (g_attn_h32_f32 <= 0 && g_attn_prefill_f32 <= 0 && g_attn_h32_f32_win > 0 && windowed != 0) {
         h32_fn = g_kernel_kv_partial_h32_f32;
     }
     static int smem_ready_h32 = 0;
@@ -13175,6 +13196,17 @@ int32_t bi_kv_set_h32_f32(int64_t v) {
 // (and BLOOD_ATTN_H32_F32 still selects the f32 kernel on every layer when set).
 int32_t bi_kv_set_h32_f32_win(int64_t v) {
     g_attn_h32_f32_win = (v != 0) ? 1 : 0;
+    return 0;
+}
+
+// BLOOD_ATTN_PREFILL_F32 (default off, WORKPLAN-R2 item B3): runtime override of the
+// all-layers f32 kernel selection the env var sets at the first launch, so a gate can run
+// the flag-off and flag-on arms in one process.  v != 0 makes every bi_kv_attn_batch_h32
+// launch (windowed and global layers alike) use kv_attn_partial_h32_f32, v == 0 leaves the
+// env-derived selection as it was (the shipped kv_attn_partial_h32, the R16 kernel under
+// BLOOD_ATTN_R16, or the f32 kernel on windowed layers under BLOOD_ATTN_H32_F32_WIN).
+int32_t bi_kv_set_prefill_f32(int64_t v) {
+    g_attn_prefill_f32 = (v != 0) ? 1 : 0;
     return 0;
 }
 
