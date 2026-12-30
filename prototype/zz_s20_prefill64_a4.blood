@@ -75,10 +75,10 @@ test "s20 chunk-64 prefill via W4A4: parity + rate vs p64" {
 
         // Parity: p64 arm (a4 = false) and a4 arm over the same 64 positions, all logits.
         let ref = forward_prefill64(mut r64, mut ra0, mut ra1, dev, p, g, toks64.view_of(), 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, 0u64, false) catch {
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, mut phase_time_off(), 0u64, false) catch {
             failure => { p.close()?; fail failure } }
         let sub = forward_prefill64(mut r64, mut ba0, mut ba1, dev, p, g, toks64.view_of(), 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, 0u64, true) catch {
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, mut phase_time_off(), 0u64, true) catch {
             failure => { p.close()?; fail failure } }
 
         let worst: f32 = 0.0f32
@@ -101,10 +101,10 @@ test "s20 chunk-64 prefill via W4A4: parity + rate vs p64" {
         let d1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         // warm both arms once
         let _ = forward_prefill64(mut r64, mut c0, mut c1, dev, p, g, toks64.view_of(), 0u64, w,
-            lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, 0u64, false) catch {
+            lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64, false) catch {
             failure => { p.close()?; fail failure } }
         let _ = forward_prefill64(mut r64, mut d0, mut d1, dev, p, g, toks64.view_of(), 0u64, w,
-            lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, 0u64, true) catch {
+            lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64, true) catch {
             failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
         let pr: [u64; 3] = [0u64, 0u64, 0u64]
@@ -112,13 +112,13 @@ test "s20 chunk-64 prefill via W4A4: parity + rate vs p64" {
         for k in 0..3u64 {
             let t0 = std.sys.Clock.now()
             let _ = forward_prefill64(mut r64, mut c0, mut c1, dev, p, g, toks64.view_of(), 0u64, w,
-                lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, 0u64, false) catch {
+                lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64, false) catch {
                 failure => { p.close()?; fail failure } }
             cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
             pr[k] = std.sys.Clock.now() - t0
             let t1 = std.sys.Clock.now()
             let _ = forward_prefill64(mut r64, mut d0, mut d1, dev, p, g, toks64.view_of(), 0u64, w,
-                lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, 0u64, true) catch {
+                lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64, true) catch {
                 failure => { p.close()?; fail failure } }
             cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
             ar[k] = std.sys.Clock.now() - t1

@@ -95,16 +95,16 @@ test "p2q NVFP4 KV drift: int8 caches vs fp4 global-layer caches, 128-token pref
 
         // ---- prefill: two chunk-64 calls on each arm, all 128 positions' logits ----
         let pre_i = forward_prefill64(mut r64, mut i0, mut i1, dev, p, g, t1,
-            0u64, w, lctx, ra.norms, ra.onorm, ra.gates, false, true, mut tail, 0u64) catch {
+            0u64, w, lctx, ra.norms, ra.onorm, ra.gates, false, true, mut tail, mut phase_time_off(), 0u64) catch {
             failure => { p.close()?; fail failure } }
         let pre_i2 = forward_prefill64(mut r64, mut i0, mut i1, dev, p, g, t2,
-            64u64, w, lctx, ra.norms, ra.onorm, ra.gates, false, true, mut tail, 0u64) catch {
+            64u64, w, lctx, ra.norms, ra.onorm, ra.gates, false, true, mut tail, mut phase_time_off(), 0u64) catch {
             failure => { p.close()?; fail failure } }
         let pre_f = forward_prefill64(mut r64, mut f0, mut f1, dev, p, g, t1,
-            0u64, w, lctx, rb.norms, rb.onorm, rb.gates, false, true, mut tail, 0u64) catch {
+            0u64, w, lctx, rb.norms, rb.onorm, rb.gates, false, true, mut tail, mut phase_time_off(), 0u64) catch {
             failure => { p.close()?; fail failure } }
         let pre_f2 = forward_prefill64(mut r64, mut f0, mut f1, dev, p, g, t2,
-            64u64, w, lctx, rb.norms, rb.onorm, rb.gates, false, true, mut tail, 0u64) catch {
+            64u64, w, lctx, rb.norms, rb.onorm, rb.gates, false, true, mut tail, mut phase_time_off(), 0u64) catch {
             failure => { p.close()?; fail failure } }
 
         let (w1, m1, a1, s1) = p2q_compare(pre_i.view_of(), pre_f.view_of(), 64u64)

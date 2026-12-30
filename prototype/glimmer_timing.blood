@@ -1,0 +1,189 @@
+/// Per-phase timing for the chunked prefill path, behind `BLOOD_PREFILL_TIMING=on` (default off).
+///
+/// The served prefill measures ~675 ms per 2048-position chunk and the question is where that time
+/// goes, so this module accumulates nanoseconds per phase -- weight GEMM launches, attention, KV
+/// writes, elementwise, the LM head, the interleaved four-lane decode step, the wide chunk set's
+/// alloc/free, and the syncs the timing itself issues -- into one `PhaseTime` per lane. The cells
+/// ride in the `Pace` the server already holds across iterations, `batch_step_duty` fills them, and
+/// the server prints one summary line per lane when the lane retires.
+///
+/// When the flag is off a region costs two bool checks and nothing else: no sync, no clock read, no
+/// counter. When it is on, every region is bracketed by a `cuda.Gpu.sync()` so the nanoseconds are
+/// GPU wall time rather than enqueue time -- which means a run with the flag on is slower than the
+/// run it measures (the syncs drain the stream between phases); read the phases as a breakdown of
+/// the measured run, not as the un-instrumented time.
+///
+/// The two candidate fixes keep their decisions in pure helpers here (`chunk_width`,
+/// `step_skipped`, `head_runs`) so the CPU gate `zz_s24_prefill_timing` can assert the schedule they
+/// imply with no card and no pack.
+namespace glimmer
+
+/// Which phase a timed region belongs to. `Other` is anything timed whole rather than per launch
+/// (the eight-position tail chunk, a speculative verify).
+pub enum PhaseKind { Gemm, Attn, Kv, Elem, Head, Step, Alloc, Other }
+
+/// One lane's accumulated phase times in nanoseconds, with a launch count beside each. Not `Copy`:
+/// it travels through `mut` parameters so the callee's updates land in the caller's cell.
+pub struct PhaseTime {
+    pub on: bool,
+    /// Chunks this lane was served (its prompt split into `chunk_width` pieces).
+    pub chunks: u64,
+    /// Chunks on which the LM head ran (all of them, or only the last under BLOOD_HEAD_LAST).
+    pub heads: u64,
+    /// Weight GEMM launches: the projections a layer reads, the head product, a4 quantize rides along.
+    pub gemm_ns: u64,
+    pub gemm_n: u64,
+    /// The H32 attention batch (or the single-position fallback's attend).
+    pub attn_ns: u64,
+    pub attn_n: u64,
+    /// KV writes: the ring snapshot and the batch put (or the fallback's per-row put).
+    pub kv_ns: u64,
+    pub kv_n: u64,
+    /// Everything else per launch: norms, qk/rope, gate, add, silu, copies, LoRA, entry, mixers.
+    pub elem_ns: u64,
+    pub elem_n: u64,
+    /// The LM head: final norm, the output product, softcap, the D2H download.
+    pub head_ns: u64,
+    pub head_n: u64,
+    /// The interleaved four-lane decode step, timed whole (one number shared by the live lanes).
+    pub step_ns: u64,
+    pub step_n: u64,
+    /// The wide chunk set's `res64_new_sized` / `res64_free`.
+    pub alloc_ns: u64,
+    pub alloc_n: u64,
+    /// Timed whole, not per launch: the eight-position tail chunk, a speculative verify.
+    pub other_ns: u64,
+    pub other_n: u64,
+    /// The syncs the timing itself issued (two per region when on).
+    pub sync_ns: u64,
+    pub sync_n: u64,
+    /// Interleaved steps skipped under BLOOD_SKIP_IDLE_STEP=on.
+    pub skipped_steps: u64,
+}
+
+/// A timing that is off: every region through it is two bool checks.
+pub fn phase_time_off() -> PhaseTime {
+    PhaseTime {
+        on: false, chunks: 0u64, heads: 0u64,
+        gemm_ns: 0u64, gemm_n: 0u64, attn_ns: 0u64, attn_n: 0u64,
+        kv_ns: 0u64, kv_n: 0u64, elem_ns: 0u64, elem_n: 0u64,
+        head_ns: 0u64, head_n: 0u64, step_ns: 0u64, step_n: 0u64,
+        alloc_ns: 0u64, alloc_n: 0u64, other_ns: 0u64, other_n: 0u64,
+        sync_ns: 0u64, sync_n: 0u64, skipped_steps: 0u64,
+    }
+}
+
+/// A scratch timing with only the flag set, for regions measured once and folded into a lane's cell.
+pub fn phase_time_scratch(on: bool) -> PhaseTime {
+    PhaseTime { on: on, ..phase_time_off() }
+}
+
+/// `on`/`1`/`true`/`yes` mean on; anything else (including unset) means off. Pure, so the CPU gate
+/// can assert the parsing without an environment.
+pub fn env_on(v: Option<str>) -> bool {
+    match v {
+        .Some(text) => {
+            let b = text_bytes(text)
+            std.bytes.eq(b.view_of(), text_bytes("on").view_of())
+                || std.bytes.eq(b.view_of(), text_bytes("1").view_of())
+                || std.bytes.eq(b.view_of(), text_bytes("true").view_of())
+                || std.bytes.eq(b.view_of(), text_bytes("yes").view_of())
+        }
+        .None => false,
+    }
+}
+
+/// BLOOD_PREFILL_TIMING=on: accumulate per-phase ns and print one summary line per lane at retirement.
+pub fn prefill_timing_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_PREFILL_TIMING"))
+}
+
+/// BLOOD_SKIP_IDLE_STEP=on: skip the interleaved four-lane step when no lane is decoding after the
+/// chunk ran, the iteration spent a chunk, and no short prompt tail is pending (default off).
+pub fn skip_idle_step_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_SKIP_IDLE_STEP"))
+}
+
+/// BLOOD_HEAD_LAST=on: run the LM head only on the chunk that finishes a prompt (default off).
+pub fn head_last_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_HEAD_LAST"))
+}
+
+/// The width of the chunk `left` prompt positions take: a wide chunk of up to CHUNK_WIDE when more
+/// than 64 remain, 64 when at least 64 do, else the eight-position path. Pure, so the CPU gate can
+/// assert the chunk count a prompt implies; the pick gate only calls it with `left >= PREFILL_K`.
+pub fn chunk_width(left: u64) -> u64 {
+    if left > CHUNK_WIDE {
+        CHUNK_WIDE
+    } else if left > CHUNK64 {
+        left
+    } else if left >= CHUNK64 {
+        CHUNK64
+    } else {
+        PREFILL_K
+    }
+}
+
+/// Whether this iteration's interleaved step is skipped under BLOOD_SKIP_IDLE_STEP: only when the
+/// flag is on, the iteration actually spent a chunk, no lane was decoding *after the chunk ran*
+/// (`idle_after` is sampled post-chunk, so a chunk that finished a prompt and turned its lane into
+/// a decoding one never skips -- that step is the one that writes the lane's first decode token and
+/// its KV position), and no prompt tail shorter than PREFILL_K is pending (`tail_pending`: a short
+/// tail never carries a chunk, and its positions are written only by the step, so the step must
+/// run there while one is outstanding).
+pub fn step_skipped(skip_on: bool, idle_after: bool, chunked: bool, tail_pending: bool) -> bool {
+    skip_on && idle_after && chunked && !tail_pending
+}
+
+/// Whether the LM head runs on this chunk under BLOOD_HEAD_LAST: always by default; with the flag,
+/// only on the chunk that finishes the prompt, because every earlier chunk's last-row logits are
+/// overwritten by the step that follows (and a tail finished in steps gets its logits from the
+/// step's own head).
+pub fn head_runs(head_last: bool, final_chunk: bool) -> bool {
+    !head_last || final_chunk
+}
+
+/// Opens a timed region: syncs the stream (counted in `sync_ns`) so the region's nanoseconds are
+/// GPU wall time, and returns the clock mark -- 0 when the timing is off.
+pub fn phase_begin(mut t: PhaseTime) -> u64
+    needs { cuda.Gpu, std.sys.Clock } fails { cuda.Error } {
+    if !t.on {
+        return 0u64
+    }
+    let s0 = std.sys.Clock.now()
+    cuda.Gpu.sync()?
+    let s1 = std.sys.Clock.now()
+    t.sync_ns = t.sync_ns + (s1 - s0)
+    t.sync_n = t.sync_n + 1u64
+    s1
+}
+
+/// Closes the region `mark` opened: syncs (counted), then adds the nanoseconds to `kind`.
+pub fn phase_end(mut t: PhaseTime, kind: PhaseKind, mark: u64)
+    needs { cuda.Gpu, std.sys.Clock } fails { cuda.Error } {
+    if !t.on || mark == 0u64 {
+        return
+    }
+    let s0 = std.sys.Clock.now()
+    cuda.Gpu.sync()?
+    let s1 = std.sys.Clock.now()
+    t.sync_ns = t.sync_ns + (s1 - s0)
+    t.sync_n = t.sync_n + 1u64
+    let d = s1 - mark
+    match kind {
+        .Gemm => { t.gemm_ns = t.gemm_ns + d; t.gemm_n = t.gemm_n + 1u64 }
+        .Attn => { t.attn_ns = t.attn_ns + d; t.attn_n = t.attn_n + 1u64 }
+        .Kv => { t.kv_ns = t.kv_ns + d; t.kv_n = t.kv_n + 1u64 }
+        .Elem => { t.elem_ns = t.elem_ns + d; t.elem_n = t.elem_n + 1u64 }
+        .Head => { t.head_ns = t.head_ns + d; t.head_n = t.head_n + 1u64 }
+        .Step => { t.step_ns = t.step_ns + d; t.step_n = t.step_n + 1u64 }
+        .Alloc => { t.alloc_ns = t.alloc_ns + d; t.alloc_n = t.alloc_n + 1u64 }
+        .Other => { t.other_ns = t.other_ns + d; t.other_n = t.other_n + 1u64 }
+    }
+}
+
+/// One summary line for a retiring lane: every phase's nanoseconds and launch count, the chunk and
+/// head counts, the step share and the skipped-step count. Raw ns, the log's usual unit.
+pub fn phase_time_line(lane: u64, t: PhaseTime) -> str {
+    "  lane ${lane} prefill-timing: chunks=${t.chunks} heads=${t.heads} steps=${t.step_n} skipped=${t.skipped_steps} | gemm=${t.gemm_ns}ns/${t.gemm_n} attn=${t.attn_ns}ns/${t.attn_n} kv=${t.kv_ns}ns/${t.kv_n} elem=${t.elem_ns}ns/${t.elem_n} head=${t.head_ns}ns/${t.head_n} step=${t.step_ns}ns other=${t.other_ns}ns/${t.other_n} sync=${t.sync_ns}ns/${t.sync_n} alloc=${t.alloc_ns}ns/${t.alloc_n}\n"
+}
