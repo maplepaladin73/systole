@@ -428,10 +428,11 @@ pub fn forward_prefill64(
     // mixers; unused and empty on the card, where the snapshots are device copies.
     let anchor: Vec<f32> = blood_inference.zeros(rows * EMBED)
     let mprev: Vec<f32> = blood_inference.zeros(rows * EMBED)
+    let looping = loop_enabled()
     let t_pass0 = std.sys.Clock.now()
-    // pass 0, stopping at the coda; snapshot the two streams the entry and mixers read at
-    // CORE_START and CORE_END
-    for l in 0..CORE_END {
+    // pass 0: to the coda when the loop is on, the whole model when BLOOD_LOOP=off
+    let pass0_end = if looping { CORE_END } else { N_LAYER }
+    for l in 0..pass0_end {
         if l == CORE_START {
             if lctx.card {
                 cuda.Gpu.copy(r.snap_a, r.resid, rows * EMBED * 4u64)?
@@ -442,6 +443,7 @@ pub fn forward_prefill64(
         }
         layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, a4w)?
     }
+    if looping {
     if lctx.card {
         cuda.Gpu.copy(r.snap_m, r.resid, rows * EMBED * 4u64)?
     } else {
@@ -523,6 +525,7 @@ pub fn forward_prefill64(
     if record {
         cuda.Gpu.sync()?
         phases.push((std.sys.Clock.now() - t_coda).to_f32() / 1.0e6f32)
+    }
     }
 
     let t_head = std.sys.Clock.now()
