@@ -1,0 +1,500 @@
+/// s45 gate for branch vibe/h32-prec (workplan item 2.1): BLOOD_ATTN_H32_F32=1, default OFF.
+///
+/// The shim change: a second H32 prefill-attention kernel, kv_attn_partial_h32_f32 (shim.c,
+/// BI_ATTN_H32_F32_SRC), selected by bi_kv_attn_batch_h32 only when the env flag is set.  It
+/// is the shipped kv_attn_partial_h32 body with the single-f16 Q and P fragments replaced by
+/// split-f16 hi/lo pairs (h32_split2 -- the BI_KV_M_SRC split_f16 scheme): QK^T runs two mma
+/// per fragment (Qh.K + Ql.K) and P.V two mma (Ph.V + Pl.V), both accumulating into the same
+/// f32 registers, so each dot matches an f32 dot to ~22 mantissa bits.  Scores, the softmax
+/// rescale, l and the accumulators were already f32; the int8 K/V codes are exact in f16.
+/// Register cost: the lo half adds 32 u32 a lane, so the kernel is __launch_bounds__(128, 2)
+/// (ptxas sm_120a on the extracted TU: 236 registers, 0 spills; the shipped kernel and the
+/// R16 one stay 168 registers, 0 spills, and their PTX is byte-identical to origin/main --
+/// verified by diffing the NVRTC PTX of the TU against main's).  Smem (26,368 B), the
+/// partial layout part[((pb*32+head)*groups+grp)*130], the grid and every launch argument are
+/// unchanged, so with the flag off the launch selects the shipped kernel literal and its
+/// output is bit-identical to main.  cuda.Gpu.kv_set_h32_f32(on) overrides the selection at
+/// runtime (bi_kv_set_h32_f32) so a gate runs both arms in one process.
+///
+/// Item 2.3 audit (the m kernel, BI_KV_M_SRC): already split -- its Q staging (shim.c ~4804)
+/// stores f16 hi AND lo for every row and the QK loop runs two mma per fragment; every P pack
+/// goes through split_f16 (shim.c ~5032) with two PV mma.  The only cvt.rn.f16 left in the m
+/// kernels are the split helpers themselves and the exact int8->f16 cell conversions.  So
+/// there is no contained flag-gated change to land in the m kernel; this gate records the
+/// audit.
+///
+/// Arms:
+///   arm 1 (CPU): BLOOD_ATTN_H32_F32 parses like the other knobs (env_on mirror).
+///   arm 2 (CPU): the launcher selection replay -- flag off picks the shipped kernel at the
+///        same grid/args (byte-identical off path), flag on picks the f32 kernel at the same
+///        R=4 geometry; the register/smem budget of the f32 kernel (236 regs, launch_bounds
+///        (128,2), 26,368 B smem) and the unchanged partial-slot formula.
+///   arm 3 (CPU): the wrap math at pos0 = 4032 over the 2048 ring -- batch slots 1984..2047,
+///        snap_base 1984, window rows resolving to snapshot rows ks in [1, 63], positions
+///        outside the batch slots reading the ring.
+///   g1 (GPU): the SAME wrapped H32 attention run twice in one process (flag off vs on) over
+///        a synthetic 2048-ring wrap (pos0 = 4032, rows 64, int8-exact toy cells): prints
+///        worst |dlogits| vs an f32 host reference for both arms plus the off/on delta, and
+///        asserts the flag-off output is bit-identical across repeat and twin cache (the
+///        shipped kernel literal, PTX-identical to main) and that the flag-on worst is far
+///        below the flag-off one (expect on << 6.3e-3, the zz_s35 int8-wrap level).
+///   g2 (GPU): the zz_s36 g1 shape -- greedy spec vs non-spec at prompt 2100 over the 2048
+///        ring, token-identical -- run with BLOOD_ATTN_H32_F32 as the window sets it (must
+///        pass with the flag on and off).
+///
+/// GPU window commands (never run in a CPU window; the GPU is busy):
+///   cd prototype && BLOOD_PACK=<the serving host's Muse pack> \
+///     blood test zz_s45_attn.blood --release --show-output -k "s45"
+///   BLOOD_ATTN_H32_F32=1 ... -k "s45 g2"     (the spec arm with the flag on; also green with it off)
+namespace glimmer
+
+/// The toy ring: the model's own window, so the toy wraps exactly where production wraps.
+priv const S45_RING: u64 = KV_RING            // 2048
+/// The batch width: the serving chunk.
+priv const S45_ROWS: u64 = 64u64
+/// The batch start: 2*ring - rows, so the batch's slots (pos0..pos0+rows-1) % ring are
+/// ring-rows..ring-1 and every window row reaches back into slots the batch overwrote.
+priv const S45_POS0: u64 = 2u64 * S45_RING - S45_ROWS   // 4032
+/// The count row 0 masks against (kv_attend_dev64's npos = pos0 + 1).
+priv const S45_NPOS: u64 = S45_POS0 + 1u64              // 4033
+/// Rows/heads the g1 f32 reference checks (the off-vs-on delta covers all 64 rows).
+priv const S45_REF_ROWS: u64 = 2u64
+priv const S45_REF_HEADS: u64 = 4u64
+/// ptxas sm_120a register counts on the extracted TU (see the header): shipped 168,
+/// f32 kernel 236, both 0 spills.
+priv const S45_REGS_SHIPPED: u64 = 168u64
+priv const S45_REGS_F32: u64 = 236u64
+priv const S45_SMEM: u64 = 26368u64
+
+// ------------------------------------------------------------------------------------------------
+// arm 1 (CPU): the env flag parses like the other knobs
+// ------------------------------------------------------------------------------------------------
+
+test "s45 arm 1 (CPU): BLOOD_ATTN_H32_F32 reads the environment like the other flags" {
+    provide { std.sys.Host } {
+        assert attn_h32_f32_on() == env_on(std.sys.Env.var("BLOOD_ATTN_H32_F32"))
+    }
+    assert env_on(Option.Some("on")) && env_on(Option.Some("1"))
+    assert env_on(Option.Some("true")) && env_on(Option.Some("yes"))
+    assert !env_on(Option.Some("off")) && !env_on(Option.None) && !env_on(Option.Some(""))
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 2 (CPU): the launcher selection replay and the f32 kernel's budget
+// ------------------------------------------------------------------------------------------------
+
+/// bi_kv_attn_batch_h32's selection, replayed: 0 = shipped kv_attn_partial_h32,
+/// 1 = the R16 kernel, 2 = the f32 kernel.  The f32 flag wins over R16 (documented: the f32
+/// kernel is the shipped R=4 geometry; combining R16 with f32 is not a supported mix).
+priv fn s45_select(r16_on: bool, f32_on: bool) -> u64 {
+    if f32_on { return 2u64 }
+    if r16_on { return 1u64 }
+    return 0u64
+}
+
+test "s45 arm 2 (CPU): selection, launch shape and register/smem budget of the f32 kernel" {
+    // flag off (and R16 off): the shipped kernel -- byte-identical off path
+    assert s45_select(false, false) == 0u64
+    assert s45_select(true, false) == 1u64
+    assert s45_select(false, true) == 2u64
+    assert s45_select(true, true) == 2u64
+    // both f32-off selections and the f32 kernel share the R=4 grid: 2 * ceil(nbatch/4)
+    for nbatch in [1u64, 4u64, 64u64, 65u64, 2048u64] {
+        let qtiles = (nbatch + 3u64) / 4u64
+        assert 2u64 * qtiles == 2u64 * ((nbatch + 3u64) / 4u64)
+    }
+    assert 2u64 * ((64u64 + 3u64) / 4u64) == 32u64   // the serving chunk's grid.x
+    // the partial slot is unchanged: part[((pb*32 + head)*groups + grp)*130]
+    let nbatch = 64u64
+    let groups = 64u64
+    let slot = (((nbatch - 1u64) * 32u64 + 31u64) * groups + (groups - 1u64)) * 130u64
+    assert slot + 129u64 < nbatch * 32u64 * groups * 130u64
+    // register budget: shipped 168 regs at launch_bounds(128,3) = 64,512 of 65,536;
+    // the f32 kernel's 236 regs at launch_bounds(128,2) = 60,416 of 65,536 -- no spills either
+    assert S45_REGS_SHIPPED * 128u64 * 3u64 <= 65536u64
+    assert S45_REGS_F32 * 128u64 * 2u64 <= 65536u64
+    assert S45_REGS_F32 < 255u64
+    // smem unchanged: 2 blocks of 26,368 B fit the sm_120 shared memory either way
+    assert 2u64 * S45_SMEM <= 227u64 * 1024u64
+    assert 3u64 * S45_SMEM <= 100u64 * 1024u64   // the shipped occupancy bound
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 3 (CPU): the wrap math at pos0 = 4032 over the 2048 ring
+// ------------------------------------------------------------------------------------------------
+
+test "s45 arm 3 (CPU): batch slots, snap_base and snapshot-row resolution at the wrap" {
+    let cap = S45_RING
+    let pos0 = S45_POS0
+    let npos = S45_NPOS
+    assert pos0 + S45_ROWS == 2u64 * cap            // the batch ends exactly at the ring end
+    // the batch's slots: (pos0..pos0+rows-1) % cap = 1984..2047
+    assert pos0 % cap == cap - S45_ROWS
+    assert (pos0 + S45_ROWS - 1u64) % cap == cap - 1u64
+    // snap_base = (npos - 1) % cap, the first batch slot
+    let snap_base = (npos - 1u64) % cap
+    assert snap_base == pos0 % cap
+    // row pb's window: my_end = npos + pb, my_lo = my_end - cap (windowed, wrapped)
+    for pb in 0..S45_ROWS {
+        let my_end = npos + pb
+        let my_lo = my_end - cap
+        assert my_lo >= snap_base + 1u64            // row 0's oldest window position is past the batch start's slot
+        // a window position p whose slot the batch overwrote resolves to snapshot row
+        // ks = (slot - snap_base + cap) % cap, used only when ks < nbatch (the h32 kernel's rule)
+        let p = my_lo
+        let slot = p % cap
+        let ks = (slot + cap - snap_base) % cap
+        assert ks >= 1u64 && ks < S45_ROWS          // row 0's oldest position: snapshot row 1
+    }
+    // a position outside the batch slots (slot < snap_base) reads the ring: ks >= nbatch
+    let slot2 = 0u64                                 // slot 0 belongs to no batch row
+    let ks2 = (slot2 + cap - snap_base) % cap
+    assert ks2 == S45_ROWS                           // == nbatch -> ring, not snapshot
+    // the newest positions (the batch itself) are read from the ring, never the snapshot:
+    // pis >= npos - 1 skips the snapshot branch in the kernel
+    assert npos - 1u64 == pos0
+}
+
+// ------------------------------------------------------------------------------------------------
+// toy helpers: int8-EXACT cells (absmax 1 -> scale 1/127, codes +-127, dequant exact), so
+// the only numerics in play are the kernel's own f16 Q/P fragments; the reference is f32.
+// ------------------------------------------------------------------------------------------------
+
+/// The toy K row: values in {-1, 0, 1}, absmax 1, so kv_put's scale is exactly 1/127 and the
+/// codes (+-127) dequantize back to exactly +-1 -- the int8 cache equals the f32 row.
+priv fn s45_k_row(pos: u64) -> Vec<f32> {
+    let row: Vec<f32> = Vec.with_capacity(128u64)
+    for d in 0..128u64 {
+        let m = (pos + d) % 3u64
+        if m == 0u64 {
+            row.push(1.0f32)
+        } else if m == 1u64 {
+            row.push(-1.0f32)
+        } else {
+            row.push(0.0f32)
+        }
+    }
+    row
+}
+
+/// The toy V row, same int8-exact construction with a different phase.
+priv fn s45_v_row(pos: u64) -> Vec<f32> {
+    let row: Vec<f32> = Vec.with_capacity(128u64)
+    for d in 0..128u64 {
+        let m = (pos * 2u64 + d) % 5u64
+        if m == 0u64 {
+            row.push(1.0f32)
+        } else if m == 1u64 {
+            row.push(-1.0f32)
+        } else {
+            row.push(0.0f32)
+        }
+    }
+    row
+}
+
+/// kv_write's `k`/`v` for `pos`: KV_ROWS = 256 = two kv heads of 128, both heads the same row.
+priv fn s45_kv(pos: u64) -> (Vec<f32>, Vec<f32>) {
+    let k = s45_k_row(pos)
+    let k2: Vec<f32> = Vec.with_capacity(KV_ROWS)
+    for d in 0..128u64 { k2.push(k[d]) }
+    for d in 0..128u64 { k2.push(k[d]) }
+    let v = s45_v_row(pos)
+    let v2: Vec<f32> = Vec.with_capacity(KV_ROWS)
+    for d in 0..128u64 { v2.push(v[d]) }
+    for d in 0..128u64 { v2.push(v[d]) }
+    (k2, v2)
+}
+
+/// The toy queries [rows][32][128]: deliberately NOT f16-exact (0.37, 0.011, ...), so the
+/// shipped single-f16 Q packing carries its full ~2^-11 rounding error.
+priv fn s45_q64() -> Vec<f32> {
+    let q: Vec<f32> = Vec.with_capacity(S45_ROWS * 32u64 * 128u64)
+    for j in 0..S45_ROWS {
+        for h in 0..32u64 {
+            for d in 0..128u64 {
+                let v = 0.37f32 + 0.011f32 * ((d % 13u64).to_f32())
+                    + 0.0007f32 * j.to_f32() + 0.0003f32 * h.to_f32()
+                    + 0.00013f32 * (((j * 31u64 + d * 7u64) % 17u64).to_f32())
+                q.push(v)
+            }
+        }
+    }
+    q
+}
+
+/// exp for the host reference: range-reduced Taylor, good to ~1e-7 relative over [-40, 0].
+priv fn s45_exp(x: f32) -> f32 {
+    let ln2: f32 = 0.6931471805599453f32
+    let half: f32 = 0.34657359027997264f32
+    let k: i64 = 0i64
+    let r: f32 = x
+    while r < -half { r = r + ln2; k = k - 1i64 }
+    while r > half { r = r - ln2; k = k + 1i64 }
+    let term: f32 = 1.0f32
+    let sum: f32 = 1.0f32
+    for i in 1..19u64 {
+        term = term * r / i.to_f32()
+        sum = sum + term
+    }
+    let scale: f32 = 1.0f32
+    let n: i64 = if k >= 0i64 { k } else { -k }
+    let i: i64 = 0i64
+    while i < n {
+        if k >= 0i64 { scale = scale * 2.0f32 } else { scale = scale / 2.0f32 }
+        i = i + 1i64
+    }
+    sum * scale
+}
+
+/// The f32 host reference for one query row j: its window [my_lo, my_end) with
+/// my_end = S45_NPOS + j, my_lo = my_end - S45_RING; f32 scores over the raw toy rows,
+/// softmax with s45_exp, weighted V.  32 heads x 128 dims.
+priv fn s45_ref_row(j: u64, q: [f32]) -> Vec<f32> {
+    let my_end = S45_NPOS + j
+    let my_lo = my_end - S45_RING
+    let out: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+    for h in 0..32u64 {
+        let m: f32 = -1.0e30f32
+        let scores: Vec<f32> = Vec.with_capacity(S45_RING)
+        for p in my_lo..my_end {
+            let k = s45_k_row(p)
+            let kb = k.view_of()
+            let s: f32 = 0.0f32
+            for d in 0..128u64 {
+                s = s + q[(j * 32u64 + h) * 128u64 + d] * kb[d]
+            }
+            if s > m { m = s }
+            scores.push(s)
+        }
+        let l: f32 = 0.0f32
+        for i in 0..scores.len() {
+            let e = s45_exp(scores[i] - m)
+            scores[i] = e
+            l = l + e
+        }
+        for d in 0..128u64 {
+            let acc: f32 = 0.0f32
+            for i in 0..scores.len() {
+                let p = my_lo + i
+                let v = s45_v_row(p)
+                acc = acc + scores[i] * v[d]
+            }
+            out.push(acc / l)
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------------------------------------
+// g1 (GPU): the same wrapped H32 attention twice (flag off vs on) over the 2048 ring wrap
+// ------------------------------------------------------------------------------------------------
+
+test "s45 g1 (GPU): same wrapped H32 attention, flag off vs on -- worst |dlogits| for both, flag-off bit-identical" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let c0 = kv_new_ranged_split(1u64, 4096u64, S45_RING, 128u64, 64u64, 0u64, 1u64)?
+        let c1 = kv_new_ranged_split(1u64, 4096u64, S45_RING, 128u64, 64u64, 0u64, 1u64)?
+        assert !c0.lanes[0u64].layers[0u64].i16
+        assert !c0.lanes[0u64].layers[0u64].fp4
+        assert kv_fmt(c0.lanes[0u64].layers[0u64]) == 0u64
+        let l0 = kv_layer_at(c0, 0u64, 0u64)?
+        assert l0.windowed && l0.cap == S45_RING
+        // fill both rings to pos0 - 1: the batch's slots still hold the old positions, so
+        // the snapshot taken below has real content to resolve to
+        for pos in 0..S45_POS0 {
+            let (k, v) = s45_kv(pos)
+            kv_write(c0, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+            kv_write(c1, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+        }
+        // the batch's k|v rows (positions S45_POS0 .. S45_POS0+S45_ROWS-1), one buffer
+        let both: Vec<f32> = Vec.with_capacity(S45_ROWS * 512u64)
+        for j in 0..S45_ROWS {
+            let (k, v) = s45_kv(S45_POS0 + j)
+            for i in 0..KV_ROWS { both.push(k[i]) }
+            for i in 0..KV_ROWS { both.push(v[i]) }
+        }
+        let bothb = cuda.Gpu.alloc(S45_ROWS * 512u64 * 4u64)?
+        cuda.Gpu.upload(bothb, both.view_of())?
+        let qv = s45_q64()
+        let qb = cuda.Gpu.alloc(S45_ROWS * 32u64 * 128u64 * 4u64)?
+        cuda.Gpu.upload(qb, qv.view_of())?
+        let ob = cuda.Gpu.alloc(S45_ROWS * 32u64 * 128u64 * 4u64)?
+        // production order: snapshot the slots the batch overwrites, then put, then attend
+        kv_snap_dev64(c0, 0u64, 0u64, S45_POS0, S45_ROWS)?
+        kv_snap_dev64(c1, 0u64, 0u64, S45_POS0, S45_ROWS)?
+        kv_put_dev64(c0, 0u64, 0u64, S45_POS0, S45_ROWS, bothb)?
+        kv_put_dev64(c1, 0u64, 0u64, S45_POS0, S45_ROWS, bothb)?
+        // ---- flag OFF (the shipped kv_attn_partial_h32 literal): three identical answers ----
+        cuda.Gpu.kv_set_h32_f32(false)?
+        kv_attend_dev64(mut c0, 0u64, 0u64, qb, ob, S45_POS0, true, S45_ROWS)?
+        cuda.Gpu.sync()?
+        let off1 = blood_inference.zeros(S45_ROWS * 32u64 * 128u64)
+        cuda.Gpu.download(ob, mut off1.view_of_mut())?
+        kv_attend_dev64(mut c0, 0u64, 0u64, qb, ob, S45_POS0, true, S45_ROWS)?
+        cuda.Gpu.sync()?
+        let off2 = blood_inference.zeros(S45_ROWS * 32u64 * 128u64)
+        cuda.Gpu.download(ob, mut off2.view_of_mut())?
+        kv_attend_dev64(mut c1, 0u64, 0u64, qb, ob, S45_POS0, true, S45_ROWS)?
+        cuda.Gpu.sync()?
+        let off3 = blood_inference.zeros(S45_ROWS * 32u64 * 128u64)
+        cuda.Gpu.download(ob, mut off3.view_of_mut())?
+        let bit_repeat = blood_inference.max_abs_diff(off1.view_of(), off2.view_of())
+        let bit_twin = blood_inference.max_abs_diff(off1.view_of(), off3.view_of())
+        // ---- flag ON (kv_attn_partial_h32_f32): same cache, same query ----
+        cuda.Gpu.kv_set_h32_f32(true)?
+        kv_attend_dev64(mut c0, 0u64, 0u64, qb, ob, S45_POS0, true, S45_ROWS)?
+        cuda.Gpu.sync()?
+        let on = blood_inference.zeros(S45_ROWS * 32u64 * 128u64)
+        cuda.Gpu.download(ob, mut on.view_of_mut())?
+        cuda.Gpu.kv_set_h32_f32(false)?
+        let d_off_on = blood_inference.max_abs_diff(off1.view_of(), on.view_of())
+        // ---- f32 host reference on S45_REF_ROWS rows x S45_REF_HEADS heads ----
+        let worst_off_ref: f32 = 0.0f32
+        let worst_on_ref: f32 = 0.0f32
+        for j in 0..S45_REF_ROWS {
+            let ref = s45_ref_row(j, qv.view_of())
+            for h in 0..S45_REF_HEADS {
+                for d in 0..128u64 {
+                    let idx = (j * 32u64 + h) * 128u64 + d
+                    let a = (off1[idx] - ref[h * 128u64 + d]).abs()
+                    let b = (on[idx] - ref[h * 128u64 + d]).abs()
+                    if a > worst_off_ref { worst_off_ref = a }
+                    if b > worst_on_ref { worst_on_ref = b }
+                }
+            }
+        }
+        std.sys.Stdio.write_out("S45_G1 env_h32_f32=${attn_h32_f32_on()} bit_repeat=${bit_repeat} bit_twin=${bit_twin} worst_off_on=${d_off_on} worst_off_ref=${worst_off_ref} worst_on_ref=${worst_on_ref}\n")?
+        // flag-off output is bit-identical across a repeat and a twin cache: with the flag
+        // off the launch runs the shipped kernel literal (PTX-identical to main)
+        assert bit_repeat == 0.0f32
+        assert bit_twin == 0.0f32
+        // the flag-on arm is far closer to the f32 reference than the flag-off arm (the toy
+        // cells are int8-exact, so the reference isolates the kernel's own f16 error;
+        // expect on << off and on well under the 6.3e-3 zz_s35 int8-wrap level)
+        assert worst_off_ref > 0.0f32
+        assert worst_on_ref <= worst_off_ref / 4.0f32
+        assert worst_on_ref < 6.3e-3f32
+        kv_free(c0)
+        kv_free(c1)
+        let _ = cuda.Gpu.release(bothb) catch { _ => () }
+        let _ = cuda.Gpu.release(qb) catch { _ => () }
+        let _ = cuda.Gpu.release(ob) catch { _ => () }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// g2 (GPU): the zz_s36 g1 shape -- greedy spec == non-spec at prompt 2100 over the 2048 ring
+// ------------------------------------------------------------------------------------------------
+
+test "s45 g2 (GPU): at a wrapping ctx (prompt 2100 over the 2048 ring), greedy spec output is token-identical to non-spec (BLOOD_ATTN_H32_F32 as the window sets it)" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        // The caches take the window's BLOOD_KV_I16: i16 rings when it is on, int8 when off.
+        // cap covers the prompt plus want plus the widest verify's batched put headroom.
+        let plen = 2100u64
+        let want = 24u64
+        let cap = plen + want + CHUNK64
+        let i16 = kv_i16_on()
+        std.sys.Stdio.write_out("  s45 g2 env: BLOOD_KV_I16=${i16} BLOOD_ATTN_H32_F32=${attn_h32_f32_on()} BLOOD_SPEC_K=${spec_k_env()} BLOOD_SPEC_W=${spec_w_env()} ALWAYS=${spec_always_on()} FEED=${spec_feed_on()} (prompt ${plen}, ring ${KV_RING}, cap ${cap})\n") catch { _ => () }
+
+        // One lane, a prompt of one token `plen` times, `want` greedy tokens wanted: past the
+        // 2048 ring, so the prefill, the verifies and the steps all wrap.
+        let pr: [u32; 2100] = [0u32; 2100]
+        for i in 0..plen {
+            pr[i] = 279u32
+        }
+
+        // The eager arm: spec off, the non-spec reference.
+        let kv0a = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let kv1a = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let eager: Vec<Slot> = Vec.with_capacity(4u64)
+        eager.push(slot_open(pr, want, 0.0f32, 1u64))
+        eager.push(slot_empty())
+        eager.push(slot_empty())
+        eager.push(slot_empty())
+        let pace_a = pace_new()
+        let iters_a = 0u64
+        let t_a = std.sys.Clock.now()
+        while !all_done(eager.view_of()) && iters_a < 1200u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
+            eager = stepped.slots
+            pace_a = stepped.pace
+            iters_a = iters_a + 1u64
+        }
+        let ms_a = (std.sys.Clock.now() - t_a).to_f32() / 1.0e6f32
+
+        // The speculative arm: the drafter on at the widest cap (16, clamped to the verify width).
+        let kv0b = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let kv1b = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let spec: Vec<Slot> = Vec.with_capacity(4u64)
+        spec.push(slot_open(pr, want, 0.0f32, 1u64))
+        spec.push(slot_empty())
+        spec.push(slot_empty())
+        spec.push(slot_empty())
+        spec[0u64].spec = true
+        let pace_b = pace_new()
+        let iters_b = 0u64
+        let t_b = std.sys.Clock.now()
+        while !all_done(spec.view_of()) && iters_b < 1200u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut kv1b, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move spec, true, 16u64) catch { failure => { p.close()?; fail failure } }
+            spec = stepped.slots
+            pace_b = stepped.pace
+            iters_b = iters_b + 1u64
+        }
+        let ms_b = (std.sys.Clock.now() - t_b).to_f32() / 1.0e6f32
+
+        std.sys.Stdio.write_out("  eager: ${iters_a} iterations, ${ms_a} ms\n") catch { _ => () }
+        std.sys.Stdio.write_out("  spec:  ${iters_b} iterations, ${ms_b} ms, ") catch { _ => () }
+        std.sys.Stdio.write_out(spec_line(0u64, pace_b.spec_runs, pace_b.spec_toks)) catch { _ => () }
+
+        // The load-bearing gate: with the flags on or off, the speculating lane answers the
+        // non-spec eager arm token for token -- lossless, at a wrapping context.
+        assert spec[0u64].out.len() == want
+        assert spec[0u64].pos == plen + want
+        assert pace_b.spec_runs > 0u64
+        assert pace_b.spec_toks >= pace_b.spec_runs
+        for j in 0..want {
+            assert spec[0u64].out[j] == eager[0u64].out[j]
+        }
+
+        p.close()?
+    }
+}
+

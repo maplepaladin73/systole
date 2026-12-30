@@ -608,6 +608,10 @@ pub extern service Sys {
                                  part: i64, npos: i64, nbatch: i64, cap: i64,
                                  groups: i64, windowed: i64, snap_cells: i64,
                                  snap_scales: i64, fp4: i64) -> i32 = "bi_kv_attn_batch_h32"
+    /// vibe/h32-prec BLOOD_ATTN_H32_F32 (default off): runtime override of the H32 prefill
+    /// kernel selection the env var sets at the first launch -- 1 selects the split-f16 Q/P
+    /// kernel kv_attn_partial_h32_f32, 0 the shipped kv_attn_partial_h32.
+    priv fn bi_kv_set_h32_f32(v: i64) -> i32 = "bi_kv_set_h32_f32";
 
     /// Attention over one layer of four lanes in two launches: per lane its own cells, scales, query,
     /// partial buffer, span and group count, with `cap` and `windowed` shared because the four lanes

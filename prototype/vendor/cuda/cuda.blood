@@ -506,6 +506,10 @@ pub service Gpu {
     /// P1b 32-cell prefill attention: one call serves up to 64 contiguous query positions
     /// q/o [npos][32][128] f32, part [npos][32][groups][130] f32.
     fn kv_attn_batch_h32(cells: Buffer, scales: Buffer, q: Buffer, o: Buffer, part: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool, snap_cells: Buffer, snap_scales: Buffer, fp4: bool) fails { Error }
+    /// vibe/h32-prec BLOOD_ATTN_H32_F32 (default off): runtime override of the H32 prefill
+    /// kernel selection the env var sets at the first `kv_attn_batch_h32` launch, so a gate
+    /// can run the flag-off and flag-on arms in one process.
+    fn kv_set_h32_f32(on: bool) fails { Error }
     /// 8.76: the multi-stage cp.async twin of `kv_attn_batch_m_wrap`: `depth` selects 2, 4 or
     /// 8 shared-memory tile stages (a stage 4,224 B; Q 65,536 B fixed), the shipped single-stage
     /// kernel being depth 1.  Same partials, same fold, bit-identical arithmetic.
@@ -3333,6 +3337,15 @@ fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffe
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// vibe/h32-prec BLOOD_ATTN_H32_F32 (default off): `on` selects kv_attn_partial_h32_f32
+    /// (split-f16 Q/P fragments, f32 accumulators) for the next `kv_attn_batch_h32` calls,
+    /// off the shipped kv_attn_partial_h32.  The env var sets the initial value.
+    fn kv_set_h32_f32(on: bool) fails { Error } {
+        let v = if on { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_set_h32_f32(v)
         fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
 

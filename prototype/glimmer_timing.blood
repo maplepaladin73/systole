@@ -169,6 +169,15 @@ pub fn attn_f32_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_ATTN_F32"))
 }
 
+/// vibe/h32-prec BLOOD_ATTN_H32_F32=on: the shim's bi_kv_attn_batch_h32 selects
+/// kv_attn_partial_h32_f32 (split-f16 Q/P fragments over the f32 mma accumulators, the
+/// BI_KV_M_SRC scheme) instead of the shipped single-f16 kv_attn_partial_h32.  Default off,
+/// and with it off the H32 launch and output are byte-identical to main.  This helper mirrors
+/// the shim's getenv test for gates and prints; the shim reads the variable itself.
+pub fn attn_h32_f32_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_ATTN_H32_F32"))
+}
+
 /// BLOOD_SKIP_IDLE_STEP=on: skip the interleaved four-lane step when no lane is decoding after the
 /// chunk ran, the iteration spent a chunk, and no short prompt tail is pending (default off).
 pub fn skip_idle_step_on() -> bool needs { std.sys.Env } {
