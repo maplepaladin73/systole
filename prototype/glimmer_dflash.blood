@@ -35,11 +35,14 @@
 ///     `fc` blocks and summed. The study's five in-forward taps at layers [1,13,25,37,49] — hooks in
 ///     `forward_looped_res4`/`forward_prefill`/`forward_prefill64` after those layers — remain
 ///     step 3, together with the GPU oracle arm (tap product vs a numpy golden).
-///   * The draft-layer attention, the two-tap convs and the selector walk run on the host (BLAS
-///     for the small projections, pure Blood for the rest); only the NVFP4 weight GEMMs and the
-///     head run on the card via `gemm_nvfp4_p64`. The drafter's 8-KV-head non-causal block attention
-///     needs its own kernel (the shipped H32 batch kernel is the model's 2-KV-head causal one) —
-///     that kernel is step 3; the host ring here is the same `window + block` cell semantics.
+///   * The draft-layer attention, the two-tap convs and the selector walk run on the host in
+///     PURE Blood (no blas service): needs propagate to every caller in Blood, so anything the
+///     lanes schedule can reach must stay blas-free for batch_step_duty* to keep origin/main's
+///     exact needs set — the s62 flag-off regression was exactly that ripple. Only the NVFP4
+///     weight GEMMs and the head run on the card via `gemm_nvfp4_p64`. The drafter's 8-KV-head
+///     non-causal block attention needs its own kernel (the shipped H32 batch kernel is the
+///     model's 2-KV-head causal one) — that kernel is step 3; the host ring here is the same
+///     `window + block` cell semantics.
 ///   * `dflash.fc.*` are stored `nvfp4_columns` (the release matrix's five column blocks); they
 ///     are read with the same (k, rows) convention as every other NVFP4 tensor. The step-3 oracle
 ///     arm double-checks the orientation against a reference.
@@ -563,6 +566,20 @@ pub fn dflash_host_load(p: pack.Pack, g: pack.Section) -> DflashW
             w.scale.push(0.0f32)
         }
     }
+    // s62 fix: the conv arrays are sized ONCE, whole -- 2*BLOCKS kernel projections of
+    // [DFLASH_CONV_OUT][EMBED] and 2*BLOCKS base kernels of [2*taps][EMBED]. The previous pass
+    // pushed the zeros per (block, side) while writing at the whole-array offset, so the second
+    // side's first write landed at (BLOCKS + 0)*C over a Vec of only 2*C entries -- the
+    // bounds_check trap the s62 serve window hit on the first spec:true request
+    // (glimmer_dflash.blood:597, index 55377920 out of len 22151168).
+    assert w.conv_w.len() == 0u64
+    assert w.conv_base.len() == 0u64
+    for _ in 0..2u64 * DFLASH_BLOCKS * DFLASH_CONV_OUT * EMBED {
+        w.conv_w.push(0.0f32)
+    }
+    for _ in 0..2u64 * DFLASH_BLOCKS * 2u64 * DFLASH_CONV_TAPS * EMBED {
+        w.conv_base.push(0.0f32)
+    }
     for b in 0..DFLASH_BLOCKS {
         let g0 = dflash_group(df_blk(b, DF_ATTN_NORM))
         let an = load_bf16(p, g, g0.offset, EMBED)?
@@ -587,12 +604,12 @@ pub fn dflash_host_load(p: pack.Pack, g: pack.Section) -> DflashW
             let base = df_blk(b, if which == 0u64 { DF_ATTN_CONV_B } else { DF_FFN_CONV_B })
             let gb = dflash_group(base)
             let cb = load_bf16(p, g, gb.offset, 2u64 * DFLASH_CONV_TAPS * EMBED)?
-            let ci = (which * DFLASH_BLOCKS + b) * DFLASH_CONV_OUT * EMBED
-            let bi = (which * DFLASH_BLOCKS + b) * 2u64 * DFLASH_CONV_TAPS * EMBED
-            for i in 0..DFLASH_CONV_OUT * EMBED {
-                w.conv_w.push(0.0f32)
-                w.conv_base.push(0.0f32)
-            }
+            let ci = conv_w_off(which, b)
+            let bi = conv_b_off(which, b)
+            assert ci + DFLASH_CONV_OUT * EMBED <= w.conv_w.len()
+            assert bi + 2u64 * DFLASH_CONV_TAPS * EMBED <= w.conv_base.len()
+            assert cw.len() == DFLASH_CONV_OUT * EMBED
+            assert cb.len() == 2u64 * DFLASH_CONV_TAPS * EMBED
             for i in 0..DFLASH_CONV_OUT * EMBED {
                 w.conv_w[ci + i] = cw[i]
             }
@@ -695,21 +712,26 @@ priv fn rms(x: [f32], w: [f32], eps: f32) -> Vec<f32> {
 /// The conv projection `delta = W_conv @ x` for `rows` rows: W is `[DFLASH_CONV_OUT][EMBED]`
 /// row-major, x is `[rows][EMBED]`; returns `deltaT` as `[DFLASH_CONV_OUT][rows]` row-major
 /// (the BLAS-friendly orientation), so `delta[t][o] = deltaT[o * rows + t]`.
-priv fn conv_delta(w: [f32], x: [f32], rows: u64) -> Vec<f32>
-    needs { blas.Blas } fails { blas.Error } {
-    // XT[i][t] = x[t][i]
-    let xt: Vec<f32> = Vec.with_capacity(EMBED * rows)
-    for i in 0..EMBED {
-        for t in 0..rows {
-            xt.push(x[t * EMBED + i])
-        }
-    }
+priv fn conv_delta(w: [f32], x: [f32], rows: u64) -> Vec<f32> {
+    // c[m][t] = sum_i w[m*EMBED + i] * x[t*EMBED + i]  (the sgemm this replaced computed exactly
+    // this, with x transposed into XT first; summing over i directly is the same product).
+    assert w.len() >= DFLASH_CONV_OUT * EMBED
+    assert x.len() >= rows * EMBED
     let c: Vec<f32> = Vec.with_capacity(DFLASH_CONV_OUT * rows)
     for _ in 0..DFLASH_CONV_OUT * rows {
         c.push(0.0f32)
     }
-    blas.Blas.sgemm(.NoTrans, .NoTrans, DFLASH_CONV_OUT, rows, EMBED, 1.0f32, w, EMBED,
-        xt.view_of(), rows, 0.0f32, mut c.view_of_mut(), rows)?
+    for m in 0..DFLASH_CONV_OUT {
+        let wb = m * EMBED
+        for t in 0..rows {
+            let xb = t * EMBED
+            let acc = 0.0f32
+            for i in 0..EMBED {
+                acc = acc + w[wb + i] * x[xb + i]
+            }
+            c[m * rows + t] = acc
+        }
+    }
     c
 }
 
@@ -752,7 +774,11 @@ priv fn dflash_attend(
     cells: u64,
     pos0: u64,
 ) -> Vec<f32>
-    needs { blas.Blas, libm.Math } fails { blas.Error } {
+    needs { libm.Math } {
+    assert q.len() >= rows * DFLASH_Q_DIM
+    assert rk.len() >= cells * DFLASH_KV_DIM
+    assert rv.len() >= cells * DFLASH_KV_DIM
+    assert rpos.len() >= cells
     let scale = 1.0f32 / (HEAD_DIM.to_f32()).sqrt()
     let out: Vec<f32> = Vec.with_capacity(rows * DFLASH_Q_DIM)
     for _ in 0..rows * DFLASH_Q_DIM {
@@ -764,11 +790,17 @@ priv fn dflash_attend(
         for _ in 0..rows * cells {
             scores.push(0.0f32)
         }
-        // scores [rows][cells] = scale * Q_h @ K_h^T ; the head's data starts the slice, lda/ldb stride it
-        blas.Blas.sgemm(.NoTrans, .Trans, rows, cells, HEAD_DIM, scale,
-            q[h * HEAD_DIM..q.len()], DFLASH_Q_DIM,
-            rk[h * HEAD_DIM..rk.len()], DFLASH_KV_DIM,
-            0.0f32, mut scores.view_of_mut(), cells)?
+        // scores [rows][cells] = scale * Q_h @ K_h^T (pure; the head's slices stride the buffers)
+        for r in 0..rows {
+            for c in 0..cells {
+                let acc = 0.0f32
+                for i in 0..HEAD_DIM {
+                    acc = acc + q[r * DFLASH_Q_DIM + h * HEAD_DIM + i]
+                        * rk[c * DFLASH_KV_DIM + h * HEAD_DIM + i]
+                }
+                scores[r * cells + c] = scale * acc
+            }
+        }
         for r in 0..rows {
             let row_pos = pos0 + r
             let hi = -1.0e30f32
@@ -791,14 +823,19 @@ priv fn dflash_attend(
                 scores[r * cells + c] = scores[r * cells + c] / total
             }
         }
-        // oh [rows][HEAD_DIM] = probs @ V_h ; then written into the head's slice of out
+        // oh [rows][HEAD_DIM] = probs @ V_h (pure); then written into the head's slice of out
         for _ in 0..rows * HEAD_DIM {
             oh.push(0.0f32)
         }
-        blas.Blas.sgemm(.NoTrans, .NoTrans, rows, HEAD_DIM, cells, 1.0f32,
-            scores.view_of(), cells,
-            rv[h * HEAD_DIM..rv.len()], DFLASH_KV_DIM,
-            0.0f32, mut oh.view_of_mut(), HEAD_DIM)?
+        for r in 0..rows {
+            for i in 0..HEAD_DIM {
+                let acc = 0.0f32
+                for c in 0..cells {
+                    acc = acc + scores[r * cells + c] * rv[c * DFLASH_KV_DIM + h * HEAD_DIM + i]
+                }
+                oh[r * HEAD_DIM + i] = acc
+            }
+        }
         for r in 0..rows {
             for i in 0..HEAD_DIM {
                 out[r * DFLASH_Q_DIM + h * HEAD_DIM + i] = oh[r * HEAD_DIM + i]
@@ -842,32 +879,51 @@ priv fn topk(v: [f32], k: u64) -> (Vec<u32>, Vec<f32>) {
 
 /// The selector's hidden projection: `s = hidden @ h` for `rows` rows of `h`
 /// (`[rows][EMBED]`), with `hidden` as `[SEL_RANK][EMBED]` row-major — s is `[rows][SEL_RANK]`.
-priv fn sel_project(h: [f32], rows: u64, hidden: [f32]) -> Vec<f32>
-    needs { blas.Blas } fails { blas.Error } {
+priv fn sel_project(h: [f32], rows: u64, hidden: [f32]) -> Vec<f32> {
+    assert h.len() >= rows * EMBED
+    assert hidden.len() >= DFLASH_SEL_RANK * EMBED
     let s: Vec<f32> = Vec.with_capacity(rows * DFLASH_SEL_RANK)
     for _ in 0..rows * DFLASH_SEL_RANK {
         s.push(0.0f32)
     }
-    blas.Blas.sgemm(.NoTrans, .Trans, rows, DFLASH_SEL_RANK, EMBED, 1.0f32,
-        h, EMBED, hidden, EMBED, 0.0f32, mut s.view_of_mut(), DFLASH_SEL_RANK)?
+    for r in 0..rows {
+        for i in 0..DFLASH_SEL_RANK {
+            let acc = 0.0f32
+            for k in 0..EMBED {
+                acc = acc + h[r * EMBED + k] * hidden[i * EMBED + k]
+            }
+            s[r * DFLASH_SEL_RANK + i] = acc
+        }
+    }
     s
 }
 
 /// The selector's edge score vector for one row: `score[c] = sum_i succ[c][i] * v[i]` with
 /// `v[i] = pred[pred_tok][i] * s[i]` (the rank-256 bilinear term), over the whole vocab in one
 /// sgemv. `succ`/`pred` are `[VOCAB][SEL_RANK]` row-major.
-priv fn sel_edge(pred_tok: u64, srow: [f32], pred: [f32], succ: [f32]) -> Vec<f32>
-    needs { blas.Blas } fails { blas.Error } {
+priv fn sel_edge(pred_tok: u64, srow: [f32], pred: [f32], succ: [f32]) -> Vec<f32> {
+    assert pred_tok < VOCAB
+    assert srow.len() >= DFLASH_SEL_RANK
+    assert pred.len() >= VOCAB * DFLASH_SEL_RANK
+    assert succ.len() >= VOCAB * DFLASH_SEL_RANK
     let v: Vec<f32> = Vec.with_capacity(DFLASH_SEL_RANK)
     for i in 0..DFLASH_SEL_RANK {
         v.push(pred[pred_tok * DFLASH_SEL_RANK + i] * srow[i])
     }
-    let score: Vec<f32> = Vec.with_capacity(VOCAB)
-    for _ in 0..VOCAB {
-        score.push(0.0f32)
+    // One score per vocab entry; the head's rows are VOCAB_ROWS wide (padded past VOCAB), so the
+    // pads get -inf and can never be walked (s62 fix: the old VOCAB-long score trapped
+    // bounds_check if the row's top-16 held a pad id).
+    let score: Vec<f32> = Vec.with_capacity(VOCAB_ROWS)
+    for c in 0..VOCAB {
+        let acc = 0.0f32
+        for i in 0..DFLASH_SEL_RANK {
+            acc = acc + succ[c * DFLASH_SEL_RANK + i] * v[i]
+        }
+        score.push(acc)
     }
-    blas.Blas.sgemv(.NoTrans, VOCAB, DFLASH_SEL_RANK, 1.0f32, succ, DFLASH_SEL_RANK,
-        v.view_of(), 1u64, 0.0f32, mut score.view_of_mut(), 1u64)?
+    for _ in VOCAB..VOCAB_ROWS {
+        score.push(-1.0e30f32)
+    }
     score
 }
 
@@ -898,8 +954,8 @@ pub fn dflash_propose(
     first: u32,
     max_k: u64,
 ) -> Vec<u32>
-    needs { std.sys.Fs, cuda.Gpu, libm.Math, blas.Blas }
-    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, blas.Error, LoadError } {
+    needs { std.sys.Fs, cuda.Gpu, libm.Math }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, LoadError } {
     if !w.live {
         fail LoadError.NoTokens
     }
@@ -909,6 +965,25 @@ pub fn dflash_propose(
     }
     let rows = DFLASH_BLOCK
     let cells = ring.cells
+    // s62 bounds asserts: the host weight layout and the ring layout must be exactly what the
+    // indices below assume, or a malformed pack/ring would read or write out of range.
+    assert w.scale.len() == DFLASH_GROUPS
+    assert w.attn_norm.len() == DFLASH_BLOCKS * EMBED
+    assert w.post_norm.len() == DFLASH_BLOCKS * EMBED
+    assert w.q_norm.len() == DFLASH_BLOCKS * HEAD_DIM
+    assert w.k_norm.len() == DFLASH_BLOCKS * HEAD_DIM
+    assert w.conv_w.len() == 2u64 * DFLASH_BLOCKS * DFLASH_CONV_OUT * EMBED
+    assert w.conv_base.len() == 2u64 * DFLASH_BLOCKS * 2u64 * DFLASH_CONV_TAPS * EMBED
+    assert w.hidden_norm.len() == EMBED
+    assert w.final_norm.len() == EMBED
+    assert w.sel_hidden.len() == DFLASH_SEL_RANK * EMBED
+    assert w.sel_pred.len() == VOCAB * DFLASH_SEL_RANK
+    assert w.sel_succ.len() == VOCAB * DFLASH_SEL_RANK
+    assert cells == DFLASH_RING_CELLS
+    assert ring.k.len() == DFLASH_BLOCKS * cells * DFLASH_KV_DIM
+    assert ring.v.len() == DFLASH_BLOCKS * cells * DFLASH_KV_DIM
+    assert ring.pos.len() == DFLASH_BLOCKS * cells
+    assert max_k >= 1u64
 
     // The block's tokens: the anchor, then BLOCK-1 mask tokens; embedded with the model's head
     // table (the drafter has no embedding of its own; plain rows, no embedding norm).
@@ -967,6 +1042,10 @@ pub fn dflash_propose(
         }
         let cell = pos0 % cells
         let base = (b * cells + cell) * DFLASH_KV_DIM
+        assert cell < cells
+        assert base + DFLASH_KV_DIM <= ring.k.len()
+        assert base + DFLASH_KV_DIM <= ring.v.len()
+        assert b * cells + cell < ring.pos.len()
         for i in 0..DFLASH_KV_DIM {
             ring.k[base + i] = kh[i]
             ring.v[base + i] = vh[i]
@@ -980,7 +1059,7 @@ pub fn dflash_propose(
         let n1 = rms(xh.view_of(), an, DFLASH_EPS)
         let cw = w.conv_w[conv_w_off(0u64, b)..conv_w_off(0u64, b) + DFLASH_CONV_OUT * EMBED]
         let cb = w.conv_base[conv_b_off(0u64, b)..conv_b_off(0u64, b) + 2u64 * DFLASH_CONV_TAPS * EMBED]
-        let da = conv_delta(cw, n1.view_of(), rows)?
+        let da = conv_delta(cw, n1.view_of(), rows)
         let xc = dflash_conv(n1.view_of(), rows, da.view_of(), cb, 0u64)
         cuda.Gpu.upload_at(r.normed, 0u64, xc.view_of())?
         let gq = dflash_group(df_blk(b, DF_ATTN_Q))
@@ -1022,6 +1101,10 @@ pub fn dflash_propose(
             }
             let cell = rp % cells
             let base = (b * cells + cell) * DFLASH_KV_DIM
+            assert cell < cells
+            assert base + DFLASH_KV_DIM <= ring.k.len()
+            assert base + DFLASH_KV_DIM <= ring.v.len()
+            assert b * cells + cell < ring.pos.len()
             for i in 0..DFLASH_KV_DIM {
                 ring.k[base + i] = kxh[rr * DFLASH_KV_DIM + i]
                 ring.v[base + i] = vxh[rr * DFLASH_KV_DIM + i]
@@ -1030,11 +1113,14 @@ pub fn dflash_propose(
         }
         // windowed non-causal attention over the ring (the block's own rows are committed above).
         let lo = b * cells * DFLASH_KV_DIM
+        assert lo + cells * DFLASH_KV_DIM <= ring.k.len()
+        assert lo + cells * DFLASH_KV_DIM <= ring.v.len()
+        assert (b + 1u64) * cells <= ring.pos.len()
         let attn = dflash_attend(qh.view_of(), rows,
             ring.k[lo..lo + cells * DFLASH_KV_DIM],
             ring.v[lo..lo + cells * DFLASH_KV_DIM],
             ring.pos[b * cells..(b + 1u64) * cells],
-            cells, pos0)?
+            cells, pos0)
         // attention conv finish (side 1), then the output projection
         let oc = dflash_conv(attn.view_of(), rows, da.view_of(), cb, 1u64)
         cuda.Gpu.upload_at(r.attn, 0u64, oc.view_of())?
@@ -1051,7 +1137,7 @@ pub fn dflash_propose(
         let n2 = rms(res.view_of(), pn, DFLASH_EPS)
         let mw = w.conv_w[conv_w_off(1u64, b)..conv_w_off(1u64, b) + DFLASH_CONV_OUT * EMBED]
         let mb = w.conv_base[conv_b_off(1u64, b)..conv_b_off(1u64, b) + 2u64 * DFLASH_CONV_TAPS * EMBED]
-        let dm = conv_delta(mw, n2.view_of(), rows)?
+        let dm = conv_delta(mw, n2.view_of(), rows)
         let x2 = dflash_conv(n2.view_of(), rows, dm.view_of(), mb, 0u64)
         cuda.Gpu.upload_at(r.resid, 0u64, x2.view_of())?
         let gg = dflash_group(df_blk(b, DF_FFN_GATE))
@@ -1093,29 +1179,46 @@ pub fn dflash_propose(
     // The selector walk: per row, the top-16 candidates by unary (head) logits; the chain picks
     // argmax over candidates of unary + edge, with the predecessor = the previous row's pick
     // (the anchor for row 0).
-    let s = sel_project(hf.view_of(), rows, w.sel_hidden.view_of())?
+    let s = sel_project(hf.view_of(), rows, w.sel_hidden.view_of())
     let draft: Vec<u32> = Vec.with_capacity(max_k)
     draft.push(first)
     let pred_tok = anchor.to_u64()
     let walk_rows = if max_k > 1u64 { max_k - 1u64 } else { 0u64 }
     let walk_rows = if walk_rows > rows { rows } else { walk_rows }
+    assert logits.len() == rows * VOCAB_ROWS
+    assert s.len() == rows * DFLASH_SEL_RANK
+    assert walk_rows <= rows
     for rr in 0..walk_rows {
         let row = logits[rr * VOCAB_ROWS..(rr + 1u64) * VOCAB_ROWS]
         let (ids, vals) = topk(row, DFLASH_SEL_TOPK)
         let srow = s[rr * DFLASH_SEL_RANK..(rr + 1u64) * DFLASH_SEL_RANK]
-        let score = sel_edge(pred_tok, srow, w.sel_pred.view_of(), w.sel_succ.view_of())?
+        let score = sel_edge(pred_tok, srow, w.sel_pred.view_of(), w.sel_succ.view_of())
         let best = 0u64
         let bestv = -1.0e30f32
+        let any = false
         for c in 0..ids.len() {
-            let sc = vals[c] + score[ids[c].to_u64()]
-            if sc > bestv {
+            let id = ids[c].to_u64()
+            if id >= VOCAB {
+                continue
+            }
+            let sc = vals[c] + score[id]
+            if !any || sc > bestv {
                 bestv = sc
                 best = c
             }
         }
-        let tok = ids[best]
+        let tok = if any {
+            ids[best]
+        } else {
+            // every top-16 candidate was a pad (cannot happen with a sane head, but never emit
+            // a pad id): take the row's own argmax, which acceptance judges like any draft
+            argmax(row).to_u32()
+        }
         pred_tok = tok.to_u64()
         draft.push(tok)
     }
+    assert draft.len() >= 1u64
+    assert draft.len() <= max_k
+    assert draft[0u64] == first
     draft
 }
