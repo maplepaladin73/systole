@@ -1,0 +1,411 @@
+/// s32 gate: BLOOD_PREFILL_GEMM_V3 (default off) -- the v3 wide-chunk W4A4 projection GEMMs
+/// (`gemm_nvfp4_a4_v3` "deep" and `gemm_nvfp4_a4_v3d` "dual" in the shim, behind
+/// `cuda.Gpu.gemm_nvfp4_a4_v3` / `gemm_nvfp4_a4_v3d`) against the stock `gemm_nvfp4_a4`
+/// the serving wide chunk runs today.
+///
+/// v3 is a different axis than v2 (which FAILED on GPU, s31_logs/20261230_021615: 350.1 ms
+/// vs stock 189.7 ms per w=2048 chunk, parity 0.0): the stock 128x64 tile, the swizzle and
+/// the epilogue are kept exactly, scales stay INSIDE the cp.async ring, and only the ring
+/// is deepened / re-granularised, with the stage of chunk c+PF issued at the TOP of chunk c:
+///   v3  "deep": chunk 128, ST=7 slots, PF=6, 96,768 B smem -> 1 block/SM, 6 groups in
+///        flight (82,944 B) vs stock's 3 (41,472 B). ptxas sm_120a: 124 regs, 0 spills.
+///   v3d "dual": chunk 64, ST=7, PF=6, 6,912 B a slot, 48,384 B smem -> 2 blocks/SM
+///        (16 warps, two barrier domains), 6 finer groups in flight per block.
+///        ptxas sm_120a: 102 regs, 0 spills (launch_bounds(256,2)).
+/// Both keep the stock kernel's per-element mma sequence (k64 in the same global order),
+/// so they should be bit-identical; the 0.05 bound is the reassociation allowance, not an
+/// expectation.
+///
+/// Arms:
+///   1. CPU: the flag parses into a mode (unset/off/bogus -> 0 = stock; on/1/true/yes/deep
+///      -> 1 = v3; dual -> 2 = v3d).
+///   2. GPU parity, small wide chunks (128/512/100 tokens, and a 48-row tail shape):
+///      v3 vs stock and v3d vs stock device-to-device, worst |d| <= 0.05 and argmax over
+///      each token's row agreeing on >= 7/8 of tokens; plus stock, v3 and v3d against the
+///      scalar `a4_ref` on the tail shape, same bound.
+///   3. GPU rate: the five layer shapes at 512 and 2048 tokens, cold (a flush tensor evicts
+///      L2 between reps, its minimum subtracted), printing per-shape gemm us, weight MB/s
+///      and TFLOPS for all three arms, then the per-chunk projection each arm implies
+///      (68 layer calls: 52 + the 16 core steps re-run) in ms and the achieved GB/s over
+///      the 18.51 GB a w=2048 chunk streams. Guard: at 2048 tokens each v3 arm's per-chunk
+///      total must not exceed 1.1x stock (v2 failed at 1.85x).
+///
+/// Command (GPU window only; `blood check` type-checks this file CPU-only):
+///   blood test zz_s32_prefill_gemm3.blood --release --show-output
+namespace glimmer
+
+priv const S32_TS: f32 = 0.00016421f32
+priv const S32_REPS: u64 = 4u64
+/// Layer calls one w=2048 chunk runs: 52 (pass 0 + coda) + 16 (the core re-run) = 68.
+priv const S32_LAYER_CALLS: f32 = 68.0f32
+/// Weight bytes those 68 calls stream: 68 x 272,203,776 B (glimmer_shapes' five projections).
+priv const S32_CHUNK_BYTES: u64 = 18_509_856_768u64
+priv const S32_FLUSH_ROWS: u64 = 16384u64
+priv const S32_FLUSH_COLS: u64 = 19968u64
+priv const S32_PAR_ROWS: u64 = 48u64
+priv const S32_PAR_COLS: u64 = 6656u64
+
+/// The five layer projection shapes (rows, cols), the order `layer_shape` produces them.
+priv fn s32_shape_rows(i: u64) -> u64 {
+    match i {
+        0u64 => 8704u64,    // attn q|gate|k|v
+        1u64 => 6656u64,    // attn output
+        2u64 => 19968u64,   // ffn gate
+        3u64 => 19968u64,   // ffn up
+        _ => 6656u64,       // ffn down
+    }
+}
+priv fn s32_shape_cols(i: u64) -> u64 {
+    match i {
+        0u64 => 6656u64,
+        1u64 => 4096u64,
+        2u64 => 6656u64,
+        3u64 => 6656u64,
+        _ => 19968u64,
+    }
+}
+priv fn s32_shape_name(i: u64) -> str {
+    match i {
+        0u64 => "attn q|gate|k|v",
+        1u64 => "attn output    ",
+        2u64 => "ffn gate       ",
+        3u64 => "ffn up         ",
+        _ => "ffn down       ",
+    }
+}
+
+/// Made-up NVFP4 planes (device code order), varied enough that a wrong index cannot hide.
+priv struct S32Planes {
+    codes: Vec<u8>
+    scales: Vec<u8>
+}
+priv fn s32_planes(rows: u64, cols: u64) -> S32Planes {
+    let codes: Vec<u8> = Vec.with_capacity(rows * cols / 2u64)
+    for i in 0..rows * cols / 2u64 {
+        codes.push(((i * 37u64 + (i / 8u64) * 11u64) % 256u64).to_u8())
+    }
+    let groups = cols / 16u64
+    let scales: Vec<u8> = Vec.with_capacity(rows * groups)
+    for r in 0..rows {
+        for g in 0..groups {
+            scales.push(((r * 13u64 + g * 29u64) % 256u64).to_u8())
+        }
+    }
+    S32Planes { codes: codes, scales: scales }
+}
+
+priv fn s32_product_bytes(rows: u64, cols: u64) -> u64 {
+    rows * (cols / 2u64) + rows * (cols / 16u64)
+}
+
+/// Fill a device buffer with a repeating 4096-float pattern (host upload, one chunk a time).
+priv fn s32_fill(dev: cuda.Buffer, chunk: [f32]) needs { cuda.Gpu } fails { cuda.Error } {
+    let total = dev.bytes / 4u64
+    let at: u64 = 0u64
+    while at < total {
+        cuda.Gpu.upload_at(dev, at, chunk)?
+        at = at + chunk.len()
+    }
+}
+
+priv fn s32_stock(wcodes: cuda.Buffer, wscales: cuda.Buffer, acodes: cuda.Buffer,
+                  ascales: cuda.Buffer, gs: cuda.Buffer, y: cuda.Buffer,
+                  rows: u64, cols: u64, tokens: u64) needs { cuda.Gpu } fails { cuda.Error } {
+    cuda.Gpu.gemm_nvfp4_a4(wcodes, wscales, acodes, ascales, gs, y, rows, cols, S32_TS, tokens)?
+}
+priv fn s32_v3(wcodes: cuda.Buffer, wscales: cuda.Buffer, acodes: cuda.Buffer,
+               ascales: cuda.Buffer, gs: cuda.Buffer, y: cuda.Buffer,
+               rows: u64, cols: u64, tokens: u64) needs { cuda.Gpu } fails { cuda.Error } {
+    cuda.Gpu.gemm_nvfp4_a4_v3(wcodes, wscales, acodes, ascales, gs, y, rows, cols, S32_TS, tokens)?
+}
+priv fn s32_v3d(wcodes: cuda.Buffer, wscales: cuda.Buffer, acodes: cuda.Buffer,
+                ascales: cuda.Buffer, gs: cuda.Buffer, y: cuda.Buffer,
+                rows: u64, cols: u64, tokens: u64) needs { cuda.Gpu } fails { cuda.Error } {
+    cuda.Gpu.gemm_nvfp4_a4_v3d(wcodes, wscales, acodes, ascales, gs, y, rows, cols, S32_TS, tokens)?
+}
+priv fn s32_ref(wcodes: cuda.Buffer, wscales: cuda.Buffer, acodes: cuda.Buffer,
+                ascales: cuda.Buffer, gs: cuda.Buffer, y: cuda.Buffer,
+                rows: u64, cols: u64, tokens: u64) needs { cuda.Gpu } fails { cuda.Error } {
+    cuda.Gpu.a4_ref(wcodes, wscales, acodes, ascales, gs, y, rows, cols, S32_TS, tokens)?
+}
+priv fn s32_quant(x: cuda.Buffer, codes: cuda.Buffer, scales: cuda.Buffer, gs: cuda.Buffer,
+                  cols: u64, tokens: u64) needs { cuda.Gpu } fails { cuda.Error } {
+    cuda.Gpu.a4_quantize(x, codes, scales, gs, cols, tokens)?
+}
+
+/// Worst |a - b| over the n floats at the two offsets.
+priv fn s32_worst(a: [f32], aoff: u64, b: [f32], boff: u64, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (a[aoff + i] - b[boff + i]).abs()
+        if d > most { most = d }
+    }
+    most
+}
+
+/// Argmax of a row window; ties keep the lower index (all arms use the same rule).
+priv fn s32_top(a: [f32], off: u64, n: u64) -> u64 {
+    let best: u64 = 0u64
+    let bestv: f32 = a[off]
+    for i in 1..n {
+        if a[off + i] > bestv { bestv = a[off + i]; best = i }
+    }
+    best
+}
+
+test "s32 env helper parses BLOOD_PREFILL_GEMM_V3's values into a mode; unset means stock" {
+    provide { std.sys.Host } {
+        assert gemm_v3_mode_of(Option.None) == 0i32
+        assert gemm_v3_mode_of(Option.Some("off")) == 0i32
+        assert gemm_v3_mode_of(Option.Some("0")) == 0i32
+        assert gemm_v3_mode_of(Option.Some("")) == 0i32
+        assert gemm_v3_mode_of(Option.Some("bogus")) == 0i32
+        assert gemm_v3_mode_of(Option.Some("on")) == 1i32
+        assert gemm_v3_mode_of(Option.Some("1")) == 1i32
+        assert gemm_v3_mode_of(Option.Some("true")) == 1i32
+        assert gemm_v3_mode_of(Option.Some("yes")) == 1i32
+        assert gemm_v3_mode_of(Option.Some("deep")) == 1i32
+        assert gemm_v3_mode_of(Option.Some("dual")) == 2i32
+        assert prefill_gemm_v3_mode() == gemm_v3_mode_of(std.sys.Env.var("BLOOD_PREFILL_GEMM_V3"))
+        let gv = prefill_gemm_v3_mode()
+        std.sys.Stdio.write_out("  s32 env: BLOOD_PREFILL_GEMM_V3 mode=${gv} (0=stock, 1=v3 deep, 2=v3d dual)\n") catch { _ => () }
+    }
+}
+
+test "s32 GPU: v3/v3d wide-chunk W4A4 GEMMs parity vs stock and reference, and per-chunk gemm ms / GB/s all arms" {
+    provide { cuda.Sys, cuda.Live, std.sys.Host } {
+        let chunk = s32_chunk_pattern()
+        // the five layer shapes' weight planes
+        let wc: Vec<cuda.Buffer> = Vec.with_capacity(5u64)
+        let ws: Vec<cuda.Buffer> = Vec.with_capacity(5u64)
+        for i in 0..5u64 {
+            let rows = s32_shape_rows(i)
+            let cols = s32_shape_cols(i)
+            let pl = s32_planes(rows, cols)
+            let dc = cuda.Gpu.alloc(pl.codes.len())?
+            let ds = cuda.Gpu.alloc(pl.scales.len())?
+            cuda.Gpu.upload_bytes(dc, pl.codes.view_of())?
+            cuda.Gpu.upload_bytes(ds, pl.scales.view_of())?
+            wc.push(dc)
+            ws.push(ds)
+        }
+        // the flush tensor (evicts L2 between timed reps) and the widest activation/output set
+        let fpl = s32_planes(S32_FLUSH_ROWS, S32_FLUSH_COLS)
+        let fcodes = cuda.Gpu.alloc(fpl.codes.len())?
+        let fscales = cuda.Gpu.alloc(fpl.scales.len())?
+        cuda.Gpu.upload_bytes(fcodes, fpl.codes.view_of())?
+        cuda.Gpu.upload_bytes(fscales, fpl.scales.view_of())?
+        let x = cuda.Gpu.alloc(2048u64 * S32_FLUSH_COLS * 4u64)?
+        let acodes = cuda.Gpu.alloc(2048u64 * (S32_FLUSH_COLS / 2u64))?
+        let ascales = cuda.Gpu.alloc(2048u64 * (S32_FLUSH_COLS / 16u64))?
+        let gs = cuda.Gpu.alloc(2048u64 * 4u64)?
+        let y0 = cuda.Gpu.alloc(2048u64 * 19968u64 * 4u64)?
+        let y1 = cuda.Gpu.alloc(2048u64 * 19968u64 * 4u64)?
+        let y2 = cuda.Gpu.alloc(2048u64 * 19968u64 * 4u64)?
+        s32_fill(x, chunk.view_of())?
+        // the small parity shape (48 rows: narrower than one 128-row tile)
+        let ppl = s32_planes(S32_PAR_ROWS, S32_PAR_COLS)
+        let pcodes = cuda.Gpu.alloc(ppl.codes.len())?
+        let pscales = cuda.Gpu.alloc(ppl.scales.len())?
+        cuda.Gpu.upload_bytes(pcodes, ppl.codes.view_of())?
+        cuda.Gpu.upload_bytes(pscales, ppl.scales.view_of())?
+        let px = cuda.Gpu.alloc(512u64 * S32_PAR_COLS * 4u64)?
+        let pacodes = cuda.Gpu.alloc(512u64 * (S32_PAR_COLS / 2u64))?
+        let pascales = cuda.Gpu.alloc(512u64 * (S32_PAR_COLS / 16u64))?
+        let pgs = cuda.Gpu.alloc(512u64 * 4u64)?
+        let py0 = cuda.Gpu.alloc(512u64 * S32_PAR_ROWS * 4u64)?
+        let py1 = cuda.Gpu.alloc(512u64 * S32_PAR_ROWS * 4u64)?
+        let py2 = cuda.Gpu.alloc(512u64 * S32_PAR_ROWS * 4u64)?
+        let pyref = cuda.Gpu.alloc(512u64 * S32_PAR_ROWS * 4u64)?
+        s32_fill(px, chunk.view_of())?
+        cuda.Gpu.sync()?
+
+        // ---- parity: v3 and v3d vs stock on all five shapes at 128 and 512 tokens --------
+        let ptoks: [u64; 2] = [128u64, 512u64]
+        for ki in 0..2u64 {
+            let tk = ptoks[ki]
+            for i in 0..5u64 {
+                let rows = s32_shape_rows(i)
+                let cols = s32_shape_cols(i)
+                s32_quant(x, acodes, ascales, gs, cols, tk)?
+                s32_stock(wc[i], ws[i], acodes, ascales, gs, y0, rows, cols, tk)?
+                s32_v3(wc[i], ws[i], acodes, ascales, gs, y1, rows, cols, tk)?
+                s32_v3d(wc[i], ws[i], acodes, ascales, gs, y2, rows, cols, tk)?
+                cuda.Gpu.sync()?
+                let a = blood_inference.zeros(tk * rows)
+                let b = blood_inference.zeros(tk * rows)
+                let c = blood_inference.zeros(tk * rows)
+                cuda.Gpu.download_at(mut a.view_of_mut(), 0u64, y0, 0u64, tk * rows)?
+                cuda.Gpu.download_at(mut b.view_of_mut(), 0u64, y1, 0u64, tk * rows)?
+                cuda.Gpu.download_at(mut c.view_of_mut(), 0u64, y2, 0u64, tk * rows)?
+                let w31 = s32_worst(a.view_of(), 0u64, b.view_of(), 0u64, tk * rows)
+                let w32 = s32_worst(a.view_of(), 0u64, c.view_of(), 0u64, tk * rows)
+                // argmax agreement, each token's row read as logits
+                let agree1: u64 = 0u64
+                let agree2: u64 = 0u64
+                for t in 0..tk {
+                    let ta = s32_top(a.view_of(), t * rows, rows)
+                    if s32_top(b.view_of(), t * rows, rows) == ta { agree1 = agree1 + 1u64 }
+                    if s32_top(c.view_of(), t * rows, rows) == ta { agree2 = agree2 + 1u64 }
+                }
+                std.sys.Stdio.write_out("  parity ${s32_shape_name(i)} ${rows}x${cols} @ ${tk}: v3-vs-stock worst ${w31} argmax ${agree1}/${tk}, v3d-vs-stock worst ${w32} argmax ${agree2}/${tk}\n")?
+                assert w31 <= 0.05f32
+                assert w32 <= 0.05f32
+                assert agree1 * 8u64 >= tk * 7u64
+                assert agree2 * 8u64 >= tk * 7u64
+            }
+        }
+        // ---- parity on the 48-row tail shape, incl. a 100-token (non-tile-multiple) arm ----
+        let ttoks: [u64; 3] = [128u64, 100u64, 512u64]
+        for ki in 0..3u64 {
+            let tk = ttoks[ki]
+            s32_quant(px, pacodes, pascales, pgs, S32_PAR_COLS, tk)?
+            s32_stock(pcodes, pscales, pacodes, pascales, pgs, py0, S32_PAR_ROWS, S32_PAR_COLS, tk)?
+            s32_v3(pcodes, pscales, pacodes, pascales, pgs, py1, S32_PAR_ROWS, S32_PAR_COLS, tk)?
+            s32_v3d(pcodes, pscales, pacodes, pascales, pgs, py2, S32_PAR_ROWS, S32_PAR_COLS, tk)?
+            s32_ref(pcodes, pscales, pacodes, pascales, pgs, pyref, S32_PAR_ROWS, S32_PAR_COLS, tk)?
+            cuda.Gpu.sync()?
+            let n = tk * S32_PAR_ROWS
+            let a = blood_inference.zeros(n)
+            let b = blood_inference.zeros(n)
+            let c = blood_inference.zeros(n)
+            let r = blood_inference.zeros(n)
+            cuda.Gpu.download_at(mut a.view_of_mut(), 0u64, py0, 0u64, n)?
+            cuda.Gpu.download_at(mut b.view_of_mut(), 0u64, py1, 0u64, n)?
+            cuda.Gpu.download_at(mut c.view_of_mut(), 0u64, py2, 0u64, n)?
+            cuda.Gpu.download_at(mut r.view_of_mut(), 0u64, pyref, 0u64, n)?
+            let w_ss = s32_worst(a.view_of(), 0u64, b.view_of(), 0u64, n)
+            let w_sd = s32_worst(a.view_of(), 0u64, c.view_of(), 0u64, n)
+            let w_sr = s32_worst(a.view_of(), 0u64, r.view_of(), 0u64, n)
+            let w_vr = s32_worst(b.view_of(), 0u64, r.view_of(), 0u64, n)
+            let w_dr = s32_worst(c.view_of(), 0u64, r.view_of(), 0u64, n)
+            let agree: u64 = 0u64
+            let agreed: u64 = 0u64
+            for t in 0..tk {
+                let ta = s32_top(a.view_of(), t * S32_PAR_ROWS, S32_PAR_ROWS)
+                if s32_top(b.view_of(), t * S32_PAR_ROWS, S32_PAR_ROWS) == ta { agree = agree + 1u64 }
+                if s32_top(c.view_of(), t * S32_PAR_ROWS, S32_PAR_ROWS) == ta { agreed = agreed + 1u64 }
+            }
+            std.sys.Stdio.write_out("  parity tail ${S32_PAR_ROWS}x${S32_PAR_COLS} @ ${tk}: v3-stock ${w_ss}, v3d-stock ${w_sd}, stock-ref ${w_sr}, v3-ref ${w_vr}, v3d-ref ${w_dr}, argmax ${agree}/${tk} ${agreed}/${tk}\n")?
+            assert w_ss <= 0.05f32
+            assert w_sd <= 0.05f32
+            assert w_sr <= 0.05f32
+            assert w_vr <= 0.05f32
+            assert w_dr <= 0.05f32
+            assert agree * 8u64 >= tk * 7u64
+            assert agreed * 8u64 >= tk * 7u64
+        }
+
+        // ---- rate: five shapes at 512 and 2048 tokens, cold, all three arms ----------------
+        // flush minimum: the first launches JIT, so take the MINIMUM per-rep flush time
+        s32_stock(fcodes, fscales, acodes, ascales, gs, y0, S32_FLUSH_ROWS, S32_FLUSH_COLS, 64u64)?
+        cuda.Gpu.sync()?
+        let fmin: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+        for _ in 0..S32_REPS {
+            cuda.Gpu.sync()?
+            let t = std.sys.Clock.now()
+            s32_stock(fcodes, fscales, acodes, ascales, gs, y0, S32_FLUSH_ROWS, S32_FLUSH_COLS, 64u64)?
+            cuda.Gpu.sync()?
+            let dt = std.sys.Clock.now() - t
+            if dt < fmin { fmin = dt }
+        }
+        let f_us = fmin.to_f32() / 1000.0f32
+        std.sys.Stdio.write_out("  flush alone: ${f_us} us\n")?
+
+        let rtoks: [u64; 2] = [512u64, 2048u64]
+        for ki in 0..2u64 {
+            let tk = rtoks[ki]
+            let sum_s: f32 = 0.0f32
+            let sum_3: f32 = 0.0f32
+            let sum_d: f32 = 0.0f32
+            for i in 0..5u64 {
+                let rows = s32_shape_rows(i)
+                let cols = s32_shape_cols(i)
+                s32_quant(x, acodes, ascales, gs, cols, tk)?
+                // warm all three arms
+                s32_stock(wc[i], ws[i], acodes, ascales, gs, y0, rows, cols, tk)?
+                s32_v3(wc[i], ws[i], acodes, ascales, gs, y1, rows, cols, tk)?
+                s32_v3d(wc[i], ws[i], acodes, ascales, gs, y2, rows, cols, tk)?
+                cuda.Gpu.sync()?
+                let t0 = std.sys.Clock.now()
+                for _ in 0..S32_REPS {
+                    s32_stock(wc[i], ws[i], acodes, ascales, gs, y0, rows, cols, tk)?
+                    s32_stock(fcodes, fscales, acodes, ascales, gs, y0, S32_FLUSH_ROWS, S32_FLUSH_COLS, 64u64)?
+                }
+                cuda.Gpu.sync()?
+                let us_s = ((std.sys.Clock.now() - t0).to_f32() / S32_REPS.to_f32() - fmin.to_f32()) / 1000.0f32
+                let t1 = std.sys.Clock.now()
+                for _ in 0..S32_REPS {
+                    s32_v3(wc[i], ws[i], acodes, ascales, gs, y1, rows, cols, tk)?
+                    s32_stock(fcodes, fscales, acodes, ascales, gs, y0, S32_FLUSH_ROWS, S32_FLUSH_COLS, 64u64)?
+                }
+                cuda.Gpu.sync()?
+                let us_3 = ((std.sys.Clock.now() - t1).to_f32() / S32_REPS.to_f32() - fmin.to_f32()) / 1000.0f32
+                let t2 = std.sys.Clock.now()
+                for _ in 0..S32_REPS {
+                    s32_v3d(wc[i], ws[i], acodes, ascales, gs, y2, rows, cols, tk)?
+                    s32_stock(fcodes, fscales, acodes, ascales, gs, y0, S32_FLUSH_ROWS, S32_FLUSH_COLS, 64u64)?
+                }
+                cuda.Gpu.sync()?
+                let us_d = ((std.sys.Clock.now() - t2).to_f32() / S32_REPS.to_f32() - fmin.to_f32()) / 1000.0f32
+                sum_s = sum_s + us_s
+                sum_3 = sum_3 + us_3
+                sum_d = sum_d + us_d
+                let bytes = s32_product_bytes(rows, cols)
+                let mbs = bytes.to_f32() / us_s
+                let mb3 = bytes.to_f32() / us_3
+                let mbd = bytes.to_f32() / us_d
+                let flops = 2.0f32 * rows.to_f32() * cols.to_f32() * tk.to_f32()
+                let tfs = flops / (us_s * 1000000.0f32)
+                let tf3 = flops / (us_3 * 1000000.0f32)
+                let tfd = flops / (us_d * 1000000.0f32)
+                std.sys.Stdio.write_out("  ${s32_shape_name(i)} ${rows}x${cols} @ ${tk}: stock ${us_s} us (${mbs} MB/s, ${tfs} TFLOPS) | v3 ${us_3} us (${mb3} MB/s, ${tf3} TFLOPS) | v3d ${us_d} us (${mbd} MB/s, ${tfd} TFLOPS)\n")?
+            }
+            // the per-chunk projection: 68 layer calls over the five shapes
+            let cs = sum_s * S32_LAYER_CALLS / 1000.0f32
+            let c3 = sum_3 * S32_LAYER_CALLS / 1000.0f32
+            let cd = sum_d * S32_LAYER_CALLS / 1000.0f32
+            let gbs = S32_CHUNK_BYTES.to_f32() / (cs * 1000.0f32)
+            let gb3 = S32_CHUNK_BYTES.to_f32() / (c3 * 1000.0f32)
+            let gbd = S32_CHUNK_BYTES.to_f32() / (cd * 1000.0f32)
+            std.sys.Stdio.write_out("  per-chunk gemm @ ${tk} (68 layer calls): stock ${cs} ms (${gbs} GB/s) | v3 ${c3} ms (${gb3} GB/s), ratio ${(cs / c3)} | v3d ${cd} ms (${gbd} GB/s), ratio ${(cs / cd)}\n")?
+            if tk == 2048u64 {
+                assert c3 <= cs * 1.1f32
+                assert cd <= cs * 1.1f32
+            }
+        }
+
+        let _ = blood_inference.try_release(x)
+        let _ = blood_inference.try_release(acodes)
+        let _ = blood_inference.try_release(ascales)
+        let _ = blood_inference.try_release(gs)
+        let _ = blood_inference.try_release(y0)
+        let _ = blood_inference.try_release(y1)
+        let _ = blood_inference.try_release(y2)
+        let _ = blood_inference.try_release(fcodes)
+        let _ = blood_inference.try_release(fscales)
+        let _ = blood_inference.try_release(px)
+        let _ = blood_inference.try_release(pacodes)
+        let _ = blood_inference.try_release(pascales)
+        let _ = blood_inference.try_release(pgs)
+        let _ = blood_inference.try_release(py0)
+        let _ = blood_inference.try_release(py1)
+        let _ = blood_inference.try_release(py2)
+        let _ = blood_inference.try_release(pyref)
+        let _ = blood_inference.try_release(pcodes)
+        let _ = blood_inference.try_release(pscales)
+        for i in 0..5u64 {
+            let _ = blood_inference.try_release(wc[i])
+            let _ = blood_inference.try_release(ws[i])
+        }
+    }
+}
+
+/// The repeating f32 fill pattern (4096 values, varied enough that a wrong offset shows).
+priv fn s32_chunk_pattern() -> Vec<f32> {
+    let a: Vec<f32> = Vec.with_capacity(4096u64)
+    for i in 0..4096u64 {
+        a.push((i % 23u64).to_f32() * 0.03125f32 - 0.34375f32)
+    }
+    a
+}

@@ -300,6 +300,7 @@ fn dev_matvec_into64(
     ascales: cuda.Buffer,
     gs: cuda.Buffer,
     gemm_v2: bool = false,
+    gemm_v3: i32 = 0,
 ) -> () needs { cuda.Gpu } fails { cuda.Error } {
     let .Some(i) = dev_index(dev, offset) else {
         fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
@@ -309,7 +310,13 @@ fn dev_matvec_into64(
         // s31: BLOOD_PREFILL_GEMM_V2 swaps the GEMM for the v2 kernel (same buffers and
         // mma sequence; default off runs the stock kernel).
         cuda.Gpu.a4_quantize(x, acodes, ascales, gs, k, nrows)?
-        if gemm_v2 {
+        // s33: gemm_v3 1/2 (BLOOD_PREFILL_GEMM_V3) runs the v3/v3d kernels; with gemm_v3
+        // 0, gemm_v2 off runs the stock kernel. Same buffers and mma sequence throughout.
+        if gemm_v3 == 1 {
+            cuda.Gpu.gemm_nvfp4_a4_v3(dev.codes[i], dev.scales[i], acodes, ascales, gs, y, rows, k, ts, nrows)?
+        } else if gemm_v3 == 2 {
+            cuda.Gpu.gemm_nvfp4_a4_v3d(dev.codes[i], dev.scales[i], acodes, ascales, gs, y, rows, k, ts, nrows)?
+        } else if gemm_v2 {
             cuda.Gpu.gemm_nvfp4_a4_v2(dev.codes[i], dev.scales[i], acodes, ascales, gs, y, rows, k, ts, nrows)?
         } else {
             cuda.Gpu.gemm_nvfp4_a4(dev.codes[i], dev.scales[i], acodes, ascales, gs, y, rows, k, ts, nrows)?
@@ -335,11 +342,16 @@ priv fn dev_gemm_a4_into64(
     ascales: cuda.Buffer,
     gs: cuda.Buffer,
     gemm_v2: bool = false,
+    gemm_v3: i32 = 0,
 ) -> () needs { cuda.Gpu } fails { cuda.Error } {
     let .Some(i) = dev_index(dev, offset) else {
         fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
     }
-    if gemm_v2 {
+    if gemm_v3 == 1 {
+        cuda.Gpu.gemm_nvfp4_a4_v3(dev.codes[i], dev.scales[i], acodes, ascales, gs, y, rows, k, ts, nrows)?
+    } else if gemm_v3 == 2 {
+        cuda.Gpu.gemm_nvfp4_a4_v3d(dev.codes[i], dev.scales[i], acodes, ascales, gs, y, rows, k, ts, nrows)?
+    } else if gemm_v2 {
         cuda.Gpu.gemm_nvfp4_a4_v2(dev.codes[i], dev.scales[i], acodes, ascales, gs, y, rows, k, ts, nrows)?
     } else {
         cuda.Gpu.gemm_nvfp4_a4(dev.codes[i], dev.scales[i], acodes, ascales, gs, y, rows, k, ts, nrows)?
@@ -374,6 +386,7 @@ pub fn layer_res64(
     fuse: bool = false,
     rope_async: bool = false,
     gemm_v2: bool = false,
+    gemm_v3: i32 = 0,
 ) -> () needs { cuda.Gpu, libm.Math, std.sys.Clock } fails { cuda.Error, KvError, LoadError } {
     let nb = l * 4u64 * EMBED
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
@@ -400,7 +413,7 @@ pub fn layer_res64(
     let (kq, rq) = layer_shape(l, F_ATTN_QGKV)
     mark = phase_begin(mut t)?
     dev_matvec_into64(dev, layer_offset(l, F_ATTN_QGKV), kq, rq, layer_scale(l, F_ATTN_QGKV),
-        r.normed, r.qg, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2)?
+        r.normed, r.qg, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2, gemm_v3)?
     phase_end(mut t, .Gemm, mark)?
     if lora {
         let pq = run_proj(w, step, 0u64)
@@ -480,7 +493,7 @@ pub fn layer_res64(
     let (ko, ro) = layer_shape(l, F_ATTN_OUTPUT)
     mark = phase_begin(mut t)?
     dev_matvec_into64(dev, layer_offset(l, F_ATTN_OUTPUT), ko, ro, layer_scale(l, F_ATTN_OUTPUT),
-        r.attn, r.o, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2)?
+        r.attn, r.o, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2, gemm_v3)?
     phase_end(mut t, .Gemm, mark)?
     if lora {
         let p = run_proj(w, step, 3u64)
@@ -515,18 +528,18 @@ pub fn layer_res64(
         mark = phase_begin(mut t)?
         cuda.Gpu.a4_quantize(r.m, r.a4_codes, r.a4_scales, r.a4_gs, kg, rows)?
         dev_gemm_a4_into64(dev, layer_offset(l, F_FFN_GATE), kg, rg, layer_scale(l, F_FFN_GATE),
-            r.gu, rows, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2)?
+            r.gu, rows, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2, gemm_v3)?
         dev_gemm_a4_into64(dev, layer_offset(l, F_FFN_UP), ku, ru, layer_scale(l, F_FFN_UP),
-            r.uu, rows, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2)?
+            r.uu, rows, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2, gemm_v3)?
         phase_end(mut t, .Gemm, mark)?
     } else {
         mark = phase_begin(mut t)?
         dev_matvec_into64(dev, layer_offset(l, F_FFN_GATE), kg, rg, layer_scale(l, F_FFN_GATE),
-            r.m, r.gu, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2)?
+            r.m, r.gu, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2, gemm_v3)?
         phase_end(mut t, .Gemm, mark)?
         mark = phase_begin(mut t)?
         dev_matvec_into64(dev, layer_offset(l, F_FFN_UP), ku, ru, layer_scale(l, F_FFN_UP),
-            r.m, r.uu, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2)?
+            r.m, r.uu, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2, gemm_v3)?
         phase_end(mut t, .Gemm, mark)?
     }
     if lora {
@@ -548,7 +561,7 @@ pub fn layer_res64(
     let (kd, rd) = layer_shape(l, F_FFN_DOWN)
     mark = phase_begin(mut t)?
     dev_matvec_into64(dev, layer_offset(l, F_FFN_DOWN), kd, rd, layer_scale(l, F_FFN_DOWN),
-        r.s, r.mlp, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2)?
+        r.s, r.mlp, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2, gemm_v3)?
     phase_end(mut t, .Gemm, mark)?
     if lora {
         let p = run_proj(w, step, 6u64)
@@ -679,6 +692,7 @@ pub fn forward_prefill64(
     embd_gpu: bool = false,
     rope_async: bool = false,
     gemm_v2: bool = false,
+    gemm_v3: i32 = 0,
 ) -> Vec<f32>
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -753,7 +767,7 @@ pub fn forward_prefill64(
                     rows * EMBED)?
             }
         }
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async, gemm_v2)?
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async, gemm_v2, gemm_v3)?
     }
     if looping {
     if lctx.card {
@@ -826,7 +840,7 @@ pub fn forward_prefill64(
                 phase_end(mut t, .Elem, mark)?
             }
         }
-        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, mut t, a4w, fuse, rope_async, gemm_v2)?
+        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, mut t, a4w, fuse, rope_async, gemm_v2, gemm_v3)?
     }
     if record {
         cuda.Gpu.sync()?
@@ -836,7 +850,7 @@ pub fn forward_prefill64(
     let t_coda = std.sys.Clock.now()
     // the coda: the layers after the core, once, on the stream pass 1 produced
     for l in CORE_END..N_LAYER {
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async, gemm_v2)?
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async, gemm_v2, gemm_v3)?
     }
     if record {
         cuda.Gpu.sync()?
@@ -858,7 +872,7 @@ pub fn forward_prefill64(
             }
             cuda.Gpu.res_norm64(r.m, r.resid, onorm, 0u64, EMBED, rows, RMS_EPS)?
             dev_matvec_into64(dev, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT),
-                r.m, r.logit, rows, a4w, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2)?
+                r.m, r.logit, rows, a4w, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2, gemm_v3)?
             // out_mod * tanh(cap * x / out_mod): the shipped one-row cap, once a row
             for j in 0..rows {
                 cuda.Gpu.copy_flat64(r.o, 0u64, r.logit, j * VOCAB_ROWS, VOCAB_ROWS)?
@@ -872,7 +886,7 @@ pub fn forward_prefill64(
             cuda.Gpu.copy_flat64(r.m, 0u64, r.resid, (rows - 1u64) * EMBED, EMBED)?
             cuda.Gpu.res_norm64(r.m, r.m, onorm, 0u64, EMBED, 1u64, RMS_EPS)?
             dev_matvec_into64(dev, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT),
-                r.m, r.logit, 1u64, a4w, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2)?
+                r.m, r.logit, 1u64, a4w, r.a4_codes, r.a4_scales, r.a4_gs, gemm_v2, gemm_v3)?
             cuda.Gpu.res_softcap(r.logit, r.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
             cuda.Gpu.download_at(mut out.view_of_mut(), (rows - 1u64) * VOCAB_ROWS, r.logit, 0u64,
                 VOCAB_ROWS)?

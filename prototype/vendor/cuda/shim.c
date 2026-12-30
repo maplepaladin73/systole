@@ -4085,6 +4085,8 @@ static void * g_kernel_gemm_p64 = 0;
 static void * g_kernel_a4_quant = 0;
 static void * g_kernel_gemm_a4 = 0;
 static void * g_kernel_gemm_a4_v2 = 0;
+static void * g_kernel_gemm_a4_v3 = 0;
+static void * g_kernel_gemm_a4_v3d = 0;
 static void * g_kernel_a4_ref = 0;
 static void * g_kernel_embd_dequant = 0;
 static void * g_kernel_p64_cvt_x = 0;
@@ -10260,6 +10262,306 @@ static const char * BI_A4V2_SRC =
     "}\n"
     "\n";
 
+static const char * BI_A4V3_SRC =
+    "// s33 (BLOOD_PREFILL_GEMM_V3, default off): the wide-chunk W4A4 projection GEMM, v3 --\n"
+    "// a DIFFERENT axis than v2: the stock tile shape (128 weight rows x 64 tokens a block,\n"
+    "// 256 threads) is kept exactly, and only the cp.async ring is deepened / re-granularised,\n"
+    "// so the per-element mma sequence is unchanged and v3 is bit-identical to gemm_nvfp4_a4\n"
+    "// by construction (the gate still allows the 0.05 reassociation bound).\n"
+    "//\n"
+    "// Stock (gemm_nvfp4_a4, BI_A4_SRC): ST=4 slots x 13,824 B = 55,296 B dynamic smem -> ONE\n"
+    "// block a SM on sm_120's ~100 KB per-SM cap (8 warps/SM), PF=3, one __syncthreads per\n"
+    "// 128-k chunk, the stage of chunk c+PF issued at the BOTTOM of chunk c.  Measured on GPU\n"
+    "// (s31_logs/20261230_021615): 189.7 ms per w=2048 chunk vs floors DRAM ~11 ms and\n"
+    "// mma-issue ~37 ms, i.e. stall-bound; v2's bigger tile (64x128, 2 blocks/SM) LOST\n"
+    "// (350.1 ms) because it read the 8 scale bytes a row a chunk straight from global inside\n"
+    "// the mma loop -- exposed ~250 ns L2 latency per k64 that the ring was supposed to hide.\n"
+    "//\n"
+    "// v3 keeps EVERY byte (codes AND scales of both operands) inside the cp.async ring, keeps\n"
+    "// the 128x64 tile and the swizzle, and moves the stage issue to the TOP of the chunk (one\n"
+    "// extra chunk of cover for the same PF).  Two instantiations:\n"
+    "//\n"
+    "//   gemm_nvfp4_a4_v3  (\"deep\"): chunk 128 (2 k64), ST=7 slots, PF=6 -> 96,768 B smem,\n"
+    "//     still ONE block a SM, but 6 groups in flight (82,944 B) against stock's 3 (41,472 B);\n"
+    "//     cover = 6 chunk-computes ~ 1.2 us >= the ~700 ns DRAM latency.  __launch_bounds__(256,1).\n"
+    "//   gemm_nvfp4_a4_v3d (\"dual\"): chunk 64 (1 k64), ST=7, PF=6 -> 6,912 B a slot, 48,384 B\n"
+    "//     smem -> TWO blocks a SM (96,768 of ~100 KB), 16 warps/SM, two independent barrier\n"
+    "//     domains (a stalled block no longer stalls the SM), 6 finer-grained groups in flight\n"
+    "//     per block.  __launch_bounds__(256,2) caps regs at 128 (stock is 118, so no spills\n"
+    "//     expected).  The 32 B row buffers swizzle over 2 x 16 B blocks (SWZ=2) instead of 4.\n"
+    "//\n"
+    "// Both iterate k64 in the same global order as stock (chunk c covers k64 2c,2c+1 for\n"
+    "// CH=128, k64 c for CH=64), so the mma sequence per accumulator is identical.\n"
+    "//\n"
+    "// Grid: row_tiles x tok_tiles as stock (blockIdx.x = tok_tile + row_tile * tok_tiles),\n"
+    "// 256 threads; scales stay in the ring as 8 B (CH=128) or 4 B (CH=64) cp.async a row a chunk.\n"
+    "\n"
+    "#define A4V3_BR 128\n"
+    "#define A4V3_BT 64\n"
+    "#define A4V3_THREADS 256\n"
+    "\n"
+    "__device__ __forceinline__ unsigned a4v3_smem(const void * p) {\n"
+    "  return (unsigned) __cvta_generic_to_shared(p);\n"
+    "}\n"
+    "__device__ __forceinline__ void a4v3_cp16(unsigned d, const void * s, bool live) {\n"
+    "  if (live) asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\\n\" :: \"r\"(d), \"l\"(s));\n"
+    "  else asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16, 0;\\n\" :: \"r\"(d), \"l\"(s));\n"
+    "}\n"
+    "__device__ __forceinline__ void a4v3_cp8(unsigned d, const void * s, bool live) {\n"
+    "  if (live) asm volatile(\"cp.async.ca.shared.global [%0], [%1], 8;\\n\" :: \"r\"(d), \"l\"(s));\n"
+    "  else asm volatile(\"cp.async.ca.shared.global [%0], [%1], 8, 0;\\n\" :: \"r\"(d), \"l\"(s));\n"
+    "}\n"
+    "__device__ __forceinline__ void a4v3_cp4(unsigned d, const void * s, bool live) {\n"
+    "  if (live) asm volatile(\"cp.async.ca.shared.global [%0], [%1], 4;\\n\" :: \"r\"(d), \"l\"(s));\n"
+    "  else asm volatile(\"cp.async.ca.shared.global [%0], [%1], 4, 0;\\n\" :: \"r\"(d), \"l\"(s));\n"
+    "}\n"
+    "__device__ __forceinline__ void a4v3_commit(void) {\n"
+    "  asm volatile(\"cp.async.commit_group;\\n\" ::: \"memory\");\n"
+    "}\n"
+    "template <int N>\n"
+    "__device__ __forceinline__ void a4v3_wait(void) {\n"
+    "  asm volatile(\"cp.async.wait_group %0;\\n\" :: \"n\"(N) : \"memory\");\n"
+    "}\n"
+    "__device__ __forceinline__ void a4v3_ldmatrix_x4(unsigned & r0, unsigned & r1, unsigned & r2, unsigned & r3,\n"
+    "                                                  unsigned addr) {\n"
+    "  asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\\n\"\n"
+    "               : \"=r\"(r0), \"=r\"(r1), \"=r\"(r2), \"=r\"(r3)\n"
+    "               : \"r\"(addr));\n"
+    "}\n"
+    "__device__ __forceinline__ void a4v3_mma(float * c, const unsigned * a, unsigned b0, unsigned b1,\n"
+    "                                          unsigned sfa, unsigned sfb) {\n"
+    "  constexpr unsigned short kId = 0;\n"
+    "  asm volatile(\"mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 \"\n"
+    "               \"{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\\n\"\n"
+    "               : \"+f\"(c[0]), \"+f\"(c[1]), \"+f\"(c[2]), \"+f\"(c[3])\n"
+    "               : \"r\"(a[0]), \"r\"(a[1]), \"r\"(a[2]), \"r\"(a[3]), \"r\"(b0), \"r\"(b1), \"r\"(sfa), \"h\"(kId), \"h\"(kId),\n"
+    "                 \"r\"(sfb), \"h\"(kId), \"h\"(kId));\n"
+    "}\n"
+    "\n"
+    "// CH: k values a chunk (128 or 64).  ST: ring slots.  PF: stages prefetched (PF <= ST-1, so\n"
+    "// the slot written at the top of chunk c, (c+PF)%ST, was last read at chunk c+PF-ST <= c-1,\n"
+    "// which the barrier at the top of chunk c has already retired).\n"
+    "template <int CH, int ST, int PF>\n"
+    "__device__ __forceinline__ void a4v3_body(\n"
+    "    const unsigned char * __restrict__ wcodes,\n"
+    "    const unsigned char * __restrict__ wscales,\n"
+    "    const unsigned char * __restrict__ acodes,\n"
+    "    const unsigned char * __restrict__ ascales,\n"
+    "    const float * __restrict__ gs,\n"
+    "    float * __restrict__ y,\n"
+    "    int rows, int cols, float ts, int tokens,\n"
+    "    unsigned char * buf) {\n"
+    "  constexpr int GB = CH >> 1;     // code bytes a row a chunk: 64 (CH=128) or 32 (CH=64)\n"
+    "  constexpr int SC = CH >> 4;     // scale bytes a row a chunk: 8 or 4\n"
+    "  constexpr int SWZ = GB >> 4;    // 16 B blocks a row a chunk: 4 or 2\n"
+    "  constexpr int SWZM = SWZ - 1;\n"
+    "  constexpr int K64 = CH >> 6;    // k64 mma steps a chunk: 2 or 1\n"
+    "  const int tid = (int) threadIdx.x;\n"
+    "  const int warp = tid >> 5;\n"
+    "  const int lane = tid & 31;\n"
+    "  const int tok_tiles = (tokens + A4V3_BT - 1) / A4V3_BT;\n"
+    "  const int tok_tile = (int) blockIdx.x % tok_tiles;\n"
+    "  const int row_tile = (int) blockIdx.x / tok_tiles;\n"
+    "  const int first = row_tile * A4V3_BR;\n"
+    "  const int token_begin = tok_tile * A4V3_BT;\n"
+    "  const int ngroups = cols >> 4;\n"
+    "  const int nchunk = cols / CH;\n"
+    "  const long long halfcols = (long long) (cols >> 1);\n"
+    "\n"
+    "  unsigned char * swc = buf;                              // ST * 128 * GB weight codes\n"
+    "  unsigned char * sws = swc + ST * A4V3_BR * GB;          // ST * 128 * SC weight scales\n"
+    "  unsigned char * sac = sws + ST * A4V3_BR * SC;          // ST * 64 * GB activation codes\n"
+    "  unsigned char * sas = sac + ST * A4V3_BT * GB;          // ST * 64 * SC activation scales\n"
+    "\n"
+    "  auto a4v3_stage = [&](int c, int slot) {\n"
+    "    if (CH == 128) {\n"
+    "      // weight codes: 128 rows x 64 B = 512 cp16, two a thread (as stock)\n"
+    "      #pragma unroll\n"
+    "      for (int k = 0; k < 2; ++k) {\n"
+    "        const int p = tid + k * A4V3_THREADS;\n"
+    "        const int r = p >> 2;\n"
+    "        const int j = p & 3;\n"
+    "        const int grow = first + r;\n"
+    "        const long long off = (long long) c * GB + (long long) j * 16;\n"
+    "        const bool live = (grow < rows) && (off + 16 <= halfcols);\n"
+    "        const unsigned char * src = wcodes + (live ? (long long) grow * halfcols + off : 0);\n"
+    "        const int swz = j ^ ((r >> 1) & SWZM);\n"
+    "        a4v3_cp16(a4v3_smem(swc + slot * (A4V3_BR * GB) + r * GB + swz * 16), src, live);\n"
+    "      }\n"
+    "      { // activation codes: 64 tokens x 64 B = 256 cp16, one a thread (as stock)\n"
+    "        const int r = tid >> 2;\n"
+    "        const int j = tid & 3;\n"
+    "        const int gtok = token_begin + r;\n"
+    "        const long long off = (long long) c * GB + (long long) j * 16;\n"
+    "        const bool live = (gtok < tokens) && (off + 16 <= halfcols);\n"
+    "        const unsigned char * src = acodes + (live ? (long long) gtok * halfcols + off : 0);\n"
+    "        const int swz = j ^ ((r >> 1) & SWZM);\n"
+    "        a4v3_cp16(a4v3_smem(sac + slot * (A4V3_BT * GB) + r * GB + swz * 16), src, live);\n"
+    "      }\n"
+    "    } else {\n"
+    "      { // weight codes: 128 rows x 32 B = 256 cp16, one a thread\n"
+    "        const int p = tid;\n"
+    "        const int r = p >> 1;\n"
+    "        const int j = p & 1;\n"
+    "        const int grow = first + r;\n"
+    "        const long long off = (long long) c * GB + (long long) j * 16;\n"
+    "        const bool live = (grow < rows) && (off + 16 <= halfcols);\n"
+    "        const unsigned char * src = wcodes + (live ? (long long) grow * halfcols + off : 0);\n"
+    "        const int swz = j ^ ((r >> 1) & SWZM);\n"
+    "        a4v3_cp16(a4v3_smem(swc + slot * (A4V3_BR * GB) + r * GB + swz * 16), src, live);\n"
+    "      }\n"
+    "      if (tid < A4V3_BT * 2) { // activation codes: 64 tokens x 32 B = 128 cp16\n"
+    "        const int p = tid;\n"
+    "        const int r = p >> 1;\n"
+    "        const int j = p & 1;\n"
+    "        const int gtok = token_begin + r;\n"
+    "        const long long off = (long long) c * GB + (long long) j * 16;\n"
+    "        const bool live = (gtok < tokens) && (off + 16 <= halfcols);\n"
+    "        const unsigned char * src = acodes + (live ? (long long) gtok * halfcols + off : 0);\n"
+    "        const int swz = j ^ ((r >> 1) & SWZM);\n"
+    "        a4v3_cp16(a4v3_smem(sac + slot * (A4V3_BT * GB) + r * GB + swz * 16), src, live);\n"
+    "      }\n"
+    "    }\n"
+    "    if (tid < A4V3_BR) {\n"
+    "      const int r = tid;\n"
+    "      const int grow = first + r;\n"
+    "      const long long off = (long long) c * SC;\n"
+    "      const bool live = (grow < rows) && (off + SC <= (long long) ngroups);\n"
+    "      const unsigned char * src = wscales + (live ? (long long) grow * ngroups + off : 0);\n"
+    "      if (SC == 8) a4v3_cp8(a4v3_smem(sws + slot * (A4V3_BR * SC) + r * SC), src, live);\n"
+    "      else a4v3_cp4(a4v3_smem(sws + slot * (A4V3_BR * SC) + r * SC), src, live);\n"
+    "    }\n"
+    "    if (tid < A4V3_BT) {\n"
+    "      const int r = tid;\n"
+    "      const int gtok = token_begin + r;\n"
+    "      const long long off = (long long) c * SC;\n"
+    "      const bool live = (gtok < tokens) && (off + SC <= (long long) ngroups);\n"
+    "      const unsigned char * src = ascales + (live ? (long long) gtok * ngroups + off : 0);\n"
+    "      if (SC == 8) a4v3_cp8(a4v3_smem(sas + slot * (A4V3_BT * SC) + r * SC), src, live);\n"
+    "      else a4v3_cp4(a4v3_smem(sas + slot * (A4V3_BT * SC) + r * SC), src, live);\n"
+    "    }\n"
+    "    a4v3_commit();\n"
+    "  };\n"
+    "\n"
+    "  #pragma unroll\n"
+    "  for (int i = 0; i < PF; ++i) {\n"
+    "    if (i < nchunk) a4v3_stage(i, i);\n"
+    "    else a4v3_commit();\n"
+    "  }\n"
+    "\n"
+    "  float acc[4][2][4];\n"
+    "  #pragma unroll\n"
+    "  for (int mm = 0; mm < 4; ++mm)\n"
+    "    #pragma unroll\n"
+    "    for (int mn = 0; mn < 2; ++mn)\n"
+    "      #pragma unroll\n"
+    "      for (int e = 0; e < 4; ++e) acc[mm][mn][e] = 0.0f;\n"
+    "\n"
+    "  // fragment constants: identical to gemm_nvfp4_a4 (fp4_dense_tile.cuh:130-137)\n"
+    "  const int a_matrix = lane >> 3;\n"
+    "  const int a_row_offset = (lane & 7) + ((a_matrix & 1) << 3);\n"
+    "  const int a_column_byte = (a_matrix >> 1) * 16;\n"
+    "  const int b_row_offset = (lane & 7) + ((lane >> 4) * 8);\n"
+    "  const int b_column_byte = ((lane >> 3) & 1) * 16;\n"
+    "  const int sfa_row = ((lane & 1) << 3) | (lane >> 2);\n"
+    "  const int sfb_row = lane >> 2;\n"
+    "\n"
+    "  for (int c = 0; c < nchunk; ++c) {\n"
+    "    const int slot = c % ST;\n"
+    "    a4v3_wait<PF - 1>();\n"
+    "    __syncthreads();\n"
+    "    // v3: the stage of chunk c+PF is issued at the TOP of chunk c, so its cp.async is in\n"
+    "    // flight during the whole mma loop (stock issues at the bottom, losing one chunk of\n"
+    "    // cover).  Slot (c+PF)%ST was last read at chunk c+PF-ST <= c-1, retired by this barrier.\n"
+    "    const int cnext = c + PF;\n"
+    "    if (cnext < nchunk) a4v3_stage(cnext, cnext % ST);\n"
+    "    else a4v3_commit();\n"
+    "    const unsigned char * wc = swc + slot * (A4V3_BR * GB);\n"
+    "    const unsigned char * ws = sws + slot * (A4V3_BR * SC);\n"
+    "    const unsigned char * ac = sac + slot * (A4V3_BT * GB);\n"
+    "    const unsigned char * as = sas + slot * (A4V3_BT * SC);\n"
+    "    #pragma unroll\n"
+    "    for (int k64 = 0; k64 < K64; ++k64) {\n"
+    "      unsigned af[4][4];\n"
+    "      #pragma unroll\n"
+    "      for (int mm = 0; mm < 4; ++mm) {\n"
+    "        const int row = mm * 16 + a_row_offset;\n"
+    "        const int lb = k64 * 32 + a_column_byte;\n"
+    "        const int pb = ((lb >> 4) ^ ((row >> 1) & SWZM)) * 16 + (lb & 15);\n"
+    "        a4v3_ldmatrix_x4(af[mm][0], af[mm][1], af[mm][2], af[mm][3], a4v3_smem(ac + row * GB + pb));\n"
+    "      }\n"
+    "      unsigned asc[4];\n"
+    "      #pragma unroll\n"
+    "      for (int mm = 0; mm < 4; ++mm)\n"
+    "        asc[mm] = *(const unsigned *) (as + (mm * 16 + sfa_row) * SC + k64 * 4);\n"
+    "      unsigned bf[2][2];\n"
+    "      {\n"
+    "        const int row = warp * 16 + b_row_offset;\n"
+    "        const int lb = k64 * 32 + b_column_byte;\n"
+    "        const int pb = ((lb >> 4) ^ ((row >> 1) & SWZM)) * 16 + (lb & 15);\n"
+    "        a4v3_ldmatrix_x4(bf[0][0], bf[0][1], bf[1][0], bf[1][1], a4v3_smem(wc + row * GB + pb));\n"
+    "      }\n"
+    "      unsigned bsc[2];\n"
+    "      #pragma unroll\n"
+    "      for (int mn = 0; mn < 2; ++mn)\n"
+    "        bsc[mn] = *(const unsigned *) (ws + (warp * 16 + mn * 8 + sfb_row) * SC + k64 * 4);\n"
+    "      #pragma unroll\n"
+    "      for (int mm = 0; mm < 4; ++mm)\n"
+    "        #pragma unroll\n"
+    "        for (int mn = 0; mn < 2; ++mn)\n"
+    "          a4v3_mma(acc[mm][mn], af[mm], bf[mn][0], bf[mn][1], asc[mm], bsc[mn]);\n"
+    "    }\n"
+    "  }\n"
+    "  a4v3_wait<0>();\n"
+    "\n"
+    "  // epilogue: identical to gemm_nvfp4_a4\n"
+    "  #pragma unroll\n"
+    "  for (int mm = 0; mm < 4; ++mm) {\n"
+    "    const int t0 = token_begin + mm * 16 + (lane >> 2);\n"
+    "    const int t1 = t0 + 8;\n"
+    "    const float g0 = (t0 < tokens) ? gs[t0] * ts : 0.0f;\n"
+    "    const float g1 = (t1 < tokens) ? gs[t1] * ts : 0.0f;\n"
+    "    #pragma unroll\n"
+    "    for (int mn = 0; mn < 2; ++mn) {\n"
+    "      const int r = first + warp * 16 + mn * 8 + 2 * (lane & 3);\n"
+    "      if (r < rows) {\n"
+    "        if (t0 < tokens) y[(long long) t0 * rows + r] = acc[mm][mn][0] * g0;\n"
+    "        if (t1 < tokens) y[(long long) t1 * rows + r] = acc[mm][mn][2] * g1;\n"
+    "      }\n"
+    "      if (r + 1 < rows) {\n"
+    "        if (t0 < tokens) y[(long long) t0 * rows + r + 1] = acc[mm][mn][1] * g0;\n"
+    "        if (t1 < tokens) y[(long long) t1 * rows + r + 1] = acc[mm][mn][3] * g1;\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// \"deep\": chunk 128, ST=7, PF=6, 96,768 B dynamic smem -> one block a SM, 6 groups in flight.\n"
+    "extern \"C\" __global__ __launch_bounds__(A4V3_THREADS, 1) void gemm_nvfp4_a4_v3(\n"
+    "    const unsigned char * __restrict__ wcodes,\n"
+    "    const unsigned char * __restrict__ wscales,\n"
+    "    const unsigned char * __restrict__ acodes,\n"
+    "    const unsigned char * __restrict__ ascales,\n"
+    "    const float * __restrict__ gs,\n"
+    "    float * __restrict__ y,\n"
+    "    int rows, int cols, float ts, int tokens) {\n"
+    "  extern __shared__ __align__(16) unsigned char a4v3_buf[];\n"
+    "  a4v3_body<128, 7, 6>(wcodes, wscales, acodes, ascales, gs, y, rows, cols, ts, tokens, a4v3_buf);\n"
+    "}\n"
+    "\n"
+    "// \"dual\": chunk 64, ST=7, PF=6, 48,384 B dynamic smem -> two blocks a SM, 16 warps/SM.\n"
+    "extern \"C\" __global__ __launch_bounds__(A4V3_THREADS, 2) void gemm_nvfp4_a4_v3d(\n"
+    "    const unsigned char * __restrict__ wcodes,\n"
+    "    const unsigned char * __restrict__ wscales,\n"
+    "    const unsigned char * __restrict__ acodes,\n"
+    "    const unsigned char * __restrict__ ascales,\n"
+    "    const float * __restrict__ gs,\n"
+    "    float * __restrict__ y,\n"
+    "    int rows, int cols, float ts, int tokens) {\n"
+    "  extern __shared__ __align__(16) unsigned char a4v3_buf[];\n"
+    "  a4v3_body<64, 7, 6>(wcodes, wscales, acodes, ascales, gs, y, rows, cols, ts, tokens, a4v3_buf);\n"
+    "}\n";
+
 static const char * BI_EMBD_SRC =
     "// s30 (BLOOD_EMBD_GPU): the token-row dequant on the card, one block per token row.\n"
     "// out[j*k + col] = e2m1(code) * (ue4m3(scale) * ts): the same expression pack.dequant\n"
@@ -10359,7 +10661,7 @@ static int32_t bi_kernels_init(void) {
     // pair, which needs KVC_DIM and the other defines.
     const char * const bi_src_parts[] = {BI_KERNEL_SRC, BI_LORA_L4_SRC, BI_KV_L4_SRC,
                                          BI_KV_F_SRC, BI_KV_M_SRC, BI_KV_MP_SRC, BI_KV_M4_SRC,
-                                         BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, BI_W4A16_SRC, BI_W8A16_SRC, BI_P64_SRC, BI_A4_SRC, BI_A4V2_SRC, BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, BI_ATTN_H32_R16_SRC, BI_CHUNK64_SRC, BI_EMBD_SRC, 0};
+                                         BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, BI_W4A16_SRC, BI_W8A16_SRC, BI_P64_SRC, BI_A4_SRC, BI_A4V2_SRC, BI_A4V3_SRC, BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, BI_ATTN_H32_R16_SRC, BI_CHUNK64_SRC, BI_EMBD_SRC, 0};
     size_t src_len = 1;
     for (int i = 0; bi_src_parts[i] != 0; ++i) {
         src_len += strlen(bi_src_parts[i]);
@@ -10509,6 +10811,8 @@ static int32_t bi_kernels_init(void) {
     void * fn_a4_quant = 0;
     void * fn_gemm_a4 = 0;
     void * fn_gemm_a4_v2 = 0;
+    void * fn_gemm_a4_v3 = 0;
+    void * fn_gemm_a4_v3d = 0;
     void * fn_a4_ref = 0;
     void * fn_p64_cvt_x = 0;
     void * fn_x_split8 = 0;
@@ -10612,6 +10916,8 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_a4_quant, mod, "a4_quantize_rows") != 0
         || cu_fn(&fn_gemm_a4, mod, "gemm_nvfp4_a4") != 0
         || cu_fn(&fn_gemm_a4_v2, mod, "gemm_nvfp4_a4_v2") != 0
+        || cu_fn(&fn_gemm_a4_v3, mod, "gemm_nvfp4_a4_v3") != 0
+        || cu_fn(&fn_gemm_a4_v3d, mod, "gemm_nvfp4_a4_v3d") != 0
         || cu_fn(&fn_a4_ref, mod, "a4_ref") != 0
         || cu_fn(&fn_p64_cvt_x, mod, "p64_cvt_x") != 0
         || cu_fn(&fn_x_split8, mod, "x_split8i") != 0
@@ -10721,6 +11027,8 @@ static int32_t bi_kernels_init(void) {
     g_kernel_a4_quant = fn_a4_quant;
     g_kernel_gemm_a4 = fn_gemm_a4;
     g_kernel_gemm_a4_v2 = fn_gemm_a4_v2;
+    g_kernel_gemm_a4_v3 = fn_gemm_a4_v3;
+    g_kernel_gemm_a4_v3d = fn_gemm_a4_v3d;
     g_kernel_a4_ref = fn_a4_ref;
     g_kernel_p64_cvt_x = fn_p64_cvt_x;
     g_kernel_x_split8 = fn_x_split8;
@@ -14051,6 +14359,134 @@ int32_t bi_gemm_nvfp4_a4_v2(int64_t wcodes, int64_t wscales, int64_t acodes, int
         return BI_ERR_KERNEL_LAUNCH;
     }
     return 0;
+}
+
+// s33 BLOOD_PREFILL_GEMM_V3 (default off): the v3 wide-chunk W4A4 GEMMs -- same buffers,
+// arguments, grid (128-row x 64-token tiles) and per-element mma sequence as
+// bi_gemm_nvfp4_a4, so the outputs are bit-identical by construction; only the cp.async
+// ring differs (BI_A4V3_SRC):
+//   v3  ("deep"): chunk 128, ST=7 slots, PF=6, stage of chunk c+PF issued at the TOP of
+//        chunk c, dynamic smem 96,768 B -- still one block a SM on sm_120's 101,376 B
+//        opt-in cap (stock a4: 55,296 B), but 6 groups (82,944 B) in flight vs stock's 3
+//        (41,472 B), covering ~6 chunk-computes of copy latency.
+//   v3d ("dual"): chunk 64, ST=7, PF=6, dynamic smem 48,384 B -> TWO blocks a SM
+//        (96,768 of 101,376 B), 16 warps/SM, two barrier domains, 6 finer groups in
+//        flight per block; the 32 B row buffers swizzle over 2 x 16 B blocks.
+static int32_t bi_gemm_nvfp4_a4_v3x(void * kern, const char * tag, int smem,
+                                    int64_t wcodes, int64_t wscales, int64_t acodes, int64_t ascales,
+                                    int64_t gs, int64_t y, int64_t rows, int64_t cols, int64_t ts_bits,
+                                    int64_t tokens) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    bi_slot * s_wc = resolve(wcodes);
+    bi_slot * s_ws = resolve(wscales);
+    bi_slot * s_ac = resolve(acodes);
+    bi_slot * s_as = resolve(ascales);
+    bi_slot * s_gs = resolve(gs);
+    bi_slot * s_y = resolve(y);
+    if (s_wc == 0 || s_ws == 0 || s_ac == 0 || s_as == 0 || s_gs == 0 || s_y == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (rows <= 0 || cols <= 0 || cols % 128 != 0 || tokens <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t groups = cols / 16;
+    if (s_wc->bytes < (bi_size_t) (rows * (cols / 2)) ||
+        s_ws->bytes < (bi_size_t) (rows * groups) ||
+        s_ac->bytes < (bi_size_t) (tokens * (cols / 2)) ||
+        s_as->bytes < (bi_size_t) (tokens * groups) ||
+        s_gs->bytes < (bi_size_t) (tokens * 4) ||
+        s_y->bytes < (bi_size_t) (tokens * rows * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t row_tiles = (rows + 127) / 128;
+    int64_t tok_tiles = (tokens + 63) / 64;
+    int64_t gx = row_tiles * tok_tiles;
+    if (gx <= 0 || gx > 0x7fffffff) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t wc_addr = s_wc->address;
+    int64_t ws_addr = s_ws->address;
+    int64_t ac_addr = s_ac->address;
+    int64_t as_addr = s_as->address;
+    int64_t gs_addr = s_gs->address;
+    int64_t y_addr = s_y->address;
+    int i_rows = (int) rows;
+    int i_cols = (int) cols;
+    int i_tokens = (int) tokens;
+    float ts;
+    memcpy(&ts, &ts_bits, sizeof(float));
+    void * args[] = {&wc_addr, &ws_addr, &ac_addr, &as_addr, &gs_addr, &y_addr,
+                     &i_rows, &i_cols, &ts, &i_tokens};
+    // dynamic smem > 48 KB: one-time opt-in (attribute 8 = MAX_DYNAMIC_SHARED)
+    static int smem_ready_a4v3 = 0;
+    if (smem_ready_a4v3 == 0) {
+        static const char * const attr_drv_names[] = {"libcuda.so.1", "libcuda.so", 0};
+        void * attr_drv = bi_dlopen_first(attr_drv_names);
+        typedef int (*bi_fn_cufattr)(void *, int, int, void *);
+        bi_fn_cufattr cu_fattr = (bi_fn_cufattr) dlsym(attr_drv, "cuFuncSetAttribute");
+        if (cu_fattr == 0 || cu_fattr(kern, 8, smem, 0) != 0) {
+            return BI_ERR_KERNEL_LAUNCH;
+        }
+        smem_ready_a4v3 = 1;
+    }
+    // one line, once per kernel: how many blocks the card actually holds a SM, and why
+    // (occupancy query at the launched smem, plus the register count).
+    static int occ_ready_a4v3 = 0;
+    if (occ_ready_a4v3 == 0) {
+        static const char * const drv_names[] = {"libcuda.so.1", "libcuda.so", 0};
+        void * drv = bi_dlopen_first(drv_names);
+        typedef int (*bi_fn_cuinit)(unsigned int);
+        typedef int (*bi_fn_cudev)(int *, int);
+        typedef int (*bi_fn_cuattr)(int *, int, int);
+        typedef int (*bi_fn_cuocc)(int *, void *, int, size_t);
+        typedef int (*bi_fn_cufattr)(int *, int, void *);
+        bi_fn_cuinit cu_init = (bi_fn_cuinit) dlsym(drv, "cuInit");
+        bi_fn_cudev cu_dev = (bi_fn_cudev) dlsym(drv, "cuDeviceGet");
+        bi_fn_cuattr cu_attr = (bi_fn_cuattr) dlsym(drv, "cuDeviceGetAttribute");
+        bi_fn_cuocc cu_occ = (bi_fn_cuocc) dlsym(drv, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
+        bi_fn_cufattr cu_fattr = (bi_fn_cufattr) dlsym(drv, "cuFuncGetAttribute");
+        if (cu_init != 0 && cu_dev != 0 && cu_attr != 0 && cu_occ != 0 && cu_fattr != 0) {
+            int dev = 0;
+            int sms = 0;
+            int occ = 0;
+            int regs = -1;
+            cu_init(0);
+            if (cu_dev(&dev, 0) == 0 && cu_attr(&sms, BI_CU_ATTR_MULTIPROCESSOR_COUNT, dev) == 0 &&
+                cu_occ(&occ, kern, 256, (size_t) smem) == 0 && occ >= 1 &&
+                cu_fattr(&regs, BI_CU_FUNC_NUM_REGS, kern) == 0) {
+                fprintf(stderr, "systole: %s gemm sms=%d occ=%d regs=%d dyn_smem=%d "
+                                "(stock a4: dyn_smem=55296)\n", tag, sms, occ, regs, smem);
+            }
+        }
+        occ_ready_a4v3 = 1;
+    }
+    int rc = launch(kern, (unsigned) gx, 1, 1, 256, 1, 1, (size_t) smem,
+                    (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+int32_t bi_gemm_nvfp4_a4_v3(int64_t wcodes, int64_t wscales, int64_t acodes, int64_t ascales,
+                            int64_t gs, int64_t y, int64_t rows, int64_t cols, int64_t ts_bits,
+                            int64_t tokens) {
+    return bi_gemm_nvfp4_a4_v3x(g_kernel_gemm_a4_v3, "a4v3", 96768,
+                               wcodes, wscales, acodes, ascales, gs, y, rows, cols, ts_bits, tokens);
+}
+
+int32_t bi_gemm_nvfp4_a4_v3d(int64_t wcodes, int64_t wscales, int64_t acodes, int64_t ascales,
+                             int64_t gs, int64_t y, int64_t rows, int64_t cols, int64_t ts_bits,
+                             int64_t tokens) {
+    return bi_gemm_nvfp4_a4_v3x(g_kernel_gemm_a4_v3d, "a4v3d", 48384,
+                               wcodes, wscales, acodes, ascales, gs, y, rows, cols, ts_bits, tokens);
 }
 
 int32_t bi_a4_ref(int64_t wcodes, int64_t wscales, int64_t acodes, int64_t ascales,

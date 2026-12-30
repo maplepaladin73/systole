@@ -1326,6 +1326,13 @@ pub fn serve4(port: i32)
         if prefill_gemm_v2_on() {
             std.sys.Stdio.write_out("  prefill gemm v2: BLOOD_PREFILL_GEMM_V2=on -- wide-chunk projections run gemm_nvfp4_a4_v2 (64x128 tile, 2 blocks/SM)\n") catch { _ => () }
         }
+        let gv3 = prefill_gemm_v3_mode()
+        if gv3 == 1 {
+            std.sys.Stdio.write_out("  prefill gemm v3: BLOOD_PREFILL_GEMM_V3=on -- wide-chunk projections run gemm_nvfp4_a4_v3 (128x64 tile, chunk 128, ST=7/PF=6 ring, 96,768 B smem, 1 block/SM)\n") catch { _ => () }
+        }
+        if gv3 == 2 {
+            std.sys.Stdio.write_out("  prefill gemm v3 dual: BLOOD_PREFILL_GEMM_V3=dual -- wide-chunk projections run gemm_nvfp4_a4_v3d (128x64 tile, chunk 64, ST=7/PF=6 ring, 48,384 B smem, 2 blocks/SM)\n") catch { _ => () }
+        }
         if host_timing_on() {
             // s29: host-side per-chunk lines print as each chunk runs; one total line per lane at retirement.
             std.sys.Stdio.write_out("  host timing: BLOOD_HOST_TIMING=1 -- per-chunk stage lines plus one total line per lane at retirement\n") catch { _ => () }

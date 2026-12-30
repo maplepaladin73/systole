@@ -226,6 +226,38 @@ pub fn prefill_gemm_v2_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_PREFILL_GEMM_V2"))
 }
 
+/// BLOOD_PREFILL_GEMM_V3 (s33): the wide (>64-row) chunk's a4 projections run a v3 W4A4
+/// GEMM instead of the stock `gemm_nvfp4_a4`. Mode 0 (unset / off / anything else) =
+/// stock; on/1/true/yes/deep = 1 (`gemm_nvfp4_a4_v3`: stock 128x64 tile, chunk 128,
+/// ST=7/PF=6 ring, 96,768 B smem, one block a SM, 6 groups in flight); dual = 2
+/// (`gemm_nvfp4_a4_v3d`: chunk 64, ST=7/PF=6, 48,384 B smem, two blocks a SM). Both keep
+/// the stock kernel's per-element mma sequence, so they are bit-identical; default off
+/// leaves the stock kernel byte-identical.
+pub fn prefill_gemm_v3_mode() -> i32 needs { std.sys.Env } {
+    gemm_v3_mode_of(std.sys.Env.var("BLOOD_PREFILL_GEMM_V3"))
+}
+
+/// The pure parser behind `prefill_gemm_v3_mode` (the gate unit-tests this).
+pub fn gemm_v3_mode_of(v: Option<str>) -> i32 {
+    match v {
+        .Some(text) => {
+            let b = text_bytes(text)
+            if std.bytes.eq(b.view_of(), text_bytes("dual").view_of()) {
+                2i32
+            } else if std.bytes.eq(b.view_of(), text_bytes("on").view_of())
+                || std.bytes.eq(b.view_of(), text_bytes("1").view_of())
+                || std.bytes.eq(b.view_of(), text_bytes("true").view_of())
+                || std.bytes.eq(b.view_of(), text_bytes("yes").view_of())
+                || std.bytes.eq(b.view_of(), text_bytes("deep").view_of()) {
+                1i32
+            } else {
+                0i32
+            }
+        }
+        .None => 0i32,
+    }
+}
+
 /// BLOOD_LAUNCH_COUNT=on: read the shim's kernel-launch counter around each chunk (a read
 /// resets it) and print per-chunk counts plus the process total at retirement/exit.
 pub fn launch_count_on() -> bool needs { std.sys.Env } {

@@ -522,6 +522,8 @@ pub fn batch_step_duty(
     let rope_async = rope_async_on()
     // s31: the v2 wide-chunk GEMM flag (BLOOD_PREFILL_GEMM_V2), default off = stock kernel.
     let gemm_v2 = prefill_gemm_v2_on()
+    // s33: the v3 wide-chunk GEMM mode (BLOOD_PREFILL_GEMM_V3), 0 = stock kernel.
+    let gemm_v3 = prefill_gemm_v3_mode()
     for i in 0..4u64 {
         pace.timing[i].on = timing_on
         pace.timing[i].ht_on = ht_on
@@ -647,7 +649,7 @@ pub fn batch_step_duty(
                 phase_end(mut tc, .Alloc, mark)?
                 let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
-                    chunk_at, true, run_head, fuse_on, embd_batch, embd_gpu, rope_async, gemm_v2)?
+                    chunk_at, true, run_head, fuse_on, embd_batch, embd_gpu, rope_async, gemm_v2, gemm_v3)?
                 let mark = phase_begin(mut tc)?
                 res64_free(rw)
                 phase_end(mut tc, .Alloc, mark)?
@@ -656,7 +658,7 @@ pub fn batch_step_duty(
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
                     lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at,
-                    true, run_head, fuse_on, embd_batch, embd_gpu, rope_async, gemm_v2)?
+                    true, run_head, fuse_on, embd_batch, embd_gpu, rope_async, gemm_v2, gemm_v3)?
             } else {
                 // The eight-position tail chunk: timed whole on a scratch (its internals are the
                 // 8-position path's, not the chunk-64 twins'), folded into the lane's `other` bucket.
