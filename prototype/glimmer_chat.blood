@@ -1254,13 +1254,22 @@ pub fn chat_parse4(tokens: [u32], tok: Option<Tok>, allow_fallback: bool) -> Cha
         }
         i = i + 1u64
     }
-    // Streaming wants the content of a still-open message too.
+    // Streaming wants the content of a still-open message too. A tool frame whose closing EOT the
+    // caller dropped (the stop-id path drops the lane's final token) still counts: the frame is
+    // complete, only its terminator is missing.
     if !ended && state == 1u64 {
         let text = decode_ids4(msg_ids.view_of(), tok)
         if recipient == "self" {
             out.reasoning = add_line4(out.reasoning, text)
         } else if recipient == "commentary" || recipient == "user" {
             out.content = add_line4(out.content, text)
+        } else if recipient != "" {
+            let c = parse_atem4(text, recipient)
+            out.tool_calls.push(ChatCallOut {
+                id: std.text.concat("call_", "${out.tool_calls.len() + 1u64}"),
+                name: c.name,
+                arguments: c.arguments,
+            })
         }
     }
     if !out.saw_frame && allow_fallback {
@@ -1423,6 +1432,38 @@ test "chat parser separates reasoning, final content and tool calls" {
         assert q.tool_calls[0u64].name == "web_search"
         assert q.tool_calls[0u64].arguments == "{\"query\": \"cats\"}"
         assert q.finished
+    }
+}
+
+test "chat parser keeps a tool frame whose closing eot the stop-id path dropped" {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let opened: Option<Tok> = try {
+            Option.Some(tokens_load(path)?)
+        } catch {
+            std.sys.IoError => Option.None,
+            _ => ?,
+        }
+        let .Some(t) = opened else {
+            std.sys.Stdio.write_out("  SKIP: no pack at ${path}\n")?
+            return
+        }
+        // to=self reasoning closed by eom, then a to=get_weather frame with NO trailing eot:
+        // exactly what the lane holds when it stops on the eot and the server drops that last token.
+        let ids: Vec<u32> = Vec.with_capacity(32u64)
+        push_text4(mut ids, t, " to=self")
+        ids.push(ID_MESSAGE)
+        push_text4(mut ids, t, "thinking")
+        ids.push(ID_EOM)
+        ids.push(ID_START)
+        push_text4(mut ids, t, "assistant to=get_weather")
+        ids.push(ID_MESSAGE)
+        push_text4(mut ids, t, "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>")
+        let p = chat_parse4(ids.view_of(), Option.Some(t.clone()), true)
+        assert p.reasoning == "thinking"
+        assert p.tool_calls.len() == 1u64
+        assert p.tool_calls[0u64].name == "get_weather"
+        assert p.tool_calls[0u64].arguments == "{\"city\": \"Paris\"}"
     }
 }
 
