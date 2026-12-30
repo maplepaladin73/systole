@@ -33,13 +33,13 @@ priv fn s7p_worst(a: Vec<f32>, b: Vec<f32>, n: u64) -> f32 {
 /// Fill a windowed layer's ring sequentially: positions 0..`upto`, through `kv_put_dev`, so every
 /// position the wrapped batch (starts at 28, 29, 33) reads is initialised -- an unwritten slot
 /// would hold whatever the allocation left there, and the two caches would not agree on it.
-priv fn s7p_fill(c: KvCache, lane: u64, layer: u64, upto: u64, seed: u64)
+priv fn s7p_fill(mut c: KvCache, lane: u64, layer: u64, upto: u64, seed: u64)
     -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     for p in 0..upto {
         let kv = cuda.Gpu.alloc(2u64 * KV_ROWS * 4u64)?
         let pat = blood_inference.pattern(2u64 * KV_ROWS, seed + p * 13u64)
         cuda.Gpu.upload(kv, pat.view_of())?
-        kv_put_dev(c, lane, layer, p, kv)?
+        kv_put_dev(mut c, lane, layer, p, kv)?
         cuda.Gpu.release(kv)?
     }
 }
@@ -52,8 +52,8 @@ test "s7p the wrapped-ring batch arm answers what the interleaved arm answers" {
         let two = kv_new_ranged_auto(1u64, 64u64, 32u64, 0u64, 4u64)?
         // Fill positions 0..28 into both caches' layer 0 so the ring is full past 28 and the
         // wrapped batch starts (28, 29, 33) never read an unwritten slot.
-        s7p_fill(one, 0u64, 0u64, 29u64, 100u64)?
-        s7p_fill(two, 0u64, 0u64, 29u64, 100u64)?
+        s7p_fill(mut one, 0u64, 0u64, 29u64, 100u64)?
+        s7p_fill(mut two, 0u64, 0u64, 29u64, 100u64)?
         cuda.Gpu.sync()?
 
         // The eight kv pairs of the batch (positions 28..35).
@@ -90,7 +90,7 @@ test "s7p the wrapped-ring batch arm answers what the interleaved arm answers" {
             let pos0 = starts[si]
             // arm A (8.72): snapshot, fused write, wrapped batch attention.
             kv_snap_dev8(one, 0u64, 0u64, pos0)?
-            kv_put_dev8(one, 0u64, 0u64, pos0,
+            kv_put_dev8(mut one, 0u64, 0u64, pos0,
                 kvs[0u64], kvs[1u64], kvs[2u64], kvs[3u64],
                 kvs[4u64], kvs[5u64], kvs[6u64], kvs[7u64])?
             kv_attend_dev8_wrap(one, 0u64, 0u64,
@@ -99,7 +99,7 @@ test "s7p the wrapped-ring batch arm answers what the interleaved arm answers" {
                 pos0 + 1u64)?
             // arm B: interleaved write-then-attend, position by position (the shipped arm's serial path).
             for j in 0..8u64 {
-                kv_put_dev(two, 0u64, 0u64, pos0 + j, kvs[j])?
+                kv_put_dev(mut two, 0u64, 0u64, pos0 + j, kvs[j])?
                 kv_attend_dev(two, 0u64, 0u64, qs[j], ob[j], pos0 + j + 1u64)?
             }
             cuda.Gpu.sync()?
@@ -172,14 +172,14 @@ test "s7p the prefill chunk at 262144 costs what 8.70 measured" {
         let ph: Vec<f32> = Vec.with_capacity(8u64)
 
         let _warm = forward_prefill(mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg,
-            mut rh, dev, p, g, q0, at8, s0, s1, w, lctx, false, true, mut ph) catch {
+            mut rh, dev, p, g, q0, at8, mut s0, mut s1, w, lctx, false, true, mut ph) catch {
             failure => { p.close()?; fail failure }
         }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
 
         let t0 = std.sys.Clock.now()
         let _got = forward_prefill(mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg,
-            mut rh, dev, p, g, q0, at8, s0, s1, w, lctx, false, true, mut ph) catch {
+            mut rh, dev, p, g, q0, at8, mut s0, mut s1, w, lctx, false, true, mut ph) catch {
             failure => { p.close()?; fail failure }
         }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }

@@ -142,7 +142,7 @@ test "p2a NVFP4 writers write the spec's cells and scales byte for byte" {
 
         // 1) kv_write (the per-position host-side writer), position 3.
         let (k3, v3) = p2f_kv(3u64)
-        kv_write(c, 0u64, 3u64, 3u64, k3.view_of(), v3.view_of())?
+        kv_write(mut c, 0u64, 3u64, 3u64, k3.view_of(), v3.view_of())?
         cuda.Gpu.sync()?
         cuda.Gpu.download(l3.cells, mut gotc.view_of_mut())?
         cuda.Gpu.download(l3.scales, mut gots.view_of_mut())?
@@ -155,7 +155,7 @@ test "p2a NVFP4 writers write the spec's cells and scales byte for byte" {
         let b5 = p2f_both(5u64)
         let d5 = cuda.Gpu.alloc(512u64 * 4u64)?
         cuda.Gpu.upload(d5, b5.view_of())?
-        kv_put_dev(c, 0u64, 3u64, 5u64, d5)?
+        kv_put_dev(mut c, 0u64, 3u64, 5u64, d5)?
         cuda.Gpu.sync()?
         cuda.Gpu.download(l3.cells, mut gotc.view_of_mut())?
         cuda.Gpu.download(l3.scales, mut gots.view_of_mut())?
@@ -169,7 +169,7 @@ test "p2a NVFP4 writers write the spec's cells and scales byte for byte" {
             cuda.Gpu.upload(dj, bj.view_of())?
             b8.push(dj)
         }
-        kv_put_dev8(c, 0u64, 3u64, 8u64,
+        kv_put_dev8(mut c, 0u64, 3u64, 8u64,
             b8[0u64], b8[1u64], b8[2u64], b8[3u64],
             b8[4u64], b8[5u64], b8[6u64], b8[7u64])?
         cuda.Gpu.sync()?
@@ -192,7 +192,7 @@ test "p2a NVFP4 writers write the spec's cells and scales byte for byte" {
         }
         let db = cuda.Gpu.alloc(rows * 512u64 * 4u64)?
         cuda.Gpu.upload(db, big.view_of())?
-        kv_put_dev64(c, 0u64, 3u64, 16u64, rows, db)?
+        kv_put_dev64(mut c, 0u64, 3u64, 16u64, rows, db)?
         cuda.Gpu.sync()?
         cuda.Gpu.download(l3.cells, mut gotc.view_of_mut())?
         cuda.Gpu.download(l3.scales, mut gots.view_of_mut())?
@@ -210,7 +210,7 @@ test "p2a NVFP4 writers write the spec's cells and scales byte for byte" {
             cuda.Gpu.upload(dj, bj.view_of())?
             b4.push(dj)
         }
-        kv_put_dev4(c, 3u64, 80u64, 81u64, 82u64, 83u64, b4[0u64], b4[1u64], b4[2u64], b4[3u64])?
+        kv_put_dev4(mut c, 3u64, 80u64, 81u64, 82u64, 83u64, b4[0u64], b4[1u64], b4[2u64], b4[3u64])?
         cuda.Gpu.sync()?
         let bad_l4: u64 = 0u64
         for j in 0..4u64 {
@@ -233,7 +233,7 @@ test "p2a NVFP4 writers write the spec's cells and scales byte for byte" {
             t4.push(dj)
         }
         cuda.Gpu.kv_pos_put(tab, 85u64, 86u64, 87u64, 88u64)?
-        kv_put_dev4_tab(c, 3u64, 84u64, 85u64, 86u64, 87u64,
+        kv_put_dev4_tab(mut c, 3u64, 84u64, 85u64, 86u64, 87u64,
             t4[0u64], t4[1u64], t4[2u64], t4[3u64], tab)?
         cuda.Gpu.sync()?
         let bad_tab: u64 = 0u64
@@ -250,7 +250,7 @@ test "p2a NVFP4 writers write the spec's cells and scales byte for byte" {
         // The windowed ring is still the int8 layout: a write there leaves 512-byte cells and the
         // four-scale rule's bytes (checked as "not zero" against the fp4 writer's reinterpretation).
         let (k0, v0) = p2f_kv(2u64)
-        kv_write(c, 0u64, 0u64, 2u64, k0.view_of(), v0.view_of())?
+        kv_write(mut c, 0u64, 0u64, 2u64, k0.view_of(), v0.view_of())?
         cuda.Gpu.sync()?
         let gl0 = kv_layer_at(c, 0u64, 0u64)?
         let g0c: Vec<f32> = blood_inference.zeros(gl0.cap * 512u64 / 4u64)
@@ -286,7 +286,7 @@ test "p2b every attention reader agrees with the scalar path on NVFP4 cells" {
             }
             cuda.Gpu.upload(buf, h.view_of())?
             for lane in 0..4u64 {
-                kv_put_dev64(c, lane, 3u64, pos0, rows, buf)?
+                kv_put_dev64(mut c, lane, 3u64, pos0, rows, buf)?
             }
         }
         cuda.Gpu.sync()?
@@ -465,8 +465,8 @@ test "p2c NVFP4 rate: four-lane m4 decode and 64-row H32 prefill at 262144" {
         assert b4 == 301989888u64
         let (kw, vw) = p2f_kv(P2F_CAP - 1u64)
         for lane in 0..4u64 {
-            kv_write(c8, lane, 3u64, P2F_CAP - 1u64, kw.view_of(), vw.view_of())?
-            kv_write(c4, lane, 3u64, P2F_CAP - 1u64, kw.view_of(), vw.view_of())?
+            kv_write(mut c8, lane, 3u64, P2F_CAP - 1u64, kw.view_of(), vw.view_of())?
+            kv_write(mut c4, lane, 3u64, P2F_CAP - 1u64, kw.view_of(), vw.view_of())?
         }
         let qh = blood_inference.pattern(32u64 * 128u64, 11u64)
         for lane in 0..4u64 {

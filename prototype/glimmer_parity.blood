@@ -59,7 +59,7 @@ test "the Blood forward pass predicts Paris, as the numpy reference does" {
             }
         }
         let spent: Vec<f32> = Vec.with_capacity(0u64)
-        let logits = forward(dev, p, gguf, FIXTURE_TOKENS, mut trace, empty, mut spent) catch {
+        let logits = forward(dev, p, gguf, FIXTURE_TOKENS, mut trace, mut empty, mut spent) catch {
             failure => {
                 p.close()?
                 fail failure
@@ -159,7 +159,7 @@ test "the int8 cache holds the forward pass to the same Paris" {
         }
         let trace: Vec<f32> = Vec.with_capacity(0u64)
         let spent: Vec<f32> = Vec.with_capacity(0u64)
-        let logits = forward(fresh, p, gguf, FIXTURE_TOKENS, mut trace, cache, mut spent) catch {
+        let logits = forward(fresh, p, gguf, FIXTURE_TOKENS, mut trace, mut cache, mut spent) catch {
             failure => {
                 p.close()?
                 fail failure
@@ -216,7 +216,7 @@ test "prefill and one token of continuation match one pass over all five" {
 
         // one pass over all five
         let whole = kv_new_sized(1u64, FIXTURE_TOKENS.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let one_shot = forward(fresh, p, gguf, FIXTURE_TOKENS, mut trace, whole, mut spent) catch { failure => { p.close()?; fail failure } }
+        let one_shot = forward(fresh, p, gguf, FIXTURE_TOKENS, mut trace, mut whole, mut spent) catch { failure => { p.close()?; fail failure } }
         kv_free(whole)
 
         // four prefilled, then one continued at position 4
@@ -224,8 +224,8 @@ test "prefill and one token of continuation match one pass over all five" {
         let caps: Vec<f32> = Vec.with_capacity(2u64 * 6656u64)
         let head: [u32; 4] = [FIXTURE_TOKENS[0], FIXTURE_TOKENS[1], FIXTURE_TOKENS[2], FIXTURE_TOKENS[3]]
         let last: [u32; 1] = [FIXTURE_TOKENS[4]]
-        let _pre = forward_at(fresh, p, gguf, head, 0u64, mut trace, split, mut spent, mut caps) catch { failure => { p.close()?; fail failure } }
-        let stepped = forward_at(fresh, p, gguf, last, 4u64, mut trace, split, mut spent, mut caps) catch { failure => { p.close()?; fail failure } }
+        let _pre = forward_at(fresh, p, gguf, head, 0u64, mut trace, mut split, mut spent, mut caps) catch { failure => { p.close()?; fail failure } }
+        let stepped = forward_at(fresh, p, gguf, last, 4u64, mut trace, mut split, mut spent, mut caps) catch { failure => { p.close()?; fail failure } }
         kv_free(split)
         p.close()?
 

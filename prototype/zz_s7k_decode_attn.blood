@@ -113,8 +113,8 @@ test "s7k the decode step's attention at 262144, four lanes" {
             cuda.Gpu.upload(c.lanes[lane].scratch.q, q.view_of())?
             let kw = blood_inference.pattern(KV_ROWS, 3u64)
             let vw = blood_inference.pattern(KV_ROWS, 5u64)
-            kv_write(c, lane, S7K_LAYER_WINDOW, WINDOW - 1u64, kw.view_of(), vw.view_of())?
-            kv_write(c, lane, S7K_LAYER_GLOBAL, S7K_CAP - 1u64, kw.view_of(), vw.view_of())?
+            kv_write(mut c, lane, S7K_LAYER_WINDOW, WINDOW - 1u64, kw.view_of(), vw.view_of())?
+            kv_write(mut c, lane, S7K_LAYER_GLOBAL, S7K_CAP - 1u64, kw.view_of(), vw.view_of())?
         }
 
         // The windowed 51 of a step's 68 calls: batched over four lanes.

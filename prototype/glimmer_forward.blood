@@ -198,13 +198,13 @@ pub fn forward(
     g: pack.Section,
     tokens: [u32],
     mut trace: Vec<f32>,
-    kv: KvCache,
+    mut kv: KvCache,
     mut spent: Vec<f32>,
 ) -> Vec<f32>
     needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
     let ignored: Vec<f32> = Vec.with_capacity(0u64)
-    forward_at(dev, p, g, tokens, 0u64, mut trace, kv, mut spent, mut ignored)?
+    forward_at(dev, p, g, tokens, 0u64, mut trace, mut kv, mut spent, mut ignored)?
 }
 
 pub fn forward_at(
@@ -214,7 +214,7 @@ pub fn forward_at(
     tokens: [u32],
     at: u64,
     mut trace: Vec<f32>,
-    kv: KvCache,
+    mut kv: KvCache,
     mut spent: Vec<f32>,
     mut caps: Vec<f32>,
     layers: u64 = N_LAYER,
@@ -327,7 +327,7 @@ pub fn forward_at(
             // vector and does it here, which is the same arithmetic at a thousandth of the speed.
             let seen = at + t + 1u64
             let attn = if kv.lanes.len() > 0u64 {
-                kv_write(kv, 0u64, l, at + t, key_new.view_of(), val_new.view_of())?
+                kv_write(mut kv, 0u64, l, at + t, key_new.view_of(), val_new.view_of())?
                 kv_attend(kv, 0u64, l, q.view_of(), seen)?
             } else {
                 for i in 0..kd {

@@ -43,7 +43,7 @@ test "s7j the batched full-span call at 262144, swept over groups" {
         cuda.Gpu.upload(c.lanes[0u64].scratch.q, q.view_of())?
         let kw = blood_inference.pattern(KV_ROWS, 3u64)
         let vw = blood_inference.pattern(KV_ROWS, 5u64)
-        kv_write(c, 0u64, BIGN_LAYER, BIGN_CAP - 1u64, kw.view_of(), vw.view_of())?
+        kv_write(mut c, 0u64, BIGN_LAYER, BIGN_CAP - 1u64, kw.view_of(), vw.view_of())?
         let l = kv_layer_at(c, 0u64, BIGN_LAYER)?
         let npos0 = BIGN_CAP - 8u64
         std.sys.Stdio.write_out("s7j batched full-span at 262136, one lane, eight positions\n")?

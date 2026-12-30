@@ -262,7 +262,7 @@ pub fn layer_res(
     dev: Dev,
     l: u64,
     pos: u64,
-    kv: KvCache,
+    mut kv: KvCache,
     lane: u64,
     w: RunW,
     step: u64,
@@ -301,7 +301,7 @@ pub fn layer_res(
     cuda.Gpu.res_qk(r.q, r.kvbuf, r.qg, 2u64 * Q_ROWS, q_scale, r.cos, r.sin, HEAD_DIM, N_HEAD,
         N_HEAD_KV, rope, RMS_EPS)?
     cuda.Gpu.res_copy(r.kvbuf, KV_ROWS, r.qg, 2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
-    kv_put_dev(kv, lane, l, pos, r.kvbuf)?
+    kv_put_dev(mut kv, lane, l, pos, r.kvbuf)?
     kv_attend_dev(kv, lane, l, r.q, r.attn, seen)?
 
     // the per-channel gate on the attention output, then the output projection
@@ -351,8 +351,8 @@ pub fn forward_looped_res(
     g: pack.Section,
     tokens: [u32],
     at: u64,
-    kv0: KvCache,
-    kv1: KvCache,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
     w: RunW,
     lctx: LoopDev,
     record: bool,
@@ -392,7 +392,7 @@ pub fn forward_looped_res(
             if l == CORE_START {
                 cuda.Gpu.download_at(mut anchor.view_of_mut(), 0u64, r.resid, 0u64, EMBED)?
             }
-            layer_res(mut r, dev, l, pos, kv0, lane, w, 0u64, false, seen)?
+            layer_res(mut r, dev, l, pos, mut kv0, lane, w, 0u64, false, seen)?
         }
         if looping {
         cuda.Gpu.download_at(mut mprev.view_of_mut(), 0u64, r.resid, 0u64, EMBED)?
@@ -422,7 +422,7 @@ pub fn forward_looped_res(
                     cuda.Gpu.upload(r.resid, mixed.view_of())?
                 }
             }
-            layer_res(mut r, dev, l, pos, kv1, lane, w, i, true, seen)?
+            layer_res(mut r, dev, l, pos, mut kv1, lane, w, i, true, seen)?
             // The core stream, for the one comparison that can say which step of the loop diverged. Off
             // unless asked for, because reading the residual back is a wait.
             if record && t + 1u64 == tokens.len() {
@@ -442,7 +442,7 @@ pub fn forward_looped_res(
         let t_coda = std.sys.Clock.now()
         // the coda: the layers after the core, once, on the stream pass 1 produced
         for l in CORE_END..N_LAYER {
-            layer_res(mut r, dev, l, pos, kv0, lane, w, 0u64, false, seen)?
+            layer_res(mut r, dev, l, pos, mut kv0, lane, w, 0u64, false, seen)?
         }
         if record {
             cuda.Gpu.sync()?
@@ -759,28 +759,28 @@ test "the resident loop lands where the host loop lands, and costs less" {
         let d0 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let d1 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
 
-        let host = forward_looped_at(dev, p, gguf, five, 0u64, mut trace, h0, h1, mut spent, w, lctx,
+        let host = forward_looped_at(dev, p, gguf, five, 0u64, mut trace, mut h0, mut h1, mut spent, w, lctx,
             mut sink) catch { failure => { p.close()?; fail failure } }
-        let mine = forward_looped_res(mut r, dev, p, gguf, five, 0u64, c0, c1, w, lctx, false, mut sink, mut tail) catch {
+        let mine = forward_looped_res(mut r, dev, p, gguf, five, 0u64, mut c0, mut c1, w, lctx, false, mut sink, mut tail) catch {
             failure => { p.close()?; fail failure }
         }
 
         // a prefill then six decode steps, both paths: the serving shape, not a batch of five
-        let _hp = forward_looped_at(dev, p, gguf, five, 0u64, mut trace, h0, h1, mut spent, w, lctx,
+        let _hp = forward_looped_at(dev, p, gguf, five, 0u64, mut trace, mut h0, mut h1, mut spent, w, lctx,
             mut sink) catch { failure => { p.close()?; fail failure } }
         let t2 = std.sys.Clock.now()
         for i in 0..6u64 {
-            let _h = forward_looped_at(dev, p, gguf, one, five.len() + i, mut trace, h0, h1, mut spent, w,
+            let _h = forward_looped_at(dev, p, gguf, one, five.len() + i, mut trace, mut h0, mut h1, mut spent, w,
                 lctx, mut sink) catch { failure => { p.close()?; fail failure } }
         }
         let host_tok_us = (std.sys.Clock.now() - t2) / 6000u64
 
-        let _rp = forward_looped_res(mut r, dev, p, gguf, five, 0u64, d0, d1, w, lctx, false, mut sink, mut tail) catch {
+        let _rp = forward_looped_res(mut r, dev, p, gguf, five, 0u64, mut d0, mut d1, w, lctx, false, mut sink, mut tail) catch {
             failure => { p.close()?; fail failure }
         }
         let t3 = std.sys.Clock.now()
         for i in 0..6u64 {
-            let _x = forward_looped_res(mut r, dev, p, gguf, one, five.len() + i, d0, d1, w, lctx, false, mut sink, mut tail) catch {
+            let _x = forward_looped_res(mut r, dev, p, gguf, one, five.len() + i, mut d0, mut d1, w, lctx, false, mut sink, mut tail) catch {
                 failure => { p.close()?; fail failure }
             }
         }
@@ -853,7 +853,7 @@ test "each resident layer leaves the residual where the host layer left it" {
         let kc = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
 
         // pass 0 over the layers up to the coda for every token, which is where the loop's pass 0 stops
-        let _base = forward_at(dev, p, gguf, five, 0u64, mut trace, kh, mut spent, mut caps, CORE_END) catch {
+        let _base = forward_at(dev, p, gguf, five, 0u64, mut trace, mut kh, mut spent, mut caps, CORE_END) catch {
             failure => { p.close()?; fail failure }
         }
 
@@ -869,7 +869,7 @@ test "each resident layer leaves the residual where the host layer left it" {
                 cuda.Gpu.res_norm(r.resid, r.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64, EMBED,
                     RMS_EPS)?
                 for l in 0..CORE_END {
-                    layer_res(mut r, dev, l, t, kc, 0u64, w, 0u64, false, t + 1u64)?
+                    layer_res(mut r, dev, l, t, mut kc, 0u64, w, 0u64, false, t + 1u64)?
                     cuda.Gpu.download_at(mut held.view_of_mut(), 0u64, r.resid, 0u64, EMBED)?
                     let mine = rms_of(held.view_of())
                     let theirs = trace[(t * CORE_END + l) * 7u64 + 6u64]
@@ -931,9 +931,9 @@ test "each resident core step lands where the host core stream does" {
         let kc0 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let kc1 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
 
-        let host_logits = forward_looped_at(dev, p, gguf, one, 0u64, mut trace, kh0, kh1, mut spent, w, lctx,
+        let host_logits = forward_looped_at(dev, p, gguf, one, 0u64, mut trace, mut kh0, mut kh1, mut spent, w, lctx,
             mut theirs) catch { failure => { p.close()?; fail failure } }
-        let mine_logits = forward_looped_res(mut r, dev, p, gguf, one, 0u64, kc0, kc1, w, lctx, true, mut mine, mut sink) catch {
+        let mine_logits = forward_looped_res(mut r, dev, p, gguf, one, 0u64, mut kc0, mut kc1, w, lctx, true, mut mine, mut sink) catch {
             failure => { p.close()?; fail failure }
         }
         // The logits for the same single token, which is the comparison the core stream cannot make: it is
@@ -1014,18 +1014,18 @@ test "measure where a resident token's time goes" {
         let d0 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let d1 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
 
-        let warmed = forward_looped_res(mut r, dev, p, gguf, five, 0u64, d0, d1, w, lctx, false, mut sink,
+        let warmed = forward_looped_res(mut r, dev, p, gguf, five, 0u64, mut d0, mut d1, w, lctx, false, mut sink,
             mut tail) catch { failure => { p.close()?; fail failure } }
         let _w = warmed
         // six decode steps, the last one measured through the recorder
         let i = 0u64
         while i + 1u64 < 6u64 {
-            let _x = forward_looped_res(mut r, dev, p, gguf, one, five.len() + i, d0, d1, w, lctx, false,
+            let _x = forward_looped_res(mut r, dev, p, gguf, one, five.len() + i, mut d0, mut d1, w, lctx, false,
                 mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
             i = i + 1u64
         }
         let t0 = std.sys.Clock.now()
-        let _last = forward_looped_res(mut r, dev, p, gguf, one, five.len() + 5u64, d0, d1, w, lctx, true,
+        let _last = forward_looped_res(mut r, dev, p, gguf, one, five.len() + 5u64, mut d0, mut d1, w, lctx, true,
             mut tail, mut phases) catch { failure => { p.close()?; fail failure } }
         let whole_us = (std.sys.Clock.now() - t0) / 1000u64
 
@@ -1197,7 +1197,7 @@ test "every position's logits land where the numpy oracle put them" {
             }
             // The same cache every time: a prefix rewritten from position 0 puts the same keys back in the
             // same slots, so a run never has to reset it.
-            let lg = forward_looped_res(mut r, dev, p, gguf, prefix.view_of(), 0u64, c0, c1, w, lctx, false,
+            let lg = forward_looped_res(mut r, dev, p, gguf, prefix.view_of(), 0u64, mut c0, mut c1, w, lctx, false,
                 mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
             let base = (n - 1u64) * VOCAB_ROWS
             let worst: f32 = 0.0f32
@@ -1278,7 +1278,7 @@ pub fn layer_res4(
     pos1: u64,
     pos2: u64,
     pos3: u64,
-    k0: KvCache,
+    mut k0: KvCache,
     k1: KvCache,
     k2: KvCache,
     k3: KvCache,
@@ -1341,9 +1341,9 @@ pub fn layer_res4(
     // The four lanes' writes as one launch (8.52): 68 launches a step instead of 272,
     // bit-identical to the four calls it replaces.
     if tab.handle != 0u64 {
-        kv_put_dev4_tab(k0, l, pos0, pos1, pos2, pos3, r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf, tab)?
+        kv_put_dev4_tab(mut k0, l, pos0, pos1, pos2, pos3, r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf, tab)?
     } else {
-        kv_put_dev4(k0, l, pos0, pos1, pos2, pos3, r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf)?
+        kv_put_dev4(mut k0, l, pos0, pos1, pos2, pos3, r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf)?
     }
     // The four lanes' attention through `kv_attend_dev4`, which batches the four launches into one
     // pair wherever a lane's own launch would leave the wave underfilled -- the windowed ring runs
@@ -1530,10 +1530,10 @@ test "four lanes through one layer match four single-lane layers" {
                 } else {
                     cuda.Gpu.upload(r3.resid, got3)?
                 }
-                layer_res(mut r0, dev, l, b0 + t, ka, 0u64, w, step, true, b0 + t + 1u64)?
-                layer_res(mut r1, dev, l, b1 + t, kb, 0u64, w, step, true, b1 + t + 1u64)?
-                layer_res(mut r2, dev, l, b2 + t, kc2, 0u64, w, step, true, b2 + t + 1u64)?
-                layer_res(mut r3, dev, l, b3 + t, kd, 0u64, w, step, true, b3 + t + 1u64)?
+                layer_res(mut r0, dev, l, b0 + t, mut ka, 0u64, w, step, true, b0 + t + 1u64)?
+                layer_res(mut r1, dev, l, b1 + t, mut kb, 0u64, w, step, true, b1 + t + 1u64)?
+                layer_res(mut r2, dev, l, b2 + t, mut kc2, 0u64, w, step, true, b2 + t + 1u64)?
+                layer_res(mut r3, dev, l, b3 + t, mut kd, 0u64, w, step, true, b3 + t + 1u64)?
                 cuda.Gpu.download(r0.resid, mut ref0.view_of_mut())?
                 cuda.Gpu.download(r1.resid, mut ref1.view_of_mut())?
                 cuda.Gpu.download(r2.resid, mut ref2.view_of_mut())?
@@ -1561,7 +1561,7 @@ test "four lanes through one layer match four single-lane layers" {
                     cuda.Gpu.upload(r3.resid, got3)?
                 }
                 layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, b0 + t, b1 + t, b2 + t, b3 + t,
-                    k4, k4, k4, k4, w, step, true, step_eager().tab)?
+                    mut k4, k4, k4, k4, w, step, true, step_eager().tab)?
                 cuda.Gpu.download(r0.resid, mut got0.view_of_mut())?
                 cuda.Gpu.download(r1.resid, mut got1.view_of_mut())?
                 cuda.Gpu.download(r2.resid, mut got2.view_of_mut())?
@@ -1667,8 +1667,8 @@ pub fn forward_looped_res4(
     at1: u64,
     at2: u64,
     at3: u64,
-    kv0: KvCache,
-    kv1: KvCache,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
     w: RunW,
     lctx: LoopDev,
     record: bool,
@@ -1765,7 +1765,7 @@ pub fn forward_looped_res4(
                     cuda.Gpu.download_at(mut anchor3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
                 }
             }
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, kv0, kv0, kv0,
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, mut kv0, kv0, kv0,
                 kv0, w, 0u64, false, sm.tab)?
         }
         if looping {
@@ -1847,7 +1847,7 @@ pub fn forward_looped_res4(
                     }
                 }
             }
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, kv1, kv1, kv1,
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, mut kv1, kv1, kv1,
                 kv1, w, i, true, sm.tab)?
             // lane 0's core stream, for the one comparison that can say which step of the loop diverged
             if record && t + 1u64 == n {
@@ -1866,7 +1866,7 @@ pub fn forward_looped_res4(
         let t_coda = std.sys.Clock.now()
         // the coda: the layers after the core, once, on the stream pass 1 produced
         for l in CORE_END..N_LAYER {
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, kv0, kv0, kv0,
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, mut kv0, kv0, kv0,
                 kv0, w, 0u64, false, sm.tab)?
         }
         if record && !capturing {
@@ -2020,7 +2020,7 @@ priv fn parity_probe(at: u64, i: u64, salt: u64) -> f32 {
 /// Fill one lane's caches up to `upto` positions with keys and values both sides of a comparison share, so
 /// a layer that attends over positions before its own reads a cell that was written rather than whatever
 /// the allocation held.
-priv fn parity_prefill(c: KvCache, lane: u64, upto: u64) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+priv fn parity_prefill(mut c: KvCache, lane: u64, upto: u64) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     for l in 0..N_LAYER {
         let lay = c.lanes[lane].layers[l]
         if lay.present {
@@ -2031,7 +2031,7 @@ priv fn parity_prefill(c: KvCache, lane: u64, upto: u64) -> () needs { cuda.Gpu 
                     k.push(parity_probe(l * 31u64 + pos, i, 3u64) / 8.0f32)
                     v.push(parity_probe(l * 31u64 + pos, i, 5u64) / 8.0f32)
                 }
-                kv_write(c, lane, l, pos, k.view_of(), v.view_of())?
+                kv_write(mut c, lane, l, pos, k.view_of(), v.view_of())?
             }
         }
     }
@@ -2140,17 +2140,17 @@ test "four lanes through one layer compute what four single lanes compute" {
 
         // sixteen positions written on both sides, so no layer reads a cell nobody wrote
         for lane in 0..4u64 {
-            parity_prefill(m0, lane, 16u64) catch { failure => { p.close()?; fail failure } }
-            parity_prefill(m1, lane, 16u64) catch { failure => { p.close()?; fail failure } }
+            parity_prefill(mut m0, lane, 16u64) catch { failure => { p.close()?; fail failure } }
+            parity_prefill(mut m1, lane, 16u64) catch { failure => { p.close()?; fail failure } }
         }
-        parity_prefill(a0, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
-        parity_prefill(a1, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
-        parity_prefill(b0, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
-        parity_prefill(b1, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
-        parity_prefill(c0, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
-        parity_prefill(c1, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
-        parity_prefill(d0, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
-        parity_prefill(d1, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
+        parity_prefill(mut a0, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
+        parity_prefill(mut a1, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
+        parity_prefill(mut b0, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
+        parity_prefill(mut b1, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
+        parity_prefill(mut c0, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
+        parity_prefill(mut c1, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
+        parity_prefill(mut d0, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
+        parity_prefill(mut d1, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
 
         // the state a token enters the stack in, the way `forward_looped_res` uploads it, and the layers
         // probed: the first, one before the core, the core's first two, and its last
@@ -2165,12 +2165,12 @@ test "four lanes through one layer compute what four single lanes compute" {
                 row.view_of()) catch { failure => { p.close()?; fail failure } }
 
             let fc = if core { m1 } else { m0 }
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, fc, fc, fc, fc, w,
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, mut fc, fc, fc, fc, w,
                 0u64, false, step_eager().tab) catch { failure => { p.close()?; fail failure } }
-            layer_res(mut s0, dev, l, pos0, if core { a1 } else { a0 }, 0u64, w, 0u64, false, pos0 + 1u64) catch { failure => { p.close()?; fail failure } }
-            layer_res(mut s1, dev, l, pos1, if core { b1 } else { b0 }, 0u64, w, 0u64, false, pos1 + 1u64) catch { failure => { p.close()?; fail failure } }
-            layer_res(mut s2, dev, l, pos2, if core { c1 } else { c0 }, 0u64, w, 0u64, false, pos2 + 1u64) catch { failure => { p.close()?; fail failure } }
-            layer_res(mut s3, dev, l, pos3, if core { d1 } else { d0 }, 0u64, w, 0u64, false, pos3 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s0, dev, l, pos0, mut if core { a1 } else { a0 }, 0u64, w, 0u64, false, pos0 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s1, dev, l, pos1, mut if core { b1 } else { b0 }, 0u64, w, 0u64, false, pos1 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s2, dev, l, pos2, mut if core { c1 } else { c0 }, 0u64, w, 0u64, false, pos2 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s3, dev, l, pos3, mut if core { d1 } else { d0 }, 0u64, w, 0u64, false, pos3 + 1u64) catch { failure => { p.close()?; fail failure } }
 
             let h0 = parity_resid(r0) catch { failure => { p.close()?; fail failure } }
             let h1 = parity_resid(r1) catch { failure => { p.close()?; fail failure } }
@@ -2213,12 +2213,12 @@ test "four lanes through one layer compute what four single lanes compute" {
         for l in 0..CORE_END {
             let core = l >= CORE_START && l < CORE_END
             let fc = if core { m1 } else { m0 }
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, fc, fc, fc, fc, w,
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, mut fc, fc, fc, fc, w,
                 0u64, false, step_eager().tab) catch { failure => { p.close()?; fail failure } }
-            layer_res(mut s0, dev, l, pos0, if core { a1 } else { a0 }, 0u64, w, 0u64, false, pos0 + 1u64) catch { failure => { p.close()?; fail failure } }
-            layer_res(mut s1, dev, l, pos1, if core { b1 } else { b0 }, 0u64, w, 0u64, false, pos1 + 1u64) catch { failure => { p.close()?; fail failure } }
-            layer_res(mut s2, dev, l, pos2, if core { c1 } else { c0 }, 0u64, w, 0u64, false, pos2 + 1u64) catch { failure => { p.close()?; fail failure } }
-            layer_res(mut s3, dev, l, pos3, if core { d1 } else { d0 }, 0u64, w, 0u64, false, pos3 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s0, dev, l, pos0, mut if core { a1 } else { a0 }, 0u64, w, 0u64, false, pos0 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s1, dev, l, pos1, mut if core { b1 } else { b0 }, 0u64, w, 0u64, false, pos1 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s2, dev, l, pos2, mut if core { c1 } else { c0 }, 0u64, w, 0u64, false, pos2 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s3, dev, l, pos3, mut if core { d1 } else { d0 }, 0u64, w, 0u64, false, pos3 + 1u64) catch { failure => { p.close()?; fail failure } }
             let h0 = parity_resid(r0) catch { failure => { p.close()?; fail failure } }
             let h1 = parity_resid(r1) catch { failure => { p.close()?; fail failure } }
             let h2 = parity_resid(r2) catch { failure => { p.close()?; fail failure } }
@@ -2341,26 +2341,26 @@ test "four lanes through the loop predict what four single lanes predict" {
 
         // the prefix, through the merged path for the merged caches and a lane at a time for the reference
         let _pre0 = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, x0, x1, x2, x3,
-            0u64, 0u64, 0u64, 0u64, m0, m1, w, lctx, false, step_eager(), mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
-        let _pre1 = forward_looped_res(mut r0, dev, p, g, x0, 0u64, a0, a1, w, lctx, false,
+            0u64, 0u64, 0u64, 0u64, mut m0, mut m1, w, lctx, false, step_eager(), mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        let _pre1 = forward_looped_res(mut r0, dev, p, g, x0, 0u64, mut a0, mut a1, w, lctx, false,
             mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let _pre2 = forward_looped_res(mut r1, dev, p, g, x1, 0u64, b0, b1, w, lctx, false,
+        let _pre2 = forward_looped_res(mut r1, dev, p, g, x1, 0u64, mut b0, mut b1, w, lctx, false,
             mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let _pre3 = forward_looped_res(mut r2, dev, p, g, x2, 0u64, c0, c1, w, lctx, false,
+        let _pre3 = forward_looped_res(mut r2, dev, p, g, x2, 0u64, mut c0, mut c1, w, lctx, false,
             mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let _pre4 = forward_looped_res(mut r3, dev, p, g, x3, 0u64, d0, d1, w, lctx, false,
+        let _pre4 = forward_looped_res(mut r3, dev, p, g, x3, 0u64, mut d0, mut d1, w, lctx, false,
             mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let ref0 = forward_looped_res(mut r0, dev, p, g, t0, at0, a0, a1, w, lctx, false,
+        let ref0 = forward_looped_res(mut r0, dev, p, g, t0, at0, mut a0, mut a1, w, lctx, false,
             mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let ref1 = forward_looped_res(mut r1, dev, p, g, t1, at1, b0, b1, w, lctx, false,
+        let ref1 = forward_looped_res(mut r1, dev, p, g, t1, at1, mut b0, mut b1, w, lctx, false,
             mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let ref2 = forward_looped_res(mut r2, dev, p, g, t2, at2, c0, c1, w, lctx, false,
+        let ref2 = forward_looped_res(mut r2, dev, p, g, t2, at2, mut c0, mut c1, w, lctx, false,
             mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let ref3 = forward_looped_res(mut r3, dev, p, g, t3, at3, d0, d1, w, lctx, false,
+        let ref3 = forward_looped_res(mut r3, dev, p, g, t3, at3, mut d0, mut d1, w, lctx, false,
             mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
 
         let got = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0,
-            t1, t2, t3, at0, at1, at2, at3, m0, m1, w, lctx, false, step_eager(),
+            t1, t2, t3, at0, at1, at2, at3, mut m0, mut m1, w, lctx, false, step_eager(),
             mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
 
         let w0 = worst_of(ref0.view_of(), got.l0.view_of())
@@ -2476,14 +2476,14 @@ test "four lanes predict sixteen tokens on a context each lane wrote" {
 
         // the context, written by whichever path will read it
         let _pre0 = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, c0, c1, c2, c3,
-            0u64, 0u64, 0u64, 0u64, m0, m1, w, lctx, false, step_eager(), mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
-        let _pre1 = forward_looped_res(mut r0, dev, p, g, c0, 0u64, a0, a1, w, lctx, false,
+            0u64, 0u64, 0u64, 0u64, mut m0, mut m1, w, lctx, false, step_eager(), mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        let _pre1 = forward_looped_res(mut r0, dev, p, g, c0, 0u64, mut a0, mut a1, w, lctx, false,
             mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let _pre2 = forward_looped_res(mut r1, dev, p, g, c1, 0u64, b0, b1, w, lctx, false,
+        let _pre2 = forward_looped_res(mut r1, dev, p, g, c1, 0u64, mut b0, mut b1, w, lctx, false,
             mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let _pre3 = forward_looped_res(mut r2, dev, p, g, c2, 0u64, c0c, c1c, w, lctx, false,
+        let _pre3 = forward_looped_res(mut r2, dev, p, g, c2, 0u64, mut c0c, mut c1c, w, lctx, false,
             mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let _pre4 = forward_looped_res(mut r3, dev, p, g, c3, 0u64, d0, d1, w, lctx, false,
+        let _pre4 = forward_looped_res(mut r3, dev, p, g, c3, 0u64, mut d0, mut d1, w, lctx, false,
             mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
 
         // A prefix at a time, so every step is compared and not only the last: the caches are never reset,
@@ -2507,16 +2507,16 @@ test "four lanes predict sixteen tokens on a context each lane wrote" {
                 f2q.push(q2[i])
                 f3q.push(q3[i])
             }
-            let ref0 = forward_looped_res(mut r0, dev, p, g, f0q.view_of(), at, a0, a1, w, lctx, false,
+            let ref0 = forward_looped_res(mut r0, dev, p, g, f0q.view_of(), at, mut a0, mut a1, w, lctx, false,
                 mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-            let ref1 = forward_looped_res(mut r1, dev, p, g, f1q.view_of(), at, b0, b1, w, lctx, false,
+            let ref1 = forward_looped_res(mut r1, dev, p, g, f1q.view_of(), at, mut b0, mut b1, w, lctx, false,
                 mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-            let ref2 = forward_looped_res(mut r2, dev, p, g, f2q.view_of(), at, c0c, c1c, w, lctx, false,
+            let ref2 = forward_looped_res(mut r2, dev, p, g, f2q.view_of(), at, mut c0c, mut c1c, w, lctx, false,
                 mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-            let ref3 = forward_looped_res(mut r3, dev, p, g, f3q.view_of(), at, d0, d1, w, lctx, false,
+            let ref3 = forward_looped_res(mut r3, dev, p, g, f3q.view_of(), at, mut d0, mut d1, w, lctx, false,
                 mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
             let got = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, f0q.view_of(),
-                f1q.view_of(), f2q.view_of(), f3q.view_of(), at, at, at, at, m0, m1, w, lctx, false, step_eager(),
+                f1q.view_of(), f2q.view_of(), f3q.view_of(), at, at, at, at, mut m0, mut m1, w, lctx, false, step_eager(),
                 mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
 
             let d0 = worst_of(ref0.view_of(), got.l0.view_of())
@@ -2663,7 +2663,7 @@ pub fn layer_res8(
     dev: Dev,
     l: u64,
     pos0: u64,
-    kv: KvCache,
+    mut kv: KvCache,
     lane: u64,
     w: RunW,
     step: u64,
@@ -2776,7 +2776,7 @@ pub fn layer_res8(
     // only a batch whose spans split into different group counts falls to the interleaved arm.
     if kv_batch_ok(kv, lane, l, pos0, PREFILL_K)? {
         // The eight writes in one launch (8.70), then one attention launch over their queries.
-        kv_put_dev8(kv, lane, l, pos0,
+        kv_put_dev8(mut kv, lane, l, pos0,
             r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf,
             r4.kvbuf, r5.kvbuf, r6.kvbuf, r7.kvbuf)?
         kv_attend_dev8(kv, lane, l, r0.q, r1.q, r2.q, r3.q, r4.q, r5.q, r6.q, r7.q,
@@ -2786,7 +2786,7 @@ pub fn layer_res8(
         // Wrapped windowed ring (8.72): snapshot the eight slots, write the batch in one launch,
         // then one attention launch whose staging reads the snapshot wherever a later write landed.
         kv_snap_dev8(kv, lane, l, pos0)?
-        kv_put_dev8(kv, lane, l, pos0,
+        kv_put_dev8(mut kv, lane, l, pos0,
             r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf,
             r4.kvbuf, r5.kvbuf, r6.kvbuf, r7.kvbuf)?
         kv_attend_dev8_wrap(kv, lane, l, r0.q, r1.q, r2.q, r3.q, r4.q, r5.q, r6.q, r7.q,
@@ -2795,21 +2795,21 @@ pub fn layer_res8(
     } else {
         // Cell j is written before position j attends, in position order: the ring a window layer
         // reads must not hold a position this one is not allowed to see.
-        kv_put_dev(kv, lane, l, pos0, r0.kvbuf)?
+        kv_put_dev(mut kv, lane, l, pos0, r0.kvbuf)?
         kv_attend_dev(kv, lane, l, r0.q, r0.attn, pos0 + 1u64)?
-        kv_put_dev(kv, lane, l, pos0 + 1u64, r1.kvbuf)?
+        kv_put_dev(mut kv, lane, l, pos0 + 1u64, r1.kvbuf)?
         kv_attend_dev(kv, lane, l, r1.q, r1.attn, pos0 + 1u64 + 1u64)?
-        kv_put_dev(kv, lane, l, pos0 + 2u64, r2.kvbuf)?
+        kv_put_dev(mut kv, lane, l, pos0 + 2u64, r2.kvbuf)?
         kv_attend_dev(kv, lane, l, r2.q, r2.attn, pos0 + 2u64 + 1u64)?
-        kv_put_dev(kv, lane, l, pos0 + 3u64, r3.kvbuf)?
+        kv_put_dev(mut kv, lane, l, pos0 + 3u64, r3.kvbuf)?
         kv_attend_dev(kv, lane, l, r3.q, r3.attn, pos0 + 3u64 + 1u64)?
-        kv_put_dev(kv, lane, l, pos0 + 4u64, r4.kvbuf)?
+        kv_put_dev(mut kv, lane, l, pos0 + 4u64, r4.kvbuf)?
         kv_attend_dev(kv, lane, l, r4.q, r4.attn, pos0 + 4u64 + 1u64)?
-        kv_put_dev(kv, lane, l, pos0 + 5u64, r5.kvbuf)?
+        kv_put_dev(mut kv, lane, l, pos0 + 5u64, r5.kvbuf)?
         kv_attend_dev(kv, lane, l, r5.q, r5.attn, pos0 + 5u64 + 1u64)?
-        kv_put_dev(kv, lane, l, pos0 + 6u64, r6.kvbuf)?
+        kv_put_dev(mut kv, lane, l, pos0 + 6u64, r6.kvbuf)?
         kv_attend_dev(kv, lane, l, r6.q, r6.attn, pos0 + 6u64 + 1u64)?
-        kv_put_dev(kv, lane, l, pos0 + 7u64, r7.kvbuf)?
+        kv_put_dev(mut kv, lane, l, pos0 + 7u64, r7.kvbuf)?
         kv_attend_dev(kv, lane, l, r7.q, r7.attn, pos0 + 7u64 + 1u64)?
     }
 
@@ -2933,8 +2933,8 @@ pub fn forward_prefill(
     g: pack.Section,
     tokens: [u32],
     at: u64,
-    kv0: KvCache,
-    kv1: KvCache,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
     w: RunW,
     lctx: LoopDev,
     record: bool,
@@ -3055,7 +3055,7 @@ pub fn forward_prefill(
             }
         }
         layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-            dev, l, at, kv0, lane, w, 0u64, false, attn_depth)?
+            dev, l, at, mut kv0, lane, w, 0u64, false, attn_depth)?
     }
     if looping {
     if lctx.card {
@@ -3186,7 +3186,7 @@ pub fn forward_prefill(
             }
         }
         layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-            dev, l, at, kv1, lane, w, i, true, attn_depth)?
+            dev, l, at, mut kv1, lane, w, i, true, attn_depth)?
     }
     if record {
         cuda.Gpu.sync()?
@@ -3197,7 +3197,7 @@ pub fn forward_prefill(
     // the coda: the layers after the core, once, on the stream pass 1 produced
     for l in CORE_END..N_LAYER {
         layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-            dev, l, at, kv0, lane, w, 0u64, false, attn_depth)?
+            dev, l, at, mut kv0, lane, w, 0u64, false, attn_depth)?
     }
     if record {
         cuda.Gpu.sync()?
@@ -3348,7 +3348,7 @@ pub fn layer_res_l8(
     pos5: u64,
     pos6: u64,
     pos7: u64,
-    kv: KvCache,
+    mut kv: KvCache,
     w: RunW,
     step: u64,
     lora: bool,
@@ -3458,8 +3458,8 @@ pub fn layer_res_l8(
         2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
     }
     // The eight lanes' KV writes as two four-lane launches, on cache lanes 0..3 and 4..7.
-    kv_put_dev4_at(kv, 0u64, l, pos0, pos1, pos2, pos3, r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf)?
-    kv_put_dev4_at(kv, 4u64, l, pos4, pos5, pos6, pos7, r4.kvbuf, r5.kvbuf, r6.kvbuf, r7.kvbuf)?
+    kv_put_dev4_at(mut kv, 0u64, l, pos0, pos1, pos2, pos3, r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf)?
+    kv_put_dev4_at(mut kv, 4u64, l, pos4, pos5, pos6, pos7, r4.kvbuf, r5.kvbuf, r6.kvbuf, r7.kvbuf)?
     // The eight lanes' attention as two four-lane calls on the same cache.
     kv_attend_dev4_at(kv, 0u64, l, r0.q, r1.q, r2.q, r3.q, r0.attn, r1.attn, r2.attn, r3.attn,
         pos0 + 1u64, pos1 + 1u64, pos2 + 1u64, pos3 + 1u64)?
@@ -3638,8 +3638,8 @@ pub fn forward_looped_res_l8(
     at5: u64,
     at6: u64,
     at7: u64,
-    kv0: KvCache,
-    kv1: KvCache,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
     w: RunW,
     lctx: LoopDev,
     record: bool,
@@ -3779,7 +3779,7 @@ pub fn forward_looped_res_l8(
                 }
             }
             layer_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev, l,
-                pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, kv0, w, 0u64, false, elem8)?
+                pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, mut kv0, w, 0u64, false, elem8)?
         }
         if looping {
         if lctx.card {
@@ -3924,7 +3924,7 @@ pub fn forward_looped_res_l8(
                 }
             }
             layer_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev, l,
-                pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, kv1, w, i, true, elem8)?
+                pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, mut kv1, w, i, true, elem8)?
             // lane 0's core stream, for the one comparison that can say which step of the loop diverged
             if record && t + 1u64 == n {
                 let step = blood_inference.zeros(EMBED)
@@ -3943,7 +3943,7 @@ pub fn forward_looped_res_l8(
         // the coda: the layers after the core, once, on the stream pass 0 produced
         for l in CORE_END..N_LAYER {
             layer_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev, l,
-                pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, kv0, w, 0u64, false, elem8)?
+                pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, mut kv0, w, 0u64, false, elem8)?
         }
         if record {
             cuda.Gpu.sync()?

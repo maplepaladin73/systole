@@ -74,10 +74,10 @@ test "s2 attention split geometry and parity" {
         for pos in 0..6u64 {
             let k = blood_inference.pattern(KV_ROWS, pos + 1u64)
             let v = blood_inference.pattern(KV_ROWS, pos + 100u64)
-            kv_write(legacy, 0u64, 3u64, pos, k.view_of(), v.view_of())?
-            kv_write(legacy, 0u64, 0u64, pos, k.view_of(), v.view_of())?
-            kv_write(adapted, 0u64, 3u64, pos, k.view_of(), v.view_of())?
-            kv_write(adapted, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut legacy, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut legacy, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut adapted, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut adapted, 0u64, 0u64, pos, k.view_of(), v.view_of())?
         }
         let g0 = kv_attend(legacy, 0u64, 3u64, q.view_of(), 6u64)?
         let g1 = kv_attend(adapted, 0u64, 3u64, q.view_of(), 6u64)?

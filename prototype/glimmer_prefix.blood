@@ -58,7 +58,7 @@ pub struct PrefixPool {
 }
 
 /// The empty pool, its caches already allocated so no request path ever allocates.
-pub fn prefix_pool_new(i16_window: bool = false) -> PrefixPool
+pub fn prefix_pool_new(i16_window: bool = false, paged: bool = false) -> PrefixPool
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     PrefixPool {
         len: 0u64,
@@ -66,8 +66,10 @@ pub fn prefix_pool_new(i16_window: bool = false) -> PrefixPool
         hash: 0u64,
         // vibe/attn-prec (BLOOD_KV_I16, default off): the caller (the serve paths, which read the
         // env) decides; default false keeps the pool byte-identical to main.
-        cache0: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, 0u64, N_LAYER, i16_window)?,
-        cache1: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, CORE_START, CORE_END, i16_window)?,
+        // vibe/kv-paging (BLOOD_KV_PAGED): the pool's own caches are paged too when asked, so an
+        // entry costs only the blocks its captured length reaches.
+        cache0: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, 0u64, N_LAYER, i16_window, paged)?,
+        cache1: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, CORE_START, CORE_END, i16_window, paged)?,
     }
 }
 
@@ -107,10 +109,10 @@ pub fn prefix_match(pool: PrefixPool, prompt: [u32]) -> u64 {
 /// Copy the pool into lane `lane` of the serving caches. The lane's cells are overwritten in the
 /// positions the entry covers; the caller sets the slot to position `pool.len` and prefill
 /// continues from there.
-pub fn prefix_take(pool: PrefixPool, kv0: KvCache, kv1: KvCache, lane: u64)
+pub fn prefix_take(mut pool: PrefixPool, mut kv0: KvCache, mut kv1: KvCache, lane: u64)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    prefix_copy(kv0, pool.cache0, lane, 0u64, pool.len)?
-    prefix_copy(kv1, pool.cache1, lane, 0u64, pool.len)?
+    prefix_copy(mut kv0, mut pool.cache0, lane, 0u64, pool.len)?
+    prefix_copy(mut kv1, mut pool.cache1, lane, 0u64, pool.len)?
 }
 
 /// Capture lane `lane`'s first `n` positions into the pool, with the prompt's first `n` tokens.
@@ -119,13 +121,13 @@ pub fn prefix_take(pool: PrefixPool, kv0: KvCache, kv1: KvCache, lane: u64)
 /// really are as-of `n`, which is the moment the chunk path finished this prefill -- because only
 /// the caller knows where the prefill stands. The pool refuses what it cannot store: an `n` past
 /// its capacity, or past the prompt.
-pub fn prefix_fill(move pool: PrefixPool, kv0: KvCache, kv1: KvCache, lane: u64, prompt: [u32], n: u64)
+pub fn prefix_fill(move pool: PrefixPool, mut kv0: KvCache, mut kv1: KvCache, lane: u64, prompt: [u32], n: u64)
     -> PrefixPool needs { cuda.Gpu } fails { cuda.Error, KvError } {
     if n == 0u64 || n > PREFIX_CAP || n > prompt.len() {
         return pool
     }
-    prefix_copy(pool.cache0, kv0, 0u64, lane, n)?
-    prefix_copy(pool.cache1, kv1, 0u64, lane, n)?
+    prefix_copy(mut pool.cache0, mut kv0, 0u64, lane, n)?
+    prefix_copy(mut pool.cache1, mut kv1, 0u64, lane, n)?
     let toks: Vec<u32> = Vec.with_capacity(n)
     for i in 0..n {
         toks.push(prompt[i])
@@ -148,7 +150,7 @@ pub fn prefix_fill(move pool: PrefixPool, kv0: KvCache, kv1: KvCache, lane: u64,
 /// `n - cap + s` -- so the destination ring is the same snapshot, and a lane resuming at position
 /// `n` writes slot `n % cap` next, exactly where the snapshot says the future begins. Scales
 /// travel with their cells: 512 bytes and 16 bytes a position, so 128 and 4 floats.
-priv fn prefix_copy(dst: KvCache, src: KvCache, dl: u64, sl: u64, n: u64)
+priv fn prefix_copy(mut dst: KvCache, mut src: KvCache, dl: u64, sl: u64, n: u64)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     if dl >= dst.lanes.len() {
         fail KvError.BadLane { lane: dl }
@@ -160,7 +162,26 @@ priv fn prefix_copy(dst: KvCache, src: KvCache, dl: u64, sl: u64, n: u64)
         let da = dst.lanes[dl].layers[l]
         let sa = src.lanes[sl].layers[l]
         if da.present && sa.present {
-            let take = if n < da.cap { n } else { da.cap }
+            // vibe/kv-paging: BOTH sides blocks covering the copied span are allocated before the
+            // res_copy that reads them -- the dst for the write, the src for the READ
+            // (vibe/kv-paging-fix2: the src was never ensured, so a capture whose n ran past the
+            // src lane billed blocks -- the core-only kv1 under BLOOD_LOOP=off, which prefill never
+            // writes -- handed the shim a src buffer smaller than take positions, and the served run
+            // died SizeMismatch expected 8388608 actual 4194304 at the PREFIX_CAP capture, s49
+            // serve_B_on.log). take is bounded by the LOGICAL capacity ctx, not the physical cap.
+            // Both layers are re-read after the ensures: the growth may have swapped their buffers
+            // and physical caps. No-op when not paged.
+            if n > 0u64 {
+                if dst.paged {
+                    kv_page_ensure(mut dst, dl, l, n - 1u64)?
+                }
+                if src.paged {
+                    kv_page_ensure(mut src, sl, l, n - 1u64)?
+                }
+            }
+            let da = dst.lanes[dl].layers[l]
+            let sa = src.lanes[sl].layers[l]
+            let take = if n < da.ctx { n } else { da.ctx }
             if take > 0u64 {
                 // Both sides come from the same constructor, so both are fp4 or both int8; a
                 // mismatched copy would be a silent layout error, so it is refused instead.
@@ -250,7 +271,7 @@ priv fn prefix_entry_empty() -> PrefixPool needs { cuda.Gpu } fails { cuda.Error
 /// The ring of `cap` entries with `budget` bytes of device memory: slots `0..funded` are allocated
 /// now (so no request path ever allocates), the rest stay empty and refuse capture. `cap` of 0 is
 /// refused as 1: a pool that holds nothing would silently never capture.
-pub fn prefix_set_new(cap: u64, budget: u64, i16_window: bool = false) -> PrefixPoolSet
+pub fn prefix_set_new(cap: u64, budget: u64, i16_window: bool = false, paged: bool = false) -> PrefixPoolSet
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let n = if cap == 0u64 { 1u64 } else { cap }
     let eb = prefix_set_entry_bytes(i16_window)
@@ -259,7 +280,7 @@ pub fn prefix_set_new(cap: u64, budget: u64, i16_window: bool = false) -> Prefix
     let entries: Vec<PrefixSlot> = Vec.with_capacity(n)
     for k in 0..n {
         if k < f {
-            let pool = prefix_pool_new(i16_window)?
+            let pool = prefix_pool_new(i16_window, paged)?
             entries.push(PrefixSlot { pool: pool, alloc: true, stamp: 0u64 })
         } else {
             let pool = prefix_entry_empty()?
@@ -321,7 +342,7 @@ pub fn prefix_set_match(mut set: PrefixPoolSet, prompt: [u32]) -> u64 {
 
 /// Copy the matched entry into lane `lane` of the serving caches: the slot `prefix_set_match` last
 /// chose. A no-op when nothing matched.
-pub fn prefix_set_take(set: PrefixPoolSet, kv0: KvCache, kv1: KvCache, lane: u64)
+pub fn prefix_set_take(mut set: PrefixPoolSet, mut kv0: KvCache, mut kv1: KvCache, lane: u64)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     if set.hit >= set.cap {
         return
@@ -329,7 +350,7 @@ pub fn prefix_set_take(set: PrefixPoolSet, kv0: KvCache, kv1: KvCache, lane: u64
     if set.entries[set.hit].pool.len == 0u64 {
         return
     }
-    prefix_take(set.entries[set.hit].pool, kv0, kv1, lane)?
+    prefix_take(mut set.entries[set.hit].pool, mut kv0, mut kv1, lane)?
 }
 
 /// Capture lane `lane`'s first `n` positions into the ring, with the prompt's first `n` tokens.
@@ -341,7 +362,7 @@ pub fn prefix_set_take(set: PrefixPoolSet, kv0: KvCache, kv1: KvCache, lane: u64
 /// the target slot unfunded, which is what a capture past the VRAM budget comes to. The capture
 /// moment is still the caller's to name -- `n` 8-aligned, at least PREFIX_MIN, the rings as-of `n`
 /// because the chunk path just finished -- exactly as for the single pool.
-pub fn prefix_set_fill(mut set: PrefixPoolSet, kv0: KvCache, kv1: KvCache, lane: u64, prompt: [u32], n: u64) -> i64
+pub fn prefix_set_fill(mut set: PrefixPoolSet, mut kv0: KvCache, mut kv1: KvCache, lane: u64, prompt: [u32], n: u64) -> i64
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     if n == 0u64 || n > PREFIX_CAP || n > prompt.len() {
         return -1i64
@@ -381,8 +402,8 @@ pub fn prefix_set_fill(mut set: PrefixPoolSet, kv0: KvCache, kv1: KvCache, lane:
         // than the budget exceeded.
         return -1i64
     }
-    prefix_copy(set.entries[target].pool.cache0, kv0, 0u64, lane, n)?
-    prefix_copy(set.entries[target].pool.cache1, kv1, 0u64, lane, n)?
+    prefix_copy(mut set.entries[target].pool.cache0, mut kv0, 0u64, lane, n)?
+    prefix_copy(mut set.entries[target].pool.cache1, mut kv1, 0u64, lane, n)?
     let toks: Vec<u32> = Vec.with_capacity(n)
     for i in 0..n {
         toks.push(prompt[i])
