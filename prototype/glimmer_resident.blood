@@ -3319,6 +3319,12 @@ fn dev_matvec_into_l8(
 /// `kv_put_dev4_at` / `kv_attend_dev4_at` (lane0 = 0 and 4) so lanes 4..7 of the eight-lane cache
 /// are addressed. Eager only: the `_tab` position-table forms are the 4-lane graph capture's, and
 /// serve8's step graph (8.56) is a follow-up -- `forward_looped_res_l8` refuses a capture request.
+///
+/// With `elem8` (BLOOD_SERVE8_ELEM8=on, default off) the elementwise sites that have an eight-lane
+/// kernel -- norms, qk/rope, copy, gate, add, silu -- issue ONE `*_8` launch instead of the four-lane
+/// pair, halving that launch count in the step; the KV put/attend and the LoRA halves stay at their
+/// four-lane forms (no eight-lane-lane kernel exists for them). The `*_8` kernels are bit-identical
+/// per lane to the four-lane pair (zz_s7m), so this changes the launch count, not the arithmetic.
 pub fn layer_res_l8(
     mut r0: Res,
     mut r1: Res,
@@ -3342,6 +3348,7 @@ pub fn layer_res_l8(
     w: RunW,
     step: u64,
     lora: bool,
+    elem8: bool = false,
 ) -> () needs { cuda.Gpu, libm.Math } fails { cuda.Error, KvError } {
     let nb = l * 4u64 * EMBED
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
@@ -3390,10 +3397,17 @@ pub fn layer_res_l8(
     }
 
     // the attention norm, per lane, then q | gate | k | v in ONE product for all eight
+    if elem8 {
+        cuda.Gpu.res_norm8(r0.normed, r1.normed, r2.normed, r3.normed, r4.normed, r5.normed,
+            r6.normed, r7.normed, r0.resid, r1.resid, r2.resid, r3.resid, r4.resid, r5.resid,
+            r6.resid, r7.resid, r0.norms, r1.norms, r2.norms, r3.norms, r4.norms, r5.norms, r6.norms,
+            r7.norms, nb, EMBED, RMS_EPS)?
+    } else {
     cuda.Gpu.res_norm4(r0.normed, r1.normed, r2.normed, r3.normed, r0.resid, r1.resid, r2.resid,
         r3.resid, r0.norms, r1.norms, r2.norms, r3.norms, nb, EMBED, RMS_EPS)?
     cuda.Gpu.res_norm4(r4.normed, r5.normed, r6.normed, r7.normed, r4.resid, r5.resid, r6.resid,
         r7.resid, r4.norms, r5.norms, r6.norms, r7.norms, nb, EMBED, RMS_EPS)?
+    }
     let (kq, rq) = layer_shape(l, F_ATTN_QGKV)
     dev_matvec_into_l8(dev, layer_offset(l, F_ATTN_QGKV), kq, rq, layer_scale(l, F_ATTN_QGKV),
         r0.normed, r1.normed, r2.normed, r3.normed, r4.normed, r5.normed, r6.normed, r7.normed,
@@ -3417,6 +3431,17 @@ pub fn layer_res_l8(
     }
 
     // the queries and keys normed a head at a time, scaled, rotated on a window layer, values beside keys
+    if elem8 {
+        cuda.Gpu.res_qk8(r0.q, r1.q, r2.q, r3.q, r4.q, r5.q, r6.q, r7.q,
+            r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf, r4.kvbuf, r5.kvbuf, r6.kvbuf, r7.kvbuf,
+            r0.qg, r1.qg, r2.qg, r3.qg, r4.qg, r5.qg, r6.qg, r7.qg, 2u64 * Q_ROWS, q_scale,
+            r0.cos, r1.cos, r2.cos, r3.cos, r4.cos, r5.cos, r6.cos, r7.cos,
+            r0.sin, r1.sin, r2.sin, r3.sin, r4.sin, r5.sin, r6.sin, r7.sin,
+            HEAD_DIM, N_HEAD, N_HEAD_KV, rope, RMS_EPS)?
+        cuda.Gpu.res_copy8(r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf, r4.kvbuf, r5.kvbuf, r6.kvbuf,
+            r7.kvbuf, KV_ROWS, r0.qg, r1.qg, r2.qg, r3.qg, r4.qg, r5.qg, r6.qg, r7.qg,
+            2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
+    } else {
     cuda.Gpu.res_qk4(r0.q, r1.q, r2.q, r3.q, r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf, r0.qg, r1.qg,
         r2.qg, r3.qg, 2u64 * Q_ROWS, q_scale, r0.cos, r1.cos, r2.cos, r3.cos, r0.sin, r1.sin,
         r2.sin, r3.sin, HEAD_DIM, N_HEAD, N_HEAD_KV, rope, RMS_EPS)?
@@ -3427,6 +3452,7 @@ pub fn layer_res_l8(
         2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
     cuda.Gpu.res_copy4(r4.kvbuf, r5.kvbuf, r6.kvbuf, r7.kvbuf, KV_ROWS, r4.qg, r5.qg, r6.qg, r7.qg,
         2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
+    }
     // The eight lanes' KV writes as two four-lane launches, on cache lanes 0..3 and 4..7.
     kv_put_dev4_at(kv, 0u64, l, pos0, pos1, pos2, pos3, r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf)?
     kv_put_dev4_at(kv, 4u64, l, pos4, pos5, pos6, pos7, r4.kvbuf, r5.kvbuf, r6.kvbuf, r7.kvbuf)?
@@ -3437,10 +3463,15 @@ pub fn layer_res_l8(
         pos4 + 1u64, pos5 + 1u64, pos6 + 1u64, pos7 + 1u64)?
 
     // the per-channel gate on the attention output, then the output projection for all eight
+    if elem8 {
+        cuda.Gpu.res_gate8(r0.attn, r1.attn, r2.attn, r3.attn, r4.attn, r5.attn, r6.attn, r7.attn,
+            r0.qg, r1.qg, r2.qg, r3.qg, r4.qg, r5.qg, r6.qg, r7.qg, Q_ROWS, Q_ROWS)?
+    } else {
     cuda.Gpu.res_gate4(r0.attn, r1.attn, r2.attn, r3.attn, r0.qg, r1.qg, r2.qg, r3.qg, Q_ROWS,
         Q_ROWS)?
     cuda.Gpu.res_gate4(r4.attn, r5.attn, r6.attn, r7.attn, r4.qg, r5.qg, r6.qg, r7.qg, Q_ROWS,
         Q_ROWS)?
+    }
     let (ko, ro) = layer_shape(l, F_ATTN_OUTPUT)
     dev_matvec_into_l8(dev, layer_offset(l, F_ATTN_OUTPUT), ko, ro, layer_scale(l, F_ATTN_OUTPUT),
         r0.attn, r1.attn, r2.attn, r3.attn, r4.attn, r5.attn, r6.attn, r7.attn,
@@ -3451,6 +3482,13 @@ pub fn layer_res_l8(
         lora_add_l4(r4, r5, r6, r7, w, step, 3u64, 0u64, r4.attn, r5.attn, r6.attn, r7.attn,
             r4.o, r5.o, r6.o, r7.o)?
     }
+    if elem8 {
+        cuda.Gpu.res_norm8(r0.post, r1.post, r2.post, r3.post, r4.post, r5.post, r6.post, r7.post,
+            r0.o, r1.o, r2.o, r3.o, r4.o, r5.o, r6.o, r7.o, r0.norms, r1.norms, r2.norms, r3.norms,
+            r4.norms, r5.norms, r6.norms, r7.norms, nb + EMBED, EMBED, POST_EPS)?
+        cuda.Gpu.elem_add8(r0.resid, r1.resid, r2.resid, r3.resid, r4.resid, r5.resid, r6.resid,
+            r7.resid, r0.post, r1.post, r2.post, r3.post, r4.post, r5.post, r6.post, r7.post, EMBED)?
+    } else {
     cuda.Gpu.res_norm4(r0.post, r1.post, r2.post, r3.post, r0.o, r1.o, r2.o, r3.o, r0.norms,
         r1.norms, r2.norms, r3.norms, nb + EMBED, EMBED, POST_EPS)?
     cuda.Gpu.res_norm4(r4.post, r5.post, r6.post, r7.post, r4.o, r5.o, r6.o, r7.o, r4.norms,
@@ -3459,12 +3497,20 @@ pub fn layer_res_l8(
         EMBED)?
     cuda.Gpu.elem_add4(r4.resid, r5.resid, r6.resid, r7.resid, r4.post, r5.post, r6.post, r7.post,
         EMBED)?
+    }
 
     // the ffn: gate and up read the same normed activation once each for eight lanes
+    if elem8 {
+        cuda.Gpu.res_norm8(r0.m, r1.m, r2.m, r3.m, r4.m, r5.m, r6.m, r7.m,
+            r0.resid, r1.resid, r2.resid, r3.resid, r4.resid, r5.resid, r6.resid, r7.resid,
+            r0.norms, r1.norms, r2.norms, r3.norms, r4.norms, r5.norms, r6.norms, r7.norms,
+            nb + 2u64 * EMBED, EMBED, RMS_EPS)?
+    } else {
     cuda.Gpu.res_norm4(r0.m, r1.m, r2.m, r3.m, r0.resid, r1.resid, r2.resid, r3.resid, r0.norms,
         r1.norms, r2.norms, r3.norms, nb + 2u64 * EMBED, EMBED, RMS_EPS)?
     cuda.Gpu.res_norm4(r4.m, r5.m, r6.m, r7.m, r4.resid, r5.resid, r6.resid, r7.resid, r4.norms,
         r5.norms, r6.norms, r7.norms, nb + 2u64 * EMBED, EMBED, RMS_EPS)?
+    }
     let (kg, rg) = layer_shape(l, F_FFN_GATE)
     dev_matvec_into_l8(dev, layer_offset(l, F_FFN_GATE), kg, rg, layer_scale(l, F_FFN_GATE),
         r0.m, r1.m, r2.m, r3.m, r4.m, r5.m, r6.m, r7.m,
@@ -3491,10 +3537,16 @@ pub fn layer_res_l8(
             r4.rank_h, r5.rank_h, r6.rank_h, r7.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
             LOOP_LORA_SCALE)?
     }
+    if elem8 {
+        cuda.Gpu.elem_silu8(r0.s, r1.s, r2.s, r3.s, r4.s, r5.s, r6.s, r7.s,
+            r0.gu, r1.gu, r2.gu, r3.gu, r4.gu, r5.gu, r6.gu, r7.gu,
+            r0.uu, r1.uu, r2.uu, r3.uu, r4.uu, r5.uu, r6.uu, r7.uu, FFN)?
+    } else {
     cuda.Gpu.elem_silu4(r0.s, r1.s, r2.s, r3.s, r0.gu, r1.gu, r2.gu, r3.gu, r0.uu, r1.uu, r2.uu,
         r3.uu, FFN)?
     cuda.Gpu.elem_silu4(r4.s, r5.s, r6.s, r7.s, r4.gu, r5.gu, r6.gu, r7.gu, r4.uu, r5.uu, r6.uu,
         r7.uu, FFN)?
+    }
     let (kd, rd) = layer_shape(l, F_FFN_DOWN)
     dev_matvec_into_l8(dev, layer_offset(l, F_FFN_DOWN), kd, rd, layer_scale(l, F_FFN_DOWN),
         r0.s, r1.s, r2.s, r3.s, r4.s, r5.s, r6.s, r7.s,
@@ -3505,6 +3557,14 @@ pub fn layer_res_l8(
         lora_add_l4(r4, r5, r6, r7, w, step, 6u64, 0u64, r4.s, r5.s, r6.s, r7.s,
             r4.mlp, r5.mlp, r6.mlp, r7.mlp)?
     }
+    if elem8 {
+        cuda.Gpu.res_norm8(r0.post, r1.post, r2.post, r3.post, r4.post, r5.post, r6.post, r7.post,
+            r0.mlp, r1.mlp, r2.mlp, r3.mlp, r4.mlp, r5.mlp, r6.mlp, r7.mlp,
+            r0.norms, r1.norms, r2.norms, r3.norms, r4.norms, r5.norms, r6.norms, r7.norms,
+            nb + 3u64 * EMBED, EMBED, POST_EPS)?
+        cuda.Gpu.elem_add8(r0.resid, r1.resid, r2.resid, r3.resid, r4.resid, r5.resid, r6.resid,
+            r7.resid, r0.post, r1.post, r2.post, r3.post, r4.post, r5.post, r6.post, r7.post, EMBED)?
+    } else {
     cuda.Gpu.res_norm4(r0.post, r1.post, r2.post, r3.post, r0.mlp, r1.mlp, r2.mlp, r3.mlp,
         r0.norms, r1.norms, r2.norms, r3.norms, nb + 3u64 * EMBED, EMBED, POST_EPS)?
     cuda.Gpu.res_norm4(r4.post, r5.post, r6.post, r7.post, r4.mlp, r5.mlp, r6.mlp, r7.mlp,
@@ -3513,6 +3573,7 @@ pub fn layer_res_l8(
         EMBED)?
     cuda.Gpu.elem_add4(r4.resid, r5.resid, r6.resid, r7.resid, r4.post, r5.post, r6.post, r7.post,
         EMBED)?
+    }
 }
 
 /// Eight lanes' next-token logits from one eight-lane step.
@@ -3540,6 +3601,11 @@ pub struct LogitsL8 {
 /// Eager only: the step-graph capture/replay (8.56) is not wired for eight lanes yet, so this takes
 /// no `StepMode` and records nothing; `batch_step_duty8` calls it with `record = false`. The KV
 /// caches must hold eight lanes (`kv_new_eight_lane_fp4`).
+///
+/// `elem8` (BLOOD_SERVE8_ELEM8=on, default off) is `layer_res_l8`'s: the eight-lane elementwise kernels
+/// issue once per site instead of the four-lane pair, and the entry/mixer run as one `loop_entry_l8` /
+/// `loop_mixer_l8` launch instead of two `*_l4` launches. Bit-identical per lane (zz_s7m), so the
+/// gate zz_s29_serve8_engine asserts it at engine shapes and prints what it saves a step.
 pub fn forward_looped_res_l8(
     mut r0: Res,
     mut r1: Res,
@@ -3575,6 +3641,7 @@ pub fn forward_looped_res_l8(
     record: bool,
     mut core_out: Vec<f32>,
     mut phases: Vec<f32>,
+    elem8: bool = false,
 ) -> LogitsL8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -3655,6 +3722,12 @@ pub fn forward_looped_res_l8(
         cuda.Gpu.upload(r5.resid, row5.view_of())?
         cuda.Gpu.upload(r6.resid, row6.view_of())?
         cuda.Gpu.upload(r7.resid, row7.view_of())?
+        if elem8 {
+            let zb = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+            cuda.Gpu.res_norm8(r0.resid, r1.resid, r2.resid, r3.resid, r4.resid, r5.resid, r6.resid,
+                r7.resid, r0.resid, r1.resid, r2.resid, r3.resid, r4.resid, r5.resid, r6.resid,
+                r7.resid, zb, zb, zb, zb, zb, zb, zb, zb, 0u64, EMBED, RMS_EPS)?
+        } else {
         cuda.Gpu.res_norm(r0.resid, r0.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64, EMBED,
             RMS_EPS)?
         cuda.Gpu.res_norm(r1.resid, r1.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64, EMBED,
@@ -3671,6 +3744,7 @@ pub fn forward_looped_res_l8(
             RMS_EPS)?
         cuda.Gpu.res_norm(r7.resid, r7.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64, EMBED,
             RMS_EPS)?
+        }
 
         if record {
             cuda.Gpu.sync()?
@@ -3701,7 +3775,7 @@ pub fn forward_looped_res_l8(
                 }
             }
             layer_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev, l,
-                pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, kv0, w, 0u64, false)?
+                pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, kv0, w, 0u64, false, elem8)?
         }
         if looping {
         if lctx.card {
@@ -3730,7 +3804,21 @@ pub fn forward_looped_res_l8(
 
         let t_entry = std.sys.Clock.now()
         if lctx.card {
-            // The entry on the card (8.51): the four-lane launch, issued for lanes 0..3 and 4..7.
+            // The entry on the card (8.51): the four-lane launch, issued for lanes 0..3 and 4..7 --
+            // or, with elem8, one eight-lane launch.
+            if elem8 {
+                cuda.Gpu.loop_entry_l8(r0.resid, r1.resid, r2.resid, r3.resid,
+                    r4.resid, r5.resid, r6.resid, r7.resid,
+                    r0.snap_a, r1.snap_a, r2.snap_a, r3.snap_a,
+                    r4.snap_a, r5.snap_a, r6.snap_a, r7.snap_a,
+                    r0.snap_m, r1.snap_m, r2.snap_m, r3.snap_m,
+                    r4.snap_m, r5.snap_m, r6.snap_m, r7.snap_m,
+                    w.entry.norm_s_dev, w.entry.norm_a_dev,
+                    w.entry.entry_a_dev, w.entry.entry_b_dev,
+                    w.entry.gs_base_dev, w.entry.gs_pass_dev, w.entry.gs_rem_dev,
+                    w.entry.gm_base_dev, w.entry.gm_pass_dev, w.entry.gm_rem_dev,
+                    EMBED, w.entry.rank, w.amp, LOOP_EPS)?
+            } else {
             cuda.Gpu.loop_entry_l4(r0.resid, r1.resid, r2.resid, r3.resid,
                 r0.snap_a, r1.snap_a, r2.snap_a, r3.snap_a,
                 r0.snap_m, r1.snap_m, r2.snap_m, r3.snap_m,
@@ -3747,6 +3835,7 @@ pub fn forward_looped_res_l8(
                 w.entry.gs_base_dev, w.entry.gs_pass_dev, w.entry.gs_rem_dev,
                 w.entry.gm_base_dev, w.entry.gm_pass_dev, w.entry.gm_rem_dev,
                 EMBED, w.entry.rank, w.amp, LOOP_EPS)?
+            }
         } else {
             let entered0 = loop_entry(anchor0.view_of(), mprev0.view_of(), w.entry, lctx, w.amp)?
             let entered1 = loop_entry(anchor1.view_of(), mprev1.view_of(), w.entry, lctx, w.amp)?
@@ -3778,6 +3867,16 @@ pub fn forward_looped_res_l8(
                 if MIXER_STEPS[mi] == i && w.mixers.len() > mi {
                     if lctx.card {
                         let mw = w.mixers[mi].clone()
+                        if elem8 {
+                            cuda.Gpu.loop_mixer_l8(r0.resid, r1.resid, r2.resid, r3.resid,
+                                r4.resid, r5.resid, r6.resid, r7.resid,
+                                r0.snap_m, r1.snap_m, r2.snap_m, r3.snap_m,
+                                r4.snap_m, r5.snap_m, r6.snap_m, r7.snap_m,
+                                mw.norm_dev, mw.mix_a_dev, mw.mix_b_dev,
+                                mw.gamma_dev, mw.gamma_pass_dev, mw.gamma_rem_dev,
+                                mw.dk_dev, mw.dk_pass_dev, mw.dk_rem_dev,
+                                EMBED, mw.rank, w.amp, LOOP_EPS)?
+                        } else {
                         cuda.Gpu.loop_mixer_l4(r0.resid, r1.resid, r2.resid, r3.resid,
                             r0.snap_m, r1.snap_m, r2.snap_m, r3.snap_m,
                             mw.norm_dev, mw.mix_a_dev, mw.mix_b_dev,
@@ -3790,6 +3889,7 @@ pub fn forward_looped_res_l8(
                             mw.gamma_dev, mw.gamma_pass_dev, mw.gamma_rem_dev,
                             mw.dk_dev, mw.dk_pass_dev, mw.dk_rem_dev,
                             EMBED, mw.rank, w.amp, LOOP_EPS)?
+                        }
                     } else {
                         let mw = w.mixers[mi].clone()
                         cuda.Gpu.download_at(mut held0.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
@@ -3820,7 +3920,7 @@ pub fn forward_looped_res_l8(
                 }
             }
             layer_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev, l,
-                pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, kv1, w, i, true)?
+                pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, kv1, w, i, true, elem8)?
             // lane 0's core stream, for the one comparison that can say which step of the loop diverged
             if record && t + 1u64 == n {
                 let step = blood_inference.zeros(EMBED)
@@ -3839,7 +3939,7 @@ pub fn forward_looped_res_l8(
         // the coda: the layers after the core, once, on the stream pass 0 produced
         for l in CORE_END..N_LAYER {
             layer_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev, l,
-                pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, kv0, w, 0u64, false)?
+                pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, kv0, w, 0u64, false, elem8)?
         }
         if record {
             cuda.Gpu.sync()?
@@ -3849,6 +3949,12 @@ pub fn forward_looped_res_l8(
 
         if t + 1u64 == n {
             let t_head = std.sys.Clock.now()
+            if elem8 {
+                cuda.Gpu.res_norm8(r0.m, r1.m, r2.m, r3.m, r4.m, r5.m, r6.m, r7.m,
+                    r0.resid, r1.resid, r2.resid, r3.resid, r4.resid, r5.resid, r6.resid, r7.resid,
+                    r0.onorm, r1.onorm, r2.onorm, r3.onorm, r4.onorm, r5.onorm, r6.onorm, r7.onorm,
+                    0u64, EMBED, RMS_EPS)?
+            } else {
             cuda.Gpu.res_norm(r0.m, r0.resid, r0.onorm, 0u64, EMBED, RMS_EPS)?
             cuda.Gpu.res_norm(r1.m, r1.resid, r1.onorm, 0u64, EMBED, RMS_EPS)?
             cuda.Gpu.res_norm(r2.m, r2.resid, r2.onorm, 0u64, EMBED, RMS_EPS)?
@@ -3857,6 +3963,7 @@ pub fn forward_looped_res_l8(
             cuda.Gpu.res_norm(r5.m, r5.resid, r5.onorm, 0u64, EMBED, RMS_EPS)?
             cuda.Gpu.res_norm(r6.m, r6.resid, r6.onorm, 0u64, EMBED, RMS_EPS)?
             cuda.Gpu.res_norm(r7.m, r7.resid, r7.onorm, 0u64, EMBED, RMS_EPS)?
+            }
             let (ko, ro) = global_shape(G_OUTPUT)
             // the head: ONE w8a16 launch reads the 202112 x 6656 output matrix once for all eight lanes
             dev_matvec_into_l8(dev, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT),
