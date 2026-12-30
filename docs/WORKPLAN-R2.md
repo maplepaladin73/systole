@@ -125,3 +125,8 @@ MiB free, never kill comfy pid 1064000, restore systole-muse after; sub-agents m
   Next window s58: re-gate kv-fp8 fix + A3 chunk-env (PR #96); s59: C1 gemm-tile (PR #97) + C2 prefill-graph (PR #98).
 
 - 2026-12-30 15:56 — window_s58 (s58_logs/20261230_155602). kv-fp8 fix verified (s51 5/6, only arm-6 timeout pending); chunk-env: C1024 served prefill +21% @4k/+10% @16k and spec@2158 57.2 tok/s (acc 2.32 vs 1.59) — real win; CHUNK=4096 crashes served (SizeMismatch 6656 vs 3803) and g1/g2 need fixes -> r2-chunk-fix agent. s59 running: C1 gemm-tile (#97) + C2 prefill-graph (#98).
+
+- 2026-12-30 16:05 — window_s59 (s59_logs/20261230_160509), batch R2-C.
+  C1 gemm-tile (#97): PARKED NEGATIVE, PR closed — armed tile configs fail nvrtc/crash served; study conclusion: stock gemm at mma.sync issue ceiling, only wgmma reassociation (future C1b) can beat it.
+  C2 prefill-graph (#98): PARKED NEGATIVE, PR closed — served flat (prefill 4948->5055 @65k within noise), spec@2158 44.5->41.4, +1.1GB VRAM, gates red.
+  s60 running: kv-fp8 arm-6 long-timeout re-gate (PR #95) + chunk-width prod decision @262k (CHUNK unset vs 1024, PR #96 branch).
