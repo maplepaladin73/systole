@@ -1,0 +1,1121 @@
+/// The pack's DFlash-2 draft model (`dflash.*`) and the draft-forward propose, behind
+/// `BLOOD_SPEC_DRAFT` (default OFF — unset leaves every path byte-identical to main).
+///
+/// Design doc: `docs/SPEC-DRAFT-STUDY.md` on the study branch (PR #94; WORKPLAN-R2 item D1,
+/// PR #91). The production pack carries Meta's DFlash-2 assistant as 125 `dflash.*` tensors
+/// (~1.87 GB) with full geometry in the pack `meta` section's `gguf_kv` (`museglimmer.dflash.*`):
+/// five non-causal sliding-window draft layers over five tapped target layers [1,13,25,37,49],
+/// a rank-256 bilinear candidate selector with top-16, two-tap dynamic convolutions around the
+/// attention and MLP of every draft layer, and no embedding or head of its own — it reads the
+/// model's `token_embd` and `output`.
+///
+/// What this file lands (steps 1-2 of the study):
+///
+///   * Step 1 (scaffold): the `dflash.*` group table below (offsets/shapes/kinds/scales inside
+///     the `gguf` section, generated from the pack's own `meta` and asserted against it by the
+///     zz gate), `dev_load_dflash` (glimmer_device.blood) uploading the NVFP4 groups to the card
+///     exactly like `dev_load_all` does the main group, `dflash_host_load` reading the BF16/F32
+///     groups (norms, convolutions, selector) to host f32 — the same split the main model uses —
+///     and the memory budget math against the 32.6 GB card.
+///   * Step 2 (propose): `dflash_propose` runs one draft block of 16 rows (the anchor token, then
+///     15 mask tokens 201818) through the five draft layers — the tap projection `dflash.fc.*`
+///     summed and `hidden_norm`-ed into the anchor feature, committed per draft layer into the
+///     lane's drafter KV ring keyed (k_norm, RoPE) at the anchor position; per layer the two-tap
+///     conv around attention and MLP, windowed non-causal attention over the ring plus the block;
+///     the block is scored by the model's head `output` (before OUT_MULT/LOGIT_CAP) and the
+///     rank-256 selector walks the per-row top-16 candidates greedily. The chain it returns feeds
+///     the EXISTING W-wide verify (`spec_tokens`/`spec_accept`/`spec_take` in glimmer_lanes.blood,
+///     unchanged): `draft[0]` is still the lane's own stored-logits token, so acceptance stays
+///     lossless whatever the draft proposes — the zz g2 gate proves token-identity against
+///     non-spec greedy.
+///
+/// Deliberate simplifications of this pass, all behind the flag (step 3 items):
+///
+///   * The tap is the anchor token's embedding row (a fixed hidden tap), projected by all five
+///     `fc` blocks and summed. The study's five in-forward taps at layers [1,13,25,37,49] — hooks in
+///     `forward_looped_res4`/`forward_prefill`/`forward_prefill64` after those layers — remain
+///     step 3, together with the GPU oracle arm (tap product vs a numpy golden).
+///   * The draft-layer attention, the two-tap convs and the selector walk run on the host (BLAS
+///     for the small projections, pure Blood for the rest); only the NVFP4 weight GEMMs and the
+///     head run on the card via `gemm_nvfp4_p64`. The drafter's 8-KV-head non-causal block attention
+///     needs its own kernel (the shipped H32 batch kernel is the model's 2-KV-head causal one) —
+///     that kernel is step 3; the host ring here is the same `window + block` cell semantics.
+///   * `dflash.fc.*` are stored `nvfp4_columns` (the release matrix's five column blocks); they
+///     are read with the same (k, rows) convention as every other NVFP4 tensor. The step-3 oracle
+///     arm double-checks the orientation against a reference.
+///
+/// The n-gram drafter (glimmer_draft.blood) stays the default; with BLOOD_SPEC_DRAFT unset no
+/// dflash byte is read, no buffer is allocated and no flag is consulted beyond one env read.
+namespace glimmer
+
+// ------------------------------------------------------------------------------------------------
+// Geometry, from the pack `meta.gguf_kv` `museglimmer.dflash.*` (asserted against the real pack by
+// the zz gate's pack arm).
+// ------------------------------------------------------------------------------------------------
+
+pub const DFLASH_BLOCKS: u64 = 5u64
+pub const DFLASH_BLOCK: u64 = 16u64
+pub const DFLASH_MASK: u32 = 201818u32
+/// The tapped target layers, in `fc` order: [1,13,25,37,49].
+pub const DFLASH_TAPS: [u64; 5] = [1u64, 13u64, 25u64, 37u64, 49u64]
+pub const DFLASH_CONV_TAPS: u64 = 2u64
+/// `conv_group` is the group SIZE: 16 elements share one delta coefficient.
+pub const DFLASH_CONV_GROUP: u64 = 16u64
+pub const DFLASH_NUM_GROUPS: u64 = EMBED / DFLASH_CONV_GROUP          // 416
+/// The conv projection's output width: 2 sides x taps x groups.
+pub const DFLASH_CONV_OUT: u64 = 2u64 * DFLASH_CONV_TAPS * DFLASH_NUM_GROUPS   // 1664
+pub const DFLASH_SEL_RANK: u64 = 256u64
+pub const DFLASH_SEL_TOPK: u64 = 16u64
+pub const DFLASH_WINDOW: u64 = 2048u64
+pub const DFLASH_N_HEAD: u64 = 32u64
+pub const DFLASH_N_HEAD_KV: u64 = 8u64
+pub const DFLASH_KV_DIM: u64 = DFLASH_N_HEAD_KV * HEAD_DIM              // 1024
+pub const DFLASH_Q_DIM: u64 = DFLASH_N_HEAD * HEAD_DIM                 // 4096
+pub const DFLASH_ROPE_BASE: f32 = 500000f32
+pub const DFLASH_EPS: f32 = 9.99999975e-06f32
+
+// ------------------------------------------------------------------------------------------------
+// The `dflash.*` group table: 125 entries, generated from the pack's `meta.tensors` (the zz gate's
+// pack arm re-reads the pack and asserts every row of this table against it). Layout:
+//   0..10    fc.0..fc.4, weight then scale          df_fc_w(j) / df_fc_s(j)
+//   10..120  five blocks x 22 groups                 df_blk(b, fam)
+//   120..125 hidden_norm, norm, selector hidden/pred/succ
+// ------------------------------------------------------------------------------------------------
+
+/// One `dflash.*` tensor's place in the `gguf` section.
+@derive(Copy)
+pub struct DflashGroup {
+    pub offset: u64,
+    pub kind: u8,
+    pub k: u64,
+    pub rows: u64,
+    /// For NVFP4 groups, the offset of the F32 `weight_scale_2` tensor; 0 otherwise.
+    pub scale_off: u64,
+    /// The tensor's byte length in the section, as `meta.tensors` records it.
+    pub bytes: u64,
+}
+
+pub const DFK_NVFP4: u8 = 2u8
+pub const DFK_BF16: u8 = 3u8
+pub const DFK_F32: u8 = 4u8
+
+pub const DFLASH_GROUPS: u64 = 125u64
+
+pub const DF_BLK_GROUPS: u64 = 22u64
+pub const DF_FC_BASE: u64 = 0u64
+pub const DF_BLK_BASE: u64 = 10u64
+pub const DF_G_BASE: u64 = 120u64
+
+pub fn df_fc_w(j: u64) -> u64 { DF_FC_BASE + 2u64 * j }
+pub fn df_fc_s(j: u64) -> u64 { DF_FC_BASE + 2u64 * j + 1u64 }
+pub fn df_blk(b: u64, fam: u64) -> u64 { DF_BLK_BASE + b * DF_BLK_GROUPS + fam }
+
+/// Per-block family ids (the 22 groups of one `dflash.blk.b`).
+pub const DF_ATTN_NORM: u64 = 0u64
+pub const DF_ATTN_Q_NORM: u64 = 1u64
+pub const DF_ATTN_K_NORM: u64 = 2u64
+pub const DF_POST_NORM: u64 = 3u64
+pub const DF_ATTN_Q: u64 = 4u64
+pub const DF_ATTN_Q_S: u64 = 5u64
+pub const DF_ATTN_K: u64 = 6u64
+pub const DF_ATTN_K_S: u64 = 7u64
+pub const DF_ATTN_V: u64 = 8u64
+pub const DF_ATTN_V_S: u64 = 9u64
+pub const DF_ATTN_O: u64 = 10u64
+pub const DF_ATTN_O_S: u64 = 11u64
+pub const DF_ATTN_CONV_W: u64 = 12u64
+pub const DF_ATTN_CONV_B: u64 = 13u64
+pub const DF_FFN_GATE: u64 = 14u64
+pub const DF_FFN_GATE_S: u64 = 15u64
+pub const DF_FFN_UP: u64 = 16u64
+pub const DF_FFN_UP_S: u64 = 17u64
+pub const DF_FFN_DOWN: u64 = 18u64
+pub const DF_FFN_DOWN_S: u64 = 19u64
+pub const DF_FFN_CONV_W: u64 = 20u64
+pub const DF_FFN_CONV_B: u64 = 21u64
+
+/// The five global groups.
+pub const DF_HIDDEN_NORM: u64 = DF_G_BASE + 0u64
+pub const DF_FINAL_NORM: u64 = DF_G_BASE + 1u64
+pub const DF_SEL_HIDDEN: u64 = DF_G_BASE + 2u64
+pub const DF_SEL_PRED: u64 = DF_G_BASE + 3u64
+pub const DF_SEL_SUCC: u64 = DF_G_BASE + 4u64
+
+/// The group table itself. The trailing arm is unreachable for i < DFLASH_GROUPS.
+pub fn dflash_group(i: u64) -> DflashGroup {
+    match i {
+0u64 => DflashGroup { offset: 15673147392u64, kind: 2u8, k: 6656u64, rows: 6656u64, scale_off: 15698067456u64, bytes: 24920064u64 }, // dflash.fc.0.weight
+        1u64 => DflashGroup { offset: 15698067456u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.fc.0.scale
+        2u64 => DflashGroup { offset: 15698071552u64, kind: 2u8, k: 6656u64, rows: 6656u64, scale_off: 15722991616u64, bytes: 24920064u64 }, // dflash.fc.1.weight
+        3u64 => DflashGroup { offset: 15722991616u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.fc.1.scale
+        4u64 => DflashGroup { offset: 15722995712u64, kind: 2u8, k: 6656u64, rows: 6656u64, scale_off: 15747915776u64, bytes: 24920064u64 }, // dflash.fc.2.weight
+        5u64 => DflashGroup { offset: 15747915776u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.fc.2.scale
+        6u64 => DflashGroup { offset: 15747919872u64, kind: 2u8, k: 6656u64, rows: 6656u64, scale_off: 15772839936u64, bytes: 24920064u64 }, // dflash.fc.3.weight
+        7u64 => DflashGroup { offset: 15772839936u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.fc.3.scale
+        8u64 => DflashGroup { offset: 15772844032u64, kind: 2u8, k: 6656u64, rows: 6656u64, scale_off: 15797764096u64, bytes: 24920064u64 }, // dflash.fc.4.weight
+        9u64 => DflashGroup { offset: 15797764096u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.fc.4.scale
+        10u64 => DflashGroup { offset: 16008105984u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.0.attn_norm.weight
+        11u64 => DflashGroup { offset: 16008138752u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.0.attn_q_norm.weight
+        12u64 => DflashGroup { offset: 16008142848u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.0.attn_k_norm.weight
+        13u64 => DflashGroup { offset: 16008122368u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.0.post_attention_norm.weight
+        14u64 => DflashGroup { offset: 16052555776u64, kind: 2u8, k: 6656u64, rows: 4096u64, scale_off: 16067891200u64, bytes: 15335424u64 }, // dflash.blk.0.attn_q.weight
+        15u64 => DflashGroup { offset: 16067891200u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.0.attn_q.scale
+        16u64 => DflashGroup { offset: 16067895296u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 16071729152u64, bytes: 3833856u64 }, // dflash.blk.0.attn_k.weight
+        17u64 => DflashGroup { offset: 16071729152u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.0.attn_k.scale
+        18u64 => DflashGroup { offset: 16071733248u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 16075567104u64, bytes: 3833856u64 }, // dflash.blk.0.attn_v.weight
+        19u64 => DflashGroup { offset: 16075567104u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.0.attn_v.scale
+        20u64 => DflashGroup { offset: 16075571200u64, kind: 2u8, k: 4096u64, rows: 6656u64, scale_off: 16090906624u64, bytes: 15335424u64 }, // dflash.blk.0.attn_output.weight
+        21u64 => DflashGroup { offset: 16090906624u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.0.attn_output.scale
+        22u64 => DflashGroup { offset: 16008200192u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.0.attn_conv.weight
+        23u64 => DflashGroup { offset: 16008146944u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.0.attn_conv.base
+        24u64 => DflashGroup { offset: 16090910720u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 16165670912u64, bytes: 74760192u64 }, // dflash.blk.0.ffn_gate.weight
+        25u64 => DflashGroup { offset: 16165670912u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.0.ffn_gate.scale
+        26u64 => DflashGroup { offset: 16165675008u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 16240435200u64, bytes: 74760192u64 }, // dflash.blk.0.ffn_up.weight
+        27u64 => DflashGroup { offset: 16240435200u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.0.ffn_up.scale
+        28u64 => DflashGroup { offset: 16240439296u64, kind: 2u8, k: 19968u64, rows: 6656u64, scale_off: 16315199488u64, bytes: 74760192u64 }, // dflash.blk.0.ffn_down.weight
+        29u64 => DflashGroup { offset: 16315199488u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.0.ffn_down.scale
+        30u64 => DflashGroup { offset: 16030404608u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.0.ffn_conv.weight
+        31u64 => DflashGroup { offset: 16030351360u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.0.ffn_conv.base
+        32u64 => DflashGroup { offset: 16315203584u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.1.attn_norm.weight
+        33u64 => DflashGroup { offset: 16315236352u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.1.attn_q_norm.weight
+        34u64 => DflashGroup { offset: 16315240448u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.1.attn_k_norm.weight
+        35u64 => DflashGroup { offset: 16315219968u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.1.post_attention_norm.weight
+        36u64 => DflashGroup { offset: 16359653376u64, kind: 2u8, k: 6656u64, rows: 4096u64, scale_off: 16374988800u64, bytes: 15335424u64 }, // dflash.blk.1.attn_q.weight
+        37u64 => DflashGroup { offset: 16374988800u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.1.attn_q.scale
+        38u64 => DflashGroup { offset: 16374992896u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 16378826752u64, bytes: 3833856u64 }, // dflash.blk.1.attn_k.weight
+        39u64 => DflashGroup { offset: 16378826752u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.1.attn_k.scale
+        40u64 => DflashGroup { offset: 16378830848u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 16382664704u64, bytes: 3833856u64 }, // dflash.blk.1.attn_v.weight
+        41u64 => DflashGroup { offset: 16382664704u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.1.attn_v.scale
+        42u64 => DflashGroup { offset: 16382668800u64, kind: 2u8, k: 4096u64, rows: 6656u64, scale_off: 16398004224u64, bytes: 15335424u64 }, // dflash.blk.1.attn_output.weight
+        43u64 => DflashGroup { offset: 16398004224u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.1.attn_output.scale
+        44u64 => DflashGroup { offset: 16315297792u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.1.attn_conv.weight
+        45u64 => DflashGroup { offset: 16315244544u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.1.attn_conv.base
+        46u64 => DflashGroup { offset: 16398008320u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 16472768512u64, bytes: 74760192u64 }, // dflash.blk.1.ffn_gate.weight
+        47u64 => DflashGroup { offset: 16472768512u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.1.ffn_gate.scale
+        48u64 => DflashGroup { offset: 16472772608u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 16547532800u64, bytes: 74760192u64 }, // dflash.blk.1.ffn_up.weight
+        49u64 => DflashGroup { offset: 16547532800u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.1.ffn_up.scale
+        50u64 => DflashGroup { offset: 16547536896u64, kind: 2u8, k: 19968u64, rows: 6656u64, scale_off: 16622297088u64, bytes: 74760192u64 }, // dflash.blk.1.ffn_down.weight
+        51u64 => DflashGroup { offset: 16622297088u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.1.ffn_down.scale
+        52u64 => DflashGroup { offset: 16337502208u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.1.ffn_conv.weight
+        53u64 => DflashGroup { offset: 16337448960u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.1.ffn_conv.base
+        54u64 => DflashGroup { offset: 16622301184u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.2.attn_norm.weight
+        55u64 => DflashGroup { offset: 16622333952u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.2.attn_q_norm.weight
+        56u64 => DflashGroup { offset: 16622338048u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.2.attn_k_norm.weight
+        57u64 => DflashGroup { offset: 16622317568u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.2.post_attention_norm.weight
+        58u64 => DflashGroup { offset: 16666750976u64, kind: 2u8, k: 6656u64, rows: 4096u64, scale_off: 16682086400u64, bytes: 15335424u64 }, // dflash.blk.2.attn_q.weight
+        59u64 => DflashGroup { offset: 16682086400u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.2.attn_q.scale
+        60u64 => DflashGroup { offset: 16682090496u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 16685924352u64, bytes: 3833856u64 }, // dflash.blk.2.attn_k.weight
+        61u64 => DflashGroup { offset: 16685924352u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.2.attn_k.scale
+        62u64 => DflashGroup { offset: 16685928448u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 16689762304u64, bytes: 3833856u64 }, // dflash.blk.2.attn_v.weight
+        63u64 => DflashGroup { offset: 16689762304u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.2.attn_v.scale
+        64u64 => DflashGroup { offset: 16689766400u64, kind: 2u8, k: 4096u64, rows: 6656u64, scale_off: 16705101824u64, bytes: 15335424u64 }, // dflash.blk.2.attn_output.weight
+        65u64 => DflashGroup { offset: 16705101824u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.2.attn_output.scale
+        66u64 => DflashGroup { offset: 16622395392u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.2.attn_conv.weight
+        67u64 => DflashGroup { offset: 16622342144u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.2.attn_conv.base
+        68u64 => DflashGroup { offset: 16705105920u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 16779866112u64, bytes: 74760192u64 }, // dflash.blk.2.ffn_gate.weight
+        69u64 => DflashGroup { offset: 16779866112u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.2.ffn_gate.scale
+        70u64 => DflashGroup { offset: 16779870208u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 16854630400u64, bytes: 74760192u64 }, // dflash.blk.2.ffn_up.weight
+        71u64 => DflashGroup { offset: 16854630400u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.2.ffn_up.scale
+        72u64 => DflashGroup { offset: 16854634496u64, kind: 2u8, k: 19968u64, rows: 6656u64, scale_off: 16929394688u64, bytes: 74760192u64 }, // dflash.blk.2.ffn_down.weight
+        73u64 => DflashGroup { offset: 16929394688u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.2.ffn_down.scale
+        74u64 => DflashGroup { offset: 16644599808u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.2.ffn_conv.weight
+        75u64 => DflashGroup { offset: 16644546560u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.2.ffn_conv.base
+        76u64 => DflashGroup { offset: 16929398784u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.3.attn_norm.weight
+        77u64 => DflashGroup { offset: 16929431552u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.3.attn_q_norm.weight
+        78u64 => DflashGroup { offset: 16929435648u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.3.attn_k_norm.weight
+        79u64 => DflashGroup { offset: 16929415168u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.3.post_attention_norm.weight
+        80u64 => DflashGroup { offset: 16973848576u64, kind: 2u8, k: 6656u64, rows: 4096u64, scale_off: 16989184000u64, bytes: 15335424u64 }, // dflash.blk.3.attn_q.weight
+        81u64 => DflashGroup { offset: 16989184000u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.3.attn_q.scale
+        82u64 => DflashGroup { offset: 16989188096u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 16993021952u64, bytes: 3833856u64 }, // dflash.blk.3.attn_k.weight
+        83u64 => DflashGroup { offset: 16993021952u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.3.attn_k.scale
+        84u64 => DflashGroup { offset: 16993026048u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 16996859904u64, bytes: 3833856u64 }, // dflash.blk.3.attn_v.weight
+        85u64 => DflashGroup { offset: 16996859904u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.3.attn_v.scale
+        86u64 => DflashGroup { offset: 16996864000u64, kind: 2u8, k: 4096u64, rows: 6656u64, scale_off: 17012199424u64, bytes: 15335424u64 }, // dflash.blk.3.attn_output.weight
+        87u64 => DflashGroup { offset: 17012199424u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.3.attn_output.scale
+        88u64 => DflashGroup { offset: 16929492992u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.3.attn_conv.weight
+        89u64 => DflashGroup { offset: 16929439744u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.3.attn_conv.base
+        90u64 => DflashGroup { offset: 17012203520u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 17086963712u64, bytes: 74760192u64 }, // dflash.blk.3.ffn_gate.weight
+        91u64 => DflashGroup { offset: 17086963712u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.3.ffn_gate.scale
+        92u64 => DflashGroup { offset: 17086967808u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 17161728000u64, bytes: 74760192u64 }, // dflash.blk.3.ffn_up.weight
+        93u64 => DflashGroup { offset: 17161728000u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.3.ffn_up.scale
+        94u64 => DflashGroup { offset: 17161732096u64, kind: 2u8, k: 19968u64, rows: 6656u64, scale_off: 17236492288u64, bytes: 74760192u64 }, // dflash.blk.3.ffn_down.weight
+        95u64 => DflashGroup { offset: 17236492288u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.3.ffn_down.scale
+        96u64 => DflashGroup { offset: 16951697408u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.3.ffn_conv.weight
+        97u64 => DflashGroup { offset: 16951644160u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.3.ffn_conv.base
+        98u64 => DflashGroup { offset: 17236496384u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.4.attn_norm.weight
+        99u64 => DflashGroup { offset: 17236529152u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.4.attn_q_norm.weight
+        100u64 => DflashGroup { offset: 17236533248u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.4.attn_k_norm.weight
+        101u64 => DflashGroup { offset: 17236512768u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.4.post_attention_norm.weight
+        102u64 => DflashGroup { offset: 17280946176u64, kind: 2u8, k: 6656u64, rows: 4096u64, scale_off: 17296281600u64, bytes: 15335424u64 }, // dflash.blk.4.attn_q.weight
+        103u64 => DflashGroup { offset: 17296281600u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.4.attn_q.scale
+        104u64 => DflashGroup { offset: 17296285696u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 17300119552u64, bytes: 3833856u64 }, // dflash.blk.4.attn_k.weight
+        105u64 => DflashGroup { offset: 17300119552u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.4.attn_k.scale
+        106u64 => DflashGroup { offset: 17300123648u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 17303957504u64, bytes: 3833856u64 }, // dflash.blk.4.attn_v.weight
+        107u64 => DflashGroup { offset: 17303957504u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.4.attn_v.scale
+        108u64 => DflashGroup { offset: 17303961600u64, kind: 2u8, k: 4096u64, rows: 6656u64, scale_off: 17319297024u64, bytes: 15335424u64 }, // dflash.blk.4.attn_output.weight
+        109u64 => DflashGroup { offset: 17319297024u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.4.attn_output.scale
+        110u64 => DflashGroup { offset: 17236590592u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.4.attn_conv.weight
+        111u64 => DflashGroup { offset: 17236537344u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.4.attn_conv.base
+        112u64 => DflashGroup { offset: 17319301120u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 17394061312u64, bytes: 74760192u64 }, // dflash.blk.4.ffn_gate.weight
+        113u64 => DflashGroup { offset: 17394061312u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.4.ffn_gate.scale
+        114u64 => DflashGroup { offset: 17394065408u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 17468825600u64, bytes: 74760192u64 }, // dflash.blk.4.ffn_up.weight
+        115u64 => DflashGroup { offset: 17468825600u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.4.ffn_up.scale
+        116u64 => DflashGroup { offset: 17468829696u64, kind: 2u8, k: 19968u64, rows: 6656u64, scale_off: 17543589888u64, bytes: 74760192u64 }, // dflash.blk.4.ffn_down.weight
+        117u64 => DflashGroup { offset: 17543589888u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.4.ffn_down.scale
+        118u64 => DflashGroup { offset: 17258795008u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.4.ffn_conv.weight
+        119u64 => DflashGroup { offset: 17258741760u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.4.ffn_conv.base
+        120u64 => DflashGroup { offset: 15797768192u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.hidden_norm.weight
+        121u64 => DflashGroup { offset: 15797784576u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.norm.weight
+        122u64 => DflashGroup { offset: 15797800960u64, kind: 3u8, k: 6656u64, rows: 256u64, scale_off: 0u64, bytes: 3407872u64 }, // dflash.selector.hidden.weight
+        123u64 => DflashGroup { offset: 15801208832u64, kind: 3u8, k: 256u64, rows: 202048u64, scale_off: 0u64, bytes: 103448576u64 }, // dflash.selector.pred
+        124u64 => DflashGroup { offset: 15904657408u64, kind: 3u8, k: 256u64, rows: 202048u64, scale_off: 0u64, bytes: 103448576u64 }, // dflash.selector.succ
+        _ => DflashGroup { offset: 0u64, kind: 0u8, k: 0u64, rows: 0u64, scale_off: 0u64, bytes: 0u64 },
+    }
+}
+
+/// The group's pack name, for the zz gate's pack arm (generated with the table).
+pub fn dflash_name(i: u64) -> str {
+    match i {
+        0u64 => "dflash.fc.0.weight",
+        1u64 => "dflash.fc.0.scale",
+        2u64 => "dflash.fc.1.weight",
+        3u64 => "dflash.fc.1.scale",
+        4u64 => "dflash.fc.2.weight",
+        5u64 => "dflash.fc.2.scale",
+        6u64 => "dflash.fc.3.weight",
+        7u64 => "dflash.fc.3.scale",
+        8u64 => "dflash.fc.4.weight",
+        9u64 => "dflash.fc.4.scale",
+        10u64 => "dflash.blk.0.attn_norm.weight",
+        11u64 => "dflash.blk.0.attn_q_norm.weight",
+        12u64 => "dflash.blk.0.attn_k_norm.weight",
+        13u64 => "dflash.blk.0.post_attention_norm.weight",
+        14u64 => "dflash.blk.0.attn_q.weight",
+        15u64 => "dflash.blk.0.attn_q.scale",
+        16u64 => "dflash.blk.0.attn_k.weight",
+        17u64 => "dflash.blk.0.attn_k.scale",
+        18u64 => "dflash.blk.0.attn_v.weight",
+        19u64 => "dflash.blk.0.attn_v.scale",
+        20u64 => "dflash.blk.0.attn_output.weight",
+        21u64 => "dflash.blk.0.attn_output.scale",
+        22u64 => "dflash.blk.0.attn_conv.weight",
+        23u64 => "dflash.blk.0.attn_conv.base",
+        24u64 => "dflash.blk.0.ffn_gate.weight",
+        25u64 => "dflash.blk.0.ffn_gate.scale",
+        26u64 => "dflash.blk.0.ffn_up.weight",
+        27u64 => "dflash.blk.0.ffn_up.scale",
+        28u64 => "dflash.blk.0.ffn_down.weight",
+        29u64 => "dflash.blk.0.ffn_down.scale",
+        30u64 => "dflash.blk.0.ffn_conv.weight",
+        31u64 => "dflash.blk.0.ffn_conv.base",
+        32u64 => "dflash.blk.1.attn_norm.weight",
+        33u64 => "dflash.blk.1.attn_q_norm.weight",
+        34u64 => "dflash.blk.1.attn_k_norm.weight",
+        35u64 => "dflash.blk.1.post_attention_norm.weight",
+        36u64 => "dflash.blk.1.attn_q.weight",
+        37u64 => "dflash.blk.1.attn_q.scale",
+        38u64 => "dflash.blk.1.attn_k.weight",
+        39u64 => "dflash.blk.1.attn_k.scale",
+        40u64 => "dflash.blk.1.attn_v.weight",
+        41u64 => "dflash.blk.1.attn_v.scale",
+        42u64 => "dflash.blk.1.attn_output.weight",
+        43u64 => "dflash.blk.1.attn_output.scale",
+        44u64 => "dflash.blk.1.attn_conv.weight",
+        45u64 => "dflash.blk.1.attn_conv.base",
+        46u64 => "dflash.blk.1.ffn_gate.weight",
+        47u64 => "dflash.blk.1.ffn_gate.scale",
+        48u64 => "dflash.blk.1.ffn_up.weight",
+        49u64 => "dflash.blk.1.ffn_up.scale",
+        50u64 => "dflash.blk.1.ffn_down.weight",
+        51u64 => "dflash.blk.1.ffn_down.scale",
+        52u64 => "dflash.blk.1.ffn_conv.weight",
+        53u64 => "dflash.blk.1.ffn_conv.base",
+        54u64 => "dflash.blk.2.attn_norm.weight",
+        55u64 => "dflash.blk.2.attn_q_norm.weight",
+        56u64 => "dflash.blk.2.attn_k_norm.weight",
+        57u64 => "dflash.blk.2.post_attention_norm.weight",
+        58u64 => "dflash.blk.2.attn_q.weight",
+        59u64 => "dflash.blk.2.attn_q.scale",
+        60u64 => "dflash.blk.2.attn_k.weight",
+        61u64 => "dflash.blk.2.attn_k.scale",
+        62u64 => "dflash.blk.2.attn_v.weight",
+        63u64 => "dflash.blk.2.attn_v.scale",
+        64u64 => "dflash.blk.2.attn_output.weight",
+        65u64 => "dflash.blk.2.attn_output.scale",
+        66u64 => "dflash.blk.2.attn_conv.weight",
+        67u64 => "dflash.blk.2.attn_conv.base",
+        68u64 => "dflash.blk.2.ffn_gate.weight",
+        69u64 => "dflash.blk.2.ffn_gate.scale",
+        70u64 => "dflash.blk.2.ffn_up.weight",
+        71u64 => "dflash.blk.2.ffn_up.scale",
+        72u64 => "dflash.blk.2.ffn_down.weight",
+        73u64 => "dflash.blk.2.ffn_down.scale",
+        74u64 => "dflash.blk.2.ffn_conv.weight",
+        75u64 => "dflash.blk.2.ffn_conv.base",
+        76u64 => "dflash.blk.3.attn_norm.weight",
+        77u64 => "dflash.blk.3.attn_q_norm.weight",
+        78u64 => "dflash.blk.3.attn_k_norm.weight",
+        79u64 => "dflash.blk.3.post_attention_norm.weight",
+        80u64 => "dflash.blk.3.attn_q.weight",
+        81u64 => "dflash.blk.3.attn_q.scale",
+        82u64 => "dflash.blk.3.attn_k.weight",
+        83u64 => "dflash.blk.3.attn_k.scale",
+        84u64 => "dflash.blk.3.attn_v.weight",
+        85u64 => "dflash.blk.3.attn_v.scale",
+        86u64 => "dflash.blk.3.attn_output.weight",
+        87u64 => "dflash.blk.3.attn_output.scale",
+        88u64 => "dflash.blk.3.attn_conv.weight",
+        89u64 => "dflash.blk.3.attn_conv.base",
+        90u64 => "dflash.blk.3.ffn_gate.weight",
+        91u64 => "dflash.blk.3.ffn_gate.scale",
+        92u64 => "dflash.blk.3.ffn_up.weight",
+        93u64 => "dflash.blk.3.ffn_up.scale",
+        94u64 => "dflash.blk.3.ffn_down.weight",
+        95u64 => "dflash.blk.3.ffn_down.scale",
+        96u64 => "dflash.blk.3.ffn_conv.weight",
+        97u64 => "dflash.blk.3.ffn_conv.base",
+        98u64 => "dflash.blk.4.attn_norm.weight",
+        99u64 => "dflash.blk.4.attn_q_norm.weight",
+        100u64 => "dflash.blk.4.attn_k_norm.weight",
+        101u64 => "dflash.blk.4.post_attention_norm.weight",
+        102u64 => "dflash.blk.4.attn_q.weight",
+        103u64 => "dflash.blk.4.attn_q.scale",
+        104u64 => "dflash.blk.4.attn_k.weight",
+        105u64 => "dflash.blk.4.attn_k.scale",
+        106u64 => "dflash.blk.4.attn_v.weight",
+        107u64 => "dflash.blk.4.attn_v.scale",
+        108u64 => "dflash.blk.4.attn_output.weight",
+        109u64 => "dflash.blk.4.attn_output.scale",
+        110u64 => "dflash.blk.4.attn_conv.weight",
+        111u64 => "dflash.blk.4.attn_conv.base",
+        112u64 => "dflash.blk.4.ffn_gate.weight",
+        113u64 => "dflash.blk.4.ffn_gate.scale",
+        114u64 => "dflash.blk.4.ffn_up.weight",
+        115u64 => "dflash.blk.4.ffn_up.scale",
+        116u64 => "dflash.blk.4.ffn_down.weight",
+        117u64 => "dflash.blk.4.ffn_down.scale",
+        118u64 => "dflash.blk.4.ffn_conv.weight",
+        119u64 => "dflash.blk.4.ffn_conv.base",
+        120u64 => "dflash.hidden_norm.weight",
+        121u64 => "dflash.norm.weight",
+        122u64 => "dflash.selector.hidden.weight",
+        123u64 => "dflash.selector.pred",
+        124u64 => "dflash.selector.succ",
+        _ => "",
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Memory budget, pure so the CPU gate asserts the arithmetic against the 32.6 GB card.
+// ------------------------------------------------------------------------------------------------
+
+/// Every `dflash.*` byte in the pack (weights as stored).
+pub fn dflash_weights_bytes() -> u64 {
+    let s = 0u64
+    for i in 0..DFLASH_GROUPS {
+        s = s + dflash_group(i).bytes
+    }
+    s
+}
+
+/// The NVFP4 groups' bytes — what `dev_load_dflash` puts on the card.
+pub fn dflash_nvfp4_bytes() -> u64 {
+    let s = 0u64
+    for i in 0..DFLASH_GROUPS {
+        let g = dflash_group(i)
+        if g.kind == DFK_NVFP4 {
+            s = s + g.bytes
+        }
+    }
+    s
+}
+
+/// The BF16/F32 groups' bytes — read to host f32 by `dflash_host_load` (2 bytes per f32 on host).
+pub fn dflash_raw_bytes() -> u64 {
+    dflash_weights_bytes() - dflash_nvfp4_bytes()
+}
+
+/// Drafter ring cells: the window plus one block, so a rejected draft's rows are overwritten by
+/// the next block before it attends (the basalt `draft_ring_cells = window + batch_rows` rule).
+pub const DFLASH_RING_CELLS: u64 = DFLASH_WINDOW + DFLASH_BLOCK
+
+/// One ring cell per draft layer: fp32 k and v, `KV_DIM` each (this pass keeps the ring on the
+/// host, so the cell is 2 * KV_DIM * 4 bytes).
+pub fn dflash_ring_cell_bytes() -> u64 {
+    2u64 * DFLASH_KV_DIM * 4u64
+}
+
+/// One lane's whole drafter ring, host bytes: k, v and the position tag per cell per layer.
+pub fn dflash_ring_bytes() -> u64 {
+    DFLASH_BLOCKS * DFLASH_RING_CELLS * (dflash_ring_cell_bytes() + 8u64)
+}
+
+/// The engine's non-draft scratch beside the weights and KV (the ~0.7 GB the study books).
+pub const DFLASH_SCRATCH_BYTES: u64 = 734_003_200u64
+/// Headroom the budget demands on top of everything resident (the study's ~4 GB).
+pub const DFLASH_HEADROOM_BYTES: u64 = 4u64 * 1024u64 * 1024u64 * 1024u64
+
+/// The budget check, pure: `card` minus the main group's resident bytes, the KV pair per lane, the
+/// dflash NVFP4 groups on the card, the scratch and the co-resident workload must leave at least
+/// DFLASH_HEADROOM_BYTES. The drafter rings are host memory and are not charged to the card.
+pub fn dflash_budget_ok(card: u64, main_nvfp4: u64, kv_pair_lane: u64, lanes: u64, comfy: u64) -> bool {
+    let resident = main_nvfp4 + dflash_nvfp4_bytes() + kv_pair_lane * lanes + DFLASH_SCRATCH_BYTES + comfy
+    resident + DFLASH_HEADROOM_BYTES <= card
+}
+
+// ------------------------------------------------------------------------------------------------
+// Host weights (the BF16/F32 groups dequantised once, like the main model's norms).
+// ------------------------------------------------------------------------------------------------
+
+/// The dflash host weights: BF16 tensors as f32, norm weights centred (`1 + w`), and every NVFP4
+/// group's `weight_scale_2` beside the group table for the on-card products. `live` is false until
+/// `dflash_host_load` has run; the flag-off path never allocates any of this.
+pub struct DflashW {
+    pub live: bool,
+    /// One entry per group: the NVFP4 `weight_scale_2`, 0 for the others.
+    pub scale: Vec<f32>,
+    /// Per block: `attn_norm`, `post_attention_norm` (`EMBED` each), `q_norm`, `k_norm`
+    /// (`HEAD_DIM` each) — centred.
+    pub attn_norm: Vec<f32>,
+    pub post_norm: Vec<f32>,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    /// The 2*BLOCKS convolution kernel projections, `[DFLASH_CONV_OUT][EMBED]` row-major each.
+    /// Index `which * DFLASH_BLOCKS + b`, `which` 0 = attention conv, 1 = MLP conv.
+    pub conv_w: Vec<f32>,
+    /// The 2*BLOCKS base kernels, `[2*taps][EMBED]` each (memory order of `.base`).
+    pub conv_base: Vec<f32>,
+    pub hidden_norm: Vec<f32>,
+    pub final_norm: Vec<f32>,
+    /// `selector.hidden.weight` as `[SEL_RANK][EMBED]` row-major.
+    pub sel_hidden: Vec<f32>,
+    /// `selector.pred` / `selector.succ` as `[VOCAB][SEL_RANK]` row-major.
+    pub sel_pred: Vec<f32>,
+    pub sel_succ: Vec<f32>,
+}
+
+/// The empty (flag-off) weight set: no allocation beyond the struct.
+pub fn dflash_w_empty() -> DflashW {
+    DflashW {
+        live: false,
+        scale: Vec.with_capacity(0u64),
+        attn_norm: Vec.with_capacity(0u64),
+        post_norm: Vec.with_capacity(0u64),
+        q_norm: Vec.with_capacity(0u64),
+        k_norm: Vec.with_capacity(0u64),
+        conv_w: Vec.with_capacity(0u64),
+        conv_base: Vec.with_capacity(0u64),
+        hidden_norm: Vec.with_capacity(0u64),
+        final_norm: Vec.with_capacity(0u64),
+        sel_hidden: Vec.with_capacity(0u64),
+        sel_pred: Vec.with_capacity(0u64),
+        sel_succ: Vec.with_capacity(0u64),
+    }
+}
+
+priv fn bf16_f32(lo: u8, hi: u8) -> f32 {
+    std.f32.from_bits((lo.to_u32() << 16u32) | (hi.to_u32() << 24u32))
+}
+
+priv fn le_u32(b: [u8]) -> u32 {
+    b[0].to_u32() | (b[1].to_u32() << 8u32) | (b[2].to_u32() << 16u32) | (b[3].to_u32() << 24u32)
+}
+
+/// One F32 scalar (a `weight_scale_2`) out of the section.
+pub fn dflash_read_scale(p: pack.Pack, g: pack.Section, at: u64) -> f32
+    needs { std.sys.Fs } fails { std.sys.IoError, pack.Status } {
+    let raw = p.read_part(g, at, 4u64)?
+    std.f32.from_bits(le_u32(raw.view_of()))
+}
+
+/// `n` BF16 values at `offset` dequantised to f32.
+priv fn load_bf16(p: pack.Pack, g: pack.Section, offset: u64, n: u64) -> Vec<f32>
+    needs { std.sys.Fs } fails { std.sys.IoError, pack.Status } {
+    let raw = p.read_part(g, offset, n * 2u64)?
+    let all = raw.view_of()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(bf16_f32(all[i * 2u64], all[i * 2u64 + 1u64]))
+    }
+    out
+}
+
+/// `1 + w` over a norm weight (the pack's norms are centred).
+priv fn centre(w: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(w.len())
+    for i in 0..w.len() {
+        out.push(1.0f32 + w[i])
+    }
+    out
+}
+
+/// Reads every BF16/F32 `dflash.*` group once, into `DflashW`. Only called under BLOOD_SPEC_DRAFT.
+pub fn dflash_host_load(p: pack.Pack, g: pack.Section) -> DflashW
+    needs { std.sys.Fs } fails { std.sys.IoError, pack.Status } {
+    let w = dflash_w_empty()
+    w.live = true
+    for i in 0..DFLASH_GROUPS {
+        let grp = dflash_group(i)
+        if grp.kind == DFK_NVFP4 {
+            let s = dflash_read_scale(p, g, grp.scale_off)?
+            w.scale.push(s)
+        } else {
+            w.scale.push(0.0f32)
+        }
+    }
+    for b in 0..DFLASH_BLOCKS {
+        let g0 = dflash_group(df_blk(b, DF_ATTN_NORM))
+        let an = load_bf16(p, g, g0.offset, EMBED)?
+        let an = centre(an.view_of())
+        for i in 0..EMBED { w.attn_norm.push(an[i]) }
+        let g0 = dflash_group(df_blk(b, DF_POST_NORM))
+        let pn = load_bf16(p, g, g0.offset, EMBED)?
+        let pn = centre(pn.view_of())
+        for i in 0..EMBED { w.post_norm.push(pn[i]) }
+        let g0 = dflash_group(df_blk(b, DF_ATTN_Q_NORM))
+        let qn = load_bf16(p, g, g0.offset, HEAD_DIM)?
+        let qn = centre(qn.view_of())
+        for i in 0..HEAD_DIM { w.q_norm.push(qn[i]) }
+        let g0 = dflash_group(df_blk(b, DF_ATTN_K_NORM))
+        let kn = load_bf16(p, g, g0.offset, HEAD_DIM)?
+        let kn = centre(kn.view_of())
+        for i in 0..HEAD_DIM { w.k_norm.push(kn[i]) }
+        // the two convs of this block: which 0 = attn, 1 = ffn
+        for which in 0..2u64 {
+            let gw = dflash_group(df_blk(b, if which == 0u64 { DF_ATTN_CONV_W } else { DF_FFN_CONV_W }))
+            let cw = load_bf16(p, g, gw.offset, DFLASH_CONV_OUT * EMBED)?
+            let base = df_blk(b, if which == 0u64 { DF_ATTN_CONV_B } else { DF_FFN_CONV_B })
+            let gb = dflash_group(base)
+            let cb = load_bf16(p, g, gb.offset, 2u64 * DFLASH_CONV_TAPS * EMBED)?
+            let ci = (which * DFLASH_BLOCKS + b) * DFLASH_CONV_OUT * EMBED
+            let bi = (which * DFLASH_BLOCKS + b) * 2u64 * DFLASH_CONV_TAPS * EMBED
+            for i in 0..DFLASH_CONV_OUT * EMBED {
+                w.conv_w.push(0.0f32)
+                w.conv_base.push(0.0f32)
+            }
+            for i in 0..DFLASH_CONV_OUT * EMBED {
+                w.conv_w[ci + i] = cw[i]
+            }
+            for i in 0..2u64 * DFLASH_CONV_TAPS * EMBED {
+                w.conv_base[bi + i] = cb[i]
+            }
+        }
+    }
+    let g0 = dflash_group(DF_HIDDEN_NORM)
+    let hn = centre(load_bf16(p, g, g0.offset, EMBED)?.view_of())
+    for i in 0..EMBED { w.hidden_norm.push(hn[i]) }
+    let g0 = dflash_group(DF_FINAL_NORM)
+    let fn_ = centre(load_bf16(p, g, g0.offset, EMBED)?.view_of())
+    for i in 0..EMBED { w.final_norm.push(fn_[i]) }
+    let g0 = dflash_group(DF_SEL_HIDDEN)
+    let sh = load_bf16(p, g, g0.offset, DFLASH_SEL_RANK * EMBED)?
+    for i in 0..DFLASH_SEL_RANK * EMBED { w.sel_hidden.push(sh[i]) }
+    let g0 = dflash_group(DF_SEL_PRED)
+    let sp = load_bf16(p, g, g0.offset, VOCAB * DFLASH_SEL_RANK)?
+    for i in 0..VOCAB * DFLASH_SEL_RANK { w.sel_pred.push(sp[i]) }
+    let g0 = dflash_group(DF_SEL_SUCC)
+    let ss = load_bf16(p, g, g0.offset, VOCAB * DFLASH_SEL_RANK)?
+    for i in 0..VOCAB * DFLASH_SEL_RANK { w.sel_succ.push(ss[i]) }
+    w
+}
+
+/// Offset of block `b`'s conv weight inside `DflashW.conv_w` (`which` 0 = attn, 1 = ffn).
+pub fn conv_w_off(which: u64, b: u64) -> u64 {
+    (which * DFLASH_BLOCKS + b) * DFLASH_CONV_OUT * EMBED
+}
+
+/// Offset of block `b`'s conv base kernel inside `DflashW.conv_base`.
+pub fn conv_b_off(which: u64, b: u64) -> u64 {
+    (which * DFLASH_BLOCKS + b) * 2u64 * DFLASH_CONV_TAPS * EMBED
+}
+
+// ------------------------------------------------------------------------------------------------
+// The per-lane drafter KV ring (host, this pass): `window + block` cells a layer, fp32 k/v.
+// ------------------------------------------------------------------------------------------------
+
+pub const DFLASH_EMPTY: u64 = 18446744073709551615u64
+
+pub struct DflashRing {
+    pub live: bool,
+    pub cells: u64,
+    /// `[DFLASH_BLOCKS][cells][DFLASH_KV_DIM]`.
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    /// `[DFLASH_BLOCKS][cells]` last committed position; DFLASH_EMPTY when never written.
+    pub pos: Vec<u64>,
+}
+
+/// The empty (flag-off) ring: no allocation.
+pub fn dflash_ring_empty() -> DflashRing {
+    DflashRing {
+        live: false,
+        cells: 0u64,
+        k: Vec.with_capacity(0u64),
+        v: Vec.with_capacity(0u64),
+        pos: Vec.with_capacity(0u64),
+    }
+}
+
+pub fn dflash_ring_new() -> DflashRing {
+    let cells = DFLASH_RING_CELLS
+    let n = DFLASH_BLOCKS * cells * DFLASH_KV_DIM
+    let k: Vec<f32> = Vec.with_capacity(n)
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        k.push(0.0f32)
+        v.push(0.0f32)
+    }
+    let pos: Vec<u64> = Vec.with_capacity(DFLASH_BLOCKS * cells)
+    for _ in 0..DFLASH_BLOCKS * cells {
+        pos.push(DFLASH_EMPTY)
+    }
+    DflashRing { live: true, cells: cells, k: k, v: v, pos: pos }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Host math: RMS norm, the two-tap grouped dynamic conv, the windowed non-causal attention,
+// top-k and the selector walk.
+// ------------------------------------------------------------------------------------------------
+
+/// Centred RMS norm: `x / sqrt(mean(x^2) + eps) * w` with `w` already `1 + w`.
+priv fn rms(x: [f32], w: [f32], eps: f32) -> Vec<f32> {
+    let n = x.len()
+    let ss = 0.0f32
+    for i in 0..n {
+        ss = ss + x[i] * x[i]
+    }
+    let d = (ss / n.to_f32() + eps).sqrt()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(x[i] / d * w[i])
+    }
+    out
+}
+
+/// The conv projection `delta = W_conv @ x` for `rows` rows: W is `[DFLASH_CONV_OUT][EMBED]`
+/// row-major, x is `[rows][EMBED]`; returns `deltaT` as `[DFLASH_CONV_OUT][rows]` row-major
+/// (the BLAS-friendly orientation), so `delta[t][o] = deltaT[o * rows + t]`.
+priv fn conv_delta(w: [f32], x: [f32], rows: u64) -> Vec<f32>
+    needs { blas.Blas } fails { blas.Error } {
+    // XT[i][t] = x[t][i]
+    let xt: Vec<f32> = Vec.with_capacity(EMBED * rows)
+    for i in 0..EMBED {
+        for t in 0..rows {
+            xt.push(x[t * EMBED + i])
+        }
+    }
+    let c: Vec<f32> = Vec.with_capacity(DFLASH_CONV_OUT * rows)
+    for _ in 0..DFLASH_CONV_OUT * rows {
+        c.push(0.0f32)
+    }
+    blas.Blas.sgemm(.NoTrans, .NoTrans, DFLASH_CONV_OUT, rows, EMBED, 1.0f32, w, EMBED,
+        xt.view_of(), rows, 0.0f32, mut c.view_of_mut(), rows)?
+    c
+}
+
+/// The two-tap grouped dynamic conv (sglang's `_grouped_conv`): per row `t` and channel `c`
+/// (group `g = c / DFLASH_CONV_GROUP`), `out[t][c] = sum_tap coeff[t, side, tap, g, c] * x[t-tap][c]`,
+/// with `coeff = base[(side*taps+tap)][c] + delta[t][(side*taps+tap)*groups + g]` and tap 0
+/// unshifted; rows before tap `tap` in the block contribute nothing (`t % BLOCK >= tap`).
+/// `delta` is the `conv_delta` output: `deltaT[o * rows + t]`.
+priv fn dflash_conv(x: [f32], rows: u64, delta: [f32], base: [f32], side: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(rows * EMBED)
+    for t in 0..rows {
+        let bt = t % DFLASH_BLOCK
+        for c in 0..EMBED {
+            let g = c / DFLASH_CONV_GROUP
+            let acc = 0.0f32
+            for tap in 0..DFLASH_CONV_TAPS {
+                if bt >= tap {
+                    let o = (side * DFLASH_CONV_TAPS + tap) * DFLASH_NUM_GROUPS + g
+                    let coeff = base[(side * DFLASH_CONV_TAPS + tap) * EMBED + c]
+                        + delta[o * rows + t]
+                    acc = acc + coeff * x[(t - tap) * EMBED + c]
+                }
+            }
+            out.push(acc)
+        }
+    }
+    out
+}
+
+/// Windowed non-causal attention of `rows` queries (q `[rows][DFLASH_Q_DIM]`) over one draft
+/// layer's ring: per head, scores against every cell whose committed position lies within
+/// `DFLASH_WINDOW` of the row's position (the block's own rows included — the draft layers are
+/// non-causal), softmax, then the value mix. `rk`/`rv`/`rpos` are this layer's ring slices.
+priv fn dflash_attend(
+    q: [f32],
+    rows: u64,
+    rk: [f32],
+    rv: [f32],
+    rpos: [u64],
+    cells: u64,
+    pos0: u64,
+) -> Vec<f32>
+    needs { blas.Blas, libm.Math } fails { blas.Error } {
+    let scale = 1.0f32 / (HEAD_DIM.to_f32()).sqrt()
+    let out: Vec<f32> = Vec.with_capacity(rows * DFLASH_Q_DIM)
+    for _ in 0..rows * DFLASH_Q_DIM {
+        out.push(0.0f32)
+    }
+    let scores: Vec<f32> = Vec.with_capacity(rows * cells)
+    let oh: Vec<f32> = Vec.with_capacity(rows * HEAD_DIM)
+    for h in 0..DFLASH_N_HEAD {
+        for _ in 0..rows * cells {
+            scores.push(0.0f32)
+        }
+        // scores [rows][cells] = scale * Q_h @ K_h^T ; the head's data starts the slice, lda/ldb stride it
+        blas.Blas.sgemm(.NoTrans, .Trans, rows, cells, HEAD_DIM, scale,
+            q[h * HEAD_DIM..q.len()], DFLASH_Q_DIM,
+            rk[h * HEAD_DIM..rk.len()], DFLASH_KV_DIM,
+            0.0f32, mut scores.view_of_mut(), cells)?
+        for r in 0..rows {
+            let row_pos = pos0 + r
+            let hi = -1.0e30f32
+            for c in 0..cells {
+                let p = rpos[c]
+                let ok = p != DFLASH_EMPTY && p + DFLASH_WINDOW > row_pos && p < row_pos + DFLASH_WINDOW
+                let s = if ok { scores[r * cells + c] } else { -1.0e30f32 }
+                scores[r * cells + c] = s
+                if s > hi {
+                    hi = s
+                }
+            }
+            let total = 0.0f32
+            for c in 0..cells {
+                let e = libm.Math.exp(scores[r * cells + c] - hi)
+                scores[r * cells + c] = e
+                total = total + e
+            }
+            for c in 0..cells {
+                scores[r * cells + c] = scores[r * cells + c] / total
+            }
+        }
+        // oh [rows][HEAD_DIM] = probs @ V_h ; then written into the head's slice of out
+        for _ in 0..rows * HEAD_DIM {
+            oh.push(0.0f32)
+        }
+        blas.Blas.sgemm(.NoTrans, .NoTrans, rows, HEAD_DIM, cells, 1.0f32,
+            scores.view_of(), cells,
+            rv[h * HEAD_DIM..rv.len()], DFLASH_KV_DIM,
+            0.0f32, mut oh.view_of_mut(), HEAD_DIM)?
+        for r in 0..rows {
+            for i in 0..HEAD_DIM {
+                out[r * DFLASH_Q_DIM + h * HEAD_DIM + i] = oh[r * HEAD_DIM + i]
+            }
+        }
+        scores.clear()
+        oh.clear()
+    }
+    out
+}
+
+/// Top-`k` of one logits row: the ids and values, descending. One pass with a shift-insert into
+/// two Vecs (the row is VOCAB_ROWS and k is 16).
+priv fn topk(v: [f32], k: u64) -> (Vec<u32>, Vec<f32>) {
+    let ids: Vec<u32> = Vec.with_capacity(k)
+    let vals: Vec<f32> = Vec.with_capacity(k)
+    for i in 0..v.len() {
+        let x = v[i]
+        if ids.len() == k && x <= vals[k - 1u64] {
+            continue
+        }
+        let j = ids.len()
+        while j > 0u64 && vals[j - 1u64] < x {
+            j = j - 1u64
+        }
+        if ids.len() < k {
+            ids.push(0u32)
+            vals.push(0.0f32)
+        }
+        let m = ids.len() - 1u64
+        while m > j {
+            ids[m] = ids[m - 1u64]
+            vals[m] = vals[m - 1u64]
+            m = m - 1u64
+        }
+        ids[j] = i.to_u32()
+        vals[j] = x
+    }
+    (ids, vals)
+}
+
+/// The selector's hidden projection: `s = hidden @ h` for `rows` rows of `h`
+/// (`[rows][EMBED]`), with `hidden` as `[SEL_RANK][EMBED]` row-major — s is `[rows][SEL_RANK]`.
+priv fn sel_project(h: [f32], rows: u64, hidden: [f32]) -> Vec<f32>
+    needs { blas.Blas } fails { blas.Error } {
+    let s: Vec<f32> = Vec.with_capacity(rows * DFLASH_SEL_RANK)
+    for _ in 0..rows * DFLASH_SEL_RANK {
+        s.push(0.0f32)
+    }
+    blas.Blas.sgemm(.NoTrans, .Trans, rows, DFLASH_SEL_RANK, EMBED, 1.0f32,
+        h, EMBED, hidden, EMBED, 0.0f32, mut s.view_of_mut(), DFLASH_SEL_RANK)?
+    s
+}
+
+/// The selector's edge score vector for one row: `score[c] = sum_i succ[c][i] * v[i]` with
+/// `v[i] = pred[pred_tok][i] * s[i]` (the rank-256 bilinear term), over the whole vocab in one
+/// sgemv. `succ`/`pred` are `[VOCAB][SEL_RANK]` row-major.
+priv fn sel_edge(pred_tok: u64, srow: [f32], pred: [f32], succ: [f32]) -> Vec<f32>
+    needs { blas.Blas } fails { blas.Error } {
+    let v: Vec<f32> = Vec.with_capacity(DFLASH_SEL_RANK)
+    for i in 0..DFLASH_SEL_RANK {
+        v.push(pred[pred_tok * DFLASH_SEL_RANK + i] * srow[i])
+    }
+    let score: Vec<f32> = Vec.with_capacity(VOCAB)
+    for _ in 0..VOCAB {
+        score.push(0.0f32)
+    }
+    blas.Blas.sgemv(.NoTrans, VOCAB, DFLASH_SEL_RANK, 1.0f32, succ, DFLASH_SEL_RANK,
+        v.view_of(), 1u64, 0.0f32, mut score.view_of_mut(), 1u64)?
+    score
+}
+
+/// RoPE one head's 128 values at `pos`, in place, with the engine's own table and rotation.
+priv fn rope_head(mut v: Vec<f32>, pos: u64) -> () needs { libm.Math } {
+    let tab = rope_table(HEAD_DIM, DFLASH_ROPE_BASE, pos)
+    rope_rotate_tab(mut v.view_of_mut(), tab.cos.view_of(), tab.sin.view_of())
+}
+
+/// One draft block forward + head + selector walk. Returns the draft: `draft[0] = first` (the
+/// lane's own stored-logits token — acceptance stays lossless whatever the block proposes), then
+/// one walked token per block row, up to `max_k` total.
+///
+/// `dev` carries the main group AND the dflash NVFP4 groups (dev_load_dflash under the flag); the
+/// BF16 weights come from `w`; the drafter ring is `ring`, mutated in place (window + block cells).
+/// `r` is the loop's 64-row activation set, used here at 16 rows. `anchor` is the last committed
+/// token and `pos0` its position: the block rows sit at pos0..pos0+15 (row 0 the anchor, rows 1..15
+/// the mask token), so row `j`'s head logits predict position pos0+j+1, i.e. draft token j+1.
+pub fn dflash_propose(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    w: DflashW,
+    mut ring: DflashRing,
+    r: Res64,
+    anchor: u32,
+    pos0: u64,
+    first: u32,
+    max_k: u64,
+) -> Vec<u32>
+    needs { std.sys.Fs, cuda.Gpu, libm.Math, blas.Blas }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, blas.Error, LoadError } {
+    if !w.live {
+        fail LoadError.NoTokens
+    }
+    if !ring.live {
+        // First verify on this lane under the flag: build the ring (window + block cells).
+        ring = dflash_ring_new()
+    }
+    let rows = DFLASH_BLOCK
+    let cells = ring.cells
+
+    // The block's tokens: the anchor, then BLOCK-1 mask tokens; embedded with the model's head
+    // table (the drafter has no embedding of its own; plain rows, no embedding norm).
+    let toks: Vec<u32> = Vec.with_capacity(rows)
+    toks.push(anchor)
+    for _ in 1..rows {
+        toks.push(DFLASH_MASK)
+    }
+    let emb = rows_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS, toks.view_of(),
+        global_scale(G_TOKEN_EMBD))?
+    cuda.Gpu.upload_at(r.resid, 0u64, emb.view_of())?
+    let xh: Vec<f32> = emb
+
+    // The tap: this pass uses the anchor's embedding row as the fixed hidden tap (step 3 taps the
+    // target's residual at layers [1,13,25,37,49] inside the forwards). All five fc column blocks
+    // project it, the sum is hidden_norm-ed, and the result is the anchor feature h.
+    let tap = xh[0..EMBED].to_vec()
+    cuda.Gpu.upload_at(r.o, 0u64, tap.view_of())?
+    let hsum: Vec<f32> = Vec.with_capacity(EMBED)
+    for i in 0..EMBED {
+        hsum.push(0.0f32)
+    }
+    for j in 0..DFLASH_BLOCKS {
+        let gi = df_fc_w(j)
+        let grp = dflash_group(gi)
+        dev_product64(dev, grp.offset, grp.k, grp.rows, w.scale[gi], r.o, r.post, 1u64)?
+        let yj: Vec<f32> = Vec.with_capacity(EMBED)
+        cuda.Gpu.download_at(mut yj.view_of_mut(), 0u64, r.post, 0u64, EMBED)?
+        for i in 0..EMBED {
+            hsum[i] = hsum[i] + yj[i]
+        }
+    }
+    let h = rms(hsum.view_of(), w.hidden_norm.view_of(), DFLASH_EPS)
+    cuda.Gpu.upload_at(r.o, 0u64, h.view_of())?
+
+    // Commit the anchor feature's k/v into every draft layer's ring at pos0 (k_norm + RoPE on k).
+    for b in 0..DFLASH_BLOCKS {
+        let gk = dflash_group(df_blk(b, DF_ATTN_K))
+        let gv = dflash_group(df_blk(b, DF_ATTN_V))
+        dev_product64(dev, gk.offset, gk.k, gk.rows, w.scale[df_blk(b, DF_ATTN_K)], r.o, r.attn, 1u64)?
+        dev_product64(dev, gv.offset, gv.k, gv.rows, w.scale[df_blk(b, DF_ATTN_V)], r.o, r.q, 1u64)?
+        let kh: Vec<f32> = Vec.with_capacity(DFLASH_KV_DIM)
+        let vh: Vec<f32> = Vec.with_capacity(DFLASH_KV_DIM)
+        cuda.Gpu.download_at(mut kh.view_of_mut(), 0u64, r.attn, 0u64, DFLASH_KV_DIM)?
+        cuda.Gpu.download_at(mut vh.view_of_mut(), 0u64, r.q, 0u64, DFLASH_KV_DIM)?
+        for hh in 0..DFLASH_N_HEAD_KV {
+            let hv: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+            for i in 0..HEAD_DIM {
+                hv.push(kh[hh * HEAD_DIM + i])
+            }
+            let nrm = rms(hv.view_of(), w.k_norm[b * HEAD_DIM..(b + 1u64) * HEAD_DIM], DFLASH_EPS)
+            rope_head(mut nrm, pos0)
+            for i in 0..HEAD_DIM {
+                kh[hh * HEAD_DIM + i] = nrm[i]
+            }
+        }
+        let cell = pos0 % cells
+        let base = (b * cells + cell) * DFLASH_KV_DIM
+        for i in 0..DFLASH_KV_DIM {
+            ring.k[base + i] = kh[i]
+            ring.v[base + i] = vh[i]
+        }
+        ring.pos[b * cells + cell] = pos0
+    }
+
+    // The five draft layers.
+    for b in 0..DFLASH_BLOCKS {
+        let an = w.attn_norm[b * EMBED..(b + 1u64) * EMBED]
+        let n1 = rms(xh.view_of(), an, DFLASH_EPS)
+        let cw = w.conv_w[conv_w_off(0u64, b)..conv_w_off(0u64, b) + DFLASH_CONV_OUT * EMBED]
+        let cb = w.conv_base[conv_b_off(0u64, b)..conv_b_off(0u64, b) + 2u64 * DFLASH_CONV_TAPS * EMBED]
+        let da = conv_delta(cw, n1.view_of(), rows)?
+        let xc = dflash_conv(n1.view_of(), rows, da.view_of(), cb, 0u64)
+        cuda.Gpu.upload_at(r.normed, 0u64, xc.view_of())?
+        let gq = dflash_group(df_blk(b, DF_ATTN_Q))
+        let gk = dflash_group(df_blk(b, DF_ATTN_K))
+        let gv = dflash_group(df_blk(b, DF_ATTN_V))
+        dev_product64(dev, gq.offset, gq.k, gq.rows, w.scale[df_blk(b, DF_ATTN_Q)], r.normed, r.q, rows)?
+        dev_product64(dev, gk.offset, gk.k, gk.rows, w.scale[df_blk(b, DF_ATTN_K)], r.normed, r.attn, rows)?
+        dev_product64(dev, gv.offset, gv.k, gv.rows, w.scale[df_blk(b, DF_ATTN_V)], r.normed, r.o, rows)?
+        let qh: Vec<f32> = Vec.with_capacity(rows * DFLASH_Q_DIM)
+        let kxh: Vec<f32> = Vec.with_capacity(rows * DFLASH_KV_DIM)
+        let vxh: Vec<f32> = Vec.with_capacity(rows * DFLASH_KV_DIM)
+        cuda.Gpu.download_at(mut qh.view_of_mut(), 0u64, r.q, 0u64, rows * DFLASH_Q_DIM)?
+        cuda.Gpu.download_at(mut kxh.view_of_mut(), 0u64, r.attn, 0u64, rows * DFLASH_KV_DIM)?
+        cuda.Gpu.download_at(mut vxh.view_of_mut(), 0u64, r.o, 0u64, rows * DFLASH_KV_DIM)?
+        // q/k norm (per head) + rope at each row's position; commit this block's k/v per layer.
+        for rr in 0..rows {
+            let rp = pos0 + rr
+            for hh in 0..DFLASH_N_HEAD {
+                let hv: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+                for i in 0..HEAD_DIM {
+                    hv.push(qh[rr * DFLASH_Q_DIM + hh * HEAD_DIM + i])
+                }
+                let nrm = rms(hv.view_of(), w.q_norm[b * HEAD_DIM..(b + 1u64) * HEAD_DIM], DFLASH_EPS)
+                rope_head(mut nrm, rp)
+                for i in 0..HEAD_DIM {
+                    qh[rr * DFLASH_Q_DIM + hh * HEAD_DIM + i] = nrm[i]
+                }
+            }
+            for hh in 0..DFLASH_N_HEAD_KV {
+                let hv: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+                for i in 0..HEAD_DIM {
+                    hv.push(kxh[rr * DFLASH_KV_DIM + hh * HEAD_DIM + i])
+                }
+                let nrm = rms(hv.view_of(), w.k_norm[b * HEAD_DIM..(b + 1u64) * HEAD_DIM], DFLASH_EPS)
+                rope_head(mut nrm, rp)
+                for i in 0..HEAD_DIM {
+                    kxh[rr * DFLASH_KV_DIM + hh * HEAD_DIM + i] = nrm[i]
+                }
+            }
+            let cell = rp % cells
+            let base = (b * cells + cell) * DFLASH_KV_DIM
+            for i in 0..DFLASH_KV_DIM {
+                ring.k[base + i] = kxh[rr * DFLASH_KV_DIM + i]
+                ring.v[base + i] = vxh[rr * DFLASH_KV_DIM + i]
+            }
+            ring.pos[b * cells + cell] = rp
+        }
+        // windowed non-causal attention over the ring (the block's own rows are committed above).
+        let lo = b * cells * DFLASH_KV_DIM
+        let attn = dflash_attend(qh.view_of(), rows,
+            ring.k[lo..lo + cells * DFLASH_KV_DIM],
+            ring.v[lo..lo + cells * DFLASH_KV_DIM],
+            ring.pos[b * cells..(b + 1u64) * cells],
+            cells, pos0)?
+        // attention conv finish (side 1), then the output projection
+        let oc = dflash_conv(attn.view_of(), rows, da.view_of(), cb, 1u64)
+        cuda.Gpu.upload_at(r.attn, 0u64, oc.view_of())?
+        let go = dflash_group(df_blk(b, DF_ATTN_O))
+        dev_product64(dev, go.offset, go.k, go.rows, w.scale[df_blk(b, DF_ATTN_O)], r.attn, r.normed, rows)?
+        let oh: Vec<f32> = Vec.with_capacity(rows * EMBED)
+        cuda.Gpu.download_at(mut oh.view_of_mut(), 0u64, r.normed, 0u64, rows * EMBED)?
+        // residual + post-attention norm; MLP conv prepare (side 0)
+        let res: Vec<f32> = Vec.with_capacity(rows * EMBED)
+        for i in 0..rows * EMBED {
+            res.push(xh[i] + oc[i])
+        }
+        let pn = w.post_norm[b * EMBED..(b + 1u64) * EMBED]
+        let n2 = rms(res.view_of(), pn, DFLASH_EPS)
+        let mw = w.conv_w[conv_w_off(1u64, b)..conv_w_off(1u64, b) + DFLASH_CONV_OUT * EMBED]
+        let mb = w.conv_base[conv_b_off(1u64, b)..conv_b_off(1u64, b) + 2u64 * DFLASH_CONV_TAPS * EMBED]
+        let dm = conv_delta(mw, n2.view_of(), rows)?
+        let x2 = dflash_conv(n2.view_of(), rows, dm.view_of(), mb, 0u64)
+        cuda.Gpu.upload_at(r.resid, 0u64, x2.view_of())?
+        let gg = dflash_group(df_blk(b, DF_FFN_GATE))
+        let gu = dflash_group(df_blk(b, DF_FFN_UP))
+        let gd = dflash_group(df_blk(b, DF_FFN_DOWN))
+        dev_product64(dev, gg.offset, gg.k, gg.rows, w.scale[df_blk(b, DF_FFN_GATE)], r.resid, r.gu, rows)?
+        dev_product64(dev, gu.offset, gu.k, gu.rows, w.scale[df_blk(b, DF_FFN_UP)], r.resid, r.uu, rows)?
+        let gh: Vec<f32> = Vec.with_capacity(rows * FFN)
+        let uh: Vec<f32> = Vec.with_capacity(rows * FFN)
+        cuda.Gpu.download_at(mut gh.view_of_mut(), 0u64, r.gu, 0u64, rows * FFN)?
+        cuda.Gpu.download_at(mut uh.view_of_mut(), 0u64, r.uu, 0u64, rows * FFN)?
+        let sh: Vec<f32> = Vec.with_capacity(rows * FFN)
+        for i in 0..rows * FFN {
+            let gv2 = gh[i]
+            sh.push(gv2 / (1.0f32 + libm.Math.exp(-gv2)) * uh[i])
+        }
+        cuda.Gpu.upload_at(r.s, 0u64, sh.view_of())?
+        dev_product64(dev, gd.offset, gd.k, gd.rows, w.scale[df_blk(b, DF_FFN_DOWN)], r.s, r.mlp, rows)?
+        let mh: Vec<f32> = Vec.with_capacity(rows * EMBED)
+        cuda.Gpu.download_at(mut mh.view_of_mut(), 0u64, r.mlp, 0u64, rows * EMBED)?
+        // MLP conv finish (side 1), residual, next block input
+        let mc = dflash_conv(mh.view_of(), rows, dm.view_of(), mb, 1u64)
+        let nx: Vec<f32> = Vec.with_capacity(rows * EMBED)
+        for i in 0..rows * EMBED {
+            nx.push(res[i] + mc[i])
+        }
+        xh = nx
+        cuda.Gpu.upload_at(r.resid, 0u64, xh.view_of())?
+    }
+
+    // Final norm, then the model's head on all 16 rows (plain rows, before OUT_MULT/LOGIT_CAP).
+    let hf = rms(xh.view_of(), w.final_norm.view_of(), DFLASH_EPS)
+    cuda.Gpu.upload_at(r.resid, 0u64, hf.view_of())?
+    dev_product64(dev, global_offset(G_OUTPUT), EMBED, VOCAB_ROWS, global_scale(G_OUTPUT),
+        r.resid, r.logit, rows)?
+    let logits: Vec<f32> = Vec.with_capacity(rows * VOCAB_ROWS)
+    cuda.Gpu.download_at(mut logits.view_of_mut(), 0u64, r.logit, 0u64, rows * VOCAB_ROWS)?
+
+    // The selector walk: per row, the top-16 candidates by unary (head) logits; the chain picks
+    // argmax over candidates of unary + edge, with the predecessor = the previous row's pick
+    // (the anchor for row 0).
+    let s = sel_project(hf.view_of(), rows, w.sel_hidden.view_of())?
+    let draft: Vec<u32> = Vec.with_capacity(max_k)
+    draft.push(first)
+    let pred_tok = anchor.to_u64()
+    let walk_rows = if max_k > 1u64 { max_k - 1u64 } else { 0u64 }
+    let walk_rows = if walk_rows > rows { rows } else { walk_rows }
+    for rr in 0..walk_rows {
+        let row = logits[rr * VOCAB_ROWS..(rr + 1u64) * VOCAB_ROWS]
+        let (ids, vals) = topk(row, DFLASH_SEL_TOPK)
+        let srow = s[rr * DFLASH_SEL_RANK..(rr + 1u64) * DFLASH_SEL_RANK]
+        let score = sel_edge(pred_tok, srow, w.sel_pred.view_of(), w.sel_succ.view_of())?
+        let best = 0u64
+        let bestv = -1.0e30f32
+        for c in 0..ids.len() {
+            let sc = vals[c] + score[ids[c].to_u64()]
+            if sc > bestv {
+                bestv = sc
+                best = c
+            }
+        }
+        let tok = ids[best]
+        pred_tok = tok.to_u64()
+        draft.push(tok)
+    }
+    draft
+}

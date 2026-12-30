@@ -149,6 +149,9 @@ pub struct Slot {
     /// WORKPLAN 4.3 (BLOOD_FSMM_JSON, glimmer_fsm.blood): the per-lane structured-output FSM state.
     /// Mode NONE (the default, and the only mode with the flag off) never constrains the draw.
     pub fsm: LaneFsm
+    /// vibe/r2-draft (BLOOD_SPEC_DRAFT): this lane's drafter KV ring (window + block cells).
+    /// Empty until the first dflash verify under the flag; never touched with the flag unset.
+    pub dflash: DflashRing
 }
 
 /// The (token, position) one lane writes in a step.
@@ -186,6 +189,10 @@ pub struct Pace {
     /// (LANES16); the four- and eight-lane loops index 0..4 / 0..8 of the same array, so their
     /// paths are unchanged.
     pub timing: [PhaseTime; 16],
+    /// vibe/r2-draft (BLOOD_SPEC_DRAFT): the dflash host weights, loaded lazily on the first
+    /// verify under the flag and shared by every lane. `live` false until then (and always, with
+    /// the flag unset), so the default path allocates nothing.
+    pub dflash_w: DflashW,
 }
 
 /// A fresh schedule: step 0, no chunk yet, every lane due at once.
@@ -204,6 +211,7 @@ pub fn pace_new() -> Pace {
             phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off(),
             phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off(),
             phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off()],
+        dflash_w: dflash_w_empty(),
     }
 }
 
@@ -293,6 +301,7 @@ pub fn slot_empty() -> Slot {
         spec_k: 0u64,
         logits: Vec.with_capacity(0u64),
         fsm: fsm_lane_new(FSM_MODE_NONE),
+        dflash: dflash_ring_empty(),
     }
 }
 
@@ -322,6 +331,7 @@ pub fn slot_open(prompt: [u32], want: u64, temperature: f32, seed: u64) -> Slot 
         spec_k: 0u64,
         logits: Vec.with_capacity(0u64),
         fsm: fsm_lane_new(FSM_MODE_NONE),
+        dflash: dflash_ring_empty(),
     }
 }
 
@@ -476,8 +486,8 @@ pub fn batch_step(
     move slots: Vec<Slot>,
     fsm_tok: Option<Tok> = Option.None,
 ) -> Vec<Slot>
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
-    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    needs { blas.Blas, std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { blas.Error, std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, 1u64,
         ChunkPick.MostRemaining, pace_new(), mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
         mut r6, mut r7, move slots, false, 8u64, fsm_tok)?
@@ -540,8 +550,8 @@ pub fn batch_step_duty(
     spec_k: u64 = 8u64,
     fsm_tok: Option<Tok> = Option.None,
 ) -> StepOut
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
-    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, blas.Blas, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, blas.Error, KvError, LoadError } {
     if slots.len() != 4u64 {
         // Four slots is the width the four-lane forward has. A narrower engine is a different kernel.
         fail LoadError.NoTokens
@@ -584,6 +594,8 @@ pub fn batch_step_duty(
     // R2-A3: the runtime prefill chunk width (BLOOD_PREFILL_CHUNK, default CHUNK_WIDE), read once
     // an iteration like the others; the chunk branch below sizes its chunk with `chunk_w`.
     let chunk_w = prefill_chunk_wide()
+    // vibe/r2-draft: BLOOD_SPEC_DRAFT reads once an iteration like the other spec knobs.
+    let dflash_on = spec_draft_on()
     for i in 0..4u64 {
         pace.timing[i].on = timing_on
         pace.timing[i].ht_on = ht_on
@@ -802,7 +814,26 @@ pub fn batch_step_duty(
             let k = spec_k_eff(k_base, vw)
             let m = slots[chunk_at].out.len()
             let smp = slots[chunk_at].temperature > 0.0f32
-            let draft = if smp {
+            // vibe/r2-draft (PR #94): BLOOD_SPEC_DRAFT on swaps the n-gram drafter for the pack's
+            // DFlash-2 propose (glimmer_dflash.blood). Everything downstream -- spec_tokens, the
+            // batched verify, spec_accept[_s], spec_take, the snap-restore -- is unchanged, and
+            // draft[0] is still the lane's own stored-logits token (argmax, or the seeded draw for
+            // a sampling lane), so acceptance stays lossless whatever the block proposes. Flag
+            // unset: the n-gram drafter, byte-identical to main.
+            let draft = if dflash_on {
+                if !pace.dflash_w.live {
+                    pace.dflash_w = dflash_host_load(p, g)?
+                }
+                let first = if smp {
+                    spec_draw(slots[chunk_at].logits.view_of(), slots[chunk_at].temperature,
+                        slots[chunk_at].top_k, slots[chunk_at].top_p, slots[chunk_at].seed, m).to_u32()
+                } else {
+                    argmax(slots[chunk_at].logits.view_of()).to_u32()
+                }
+                let r64 = lctx.r64.clone()
+                dflash_propose(dev, p, g, pace.dflash_w, mut slots[chunk_at].dflash, r64,
+                    slots[chunk_at].park_tok, slots[chunk_at].park_pos, first, k)?
+            } else if smp {
                 spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
                     slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
                     slots[chunk_at].seed, m)
@@ -1046,8 +1077,8 @@ pub fn run_slots(
     move slots: Vec<Slot>,
     fsm_tok: Option<Tok> = Option.None,
 ) -> Vec<Slot>
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
-    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    needs { blas.Blas, std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { blas.Error, std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let guard = 0u64
     let slot_cap = 1000000u64
     while !all_done(slots.view_of()) && guard < slot_cap {
@@ -1221,8 +1252,8 @@ pub fn batch_step_duty8(
     spec_k: u64 = 8u64,
     fsm_tok: Option<Tok> = Option.None,
 ) -> StepOut
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
-    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, blas.Blas, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, blas.Error, KvError, LoadError } {
     if slots.len() != LANES8 {
         // Eight slots is the width the eight-lane forward has. A narrower engine is a different kernel.
         fail LoadError.NoTokens
@@ -1251,6 +1282,8 @@ pub fn batch_step_duty8(
     let spec_gate = spec_gate_env()
     // R2-A3: the runtime prefill chunk width, read once an iteration like the others.
     let chunk_w = prefill_chunk_wide()
+    // vibe/r2-draft: BLOOD_SPEC_DRAFT reads once an iteration like the other spec knobs.
+    let dflash_on = spec_draft_on()
     for i in 0..LANES8 {
         pace.timing[i].on = timing_on
     }
@@ -1413,7 +1446,26 @@ pub fn batch_step_duty8(
             let k = spec_k_eff(k_base, vw)
             let m = slots[chunk_at].out.len()
             let smp = slots[chunk_at].temperature > 0.0f32
-            let draft = if smp {
+            // vibe/r2-draft (PR #94): BLOOD_SPEC_DRAFT on swaps the n-gram drafter for the pack's
+            // DFlash-2 propose (glimmer_dflash.blood). Everything downstream -- spec_tokens, the
+            // batched verify, spec_accept[_s], spec_take, the snap-restore -- is unchanged, and
+            // draft[0] is still the lane's own stored-logits token (argmax, or the seeded draw for
+            // a sampling lane), so acceptance stays lossless whatever the block proposes. Flag
+            // unset: the n-gram drafter, byte-identical to main.
+            let draft = if dflash_on {
+                if !pace.dflash_w.live {
+                    pace.dflash_w = dflash_host_load(p, g)?
+                }
+                let first = if smp {
+                    spec_draw(slots[chunk_at].logits.view_of(), slots[chunk_at].temperature,
+                        slots[chunk_at].top_k, slots[chunk_at].top_p, slots[chunk_at].seed, m).to_u32()
+                } else {
+                    argmax(slots[chunk_at].logits.view_of()).to_u32()
+                }
+                let r64 = lctx.r64.clone()
+                dflash_propose(dev, p, g, pace.dflash_w, mut slots[chunk_at].dflash, r64,
+                    slots[chunk_at].park_tok, slots[chunk_at].park_pos, first, k)?
+            } else if smp {
                 spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
                     slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
                     slots[chunk_at].seed, m)
@@ -1693,8 +1745,8 @@ pub fn batch_step_duty16(
     spec_k: u64 = 8u64,
     fsm_tok: Option<Tok> = Option.None,
 ) -> StepOut
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
-    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, blas.Blas, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, blas.Error, KvError, LoadError } {
     if slots.len() != LANES16 {
         // Sixteen slots is the width the serve16 schedule has. A narrower engine is a different schedule.
         fail LoadError.NoTokens
@@ -1723,6 +1775,8 @@ pub fn batch_step_duty16(
     let spec_gate = spec_gate_env()
     // R2-A3: the runtime prefill chunk width, read once an iteration like the others.
     let chunk_w = prefill_chunk_wide()
+    // vibe/r2-draft: BLOOD_SPEC_DRAFT reads once an iteration like the other spec knobs.
+    let dflash_on = spec_draft_on()
     for i in 0..LANES16 {
         pace.timing[i].on = timing_on
     }
@@ -1885,7 +1939,26 @@ pub fn batch_step_duty16(
             let k = spec_k_eff(k_base, vw)
             let m = slots[chunk_at].out.len()
             let smp = slots[chunk_at].temperature > 0.0f32
-            let draft = if smp {
+            // vibe/r2-draft (PR #94): BLOOD_SPEC_DRAFT on swaps the n-gram drafter for the pack's
+            // DFlash-2 propose (glimmer_dflash.blood). Everything downstream -- spec_tokens, the
+            // batched verify, spec_accept[_s], spec_take, the snap-restore -- is unchanged, and
+            // draft[0] is still the lane's own stored-logits token (argmax, or the seeded draw for
+            // a sampling lane), so acceptance stays lossless whatever the block proposes. Flag
+            // unset: the n-gram drafter, byte-identical to main.
+            let draft = if dflash_on {
+                if !pace.dflash_w.live {
+                    pace.dflash_w = dflash_host_load(p, g)?
+                }
+                let first = if smp {
+                    spec_draw(slots[chunk_at].logits.view_of(), slots[chunk_at].temperature,
+                        slots[chunk_at].top_k, slots[chunk_at].top_p, slots[chunk_at].seed, m).to_u32()
+                } else {
+                    argmax(slots[chunk_at].logits.view_of()).to_u32()
+                }
+                let r64 = lctx.r64.clone()
+                dflash_propose(dev, p, g, pace.dflash_w, mut slots[chunk_at].dflash, r64,
+                    slots[chunk_at].park_tok, slots[chunk_at].park_pos, first, k)?
+            } else if smp {
                 spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
                     slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
                     slots[chunk_at].seed, m)

@@ -625,6 +625,30 @@ pub fn spec_gate_allows(gate: u64, decoding: u64) -> bool {
     gate == 0u64 || decoding <= gate
 }
 
+/// vibe/r2-draft (PR #94 study, WORKPLAN-R2 item D1): BLOOD_SPEC_DRAFT parses to the draft-model
+/// source for the speculative verify: `on`/`1`/`true`/`yes`/`pack`/`dflash` mean the pack's
+/// DFlash-2 assistant (`dflash.*`, glimmer_dflash.blood) proposes; anything else -- unset, empty,
+/// `off`, `ngram`, garbage -- is the stock n-gram drafter, so the default is byte-identical to
+/// main. Pure, so the CPU gate asserts the truth table without an environment.
+pub fn spec_draft_parse(v: Option<str>) -> bool {
+    match v {
+        .Some(text) => {
+            let b = text_bytes(text)
+            env_on(v)
+                || std.bytes.eq(b.view_of(), text_bytes("pack").view_of())
+                || std.bytes.eq(b.view_of(), text_bytes("dflash").view_of())
+        }
+        .None => false,
+    }
+}
+
+/// BLOOD_SPEC_DRAFT: with it on, a speculating lane's draft comes from the pack's DFlash-2
+/// assistant (glimmer_dflash.blood) instead of the n-gram drafter; the verify path itself is
+/// unchanged and acceptance stays lossless. Default off: the n-gram drafter, exactly as shipped.
+pub fn spec_draft_on() -> bool needs { std.sys.Env } {
+    spec_draft_parse(std.sys.Env.var("BLOOD_SPEC_DRAFT"))
+}
+
 /// BLOOD_FSMM_JSON=on/1/true/yes (WORKPLAN 2026-12-30 item 4.3): structured-output FSMM. A request
 /// carrying `tools` or a json `response_format` arms a per-lane JSON FSM (glimmer_fsm.blood) and the
 /// sampler masks tokens that cannot extend the JSON value being generated, so tool-call arguments
