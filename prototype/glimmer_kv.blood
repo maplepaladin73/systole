@@ -2357,37 +2357,49 @@ priv fn fp4_reference_cells(vals: [f32]) -> (Vec<u8>, Vec<u8>) {
 // (round-to-nearest-even on the f32 mantissa's top three bits, saturating at +-448).
 // ------------------------------------------------------------------------------------------------
 
-/// The value an E4M3 cell byte decodes to: e = b>>3, m = b&7, e == 0 is the subnormal
-/// m * 2^-9, otherwise 2^(e-7) * (1 + m/8), sign in bit 7. The mirror of `kv8_val`.
+/// The value an E4M3 cell byte decodes to, the exact branch of `kv8_val` (vendor/cuda/shim.c):
+/// e = b>>3, m = b&7, e == 0 is the subnormal m * 2^-9, otherwise the f32 whose bits are
+/// ((e + 120) << 23) | (m << 20) -- that is 2^(e-7) * (1 + m/8) -- with the sign in bit 7
+/// (0x7F/0xFF decode to 480/-480, the h32_kv4_sval bit-splice rule, not NaN).
 priv fn fp8_val(b: u64) -> f32 {
-    let m = (b & 7u64).to_f32()
     let e = (b >> 3u64) & 15u64
+    let m = b & 7u64
     let mag = if e == 0u64 {
-        m / 512.0f32
+        m.to_f32() * 0.001953125f32
     } else {
-        fp4_pow2(e.to_i64() - 7i64) * (1.0f32 + m / 8.0f32)
+        std.f32.from_bits((((e + 120u64) << 23u64) | (m << 20u64)).to_u32())
     }
     if (b & 128u64) != 0u64 { -mag } else { mag }
 }
 
-/// The E4M3 code of `v` for |v| <= 448: the nearest of the 254 finite codes by value, ties to
-/// the even code (round-to-nearest-even), which is what `kv8_code`'s bit trick computes. The
-/// mirror exists so the CPU gate can pin the device encoder's exact rule.
+/// The E4M3 code of `v`, the exact branch structure of `kv8_code` (vendor/cuda/shim.c), so the
+/// mirror is bit-exact with the device encoder for every input, not just the finite ones: |v| >=
+/// 448 (NaN included -- its payload bits are huge) saturates to +-0x7E, |v| <= 2^-10 rounds to
+/// +-0 (so -0.0 keeps its sign bit, 0x80), |v| < 2^-6 takes the subnormal branch (w = |v| * 512
+/// by re-biasing the exponent 9 up -- exact in f32 -- and m is w's round-to-nearest-even
+/// integer, m == 8 spilling up to the min normal 0x08), and the normal branch rounds the f32
+/// mantissa's top three bits to nearest-even with the 0x7FFFF + lsb trick.
 priv fn fp8_code(v: f32) -> u8 {
-    let a = v.abs()
-    let x = if a > 448.0f32 { 448.0f32 } else { a }
-    let best = 0u64
-    let bd = (fp8_val(0u64) - x).abs()
-    let b = 1u64
-    while b < 127u64 {
-        let d = (fp8_val(b) - x).abs()
-        if d < bd || (d == bd && (b & 1u64) == 0u64) {
-            best = b
-            bd = d
+    let x = v.to_bits().to_u64()
+    let sign = (x >> 24u64) & 128u64
+    let a = x & 0x7fff_ffffu64
+    if !(a < 0x43e0_0000u64) { return (sign | 0x7Eu64).to_u8() } // |v| >= 448 (or NaN) saturates
+    if a <= 0x3a80_0000u64 { return sign.to_u8() } // |v| <= 2^-10 rounds to +-0
+    if a < 0x3c80_0000u64 {  // |v| < 2^-6: E4M3 subnormal range
+        let w = std.f32.from_bits((a + (9u64 << 23u64)).to_u32()) // w = |v| * 512, exact
+        let fl = w.to_i64().to_u64() // w in (0.5, 8): truncation is the floor
+        let frac = w - fl.to_f32()
+        let m = fl
+        if frac > 0.5f32 {
+            m = fl + 1u64
+        } else if frac == 0.5f32 && (fl & 1u64) == 1u64 {
+            m = fl + 1u64 // tie: to the even integer, what rintf(w) computes
         }
-        b = b + 1u64
+        if m >= 8u64 { return (sign | 0x08u64).to_u8() } // rounded up to 2^-6 (e=1, m=0)
+        return (sign | m).to_u8()
     }
-    if v < 0.0f32 { (best | 128u64).to_u8() } else { best.to_u8() }
+    let a2 = (a + 0x0007_ffffu64 + ((a >> 20u64) & 1u64)) & 0xfff0_0000u64
+    (sign | ((((a2 >> 23u64) - 120u64) << 3u64)) | ((a2 >> 20u64) & 7u64)).to_u8()
 }
 
 /// `v` quantised the way the fp8 `kv_put` writes it and the attention kernels decode it: per
