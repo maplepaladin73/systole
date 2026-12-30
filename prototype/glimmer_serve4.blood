@@ -1317,6 +1317,12 @@ pub fn serve4(port: i32)
         if prefill_timing_on() {
             std.sys.Stdio.write_out("  prefill timing: BLOOD_PREFILL_TIMING=on -- one summary line per lane at retirement\n") catch { _ => () }
         }
+        if launch_count_on() {
+            std.sys.Stdio.write_out("  launch counting: BLOOD_LAUNCH_COUNT=on -- per-chunk kernel-launch counts per lane at retirement\n") catch { _ => () }
+        }
+        if prefill_fuse_on() {
+            std.sys.Stdio.write_out("  prefill fuse: BLOOD_PREFILL_FUSE=on -- fused epilogue kernels in the chunk path\n") catch { _ => () }
+        }
 
         // The lanes, and the bookkeeping a lane needs beyond its own state: which connection owes it an
         // answer, when it was admitted, and when its prompt finished. `-1` is a lane nobody owns.
@@ -1682,6 +1688,11 @@ pub fn serve4(port: i32)
                                 // One summary line per lane at retirement: the phase breakdown the
                                 // lane's chunks and steps accumulated (glimmer_timing.blood).
                                 std.sys.Stdio.write_out(phase_time_line(i, pace.timing[i])) catch { _ => () }
+                            }
+                            if launch_count_on() {
+                                // The lane's per-chunk launch counts and the process total so far.
+                                let ltot = cuda.Gpu.launch_count_total()?
+                                std.sys.Stdio.write_out(launch_count_line(i, pace.timing[i], ltot)) catch { _ => () }
                             }
                             fds[i] = -1i64
                             started[i] = 0u64
