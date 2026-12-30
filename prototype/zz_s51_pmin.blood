@@ -1,0 +1,280 @@
+/// Gate zz_s51_pmin for branch vibe/r2-spec-pmin: BLOOD_SPEC_PMIN=<float> (WORKPLAN-R2 item B1, PR
+/// #91) -- the llama.cpp `--draft-p-min` analog, a speculative-decoding acceptance threshold.
+///
+/// Default OFF: unset, empty, garbage, zero or negative parses to 0.0, the schedule's truncation
+/// guard is false and the draft passes through untouched, so the fed verify tokens, the verify and
+/// its output are byte-identical to origin/main 50f9583. When set (e.g. 0.5-0.9), each drafted token
+/// whose probability under the lane's stored logits row is below the threshold is dropped before
+/// the verify is fed (the pure `spec_pmin_keep` in glimmer_timing.blood), so the verify proceeds
+/// from the last kept token instead of feeding all W draft tokens. The change lives only in the
+/// spec-verify branch of the three schedules (glimmer_lanes.blood), right where the wrapped-verify
+/// snapshot and `spec_take` already are.
+///
+/// CPU arms (no card):
+///   arm 1: the parse -- spec_pmin_env() mirrors the environment; unset/garbage/0/negative is 0.0
+///          (off), a plain decimal clamps to (0,1], exponents and junk are refused.
+///   arm 2: the keep rule -- spec_pmin_keep's truth table on a synthetic peaked row: pmin 0 keeps
+///          the whole draft; the first continuation below the threshold truncates the draft there;
+///          draft[0] is always kept (accepted by construction); and when EVERY draft prob exceeds
+///          the threshold the flag changes NOTHING -- keep == draft.len(), so the verify is fed
+///          exactly the default spec_tokens build.
+///   arm 3: default-off identity -- with the flag unset the guard `spec_pmin > 0.0` is false and
+///          keep == draft.len() for any row, so the verify sees exactly main's arguments, and
+///          spec_take's (acc, room, feed) table is unchanged.
+///
+/// GPU arm (the zz_s36 g1 pattern; the flag comes from the window env, so run the file TWICE):
+///   g1: at a wrapping ctx (prompt 2100 over the 2048 ring), the speculating lane's output is
+///       token-identical to the non-spec eager arm -- with BLOOD_SPEC_PMIN unset (byte-identical
+///       to the default run) AND with BLOOD_SPEC_PMIN=0.9 (still lossless: dropping draft tokens
+///       only shortens the proposal, the emitted stream stays the greedy one; acceptance moves).
+///
+/// GPU window commands (never run in a CPU window; the GPU is busy):
+///   cd prototype && BLOOD_PACK=<the pack> BLOOD_SPEC_K=16 BLOOD_SPEC_W=16 BLOOD_SPEC_ALWAYS=1 \
+///     BLOOD_SPEC_FEED=1 blood test zz_s51_pmin.blood --release --show-output -k "s51"
+///   (same again with BLOOD_SPEC_PMIN=0.9 added to the env; g1 must pass in BOTH envs)
+namespace glimmer
+
+// ------------------------------------------------------------------------------------------------
+// arm 1: the parse
+// ------------------------------------------------------------------------------------------------
+
+test "s51 arm 1 (CPU): BLOOD_SPEC_PMIN reads the environment and parses like the other knobs" {
+    provide { std.sys.Host } {
+        assert spec_pmin_env() == spec_pmin_parse(std.sys.Env.var("BLOOD_SPEC_PMIN"))
+    }
+    // unset, empty or not a plain decimal is OFF (0.0)
+    assert spec_pmin_parse(Option.None) == 0.0f32
+    assert spec_pmin_parse(Option.Some("")) == 0.0f32
+    assert spec_pmin_parse(Option.Some("x")) == 0.0f32
+    assert spec_pmin_parse(Option.Some("0.5x")) == 0.0f32
+    assert spec_pmin_parse(Option.Some("1e-3")) == 0.0f32
+    assert spec_pmin_parse(Option.Some(".5")) == 0.0f32
+    // zero or negative is OFF
+    assert spec_pmin_parse(Option.Some("0")) == 0.0f32
+    assert spec_pmin_parse(Option.Some("0.0")) == 0.0f32
+    assert spec_pmin_parse(Option.Some("-0.5")) == 0.0f32
+    // a plain decimal in (0,1] is the threshold; above 1 clamps to 1
+    assert spec_pmin_parse(Option.Some("0.5")) == 0.5f32
+    assert spec_pmin_parse(Option.Some("1")) == 1.0f32
+    assert spec_pmin_parse(Option.Some("2")) == 1.0f32
+    assert spec_pmin_parse(Option.Some("2.5")) == 1.0f32
+    let p9 = spec_pmin_parse(Option.Some("0.9"))
+    assert p9 > 0.89f32 && p9 < 0.91f32
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 2: the keep rule
+// ------------------------------------------------------------------------------------------------
+
+test "s51 arm 2 (CPU): spec_pmin_keep's truth table, and the all-probs-above case changes nothing" {
+    provide { std.sys.Host, libm.Sys, libm.Live } {
+        // A peaked row over a toy vocab: token 3 carries almost all the mass (p ~ 0.9997),
+        // every other token ~4.5e-5.
+        let row: Vec<f32> = Vec.with_capacity(8u64)
+        for i in 0..8u64 {
+            row.push(if i == 3u64 { 10.0f32 } else { 0.0f32 })
+        }
+        let draft: Vec<u32> = Vec.with_capacity(4u64)
+        draft.push(3u32)
+        draft.push(5u32)
+        draft.push(3u32)
+        draft.push(5u32)
+        // flag off (pmin 0.0): the whole draft survives, whatever the row
+        assert spec_pmin_keep(draft.view_of(), row.view_of(), 0.0f32) == 4u64
+        // the first continuation whose prob is below the threshold truncates the draft there
+        assert spec_pmin_keep(draft.view_of(), row.view_of(), 0.5f32) == 1u64
+        assert spec_pmin_keep(draft.view_of(), row.view_of(), 0.0001f32) == 1u64
+        // draft[0] is kept unconditionally -- even below the threshold it is accepted by
+        // construction; only continuations are measured
+        let low_first: Vec<u32> = Vec.with_capacity(2u64)
+        low_first.push(5u32)
+        low_first.push(5u32)
+        assert spec_pmin_keep(low_first.view_of(), row.view_of(), 0.5f32) == 1u64
+        let low_then_high: Vec<u32> = Vec.with_capacity(2u64)
+        low_then_high.push(5u32)
+        low_then_high.push(3u32)
+        assert spec_pmin_keep(low_then_high.view_of(), row.view_of(), 0.5f32) == 2u64
+        // EVERY draft prob above the threshold: the flag changes NOTHING -- keep is the whole
+        // draft, so the verify is fed exactly the default spec_tokens build, token for token
+        let keep = spec_pmin_keep(draft.view_of(), row.view_of(), 0.00001f32)
+        assert keep == 4u64
+        let kept: Vec<u32> = Vec.with_capacity(keep)
+        for j in 0..keep {
+            kept.push(draft[j])
+        }
+        let fed_default = spec_tokens(draft.view_of(), 8u64, true)
+        let fed_kept = spec_tokens(kept.view_of(), 8u64, true)
+        assert fed_default.len() == fed_kept.len()
+        for j in 0..fed_default.len() {
+            assert fed_default[j] == fed_kept[j]
+        }
+        // edge shapes: empty draft keeps 0; a draft token past the row stops the prefix there;
+        // an empty row keeps the whole draft
+        let empty: Vec<u32> = Vec.with_capacity(0u64)
+        assert spec_pmin_keep(empty.view_of(), row.view_of(), 0.9f32) == 0u64
+        let past: Vec<u32> = Vec.with_capacity(2u64)
+        past.push(3u32)
+        past.push(99u32)
+        assert spec_pmin_keep(past.view_of(), row.view_of(), 0.5f32) == 1u64
+        let norow: Vec<f32> = Vec.with_capacity(0u64)
+        assert spec_pmin_keep(draft.view_of(), norow.view_of(), 0.9f32) == 4u64
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 3: flag off is the byte-identical default
+// ------------------------------------------------------------------------------------------------
+
+test "s51 arm 3 (CPU): flag off -- keep is the whole draft, the fed tokens and spec_take are main's" {
+    provide { std.sys.Host, libm.Sys, libm.Live } {
+        let pmin_off = spec_pmin_parse(Option.None)
+        assert pmin_off == 0.0f32
+        // the schedule's truncation guard is false with the flag unset: the draft is not even
+        // measured, and the pure keep agrees for any row
+        assert !(pmin_off > 0.0f32)
+        let row: Vec<f32> = Vec.with_capacity(8u64)
+        for i in 0..8u64 {
+            row.push(if i == 3u64 { 10.0f32 } else { 0.0f32 })
+        }
+        let draft: Vec<u32> = Vec.with_capacity(4u64)
+        draft.push(3u32)
+        draft.push(5u32)
+        draft.push(3u32)
+        draft.push(5u32)
+        assert spec_pmin_keep(draft.view_of(), row.view_of(), pmin_off) == draft.len()
+        let norow: Vec<f32> = Vec.with_capacity(0u64)
+        assert spec_pmin_keep(draft.view_of(), norow.view_of(), pmin_off) == draft.len()
+        // the fed verify tokens are exactly the stock build: the draft where it reaches (FEED
+        // on), the greedy first token as the pad beyond it
+        let fed = spec_tokens(draft.view_of(), 8u64, true)
+        assert fed.len() == 8u64
+        for j in 0..4u64 {
+            assert fed[j] == draft[j]
+        }
+        assert fed[4u64] == 3u32 && fed[7u64] == 3u32
+        // spec_take (the accepted length) is the same pure function of (acc, room, feed) as main
+        assert spec_take(4u64, 8u64, true) == 4u64
+        assert spec_take(9u64, 8u64, true) == 8u64
+        assert spec_take(4u64, 8u64, false) == 1u64
+        assert spec_take(0u64, 8u64, true) == 0u64
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// g1 (GPU): lossless greedy spec == non-spec at a wrapping context, with PMIN unset or set
+// ------------------------------------------------------------------------------------------------
+
+test "s51 g1 (GPU): at a wrapping ctx (prompt 2100 over the 2048 ring), greedy spec output is token-identical to non-spec, with BLOOD_SPEC_PMIN unset or set" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        // The caches take the window's BLOOD_KV_I16: i16 rings when it is on, int8 when off.
+        // cap covers the prompt plus want plus the widest verify's batched put headroom.
+        let plen = 2100u64
+        let want = 24u64
+        let cap = plen + want + CHUNK64
+        let i16 = kv_i16_on()
+        let pmin = spec_pmin_env()
+        std.sys.Stdio.write_out("  s51 g1 env: BLOOD_KV_I16=${i16} BLOOD_SPEC_K=${spec_k_env()} BLOOD_SPEC_W=${spec_w_env()} ALWAYS=${spec_always_on()} FEED=${spec_feed_on()} PMIN=${pmin} (prompt ${plen}, ring ${KV_RING}, cap ${cap})\n") catch { _ => () }
+
+        // One lane, a prompt of one token `plen` times, `want` greedy tokens wanted: past the
+        // 2048 ring, so the prefill, the verifies and the steps all wrap.
+        let pr: [u32; 2100] = [0u32; 2100]
+        for i in 0..plen {
+            pr[i] = 279u32
+        }
+
+        // The eager arm: spec off, the non-spec reference.
+        let kv0a = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let kv1a = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let eager: Vec<Slot> = Vec.with_capacity(4u64)
+        eager.push(slot_open(pr, want, 0.0f32, 1u64))
+        eager.push(slot_empty())
+        eager.push(slot_empty())
+        eager.push(slot_empty())
+        let pace_a = pace_new()
+        let iters_a = 0u64
+        let t_a = std.sys.Clock.now()
+        while !all_done(eager.view_of()) && iters_a < 1200u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
+            eager = stepped.slots
+            pace_a = stepped.pace
+            iters_a = iters_a + 1u64
+        }
+        let ms_a = (std.sys.Clock.now() - t_a).to_f32() / 1.0e6f32
+
+        // The speculative arm: the drafter on at the widest cap (16, clamped to the verify width).
+        let kv0b = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let kv1b = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let spec: Vec<Slot> = Vec.with_capacity(4u64)
+        spec.push(slot_open(pr, want, 0.0f32, 1u64))
+        spec.push(slot_empty())
+        spec.push(slot_empty())
+        spec.push(slot_empty())
+        spec[0u64].spec = true
+        let pace_b = pace_new()
+        let iters_b = 0u64
+        let t_b = std.sys.Clock.now()
+        while !all_done(spec.view_of()) && iters_b < 1200u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut kv1b, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move spec, true, 16u64) catch { failure => { p.close()?; fail failure } }
+            spec = stepped.slots
+            pace_b = stepped.pace
+            iters_b = iters_b + 1u64
+        }
+        let ms_b = (std.sys.Clock.now() - t_b).to_f32() / 1.0e6f32
+
+        std.sys.Stdio.write_out("  eager: ${iters_a} iterations, ${ms_a} ms\n") catch { _ => () }
+        std.sys.Stdio.write_out("  spec:  ${iters_b} iterations, ${ms_b} ms, ") catch { _ => () }
+        std.sys.Stdio.write_out(spec_line(0u64, pace_b.spec_runs, pace_b.spec_toks)) catch { _ => () }
+
+        // The load-bearing gate, the zz_s36 g1 property: with BLOOD_SPEC_PMIN unset the run is
+        // byte-identical to the default, and with it set (0.9) the speculating lane still
+        // answers the non-spec eager arm token for token -- dropping draft tokens below the
+        // threshold only shortens proposals, it never changes the emitted greedy stream.
+        assert spec[0u64].out.len() == want
+        assert spec[0u64].pos == plen + want
+        assert pace_b.spec_runs > 0u64
+        assert pace_b.spec_toks >= pace_b.spec_runs
+        for j in 0..want {
+            assert spec[0u64].out[j] == eager[0u64].out[j]
+        }
+
+        p.close()?
+    }
+}

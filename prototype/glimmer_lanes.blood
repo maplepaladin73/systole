@@ -511,6 +511,10 @@ pub fn batch_step(
 /// width), BLOOD_SPEC_FEED feeds the draft itself into the verify instead of padding every position
 /// with the greedy first token, and BLOOD_SPEC_ALWAYS lets a verify take the chunk slot every step
 /// instead of once per duty cycle. A request may also name `"spec_k"` for its lane's draft cap.
+/// vibe/r2-spec-pmin (WORKPLAN-R2 B1): BLOOD_SPEC_PMIN=<float> drops, before the verify is fed,
+/// each drafted token whose probability under the lane's stored logits row is below the threshold,
+/// so the verify proceeds from the last kept token (default off: all draft tokens feed, the
+/// byte-identical main behavior).
 ///
 /// Three candidate knobs ride this iteration, all default off (glimmer_timing.blood): BLOOD_PREFILL_TIMING
 /// fills the pace's per-lane phase accumulators, BLOOD_SKIP_IDLE_STEP skips the interleaved step when no
@@ -578,6 +582,9 @@ pub fn batch_step_duty(
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
+    // vibe/r2-spec-pmin (WORKPLAN-R2 B1): the acceptance threshold BLOOD_SPEC_PMIN,
+    // default 0.0 = off, read once an iteration like the other spec knobs.
+    let spec_pmin = spec_pmin_env()
     for i in 0..4u64 {
         pace.timing[i].on = timing_on
         pace.timing[i].ht_on = ht_on
@@ -801,6 +808,22 @@ pub fn batch_step_duty(
             // beyond it; with the flag off every position is that pad, exactly the shipped 8.37 first
             // cut (the pads sit beyond the span, share the chunk's one batched activation
             // quantisation, and match the drafter-disabled reference's pads exactly).
+            // vibe/r2-spec-pmin (WORKPLAN-R2 B1): with BLOOD_SPEC_PMIN set, drop the drafted
+            // tokens whose probability under the lane's stored row is below the threshold (the
+            // pure `spec_pmin_keep`), so the verify proceeds from the last kept token instead of
+            // feeding all the draft. With the flag unset `spec_pmin` is 0.0 and the draft passes
+            // through untouched -- the fed tokens, the verify and its output are byte-identical
+            // to main.
+            let draft = if spec_pmin > 0.0f32 {
+                let keep = spec_pmin_keep(draft.view_of(), slots[chunk_at].logits.view_of(), spec_pmin)
+                let kept: Vec<u32> = Vec.with_capacity(keep)
+                for j in 0..keep {
+                    kept.push(draft[j])
+                }
+                kept
+            } else {
+                draft
+            }
             let tokens = spec_tokens(draft.view_of(), vw, spec_feed)
             // vibe/spec-i16-fix: snapshot the wrapped windowed rings BEFORE the verify's
             // batched put overwrites them, one region per layer (kv_vsnap_lane), so a rejected
@@ -1203,6 +1226,9 @@ pub fn batch_step_duty8(
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
+    // vibe/r2-spec-pmin (WORKPLAN-R2 B1): the acceptance threshold BLOOD_SPEC_PMIN,
+    // default 0.0 = off, read once an iteration like the other spec knobs.
+    let spec_pmin = spec_pmin_env()
     for i in 0..LANES8 {
         pace.timing[i].on = timing_on
     }
@@ -1368,6 +1394,22 @@ pub fn batch_step_duty8(
             }
             // s34: the verify chunk's tokens, the pure `spec_tokens` (the draft where it reaches
             // under BLOOD_SPEC_FEED, the greedy first token as the pad; flag off = the stock pads).
+            // vibe/r2-spec-pmin (WORKPLAN-R2 B1): with BLOOD_SPEC_PMIN set, drop the drafted
+            // tokens whose probability under the lane's stored row is below the threshold (the
+            // pure `spec_pmin_keep`), so the verify proceeds from the last kept token instead of
+            // feeding all the draft. With the flag unset `spec_pmin` is 0.0 and the draft passes
+            // through untouched -- the fed tokens, the verify and its output are byte-identical
+            // to main.
+            let draft = if spec_pmin > 0.0f32 {
+                let keep = spec_pmin_keep(draft.view_of(), slots[chunk_at].logits.view_of(), spec_pmin)
+                let kept: Vec<u32> = Vec.with_capacity(keep)
+                for j in 0..keep {
+                    kept.push(draft[j])
+                }
+                kept
+            } else {
+                draft
+            }
             let tokens = spec_tokens(draft.view_of(), vw, spec_feed)
             // vibe/spec-i16-fix: snapshot the wrapped windowed rings BEFORE the verify's
             // batched put overwrites them, one region per layer (kv_vsnap_lane), so a rejected
@@ -1664,6 +1706,9 @@ pub fn batch_step_duty16(
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
+    // vibe/r2-spec-pmin (WORKPLAN-R2 B1): the acceptance threshold BLOOD_SPEC_PMIN,
+    // default 0.0 = off, read once an iteration like the other spec knobs.
+    let spec_pmin = spec_pmin_env()
     for i in 0..LANES16 {
         pace.timing[i].on = timing_on
     }
@@ -1829,6 +1874,22 @@ pub fn batch_step_duty16(
             }
             // s34: the verify chunk's tokens, the pure `spec_tokens` (the draft where it reaches
             // under BLOOD_SPEC_FEED, the greedy first token as the pad; flag off = the stock pads).
+            // vibe/r2-spec-pmin (WORKPLAN-R2 B1): with BLOOD_SPEC_PMIN set, drop the drafted
+            // tokens whose probability under the lane's stored row is below the threshold (the
+            // pure `spec_pmin_keep`), so the verify proceeds from the last kept token instead of
+            // feeding all the draft. With the flag unset `spec_pmin` is 0.0 and the draft passes
+            // through untouched -- the fed tokens, the verify and its output are byte-identical
+            // to main.
+            let draft = if spec_pmin > 0.0f32 {
+                let keep = spec_pmin_keep(draft.view_of(), slots[chunk_at].logits.view_of(), spec_pmin)
+                let kept: Vec<u32> = Vec.with_capacity(keep)
+                for j in 0..keep {
+                    kept.push(draft[j])
+                }
+                kept
+            } else {
+                draft
+            }
             let tokens = spec_tokens(draft.view_of(), vw, spec_feed)
             // vibe/spec-i16-fix: snapshot the wrapped windowed rings BEFORE the verify's
             // batched put overwrites them, one region per layer (kv_vsnap_lane), so a rejected
