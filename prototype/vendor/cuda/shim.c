@@ -1300,6 +1300,11 @@ static const char * BI_KERNEL_SRC =
     "#define KVC_KVHEADS 2\n"
     "#define KVC_QPERKV 16\n"
     "#define KVC_CHUNK 512\n"
+    "__device__ long long g_kv_f32acc = 0;\n"
+    "// vibe/attn-prec BLOOD_ATTN_F32: 0 (default) selects the shipped fast __expf /\n"
+    "// ex2.approx.ftz path byte-identically; 1 selects the accurate libdevice expf.\n"
+    "#define KV_EXP(x) (g_kv_f32acc ? expf(x) : __expf(x))\n"
+    "extern \"C\" __global__ void kv_set_f32acc(long long v) { g_kv_f32acc = v; }\n"
     "\n"
     "// fmaxf drops NaN, but the quantiser's safety gate below depends on seeing it. Both reductions\n"
     "// therefore keep a NaN operand as a deterministic quiet NaN instead of discarding it.\n"
@@ -1319,7 +1324,27 @@ static const char * BI_KERNEL_SRC =
     "  const long long slot = pos % cap;\n"
     "  for (int i = t; i < 512; i += blockDim.x) tile[i] = kv[i];\n"
     "  __syncthreads();\n"
-    "  if (fp4) { kv4_put_cell(tile, cells, scales, slot, t); return; }\n"
+    "  if (fp4 == 1) { kv4_put_cell(tile, cells, scales, slot, t); return; }\n"
+    "  // vibe/attn-prec BLOOD_KV_I16: fmt 2 stores int16 cells (1024 B a position, the\n"
+    "  // same 4 f32 scales a position), absmax/32767 a scale -- the int8 arm below unchanged.\n"
+    "  if (fp4 == 2) {\n"
+    "    for (int g = 0; g < 4; ++g) {\n"
+    "      const float v = tile[g * KVC_DIM + t];\n"
+    "      float m = fabsf(v);\n"
+    "      for (int off = 16; off > 0; off >>= 1) m = kv_nan_max(m, __shfl_xor_sync(0xffffffffu, m, off));\n"
+    "      if ((t & 31) == 0) red[t >> 5] = m;\n"
+    "      __syncthreads();\n"
+    "      m = kv_nan_max(kv_nan_max(red[0], red[1]), kv_nan_max(red[2], red[3]));\n"
+    "      const float s = m / 32767.0f;\n"
+    "      if (t == 0) scales[slot * 4 + g] = s;\n"
+    "      float q = (m > 0.0f) ? (v * 32767.0f / m) : 0.0f;\n"
+    "      q = (q >= 0.0f) ? floorf(q + 0.5f) : ceilf(q - 0.5f);\n"
+    "      q = fminf(fmaxf(q, -32767.0f), 32767.0f);\n"
+    "      ((short *) cells)[slot * 512 + g * KVC_DIM + t] = (short) (int) q;\n"
+    "      __syncthreads();\n"
+    "    }\n"
+    "    return;\n"
+    "  }\n"
     "  for (int g = 0; g < 4; ++g) {\n"
     "    const float v = tile[g * KVC_DIM + t];\n"
     "    float m = fabsf(v);\n"
@@ -1375,7 +1400,27 @@ static const char * BI_KERNEL_SRC =
     "  const long long slot = pos % cap;\n"
     "  for (int i = t; i < 512; i += blockDim.x) tile[i] = kv[i];\n"
     "  __syncthreads();\n"
-    "  if (fp4) { kv4_put_cell(tile, cells, scales, slot, t); return; }\n"
+    "  if (fp4 == 1) { kv4_put_cell(tile, cells, scales, slot, t); return; }\n"
+    "  // vibe/attn-prec BLOOD_KV_I16: fmt 2 stores int16 cells (1024 B a position, the\n"
+    "  // same 4 f32 scales a position), absmax/32767 a scale -- the int8 arm below unchanged.\n"
+    "  if (fp4 == 2) {\n"
+    "    for (int g = 0; g < 4; ++g) {\n"
+    "      const float v = tile[g * KVC_DIM + t];\n"
+    "      float m = fabsf(v);\n"
+    "      for (int off = 16; off > 0; off >>= 1) m = kv_nan_max(m, __shfl_xor_sync(0xffffffffu, m, off));\n"
+    "      if ((t & 31) == 0) red[t >> 5] = m;\n"
+    "      __syncthreads();\n"
+    "      m = kv_nan_max(kv_nan_max(red[0], red[1]), kv_nan_max(red[2], red[3]));\n"
+    "      const float s = m / 32767.0f;\n"
+    "      if (t == 0) scales[slot * 4 + g] = s;\n"
+    "      float q = (m > 0.0f) ? (v * 32767.0f / m) : 0.0f;\n"
+    "      q = (q >= 0.0f) ? floorf(q + 0.5f) : ceilf(q - 0.5f);\n"
+    "      q = fminf(fmaxf(q, -32767.0f), 32767.0f);\n"
+    "      ((short *) cells)[slot * 512 + g * KVC_DIM + t] = (short) (int) q;\n"
+    "      __syncthreads();\n"
+    "    }\n"
+    "    return;\n"
+    "  }\n"
     "  for (int g = 0; g < 4; ++g) {\n"
     "    const float v = tile[g * KVC_DIM + t];\n"
     "    float m = fabsf(v);\n"
@@ -1417,7 +1462,27 @@ static const char * BI_KERNEL_SRC =
     "  const long long slot = pos % cap;\n"
     "  for (int i = t; i < 512; i += blockDim.x) tile[i] = kv[i];\n"
     "  __syncthreads();\n"
-    "  if (fp4) { kv4_put_cell(tile, cells, scales, slot, t); return; }\n"
+    "  if (fp4 == 1) { kv4_put_cell(tile, cells, scales, slot, t); return; }\n"
+    "  // vibe/attn-prec BLOOD_KV_I16: fmt 2 stores int16 cells (1024 B a position, the\n"
+    "  // same 4 f32 scales a position), absmax/32767 a scale -- the int8 arm below unchanged.\n"
+    "  if (fp4 == 2) {\n"
+    "    for (int g = 0; g < 4; ++g) {\n"
+    "      const float v = tile[g * KVC_DIM + t];\n"
+    "      float m = fabsf(v);\n"
+    "      for (int off = 16; off > 0; off >>= 1) m = kv_nan_max(m, __shfl_xor_sync(0xffffffffu, m, off));\n"
+    "      if ((t & 31) == 0) red[t >> 5] = m;\n"
+    "      __syncthreads();\n"
+    "      m = kv_nan_max(kv_nan_max(red[0], red[1]), kv_nan_max(red[2], red[3]));\n"
+    "      const float s = m / 32767.0f;\n"
+    "      if (t == 0) scales[slot * 4 + g] = s;\n"
+    "      float q = (m > 0.0f) ? (v * 32767.0f / m) : 0.0f;\n"
+    "      q = (q >= 0.0f) ? floorf(q + 0.5f) : ceilf(q - 0.5f);\n"
+    "      q = fminf(fmaxf(q, -32767.0f), 32767.0f);\n"
+    "      ((short *) cells)[slot * 512 + g * KVC_DIM + t] = (short) (int) q;\n"
+    "      __syncthreads();\n"
+    "    }\n"
+    "    return;\n"
+    "  }\n"
     "  for (int g = 0; g < 4; ++g) {\n"
     "    const float v = tile[g * KVC_DIM + t];\n"
     "    float m = fabsf(v);\n"
@@ -1476,7 +1541,27 @@ static const char * BI_KERNEL_SRC =
     "  const long long slot = pos % cap;\n"
     "  for (int i = t; i < 512; i += blockDim.x) tile[i] = kv[i];\n"
     "  __syncthreads();\n"
-    "  if (fp4) { kv4_put_cell(tile, cells, scales, slot, t); return; }\n"
+    "  if (fp4 == 1) { kv4_put_cell(tile, cells, scales, slot, t); return; }\n"
+    "  // vibe/attn-prec BLOOD_KV_I16: fmt 2 stores int16 cells (1024 B a position, the\n"
+    "  // same 4 f32 scales a position), absmax/32767 a scale -- the int8 arm below unchanged.\n"
+    "  if (fp4 == 2) {\n"
+    "    for (int g = 0; g < 4; ++g) {\n"
+    "      const float v = tile[g * KVC_DIM + t];\n"
+    "      float m = fabsf(v);\n"
+    "      for (int off = 16; off > 0; off >>= 1) m = kv_nan_max(m, __shfl_xor_sync(0xffffffffu, m, off));\n"
+    "      if ((t & 31) == 0) red[t >> 5] = m;\n"
+    "      __syncthreads();\n"
+    "      m = kv_nan_max(kv_nan_max(red[0], red[1]), kv_nan_max(red[2], red[3]));\n"
+    "      const float s = m / 32767.0f;\n"
+    "      if (t == 0) scales[slot * 4 + g] = s;\n"
+    "      float q = (m > 0.0f) ? (v * 32767.0f / m) : 0.0f;\n"
+    "      q = (q >= 0.0f) ? floorf(q + 0.5f) : ceilf(q - 0.5f);\n"
+    "      q = fminf(fmaxf(q, -32767.0f), 32767.0f);\n"
+    "      ((short *) cells)[slot * 512 + g * KVC_DIM + t] = (short) (int) q;\n"
+    "      __syncthreads();\n"
+    "    }\n"
+    "    return;\n"
+    "  }\n"
     "  for (int g = 0; g < 4; ++g) {\n"
     "    const float v = tile[g * KVC_DIM + t];\n"
     "    float m = fabsf(v);\n"
@@ -1565,7 +1650,7 @@ static const char * BI_KERNEL_SRC =
     "      const long long p = p0 + (pi < np ? pi : 0);\n"
     "      const long long slot = (windowed != 0) ? (p % cap) : p;\n"
     "      float dot = 0.0f;\n"
-    "      if (fp4) {\n"
+    "      if (fp4 == 1) {\n"
     "        const unsigned long long kb8 = *(const unsigned long long *) (cells + slot * 256 + kvh * 64 + sub * 8);\n"
     "        float d0, d1;\n"
     "        kv4_pair((unsigned) (kb8 & 0xffu), &d0, &d1);\n"
@@ -1585,6 +1670,21 @@ static const char * BI_KERNEL_SRC =
     "        kv4_pair((unsigned) ((kb8 >> 56) & 0xffu), &d0, &d1);\n"
     "        dot += qd.z * d0 + qd.w * d1;\n"
     "        dot *= kv4_sval(((const unsigned char *) scales)[slot * 32 + kvh * 16 + sub]);\n"
+    "      } else if (fp4 == 2) {\n"
+    "        const short * row = (const short *) cells + slot * 512 + kvh * KVC_DIM + qoff;\n"
+    "        const short4 ka = *(const short4 *) (row + 0);\n"
+    "        const short4 kb = *(const short4 *) (row + 4);\n"
+    "        const short4 kc = *(const short4 *) (row + 8);\n"
+    "        const short4 kd = *(const short4 *) (row + 12);\n"
+    "        dot = qa.x * (float) ka.x + qa.y * (float) ka.y + qa.z * (float) ka.z\n"
+    "            + qa.w * (float) ka.w;\n"
+    "        dot += qb.x * (float) kb.x + qb.y * (float) kb.y + qb.z * (float) kb.z\n"
+    "             + qb.w * (float) kb.w;\n"
+    "        dot += qc.x * (float) kc.x + qc.y * (float) kc.y + qc.z * (float) kc.z\n"
+    "             + qc.w * (float) kc.w;\n"
+    "        dot += qd.x * (float) kd.x + qd.y * (float) kd.y + qd.z * (float) kd.z\n"
+    "             + qd.w * (float) kd.w;\n"
+    "        dot *= scales[slot * 4 + kvh];\n"
     "      } else {\n"
     "        const signed char * row = cells + slot * 512 + kvh * KVC_DIM + qoff;\n"
     "        const char4 ka = *(const char4 *) (row + 0);\n"
@@ -1609,13 +1709,13 @@ static const char * BI_KERNEL_SRC =
     "    for (int i = lane; i < npad; i += 32) cm = fmaxf(cm, mine[i]);\n"
     "    for (int off = 16; off > 0; off >>= 1) cm = fmaxf(cm, __shfl_xor_sync(0xffffffffu, cm, off));\n"
     "    const float mn = fmaxf(m, cm);\n"
-    "    const float corr = __expf(m - mn);\n"
+    "    const float corr = KV_EXP(m - mn);\n"
     "    l *= corr;\n"
     "    acc0 *= corr; acc1 *= corr; acc2 *= corr; acc3 *= corr;\n"
     "    m = mn;\n"
     "    float sum = 0.0f;\n"
     "    for (int i = lane; i < npad; i += 32) {\n"
-    "      const float e = __expf(mine[i] - m);\n"
+    "      const float e = KV_EXP(mine[i] - m);\n"
     "      mine[i] = e;\n"
     "      sum += e;\n"
     "    }\n"
@@ -1632,7 +1732,7 @@ static const char * BI_KERNEL_SRC =
     "        const int ip = (i + k < np) ? (i + k) : (np - 1);\n"
     "        const long long p = p0 + ip;\n"
     "        const long long slot = (windowed != 0) ? (p % cap) : p;\n"
-    "        if (fp4) {\n"
+    "        if (fp4 == 1) {\n"
     "          const int sg = qbase >> 4, so = qbase & 15;\n"
     "          const unsigned short vb = *(const unsigned short *) (cells + slot * 256 + 128 + kvh * 64 + sg * 8 + (so >> 1));\n"
     "          const float w = (i + k < np)\n"
@@ -1644,6 +1744,14 @@ static const char * BI_KERNEL_SRC =
     "          acc1 += w * v1;\n"
     "          acc2 += w * v2;\n"
     "          acc3 += w * v3;\n"
+    "        } else if (fp4 == 2) {\n"
+    "          const short * row = (const short *) cells + slot * 512 + 256 + kvh * KVC_DIM;\n"
+    "          const float w = (i + k < np) ? (mine[ip] * scales[slot * 4 + 2 + kvh]) : 0.0f;\n"
+    "          const short4 pv = *(const short4 *) (row + qbase);\n"
+    "          acc0 += w * (float) pv.x;\n"
+    "          acc1 += w * (float) pv.y;\n"
+    "          acc2 += w * (float) pv.z;\n"
+    "          acc3 += w * (float) pv.w;\n"
     "        } else {\n"
     "          const signed char * row = cells + slot * 512 + 256 + kvh * KVC_DIM;\n"
     "          const float w = (i + k < np) ? (mine[ip] * scales[slot * 4 + 2 + kvh]) : 0.0f;\n"
@@ -1694,8 +1802,8 @@ static const char * BI_KERNEL_SRC =
     "    const float lg = pg[1];\n"
     "    if (lg <= 0.0f) continue;\n"
     "    const float mn = fmaxf(m, mg);\n"
-    "    const float c1 = __expf(m - mn);\n"
-    "    const float c2 = __expf(mg - mn);\n"
+    "    const float c1 = KV_EXP(m - mn);\n"
+    "    const float c2 = KV_EXP(mg - mn);\n"
     "    l = l * c1 + lg * c2;\n"
     "    a = a * c1 + pg[2 + d] * c2;\n"
     "    m = mn;\n"
@@ -3782,7 +3890,7 @@ static const char * BI_KV_L4_SRC =
     "      const long long p = p0 + (pi < np ? pi : 0);\n"
     "      const long long slot = (windowed != 0) ? (p % cap) : p;\n"
     "      float dot = 0.0f;\n"
-    "      if (fp4) {\n"
+    "      if (fp4 == 1) {\n"
     "        const unsigned long long kb8 = *(const unsigned long long *) (cells + slot * 256 + kvh * 64 + sub * 8);\n"
     "        float d0, d1;\n"
     "        kv4_pair((unsigned) (kb8 & 0xffu), &d0, &d1);\n"
@@ -3802,6 +3910,21 @@ static const char * BI_KV_L4_SRC =
     "        kv4_pair((unsigned) ((kb8 >> 56) & 0xffu), &d0, &d1);\n"
     "        dot += qd.z * d0 + qd.w * d1;\n"
     "        dot *= kv4_sval(((const unsigned char *) scales)[slot * 32 + kvh * 16 + sub]);\n"
+    "      } else if (fp4 == 2) {\n"
+    "        const short * row = (const short *) cells + slot * 512 + kvh * KVC_DIM + qoff;\n"
+    "        const short4 ka = *(const short4 *) (row + 0);\n"
+    "        const short4 kb = *(const short4 *) (row + 4);\n"
+    "        const short4 kc = *(const short4 *) (row + 8);\n"
+    "        const short4 kd = *(const short4 *) (row + 12);\n"
+    "        dot = qa.x * (float) ka.x + qa.y * (float) ka.y + qa.z * (float) ka.z\n"
+    "            + qa.w * (float) ka.w;\n"
+    "        dot += qb.x * (float) kb.x + qb.y * (float) kb.y + qb.z * (float) kb.z\n"
+    "             + qb.w * (float) kb.w;\n"
+    "        dot += qc.x * (float) kc.x + qc.y * (float) kc.y + qc.z * (float) kc.z\n"
+    "             + qc.w * (float) kc.w;\n"
+    "        dot += qd.x * (float) kd.x + qd.y * (float) kd.y + qd.z * (float) kd.z\n"
+    "             + qd.w * (float) kd.w;\n"
+    "        dot *= scales[slot * 4 + kvh];\n"
     "      } else {\n"
     "        const signed char * row = cells + slot * 512 + kvh * KVC_DIM + qoff;\n"
     "        const char4 ka = *(const char4 *) (row + 0);\n"
@@ -3826,13 +3949,13 @@ static const char * BI_KV_L4_SRC =
     "    for (int i = lane; i < npad; i += 32) cm = fmaxf(cm, mine[i]);\n"
     "    for (int off = 16; off > 0; off >>= 1) cm = fmaxf(cm, __shfl_xor_sync(0xffffffffu, cm, off));\n"
     "    const float mn = fmaxf(m, cm);\n"
-    "    const float corr = __expf(m - mn);\n"
+    "    const float corr = KV_EXP(m - mn);\n"
     "    l *= corr;\n"
     "    acc0 *= corr; acc1 *= corr; acc2 *= corr; acc3 *= corr;\n"
     "    m = mn;\n"
     "    float sum = 0.0f;\n"
     "    for (int i = lane; i < npad; i += 32) {\n"
-    "      const float e = __expf(mine[i] - m);\n"
+    "      const float e = KV_EXP(mine[i] - m);\n"
     "      mine[i] = e;\n"
     "      sum += e;\n"
     "    }\n"
@@ -3844,7 +3967,7 @@ static const char * BI_KV_L4_SRC =
     "        const int ip = (i + k < np) ? (i + k) : (np - 1);\n"
     "        const long long p = p0 + ip;\n"
     "        const long long slot = (windowed != 0) ? (p % cap) : p;\n"
-    "        if (fp4) {\n"
+    "        if (fp4 == 1) {\n"
     "          const int sg = qbase >> 4, so = qbase & 15;\n"
     "          const unsigned short vb = *(const unsigned short *) (cells + slot * 256 + 128 + kvh * 64 + sg * 8 + (so >> 1));\n"
     "          const float w = (i + k < np)\n"
@@ -3856,6 +3979,14 @@ static const char * BI_KV_L4_SRC =
     "          acc1 += w * v1;\n"
     "          acc2 += w * v2;\n"
     "          acc3 += w * v3;\n"
+    "        } else if (fp4 == 2) {\n"
+    "          const short * row = (const short *) cells + slot * 512 + 256 + kvh * KVC_DIM;\n"
+    "          const float w = (i + k < np) ? (mine[ip] * scales[slot * 4 + 2 + kvh]) : 0.0f;\n"
+    "          const short4 pv = *(const short4 *) (row + qbase);\n"
+    "          acc0 += w * (float) pv.x;\n"
+    "          acc1 += w * (float) pv.y;\n"
+    "          acc2 += w * (float) pv.z;\n"
+    "          acc3 += w * (float) pv.w;\n"
     "        } else {\n"
     "          const signed char * row = cells + slot * 512 + 256 + kvh * KVC_DIM;\n"
     "          const float w = (i + k < np) ? (mine[ip] * scales[slot * 4 + 2 + kvh]) : 0.0f;\n"
@@ -3945,7 +4076,7 @@ static const char * BI_KV_L4_SRC =
     "      const long long p = p0 + (pi < np ? pi : 0);\n"
     "      const long long slot = (windowed != 0) ? (p % cap) : p;\n"
     "      float dot = 0.0f;\n"
-    "      if (fp4) {\n"
+    "      if (fp4 == 1) {\n"
     "        const unsigned long long kb8 = *(const unsigned long long *) (cells + slot * 256 + kvh * 64 + sub * 8);\n"
     "        float d0, d1;\n"
     "        kv4_pair((unsigned) (kb8 & 0xffu), &d0, &d1);\n"
@@ -3965,6 +4096,21 @@ static const char * BI_KV_L4_SRC =
     "        kv4_pair((unsigned) ((kb8 >> 56) & 0xffu), &d0, &d1);\n"
     "        dot += qd.z * d0 + qd.w * d1;\n"
     "        dot *= kv4_sval(((const unsigned char *) scales)[slot * 32 + kvh * 16 + sub]);\n"
+    "      } else if (fp4 == 2) {\n"
+    "        const short * row = (const short *) cells + slot * 512 + kvh * KVC_DIM + qoff;\n"
+    "        const short4 ka = *(const short4 *) (row + 0);\n"
+    "        const short4 kb = *(const short4 *) (row + 4);\n"
+    "        const short4 kc = *(const short4 *) (row + 8);\n"
+    "        const short4 kd = *(const short4 *) (row + 12);\n"
+    "        dot = qa.x * (float) ka.x + qa.y * (float) ka.y + qa.z * (float) ka.z\n"
+    "            + qa.w * (float) ka.w;\n"
+    "        dot += qb.x * (float) kb.x + qb.y * (float) kb.y + qb.z * (float) kb.z\n"
+    "             + qb.w * (float) kb.w;\n"
+    "        dot += qc.x * (float) kc.x + qc.y * (float) kc.y + qc.z * (float) kc.z\n"
+    "             + qc.w * (float) kc.w;\n"
+    "        dot += qd.x * (float) kd.x + qd.y * (float) kd.y + qd.z * (float) kd.z\n"
+    "             + qd.w * (float) kd.w;\n"
+    "        dot *= scales[slot * 4 + kvh];\n"
     "      } else {\n"
     "        const signed char * row = cells + slot * 512 + kvh * KVC_DIM + qoff;\n"
     "        const char4 ka = *(const char4 *) (row + 0);\n"
@@ -3989,13 +4135,13 @@ static const char * BI_KV_L4_SRC =
     "    for (int i = lane; i < npad; i += 32) cm = fmaxf(cm, mine[i]);\n"
     "    for (int off = 16; off > 0; off >>= 1) cm = fmaxf(cm, __shfl_xor_sync(0xffffffffu, cm, off));\n"
     "    const float mn = fmaxf(m, cm);\n"
-    "    const float corr = __expf(m - mn);\n"
+    "    const float corr = KV_EXP(m - mn);\n"
     "    l *= corr;\n"
     "    acc0 *= corr; acc1 *= corr; acc2 *= corr; acc3 *= corr;\n"
     "    m = mn;\n"
     "    float sum = 0.0f;\n"
     "    for (int i = lane; i < npad; i += 32) {\n"
-    "      const float e = __expf(mine[i] - m);\n"
+    "      const float e = KV_EXP(mine[i] - m);\n"
     "      mine[i] = e;\n"
     "      sum += e;\n"
     "    }\n"
@@ -4007,7 +4153,7 @@ static const char * BI_KV_L4_SRC =
     "        const int ip = (i + k < np) ? (i + k) : (np - 1);\n"
     "        const long long p = p0 + ip;\n"
     "        const long long slot = (windowed != 0) ? (p % cap) : p;\n"
-    "        if (fp4) {\n"
+    "        if (fp4 == 1) {\n"
     "          const int sg = qbase >> 4, so = qbase & 15;\n"
     "          const unsigned short vb = *(const unsigned short *) (cells + slot * 256 + 128 + kvh * 64 + sg * 8 + (so >> 1));\n"
     "          const float w = (i + k < np)\n"
@@ -4019,6 +4165,14 @@ static const char * BI_KV_L4_SRC =
     "          acc1 += w * v1;\n"
     "          acc2 += w * v2;\n"
     "          acc3 += w * v3;\n"
+    "        } else if (fp4 == 2) {\n"
+    "          const short * row = (const short *) cells + slot * 512 + 256 + kvh * KVC_DIM;\n"
+    "          const float w = (i + k < np) ? (mine[ip] * scales[slot * 4 + 2 + kvh]) : 0.0f;\n"
+    "          const short4 pv = *(const short4 *) (row + qbase);\n"
+    "          acc0 += w * (float) pv.x;\n"
+    "          acc1 += w * (float) pv.y;\n"
+    "          acc2 += w * (float) pv.z;\n"
+    "          acc3 += w * (float) pv.w;\n"
     "        } else {\n"
     "          const signed char * row = cells + slot * 512 + 256 + kvh * KVC_DIM;\n"
     "          const float w = (i + k < np) ? (mine[ip] * scales[slot * 4 + 2 + kvh]) : 0.0f;\n"
@@ -4073,8 +4227,8 @@ static const char * BI_KV_L4_SRC =
     "    const float lg = pg[1];\n"
     "    if (lg <= 0.0f) continue;\n"
     "    const float mn = fmaxf(m, mg);\n"
-    "    const float c1 = __expf(m - mn);\n"
-    "    const float c2 = __expf(mg - mn);\n"
+    "    const float c1 = KV_EXP(m - mn);\n"
+    "    const float c2 = KV_EXP(mg - mn);\n"
     "    l = l * c1 + lg * c2;\n"
     "    a = a * c1 + pg[2 + d] * c2;\n"
     "    m = mn;\n"
@@ -4264,8 +4418,8 @@ static const char * BI_KV_F_SRC =
     "    for (int off = 8; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);\n"
     "    const float s = live ? (dot * scales[slot * 4 + kvh]) : -1.0e30f;\n"
     "    const float mn = fmaxf(m, s);\n"
-    "    const float corr = __expf(m - mn);\n"
-    "    const float pw = live ? __expf(s - mn) : 0.0f;\n"
+    "    const float corr = KV_EXP(m - mn);\n"
+    "    const float pw = live ? KV_EXP(s - mn) : 0.0f;\n"
     "    const signed char * vrow = cells + slot * 512 + 256 + kvh * KVC_DIM + qoff;\n"
     "    const char4 va = *(const char4 *) (vrow + 0);\n"
     "    const char4 vb = *(const char4 *) (vrow + 4);\n"
@@ -4287,8 +4441,8 @@ static const char * BI_KV_F_SRC =
     "  const float mo = __shfl_xor_sync(0xffffffffu, m, 16);\n"
     "  const float lf = __shfl_xor_sync(0xffffffffu, l, 16);\n"
     "  const float mf = fmaxf(m, mo);\n"
-    "  const float c1 = __expf(m - mf);\n"
-    "  const float c2 = __expf(mo - mf);\n"
+    "  const float c1 = KV_EXP(m - mf);\n"
+    "  const float c2 = KV_EXP(mo - mf);\n"
     "  const float tf = l * c1 + lf * c2;\n"
     "  a0 = a0 * c1 + __shfl_xor_sync(0xffffffffu, a0, 16) * c2;\n"
     "  a1 = a1 * c1 + __shfl_xor_sync(0xffffffffu, a1, 16) * c2;\n"
@@ -4588,8 +4742,8 @@ static const char * BI_KV_M_SRC =
     "      }\n"
     "      const float mn0 = fmaxf(m0, mx0);\n"
     "      const float mn1 = fmaxf(m1, mx1);\n"
-    "      const float rc0 = __expf(m0 - mn0);\n"
-    "      const float rc1 = __expf(m1 - mn1);\n"
+    "      const float rc0 = KV_EXP(m0 - mn0);\n"
+    "      const float rc1 = KV_EXP(m1 - mn1);\n"
     "      l0 *= rc0;\n"
     "      l1 *= rc1;\n"
     "      #pragma unroll\n"
@@ -4610,10 +4764,10 @@ static const char * BI_KV_M_SRC =
     "        const int n0 = f * 8 + t4 * 2;\n"
     "        const bool liv0 = (n0 >= my_lo_off) && (n0 < my_live) && (n0 < live);\n"
     "        const bool liv1 = (n0 + 1 >= my_lo_off) && (n0 + 1 < my_live) && (n0 + 1 < live);\n"
-    "        const float e00 = liv0 ? __expf(sc0[f][0] - m0) : 0.0f;\n"
-    "        const float e01 = liv1 ? __expf(sc0[f][1] - m0) : 0.0f;\n"
-    "        const float e10 = liv0 ? __expf(sc1[f][0] - m1) : 0.0f;\n"
-    "        const float e11 = liv1 ? __expf(sc1[f][1] - m1) : 0.0f;\n"
+    "        const float e00 = liv0 ? KV_EXP(sc0[f][0] - m0) : 0.0f;\n"
+    "        const float e01 = liv1 ? KV_EXP(sc0[f][1] - m0) : 0.0f;\n"
+    "        const float e10 = liv0 ? KV_EXP(sc1[f][0] - m1) : 0.0f;\n"
+    "        const float e11 = liv1 ? KV_EXP(sc1[f][1] - m1) : 0.0f;\n"
     "        lsum0 += e00 + e01;\n"
     "        lsum1 += e10 + e11;\n"
     "        const float vs0 = vsf[n0];\n"
@@ -4996,8 +5150,8 @@ static const char * BI_KV_MP_SRC =
     "      }\n"
     "      const float mn0 = fmaxf(m0, mx0);\n"
     "      const float mn1 = fmaxf(m1, mx1);\n"
-    "      const float rc0 = __expf(m0 - mn0);\n"
-    "      const float rc1 = __expf(m1 - mn1);\n"
+    "      const float rc0 = KV_EXP(m0 - mn0);\n"
+    "      const float rc1 = KV_EXP(m1 - mn1);\n"
     "      l0 *= rc0;\n"
     "      l1 *= rc1;\n"
     "      #pragma unroll\n"
@@ -5018,10 +5172,10 @@ static const char * BI_KV_MP_SRC =
     "        const int n0 = f * 8 + t4 * 2;\n"
     "        const bool liv0 = (n0 >= my_lo_off) && (n0 < my_live) && (n0 < live);\n"
     "        const bool liv1 = (n0 + 1 >= my_lo_off) && (n0 + 1 < my_live) && (n0 + 1 < live);\n"
-    "        const float e00 = liv0 ? __expf(sc0[f][0] - m0) : 0.0f;\n"
-    "        const float e01 = liv1 ? __expf(sc0[f][1] - m0) : 0.0f;\n"
-    "        const float e10 = liv0 ? __expf(sc1[f][0] - m1) : 0.0f;\n"
-    "        const float e11 = liv1 ? __expf(sc1[f][1] - m1) : 0.0f;\n"
+    "        const float e00 = liv0 ? KV_EXP(sc0[f][0] - m0) : 0.0f;\n"
+    "        const float e01 = liv1 ? KV_EXP(sc0[f][1] - m0) : 0.0f;\n"
+    "        const float e10 = liv0 ? KV_EXP(sc1[f][0] - m1) : 0.0f;\n"
+    "        const float e11 = liv1 ? KV_EXP(sc1[f][1] - m1) : 0.0f;\n"
     "        lsum0 += e00 + e01;\n"
     "        lsum1 += e10 + e11;\n"
     "        const float vs0 = vsf[n0];\n"
@@ -5405,8 +5559,8 @@ static const char * BI_KV_M4_SRC =
     "      }\n"
     "      const float mn0 = fmaxf(m0, mx0);\n"
     "      const float mn1 = fmaxf(m1, mx1);\n"
-    "      const float rc0 = __expf(m0 - mn0);\n"
-    "      const float rc1 = __expf(m1 - mn1);\n"
+    "      const float rc0 = KV_EXP(m0 - mn0);\n"
+    "      const float rc1 = KV_EXP(m1 - mn1);\n"
     "      l0 *= rc0;\n"
     "      l1 *= rc1;\n"
     "      #pragma unroll\n"
@@ -5427,10 +5581,10 @@ static const char * BI_KV_M4_SRC =
     "        const int n0 = f * 8 + t4 * 2;\n"
     "        const bool liv0 = (n0 < my_live) && (n0 < live);\n"
     "        const bool liv1 = (n0 + 1 < my_live) && (n0 + 1 < live);\n"
-    "        const float e00 = liv0 ? __expf(sc0[f][0] - m0) : 0.0f;\n"
-    "        const float e01 = liv1 ? __expf(sc0[f][1] - m0) : 0.0f;\n"
-    "        const float e10 = liv0 ? __expf(sc1[f][0] - m1) : 0.0f;\n"
-    "        const float e11 = liv1 ? __expf(sc1[f][1] - m1) : 0.0f;\n"
+    "        const float e00 = liv0 ? KV_EXP(sc0[f][0] - m0) : 0.0f;\n"
+    "        const float e01 = liv1 ? KV_EXP(sc0[f][1] - m0) : 0.0f;\n"
+    "        const float e10 = liv0 ? KV_EXP(sc1[f][0] - m1) : 0.0f;\n"
+    "        const float e11 = liv1 ? KV_EXP(sc1[f][1] - m1) : 0.0f;\n"
     "        lsum0 += e00 + e01;\n"
     "        lsum1 += e10 + e11;\n"
     "        const float vs0 = vsf[n0];\n"
@@ -5765,8 +5919,8 @@ static const char * BI_KV_M4_SRC =
     "      }\n"
     "      const float mn0 = fmaxf(m0, mx0);\n"
     "      const float mn1 = fmaxf(m1, mx1);\n"
-    "      const float rc0 = __expf(m0 - mn0);\n"
-    "      const float rc1 = __expf(m1 - mn1);\n"
+    "      const float rc0 = KV_EXP(m0 - mn0);\n"
+    "      const float rc1 = KV_EXP(m1 - mn1);\n"
     "      l0 *= rc0;\n"
     "      l1 *= rc1;\n"
     "      #pragma unroll\n"
@@ -5787,10 +5941,10 @@ static const char * BI_KV_M4_SRC =
     "        const int n0 = f * 8 + t4 * 2;\n"
     "        const bool liv0 = (n0 < my_live) && (n0 < live);\n"
     "        const bool liv1 = (n0 + 1 < my_live) && (n0 + 1 < live);\n"
-    "        const float e00 = liv0 ? __expf(sc0[f][0] - m0) : 0.0f;\n"
-    "        const float e01 = liv1 ? __expf(sc0[f][1] - m0) : 0.0f;\n"
-    "        const float e10 = liv0 ? __expf(sc1[f][0] - m1) : 0.0f;\n"
-    "        const float e11 = liv1 ? __expf(sc1[f][1] - m1) : 0.0f;\n"
+    "        const float e00 = liv0 ? KV_EXP(sc0[f][0] - m0) : 0.0f;\n"
+    "        const float e01 = liv1 ? KV_EXP(sc0[f][1] - m0) : 0.0f;\n"
+    "        const float e10 = liv0 ? KV_EXP(sc1[f][0] - m1) : 0.0f;\n"
+    "        const float e11 = liv1 ? KV_EXP(sc1[f][1] - m1) : 0.0f;\n"
     "        lsum0 += e00 + e01;\n"
     "        lsum1 += e10 + e11;\n"
     "        const float vs0 = vsf[n0];\n"
@@ -8229,8 +8383,8 @@ static const char * BI_ATTN_COMBINE_SRC =
     "    const float lg = pg[1];\n"
     "    if (lg <= 0.0f) continue;\n"
     "    const float mn = fmaxf(m, mg);\n"
-    "    const float c1 = __expf(m - mn);\n"
-    "    const float c2 = __expf(mg - mn);\n"
+    "    const float c1 = KV_EXP(m - mn);\n"
+    "    const float c2 = KV_EXP(mg - mn);\n"
     "    l = l * c1 + lg * c2;\n"
     "    a = a * c1 + pg[2 + d] * c2;\n"
     "    m = mn;\n"
@@ -8382,7 +8536,27 @@ static const char * BI_CHUNK64_SRC =
     "  const float * kvr = kv + (long long) b * 512;\n"
     "  for (int i = t; i < 512; i += blockDim.x) tile[i] = kvr[i];\n"
     "  __syncthreads();\n"
-    "  if (fp4) { kv4_put_cell(tile, cells, scales, slot, t); return; }\n"
+    "  if (fp4 == 1) { kv4_put_cell(tile, cells, scales, slot, t); return; }\n"
+    "  // vibe/attn-prec BLOOD_KV_I16: fmt 2 stores int16 cells (1024 B a position, the\n"
+    "  // same 4 f32 scales a position), absmax/32767 a scale -- the int8 arm below unchanged.\n"
+    "  if (fp4 == 2) {\n"
+    "    for (int g = 0; g < 4; ++g) {\n"
+    "      const float v = tile[g * KVC_DIM + t];\n"
+    "      float m = fabsf(v);\n"
+    "      for (int off = 16; off > 0; off >>= 1) m = kv_nan_max(m, __shfl_xor_sync(0xffffffffu, m, off));\n"
+    "      if ((t & 31) == 0) red[t >> 5] = m;\n"
+    "      __syncthreads();\n"
+    "      m = kv_nan_max(kv_nan_max(red[0], red[1]), kv_nan_max(red[2], red[3]));\n"
+    "      const float s = m / 32767.0f;\n"
+    "      if (t == 0) scales[slot * 4 + g] = s;\n"
+    "      float q = (m > 0.0f) ? (v * 32767.0f / m) : 0.0f;\n"
+    "      q = (q >= 0.0f) ? floorf(q + 0.5f) : ceilf(q - 0.5f);\n"
+    "      q = fminf(fmaxf(q, -32767.0f), 32767.0f);\n"
+    "      ((short *) cells)[slot * 512 + g * KVC_DIM + t] = (short) (int) q;\n"
+    "      __syncthreads();\n"
+    "    }\n"
+    "    return;\n"
+    "  }\n"
     "  for (int g = 0; g < 4; ++g) {\n"
     "    const float v = tile[g * 128 + t];\n"
     "    float m = fabsf(v);\n"
@@ -8431,8 +8605,8 @@ static const char * BI_CHUNK64_SRC =
     "    const float lg = pg[1];\n"
     "    if (lg <= 0.0f) continue;\n"
     "    const float mn = fmaxf(m, mg);\n"
-    "    const float c1 = __expf(m - mn);\n"
-    "    const float c2 = __expf(mg - mn);\n"
+    "    const float c1 = KV_EXP(m - mn);\n"
+    "    const float c2 = KV_EXP(mg - mn);\n"
     "    l = l * c1 + lg * c2;\n"
     "    a = a * c1 + pg[2 + d] * c2;\n"
     "    m = mn;\n"
@@ -8800,6 +8974,9 @@ static const char * BI_ATTN_H32_SRC =
     "  asm(\"ex2.approx.ftz.f32 %0, %1;\" : \"=f\"(r) : \"f\"(x * H32_LOG2E));\n"
     "  return r;\n"
     "}\n"
+    "// vibe/attn-prec BLOOD_ATTN_F32: accurate expf when g_kv_f32acc is set, the shipped\n"
+    "// ex2.approx.ftz otherwise (byte-identical off path).\n"
+    "#define H32_EXP(x) (g_kv_f32acc ? expf(x) : h32_exp(x))\n"
     "\n"
     "__device__ __forceinline__ float h32_wmax(float v) {\n"
     "  v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));\n"
@@ -9138,8 +9315,8 @@ static const char * BI_ATTN_H32_SRC =
     "      // rescales.  The combined predicate is false on almost every tile once the running max\n"
     "      // has been set (the first few hundred cells), so the hot path pays one FSETP + BRA.\n"
     "      if (mn0 != m0 || mn1 != m1) {\n"
-    "        const float rc0 = h32_exp(m0 - mn0);\n"
-    "        const float rc1 = h32_exp(m1 - mn1);\n"
+    "        const float rc0 = H32_EXP(m0 - mn0);\n"
+    "        const float rc1 = H32_EXP(m1 - mn1);\n"
     "        l0 *= rc0;\n"
     "        l1 *= rc1;\n"
     "#pragma unroll\n"
@@ -9164,10 +9341,10 @@ static const char * BI_ATTN_H32_SRC =
     "          const int n0 = f * 8 + t4 * 2;\n"
     "          const bool liv0 = (n0 >= my_lo_off) && (n0 < my_live) && (n0 < live);\n"
     "          const bool liv1 = (n0 + 1 >= my_lo_off) && (n0 + 1 < my_live) && (n0 + 1 < live);\n"
-    "          const float e00 = liv0 ? h32_exp(sf[f][0] - m0) : 0.0f;\n"
-    "          const float e01 = liv1 ? h32_exp(sf[f][1] - m0) : 0.0f;\n"
-    "          const float e10 = liv0 ? h32_exp(sf[f][2] - m1) : 0.0f;\n"
-    "          const float e11 = liv1 ? h32_exp(sf[f][3] - m1) : 0.0f;\n"
+    "          const float e00 = liv0 ? H32_EXP(sf[f][0] - m0) : 0.0f;\n"
+    "          const float e01 = liv1 ? H32_EXP(sf[f][1] - m0) : 0.0f;\n"
+    "          const float e10 = liv0 ? H32_EXP(sf[f][2] - m1) : 0.0f;\n"
+    "          const float e11 = liv1 ? H32_EXP(sf[f][3] - m1) : 0.0f;\n"
     "          lsum0 += e00 + e01;\n"
     "          lsum1 += e10 + e11;\n"
     "          const float vs0 = vsf[n0];\n"
@@ -9508,8 +9685,8 @@ static const char * BI_ATTN_H32_R16_SRC =
     "      // rescales.  The combined predicate is false on almost every tile once the running max\n"
     "      // has been set (the first few hundred cells), so the hot path pays one FSETP + BRA.\n"
     "      if (mn0 != m0 || mn1 != m1) {\n"
-    "        const float rc0 = h32_exp(m0 - mn0);\n"
-    "        const float rc1 = h32_exp(m1 - mn1);\n"
+    "        const float rc0 = H32_EXP(m0 - mn0);\n"
+    "        const float rc1 = H32_EXP(m1 - mn1);\n"
     "        l0 *= rc0;\n"
     "        l1 *= rc1;\n"
     "#pragma unroll\n"
@@ -9534,10 +9711,10 @@ static const char * BI_ATTN_H32_R16_SRC =
     "          const int n0 = f * 8 + t4 * 2;\n"
     "          const bool liv0 = (n0 >= my_lo_off) && (n0 < my_live) && (n0 < live);\n"
     "          const bool liv1 = (n0 + 1 >= my_lo_off) && (n0 + 1 < my_live) && (n0 + 1 < live);\n"
-    "          const float e00 = liv0 ? h32_exp(sf[f][0] - m0) : 0.0f;\n"
-    "          const float e01 = liv1 ? h32_exp(sf[f][1] - m0) : 0.0f;\n"
-    "          const float e10 = liv0 ? h32_exp(sf[f][2] - m1) : 0.0f;\n"
-    "          const float e11 = liv1 ? h32_exp(sf[f][3] - m1) : 0.0f;\n"
+    "          const float e00 = liv0 ? H32_EXP(sf[f][0] - m0) : 0.0f;\n"
+    "          const float e01 = liv1 ? H32_EXP(sf[f][1] - m0) : 0.0f;\n"
+    "          const float e10 = liv0 ? H32_EXP(sf[f][2] - m1) : 0.0f;\n"
+    "          const float e11 = liv1 ? H32_EXP(sf[f][3] - m1) : 0.0f;\n"
     "          lsum0 += e00 + e01;\n"
     "          lsum1 += e10 + e11;\n"
     "          const float vs0 = vsf[n0];\n"
@@ -10614,6 +10791,22 @@ static int32_t bi_kernels_init(void) {
     g_kernel_gemv_nv4_r8 = fn_gemv_nv4_r8;
     g_kernel_embd_dequant = fn_embd;
     g_kernel_state = 1;
+    // vibe/attn-prec BLOOD_ATTN_F32 (default off): set the device global that switches
+    // every attention kernel's softmax exp (KV_EXP / H32_EXP) from the fast intrinsic to
+    // accurate expf.  Unset/empty/0 leaves g_kv_f32acc 0, and KV_EXP then compiles to exactly
+    // the shipped __expf, so the off path is byte-identical to main.
+    {
+        const char * e32 = getenv("BLOOD_ATTN_F32");
+        if (e32 != 0 && (strcmp(e32, "on") == 0 || strcmp(e32, "1") == 0 ||
+                         strcmp(e32, "true") == 0 || strcmp(e32, "yes") == 0)) {
+            void * fn_set = 0;
+            if (cu_fn(&fn_set, mod, "kv_set_f32acc") == 0 && fn_set != 0) {
+                int64_t one = 1;
+                void * sargs[] = {&one};
+                (void) cu_launch(fn_set, 1, 1, 1, 1, 1, 1, 0, (void *) stream(), sargs, 0);
+            }
+        }
+    }
     return 0;
 }
 
@@ -11499,7 +11692,7 @@ int32_t bi_kv_put(int64_t cells, int64_t scales, int64_t kv, int64_t pos, int64_
     if (pos < 0 || cap <= 0 || s_kv->bytes < 512 * 4) {
         return BI_ERR_SIZE_MISMATCH;
     }
-    if (s_cells->bytes < (bi_size_t) (cap * (fp4 ? 256 : 512)) || s_scales->bytes < (bi_size_t) (cap * (fp4 ? 32 : 16))) {
+    if (s_cells->bytes < (bi_size_t) (cap * (fp4 == 1 ? 256 : (fp4 == 2 ? 1024 : 512))) || s_scales->bytes < (bi_size_t) (cap * (fp4 == 1 ? 32 : 16))) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_fn_culaunch launch = bi_launch();
@@ -11549,8 +11742,8 @@ int32_t bi_kv_put_l4(int64_t cells0, int64_t cells1, int64_t cells2, int64_t cel
         if ((bi_size_t) s_kv->bytes < (bi_size_t) (512 * 4)) {
             return BI_ERR_SIZE_MISMATCH;
         }
-        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * (fp4 ? 256 : 512)) ||
-            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * (fp4 ? 32 : 16))) {
+        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * (fp4 == 1 ? 256 : (fp4 == 2 ? 1024 : 512))) ||
+            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * (fp4 == 1 ? 32 : 16))) {
             return BI_ERR_SIZE_MISMATCH;
         }
     }
@@ -11624,7 +11817,7 @@ static int32_t bi_kv_attn_launch(const int64_t * qs, const int64_t * outs, int64
     if (s_part->bytes < (bi_size_t) (nbatch * 32 * groups * 130 * 4)) {
         return BI_ERR_SIZE_MISMATCH;
     }
-    if (s_cells->bytes < (bi_size_t) (cap * (fp4 ? 256 : 512)) || s_scales->bytes < (bi_size_t) (cap * (fp4 ? 32 : 16))) {
+    if (s_cells->bytes < (bi_size_t) (cap * (fp4 == 1 ? 256 : (fp4 == 2 ? 1024 : 512))) || s_scales->bytes < (bi_size_t) (cap * (fp4 == 1 ? 32 : 16))) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_fn_culaunch launch = bi_launch();
@@ -11734,7 +11927,7 @@ static int32_t bi_kv_attn_launch_m(const int64_t * qs, const int64_t * outs, int
     if (s_part->bytes < (bi_size_t) (nbatch * 32 * groups * 130 * 4)) {
         return BI_ERR_SIZE_MISMATCH;
     }
-    if (s_cells->bytes < (bi_size_t) (cap * (fp4 ? 256 : 512)) || s_scales->bytes < (bi_size_t) (cap * (fp4 ? 32 : 16))) {
+    if (s_cells->bytes < (bi_size_t) (cap * (fp4 == 1 ? 256 : (fp4 == 2 ? 1024 : 512))) || s_scales->bytes < (bi_size_t) (cap * (fp4 == 1 ? 32 : 16))) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_fn_culaunch launch = bi_launch();
@@ -11984,7 +12177,7 @@ int32_t bi_kv_attn_batch_h32(int64_t cells, int64_t scales, int64_t q, int64_t o
     if (s_part->bytes < (bi_size_t) (nbatch * 32 * groups * 130 * 4)) {
         return BI_ERR_SIZE_MISMATCH;
     }
-    if (s_cells->bytes < (bi_size_t) (cap * (fp4 ? 256 : 512)) || s_scales->bytes < (bi_size_t) (cap * (fp4 ? 32 : 16))) {
+    if (s_cells->bytes < (bi_size_t) (cap * (fp4 == 1 ? 256 : (fp4 == 2 ? 1024 : 512))) || s_scales->bytes < (bi_size_t) (cap * (fp4 == 1 ? 32 : 16))) {
         return BI_ERR_SIZE_MISMATCH;
     }
     bi_fn_culaunch launch = bi_launch();
@@ -12161,8 +12354,8 @@ int32_t bi_kv_attn_l4(int64_t cells0, int64_t cells1, int64_t cells2, int64_t ce
         if ((bi_size_t) s_part->bytes < (bi_size_t) (32 * gr[b] * 130 * 4)) {
             return BI_ERR_SIZE_MISMATCH;
         }
-        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * (fp4 ? 256 : 512)) ||
-            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * (fp4 ? 32 : 16))) {
+        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * (fp4 == 1 ? 256 : (fp4 == 2 ? 1024 : 512))) ||
+            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * (fp4 == 1 ? 32 : 16))) {
             return BI_ERR_SIZE_MISMATCH;
         }
         if (gr[b] > widest) {
@@ -12268,8 +12461,8 @@ int32_t bi_kv_attn_m4(int64_t cells0, int64_t cells1, int64_t cells2, int64_t ce
         if ((bi_size_t) s_part->bytes < (bi_size_t) (32 * gr[b] * 8 * 130 * 4)) {
             return BI_ERR_SIZE_MISMATCH;
         }
-        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * (fp4 ? 256 : 512)) ||
-            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * (fp4 ? 32 : 16))) {
+        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * (fp4 == 1 ? 256 : (fp4 == 2 ? 1024 : 512))) ||
+            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * (fp4 == 1 ? 32 : 16))) {
             return BI_ERR_SIZE_MISMATCH;
         }
         if (gr[b] > widest) {
@@ -16147,8 +16340,8 @@ int32_t bi_kv_put_l4_pos(int64_t cells0, int64_t cells1, int64_t cells2, int64_t
         if ((bi_size_t) s_kv->bytes < (bi_size_t) (512 * 4)) {
             return BI_ERR_SIZE_MISMATCH;
         }
-        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * (fp4 ? 256 : 512)) ||
-            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * (fp4 ? 32 : 16))) {
+        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * (fp4 == 1 ? 256 : (fp4 == 2 ? 1024 : 512))) ||
+            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * (fp4 == 1 ? 32 : 16))) {
             return BI_ERR_SIZE_MISMATCH;
         }
     }
@@ -16212,8 +16405,8 @@ int32_t bi_kv_put_b8(int64_t cells0, int64_t cells1, int64_t cells2, int64_t cel
         if ((bi_size_t) s_kv->bytes < (bi_size_t) (512 * 4)) {
             return BI_ERR_SIZE_MISMATCH;
         }
-        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * (fp4 ? 256 : 512)) ||
-            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * (fp4 ? 32 : 16))) {
+        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * (fp4 == 1 ? 256 : (fp4 == 2 ? 1024 : 512))) ||
+            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * (fp4 == 1 ? 32 : 16))) {
             return BI_ERR_SIZE_MISMATCH;
         }
     }
@@ -16336,8 +16529,8 @@ int32_t bi_kv_attn_l4_pos(int64_t cells0, int64_t cells1, int64_t cells2, int64_
         if ((bi_size_t) s_part->bytes < (bi_size_t) (32 * gr[b] * 130 * 4)) {
             return BI_ERR_SIZE_MISMATCH;
         }
-        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * (fp4 ? 256 : 512)) ||
-            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * (fp4 ? 32 : 16))) {
+        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * (fp4 == 1 ? 256 : (fp4 == 2 ? 1024 : 512))) ||
+            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * (fp4 == 1 ? 32 : 16))) {
             return BI_ERR_SIZE_MISMATCH;
         }
         if (gr[b] > widest) {
@@ -16432,8 +16625,8 @@ int32_t bi_kv_attn_m4_pos(int64_t cells0, int64_t cells1, int64_t cells2, int64_
         if ((bi_size_t) s_part->bytes < (bi_size_t) (32 * gr[b] * 8 * 130 * 4)) {
             return BI_ERR_SIZE_MISMATCH;
         }
-        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * (fp4 ? 256 : 512)) ||
-            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * (fp4 ? 32 : 16))) {
+        if ((bi_size_t) s_cells->bytes < (bi_size_t) (cap * (fp4 == 1 ? 256 : (fp4 == 2 ? 1024 : 512))) ||
+            (bi_size_t) s_scales->bytes < (bi_size_t) (cap * (fp4 == 1 ? 32 : 16))) {
             return BI_ERR_SIZE_MISMATCH;
         }
         if (gr[b] > widest) {

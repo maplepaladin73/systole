@@ -53,14 +53,16 @@ pub struct PrefixPool {
 }
 
 /// The empty pool, its caches already allocated so no request path ever allocates.
-pub fn prefix_pool_new() -> PrefixPool
+pub fn prefix_pool_new(i16_window: bool = false) -> PrefixPool
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     PrefixPool {
         len: 0u64,
         tokens: Vec.with_capacity(0u64),
         hash: 0u64,
-        cache0: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, 0u64, N_LAYER)?,
-        cache1: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, CORE_START, CORE_END)?,
+        // vibe/attn-prec (BLOOD_KV_I16, default off): the caller (the serve paths, which read the
+        // env) decides; default false keeps the pool byte-identical to main.
+        cache0: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, 0u64, N_LAYER, i16_window)?,
+        cache1: kv_new_ranged_auto_fp4(1u64, PREFIX_CAP, KV_RING, CORE_START, CORE_END, i16_window)?,
     }
 }
 
