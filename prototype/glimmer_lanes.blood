@@ -186,6 +186,11 @@ pub struct Pace {
     /// (LANES16); the four- and eight-lane loops index 0..4 / 0..8 of the same array, so their
     /// paths are unchanged.
     pub timing: [PhaseTime; 16],
+    /// BLOOD_PREFILL_GRAPH (WORKPLAN-R2 C2): the prefill-chunk graph state -- the persistent
+    /// wide activation set, the two per-chunk device tables and the captured per-(lane, shape)
+    /// graphs. Allocated lazily on the first wide chunk under the flag; with the flag unset it
+    /// stays empty and the eager per-chunk alloc path runs byte-identical to origin/main.
+    pub pg: PrefillGraphs,
 }
 
 /// A fresh schedule: step 0, no chunk yet, every lane due at once.
@@ -200,6 +205,7 @@ pub fn pace_new() -> Pace {
         due_at: due,
         spec_runs: 0u64,
         spec_toks: 0u64,
+        pg: prefill_graphs_none(),
         timing: [phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off(),
             phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off(),
             phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off(),
@@ -570,6 +576,10 @@ pub fn batch_step_duty(
     // exists so the gate can report it).
     let embd_gpu = embd_gpu_on()
     let rope_async = rope_async_on()
+    // WORKPLAN-R2 C2: BLOOD_PREFILL_GRAPH=1 -- capture/replay the wide prefill chunk as a
+    // cudaGraph. Default off; then `pgraph` is false and the wide-chunk arm below runs the
+    // stock per-chunk alloc byte-identically.
+    let pgraph = prefill_graph_on() && lctx.card
     // s34: the spec tuning flags, read once an iteration like the others -- the verify width
     // (BLOOD_SPEC_W, default the stock eight positions), whether the verify feeds the draft itself
     // (BLOOD_SPEC_FEED, default off = the stock greedy-token pads) and whether a verify ignores the
@@ -704,6 +714,23 @@ pub fn batch_step_duty(
                 // released after it: the serving seat never holds 2048 rows of activations
                 // permanently (the 262K four-lane gates have no headroom for them). The alloc and
                 // the free are timed on the lane's cell.
+                if pgraph {
+                    // BLOOD_PREFILL_GRAPH: the wide chunk runs through the captured
+                    // per-(lane, shape) graph carried on the pace -- the persistent wide set is
+                    // allocated here on first use (the callee's arming needs a live set even
+                    // when it falls back to eager), the first chunk of a shape captures, later
+                    // chunks replay one cuGraphLaunch.
+                    if pace.pg.wide.resid.handle == 0u64 {
+                        pace.pg.wide = res64_new_sized(CHUNK_WIDE, CHUNK64)?
+                    }
+                    let rw = pace.pg.wide.clone()
+                    let (gotw, pg2) = forward_prefill64_graph(move pace.pg, pgraph, mut rw,
+                        mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w, lctx, r0.norms,
+                        r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at, true,
+                        run_head, fuse_on, embd_batch, embd_gpu, rope_async)?
+                    pace.pg = pg2
+                    gotw
+                } else {
                 let mark = phase_begin(mut tc)?
                 let rw = res64_new_sized(width, CHUNK64)?
                 phase_end(mut tc, .Alloc, mark)?
@@ -714,6 +741,7 @@ pub fn batch_step_duty(
                 res64_free(rw)
                 phase_end(mut tc, .Alloc, mark)?
                 gotw
+                }
             } else if width == CHUNK64 {
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
@@ -1199,6 +1227,10 @@ pub fn batch_step_duty8(
     let embd_batch = embd_batch_on()
     let embd_gpu = embd_gpu_on()
     let rope_async = rope_async_on()
+    // WORKPLAN-R2 C2: BLOOD_PREFILL_GRAPH=1 -- capture/replay the wide prefill chunk as a
+    // cudaGraph. Default off; then `pgraph` is false and the wide-chunk arm below runs the
+    // stock per-chunk alloc byte-identically.
+    let pgraph = prefill_graph_on() && lctx.card
     // s34: the spec tuning flags, same defaults as the four-lane schedule's.
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
@@ -1293,6 +1325,21 @@ pub fn batch_step_duty8(
                 tokens.push(slots[chunk_at].prompt[start + j])
             }
             let got = if width > CHUNK64 {
+                if pgraph {
+                    // BLOOD_PREFILL_GRAPH: as in the four-lane schedule -- the captured
+                    // per-(lane, shape) graph on the pace, the persistent wide set allocated
+                    // on first use, capture on a shape's first chunk, replay after.
+                    if pace.pg.wide.resid.handle == 0u64 {
+                        pace.pg.wide = res64_new_sized(CHUNK_WIDE, CHUNK64)?
+                    }
+                    let rw = pace.pg.wide.clone()
+                    let (gotw, pg2) = forward_prefill64_graph(move pace.pg, pgraph, mut rw,
+                        mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w, lctx, r0.norms,
+                        r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at, true,
+                        run_head)?
+                    pace.pg = pg2
+                    gotw
+                } else {
                 let mark = phase_begin(mut tc)?
                 let rw = res64_new_sized(width, CHUNK64)?
                 phase_end(mut tc, .Alloc, mark)?
@@ -1303,6 +1350,7 @@ pub fn batch_step_duty8(
                 res64_free(rw)
                 phase_end(mut tc, .Alloc, mark)?
                 gotw
+                }
             } else if width == CHUNK64 {
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
@@ -1660,6 +1708,10 @@ pub fn batch_step_duty16(
     let embd_batch = embd_batch_on()
     let embd_gpu = embd_gpu_on()
     let rope_async = rope_async_on()
+    // WORKPLAN-R2 C2: BLOOD_PREFILL_GRAPH=1 -- capture/replay the wide prefill chunk as a
+    // cudaGraph. Default off; then `pgraph` is false and the wide-chunk arm below runs the
+    // stock per-chunk alloc byte-identically.
+    let pgraph = prefill_graph_on() && lctx.card
     // s34: the spec tuning flags, same defaults as the four-lane schedule's.
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
@@ -1754,6 +1806,21 @@ pub fn batch_step_duty16(
                 tokens.push(slots[chunk_at].prompt[start + j])
             }
             let got = if width > CHUNK64 {
+                if pgraph {
+                    // BLOOD_PREFILL_GRAPH: as in the four-lane schedule -- the captured
+                    // per-(lane, shape) graph on the pace, the persistent wide set allocated
+                    // on first use, capture on a shape's first chunk, replay after.
+                    if pace.pg.wide.resid.handle == 0u64 {
+                        pace.pg.wide = res64_new_sized(CHUNK_WIDE, CHUNK64)?
+                    }
+                    let rw = pace.pg.wide.clone()
+                    let (gotw, pg2) = forward_prefill64_graph(move pace.pg, pgraph, mut rw,
+                        mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w, lctx, r0.norms,
+                        r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at, true,
+                        run_head)?
+                    pace.pg = pg2
+                    gotw
+                } else {
                 let mark = phase_begin(mut tc)?
                 let rw = res64_new_sized(width, CHUNK64)?
                 phase_end(mut tc, .Alloc, mark)?
@@ -1764,6 +1831,7 @@ pub fn batch_step_duty16(
                 res64_free(rw)
                 phase_end(mut tc, .Alloc, mark)?
                 gotw
+                }
             } else if width == CHUNK64 {
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,

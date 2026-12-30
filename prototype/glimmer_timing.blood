@@ -270,6 +270,48 @@ pub fn launch_count_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_LAUNCH_COUNT"))
 }
 
+/// BLOOD_PREFILL_GRAPH=1 (WORKPLAN-R2 item C2, PR #91): capture the wide prefill chunk's
+/// fixed-shape device sequence as a cudaGraph -- once per lane per chunk shape -- and replay
+/// it per chunk, instead of issuing the per-layer launches (the 65k prefill loop spends ~18.5s
+/// of its ~20s host-blocked in the chunk loop). Only the device-resident part is captured:
+/// the embd upload, the rope-table upload and the LM head stay eager (host sources and
+/// downloads cannot be graph nodes), the per-chunk position and group counts ride in a device
+/// table, and no allocation happens inside the captured region (async pool #80). Default OFF:
+/// with the flag unset the serving chunk path is byte-identical to origin/main.
+pub fn prefill_graph_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_PREFILL_GRAPH"))
+}
+
+/// BLOOD_ATTN_R16 mirror: the shim reads the env itself with a looser rule than `env_on`
+/// (any non-empty value whose first byte is not '0' is on). This helper mirrors that rule
+/// exactly, so the prefill-graph arming check and the gate agree with the shim. Default off.
+pub fn attn_r16_on() -> bool needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var("BLOOD_ATTN_R16") else { return false }
+    let n = std.text.len(text)
+    if n == 0u64 { return false }
+    std.text.byte(text, 0u64) != 48u8
+}
+
+/// Whether the prefill chunk graph engages for one chunk, given the facts the arming reads:
+/// the flag on, the device side live, the lane's caches not int16 (the batched i16 attend is
+/// a strided loop the graph does not capture), the H32 kernel selection the shipped one (the
+/// R16/f32 variants are not captured), the chunk wide, and every present non-windowed layer of
+/// both KV streams fitting the chunk (the batched arm's precondition, the argument form's
+/// PastCapacity check). Pure, so the CPU gate asserts the table. With the flag off this is
+/// false everywhere, which is what keeps the default path byte-identical.
+pub fn prefill_graph_armed(
+    graph_on: bool,
+    card: bool,
+    i16: bool,
+    r16: bool,
+    f32: bool,
+    win: bool,
+    rows: u64,
+    global_fit: bool,
+) -> bool {
+    graph_on && card && !i16 && !r16 && !f32 && !win && rows > CHUNK64 && global_fit
+}
+
 /// Launches one fused `layer_res64` call saves under BLOOD_PREFILL_FUSE: the two
 /// norm+residual-add pairs (2 launches) and the qk/value-copy pair (1) fuse into single
 /// kernels; on the a4 path the ffn gate/up pair also shares one quantize (1 more). Pure, so

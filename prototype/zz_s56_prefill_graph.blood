@@ -1,0 +1,405 @@
+/// s56 gate for WORKPLAN-R2 item C2 (PR #91): BLOOD_PREFILL_GRAPH=1, default OFF.
+///
+/// The change: the wide prefill chunk (CHUNK_WIDE = 2048 shape and the wide tails) runs its
+/// fixed-shape device sequence as a captured cudaGraph instead of per-layer launches -- the
+/// 65k prefill loop issues ~29 chunks and spends ~18.5s of its ~20s host-blocked in the chunk
+/// loop (chunk_host 19.6s vs ~1.05s of stage buckets). What is captured, per lane per chunk
+/// shape, is the device-resident region only: the post-embd norm, pass 0, the entry, the core
+/// with its mixers, and the coda. The embd upload, the rope-table upload and the LM head stay
+/// eager (host sources and downloads cannot be graph nodes), and the per-chunk dynamics ride
+/// in a device table written before the region: tab[0] = npos and tab[1 + l] = layer l's H32
+/// group count (the shim's new _pos kernels read them), with the ring wrap derived in-kernel
+/// (windowed && pos0 + rows > cap) exactly as the argument form's `wrapped` computes it, so one
+/// captured graph serves both the wrapped and the unwrapped chunk. The activation set is
+/// persistent and device-resident for the session (a captured graph bakes its addresses), so
+/// no allocation happens inside the captured region -- the async alloc pool (#80) is drained
+/// by a sync before cuStreamBeginCapture, and the paged-block ensure, the part64 sizing and
+/// the table write all run eagerly before it. A KV fingerprint (cells/scales handles + caps +
+/// part64) guards against a page growth swapping a baked buffer: a moved fingerprint releases
+/// the stale graph and re-captures on that chunk.
+///
+/// With BLOOD_PREFILL_GRAPH unset nothing engages: the arming predicate is false everywhere,
+/// the serving sites keep the stock per-chunk res64_new_sized/res64_free arm, and every launch
+/// is byte-identical to origin/main. The graph also refuses (runs eager) on int16 rings (the
+/// batched i16 attend is a strided loop it does not capture), when the H32 kernel selection is
+/// not the shipped one (BLOOD_ATTN_R16 / BLOOD_ATTN_H32_F32 / BLOOD_ATTN_H32_F32_WIN), on
+/// the host side, on non-wide chunks, and when a present global layer would not fit the chunk.
+///
+/// Arms:
+///   arm 1 (CPU): BLOOD_PREFILL_GRAPH parses like the other knobs; the arming predicate's
+///        table -- flag off is not armed for ANY input (the byte-identical default), and each
+///        single condition vetoes alone.
+///   arm 2 (CPU): the device-table layout and the group-count formulas the table carries --
+///        the 2048 shape's count is 1 at every span (the wide cap 2048/2048), a 1024 shape's is
+///        2, and the groups_max fold covers the KV_SPAN_DEEP drop -- all equal to the eager
+///        kv_attend_dev64 formula replayed by hand.
+///   g1 (GPU): at prompt 1k / 16k / 65k, the flag-ON graph arm is bit-identical per chunk
+///        (worst |d| of the last row's logits == 0.0, argmax equal) to the eager arm, across
+///        the 2048 ring wrap (16k and 65k cross it with every full chunk), and the flag-OFF
+///        graph arm is bit-identical to eager with no graph touched (entries unchanged).
+///   g2 (GPU): the zz_s36 g1 spec-wrap shape -- prompt 4200 over the 2048 ring (a wrapped
+///        full 2048 chunk at pos0 = 2048 plus a wide tail), token-identical on vs off
+///        in-process; plus the exact zz_s36 g1 serving loop (prompt 2100, spec on, 4 lanes)
+///        through batch_step_duty under the window's env, which must complete green with the
+///        flag on and off and print the emitted tokens for the two runs to match.
+///
+/// GPU window commands (never run in a CPU window; the GPU is busy):
+///   cd prototype && BLOOD_PACK=<the serving host's Muse pack> \
+///     blood test zz_s56_prefill_graph.blood --release --show-output -k "s56"
+///   BLOOD_PREFILL_GRAPH=1 ... -k "s56"     (g1/g2 with the flag on; arms 1/2 green either way)
+namespace glimmer
+
+/// The toy prompt base, 16 tokens cycled.
+priv fn s56_prompt(plen: u64) -> Vec<u32> {
+    let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
+        4242u32, 279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32]
+    let v: Vec<u32> = Vec.with_capacity(plen)
+    for i in 0..plen {
+        v.push(base[i % 16u64])
+    }
+    v
+}
+
+/// argmax over `a[off..off+n]`.
+priv fn s56_top_of(a: [f32], off: u64, n: u64) -> u64 {
+    let best: u64 = 0u64
+    let bestv: f32 = a[off]
+    for i in 1..n {
+        if a[off + i] > bestv { bestv = a[off + i]; best = i }
+    }
+    best
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 1 (CPU): the env flag and the arming predicate
+// ------------------------------------------------------------------------------------------------
+
+test "s56 arm 1 (CPU): BLOOD_PREFILL_GRAPH parses like the other knobs, and the arming table is the flag-off one" {
+    provide { std.sys.Host } {
+        assert prefill_graph_on() == env_on(std.sys.Env.var("BLOOD_PREFILL_GRAPH"))
+        // the R16 mirror follows the shim's looser rule (any non-empty first byte but '0')
+        assert attn_r16_on() == false   // unset in this window unless the runner sets it
+    }
+    assert env_on(Option.Some("on")) && env_on(Option.Some("1"))
+    assert env_on(Option.Some("true")) && env_on(Option.Some("yes"))
+    assert !env_on(Option.Some("off")) && !env_on(Option.None) && !env_on(Option.Some(""))
+    // flag off: not armed for ANY input -- the byte-identical default
+    for rows in [1u64, 64u64, 65u64, 1024u64, 2048u64] {
+        assert !prefill_graph_armed(false, true, false, false, false, false, rows, true)
+        assert !prefill_graph_armed(false, false, false, false, false, false, rows, false)
+    }
+    // flag on: armed exactly when every condition holds and the chunk is wide
+    assert prefill_graph_armed(true, true, false, false, false, false, 65u64, true)
+    assert prefill_graph_armed(true, true, false, false, false, false, 1024u64, true)
+    assert prefill_graph_armed(true, true, false, false, false, false, 2048u64, true)
+    assert !prefill_graph_armed(true, true, false, false, false, false, 64u64, true)
+    assert !prefill_graph_armed(true, false, false, false, false, false, 2048u64, true)
+    assert !prefill_graph_armed(true, true, true, false, false, false, 2048u64, true)
+    assert !prefill_graph_armed(true, true, false, true, false, false, 2048u64, true)
+    assert !prefill_graph_armed(true, true, false, false, true, false, 2048u64, true)
+    assert !prefill_graph_armed(true, true, false, false, false, true, 2048u64, true)
+    assert !prefill_graph_armed(true, true, false, false, false, false, 2048u64, false)
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 2 (CPU): the device-table layout and the group counts the table carries
+// ------------------------------------------------------------------------------------------------
+
+test "s56 arm 2 (CPU): tab words and the group-count formulas match the eager kv_attend_dev64 formula" {
+    let dead = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+    // the table: tab[0] = npos, then one word a layer
+    assert prefill_tab_words() == N_LAYER + 1u64
+    assert prefill_tab_words() * 8u64 == 424u64
+    // a windowed ring layer (cap = KV_RING = 2048, groups = ceil(2048 / KV_GROUP) = 1)
+    let ring = KvLayer {
+        cells: dead, scales: dead, cap: KV_RING, ctx: KV_CONTEXT, groups: 1u64,
+        windowed: true, fp4: false, i16: false, present: true, paged: false,
+    }
+    assert KV_RING == 2048u64
+    assert kv_prefill_groups(ring, 0u64, 2048u64) == 1u64
+    assert kv_prefill_groups(ring, 2048u64, 2048u64) == 1u64        // wrapped: still 1
+    assert kv_prefill_groups(ring, 63488u64, 2048u64) == 1u64       // deep in the context
+    assert kv_prefill_groups_max(ring, 2048u64) == 1u64
+    // a global layer with 16 groups over the full context
+    let gl = KvLayer {
+        cells: dead, scales: dead, cap: KV_CONTEXT, ctx: KV_CONTEXT, groups: 16u64,
+        windowed: false, fp4: false, i16: false, present: true, paged: false,
+    }
+    // the 2048 shape: the wide cap 2048/2048 = 1 wins over every span count
+    assert kv_prefill_groups(gl, 0u64, 2048u64) == 1u64
+    assert kv_prefill_groups(gl, 63488u64, 2048u64) == 1u64
+    assert kv_prefill_groups_max(gl, 2048u64) == 1u64
+    // the 1024 shape: wide cap 2, and the span counts stay under it here
+    assert kv_prefill_groups(gl, 0u64, 1024u64) == 2u64
+    assert kv_prefill_groups(gl, 1024u64, 1024u64) == 2u64
+    assert kv_prefill_groups_max(gl, 1024u64) == 2u64
+    // a full-depth layer (groups = KV_GROUP): the span table peaks at 129 at KV_SPAN_DEEP and
+    // the H32 cap drops it to 64 past it, so groups_max folds the boundary in (rows = 64: no
+    // wide cap)
+    let big = KvLayer {
+        cells: dead, scales: dead, cap: KV_CONTEXT, ctx: KV_CONTEXT, groups: KV_GROUP,
+        windowed: false, fp4: false, i16: false, present: true, paged: false,
+    }
+    assert kv_prefill_groups(big, 12288u64, 64u64) == 129u64
+    assert kv_prefill_groups(big, 12289u64, 64u64) == 64u64
+    assert kv_prefill_groups_max(big, 64u64) == 129u64
+    assert kv_prefill_groups_max(big, 2048u64) == 1u64
+}
+
+// ------------------------------------------------------------------------------------------------
+// g1 (GPU): flag on bit-identical per chunk to eager at 1k/16k/65k across the 2048 ring wrap;
+//          flag off bit-identical with no graph touched
+// ------------------------------------------------------------------------------------------------
+
+test "s56 g1 (GPU): graph on is token-identical to eager prefill at 1k/16k/65k across the ring wrap; flag off is bit-identical with no graph" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+
+        for plen in [1024u64, 16384u64, 65536u64] {
+            let cap = plen + CHUNK64 + 64u64
+            let prompt = s56_prompt(plen)
+            // the eager arm's caches and wide set, the graph arm's twin caches and pg state
+            let ea0 = kv_new_sized(1u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+            let ea1 = kv_new_sized(1u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+            let ga0 = kv_new_sized(1u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+            let ga1 = kv_new_sized(1u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+            let rwe = res64_new_sized(CHUNK_WIDE, CHUNK64) catch { failure => { p.close()?; fail failure } }
+            let pg = prefill_graphs_none()
+            let pg = PrefillGraphs {
+                wide: res64_new_sized(CHUNK_WIDE, CHUNK64) catch { failure => { p.close()?; fail failure } },
+                ..pg,
+            }
+            let start = 0u64
+            let chunks = 0u64
+            let worst: f32 = 0.0f32
+            let agree = 0u64
+            let wrapped_chunks = 0u64
+            while start < plen {
+                let width = chunk_width(plen - start)
+                let run_head = start + width == plen
+                let slice = prompt[start..start + width]
+                let oe = forward_prefill64(mut rwe, mut ea0, mut ea1, dev, p, g, slice,
+                    start, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail,
+                    mut phase_time_off(), 0u64, false, run_head) catch {
+                    failure => { p.close()?; fail failure } }
+                let rwg = pg.wide.clone()
+                let (og, pg2) = forward_prefill64_graph(move pg, true, mut rwg, mut ga0, mut ga1,
+                    dev, p, g, slice, start, w, lctx, r0.norms, r0.onorm, r0.gates, false, false,
+                    mut tail, mut phase_time_off(), 0u64, false, run_head) catch {
+                    failure => { p.close()?; fail failure } }
+                pg = pg2
+                let off = (width - 1u64) * VOCAB_ROWS
+                let d = blood_inference.max_abs_diff(oe[off..off + VOCAB_ROWS], og[off..off + VOCAB_ROWS])
+                let te = s56_top_of(oe.view_of(), off, VOCAB_ROWS)
+                let tg = s56_top_of(og.view_of(), off, VOCAB_ROWS)
+                if d > worst { worst = d }
+                if te == tg { agree = agree + 1u64 }
+                // a wide chunk whose ring slots wrap (pos0 + width > KV_RING)
+                if width > CHUNK64 && start + width > KV_RING { wrapped_chunks = wrapped_chunks + 1u64 }
+                assert d == 0.0f32
+                chunks = chunks + 1u64
+                start = start + width
+            }
+            // the graph engaged: at least one (lane, shape) entry captured and replayed
+            assert pg.entries.len() >= 1u64
+            let has2048 = pg.entries.len() > 0u64   // any shape; the 2048 one exists for plen >= 2048
+            std.sys.Stdio.write_out("  s56 g1 plen=${plen}: chunks=${chunks} wrapped_wide=${wrapped_chunks} entries=${pg.entries.len()} worst=${worst} argmax=${agree}/${chunks}\n") catch { _ => () }
+            assert worst == 0.0f32
+            assert agree == chunks
+            assert chunks > 1u64 || plen <= 2048u64
+            if plen > 2048u64 {
+                assert wrapped_chunks >= 1u64
+                assert has2048
+            }
+
+        }
+
+        // the flag-OFF arm (plen 1k, its own loop so the on-arm's caches are out of scope):
+        // the graph fn with graph_on = false is the eager path, bit-identical, and it
+        // captures no graph (entries stay empty)
+        for plen in [1024u64] {
+            // the flag-OFF arm: the graph fn with graph_on = false is the eager path, and it
+            // touches no graph (entries stay empty) -- output bit-identical to the stock call
+            let cap = plen + CHUNK64 + 64u64
+            let prompt = s56_prompt(plen)
+            let fa0 = kv_new_sized(1u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+            let fa1 = kv_new_sized(1u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+            let fb0 = kv_new_sized(1u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+            let fb1 = kv_new_sized(1u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+            let rwa = res64_new_sized(CHUNK_WIDE, CHUNK64) catch { failure => { p.close()?; fail failure } }
+            let rwb = res64_new_sized(CHUNK_WIDE, CHUNK64) catch { failure => { p.close()?; fail failure } }
+            let pg0 = prefill_graphs_none()
+            let start = 0u64
+            let worst0: f32 = 0.0f32
+            while start < plen {
+                let width = chunk_width(plen - start)
+                let run_head = start + width == plen
+                let slice = prompt[start..start + width]
+                let oa = forward_prefill64(mut rwa, mut fa0, mut fa1, dev, p, g, slice,
+                    start, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail,
+                    mut phase_time_off(), 0u64, false, run_head) catch {
+                    failure => { p.close()?; fail failure } }
+                let rwb2 = rwb.clone()
+                let (ob, pg1) = forward_prefill64_graph(move pg0, false, mut rwb2, mut fb0, mut fb1,
+                    dev, p, g, slice, start, w, lctx, r0.norms, r0.onorm, r0.gates, false, false,
+                    mut tail, mut phase_time_off(), 0u64, false, run_head) catch {
+                    failure => { p.close()?; fail failure } }
+                pg0 = pg1
+                let off = (width - 1u64) * VOCAB_ROWS
+                let d = blood_inference.max_abs_diff(oa[off..off + VOCAB_ROWS], ob[off..off + VOCAB_ROWS])
+                if d > worst0 { worst0 = d }
+                assert d == 0.0f32
+                start = start + width
+            }
+            // flag off: no graph was captured, ever
+            assert pg0.entries.len() == 0u64
+            std.sys.Stdio.write_out("  s56 g1 plen=${plen} flag-off: worst=${worst0} entries=${pg0.entries.len()}\n") catch { _ => () }
+            assert worst0 == 0.0f32
+        }
+        p.close()?
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// g2 (GPU): the zz_s36 g1 spec-wrap shape -- a wrapped full 2048 chunk (prompt 4200 over the
+// 2048 ring) token-identical on vs off in-process, plus the exact s36 g1 serving loop under
+// the window's env
+// ------------------------------------------------------------------------------------------------
+
+test "s56 g2 (GPU): spec-wrap shape -- wrapped 2048 chunk + wide tail token-identical; s36 g1 serving loop green under the flag" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+
+        // ---- part A: prompt 4200 = 2048@0 (unwrapped) + 2048@2048 (WRAPPED) + 104@4096 (tail)
+        let plen = 4200u64
+        let cap = plen + 64u64 + CHUNK64
+        let prompt = s56_prompt(plen)
+        let ea0 = kv_new_sized(1u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ea1 = kv_new_sized(1u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ga0 = kv_new_sized(1u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ga1 = kv_new_sized(1u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let rwe = res64_new_sized(CHUNK_WIDE, CHUNK64) catch { failure => { p.close()?; fail failure } }
+        let pg = prefill_graphs_none()
+        let pg = PrefillGraphs {
+                wide: res64_new_sized(CHUNK_WIDE, CHUNK64) catch { failure => { p.close()?; fail failure } },
+                ..pg,
+            }
+        let start = 0u64
+        let worst: f32 = 0.0f32
+        let agree = 0u64
+        let n = 0u64
+        while start < plen {
+            let width = chunk_width(plen - start)
+            let run_head = start + width == plen
+            let slice = prompt[start..start + width]
+            let wrapped = width > CHUNK64 && start + width > KV_RING
+            let oe = forward_prefill64(mut rwe, mut ea0, mut ea1, dev, p, g, slice,
+                start, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail,
+                mut phase_time_off(), 0u64, false, run_head) catch { failure => { p.close()?; fail failure } }
+            let rwg = pg.wide.clone()
+            let (og, pg2) = forward_prefill64_graph(move pg, true, mut rwg, mut ga0, mut ga1,
+                dev, p, g, slice, start, w, lctx, r0.norms, r0.onorm, r0.gates, false, false,
+                mut tail, mut phase_time_off(), 0u64, false, run_head) catch {
+                failure => { p.close()?; fail failure } }
+            pg = pg2
+            let off = (width - 1u64) * VOCAB_ROWS
+            let d = blood_inference.max_abs_diff(oe[off..off + VOCAB_ROWS], og[off..off + VOCAB_ROWS])
+            let te = s56_top_of(oe.view_of(), off, VOCAB_ROWS)
+            let tg = s56_top_of(og.view_of(), off, VOCAB_ROWS)
+            if d > worst { worst = d }
+            if te == tg { agree = agree + 1u64 }
+            std.sys.Stdio.write_out("  s56 g2 chunk start=${start} width=${width} wrapped=${wrapped} worst_so_far=${worst} argmax_eq=${te == tg}\n") catch { _ => () }
+            assert d == 0.0f32
+            n = n + 1u64
+            start = start + width
+        }
+        // three chunks: the unwrapped 2048, the WRAPPED 2048 (pos0 = 2048), the wide 104 tail;
+        // two shapes captured
+        assert n == 3u64
+        assert pg.entries.len() == 2u64
+        assert worst == 0.0f32
+        assert agree == n
+        std.sys.Stdio.write_out("  s56 g2 part A (plen ${plen}): entries=${pg.entries.len()} worst=${worst} argmax=${agree}/${n}\n") catch { _ => () }
+
+        // ---- part B: the exact zz_s36 g1 spec-wrap shape through batch_step_duty, under the
+        // window's env (BLOOD_PREFILL_GRAPH set or not). Must complete green either way; the
+        // two runs' emitted tokens must match (the window compares them).
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        let plen2 = 2100u64
+        let want = 24u64
+        let cap2 = plen2 + want + CHUNK64
+        let i16 = kv_i16_on()
+        let pr = s56_prompt(plen2)
+        let kv0a = kv_new_sized(4u64, cap2, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let kv1a = kv_new_sized(4u64, cap2, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let slots: Vec<Slot> = Vec.with_capacity(4u64)
+        slots.push(slot_open(pr.view_of(), want, 0.0f32, 1u64))
+        slots.push(slot_empty())
+        slots.push(slot_empty())
+        slots.push(slot_empty())
+        slots[0u64].spec = true
+        let pace_a = pace_new()
+        let iters = 0u64
+        let slots = slots
+        let pace_a = pace_a
+        let iters = iters
+        while !all_done(slots.view_of()) && iters < 1200u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move slots, true, 16u64) catch {
+                failure => { p.close()?; fail failure } }
+            slots = stepped.slots
+            pace_a = stepped.pace
+            iters = iters + 1u64
+        }
+        assert all_done(slots.view_of())
+        std.sys.Stdio.write_out("  s56 g2 part B (s36 g1 shape, plen ${plen2}, spec K=16): iters=${iters} graph_flag=${prefill_graph_on()} graphs_captured=${pace_a.pg.entries.len()} tokens=${slots[0u64].out.len()}\n") catch { _ => () }
+        for i in 0..slots[0u64].out.len() {
+            std.sys.Stdio.write_out("  s56 g2 tok ${i}: ${slots[0u64].out[i]}\n") catch { _ => () }
+        }
+        p.close()?
+    }
+}

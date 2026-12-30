@@ -361,6 +361,8 @@ pub fn layer_res64(
     a4: bool = false,
     fuse: bool = false,
     rope_async: bool = false,
+    tab: cuda.Buffer = cuda.Buffer { handle: 0u64, bytes: 0u64 },
+    gmax: u64 = 0u64,
 ) -> () needs { cuda.Gpu, libm.Math, std.sys.Clock } fails { cuda.Error, KvError, LoadError } {
     let nb = l * 4u64 * EMBED
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
@@ -437,7 +439,26 @@ pub fn layer_res64(
     // kernel itself stays int8/fp4-only), so the per-position arm below is only for a non-windowed
     // layer whose batch would reach past its cache.
     let h32_ok = kvl.windowed || pos0 + rows <= kvl.ctx
-    if h32_ok {
+    if tab.handle != 0u64 {
+        // BLOOD_PREFILL_GRAPH: the _pos forms -- the position and the group count ride in
+        // the device table `tab`, the ring wrap is derived in-kernel (windowed &&
+        // pos0 + rows > cap), and the snapshot launches for every windowed layer (the
+        // kernel no-ops when unwrapped), so one captured graph serves both arms. Only the
+        // batched arm exists here: a non-windowed layer past its cache fails the arming
+        // check's fit test and runs eager.
+        if !h32_ok {
+            fail LoadError.NoTokens
+        }
+        mark = phase_begin(mut t)?
+        if kvl.windowed {
+            kv_snap_dev64_pos(kv, lane, l, pos0, rows, tab)?
+        }
+        kv_put_dev64_pos(kv, lane, l, pos0, rows, r.kvbuf, tab)?
+        phase_end(mut t, .Kv, mark)?
+        mark = phase_begin(mut t)?
+        kv_attend_dev64_pos(kv, lane, l, r.q, r.attn, rows, tab, gmax)?
+        phase_end(mut t, .Attn, mark)?
+    } else if h32_ok {
         mark = phase_begin(mut t)?
         if wrapped {
             kv_snap_dev64(kv, lane, l, pos0, rows)?
@@ -647,7 +668,7 @@ pub fn embd_gpu_rows(mut r: Res64, p: pack.Pack, g: pack.Section, tokens: [u32])
 /// one scale-tile read per 128-row block instead of one per row; default false is the stock loop.
 /// With `t.ht_on` (BLOOD_HOST_TIMING=1) the host stages of the chunk are timed with plain clock
 /// reads (no syncs added) and one `host chunk` line is printed at the end (glimmer_timing.blood).
-pub fn forward_prefill64(
+priv fn prefill64_impl(
     mut r: Res64,
     mut kv0: KvCache,
     mut kv1: KvCache,
@@ -665,14 +686,16 @@ pub fn forward_prefill64(
     head_all: bool,
     mut phases: Vec<f32>,
     mut t: PhaseTime,
-    lane: u64 = 0u64,
-    a4: bool = false,
-    head_run: bool = true,
-    fuse: bool = false,
-    embd_batch: bool = false,
-    embd_gpu: bool = false,
-    rope_async: bool = false,
-) -> Vec<f32>
+    lane: u64,
+    a4: bool,
+    head_run: bool,
+    fuse: bool,
+    embd_batch: bool,
+    embd_gpu: bool,
+    rope_async: bool,
+    graph_on: bool,
+    move pg: PrefillGraphs,
+) -> (Vec<f32>, PrefillGraphs)
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let rows = tokens.len()
@@ -683,6 +706,112 @@ pub fn forward_prefill64(
     // refuses the p64 arm there, so coerce once here and carry `a4w` through every projection.
     let a4w = a4 || rows > CHUNK64
     let out = blood_inference.zeros(rows * VOCAB_ROWS)
+
+    // ---- BLOOD_PREFILL_GRAPH arming (WORKPLAN-R2 C2) ----
+    // gm: 0 eager (the stock path, byte-identical to origin/main), 1 capture this chunk, 2
+    // replay. The graph arms only for a wide chunk on the device side whose caches and
+    // kernel selection the captured forms carry (no int16 rings, the shipped H32 kernel)
+    // and whose global layers fit the chunk; anything else falls through with gm == 0 to
+    // the eager path.
+    let gm = 0u64
+    let graph = cuda.Graph { handle: -1i64 }
+    let idx = 0u64
+    let fp = 0u64
+    let dead = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+    let tab0 = dead
+    let tab1 = dead
+    let gmax0 = 0u64
+    let gmax1 = 0u64
+    if graph_on && lctx.card && rows > CHUNK64 {
+        let i16 = kv_any_i16(kv0, lane) || kv_any_i16(kv1, lane)
+        let r16 = attn_r16_on()
+        let f32 = attn_h32_f32_on()
+        let win = attn_h32_f32_win_on()
+        let fit = true
+        if lane < kv0.lanes.len() && lane < kv1.lanes.len() {
+            for l in 0..N_LAYER {
+                let a = kv0.lanes[lane].layers[l]
+                let b = kv1.lanes[lane].layers[l]
+                if a.present && !a.windowed && at + rows > a.ctx { fit = false }
+                if b.present && !b.windowed && at + rows > b.ctx { fit = false }
+            }
+        } else {
+            fit = false
+        }
+        if prefill_graph_armed(graph_on, lctx.card, i16, r16, f32, win, rows, fit) {
+            // The persistent wide activation set and the two per-chunk tables (one per KV
+            // stream), allocated once and reused by every chunk -- a captured graph bakes
+            // their addresses, so they must be device-resident for the whole session, which
+            // is also what keeps the async alloc pool (#80) out of the captured region.
+            if pg.wide.resid.handle == 0u64 {
+                pg.wide = res64_new_sized(CHUNK_WIDE, CHUNK64)?
+            }
+            if pg.tab0.handle == 0u64 {
+                pg.tab0 = cuda.Gpu.alloc(prefill_tab_words() * 8u64)?
+            }
+            if pg.tab1.handle == 0u64 {
+                pg.tab1 = cuda.Gpu.alloc(prefill_tab_words() * 8u64)?
+            }
+            // The batch partials sized to the shape's widest group count on both caches,
+            // host-side and BEFORE the region: the async alloc pool must not allocate while
+            // the stream captures.
+            kv_part64_size_for(mut kv0, lane, rows)?
+            kv_part64_size_for(mut kv1, lane, rows)?
+            // The fingerprint of what the graph will bake, taken AFTER the sizing.
+            let fp2 = kv_graph_fingerprint(kv0, lane) ^ kv_graph_fingerprint(kv1, lane)
+            let gmax02 = kv_prefill_groups_max_lane(kv0, lane, rows)
+            let gmax12 = kv_prefill_groups_max_lane(kv1, lane, rows)
+            // The (lane, rows) entry: replay when the fingerprint matches; a moved
+            // fingerprint means a page growth swapped a buffer since the capture, so
+            // release the stale graph and re-capture on this chunk.
+            let match_fp = false
+            let idx2 = pg.entries.len()
+            for i in 0..pg.entries.len() {
+                let e = pg.entries[i].clone()
+                if e.lane == lane && e.rows == rows {
+                    idx2 = i
+                    if e.fp == fp2 {
+                        match_fp = true
+                    } else {
+                        let _ = cuda.Gpu.graph_release(e.graph) catch { _ => () }
+                    }
+                }
+            }
+            tab0 = pg.tab0
+            tab1 = pg.tab1
+            gmax0 = gmax02
+            gmax1 = gmax12
+            fp = fp2
+            idx = idx2
+            if match_fp {
+                graph = pg.entries[idx].graph
+                gm = 2u64
+            } else if pg.entries.len() < 48u64 {
+                // capture -- but never past the shim's graph registry (BI_MAX_GRAPHS = 64,
+                // shared with the decode graphs): past the cap this chunk runs eager
+                gm = 1u64
+            } else {
+                gm = 0u64
+            }
+        }
+    }
+    if gm != 0u64 {
+        // This chunk's activation set is the persistent wide one (the graph baked its addresses
+        // at capture). The eager prologue the replay still needs per chunk runs here, all of
+        // it OUTSIDE the captured region: paged blocks (host alloc), the two device tables,
+        // and the rope table (host source -- a host memcpy cannot be captured).
+        r = pg.wide.clone()
+        kv_page_ensure_lane(mut kv0, lane, at + rows - 1u64)?
+        kv_page_ensure_lane(mut kv1, lane, at + rows - 1u64)?
+        kv_prefill_tab_write(kv0, lane, at, rows, tab0)?
+        kv_prefill_tab_write(kv1, lane, at, rows, tab1)?
+        rope_upload64(mut r, at, rows, rope_async, mut t)?
+        r.rope_pos = at
+        r.rope_set = true
+        // no phase syncs inside the captured region (a sync during capture is illegal);
+        // the host-timing buckets (clock reads only) still accumulate
+        t.on = false
+    }
 
     // s29 host timing (BLOOD_HOST_TIMING=1): snapshot the lane's cell so the per-chunk line at
     // the end can report this chunk's deltas, mark the chunk's host wall start, and reset the
@@ -723,14 +852,35 @@ pub fn forward_prefill64(
         cuda.Gpu.upload_at_async(r.resid, 0u64, rows_host.view_of())?
     }
     phase_end(mut t, .Embd, emark)?
+    if gm == 1u64 {
+        // Drain the stream before capture: no pending async-pool free (#80) may be in flight
+        // when cuStreamBeginCapture runs. From here to the coda everything is
+        // device-resident and is recorded, not run.
+        cuda.Gpu.sync()?
+        cuda.Gpu.graph_begin()?
+    }
     cuda.Gpu.res_norm64(r.resid, r.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64,
         EMBED, rows, RMS_EPS)?
 
-    if record {
+    if record && gm != 1u64 {
         cuda.Gpu.sync()?
     }
     // host-side keepalives of the two stream snapshots for the host (non-card) entry and
     // mixers; unused and empty on the card, where the snapshots are device copies.
+    if gm == 2u64 {
+        // The replay: one cuGraphLaunch for the whole pass-0/entry/core/coda region; the
+        // prologue (embd, rope, tables, page ensure) and the head around it ran eager.
+        let t_r0 = std.sys.Clock.now()
+        cuda.Gpu.graph_replay(graph)?
+        if record {
+            if gm != 1u64 { cuda.Gpu.sync()? }
+            let d = (std.sys.Clock.now() - t_r0).to_f32() / 1.0e6f32
+            phases.push(d)
+            phases.push(0.0f32)
+            phases.push(0.0f32)
+            phases.push(0.0f32)
+        }
+    } else {
     let anchor: Vec<f32> = blood_inference.zeros(rows * EMBED)
     let mprev: Vec<f32> = blood_inference.zeros(rows * EMBED)
     let looping = loop_enabled()
@@ -746,7 +896,7 @@ pub fn forward_prefill64(
                     rows * EMBED)?
             }
         }
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async)?
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async, tab0, gmax0)?
     }
     if looping {
     if lctx.card {
@@ -755,7 +905,7 @@ pub fn forward_prefill64(
         cuda.Gpu.download_at(mut mprev.view_of_mut(), 0u64, r.resid, 0u64, rows * EMBED)?
     }
     if record {
-        cuda.Gpu.sync()?
+        if gm != 1u64 { cuda.Gpu.sync()? }
         phases.push((std.sys.Clock.now() - t_pass0).to_f32() / 1.0e6f32)
     }
 
@@ -783,7 +933,7 @@ pub fn forward_prefill64(
     }
     phase_end(mut t, .Elem, mark)?
     if record {
-        cuda.Gpu.sync()?
+        if gm != 1u64 { cuda.Gpu.sync()? }
         phases.push((std.sys.Clock.now() - t_entry).to_f32() / 1.0e6f32)
     }
 
@@ -819,22 +969,35 @@ pub fn forward_prefill64(
                 phase_end(mut t, .Elem, mark)?
             }
         }
-        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, mut t, a4w, fuse, rope_async)?
+        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, mut t, a4w, fuse, rope_async, tab1, gmax1)?
     }
     if record {
-        cuda.Gpu.sync()?
+        if gm != 1u64 { cuda.Gpu.sync()? }
         phases.push((std.sys.Clock.now() - t_core).to_f32() / 1.0e6f32)
     }
 
     let t_coda = std.sys.Clock.now()
     // the coda: the layers after the core, once, on the stream pass 1 produced
     for l in CORE_END..N_LAYER {
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async)?
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async, tab0, gmax0)?
     }
     if record {
-        cuda.Gpu.sync()?
+        if gm != 1u64 { cuda.Gpu.sync()? }
         phases.push((std.sys.Clock.now() - t_coda).to_f32() / 1.0e6f32)
     }
+    }
+
+    }
+    if gm == 1u64 {
+        // The capture ends with the coda: instantiate what was recorded and run it once,
+        // so this chunk's answer exists, and keep the handle for the replays.
+        let gr = cuda.Gpu.graph_end()?
+        if idx < pg.entries.len() {
+            pg.entries[idx] = PrefillGraph { lane: lane, rows: rows, graph: gr, fp: fp }
+        } else {
+            pg.entries.push(PrefillGraph { lane: lane, rows: rows, graph: gr, fp: fp })
+        }
+        cuda.Gpu.graph_replay(gr)?
     }
 
     let t_head = std.sys.Clock.now()
@@ -888,5 +1051,118 @@ pub fn forward_prefill64(
             _ => ()
         }
     }
+    if gm != 0u64 {
+        pg.wide = r.clone()
+    }
+    (out, pg)
+}
+
+/// One captured prefill-chunk graph: the handle, the (lane, rows) shape it was captured for,
+/// and the KV fingerprint of the buffers it bakes (a page growth moves them -> re-capture).
+pub struct PrefillGraph {
+    pub lane: u64,
+    pub rows: u64,
+    pub graph: cuda.Graph,
+    pub fp: u64,
+}
+
+/// The prefill-chunk graph state a serving loop carries: the persistent wide activation set
+/// (device-resident for the session -- a captured graph bakes its addresses), the two
+/// per-chunk device tables (one per KV stream), and the captured graphs. With
+/// BLOOD_PREFILL_GRAPH unset none of it is allocated and the eager path runs byte-identical
+/// to origin/main.
+pub struct PrefillGraphs {
+    pub wide: Res64,
+    pub tab0: cuda.Buffer,
+    pub tab1: cuda.Buffer,
+    pub entries: Vec<PrefillGraph>,
+}
+
+/// An empty graph state: a zero wide set, dead tables, no graphs.
+pub fn prefill_graphs_none() -> PrefillGraphs {
+    PrefillGraphs {
+        wide: res64_none(),
+        tab0: cuda.Buffer { handle: 0u64, bytes: 0u64 },
+        tab1: cuda.Buffer { handle: 0u64, bytes: 0u64 },
+        entries: Vec.with_capacity(0u64),
+    }
+}
+
+/// The stock wide-chunk prefill (unchanged signature, byte-identical behavior): the impl with
+/// the graph off and a scratch graph state.
+pub fn forward_prefill64(
+    mut r: Res64,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    tokens: [u32],
+    at: u64,
+    w: RunW,
+    lctx: LoopDev,
+    norms: cuda.Buffer,
+    onorm: cuda.Buffer,
+    gates: cuda.Buffer,
+    record: bool,
+    head_all: bool,
+    mut phases: Vec<f32>,
+    mut t: PhaseTime,
+    lane: u64 = 0u64,
+    a4: bool = false,
+    head_run: bool = true,
+    fuse: bool = false,
+    embd_batch: bool = false,
+    embd_gpu: bool = false,
+    rope_async: bool = false,
+) -> Vec<f32>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    let pg0 = prefill_graphs_none()
+    let (out, _pg) = prefill64_impl(mut r, mut kv0, mut kv1, dev, p, g, tokens, at, w, lctx,
+        norms, onorm, gates, record, head_all, mut phases, mut t, lane, a4, head_run, fuse,
+        embd_batch, embd_gpu, rope_async, false, move pg0)?
     out
+}
+
+/// BLOOD_PREFILL_GRAPH (WORKPLAN-R2 C2): the wide-chunk prefill through a captured graph.
+/// `pg` is the caller's persistent graph state (carried across chunks, e.g. on the serve
+/// loop's pace); `graph_on` is the env flag's value read at the call site. Returns the
+/// chunk's logits rows and the updated state (a first chunk of a shape captures and stores
+/// its graph; later chunks replay it). With `graph_on` false, or when the arming predicate
+/// refuses (int16 rings, a non-shipped H32 kernel selection, a global layer that would not
+/// fit), this runs the eager path on `r` exactly as `forward_prefill64` does.
+pub fn forward_prefill64_graph(
+    move pg: PrefillGraphs,
+    graph_on: bool,
+    mut r: Res64,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    tokens: [u32],
+    at: u64,
+    w: RunW,
+    lctx: LoopDev,
+    norms: cuda.Buffer,
+    onorm: cuda.Buffer,
+    gates: cuda.Buffer,
+    record: bool,
+    head_all: bool,
+    mut phases: Vec<f32>,
+    mut t: PhaseTime,
+    lane: u64 = 0u64,
+    a4: bool = false,
+    head_run: bool = true,
+    fuse: bool = false,
+    embd_batch: bool = false,
+    embd_gpu: bool = false,
+    rope_async: bool = false,
+) -> (Vec<f32>, PrefillGraphs)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    prefill64_impl(mut r, mut kv0, mut kv1, dev, p, g, tokens, at, w, lctx, norms, onorm, gates,
+        record, head_all, mut phases, mut t, lane, a4, head_run, fuse, embd_batch, embd_gpu,
+        rope_async, graph_on, move pg)?
 }

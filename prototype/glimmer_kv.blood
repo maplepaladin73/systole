@@ -1693,6 +1693,227 @@ pub fn kv_attend_dev64(
         l.windowed, snap_c, snap_s, l.fp4)?
 }
 
+// ------------------------------------------------------------------------------------------------
+// BLOOD_PREFILL_GRAPH (WORKPLAN-R2 C2): the device-table (_pos) forms of the wide-chunk KV
+// calls, the per-chunk table write, and the host-side helpers a captured prefill-chunk graph
+// needs. A captured graph freezes its launch arguments, so the per-chunk dynamics -- npos
+// and each layer's H32 group count -- ride in a device table written eagerly BEFORE the
+// captured region (a host memcpy cannot be captured), and the ring wrap is derived in-kernel
+// (windowed && pos0 + rows > cap) exactly as the argument form's `wrapped` computes it. All of
+// it is additive: with the flag off none of it runs and every path is byte-identical to main.
+
+/// The words one cache's per-chunk device table holds: tab[0] = npos, then one group count a
+/// layer (`prefill_tab_words`), so the `_pos` kernels read tab[0] / tab[1 + layer]. Pure.
+pub fn prefill_tab_words() -> u64 {
+    N_LAYER + 1u64
+}
+
+/// The H32 group count `kv_attend_dev64` computes for layer `l` at `pos0` with `rows` rows --
+/// the value the per-chunk table carries for that layer. Pure: the same formula as
+/// `kv_attend_dev64`'s, so the CPU gate asserts it against the eager arm.
+pub fn kv_prefill_groups(l: KvLayer, pos0: u64, rows: u64) -> u64 {
+    let span0 = if pos0 + rows < l.ctx { pos0 + rows } else { l.ctx }
+    let gfull = kv_span_groups_h32(l.groups, span0)
+    if rows > CHUNK64 {
+        let gc = 2048u64 / rows
+        if gc < 1u64 { 1u64 } else if gfull < gc { gfull } else { gc }
+    } else {
+        gfull
+    }
+}
+
+/// The widest group count the shape `rows` can take on layer `l` over every chunk of a prompt
+/// (span <= ctx): the grid.y baked into a captured graph for this shape. The count is not
+/// monotone in the span (past KV_SPAN_DEEP the H32 count drops to KV_H32_DEEP_GROUPS), so the
+/// max folds the deep boundary in too. Pure.
+pub fn kv_prefill_groups_max(l: KvLayer, rows: u64) -> u64 {
+    let g_deep = kv_span_groups_h32(l.groups, KV_SPAN_DEEP)
+    let g_ctx = kv_span_groups_h32(l.groups, l.ctx)
+    let g = if g_deep > g_ctx { g_deep } else { g_ctx }
+    if rows > CHUNK64 {
+        let gc = 2048u64 / rows
+        if gc < 1u64 { 1u64 } else if g < gc { g } else { gc }
+    } else {
+        g
+    }
+}
+
+/// The widest group count the shape `rows` can take on ANY present layer of `lane`: the grid.y
+/// a capture bakes and the `part64` bound. Pure over the cache's layer table.
+pub fn kv_prefill_groups_max_lane(c: KvCache, lane: u64, rows: u64) -> u64 {
+    let g: u64 = 1u64
+    if lane < c.lanes.len() {
+        for l in 0..N_LAYER {
+            let lay = c.lanes[lane].layers[l]
+            if lay.present {
+                let gl = kv_prefill_groups_max(lay, rows)
+                if gl > g { g = gl }
+            }
+        }
+    }
+    g
+}
+
+/// Whether any present layer of `lane` stores int16 cells. The batched i16 attend is a
+/// strided PREFILL_K loop the captured graph does not carry, so a lane with an i16 layer runs
+/// its chunks eager under BLOOD_PREFILL_GRAPH.
+pub fn kv_any_i16(c: KvCache, lane: u64) -> bool {
+    if lane >= c.lanes.len() {
+        return false
+    }
+    for l in 0..N_LAYER {
+        let lay = c.lanes[lane].layers[l]
+        if lay.present && lay.i16 {
+            return true
+        }
+    }
+    false
+}
+
+/// A fingerprint of everything a captured chunk graph bakes that paging can move: every
+/// present layer's cells/scales handles and physical cap, the lane's snapshot scratch, and
+/// the cache's part64. If it changes between capture and a later replay (a page growth swapped
+/// a buffer), the graph is stale and the chunk re-captures instead of replaying.
+pub fn kv_graph_fingerprint(c: KvCache, lane: u64) -> u64 {
+    let fp: u64 = 0u64
+    if lane < c.lanes.len() {
+        let sc = c.lanes[lane].scratch
+        fp = fp ^ sc.snap_cells.handle ^ sc.snap_scales.handle ^ c.part64.handle
+        for l in 0..N_LAYER {
+            let lay = c.lanes[lane].layers[l]
+            if lay.present {
+                fp = fp ^ lay.cells.handle ^ lay.scales.handle ^ lay.cap
+            }
+        }
+    }
+    fp
+}
+
+/// Write one cache's per-chunk device table: tab[0] = pos0 + 1 (npos, the 8.55 convention the
+/// `_pos` kernels read), then each present layer's group count for this chunk via
+/// `kv_prefill_groups` (absent layers read 1, and are never launched). One async H2D memcpy,
+/// eager -- a host copy cannot be captured, so this runs BEFORE the captured region and the
+/// replay reads what it wrote.
+pub fn kv_prefill_tab_write(
+    c: KvCache,
+    lane: u64,
+    pos0: u64,
+    rows: u64,
+    tab: cuda.Buffer,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if lane >= c.lanes.len() {
+        fail KvError.BadLane { lane: lane }
+    }
+    let vals: Vec<u64> = Vec.with_capacity(prefill_tab_words())
+    vals.push(pos0 + 1u64)
+    for l in 0..N_LAYER {
+        let lay = c.lanes[lane].layers[l]
+        if lay.present {
+            vals.push(kv_prefill_groups(lay, pos0, rows))
+        } else {
+            vals.push(1u64)
+        }
+    }
+    cuda.Gpu.prefill_tab_put(tab, vals.view_of())?
+}
+
+/// Size the cache's batch partials `part64` to the widest the shape `rows` can need (the
+/// max over present layers of `kv_prefill_groups_max`), so a captured graph's baked part64
+/// address is never reallocated mid-session. Host-side, outside the captured region -- the
+/// async alloc pool (#80) must not allocate while the stream captures.
+pub fn kv_part64_size_for(mut c: KvCache, lane: u64, rows: u64) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if lane >= c.lanes.len() {
+        fail KvError.BadLane { lane: lane }
+    }
+    let gmax = kv_prefill_groups_max_lane(c, lane, rows)
+    let need = rows * 32u64 * gmax * 130u64 * 4u64
+    if c.part64.bytes < need {
+        if c.part64.handle.to_i64() != 0i64 {
+            let _ = cuda.Gpu.release(c.part64) catch { _ => () }
+        }
+        c.part64 = cuda.Gpu.alloc(need)?
+    }
+}
+
+/// `kv_put_dev64` through the device table: the same range checks as the argument form (they
+/// read `pos0`, which the kernel re-derives as tab[0] - 1), but the paged-block ensure stays
+/// OUT of the captured region -- `kv_page_ensure_lane` runs it eagerly per chunk. int8/fp4
+/// arms only: an i16 layer is refused (its chunk runs eager under the flag).
+pub fn kv_put_dev64_pos(
+    c: KvCache,
+    lane: u64,
+    layer: u64,
+    pos0: u64,
+    rows: u64,
+    both: cuda.Buffer,
+    tab: cuda.Buffer,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l = kv_layer_at(c, lane, layer)?
+    if rows == 0u64 || rows > CHUNK_WIDE {
+        fail KvError.BadGroup { group: rows }
+    }
+    if !l.windowed && pos0 + rows > l.ctx {
+        fail KvError.PastCapacity { pos: pos0 + rows - 1u64, cap: l.ctx }
+    }
+    if l.i16 {
+        fail KvError.BadShape
+    }
+    cuda.Gpu.kv_put_b64_pos(l.cells, l.scales, both, tab, l.cap, rows, l.fp4)?
+}
+
+/// `kv_snap_dev64` through the device table, launched for every windowed layer of a captured
+/// chunk: the kernel returns without writing when the chunk does not wrap the ring
+/// (pos0 + rows <= cap) -- exactly the case the argument form skips the launch for, so no
+/// bytes move either way and one captured graph serves both arms.
+pub fn kv_snap_dev64_pos(
+    c: KvCache,
+    lane: u64,
+    layer: u64,
+    pos0: u64,
+    rows: u64,
+    tab: cuda.Buffer,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l = kv_layer_at(c, lane, layer)?
+    let sc = c.lanes[lane].scratch
+    if rows == 0u64 || rows > CHUNK_WIDE {
+        fail KvError.BadGroup { group: rows }
+    }
+    if l.i16 {
+        fail KvError.BadShape
+    }
+    let _ = pos0
+    cuda.Gpu.kv_snap_b64_pos(l.cells, l.scales, sc.snap_cells, sc.snap_scales, tab, l.cap, rows)?
+}
+
+/// `kv_attend_dev64` through the device table: the partial+combine pair reads npos from tab[0]
+/// and this layer's group count from tab[1 + layer], grid.y is the shape's baked `groups_max`
+/// (blocks past the table's count write nothing, so the split is the eager one), and the
+/// snapshot buffers are always live -- the kernel derives the wrapped arm itself.
+/// `c.part64` must already be sized for `groups_max` (`kv_part64_size_for` did it before the
+/// capture) because a captured graph has its address baked and it is never reallocated here.
+pub fn kv_attend_dev64_pos(
+    c: KvCache,
+    lane: u64,
+    layer: u64,
+    q: cuda.Buffer,
+    out: cuda.Buffer,
+    rows: u64,
+    tab: cuda.Buffer,
+    groups_max: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let l = kv_layer_at(c, lane, layer)?
+    let sc = c.lanes[lane].scratch
+    if l.i16 {
+        fail KvError.BadShape
+    }
+    let need = rows * 32u64 * groups_max * 130u64 * 4u64
+    if c.part64.bytes < need {
+        fail cuda.Error.SizeMismatch { expected: need, actual: c.part64.bytes }
+    }
+    cuda.Gpu.kv_attn_batch_h32_pos(l.cells, l.scales, q, out, c.part64, tab, layer, rows,
+        l.cap, groups_max, l.windowed, sc.snap_cells, sc.snap_scales, l.fp4)?
+}
+
 /// Attention over `npos` positions of one layer with the query and the answer both on the card: the weighted
 /// values, `N_HEAD` heads of `HEAD_DIM`.
 /// Attention over one layer's four lanes in one pair of launches, where four single-lane calls make
