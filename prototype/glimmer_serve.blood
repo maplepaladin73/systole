@@ -183,11 +183,11 @@ pub fn serve(port: i32)
         let n = dev_load_all(mut dev, p, g)?
         std.sys.Stdio.write_out("  uploaded ${n} four-bit tensors\n")?
         // vibe/attn-prec (BLOOD_KV_I16, default off): int16 windowed rings.
-        let kv = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, 0u64, N_LAYER, kv_i16_on(), kv_paged_on())?
+        let kv = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, 0u64, N_LAYER, kv_i16_on(), kv_paged_on(), kv_fp8_on())?
         // The second cache serves only the core pass — layers CORE_START..CORE_END — so it allocates
         // those and no others. With NVFP4 on the 13 global layers (P2) at four lanes two full caches
         // would be 8189116416 B of KV; a full cache plus a core-only one is 5354422272 B.
-        let kv1 = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, CORE_START, CORE_END, kv_i16_on(), kv_paged_on())?
+        let kv1 = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, CORE_START, CORE_END, kv_i16_on(), kv_paged_on(), kv_fp8_on())?
         let full_bytes = kv_bytes(kv)
         let core_bytes = kv_bytes(kv1)
         std.sys.Stdio.write_out("  kv bytes: full ${full_bytes}, core only ${core_bytes}\n")?
@@ -195,6 +195,11 @@ pub fn serve(port: i32)
             let lane_full = kv_lane_bytes_full(kv, 0u64)
             let lane_now = kv_lane_bytes_actual(kv, 0u64)
             std.sys.Stdio.write_out("  kv paged: per lane at cap ${KV_CONTEXT}: full-cap ${lane_full} B, allocated now ${lane_now} B (block ${KV_PAGE} positions, grown on first touch)\n")?
+        }
+        if kv_fp8_on() {
+            let f8 = kv_range_bytes_kind_i16(0u64, N_LAYER, KV_CONTEXT, KV_RING, true, false, true)
+            let f4 = kv_range_bytes_kind_i16(0u64, N_LAYER, KV_CONTEXT, KV_RING, true, false, false)
+            std.sys.Stdio.write_out("  kv fp8: paged global layers E4M3 (fmt 3, 528 B/pos) vs NVFP4 288 B/pos at cap ${KV_CONTEXT}: ${f8} B vs ${f4} B per lane\n")?
         }
         // vibe/spec-i16: the i16 rings' memory math at startup (windowed layers 1024 + 16 B a
         // position instead of int8's 512 + 16), printed only when BLOOD_KV_I16 is on.

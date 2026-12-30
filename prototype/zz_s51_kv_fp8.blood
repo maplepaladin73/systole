@@ -1,0 +1,692 @@
+/// The E4M3 fp8 paged-KV gates (vibe/kv-fp8, WORKPLAN-R2 B2 / PR #91 item B2, BLOOD_KV_FP8=1):
+/// with BLOOD_KV_PAGED also on, a serving cache's PAGED global layers store their KV entries as
+/// E4M3 fp8 cells -- 512 B a position with the same 16 scale bytes as int8 (absmax/448 a
+/// 128-value group), format code 3 -- dequantised to f32/f16 on read by the shim kernels' fmt-3
+/// arms (vendor/cuda/shim.c: kv8_val/kv8_code, the fp4 == 3 arms of the put/attend kernels).
+/// Default off, and then every cache, kernel call and byte is identical to main; fp8 without
+/// paging is off too, because only a paged layer can be fp8.
+///
+/// Arms:
+///   1. CPU: the env parse replays `env_on`, the byte math (fmt 3 is the int8 size, 528 B a
+///      position, and wins over fp4 on global layers exactly as at construction), and flag-off
+///      constructors leave every layer fp8 == false with main's kv_fmt.
+///   2. CPU: the codec -- the host mirrors fp8_val/fp8_code are the exact kv8_val/kv8_code
+///      branch structure from vendor/cuda/shim.c: all 256 decode bits pinned, key vectors
+///      (1.0 -> 0x38, 448 -> 0x7E, 2^-6 -> 0x08, subnormal 2^-9 -> 0x01, 3*2^-9 -> 0x03,
+///      2^-10 -> 0x00 tie-to-even, RNE ties 1.0/1.125 and 1.125/1.25), 552 gcc-extracted encode
+///      vectors from the shim.c bit logic, no NaN code ever produced, round-trip within half
+///      an E4M3 ulp, and `quantised_fp8` matches a per-group reference.
+///   3. GPU: flag-off bit-identity -- a paged cache built with the flag's argument off (the
+///      default) is bit-identical in layout and in kv_write/kv_attend output to one built with
+///      fp8_paged on but paging off (fp8 needs paging, so nothing changes), and a paged fp8-off
+///      cache attends bit-identically to the unpaged one (the s46 arm-3 claim, re-checked here).
+///   4. GPU: fp8 on -- the paged global layer is fmt 3 with int8-sized buffers; after kv_write of
+///      probe positions across block boundaries, the downloaded cells/scales match the host
+///      codec exactly (scale == absmax/448 bit for bit, each cell within half an E4M3 ulp);
+///      and kv_attend vs the flag-off cache prints the worst |delta| (the KV-level delta arm).
+///   5. GPU: the batched paged paths (kv_put_dev4/kv_attend_dev4, kv_put_dev8/kv_attend_dev8,
+///      kv_put_dev64/kv_attend_dev64) run on the fp8 cache with the block accounting intact
+///      and print the worst |delta| of their outputs vs the flag-off cache.
+///   6. engine (needs BLOOD_PACK): the looped forward (300 tokens, positions 0..299 crossing the
+///      block-256 edge) on a paged fp8 cache vs the paged flag-off cache -- the zz_s35-style
+///      numeric-delta arm: prints worst |dlogits| over the vocab and asserts the argmax is
+///      unchanged.
+///
+/// Commands (GPU window; run in the worktree's prototype dir; the flag is exercised through the
+/// constructors' `fp8_paged` argument, so no env is needed for the gate):
+///   cd /home/robert/wt-kv-fp8/prototype; export PATH=/home/robert/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+///   blood test zz_s51_kv_fp8.blood --release --show-output                    # arms 1-5 (no pack)
+///   BLOOD_PACK=/home/robert/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
+///     blood test zz_s51_kv_fp8.blood --release --show-output -k 'arm 6'          # engine arm
+///   grep: 'S51'
+namespace glimmer
+
+/// Bit-identity of two host vectors: every f32 exactly equal.
+priv fn s51_same(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Worst absolute difference of two host vectors.
+priv fn s51_worst(a: [f32], b: [f32]) -> f32 {
+    let w: f32 = 0.0f32
+    for i in 0..a.len() {
+        let d = (a[i] - b[i]).abs()
+        if d > w {
+            w = d
+        }
+    }
+    w
+}
+
+/// Argmax of a logits vector (first winner on ties, like the sampler's).
+priv fn s51_argmax(v: [f32]) -> u64 {
+    let best = 0u64
+    for i in 1..v.len() {
+        if v[i] > v[best] {
+            best = i
+        }
+    }
+    best
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 1 (CPU): env parse + byte math + flag-off shape
+// ------------------------------------------------------------------------------------------------
+
+test "s51 arm 1 (CPU): env parse replays, fmt-3 byte math, flag-off layers are main's" {
+    provide { std.sys.Host } {
+        // the env parse replays env_on, as the s46 arm-1 does for BLOOD_KV_PAGED
+        match std.sys.Env.var("BLOOD_KV_FP8") {
+            .None => assert !kv_fp8_on(),
+            .Some(_) => assert kv_fp8_on() == env_on(std.sys.Env.var("BLOOD_KV_FP8")),
+        }
+
+        // fmt 3 is the int8 size: 512 + 16 a position
+        assert kv_layer_bytes_fmt(1u64, 0u64) == 528u64
+        assert kv_layer_bytes_fmt(1u64, 1u64) == 288u64
+        assert kv_layer_bytes_fmt(1u64, 2u64) == 1040u64
+        assert kv_layer_bytes_fmt(1u64, 3u64) == 528u64
+        assert kv_layer_bytes_fmt(KV_PAGE, 3u64) == KV_PAGE * 528u64
+
+        // fp8 wins over fp4 on global layers in the budget arithmetic, as at construction
+        let nwin: u64 = 0u64
+        for l in 0..N_LAYER {
+            if is_window(l) { nwin = nwin + 1u64 }
+        }
+        assert nwin == 39u64
+        let g8 = 13u64 * KV_CONTEXT * 528u64
+        let r8 = 39u64 * KV_RING * 528u64
+        let g4 = 13u64 * KV_CONTEXT * 288u64
+        assert kv_range_bytes_kind(0u64, N_LAYER, KV_CONTEXT, KV_RING, true) == g4 + r8
+        assert kv_range_bytes_kind(0u64, N_LAYER, KV_CONTEXT, KV_RING, true, true) == g8 + r8
+        assert kv_range_bytes_kind_i16(0u64, N_LAYER, KV_CONTEXT, KV_RING, true, false, true) == g8 + r8
+        assert kv_range_bytes_kind_i16(0u64, N_LAYER, KV_CONTEXT, KV_RING, true, false, false) == g4 + r8
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 2 (CPU): the fp8 codec, host mirrors of kv8_val / kv8_code
+// ------------------------------------------------------------------------------------------------
+
+test "s51 arm 2 (CPU): fp8 codec -- decodes exact, key vectors, RNE ties, round-trip half-ulp" {
+    provide { std.sys.Host } {
+        // every byte decodes to the exact E4M3 value (0x7F/0xFF are the NaN codes the
+        // encoder never produces; the decoder mirrors h32_kv4_sval there)
+        let prev: f32 = -1.0f32
+        for b in 0..128u64 {
+            let v = fp8_val(b)
+            assert v == 0.0f32 || v > prev // positive magnitudes strictly increasing
+            prev = v
+            assert fp8_val(b | 128u64) == -v
+        }
+        assert fp8_val(0u64) == 0.0f32
+        assert fp8_val(128u64) == -0.0f32
+
+        // key vectors pin the device encoder's rule (RNE, satfinite at +-448)
+        assert fp8_code(1.0f32).to_u64() == 0x38u64
+        assert fp8_code(2.0f32).to_u64() == 0x40u64
+        assert fp8_code(0.5f32).to_u64() == 0x30u64
+        assert fp8_code(448.0f32).to_u64() == 0x7Eu64
+        assert fp8_code(-448.0f32).to_u64() == 0xFEu64
+        assert fp8_code(464.0f32).to_u64() == 0x7Eu64 // saturates
+        assert fp8_code(0.015625f32).to_u64() == 0x08u64   // 2^-6, min normal
+        assert fp8_code(0.005859375f32).to_u64() == 0x03u64 // 3 * 2^-9, subnormal
+        assert fp8_code(0.0009765625f32).to_u64() == 0x00u64 // 2^-10: tie 0/2^-9 -> even 0
+        assert fp8_code(0.001953125f32).to_u64() == 0x01u64  // 2^-9, min subnormal
+        assert fp8_code(0.0f32).to_u64() == 0x00u64
+        assert fp8_code(1.0625f32).to_u64() == 0x38u64 // tie 1.0/1.125 -> even code (1.0)
+        assert fp8_code(1.1875f32).to_u64() == 0x3Au64 // tie 1.125/1.25 -> even mantissa (1.25)
+
+        // all 256 decode bytes pinned bit for bit to what kv8_val produces (the shim.c bit
+        // logic, extracted with a gcc harness): 0x7F/0xFF decode to 480/-480 there, not NaN
+        let dec: [u32; 256] = [
+            0x00000000u32, 0x3b000000u32, 0x3b800000u32, 0x3bc00000u32, 0x3c000000u32, 0x3c200000u32, 0x3c400000u32, 0x3c600000u32,
+            0x3c800000u32, 0x3c900000u32, 0x3ca00000u32, 0x3cb00000u32, 0x3cc00000u32, 0x3cd00000u32, 0x3ce00000u32, 0x3cf00000u32,
+            0x3d000000u32, 0x3d100000u32, 0x3d200000u32, 0x3d300000u32, 0x3d400000u32, 0x3d500000u32, 0x3d600000u32, 0x3d700000u32,
+            0x3d800000u32, 0x3d900000u32, 0x3da00000u32, 0x3db00000u32, 0x3dc00000u32, 0x3dd00000u32, 0x3de00000u32, 0x3df00000u32,
+            0x3e000000u32, 0x3e100000u32, 0x3e200000u32, 0x3e300000u32, 0x3e400000u32, 0x3e500000u32, 0x3e600000u32, 0x3e700000u32,
+            0x3e800000u32, 0x3e900000u32, 0x3ea00000u32, 0x3eb00000u32, 0x3ec00000u32, 0x3ed00000u32, 0x3ee00000u32, 0x3ef00000u32,
+            0x3f000000u32, 0x3f100000u32, 0x3f200000u32, 0x3f300000u32, 0x3f400000u32, 0x3f500000u32, 0x3f600000u32, 0x3f700000u32,
+            0x3f800000u32, 0x3f900000u32, 0x3fa00000u32, 0x3fb00000u32, 0x3fc00000u32, 0x3fd00000u32, 0x3fe00000u32, 0x3ff00000u32,
+            0x40000000u32, 0x40100000u32, 0x40200000u32, 0x40300000u32, 0x40400000u32, 0x40500000u32, 0x40600000u32, 0x40700000u32,
+            0x40800000u32, 0x40900000u32, 0x40a00000u32, 0x40b00000u32, 0x40c00000u32, 0x40d00000u32, 0x40e00000u32, 0x40f00000u32,
+            0x41000000u32, 0x41100000u32, 0x41200000u32, 0x41300000u32, 0x41400000u32, 0x41500000u32, 0x41600000u32, 0x41700000u32,
+            0x41800000u32, 0x41900000u32, 0x41a00000u32, 0x41b00000u32, 0x41c00000u32, 0x41d00000u32, 0x41e00000u32, 0x41f00000u32,
+            0x42000000u32, 0x42100000u32, 0x42200000u32, 0x42300000u32, 0x42400000u32, 0x42500000u32, 0x42600000u32, 0x42700000u32,
+            0x42800000u32, 0x42900000u32, 0x42a00000u32, 0x42b00000u32, 0x42c00000u32, 0x42d00000u32, 0x42e00000u32, 0x42f00000u32,
+            0x43000000u32, 0x43100000u32, 0x43200000u32, 0x43300000u32, 0x43400000u32, 0x43500000u32, 0x43600000u32, 0x43700000u32,
+            0x43800000u32, 0x43900000u32, 0x43a00000u32, 0x43b00000u32, 0x43c00000u32, 0x43d00000u32, 0x43e00000u32, 0x43f00000u32,
+            0x80000000u32, 0xbb000000u32, 0xbb800000u32, 0xbbc00000u32, 0xbc000000u32, 0xbc200000u32, 0xbc400000u32, 0xbc600000u32,
+            0xbc800000u32, 0xbc900000u32, 0xbca00000u32, 0xbcb00000u32, 0xbcc00000u32, 0xbcd00000u32, 0xbce00000u32, 0xbcf00000u32,
+            0xbd000000u32, 0xbd100000u32, 0xbd200000u32, 0xbd300000u32, 0xbd400000u32, 0xbd500000u32, 0xbd600000u32, 0xbd700000u32,
+            0xbd800000u32, 0xbd900000u32, 0xbda00000u32, 0xbdb00000u32, 0xbdc00000u32, 0xbdd00000u32, 0xbde00000u32, 0xbdf00000u32,
+            0xbe000000u32, 0xbe100000u32, 0xbe200000u32, 0xbe300000u32, 0xbe400000u32, 0xbe500000u32, 0xbe600000u32, 0xbe700000u32,
+            0xbe800000u32, 0xbe900000u32, 0xbea00000u32, 0xbeb00000u32, 0xbec00000u32, 0xbed00000u32, 0xbee00000u32, 0xbef00000u32,
+            0xbf000000u32, 0xbf100000u32, 0xbf200000u32, 0xbf300000u32, 0xbf400000u32, 0xbf500000u32, 0xbf600000u32, 0xbf700000u32,
+            0xbf800000u32, 0xbf900000u32, 0xbfa00000u32, 0xbfb00000u32, 0xbfc00000u32, 0xbfd00000u32, 0xbfe00000u32, 0xbff00000u32,
+            0xc0000000u32, 0xc0100000u32, 0xc0200000u32, 0xc0300000u32, 0xc0400000u32, 0xc0500000u32, 0xc0600000u32, 0xc0700000u32,
+            0xc0800000u32, 0xc0900000u32, 0xc0a00000u32, 0xc0b00000u32, 0xc0c00000u32, 0xc0d00000u32, 0xc0e00000u32, 0xc0f00000u32,
+            0xc1000000u32, 0xc1100000u32, 0xc1200000u32, 0xc1300000u32, 0xc1400000u32, 0xc1500000u32, 0xc1600000u32, 0xc1700000u32,
+            0xc1800000u32, 0xc1900000u32, 0xc1a00000u32, 0xc1b00000u32, 0xc1c00000u32, 0xc1d00000u32, 0xc1e00000u32, 0xc1f00000u32,
+            0xc2000000u32, 0xc2100000u32, 0xc2200000u32, 0xc2300000u32, 0xc2400000u32, 0xc2500000u32, 0xc2600000u32, 0xc2700000u32,
+            0xc2800000u32, 0xc2900000u32, 0xc2a00000u32, 0xc2b00000u32, 0xc2c00000u32, 0xc2d00000u32, 0xc2e00000u32, 0xc2f00000u32,
+            0xc3000000u32, 0xc3100000u32, 0xc3200000u32, 0xc3300000u32, 0xc3400000u32, 0xc3500000u32, 0xc3600000u32, 0xc3700000u32,
+            0xc3800000u32, 0xc3900000u32, 0xc3a00000u32, 0xc3b00000u32, 0xc3c00000u32, 0xc3d00000u32, 0xc3e00000u32, 0xc3f00000u32,
+        ]
+        for b in 0..256u64 {
+            assert fp8_val(b).to_bits() == dec[b]
+        }
+
+        // 552 encode key vectors from the same gcc harness, each entry (input f32 bits << 8) |
+        // kv8_code's byte: +-0, +-2^-14..2^-6 and their +-1 ulp (the normal/subnormal boundary),
+        // every subnormal m*2^-9 and its midpoints, RNE ties around 2^-6..2^8, +-448/464/480,
+        // +-inf and +-NaN saturation, and an LCG sweep over the whole finite range
+        let enc: [u64; 552] = [
+            0x0000000000u64, 0x8000000080u64, 0x7f8000007eu64, 0xff800000feu64, 0x7fc000007eu64, 0xffc00000feu64,
+            0x7fffffff7eu64, 0xfffffffffeu64, 0x0000000100u64, 0x8000000180u64, 0x007fffff00u64, 0x807fffff80u64,
+            0x43dfffff7eu64, 0x43e000007eu64, 0xc3e00000feu64, 0x43e000017eu64, 0x43e800007eu64, 0x43f000007eu64,
+            0x440000007eu64, 0x7f0000007eu64, 0xff000000feu64, 0x5f0000007eu64, 0x3880000000u64, 0xb880000080u64,
+            0x3880000100u64, 0x387fffff00u64, 0xb880000180u64, 0xb87fffff80u64, 0x3900000000u64, 0xb900000080u64,
+            0x3900000100u64, 0x38ffffff00u64, 0xb900000180u64, 0xb8ffffff80u64, 0x3980000000u64, 0xb980000080u64,
+            0x3980000100u64, 0x397fffff00u64, 0xb980000180u64, 0xb97fffff80u64, 0x3a00000000u64, 0xba00000080u64,
+            0x3a00000100u64, 0x39ffffff00u64, 0xba00000180u64, 0xb9ffffff80u64, 0x3a80000000u64, 0xba80000080u64,
+            0x3a80000101u64, 0x3a7fffff00u64, 0xba80000181u64, 0xba7fffff80u64, 0x3b00000001u64, 0xbb00000081u64,
+            0x3b00000101u64, 0x3affffff01u64, 0xbb00000181u64, 0xbaffffff81u64, 0x3b80000002u64, 0xbb80000082u64,
+            0x3b80000102u64, 0x3b7fffff02u64, 0xbb80000182u64, 0xbb7fffff82u64, 0x3c00000004u64, 0xbc00000084u64,
+            0x3c00000104u64, 0x3bffffff04u64, 0xbc00000184u64, 0xbbffffff84u64, 0x3c80000008u64, 0xbc80000088u64,
+            0x3c80000108u64, 0x3c7fffff08u64, 0xbc80000188u64, 0xbc7fffff88u64, 0x3b00000001u64, 0xbb00000081u64,
+            0x3b40000002u64, 0xbb40000082u64, 0x3b80000002u64, 0xbb80000082u64, 0x3b40000002u64, 0xbb40000082u64,
+            0x3ba0000002u64, 0xbba0000082u64, 0x3bc0000003u64, 0xbbc0000083u64, 0x3ba0000002u64, 0xbba0000082u64,
+            0x3be0000004u64, 0xbbe0000084u64, 0x3c00000004u64, 0xbc00000084u64, 0x3be0000004u64, 0xbbe0000084u64,
+            0x3c10000004u64, 0xbc10000084u64, 0x3c20000005u64, 0xbc20000085u64, 0x3c10000004u64, 0xbc10000084u64,
+            0x3c30000006u64, 0xbc30000086u64, 0x3c40000006u64, 0xbc40000086u64, 0x3c30000006u64, 0xbc30000086u64,
+            0x3c50000006u64, 0xbc50000086u64, 0x3c60000007u64, 0xbc60000087u64, 0x3c50000006u64, 0xbc50000086u64,
+            0x3c70000008u64, 0xbc70000088u64, 0x3c80000008u64, 0xbc80000088u64, 0x3c70000008u64, 0xbc70000088u64,
+            0x3c80000008u64, 0xbc80000088u64, 0x3c90000009u64, 0xbc90000089u64, 0x3c88000008u64, 0xbc88000088u64,
+            0x3c9800000au64, 0xbc9800008au64, 0x3ca000000au64, 0xbca000008au64, 0x3d00000010u64, 0xbd00000090u64,
+            0x3d10000011u64, 0xbd10000091u64, 0x3d08000010u64, 0xbd08000090u64, 0x3d18000012u64, 0xbd18000092u64,
+            0x3d20000012u64, 0xbd20000092u64, 0x3d80000018u64, 0xbd80000098u64, 0x3d90000019u64, 0xbd90000099u64,
+            0x3d88000018u64, 0xbd88000098u64, 0x3d9800001au64, 0xbd9800009au64, 0x3da000001au64, 0xbda000009au64,
+            0x3e00000020u64, 0xbe000000a0u64, 0x3e10000021u64, 0xbe100000a1u64, 0x3e08000020u64, 0xbe080000a0u64,
+            0x3e18000022u64, 0xbe180000a2u64, 0x3e20000022u64, 0xbe200000a2u64, 0x3e80000028u64, 0xbe800000a8u64,
+            0x3e90000029u64, 0xbe900000a9u64, 0x3e88000028u64, 0xbe880000a8u64, 0x3e9800002au64, 0xbe980000aau64,
+            0x3ea000002au64, 0xbea00000aau64, 0x3f00000030u64, 0xbf000000b0u64, 0x3f10000031u64, 0xbf100000b1u64,
+            0x3f08000030u64, 0xbf080000b0u64, 0x3f18000032u64, 0xbf180000b2u64, 0x3f20000032u64, 0xbf200000b2u64,
+            0x3f80000038u64, 0xbf800000b8u64, 0x3f90000039u64, 0xbf900000b9u64, 0x3f88000038u64, 0xbf880000b8u64,
+            0x3f9800003au64, 0xbf980000bau64, 0x3fa000003au64, 0xbfa00000bau64, 0x4000000040u64, 0xc0000000c0u64,
+            0x4010000041u64, 0xc0100000c1u64, 0x4008000040u64, 0xc0080000c0u64, 0x4018000042u64, 0xc0180000c2u64,
+            0x4020000042u64, 0xc0200000c2u64, 0x4080000048u64, 0xc0800000c8u64, 0x4090000049u64, 0xc0900000c9u64,
+            0x4088000048u64, 0xc0880000c8u64, 0x409800004au64, 0xc0980000cau64, 0x40a000004au64, 0xc0a00000cau64,
+            0x4100000050u64, 0xc1000000d0u64, 0x4110000051u64, 0xc1100000d1u64, 0x4108000050u64, 0xc1080000d0u64,
+            0x4118000052u64, 0xc1180000d2u64, 0x4120000052u64, 0xc1200000d2u64, 0x4180000058u64, 0xc1800000d8u64,
+            0x4190000059u64, 0xc1900000d9u64, 0x4188000058u64, 0xc1880000d8u64, 0x419800005au64, 0xc1980000dau64,
+            0x41a000005au64, 0xc1a00000dau64, 0x4200000060u64, 0xc2000000e0u64, 0x4210000061u64, 0xc2100000e1u64,
+            0x4208000060u64, 0xc2080000e0u64, 0x4218000062u64, 0xc2180000e2u64, 0x4220000062u64, 0xc2200000e2u64,
+            0x4280000068u64, 0xc2800000e8u64, 0x4290000069u64, 0xc2900000e9u64, 0x4288000068u64, 0xc2880000e8u64,
+            0x429800006au64, 0xc2980000eau64, 0x42a000006au64, 0xc2a00000eau64, 0x4300000070u64, 0xc3000000f0u64,
+            0x4310000071u64, 0xc3100000f1u64, 0x4308000070u64, 0xc3080000f0u64, 0x4318000072u64, 0xc3180000f2u64,
+            0x4320000072u64, 0xc3200000f2u64, 0x4380000078u64, 0xc3800000f8u64, 0x4390000079u64, 0xc3900000f9u64,
+            0x4388000078u64, 0xc3880000f8u64, 0x439800007au64, 0xc3980000fau64, 0x43a000007au64, 0xc3a00000fau64,
+            0x3f80000038u64, 0xbf800000b8u64, 0x3f88000038u64, 0xbf880000b8u64, 0x3f90000039u64, 0xbf900000b9u64,
+            0x3f9800003au64, 0xbf980000bau64, 0x3fa000003au64, 0xbfa00000bau64, 0x4000000040u64, 0xc0000000c0u64,
+            0x4008000040u64, 0xc0080000c0u64, 0x4010000041u64, 0xc0100000c1u64, 0x43e000007eu64, 0xc3e00000feu64,
+            0x43df80007eu64, 0xc3df8000feu64, 0x43e800007eu64, 0xc3e80000feu64, 0x43f000007eu64, 0xc3f00000feu64,
+            0x3f00000030u64, 0xbf000000b0u64, 0x3f08000030u64, 0xbf080000b0u64, 0x3c80000008u64, 0xbc80000088u64,
+            0x3c70000008u64, 0xbc70000088u64, 0x3bc0000003u64, 0xbbc0000083u64, 0x3b40000002u64, 0xbb40000082u64,
+            0x3b00000001u64, 0xbb00000081u64, 0x3a80000000u64, 0xba80000080u64, 0x3a00000000u64, 0xba00000080u64,
+            0x56a833687eu64, 0xd6a83368feu64, 0x381cffa700u64, 0xb81cffa780u64, 0x059378da00u64, 0x859378da80u64,
+            0x385cf27100u64, 0xb85cf27180u64, 0x7ac9491c7eu64, 0xfac9491cfeu64, 0x3804d1cb00u64, 0xb804d1cb80u64,
+            0x2e977cae00u64, 0xae977cae80u64, 0x384b9c3500u64, 0xb84b9c3580u64, 0x623000107eu64, 0xe2300010feu64,
+            0x3875542f00u64, 0xb875542f80u64, 0x4c85f3c27eu64, 0xcc85f3c2feu64, 0x384da03900u64, 0xb84da03980u64,
+            0x2fc7cc4400u64, 0xafc7cc4480u64, 0x381b6ad300u64, 0xb81b6ad380u64, 0x6a7e72167eu64, 0xea7e7216feu64,
+            0x3875827d00u64, 0xb875827d80u64, 0x749961b87eu64, 0xf49961b8feu64, 0x382039b700u64, 0xb82039b780u64,
+            0x47efcbaa7eu64, 0xc7efcbaafeu64, 0x385c070100u64, 0xb85c070180u64, 0x44feb46c7eu64, 0xc4feb46cfeu64,
+            0x384d24db00u64, 0xb84d24db80u64, 0x07ec147e00u64, 0x87ec147e80u64, 0x386431c500u64, 0xb86431c580u64,
+            0x2716f86000u64, 0xa716f86080u64, 0x386fd03f00u64, 0xb86fd03f80u64, 0x4bbca0927eu64, 0xcbbca092feu64,
+            0x383f46c900u64, 0xb83f46c980u64, 0x4e7aa1947eu64, 0xce7aa194feu64, 0x387e1fe300u64, 0xb87e1fe380u64,
+            0x4cb603e67eu64, 0xccb603e6feu64, 0x3830ca0d00u64, 0xb830ca0d80u64, 0x592f64087eu64, 0xd92f6408feu64,
+            0x387a37c700u64, 0xb87a37c780u64, 0x494c127a7eu64, 0xc94c127afeu64, 0x38127f9100u64, 0xb8127f9180u64,
+            0x01dc33bc00u64, 0x81dc33bc80u64, 0x38167beb00u64, 0xb8167beb80u64, 0x5965e04e7eu64, 0xd965e04efeu64,
+            0x38186b5500u64, 0xb8186b5580u64, 0x7b3d44b07eu64, 0xfb3d44b0feu64, 0x3819904f00u64, 0xb819904f80u64,
+            0x7df1c1627eu64, 0xfdf1c162feu64, 0x3854d15900u64, 0xb854d15980u64, 0x68d80ae47eu64, 0xe8d80ae4feu64,
+            0x380258f300u64, 0xb80258f380u64, 0x7fb949b67eu64, 0xffb949b6feu64, 0x387c359d00u64, 0xb87c359d80u64,
+            0x28ef3a5800u64, 0xa8ef3a5880u64, 0x386bf9d700u64, 0xb86bf9d780u64, 0x71754d4a7eu64, 0xf1754d4afeu64,
+            0x38695c2100u64, 0xb8695c2180u64, 0x63b6c70c7eu64, 0xe3b6c70cfeu64, 0x3831d6fb00u64, 0xb831d6fb80u64,
+            0x6921e01e7eu64, 0xe921e01efeu64, 0x386148e500u64, 0xb86148e580u64, 0x13c7e50000u64, 0x93c7e50080u64,
+            0x3853945f00u64, 0xb853945f80u64, 0x449256327eu64, 0xc4925632feu64, 0x38173fe900u64, 0xb8173fe980u64,
+            0x7bd508347eu64, 0xfbd50834feu64, 0x3819160300u64, 0xb819160380u64, 0x0d45438600u64, 0x8d45438680u64,
+            0x3870c52d00u64, 0xb870c52d80u64, 0x3d9de4a81au64, 0xbd9de4a89au64, 0x38767fe700u64, 0xb8767fe780u64,
+            0x4f787c1a7eu64, 0xcf787c1afeu64, 0x38099cb100u64, 0xb8099cb180u64, 0x06236e5c00u64, 0x86236e5c80u64,
+            0x3830360b00u64, 0xb830360b80u64, 0x787d13ee7eu64, 0xf87d13eefeu64, 0x3877ca7500u64, 0xb877ca7580u64,
+            0x031bd95000u64, 0x831bd95080u64, 0x383edc6f00u64, 0xb83edc6f80u64, 0x104b5f0200u64, 0x904b5f0280u64,
+            0x384f927900u64, 0xb84f927980u64, 0x15a6998400u64, 0x95a6998480u64, 0x3873571300u64, 0xb873571380u64,
+            0x6256f1567eu64, 0xe256f156feu64, 0x386778bd00u64, 0xb86778bd80u64, 0x764062f87eu64, 0xf64062f8feu64,
+            0x385ac9f700u64, 0xb85ac9f780u64, 0x69a29eea7eu64, 0xe9a29eeafeu64, 0x385c414100u64, 0xb85c414180u64,
+            0x3df729ac1fu64, 0xbdf729ac9fu64, 0x3862991b00u64, 0xb862991b80u64, 0x14147bbe00u64, 0x94147bbe80u64,
+            0x3854f00500u64, 0xb854f00580u64, 0x08de21a000u64, 0x88de21a080u64, 0x383c687f00u64, 0xb83c687f80u64,
+            0x3109dbd200u64, 0xb109dbd280u64, 0x3806c90900u64, 0xb806c90980u64, 0x25c1bed400u64, 0xa5c1bed480u64,
+            0x38021c2300u64, 0xb8021c2380u64, 0x1f2b532600u64, 0x9f2b532680u64, 0x3879504d00u64, 0xb879504d80u64,
+            0x071bb54800u64, 0x871bb54880u64, 0x3819d80700u64, 0xb819d80780u64, 0x0d80b5ba00u64, 0x8d80b5ba80u64,
+            0x380a49d100u64, 0xb80a49d180u64, 0x6946f8fc7eu64, 0xe946f8fcfeu64, 0x385a002b00u64, 0xb85a002b80u64,
+            0x63c5178e7eu64, 0xe3c5178efeu64, 0x3831b99500u64, 0xb831b99580u64, 0x61f3bdf07eu64, 0xe1f3bdf0feu64,
+            0x386d388f00u64, 0xb86d388f80u64, 0x25facca200u64, 0xa5facca280u64, 0x3805e39900u64, 0xb805e39980u64,
+            0x4cdb78247eu64, 0xccdb7824feu64, 0x3876653300u64, 0xb876653380u64, 0x673f68f67eu64, 0xe73f68f6feu64,
+            0x387f4bdd00u64, 0xb87f4bdd80u64, 0x49b4db987eu64, 0xc9b4db98feu64, 0x3874aa1700u64, 0xb874aa1780u64,
+            0x1fdfc08a00u64, 0x9fdfc08a80u64, 0x387cb66100u64, 0xb87cb66180u64, 0x3f67dc4c36u64, 0xbf67dc4cb6u64,
+            0x38676b3b00u64, 0xb8676b3b80u64, 0x7aabe75e7eu64, 0xfaabe75efeu64, 0x3807272500u64, 0xb807272580u64,
+        ]
+        for i in 0..552u64 {
+            let v = std.f32.from_bits((enc[i] >> 8u64).to_u32())
+            assert fp8_code(v).to_u64() == (enc[i] & 0xFFu64)
+        }
+
+        // no NaN code is ever produced, sign is symmetric, and the round trip is within half
+        // an E4M3 ulp of the input over a deterministic sweep
+        let n = 512u64
+        let vals = blood_inference.pattern(n, 91u64)
+        for i in 0..n {
+            let v = vals[i] * 400.0f32 / 30.0f32 // spread over +-400
+            let c = fp8_code(v)
+            assert c.to_u64() != 0x7Fu64 && c.to_u64() != 0xFFu64
+            // sign-symmetric under XOR of the sign bit (kv8_code proven so over every
+            // paired vector of the C harness; |128 would be wrong for negative v)
+            assert fp8_code(-v).to_u64() == (c.to_u64() ^ 128u64)
+            let d = fp8_val(c.to_u64())
+            let e = ((c.to_u64() >> 3u64) & 15u64).to_i64()
+            let ulp = if e == 0i64 { 1.0f32 / 512.0f32 } else { fp4_pow2(e - 10i64) }
+            assert (d - v).abs() <= ulp * 0.5f32 * 1.0000001f32 + 1e-30f32
+        }
+
+        // quantised_fp8 matches a per-group reference written out inline: group g is the
+        // 128 values [g*128, g*128+128), scale absmax/448, each value to its code and back
+        let both = blood_inference.pattern(2u64 * KV_ROWS, 17u64)
+        let q = quantised_fp8(both.view_of())
+        assert q.len() == both.len()
+        let g = 0u64
+        while g + 128u64 <= both.len() {
+            let hi: f32 = 0.0f32
+            for i in 0..128u64 {
+                if both[g + i].abs() > hi {
+                    hi = both[g + i].abs()
+                }
+            }
+            let s = hi / 448.0f32
+            for i in 0..128u64 {
+                let t = if hi > 0.0f32 { both[g + i] * 448.0f32 / hi } else { 0.0f32 }
+                let t = if t > 448.0f32 { 448.0f32 } else if t < -448.0f32 { -448.0f32 } else { t }
+                let want = fp8_val(fp8_code(t).to_u64()) * s
+                assert q[g + i] == want
+            }
+            g = g + 128u64
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 3 (GPU): flag off -> bit-identical to default
+// ------------------------------------------------------------------------------------------------
+
+test "s51 arm 3 (GPU): flag off is bit-identical; fp8 without paging changes nothing" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cap = 1024u64
+        // the default (flag's argument unset) and the explicit flag-off argument: same layout
+        let dflt = kv_new_ranged_split_fp4(1u64, cap, 64u64, 128u64, 16u64, 0u64, 4u64, false, true)?
+        let off = kv_new_ranged_split_fp4(1u64, cap, 64u64, 128u64, 16u64, 0u64, 4u64, false, true, false)?
+        for l in 0..N_LAYER {
+            let a = dflt.lanes[0u64].layers[l]
+            let b = off.lanes[0u64].layers[l]
+            assert a.present == b.present && a.paged == b.paged && a.fp8 == b.fp8
+            assert !a.fp8
+            assert kv_fmt(a) == kv_fmt(b)
+            assert a.cells.bytes == b.cells.bytes && a.scales.bytes == b.scales.bytes
+        }
+        assert kv_bytes(dflt) == kv_bytes(off)
+
+        // fp8_paged on but paging OFF: no layer turns fp8 (fp8 needs a paged layer), so the
+        // cache is main's unpaged one and attends bit-identically to it
+        let fp8nopage = kv_new_ranged_split_fp4(1u64, cap, 64u64, 128u64, 16u64, 0u64, 4u64, false, false, true)?
+        let plain = kv_new_ranged_split_fp4(1u64, cap, 64u64, 128u64, 16u64, 0u64, 4u64, false, false)?
+        assert !fp8nopage.paged && !plain.paged
+        for l in 0..N_LAYER {
+            assert !fp8nopage.lanes[0u64].layers[l].fp8
+            assert kv_fmt(fp8nopage.lanes[0u64].layers[l]) == kv_fmt(plain.lanes[0u64].layers[l])
+        }
+        assert kv_bytes(fp8nopage) == kv_bytes(plain)
+
+        let total = 700u64
+        let q = blood_inference.pattern(32u64 * 128u64, 7u64)
+        for pos in 0..total {
+            let k = blood_inference.pattern(KV_ROWS, 100u64 + pos)
+            let v = blood_inference.pattern(KV_ROWS, 500u64 + pos)
+            kv_write(mut dflt, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut off, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut fp8nopage, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut plain, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+        }
+        let spans: Vec<u64> = Vec.with_capacity(4u64)
+        spans.push(1u64)
+        spans.push(256u64)
+        spans.push(257u64)
+        spans.push(total)
+        for s in 0..spans.len() {
+            let npos = spans[s]
+            let a = kv_attend(dflt, 0u64, 3u64, q.view_of(), npos)?
+            let b = kv_attend(off, 0u64, 3u64, q.view_of(), npos)?
+            assert s51_same(a.view_of(), b.view_of())
+            let c = kv_attend(fp8nopage, 0u64, 3u64, q.view_of(), npos)?
+            let d = kv_attend(plain, 0u64, 3u64, q.view_of(), npos)?
+            assert s51_same(c.view_of(), d.view_of())
+        }
+        std.sys.Stdio.write_out("  S51_ARM3 flag-off and fp8-without-paging: bit-identical to default over ${spans.len()} spans\n") catch { _ => () }
+        kv_free(dflt)
+        kv_free(off)
+        kv_free(fp8nopage)
+        kv_free(plain)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 4 (GPU): fp8 on -- shape, cell-level codec check, KV-level delta vs the flag-off cache
+// ------------------------------------------------------------------------------------------------
+
+test "s51 arm 4 (GPU): paged fp8 layer is fmt 3, cells match the host codec, attend delta prints" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cap = 1024u64
+        let fp8c = kv_new_ranged_split_fp4(1u64, cap, 64u64, 128u64, 16u64, 0u64, 4u64, false, true, true)?
+        let dflt = kv_new_ranged_split_fp4(1u64, cap, 64u64, 128u64, 16u64, 0u64, 4u64, false, true)?
+        let l3 = fp8c.lanes[0u64].layers[3u64]
+        let d3 = dflt.lanes[0u64].layers[3u64]
+        assert l3.paged && l3.fp8 && kv_fmt(l3) == 3u64
+        assert !d3.fp8 && kv_fmt(d3) == 1u64
+        // int8-sized buffers: 512 + 16 a position of physical capacity
+        assert l3.cells.bytes == l3.cap * 512u64
+        assert l3.scales.bytes == l3.cap * 16u64
+        // the windowed ring is never fp8
+        assert !fp8c.lanes[0u64].layers[0u64].fp8 && kv_fmt(fp8c.lanes[0u64].layers[0u64]) == 0u64
+
+        // write probe positions across block boundaries (0, 255, 256, 257, 511, 512, 700)
+        let total = 700u64
+        let both: Vec<Vec<f32>> = Vec.with_capacity(total)
+        for pos in 0..total {
+            let k = blood_inference.pattern(KV_ROWS, 100u64 + pos)
+            let v = blood_inference.pattern(KV_ROWS, 500u64 + pos)
+            let b: Vec<f32> = Vec.with_capacity(2u64 * KV_ROWS)
+            for i in 0..KV_ROWS { b.push(k[i]) }
+            for i in 0..KV_ROWS { b.push(v[i]) }
+            both.push(b)
+            kv_write(mut fp8c, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut dflt, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+        }
+        assert fp8c.lanes[0u64].pages[3u64].blocks == total / KV_PAGE + 1u64
+        cuda.Gpu.sync()?
+
+        // download the written cells and scales of layer 3 and check them against the host codec
+        let l3 = fp8c.lanes[0u64].layers[3u64]
+        let gotc: Vec<f32> = blood_inference.zeros(l3.cap * 512u64 / 4u64)
+        let gots: Vec<f32> = blood_inference.zeros(l3.cap * 16u64 / 4u64)
+        cuda.Gpu.download(l3.cells, mut gotc.view_of_mut())?
+        cuda.Gpu.download(l3.scales, mut gots.view_of_mut())?
+        for pos in 0..total {
+            for g in 0..4u64 {
+                // the group's scale is its absmax/448, bit for bit
+                let hi: f32 = 0.0f32
+                for i in 0..128u64 {
+                    if both[pos][g * 128u64 + i].abs() > hi {
+                        hi = both[pos][g * 128u64 + i].abs()
+                    }
+                }
+                let s = hi / 448.0f32
+                let got_s = gots[pos * 4u64 + g]
+                assert got_s.to_bits() == s.to_bits()
+                // every cell decodes within half an E4M3 ulp of its value
+                for i in 0..128u64 {
+                    let idx = pos * 512u64 + g * 128u64 + i
+                    let w = gotc[idx / 4u64].to_bits()
+                    let sh = ((idx % 4u64) * 8u64).to_u32()
+                    let c = ((w >> sh) & 255u32).to_u64()
+                    assert c != 0x7Fu64 && c != 0xFFu64
+                    let d = fp8_val(c) * s
+                    let e = ((c >> 3u64) & 15u64).to_i64()
+                    let ulp = if e == 0i64 { 1.0f32 / 512.0f32 } else { fp4_pow2(e - 10i64) }
+                    let err = (d - both[pos][g * 128u64 + i]).abs()
+                    assert err <= s * ulp * 0.5f32 * 1.0000001f32 + 1e-30f32
+                }
+            }
+        }
+        std.sys.Stdio.write_out("  S51_ARM4 cells: ${total} positions x 4 groups match the host codec (scale absmax/448 bit-exact, half-ulp cells)\n") catch { _ => () }
+
+        // the KV-level delta arm: attend on the fp8 cache vs the flag-off paged cache
+        let q = blood_inference.pattern(32u64 * 128u64, 7u64)
+        let spans: Vec<u64> = Vec.with_capacity(4u64)
+        spans.push(1u64)
+        spans.push(256u64)
+        spans.push(257u64)
+        spans.push(total)
+        let worst = 0.0f32
+        for s in 0..spans.len() {
+            let npos = spans[s]
+            let a = kv_attend(fp8c, 0u64, 3u64, q.view_of(), npos)?
+            let b = kv_attend(dflt, 0u64, 3u64, q.view_of(), npos)?
+            let w = s51_worst(a.view_of(), b.view_of())
+            if w > worst {
+                worst = w
+            }
+        }
+        std.sys.Stdio.write_out("  S51_DELTA kv_attend fp8 vs flag-off over ${spans.len()} spans: worst |delta| = ${worst}\n") catch { _ => () }
+        assert worst < 2.0f32 // a garbage guard, not a precision claim; the engine arm measures dlogits
+        kv_free(fp8c)
+        kv_free(dflt)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 5 (GPU): the batched paged paths on the fp8 cache -- dev4 (per-lane when paged), dev8 (m
+// kernel), dev64 (h32 kernel) -- with block accounting and printed worst |delta| vs flag-off
+// ------------------------------------------------------------------------------------------------
+
+test "s51 arm 5 (GPU): batched paged put/attend paths on fp8, accounting + delta" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let cap = 1024u64
+        let (f0a, f0b) = kv_new_lanes_fp4(4u64, cap, false, true, true)?
+        let (d0a, d0b) = kv_new_lanes_fp4(4u64, cap, false, true)?
+        assert f0a.lanes[0u64].layers[3u64].fp8 && kv_fmt(f0a.lanes[0u64].layers[3u64]) == 3u64
+
+        let total = 700u64
+        let both: Vec<cuda.Buffer> = Vec.with_capacity(4u64)
+        let q4: Vec<cuda.Buffer> = Vec.with_capacity(4u64)
+        let of: Vec<cuda.Buffer> = Vec.with_capacity(4u64)
+        let od: Vec<cuda.Buffer> = Vec.with_capacity(4u64)
+        for i in 0..4u64 {
+            let b = cuda.Gpu.alloc(2u64 * KV_ROWS * 4u64)?
+            cuda.Gpu.upload(b, blood_inference.pattern(2u64 * KV_ROWS, 31u64 + i).view_of())?
+            both.push(b)
+            let qb = cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?
+            cuda.Gpu.upload(qb, blood_inference.pattern(32u64 * 128u64, 71u64 + i).view_of())?
+            q4.push(qb)
+            of.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+            od.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+        }
+        // the four-lane batch: paged routes per-lane; fp8 takes the fmt-3 arms
+        for pos in 0..total {
+            kv_put_dev4(mut f0a, 3u64, pos, pos, pos, pos, both[0u64], both[1u64], both[2u64], both[3u64])?
+            kv_put_dev4(mut d0a, 3u64, pos, pos, pos, pos, both[0u64], both[1u64], both[2u64], both[3u64])?
+        }
+        assert f0a.lanes[2u64].pages[3u64].blocks == total / KV_PAGE + 1u64
+        let npos = total
+        kv_attend_dev4(f0a, 3u64, q4[0u64], q4[1u64], q4[2u64], q4[3u64], of[0u64], of[1u64], of[2u64], of[3u64], npos, npos, npos, npos)?
+        kv_attend_dev4(d0a, 3u64, q4[0u64], q4[1u64], q4[2u64], q4[3u64], od[0u64], od[1u64], od[2u64], od[3u64], npos, npos, npos, npos)?
+        cuda.Gpu.sync()?
+        let w4 = 0.0f32
+        for i in 0..4u64 {
+            let n = 32u64 * 128u64
+            let hf = blood_inference.zeros(n)
+            let hd = blood_inference.zeros(n)
+            cuda.Gpu.download(of[i], mut hf.view_of_mut())?
+            cuda.Gpu.download(od[i], mut hd.view_of_mut())?
+            let w = s51_worst(hf.view_of(), hd.view_of())
+            if w > w4 {
+                w4 = w
+            }
+        }
+        std.sys.Stdio.write_out("  S51_ARM5 dev4 (per-lane when paged): worst |delta| fp8 vs flag-off = ${w4} over 4 lanes, blocks ${f0a.lanes[2u64].pages[3u64].blocks}\n") catch { _ => () }
+
+        // the 8-position batch (m kernel, depth forced to 0 for fp8) and the 64-row chunk
+        // (h32 kernel), on lane 0 layer 3 of both caches
+        let pos0 = 64u64
+        let rows8 = 8u64
+        let rows64 = 64u64
+        let b8: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for j in 0..8u64 {
+            let dj = cuda.Gpu.alloc(2u64 * KV_ROWS * 4u64)?
+            cuda.Gpu.upload(dj, blood_inference.pattern(2u64 * KV_ROWS, 200u64 + j).view_of())?
+            b8.push(dj)
+        }
+        let q8: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let o8f: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let o8d: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for j in 0..8u64 {
+            q8.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+            cuda.Gpu.upload(q8[j], blood_inference.pattern(32u64 * 128u64, 300u64 + j).view_of())?
+            o8f.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+            o8d.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+        }
+        kv_put_dev8(mut f0a, 0u64, 3u64, pos0,
+            b8[0u64], b8[1u64], b8[2u64], b8[3u64], b8[4u64], b8[5u64], b8[6u64], b8[7u64])?
+        kv_put_dev8(mut d0a, 0u64, 3u64, pos0,
+            b8[0u64], b8[1u64], b8[2u64], b8[3u64], b8[4u64], b8[5u64], b8[6u64], b8[7u64])?
+        kv_attend_dev8(f0a, 0u64, 3u64, q8[0u64], q8[1u64], q8[2u64], q8[3u64], q8[4u64], q8[5u64], q8[6u64], q8[7u64],
+            o8f[0u64], o8f[1u64], o8f[2u64], o8f[3u64], o8f[4u64], o8f[5u64], o8f[6u64], o8f[7u64], pos0 + 8u64)?
+        kv_attend_dev8(d0a, 0u64, 3u64, q8[0u64], q8[1u64], q8[2u64], q8[3u64], q8[4u64], q8[5u64], q8[6u64], q8[7u64],
+            o8d[0u64], o8d[1u64], o8d[2u64], o8d[3u64], o8d[4u64], o8d[5u64], o8d[6u64], o8d[7u64], pos0 + 8u64)?
+        // the 64-row chunk put/attend (h32), crossing the block-256 edge from pos0 = 192
+        let pos64 = 192u64
+        let kvbuf = cuda.Gpu.alloc(rows64 * 2u64 * KV_ROWS * 4u64)?
+        cuda.Gpu.upload(kvbuf, blood_inference.pattern(rows64 * 2u64 * KV_ROWS, 9u64).view_of())?
+        let q64 = cuda.Gpu.alloc(rows64 * 32u64 * 128u64 * 4u64)?
+        cuda.Gpu.upload(q64, blood_inference.pattern(rows64 * 32u64 * 128u64, 11u64).view_of())?
+        let a64f = cuda.Gpu.alloc(rows64 * 32u64 * 128u64 * 4u64)?
+        let a64d = cuda.Gpu.alloc(rows64 * 32u64 * 128u64 * 4u64)?
+        kv_put_dev64(mut f0a, 0u64, 3u64, pos64, rows64, kvbuf)?
+        kv_put_dev64(mut d0a, 0u64, 3u64, pos64, rows64, kvbuf)?
+        kv_attend_dev64(mut f0a, 0u64, 3u64, q64, a64f, pos64, false, rows64)?
+        kv_attend_dev64(mut d0a, 0u64, 3u64, q64, a64d, pos64, false, rows64)?
+        cuda.Gpu.sync()?
+        let w8 = 0.0f32
+        for j in 0..8u64 {
+            let hf = blood_inference.zeros(32u64 * 128u64)
+            let hd = blood_inference.zeros(32u64 * 128u64)
+            cuda.Gpu.download(o8f[j], mut hf.view_of_mut())?
+            cuda.Gpu.download(o8d[j], mut hd.view_of_mut())?
+            let w = s51_worst(hf.view_of(), hd.view_of())
+            if w > w8 {
+                w8 = w
+            }
+        }
+        let n64 = rows64 * 32u64 * 128u64
+        let h64f = blood_inference.zeros(n64)
+        let h64d = blood_inference.zeros(n64)
+        cuda.Gpu.download(a64f, mut h64f.view_of_mut())?
+        cuda.Gpu.download(a64d, mut h64d.view_of_mut())?
+        let w64 = s51_worst(h64f.view_of(), h64d.view_of())
+        // the chunk crossed position 256 (pos64 + rows64 = 256 exactly) and billed the blocks
+        let need = (pos64 + rows64 - 1u64) / KV_PAGE + 1u64
+        assert f0a.lanes[0u64].pages[3u64].blocks >= need
+        std.sys.Stdio.write_out("  S51_ARM5 dev8 worst |delta| = ${w8}, dev64(h32) worst |delta| = ${w64}, blocks ${f0a.lanes[0u64].pages[3u64].blocks} (need ${need})\n") catch { _ => () }
+        assert w8 < 2.0f32 && w64 < 2.0f32
+
+        for i in 0..4u64 {
+            let _ = cuda.Gpu.release(both[i]) catch { _ => () }
+            let _ = cuda.Gpu.release(q4[i]) catch { _ => () }
+            let _ = cuda.Gpu.release(of[i]) catch { _ => () }
+            let _ = cuda.Gpu.release(od[i]) catch { _ => () }
+        }
+        for j in 0..8u64 {
+            let _ = cuda.Gpu.release(b8[j]) catch { _ => () }
+            let _ = cuda.Gpu.release(q8[j]) catch { _ => () }
+            let _ = cuda.Gpu.release(o8f[j]) catch { _ => () }
+            let _ = cuda.Gpu.release(o8d[j]) catch { _ => () }
+        }
+        let _ = cuda.Gpu.release(kvbuf) catch { _ => () }
+        let _ = cuda.Gpu.release(q64) catch { _ => () }
+        let _ = cuda.Gpu.release(a64f) catch { _ => () }
+        let _ = cuda.Gpu.release(a64d) catch { _ => () }
+        kv_free(f0a)
+        kv_free(f0b)
+        kv_free(d0a)
+        kv_free(d0b)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 6 (BLOOD_PACK): the engine delta arm -- the looped forward on a paged fp8 cache vs the
+// paged flag-off cache over a fixed 300-token prompt: worst |dlogits| printed, argmax asserted
+// ------------------------------------------------------------------------------------------------
+
+test "s51 arm 6 (BLOOD_PACK): looped forward on paged fp8 cache vs flag-off -- worst |dlogits|" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let toks: Vec<u32> = Vec.with_capacity(300u64)
+        for i in 0..300u64 {
+            toks.push((954u64 + (i * 7919u64) % 201000u64).to_u32())
+        }
+        let tokens = toks.view_of()
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let opened: Option<pack.Pack> = try {
+            Option.Some(pack.open(path)?)
+        } catch {
+            std.sys.IoError => Option.None,
+            _ => ?,
+        }
+        let .Some(p) = opened else {
+            std.sys.Stdio.write_out("  SKIP: no pack at ${path}\n")?
+            return
+        }
+        let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, gguf) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        // cap 700 (3 blocks a paged global layer can bill); the 300-token forward writes
+        // positions 0..299, billing blocks 0..1 on the paged caches
+        let cap = 700u64
+        let trace: Vec<f32> = Vec.with_capacity(0u64)
+        let spent: Vec<f32> = Vec.with_capacity(0u64)
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let fkv0 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, 0u64, N_LAYER, false, true, true) catch { failure => { p.close()?; fail failure } }
+        let fkv1 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, CORE_START, CORE_END, false, true, true) catch { failure => { p.close()?; fail failure } }
+        let dkv0 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, 0u64, N_LAYER, false, true, false) catch { failure => { p.close()?; fail failure } }
+        let dkv1 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, CORE_START, CORE_END, false, true, false) catch { failure => { p.close()?; fail failure } }
+        assert fkv0.paged && fkv0.lanes[0u64].layers[3u64].fp8 && kv_fmt(fkv0.lanes[0u64].layers[3u64]) == 3u64
+        assert !dkv0.lanes[0u64].layers[3u64].fp8
+        let f_logits = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, mut fkv0, mut fkv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        let d_logits = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, mut dkv0, mut dkv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        assert f_logits.len() == d_logits.len()
+        let worst = s51_worst(f_logits.view_of(), d_logits.view_of())
+        let am_f = s51_argmax(f_logits.view_of())
+        let am_d = s51_argmax(d_logits.view_of())
+        let billed = (300u64 + KV_PAGE - 1u64) / KV_PAGE
+        for l in 0..N_LAYER {
+            let lay = fkv0.lanes[0u64].layers[l]
+            if lay.paged {
+                assert fkv0.lanes[0u64].pages[l].blocks == billed
+            }
+        }
+        std.sys.Stdio.write_out("  S51_ENGINE paged fp8 vs flag-off over ${f_logits.len()} logits (300 tokens, ${billed} blocks/layer): worst |dlogits| = ${worst}, argmax fp8=${am_f} flag-off=${am_d}\n") catch { _ => () }
+        assert am_f == am_d
+        assert worst < 1.0f32 // garbage guard; the number itself is the measurement
+        kv_free(fkv0)
+        kv_free(fkv1)
+        kv_free(dkv0)
+        kv_free(dkv1)
+        p.close()?
+    }
+}
