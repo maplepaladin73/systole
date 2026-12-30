@@ -41,6 +41,10 @@ pub struct PhaseTime {
     pub chunks: u64,
     /// Chunks on which the LM head ran (all of them, or only the last under BLOOD_HEAD_LAST).
     pub heads: u64,
+    /// Speculative verifies this lane was served, and the tokens they accepted (8.37; printed at
+    /// retirement by s34's `spec_line`). Zero unless the lane's request opted in.
+    pub spec_runs: u64,
+    pub spec_toks: u64,
     /// Weight GEMM launches: the projections a layer reads, the head product, a4 quantize rides along.
     pub gemm_ns: u64,
     pub gemm_n: u64,
@@ -110,7 +114,7 @@ pub struct PhaseTime {
 /// A timing that is off: every region through it is two bool checks.
 pub fn phase_time_off() -> PhaseTime {
     PhaseTime {
-        on: false, chunks: 0u64, heads: 0u64,
+        on: false, chunks: 0u64, heads: 0u64, spec_runs: 0u64, spec_toks: 0u64,
         gemm_ns: 0u64, gemm_n: 0u64, attn_ns: 0u64, attn_n: 0u64,
         kv_ns: 0u64, kv_n: 0u64, elem_ns: 0u64, elem_n: 0u64,
         head_ns: 0u64, head_n: 0u64, step_ns: 0u64, step_n: 0u64,
@@ -311,6 +315,114 @@ pub fn step_skipped(skip_on: bool, idle_after: bool, chunked: bool, tail_pending
 /// step's own head).
 pub fn head_runs(head_last: bool, final_chunk: bool) -> bool {
     !head_last || final_chunk
+}
+
+/// The stock draft cap for speculative decoding (8.37): eight, the verify chunk's width, so the
+/// drafter never proposes more tokens than the chunk can verify in one pass.
+pub const SPEC_K_DEFAULT: u64 = 8u64
+
+/// The BLOOD_SPEC_K value parsed: unset, empty or not a number is the stock 8. Pure, so the CPU gate
+/// asserts the parsing without an environment.
+pub fn spec_k_parse(v: Option<str>) -> u64 {
+    match v {
+        .Some(text) => env_u64_dec(text) ?? SPEC_K_DEFAULT,
+        .None => SPEC_K_DEFAULT,
+    }
+}
+
+/// BLOOD_SPEC_K: the schedule-wide draft cap the server passes to `batch_step_duty` as its `spec_k`
+/// (read once at startup, like the other serving settings; a request's own `"spec_k"` overrides it for
+/// its lane). The effective cap is always clamped to the verify width, `spec_k_eff` below.
+pub fn spec_k_env() -> u64 needs { std.sys.Env } {
+    spec_k_parse(std.sys.Env.var("BLOOD_SPEC_K"))
+}
+
+/// The verify width a BLOOD_SPEC_W value means: unset, empty or not a number is the stock
+/// eight-position chunk; a number is clamped to [PREFILL_K, CHUNK64] -- below eight there is no
+/// narrower verify path, and above 64 the per-verify activation set would need the wide-chunk alloc
+/// for no gain, since the draft cap clamps to the width anyway. Pure, so the CPU gate asserts the clamp.
+pub fn spec_w_parse(v: Option<str>) -> u64 {
+    let w = match v {
+        .Some(text) => env_u64_dec(text) ?? PREFILL_K,
+        .None => PREFILL_K,
+    }
+    if w < PREFILL_K { PREFILL_K } else if w > CHUNK64 { CHUNK64 } else { w }
+}
+
+/// BLOOD_SPEC_W: how many positions a speculative verify chunk carries, so one weight pass verifies
+/// that many drafted tokens. Default PREFILL_K (8): the shipped 8.37 eight-position verify.
+pub fn spec_w_env() -> u64 needs { std.sys.Env } {
+    spec_w_parse(std.sys.Env.var("BLOOD_SPEC_W"))
+}
+
+/// The effective draft cap: `k` clamped to [1, w], so a draft never proposes more tokens than the
+/// verify chunk has rows for (`spec_accept` reads one logits row per drafted token, and a draft past
+/// the rows would read none). Pure.
+pub fn spec_k_eff(k: u64, w: u64) -> u64 {
+    let kk = if k == 0u64 { 1u64 } else { k }
+    if kk > w { w } else { kk }
+}
+
+/// The tokens a verify chunk of width `w` feeds, given the `draft` (never empty: its first token is
+/// the greedy/seeded one the lane's stored logits chose). Default (`feed` off, the shipped 8.37
+/// first cut): every position is that greedy first token -- the pad. `feed` on (BLOOD_SPEC_FEED):
+/// the draft itself where it reaches, the greedy first token only as the pad beyond it, which is the
+/// one-pass verify that actually feeds the proposal, so acceptance past the first token is the rows'
+/// own agreement with the draft rather than a coincidence of the repeated pad. The pads sit beyond
+/// the accepted span and share the chunk's one batched activation quantisation, so they are a real
+/// token the model chose and match the drafter-disabled reference's pads. Pure, so the CPU gate
+/// asserts the build.
+pub fn spec_tokens(draft: [u32], w: u64, feed: bool) -> Vec<u32> {
+    let pad = if draft.len() > 0u64 { draft[0u64] } else { 0u32 }
+    let tokens: Vec<u32> = Vec.with_capacity(w)
+    for j in 0..w {
+        if feed && j < draft.len() {
+            tokens.push(draft[j])
+        } else {
+            tokens.push(pad)
+        }
+    }
+    tokens
+}
+
+/// BLOOD_SPEC_FEED=on: feed the draft itself in the verify chunk (see `spec_tokens`). Default off:
+/// the stock greedy-token pads. Either way the output stays lossless -- acceptance keeps only the
+/// prefix the verify rows agree with, and row `take - 1` becomes the lane's stored logits exactly
+/// as before.
+pub fn spec_feed_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_SPEC_FEED"))
+}
+
+/// BLOOD_SPEC_ALWAYS=on: a speculative verify may take the chunk slot every step while a lane is
+/// decoding, instead of once per duty cycle like every other chunk. Default off: verifies are
+/// duty-gated exactly as shipped.
+pub fn spec_always_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_SPEC_ALWAYS"))
+}
+
+/// The chunk gate as a pure function, so the CPU gate can assert the whole truth table.
+/// `idle` is "no lane was decoding when the iteration began", `due_ok` is `now - last_chunk >= duty`,
+/// and `is_verify` says the pick is a speculative verify rather than a prompt chunk. With
+/// `spec_always` off this is exactly the shipped rule; with it on, only a verify bypasses the duty
+/// cycle -- a prompt chunk never does, because a waiting prompt is time to first token, while a
+/// verify is the decoding lane's own next tokens and delaying it delays exactly the token the step
+/// would have produced.
+pub fn chunk_gate(idle: bool, is_verify: bool, spec_always: bool, due_ok: bool) -> bool {
+    if idle {
+        true
+    } else if is_verify && spec_always {
+        true
+    } else {
+        due_ok
+    }
+}
+
+/// One retirement line for a speculating lane: its verify count, the tokens they accepted, and the
+/// mean acceptance a verify. Pure so the CPU gate can assert the format.
+pub fn spec_line(lane: u64, runs: u64, toks: u64) -> str {
+    let per = if runs > 0u64 { toks.to_f32() / runs.to_f32() } else { 0.0f32 }
+    "  lane ${lane} spec: verifies=${runs} accepted=${toks} acceptance=${per} a verify
+"
 }
 
 /// Opens a timed region: syncs the stream (counted in `sync_ns`) so the region's nanoseconds are
