@@ -429,6 +429,10 @@ pub fn layer_res64(
     // handles everything else (the kernel masks each query to its own window).
     let kvl = kv_layer_at(kv, lane, l)?
     let wrapped = kvl.windowed && pos0 + rows > kvl.cap
+    // vibe/spec-i16: an i16 layer takes the same batched arm as int8 -- `kv_snap_dev64`,
+    // `kv_put_dev64` and `kv_attend_dev64` route the fmt-2 batched kernels internally (the H32
+    // kernel itself stays int8/fp4-only), so the per-position arm below is only for a non-windowed
+    // layer whose batch would reach past its cache.
     let h32_ok = kvl.windowed || pos0 + rows <= kvl.cap
     if h32_ok {
         mark = phase_begin(mut t)?
