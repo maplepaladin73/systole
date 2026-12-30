@@ -612,6 +612,11 @@ pub extern service Sys {
     /// kernel selection the env var sets at the first launch -- 1 selects the split-f16 Q/P
     /// kernel kv_attn_partial_h32_f32, 0 the shipped kv_attn_partial_h32.
     priv fn bi_kv_set_h32_f32(v: i64) -> i32 = "bi_kv_set_h32_f32";
+    /// vibe/h32-hybrid BLOOD_ATTN_H32_F32_WIN (default off): runtime override of the
+    /// windowed-only f32 kernel selection the env var sets at the first launch -- 1 makes
+    /// windowed bi_kv_attn_batch_h32 launches use kv_attn_partial_h32_f32, 0 leaves the
+    /// shipped kv_attn_partial_h32 everywhere (global layers keep it under either value).
+    priv fn bi_kv_set_h32_f32_win(v: i64) -> i32 = "bi_kv_set_h32_f32_win";
 
     /// Attention over one layer of four lanes in two launches: per lane its own cells, scales, query,
     /// partial buffer, span and group count, with `cap` and `windowed` shared because the four lanes

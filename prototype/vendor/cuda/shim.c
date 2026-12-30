@@ -4491,6 +4491,13 @@ static void * g_kernel_kv_partial_h32_f32 = 0;
    in bi_kv_attn_batch_h32.  bi_kv_set_h32_f32 overrides it at runtime so a gate can run both
    arms in one process. */
 static int g_attn_h32_f32 = -1;
+/* BLOOD_ATTN_H32_F32_WIN (default off): -1 until the first launch reads the env, then 0/1 --
+   1 selects kv_attn_partial_h32_f32 in bi_kv_attn_batch_h32 ONLY for windowed layers (the
+   launch's `windowed` argument, which the caller sets from the layer's is_window); global
+   layers keep the shipped kv_attn_partial_h32.  BLOOD_ATTN_H32_F32 (all layers) wins when
+   both are set.  bi_kv_set_h32_f32_win overrides it at runtime so a gate can run both arms
+   in one process. */
+static int g_attn_h32_f32_win = -1;
 static void * g_kernel_kv_partial_mp2 = 0;
 static void * g_kernel_kv_partial_mp4 = 0;
 static void * g_kernel_kv_partial_mp8 = 0;
@@ -13101,6 +13108,23 @@ int32_t bi_kv_attn_batch_h32(int64_t cells, int64_t scales, int64_t q, int64_t o
     if (g_attn_h32_f32 > 0) {
         h32_fn = g_kernel_kv_partial_h32_f32;
     }
+    /* BLOOD_ATTN_H32_F32_WIN (default off): the per-layer hybrid (workplan 2.2) -- the f32
+       kernel only on windowed layers.  Each layer's prefill attention is its own
+       bi_kv_attn_batch_h32 call and `windowed` is that layer's is_window flag (the caller
+       passes l.windowed from kv_layer_at), so the host picks the kernel per layer right
+       here: a windowed launch gets kv_attn_partial_h32_f32, a global launch keeps the
+       shipped kernel.  BLOOD_ATTN_H32_F32 (all layers) takes precedence when both are set,
+       and with both flags off h32_fn is exactly the selection above -- the launch and its
+       output are byte-identical to main.  bi_kv_set_h32_f32_win overrides the env-derived
+       value at runtime (gate use). */
+    if (g_attn_h32_f32_win < 0) {
+        const char * e = getenv("BLOOD_ATTN_H32_F32_WIN");
+        g_attn_h32_f32_win = (e != 0 && (strcmp(e, "on") == 0 || strcmp(e, "1") == 0 ||
+                                        strcmp(e, "true") == 0 || strcmp(e, "yes") == 0)) ? 1 : 0;
+    }
+    if (g_attn_h32_f32 <= 0 && g_attn_h32_f32_win > 0 && windowed != 0) {
+        h32_fn = g_kernel_kv_partial_h32_f32;
+    }
     static int smem_ready_h32 = 0;
     if (smem_ready_h32 == 0) {
         static const char * const attr_drv_names[] = {"libcuda.so.1", "libcuda.so", 0};
@@ -13141,6 +13165,16 @@ int32_t bi_kv_attn_batch_h32(int64_t cells, int64_t scales, int64_t q, int64_t o
 // kv_attn_partial_h32 (or the R16 kernel when BLOOD_ATTN_R16 is on).
 int32_t bi_kv_set_h32_f32(int64_t v) {
     g_attn_h32_f32 = (v != 0) ? 1 : 0;
+    return 0;
+}
+
+// BLOOD_ATTN_H32_F32_WIN (default off): runtime override of the per-layer (windowed-only)
+// f32 kernel selection the env var sets at the first launch, so a gate can run the
+// flag-off and flag-on arms in one process.  v != 0 makes windowed bi_kv_attn_batch_h32
+// launches use kv_attn_partial_h32_f32; global launches keep the shipped kernel either way
+// (and BLOOD_ATTN_H32_F32 still selects the f32 kernel on every layer when set).
+int32_t bi_kv_set_h32_f32_win(int64_t v) {
+    g_attn_h32_f32_win = (v != 0) ? 1 : 0;
     return 0;
 }
 
