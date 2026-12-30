@@ -58,6 +58,22 @@ test "s34 the verify width and the draft cap clamp to each other" {
     assert spec_k_parse(Option.None) == SPEC_K_DEFAULT
     assert spec_k_parse(Option.Some("16")) == 16u64
     assert spec_k_parse(Option.Some("x")) == SPEC_K_DEFAULT
+    // s35: the verify width also clamps to the lane's KV headroom -- a verify writes
+    // pos..pos+w-1 in one batched put, so it needs cap - pos positions of room (a W=16 verify
+    // near the context end needs sixteen where the stock eight needed eight). The floor is the
+    // stock eight: no narrower verify path exists. With the default width the clamp is the
+    // stock 8 whatever the headroom, so the default path is unchanged.
+    assert spec_w_clamp(16u64, 1000u64, 0u64) == 16u64
+    assert spec_w_clamp(16u64, 1000u64, 990u64) == 10u64
+    assert spec_w_clamp(16u64, 1000u64, 999u64) == 8u64   // room < 8: the stock width, and the stock refusal
+    assert spec_w_clamp(16u64, 1000u64, 1000u64) == 8u64  // no room at all: same
+    assert spec_w_clamp(PREFILL_K, 1000u64, 0u64) == PREFILL_K
+    assert spec_w_clamp(PREFILL_K, 1000u64, 999u64) == PREFILL_K
+    assert spec_w_clamp(PREFILL_K, 12u64, 10u64) == PREFILL_K
+    // unbounded (ring-only lane): the width passes through
+    assert spec_w_clamp(16u64, 1u64 << 63u64, 5u64) == 16u64
+    // the draft cap clamps to the clamped width, so draft, tokens and rows agree in length
+    assert spec_k_eff(16u64, spec_w_clamp(16u64, 1000u64, 990u64)) == 10u64
 }
 
 test "s34 the verify chunk's tokens: stock pads by default, the draft where it reaches under BLOOD_SPEC_FEED" {
@@ -168,6 +184,13 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
         let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
         let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
 
+        // s35: the caches are allocated with headroom past the lane's furthest position (64 prompt
+        // + 24 wanted) PLUS one verify width: a verify writes pos..pos+W-1 in one batched put, so
+        // at W=16 the lane needs cap >= 88 + 16, and with the stock cap of 64 the first KV write
+        // past position 64 on a non-windowed layer was refused (KvError) in BOTH flag arms before
+        // any W-dependent code ran. 64 + want + CHUNK64 covers the widest verify at the last
+        // eligible position (room >= 2, so pos0 <= 64 + want - 2, and pos0 + W <= 64 + want + 62).
+        //
         // The flags as the GPU window's command line set them; the schedule reads the same env each
         // iteration, so the arms below run exactly under them.
         let wk = spec_k_env()
@@ -187,8 +210,8 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
         let want = 24u64
 
         // The eager arm: spec off, the non-spec reference.
-        let kv0a = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1a = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv0a = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1a = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let eager: Vec<Slot> = Vec.with_capacity(4u64)
         eager.push(slot_open(pr, want, 0.0f32, 1u64))
         eager.push(slot_empty())
@@ -208,8 +231,8 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
         let ms_a = (std.sys.Clock.now() - t_a).to_f32() / 1.0e6f32
 
         // The drafter-disabled arm: verify chunks that propose the greedy token alone (spec_k = 1).
-        let kv0c = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1c = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv0c = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1c = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let plain: Vec<Slot> = Vec.with_capacity(4u64)
         plain.push(slot_open(pr, want, 0.0f32, 1u64))
         plain.push(slot_empty())
@@ -230,8 +253,8 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
         let ms_c = (std.sys.Clock.now() - t_c).to_f32() / 1.0e6f32
 
         // The speculative arm: the drafter on at the widest cap (16, clamped to the verify width).
-        let kv0b = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1b = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv0b = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1b = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let spec: Vec<Slot> = Vec.with_capacity(4u64)
         spec.push(slot_open(pr, want, 0.0f32, 1u64))
         spec.push(slot_empty())
@@ -272,8 +295,8 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
         // A duty-4 pair, so the log shows what BLOOD_SPEC_ALWAYS changes in verify count at a gated
         // duty: with the flag on, verifies run every step; off, every fourth. Either way the
         // output is token-identical to the drafter-off arm at the same duty.
-        let kv0d = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1d = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv0d = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1d = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let plain4: Vec<Slot> = Vec.with_capacity(4u64)
         plain4.push(slot_open(pr, want, 0.0f32, 1u64))
         plain4.push(slot_empty())
@@ -290,8 +313,8 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
             pace_d = stepped.pace
             iters_d = iters_d + 1u64
         }
-        let kv0e = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1e = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv0e = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1e = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let spec4: Vec<Slot> = Vec.with_capacity(4u64)
         spec4.push(slot_open(pr, want, 0.0f32, 1u64))
         spec4.push(slot_empty())

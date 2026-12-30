@@ -363,6 +363,21 @@ pub fn spec_k_eff(k: u64, w: u64) -> u64 {
     if kk > w { w } else { kk }
 }
 
+/// The verify width clamped to the lane's own KV headroom: a verify writes `pos .. pos+w-1` in ONE
+/// batched put (`kv_put_dev8`/`kv_put_dev64`), so a lane with fewer than `w` positions left before a
+/// non-windowed layer's capacity cannot carry a width-`w` verify -- the put is refused
+/// (`KvError.PastCapacity`), and a W=16 verify near the end of the context needs sixteen positions
+/// of room where the stock eight-position one needed eight. The floor is `PREFILL_K`: below the
+/// stock eight there is no narrower verify path (`forward_prefill` takes exactly eight tokens), so
+/// a lane with less room than that keeps the stock width and the stock refusal. With `w == PREFILL_K`
+/// (the default) this returns `PREFILL_K` whatever the headroom, so the default path is unchanged.
+/// Pure, so the CPU gate asserts the clamp.
+pub fn spec_w_clamp(w: u64, cap: u64, pos: u64) -> u64 {
+    let room = if cap > pos { cap - pos } else { 0u64 }
+    let most = if room < PREFILL_K { PREFILL_K } else { room }
+    if w < most { w } else { most }
+}
+
 /// The tokens a verify chunk of width `w` feeds, given the `draft` (never empty: its first token is
 /// the greedy/seeded one the lane's stored logits chose). Default (`feed` off, the shipped 8.37
 /// first cut): every position is that greedy first token -- the pad. `feed` on (BLOOD_SPEC_FEED):
