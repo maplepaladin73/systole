@@ -123,3 +123,5 @@ MiB free, never kill comfy pid 1064000, restore systole-muse after; sub-agents m
   B2 (#95 kv-fp8): s51 CPU codec arm was red (host mirror bug, fixed in 2fc82b8 — re-gate pending); s36 8/8, s9 8/8. Served @65k: KV_FP8 lifts spec 91.8->153.1 tok/s @458 (acc 4.02->7.53) but @2158 54.8->41.1 (acc 2.37->1.42), eval 23->21/24, +1.3GB. @262k: paging+fp8 saves 3.9GB VRAM, acceptance unchanged. Opt-in only.
   Phase 2 @262k main 5e37178: prod flags baseline spec 94.2 @458 (acc 4.02) / 55.9 @2158 (acc 2.37), prefill 4828 @65k, 3339 @233k, VRAM 23.3GB. +PREFILL_F32: 141.9 @458 (acc 6.76) but -12.5% prefill @65k and 46.2 @2158 — prod stays WIN-only.
   Next window s58: re-gate kv-fp8 fix + A3 chunk-env (PR #96); s59: C1 gemm-tile (PR #97) + C2 prefill-graph (PR #98).
+
+- 2026-12-30 15:56 — window_s58 (s58_logs/20261230_155602). kv-fp8 fix verified (s51 5/6, only arm-6 timeout pending); chunk-env: C1024 served prefill +21% @4k/+10% @16k and spec@2158 57.2 tok/s (acc 2.32 vs 1.59) — real win; CHUNK=4096 crashes served (SizeMismatch 6656 vs 3803) and g1/g2 need fixes -> r2-chunk-fix agent. s59 running: C1 gemm-tile (#97) + C2 prefill-graph (#98).
