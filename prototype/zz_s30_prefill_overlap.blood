@@ -1,0 +1,252 @@
+/// zz_s30: the gate for the s30 prefill host-gap overlap (branch vibe/prefill-overlap, off
+/// vibe/prefill-host 0477894).
+///
+/// The s29 host-timing windows (s29h_logs/20261230_010750, combo_logs/20261230_011727) showed a
+/// 2048-wide chunk's host wall at ~330-450 ms of which the embd dequant is ~150 ms (stock) / ~87 ms
+/// (BLOOD_EMBD_BATCH), the head region ~200 ms (mostly the synchronous D2H of the 202112 logits,
+/// which drains the stream and waits out the chunk's queued GPU work), the launch enqueue ~32-47 ms,
+/// and the wide rope uploads are 2 synchronous H2D per chunk. The stream is therefore drained at
+/// the rope uploads and the head download, and the host dequant runs while the card is idle. This
+/// branch pre-codes three off-by-default switches against exactly that structure:
+///
+///   * BLOOD_EMBD_GPU=1 -- the token-row dequant moves to the card: one async byte upload of the
+///     packed `[codes][scales]` blob into `Res64.embd_stage`, then the shim's `embd_dequant_rows`
+///     NVRTC kernel straight into `resid`. The kernel evaluates `e2m1(nib) * (ue4m3(scale) * ts)`
+///     in the same operand order in f32 as `pack.dequant`, so the result is bit-identical; arm A0
+///     asserts the dequant itself worst == 0.0, arms A-C assert full-logit worst == 0.0.
+///   * BLOOD_ROPE_ASYNC=1 -- the wide (>64-row) rope table is uploaded with `upload_at_async`
+///     from keepalive vectors held in the chunk's `Res64`, so the two per-chunk H2D copies no
+///     longer `cudaStreamSynchronize` the stream. Same table values, bit-identical.
+///   * BLOOD_ALLOC_CACHE=1 -- shim-side: `bi_free` parks a block on an exact-size free-list and
+///     `bi_alloc` reissues it, so the per-chunk `res64_new_sized`/`res64_free` (24 cudaMalloc +
+///     24 cudaFree) does no driver allocation in steady state. Read by the shim itself.
+///
+/// All three default OFF; with the env unset every path is byte-identical to stock (the arms below
+/// run stock and flags-on in one process and assert worst == 0.0). Under BLOOD_HOST_TIMING=1 each
+/// arm's `forward_prefill64` prints its `host chunk` line (the s29 ht_* plumbing), so a GPU window
+/// with the flags on shows the saved ms/chunk directly against the stock lines.
+///
+/// Command (GPU window, BLOOD_PACK set; flags may also be set here to exercise arm D):
+///   BLOOD_HOST_TIMING=1 BI_LAUNCH_TIME=1 BLOOD_PACK=$HOME/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
+///     blood test zz_s30_prefill_overlap.blood --release --show-output
+namespace glimmer
+
+priv fn s30_worst(a: [f32], aoff: u64, b: [f32], boff: u64, n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (a[aoff + i] - b[boff + i]).abs()
+        if d.is_nan() { return std.f32.INFINITY }
+        if d > most { most = d }
+    }
+    most
+}
+
+priv fn s30_ms(ns: u64) -> f32 {
+    ns.to_f32() / 1.0e6f32
+}
+
+test "s30 env helpers parse the three new flags and match env_on" {
+    provide { std.sys.Host } {
+        assert embd_gpu_on() == env_on(std.sys.Env.var("BLOOD_EMBD_GPU"))
+        assert rope_async_on() == env_on(std.sys.Env.var("BLOOD_ROPE_ASYNC"))
+        assert alloc_cache_on() == env_on(std.sys.Env.var("BLOOD_ALLOC_CACHE"))
+        let eg = if embd_gpu_on() { "on" } else { "off" }
+        let ra = if rope_async_on() { "on" } else { "off" }
+        let ac = if alloc_cache_on() { "on" } else { "off" }
+        std.sys.Stdio.write_out("  s30 env: BLOOD_EMBD_GPU=${eg} BLOOD_ROPE_ASYNC=${ra} BLOOD_ALLOC_CACHE=${ac}\n") catch { _ => () }
+    }
+}
+
+test "s30 embd_blob_layout and rope_w_len are the fixed packing the kernel and shim agree on" {
+    // n=2048, k=EMBED=6656: codes 2048*3328, scales 2048*416, total 7667712 bytes.
+    let lay = embd_blob_layout(2048u64, 6656u64)
+    assert lay.codes_off == 0u64
+    assert lay.scales_off == 2048u64 * 3328u64
+    assert lay.total == 2048u64 * 3328u64 + 2048u64 * 416u64
+    assert embd_stage_bytes(2048u64, 6656u64) == lay.total
+    assert embd_stage_bytes(CHUNK_WIDE, EMBED) == lay.total
+    // small shapes too
+    let l2 = embd_blob_layout(64u64, 6656u64)
+    assert l2.scales_off == 64u64 * 3328u64
+    assert l2.total == l2.scales_off + 64u64 * 416u64
+    // rope keepalive: [rows][HEAD_DIM/2]; the 64-row set's fixed arrays hold exactly 64 rows
+    assert rope_w_len(64u64) == 4096u64
+    assert rope_w_len(CHUNK_WIDE) == CHUNK_WIDE * (HEAD_DIM / 2u64)
+}
+
+test "s30 GPU: BLOOD_EMBD_GPU dequant is bit-identical to rows_nvfp4; rope-async + gpu chunks are worst == 0.0" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+
+        let ht_env = host_timing_on()
+        let eg_env = embd_gpu_on()
+        let ra_env = rope_async_on()
+        assert eg_env == env_on(std.sys.Env.var("BLOOD_EMBD_GPU"))
+        assert ra_env == env_on(std.sys.Env.var("BLOOD_ROPE_ASYNC"))
+
+        let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
+            4242u32, 279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32]
+        let toks: Vec<u32> = Vec.with_capacity(128u64)
+        for i in 0..128u64 { toks.push(base[i % 16u64]) }
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+
+        // Warm once: the first launch in a process compiles the NVRTC module (embd_dequant_rows
+        // rides the same translation unit).
+        let r64w = res64_new() catch { failure => { p.close()?; fail failure } }
+        let kw0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kw1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let _ = forward_prefill64(mut r64w, mut kw0, mut kw1, dev, p, g, toks[0u64..64u64], 0u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+            false, true, false) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        // --------------------------------- arm A0: the GPU dequant itself, worst == 0.0
+        // embd_gpu_rows into a fresh set's resid vs the host rows_nvfp4 over the same 128 tokens.
+        let rx = res64_new_sized(128u64, 128u64) catch { failure => { p.close()?; fail failure } }
+        let _ = embd_gpu_rows(mut rx, p, g, toks.view_of()) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let got: Vec<f32> = blood_inference.zeros(128u64 * EMBED)
+        let _ = cuda.Gpu.download_at(mut got.view_of_mut(), 0u64, rx.resid, 0u64, 128u64 * EMBED) catch { failure => { p.close()?; fail failure } }
+        let want = rows_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS, toks.view_of(),
+            global_scale(G_TOKEN_EMBD)) catch { failure => { p.close()?; fail failure } }
+        let worst0 = s30_worst(got.view_of(), 0u64, want.view_of(), 0u64, 128u64 * EMBED)
+        std.sys.Stdio.write_out("  s30 arm A0 gpu-dequant vs rows_nvfp4: worst=${worst0}\n") catch { _ => () }
+        assert worst0 == 0.0f32
+
+        // --------------------------------- arm A: wide 128, a4, head_all = true, stock vs flags
+        let ra0 = res64_new_sized(128u64, 128u64) catch { failure => { p.close()?; fail failure } }
+        let ka0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ka1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let thA = phase_time_off()
+        thA.ht_on = true
+        let wall0 = std.sys.Clock.now()
+        let offA = forward_prefill64(mut ra0, mut ka0, mut ka1, dev, p, g, toks.view_of(), 0u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, mut thA, 0u64,
+            true, true, false, false, false, false) catch { failure => { p.close()?; fail failure } }
+        let wallA = std.sys.Clock.now() - wall0
+        std.sys.Stdio.write_out("  s30 arm A stock wide-128: chunk_host=${s30_ms(wallA)}ms embd=${s30_ms(thA.ht_embd_ns)}ms rope=${s30_ms(thA.ht_rope_ns)}ms(upe=${s30_ms(thA.ht_rope_up_ns)}ms) head=${s30_ms(thA.ht_head_ns)}ms\n") catch { _ => () }
+        assert thA.ht_chunks == 1u64
+        assert thA.ht_embd_ns > 0u64
+
+        let rb0 = res64_new_sized(128u64, 128u64) catch { failure => { p.close()?; fail failure } }
+        let kb0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kb1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let thB = phase_time_off()
+        thB.ht_on = true
+        let wall1 = std.sys.Clock.now()
+        let onA = forward_prefill64(mut rb0, mut kb0, mut kb1, dev, p, g, toks.view_of(), 0u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, mut thB, 0u64,
+            true, true, false, false, true, true) catch { failure => { p.close()?; fail failure } }
+        let wallB = std.sys.Clock.now() - wall1
+        let worstA = s30_worst(offA.view_of(), 0u64, onA.view_of(), 0u64, 128u64 * VOCAB_ROWS)
+        std.sys.Stdio.write_out("  s30 arm A flags wide-128: chunk_host=${s30_ms(wallB)}ms embd=${s30_ms(thB.ht_embd_ns)}ms rope=${s30_ms(thB.ht_rope_ns)}ms(upe=${s30_ms(thB.ht_rope_up_ns)}ms) head=${s30_ms(thB.ht_head_ns)}ms worst=${worstA} (stock chunk_host=${s30_ms(wallA)}ms embd=${s30_ms(thA.ht_embd_ns)}ms)\n") catch { _ => () }
+        assert worstA == 0.0f32
+
+        // --------------------------------- arm B: 64-position p64, head_all = false, flags on
+        let bc0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let bc1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let offB = forward_prefill64(mut r64w, mut bc0, mut bc1, dev, p, g, toks[0u64..64u64], 0u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+            false, true, false, false, false, false) catch { failure => { p.close()?; fail failure } }
+        let bd0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let bd1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let onB = forward_prefill64(mut r64w, mut bd0, mut bd1, dev, p, g, toks[0u64..64u64], 0u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+            false, true, false, false, true, true) catch { failure => { p.close()?; fail failure } }
+        let lrowB = 63u64 * VOCAB_ROWS
+        let worstB = s30_worst(offB.view_of(), lrowB, onB.view_of(), lrowB, VOCAB_ROWS)
+        std.sys.Stdio.write_out("  s30 arm B p64-64 flags: worst=${worstB}\n") catch { _ => () }
+        assert worstB == 0.0f32
+
+        // --------------------------------- arm C: wide 128 at pos0 = 2048 on a wrapped ring
+        let rc0 = res64_new_sized(128u64, CHUNK64) catch { failure => { p.close()?; fail failure } }
+        let ca0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ca1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let offC = forward_prefill64(mut rc0, mut ca0, mut ca1, dev, p, g, toks.view_of(), 2048u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+            true, true, false, false, false, false) catch { failure => { p.close()?; fail failure } }
+        let rd0 = res64_new_sized(128u64, CHUNK64) catch { failure => { p.close()?; fail failure } }
+        let cb0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let cb1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let onC = forward_prefill64(mut rd0, mut cb0, mut cb1, dev, p, g, toks.view_of(), 2048u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+            true, true, false, false, true, true) catch { failure => { p.close()?; fail failure } }
+        let lrow = 127u64 * VOCAB_ROWS
+        let worstC = s30_worst(offC.view_of(), lrow, onC.view_of(), lrow, VOCAB_ROWS)
+        std.sys.Stdio.write_out("  s30 arm C wide-128 wrapped pos0=2048 flags: worst=${worstC}\n") catch { _ => () }
+        assert worstC == 0.0f32
+
+        // --------------------------------- arm D: small served prefill through batch_step_duty
+        // The scheduler reads the env itself (the window sets BLOOD_EMBD_GPU / BLOOD_ROPE_ASYNC
+        // or not); this arm asserts the path completes and prints the lane's host-total line.
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+        let r8 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r8 = res_load_norms(mut r8, p, g) catch { failure => { p.close()?; fail failure } }
+        let r8 = res_load_gates(mut r8, w) catch { failure => { p.close()?; fail failure } }
+        let pr_len = 300u64
+        let pr: Vec<u32> = Vec.with_capacity(pr_len)
+        for i in 0..pr_len {
+            pr.push(base[i % 16u64])
+        }
+        let (kv0, kv1) = kv_new_four_lane(pr_len + 64u64) catch { failure => { p.close()?; fail failure } }
+        let slots0: Vec<Slot> = Vec.with_capacity(4u64)
+        slots0.push(slot_open(pr.view_of(), 2u64, 0.0f32, 1u64))
+        slots0.push(slot_empty())
+        slots0.push(slot_empty())
+        slots0.push(slot_empty())
+        let pace = pace_new()
+        let slots = slots0
+        let guard = 0u64
+        while !all_done(slots.view_of()) && guard < 1000u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, mut r8, move slots, false) catch {
+                failure => { p.close()?; fail failure }
+            }
+            slots = stepped.slots
+            pace = stepped.pace
+            guard = guard + 1u64
+        }
+        assert all_done(slots.view_of())
+        assert pace.timing[0u64].ht_on == ht_env
+        if ht_env {
+            let tc = pace.timing[0u64]
+            assert tc.ht_chunks >= 1u64
+            std.sys.Stdio.write_out(host_total_line(0u64, tc)) catch { _ => () }
+        }
+        std.sys.Stdio.write_out("  s30 arm D served prefill: iters=${guard} chunks=${pace.timing[0u64].ht_chunks} out=${slots[0u64].out.len()} embd_gpu_env=${eg_env} rope_async_env=${ra_env}\n") catch { _ => () }
+
+        p.close()?
+    }
+}

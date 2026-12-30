@@ -233,6 +233,15 @@ pub extern service Sys {
     /// Uploads raw bytes (a whole allocation's worth) into a device buffer.
     priv fn bi_copy_h2d_bytes(dst: i64, @ptr src: [u8], bytes: i64) -> i32 = "bi_copy_h2d_bytes";
 
+    /// Enqueues `bytes` of `src` into `dst` at byte offset `dst_byte` without waiting for the
+    /// stream (s30 BLOOD_EMBD_GPU staging upload).
+    priv fn bi_copy_h2d_bytes_at_async(dst: i64, dst_byte: i64, @ptr src: [u8], bytes: i64) -> i32 = "bi_copy_h2d_bytes_at_async";
+
+    /// Dequantises `n` NVFP4 token rows staged in `stage` into f32 `out` on the stream (s30
+    /// BLOOD_EMBD_GPU): codes `n * k/2` bytes at stage offset 0, untiled per-row scale bytes
+    /// `n * k/16` at `scales_off`, `ts_bits` the tensor scale as f32 bits.
+    priv fn bi_embd_dequant(out: i64, stage: i64, n: i64, k: i64, scales_off: i64, ts_bits: i64) -> i32 = "bi_embd_dequant";
+
     /// Dequantizes `blocks` Q8_0 blocks (34 bytes each) into f32 (`128` bytes each) on the device,
     /// starting at block `src_block` in `src` and writing at block `dst_block` in `dst`.
     priv fn bi_dequant_q8_0(dst: i64, dst_block: i64, src: i64, src_block: i64, blocks: i64) -> i32 = "bi_dequant_q8_0";

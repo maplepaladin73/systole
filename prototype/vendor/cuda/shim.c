@@ -246,12 +246,50 @@ int32_t bi_last_error(void) {
     return (int32_t) cudaGetLastError();
 }
 
+// s30 (BLOOD_ALLOC_CACHE=1): an exact-size free-list behind the allocator. The wide prefill chunk
+// allocates and releases its whole activation set (24 fixed-size buffers) every chunk, and each
+// cudaMalloc/cudaFree round-trips through the driver (cudaMalloc can implicitly synchronise the
+// device). With the flag on, bi_free parks a block on this list instead of freeing it and bi_alloc
+// reissues a cached exact-size block, so a steady-state chunk loop performs no driver allocation at
+// all. Handles stay (generation, slot): a cached address is only ever reissued through remember(),
+// so a stale handle is still refused, and a parked block is never live while it sits here.
+static int g_alloc_cache = -1;
+#define BI_CACHE_MAX 64
+static struct { int64_t address; int64_t bytes; } g_cache[BI_CACHE_MAX];
+static int32_t g_cache_n = 0;
+
+static int alloc_cache_on(void) {
+    if (g_alloc_cache < 0) {
+        const char * e = getenv("BLOOD_ALLOC_CACHE");
+        g_alloc_cache = (e != 0 && e[0] == '1') ? 1 : 0;
+    }
+    return g_alloc_cache;
+}
+
 // `err` receives 0 on success (or a negative sentinel); the handle is 0 when allocation failed.
 int64_t bi_alloc(int64_t bytes, int32_t * err) {
     *err = 0;
     if (bytes <= 0) {
         *err = BI_ERR_SIZE_MISMATCH;
         return 0;
+    }
+    if (alloc_cache_on()) {
+        for (int32_t i = 0; i < g_cache_n; i++) {
+            if (g_cache[i].bytes == bytes) {
+                int64_t address = g_cache[i].address;
+                g_cache[i] = g_cache[g_cache_n - 1];
+                g_cache_n--;
+                int64_t handle_ = remember(address, bytes);
+                if (handle_ == 0) {
+                    g_cache[g_cache_n].address = address;
+                    g_cache[g_cache_n].bytes = bytes;
+                    g_cache_n++;
+                    *err = BI_ERR_REGISTRY_FULL;
+                    return 0;
+                }
+                return handle_;
+            }
+        }
     }
     void * ptr = 0;
     int rc = cudaMalloc(&ptr, (bi_size_t) bytes);
@@ -285,9 +323,16 @@ int32_t bi_free(int64_t handle_) {
         return BI_ERR_UNKNOWN_HANDLE;
     }
     int64_t address = slot->address;
+    int64_t bytes = slot->bytes;
     slot->live = 0;
     slot->address = 0;
     slot->bytes = 0;
+    if (alloc_cache_on() && g_cache_n < BI_CACHE_MAX) {
+        g_cache[g_cache_n].address = address;
+        g_cache[g_cache_n].bytes = bytes;
+        g_cache_n++;
+        return 0;
+    }
     return (int32_t) cudaFree((void *) (intptr_t) address);
 }
 
@@ -406,6 +451,12 @@ int32_t bi_cublas_version(void) {
 int32_t bi_shutdown(void) {
     if (live_count() > 0) {
         return BI_ERR_LIVE_BUFFERS;
+    }
+    while (g_cache_n > 0) {
+        g_cache_n--;
+        cudaFree((void *) (intptr_t) g_cache[g_cache_n].address);
+        g_cache[g_cache_n].address = 0;
+        g_cache[g_cache_n].bytes = 0;
     }
     int32_t rc = 0;
     if (g_handle != 0) {
@@ -3961,6 +4012,7 @@ static void * g_kernel_gemm_p64 = 0;
 static void * g_kernel_a4_quant = 0;
 static void * g_kernel_gemm_a4 = 0;
 static void * g_kernel_a4_ref = 0;
+static void * g_kernel_embd_dequant = 0;
 static void * g_kernel_p64_cvt_x = 0;
 static void * g_kernel_x_split8 = 0;
 static void * g_kernel_gemv_nv4_k8v = 0;
@@ -9918,6 +9970,59 @@ static const char * BI_A4_SRC =
     "\n"
     "\n";
 
+static const char * BI_EMBD_SRC =
+    "// s30 (BLOOD_EMBD_GPU): the token-row dequant on the card, one block per token row.\n"
+    "// out[j*k + col] = e2m1(code) * (ue4m3(scale) * ts): the same expression pack.dequant\n"
+    "// evaluates on the host, in the same operand order, in f32 -- bit-identical (every value\n"
+    "// inside ue4m3 is exact, so the two multiplies round exactly as the host rounds them; NVRTC\n"
+    "// defaults leave mul-mul unfused, and fmad only contracts a*b+c). stage holds the n rows'\n"
+    "// E2M1 code bytes (n * k/2) at offset 0 and their untiled UE4M3 scale bytes (n * k/16,\n"
+    "// row-major per token, the bytes embd_row_scales extracts on the host) at scales_off.\n"
+    "__device__ __forceinline__ float bi_e2m1(unsigned char nib) {\n"
+    "  float m;\n"
+    "  switch (nib & 7u) {\n"
+    "    case 0u: m = 0.0f; break;\n"
+    "    case 1u: m = 0.5f; break;\n"
+    "    case 2u: m = 1.0f; break;\n"
+    "    case 3u: m = 1.5f; break;\n"
+    "    case 4u: m = 2.0f; break;\n"
+    "    case 5u: m = 3.0f; break;\n"
+    "    case 6u: m = 4.0f; break;\n"
+    "    default: m = 6.0f; break;\n"
+    "  }\n"
+    "  return (nib & 8u) ? -m : m;\n"
+    "}\n"
+    "__device__ __forceinline__ float bi_two_pow(int k) {\n"
+    "  float v = 1.0f;\n"
+    "  if (k >= 0) { for (int i = 0; i < k; i++) v = v * 2.0f; }\n"
+    "  else { for (int i = 0; i < -k; i++) v = v / 2.0f; }\n"
+    "  return v;\n"
+    "}\n"
+    "__device__ __forceinline__ float bi_ue4m3(unsigned char b) {\n"
+    "  const unsigned int e = (b >> 3) & 0xFu;\n"
+    "  const unsigned int man = b & 0x7u;\n"
+    "  float m;\n"
+    "  if (e == 0u) { m = (float) man / 8.0f * bi_two_pow(-6); }\n"
+    "  else { m = (1.0f + (float) man / 8.0f) * bi_two_pow((int) e - 7); }\n"
+    "  return (b & 0x80u) ? -m : m;\n"
+    "}\n"
+    "extern \"C\" __global__ __launch_bounds__(256) void embd_dequant_rows(\n"
+    "    float * __restrict__ out,\n"
+    "    const unsigned char * __restrict__ stage,\n"
+    "    long long n, long long k, long long scales_off, float ts) {\n"
+    "  const int j = (int) blockIdx.x;\n"
+    "  if (j >= n) return;\n"
+    "  const unsigned char * codes = stage + (long long) j * (k >> 1);\n"
+    "  const unsigned char * scales = stage + scales_off + (long long) j * (k >> 4);\n"
+    "  float * orow = out + (long long) j * k;\n"
+    "  for (int col = (int) threadIdx.x; col < k; col += 256) {\n"
+    "    const unsigned char byte = codes[col >> 1];\n"
+    "    const unsigned char nib = (col & 1) ? (unsigned char) (byte >> 4) : (unsigned char) (byte & 0xFu);\n"
+    "    orow[col] = bi_e2m1(nib) * (bi_ue4m3(scales[col >> 4]) * ts);\n"
+    "  }\n"
+    "}\n"
+    "\n";
+
 static int32_t bi_kernels_init(void) {
     if (g_kernel_state != 0) {
         return g_kernel_state < 0 ? g_kernel_state : 0;
@@ -9964,7 +10069,7 @@ static int32_t bi_kernels_init(void) {
     // pair, which needs KVC_DIM and the other defines.
     const char * const bi_src_parts[] = {BI_KERNEL_SRC, BI_LORA_L4_SRC, BI_KV_L4_SRC,
                                          BI_KV_F_SRC, BI_KV_M_SRC, BI_KV_MP_SRC, BI_KV_M4_SRC,
-                                         BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, BI_W4A16_SRC, BI_W8A16_SRC, BI_P64_SRC, BI_A4_SRC, BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, BI_ATTN_H32_R16_SRC, BI_CHUNK64_SRC, 0};
+                                         BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, BI_W4A16_SRC, BI_W8A16_SRC, BI_P64_SRC, BI_A4_SRC, BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, BI_ATTN_H32_R16_SRC, BI_CHUNK64_SRC, BI_EMBD_SRC, 0};
     size_t src_len = 1;
     for (int i = 0; bi_src_parts[i] != 0; ++i) {
         src_len += strlen(bi_src_parts[i]);
@@ -10178,6 +10283,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_gemv_nv4_r2 = 0;
     void * fn_gemv_nv4_r4 = 0;
     void * fn_gemv_nv4_r8 = 0;
+    void * fn_embd = 0;
     if (cu_fn(&fn, mod, "dequant_q8_0") != 0 || cu_fn(&fn_gemv, mod, "gemv_q8_0") != 0
         || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0 || cu_fn(&fn_read, mod, "read_bench") != 0
         || cu_fn(&fn_kv_put, mod, "kv_put") != 0
@@ -10277,7 +10383,8 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_gemv_nv4_kt, mod, "gemv_nvfp4_kt") != 0
         || cu_fn(&fn_gemv_nv4_r2, mod, "gemv_nvfp4_r2") != 0
         || cu_fn(&fn_gemv_nv4_r4, mod, "gemv_nvfp4_r4") != 0
-        || cu_fn(&fn_gemv_nv4_r8, mod, "gemv_nvfp4_r8") != 0) {
+        || cu_fn(&fn_gemv_nv4_r8, mod, "gemv_nvfp4_r8") != 0
+        || cu_fn(&fn_embd, mod, "embd_dequant_rows") != 0) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
         return g_kernel_state;
     }
@@ -10389,6 +10496,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_gemv_nv4_r2 = fn_gemv_nv4_r2;
     g_kernel_gemv_nv4_r4 = fn_gemv_nv4_r4;
     g_kernel_gemv_nv4_r8 = fn_gemv_nv4_r8;
+    g_kernel_embd_dequant = fn_embd;
     g_kernel_state = 1;
     return 0;
 }
@@ -10417,6 +10525,26 @@ int32_t bi_copy_h2d_bytes(int64_t dst, const void * src, int64_t bytes) {
         return (int32_t) rc;
     }
     return (int32_t) cudaStreamSynchronize(s);
+}
+
+// s30 (BLOOD_EMBD_GPU): enqueues a raw-byte upload at byte offset `dst_byte` and returns without
+// draining the stream -- the byte twin of bi_copy_h2d_at_async. The caller keeps `src` alive until
+// something waits on the stream (a later synchronous copy or bi_sync), exactly as the f32 async
+// upload requires.
+int32_t bi_copy_h2d_bytes_at_async(int64_t dst, int64_t dst_byte, const void * src, int64_t bytes) {
+    bi_slot * slot = resolve(dst);
+    if (slot == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (dst_byte < 0 || bytes <= 0 || dst_byte + bytes > slot->bytes) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_stream s = stream();
+    if (s == 0) {
+        return BI_ERR_NO_STREAM;
+    }
+    return (int32_t) cudaMemcpyAsync((void *) (intptr_t) (slot->address + dst_byte), src,
+                                     (bi_size_t) bytes, BI_MEMCPY_H2D, s);
 }
 
 // Dequantizes `n_blocks` Q8_0 blocks starting at block `src_block` in `src` into f32 `dst` starting
@@ -14177,6 +14305,52 @@ static int32_t res_size(int64_t handle, bi_slot ** slot, int64_t need) {
     }
     if (need > 0 && (*slot)->bytes < (bi_size_t) need) {
         return BI_ERR_SIZE_MISMATCH;
+    }
+    return 0;
+}
+
+// s30 (BLOOD_EMBD_GPU): dequantises `n` token rows of an NVFP4 tensor on the card into `out`
+// (`n * k` f32, row j at `j * k`). `stage` holds the blob uploaded with bi_copy_h2d_bytes_at_async:
+// the `n` rows' E2M1 code bytes at offset 0 (`n * k/2` bytes), then the `n` rows' untiled UE4M3 scale
+// bytes at `scales_off` (`n * k/16` bytes, row-major per token -- the same bytes embd_row_scales
+// extracts on the host). The kernel reproduces pack.dequant's arithmetic bit for bit; see
+// BI_EMBD_SRC. `ts_bits` is the tensor scale as the f32's bit pattern.
+int32_t bi_embd_dequant(int64_t out, int64_t stage, int64_t n, int64_t k,
+                        int64_t scales_off, int64_t ts_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (n <= 0 || n > BI_ROWS_MAX || k <= 0 || (k & 31) != 0 || scales_off < 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_slot * so = 0;
+    bi_slot * ss = 0;
+    int32_t rc = res_size(out, &so, n * k * 4);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = res_size(stage, &ss, scales_off + n * (k >> 4));
+    if (rc != 0) {
+        return rc;
+    }
+    if (scales_off < n * (k >> 1)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t o_addr = so->address;
+    int64_t s_addr = ss->address;
+    int64_t i_n = n, i_k = k, i_so = scales_off;
+    float ts;
+    int64_t tb = ts_bits;
+    memcpy(&ts, &tb, sizeof(float));
+    void * args[] = {&o_addr, &s_addr, &i_n, &i_k, &i_so, &ts};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    rc = launch(g_kernel_embd_dequant, (unsigned) n, 1, 1, 256, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
     }
     return 0;
 }
