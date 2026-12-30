@@ -84,6 +84,7 @@ Package {
             "bi_gemm_nvfp4_k4",
             "bi_gemm_nvfp4_k4t",
             "bi_gemm_nvfp4_w4a16",
+            "bi_gemm_nvfp4_w8a16",
             "bi_gemm_nvfp4_p64",
             "bi_a4_quantize",
             "bi_gemm_nvfp4_a4",
