@@ -35,6 +35,69 @@ priv fn row_nvfp4(
     pack.dequant(codes, untiled[base..base + groups], k, 1u64, ts)?
 }
 
+/// s29 (BLOOD_EMBD_BATCH): the `groups` scale bytes of row `r` of one 128-row block, pulled
+/// straight out of the block's `tiled` tile plane. This is exactly the slice `pack.untile` produces
+/// for that row -- `untile_block`'s index `tile * TILE_BYTES + row % 32 * 16 + row % TILE_ROWS / 32 * 4
+/// + g % TILE_GROUPS` with the within-block row and `tile = g / TILE_GROUPS` -- so dequantising
+/// against it is bit-identical to `row_nvfp4`. The s29 CPU gate asserts the equality against
+/// `pack.untile` itself on a synthetic tile.
+pub fn embd_row_scales(tiled: [u8], r: u64, groups: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(groups)
+    let row = r % BLOCK_ROWS
+    for g in 0..groups {
+        let tile = g / pack.TILE_GROUPS
+        out.push(tiled[tile * pack.TILE_BYTES + row % 32u64 * 16u64 + row / 32u64 * 4u64
+            + g % pack.TILE_GROUPS])
+    }
+    out
+}
+
+/// s29 (BLOOD_EMBD_BATCH): `ids.len()` rows of the `tok_embd` tensor at `offset`, dequantised in
+/// one pass into an `[n][k]` row-major vector -- the same values `row_nvfp4` returns for each id,
+/// in the same order, so the chunk's residual upload is bit-identical to the stock loop.
+///
+/// The stock loop reads the whole 128-row scale tile and untiles all of its bytes PER ROW (2048
+/// rows a chunk re-read and re-untile the same 53 KB tiles); this reads each tile once per block,
+/// holds it, and pulls each row's `k / GROUP` scale bytes out of the in-memory tile with
+/// `embd_row_scales`, then runs the same `pack.dequant` on the same codes and scales `row_nvfp4`
+/// would have used.
+pub fn rows_nvfp4(
+    p: pack.Pack,
+    g: pack.Section,
+    offset: u64,
+    k: u64,
+    rows: u64,
+    ids: [u32],
+    ts: f32,
+) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, pack.Status, pack.ShapeError } {
+    let n = ids.len()
+    let out: Vec<f32> = Vec.with_capacity(n * k)
+    let g_blocks = k / pack.GROUP / pack.TILE_GROUPS
+    let codes_bytes = rows * (k / 2u64)
+    let groups = k / pack.GROUP
+    let tile_bytes = g_blocks * pack.TILE_BYTES
+    // The block whose tile `tile_h` currently holds, if any.
+    let held_block: u64 = 0u64
+    let held_any = false
+    let tile_h: Vec<u8> = Vec.with_capacity(0u64)
+    for j in 0..n {
+        let r = ids[j].to_u64()
+        let blk = r / BLOCK_ROWS
+        if !held_any || blk != held_block {
+            tile_h = p.read_part(g, offset + codes_bytes + blk * tile_bytes, tile_bytes)?
+            held_block = blk
+            held_any = true
+        }
+        let codes = p.read_part(g, offset + r * (k / 2u64), k / 2u64)?
+        let scales = embd_row_scales(tile_h.view_of(), r, groups)
+        let row = pack.dequant(codes, scales.view_of(), k, 1u64, ts)?
+        for i in 0..k {
+            out.push(row[i])
+        }
+    }
+    out
+}
+
 /// One norm weight, BF16 as stored and centred: the factor is `1 + w`.
 priv fn load_norm(
     p: pack.Pack,
