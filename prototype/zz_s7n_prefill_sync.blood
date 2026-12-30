@@ -98,7 +98,7 @@ test "the async prefill chunk answers the reference and costs what 8.68 prices" 
         let refs: Vec<f32> = Vec.with_capacity(PREFILL_K * VOCAB_ROWS)
         for j in 0..PREFILL_K {
             let one: [u32; 1] = [toks[j]]
-            let got = forward_looped_res(mut rr, dev, p, g, one, at + j, ra0, ra1, w, lctx, false,
+            let got = forward_looped_res(mut rr, dev, p, g, one, at + j, mut ra0, mut ra1, w, lctx, false,
                 mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
             for i in 0..VOCAB_ROWS {
                 refs.push(got[i])
@@ -107,7 +107,7 @@ test "the async prefill chunk answers the reference and costs what 8.68 prices" 
 
         // The subject: one call, eight positions, async uploads/downloads (8.68).
         let batched = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-            mut r7, dev, p, g, toks, at, ba0, ba1, w, lctx, false, true, mut tail) catch {
+            mut r7, dev, p, g, toks, at, mut ba0, mut ba1, w, lctx, false, true, mut tail) catch {
             failure => { p.close()?; fail failure }
         }
 
@@ -174,14 +174,14 @@ test "the async prefill chunk answers the reference and costs what 8.68 prices" 
         let ph: Vec<f32> = Vec.with_capacity(8u64)
 
         let _warm = forward_prefill(mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg,
-            mut rh, dev, p, g, q0, at8, s0, s1, w, lctx, false, true, mut ph) catch {
+            mut rh, dev, p, g, q0, at8, mut s0, mut s1, w, lctx, false, true, mut ph) catch {
             failure => { p.close()?; fail failure }
         }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
 
         let t0 = std.sys.Clock.now()
         let _got = forward_prefill(mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg,
-            mut rh, dev, p, g, q0, at8, s0, s1, w, lctx, false, true, mut ph) catch {
+            mut rh, dev, p, g, q0, at8, mut s0, mut s1, w, lctx, false, true, mut ph) catch {
             failure => { p.close()?; fail failure }
         }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }

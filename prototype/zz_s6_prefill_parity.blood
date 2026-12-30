@@ -105,7 +105,7 @@ test "eight positions prefilled in one call match eight single-position calls" {
         let refs: Vec<f32> = Vec.with_capacity(PREFILL_K * VOCAB_ROWS)
         for j in 0..PREFILL_K {
             let one: [u32; 1] = [toks[j]]
-            let got = forward_looped_res(mut rr, dev, p, g, one, at + j, ra0, ra1, w, lctx, false,
+            let got = forward_looped_res(mut rr, dev, p, g, one, at + j, mut ra0, mut ra1, w, lctx, false,
                 mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
             for i in 0..VOCAB_ROWS {
                 refs.push(got[i])
@@ -114,7 +114,7 @@ test "eight positions prefilled in one call match eight single-position calls" {
 
         // The subject: one call, eight positions, one read of the weights a projection.
         let batched = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-            mut r7, dev, p, g, toks, at, ba0, ba1, w, lctx, false, true, mut tail) catch {
+            mut r7, dev, p, g, toks, at, mut ba0, mut ba1, w, lctx, false, true, mut tail) catch {
             failure => { p.close()?; fail failure }
         }
 

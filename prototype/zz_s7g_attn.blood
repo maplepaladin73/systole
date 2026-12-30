@@ -158,8 +158,8 @@ test "s7g one attention call at a 2048-position window" {
                 cuda.Gpu.upload(c.lanes[lane].scratch.q, q.view_of())?
                 let kw = blood_inference.pattern(KV_ROWS, 3u64)
                 let vw = blood_inference.pattern(KV_ROWS, 5u64)
-                kv_write(c, lane, ATTN_LAYER_WINDOW, WINDOW - 1u64, kw.view_of(), vw.view_of())?
-                kv_write(c, lane, ATTN_LAYER_GLOBAL, ATTN_CAP - 1u64, kw.view_of(), vw.view_of())?
+                kv_write(mut c, lane, ATTN_LAYER_WINDOW, WINDOW - 1u64, kw.view_of(), vw.view_of())?
+                kv_write(mut c, lane, ATTN_LAYER_GLOBAL, ATTN_CAP - 1u64, kw.view_of(), vw.view_of())?
             }
 
             // The window, at its own span and at a span past its cap: the second row must cost the

@@ -693,7 +693,7 @@ pub fn batch_step_duty(
                 let ts = phase_time_scratch(timing_on)
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-                    mut r7, dev, p, g, tokens.view_of(), pos, kv0, kv1, w, lctx, false, false,
+                    mut r7, dev, p, g, tokens.view_of(), pos, mut kv0, mut kv1, w, lctx, false, false,
                     mut phases, chunk_at, run_head)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
@@ -792,7 +792,7 @@ pub fn batch_step_duty(
                 let ts = phase_time_scratch(timing_on)
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-                    mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, kv0, kv1, w, lctx,
+                    mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, mut kv0, mut kv1, w, lctx,
                     false, true, mut phases, chunk_at, true)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
@@ -919,8 +919,13 @@ pub fn batch_step_duty(
         // `step` bucket (one step serves all four lanes, so each live lane carries the same number).
         let ts = phase_time_scratch(timing_on)
         let mark = phase_begin(mut ts)?
+        // vibe/kv-paging: the step's paged blocks are allocated on the real cache before the step
+        // runs (each lane to its own position, then the four leveled for the spec path's single-cap
+        // l4_pos put). No-op when the cache is not paged.
+        kv_page_step_lanes4(mut kv0, 0u64, slots[0u64].pos + CHUNK64, slots[1u64].pos + CHUNK64, slots[2u64].pos + CHUNK64, slots[3u64].pos + CHUNK64)?
+        kv_page_step_lanes4(mut kv1, 0u64, slots[0u64].pos + CHUNK64, slots[1u64].pos + CHUNK64, slots[2u64].pos + CHUNK64, slots[3u64].pos + CHUNK64)?
         let out = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0.view_of(),
-            t1.view_of(), t2.view_of(), t3.view_of(), a0.at, a1.at, a2.at, a3.at, kv0, kv1, w, lctx,
+            t1.view_of(), t2.view_of(), t3.view_of(), a0.at, a1.at, a2.at, a3.at, mut kv0, mut kv1, w, lctx,
             false, step_eager(), mut core, mut phases)?
         phase_end(mut ts, .Step, mark)?
         for i in 0..4u64 {
@@ -1208,7 +1213,7 @@ pub fn batch_step_duty8(
                 let ts = phase_time_scratch(timing_on)
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-                    mut r7, dev, p, g, tokens.view_of(), pos, kv0, kv1, w, lctx, false, false,
+                    mut r7, dev, p, g, tokens.view_of(), pos, mut kv0, mut kv1, w, lctx, false, false,
                     mut phases, chunk_at, run_head)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
@@ -1282,7 +1287,7 @@ pub fn batch_step_duty8(
                 let ts = phase_time_scratch(timing_on)
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-                    mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, kv0, kv1, w, lctx,
+                    mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, mut kv0, mut kv1, w, lctx,
                     false, true, mut phases, chunk_at, true)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
@@ -1403,11 +1408,18 @@ pub fn batch_step_duty8(
         // that live count), not two; with all live lanes in 0..3 the call is the stock call on the
         // cache itself, byte-identical to main's `forward_looped_res4` at that live count.
         let live = lanes_live(slots.view_of())
+        // vibe/kv-paging: the step's paged blocks are allocated on the REAL cache before the dispatch,
+        // both halves, so the `kv_view4` views made for the second half never need to grow (a view's
+        // lanes are clones; `kv_page_ensure` refuses a growth through one). No-op when not paged.
+        kv_page_step_lanes4(mut kv0, 0u64, slots[0u64].pos + CHUNK64, slots[1u64].pos + CHUNK64, slots[2u64].pos + CHUNK64, slots[3u64].pos + CHUNK64)?
+        kv_page_step_lanes4(mut kv1, 0u64, slots[0u64].pos + CHUNK64, slots[1u64].pos + CHUNK64, slots[2u64].pos + CHUNK64, slots[3u64].pos + CHUNK64)?
+        kv_page_step_lanes4(mut kv0, 4u64, slots[4u64].pos + CHUNK64, slots[5u64].pos + CHUNK64, slots[6u64].pos + CHUNK64, slots[7u64].pos + CHUNK64)?
+        kv_page_step_lanes4(mut kv1, 4u64, slots[4u64].pos + CHUNK64, slots[5u64].pos + CHUNK64, slots[6u64].pos + CHUNK64, slots[7u64].pos + CHUNK64)?
         if w8_step_dispatch(serve8_on(), live) {
             let out = forward_looped_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                 mut r7, dev, p, g, t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
                 t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
-                a0.at, a1.at, a2.at, a3.at, a4.at, a5.at, a6.at, a7.at, kv0, kv1, w, lctx, false,
+                a0.at, a1.at, a2.at, a3.at, a4.at, a5.at, a6.at, a7.at, mut kv0, mut kv1, w, lctx, false,
                 mut core, mut phases, serve8_elem8_on())?
             phase_end(mut ts, .Step, mark)?
             for i in 0..LANES8 {
@@ -1434,7 +1446,7 @@ pub fn batch_step_duty8(
                 // Lanes 0..3 on the cache itself: this call is byte-identical to the shipped one.
                 let half_a = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g,
                     t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
-                    a0.at, a1.at, a2.at, a3.at, kv0, kv1, w, lctx, false, step_eager(), mut core,
+                    a0.at, a1.at, a2.at, a3.at, mut kv0, mut kv1, w, lctx, false, step_eager(), mut core,
                     mut phases)?
                 lane_apply(mut slots, 0u64, a0, move half_a.l0)
                 lane_apply(mut slots, 1u64, a1, move half_a.l1)
@@ -1448,7 +1460,7 @@ pub fn batch_step_duty8(
                 let v1 = kv_view4(kv1, 4u64, 5u64, 6u64, 7u64)?
                 let half_b = forward_looped_res4(mut r4, mut r5, mut r6, mut r7, dev, p, g,
                     t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
-                    a4.at, a5.at, a6.at, a7.at, v0, v1, w, lctx, false, step_eager(), mut core,
+                    a4.at, a5.at, a6.at, a7.at, mut v0, mut v1, w, lctx, false, step_eager(), mut core,
                     mut phases)?
                 lane_apply(mut slots, 4u64, a4, move half_b.l0)
                 lane_apply(mut slots, 5u64, a5, move half_b.l1)

@@ -65,8 +65,8 @@ test "s7i the group count swept, one lane, window and full span" {
         cuda.Gpu.upload(c.lanes[0u64].scratch.q, q.view_of())?
         let kw = blood_inference.pattern(KV_ROWS, 3u64)
         let vw = blood_inference.pattern(KV_ROWS, 5u64)
-        kv_write(c, 0u64, SWEEP_LAYER_WINDOW, SWEEP_RING - 1u64, kw.view_of(), vw.view_of())?
-        kv_write(c, 0u64, SWEEP_LAYER_GLOBAL, SWEEP_CAP - 1u64, kw.view_of(), vw.view_of())?
+        kv_write(mut c, 0u64, SWEEP_LAYER_WINDOW, SWEEP_RING - 1u64, kw.view_of(), vw.view_of())?
+        kv_write(mut c, 0u64, SWEEP_LAYER_GLOBAL, SWEEP_CAP - 1u64, kw.view_of(), vw.view_of())?
 
         std.sys.Stdio.write_out("s7i group sweep: one lane, cap ${SWEEP_CAP}, window ${SWEEP_RING}\n")?
         std.sys.Stdio.write_out("  kind=global attends 32768 positions; kind=window attends its 2048 ring\n")?

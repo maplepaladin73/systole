@@ -161,6 +161,16 @@ pub fn kv_i16_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_KV_I16"))
 }
 
+/// vibe/kv-paging (WORKPLAN 3.1) BLOOD_KV_PAGED=on: the serving caches' GLOBAL layers hold their
+/// KV in a paged block table (block KV_PAGE=256 positions, allocated on first touch) instead of one
+/// full-context buffer per layer, so a lane pays only for the context it actually uses. The windowed
+/// rings are already paged by their 2048 ring and are untouched. Default off, and then every cache,
+/// every kernel call and every byte is identical to main (the flag only reaches the constructors
+/// the serving paths call). Read once per cache build; the gate replays the parse.
+pub fn kv_paged_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_KV_PAGED"))
+}
+
 /// vibe/attn-prec BLOOD_ATTN_F32=on: the shim sets its g_kv_f32acc device global at kernel init,
 /// switching every attention kernel's softmax exp (KV_EXP / H32_EXP) from the fast __expf /
 /// ex2.approx.ftz to the accurate libdevice expf. Default off, byte-identical. This helper mirrors

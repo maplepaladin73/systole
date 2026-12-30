@@ -112,7 +112,7 @@ test "s7x chunk-64 vs the shipped 8-position prefill path on the same 64 tokens"
                 t8.push(toks64[g8 * 8u64 + j])
             }
             let got = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-                mut r7, dev, p, g, t8.view_of(), g8 * 8u64, x0, x1, w, lctx, false, true,
+                mut r7, dev, p, g, t8.view_of(), g8 * 8u64, mut x0, mut x1, w, lctx, false, true,
                 mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
             for i in 0..8u64 * VOCAB_ROWS {
                 rows.push(got[i])

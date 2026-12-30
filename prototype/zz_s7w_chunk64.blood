@@ -127,7 +127,7 @@ test "s7w the 64-position prefill chunk: parity + rate" {
         let refs: Vec<f32> = Vec.with_capacity(CHUNK64 * VOCAB_ROWS)
         for j in 0..CHUNK64 {
             let one: [u32; 1] = [toks64[j]]
-            let got = forward_looped_res(mut rr, dev, p, g, one, j, ra0, ra1, w, lctx, false,
+            let got = forward_looped_res(mut rr, dev, p, g, one, j, mut ra0, mut ra1, w, lctx, false,
                 mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
             for i in 0..VOCAB_ROWS {
                 refs.push(got[i])
@@ -161,13 +161,13 @@ test "s7w the 64-position prefill chunk: parity + rate" {
         let decay_sub: Vec<f32> = Vec.with_capacity(4u64 * VOCAB_ROWS)
         for j in 0..4u64 {
             let one: [u32; 1] = [decay_toks[j]]
-            let got = forward_looped_res(mut rr, dev, p, g, one, CHUNK64 + j, ra0, ra1, w, lctx,
+            let got = forward_looped_res(mut rr, dev, p, g, one, CHUNK64 + j, mut ra0, mut ra1, w, lctx,
                 false, mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
             for i in 0..VOCAB_ROWS {
                 decay_ref.push(got[i])
             }
             let one2: [u32; 1] = [decay_toks[j]]
-            let got2 = forward_looped_res(mut r0, dev, p, g, one2, CHUNK64 + j, ba0, ba1, w, lctx,
+            let got2 = forward_looped_res(mut r0, dev, p, g, one2, CHUNK64 + j, mut ba0, mut ba1, w, lctx,
                 false, mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
             for i in 0..VOCAB_ROWS {
                 decay_sub.push(got2[i])
@@ -209,14 +209,14 @@ test "s7w the 64-position prefill chunk: parity + rate" {
         let c0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let c1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let _ = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-            dev, p, g, tt.view_of(), 0u64, c0, c1, w, lctx, false, false, mut tail, 0u64) catch {
+            dev, p, g, tt.view_of(), 0u64, mut c0, mut c1, w, lctx, false, false, mut tail, 0u64) catch {
             failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
         let t1 = std.sys.Clock.now()
         for _k in 0..3u64 {
             for g8 in 0..8u64 {
                 let _ = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-                    mut r7, dev, p, g, tt.view_of(), g8 * 8u64, c0, c1, w, lctx, false, false,
+                    mut r7, dev, p, g, tt.view_of(), g8 * 8u64, mut c0, mut c1, w, lctx, false, false,
                     mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
             }
             cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }

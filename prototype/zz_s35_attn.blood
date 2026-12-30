@@ -487,10 +487,10 @@ priv fn s35_q32() -> Vec<f32> {
 }
 
 /// Fills `c`'s lane 0 layer 0 with the toy rows, S35_NPOS positions (the 2048 ring wraps).
-priv fn s35_fill(c: KvCache) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+priv fn s35_fill(mut c: KvCache) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     for pos in 0..S35_NPOS {
         let (k, v) = s35_kv(pos)
-        kv_write(c, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+        kv_write(mut c, 0u64, 0u64, pos, k.view_of(), v.view_of())?
     }
 }
 
@@ -502,8 +502,8 @@ test "s35 g1 (GPU): off-path bit-identical at the wrapping span (2112 over the 2
         assert !c0.lanes[0u64].layers[0u64].i16
         assert !c0.lanes[0u64].layers[0u64].fp4
         assert kv_fmt(c0.lanes[0u64].layers[0u64]) == 0u64
-        s35_fill(c0)?
-        s35_fill(c1)?
+        s35_fill(mut c0)?
+        s35_fill(mut c1)?
         let q = s35_q32()
         let a0 = kv_attend(c0, 0u64, 0u64, q.view_of(), S35_NPOS)?
         let a1 = kv_attend(c0, 0u64, 0u64, q.view_of(), S35_NPOS)?
@@ -526,8 +526,8 @@ test "s35 g2 (GPU): i16 ring (BLOOD_KV_I16 path) argmax agrees with the f32 refe
         assert ci.lanes[0u64].layers[0u64].i16
         assert kv_fmt(ci.lanes[0u64].layers[0u64]) == 2u64
         assert kv_fmt(c8.lanes[0u64].layers[0u64]) == 0u64
-        s35_fill(ci)?
-        s35_fill(c8)?
+        s35_fill(mut ci)?
+        s35_fill(mut c8)?
         let q = s35_q32()
         let out16 = kv_attend(ci, 0u64, 0u64, q.view_of(), S35_NPOS)?
         let out8 = kv_attend(c8, 0u64, 0u64, q.view_of(), S35_NPOS)?
@@ -552,7 +552,7 @@ test "s35 g3 (GPU, BLOOD_ATTN_F32=1 in env): accurate-exp softmax vs the f32 ref
         let f32on = attn_f32_on()
         std.sys.Stdio.write_out("S35_G3 attn_f32_on=${f32on}\n")?
         let c = kv_new_ranged_split(1u64, 4096u64, S35_RING, 128u64, 64u64, 0u64, 1u64)?
-        s35_fill(c)?
+        s35_fill(mut c)?
         let q = s35_q32()
         let out = kv_attend(c, 0u64, 0u64, q.view_of(), S35_NPOS)?
         let ref = s35_ref_attn(q.view_of())

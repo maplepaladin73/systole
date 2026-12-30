@@ -89,7 +89,7 @@ test "p2e NVFP4 four-lane cache: constructors and the l4/m4 dispatch" {
                 let row = p2e_row(p * 4u64 + j * 131u64 + 1u64)
                 cuda.Gpu.upload(buf4[j], row.view_of())?
             }
-            kv_put_dev4(c, 3u64, p, p, p, p, buf4[0u64], buf4[1u64], buf4[2u64], buf4[3u64])?
+            kv_put_dev4(mut c, 3u64, p, p, p, p, buf4[0u64], buf4[1u64], buf4[2u64], buf4[3u64])?
         }
         cuda.Gpu.sync()?
         for lane in 0..4u64 {

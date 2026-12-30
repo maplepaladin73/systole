@@ -368,8 +368,8 @@ test "s45 g1 (GPU): same wrapped H32 attention, flag off vs on -- worst |dlogits
         // the snapshot taken below has real content to resolve to
         for pos in 0..S45_POS0 {
             let (k, v) = s45_kv(pos)
-            kv_write(c0, 0u64, 0u64, pos, k.view_of(), v.view_of())?
-            kv_write(c1, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut c0, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut c1, 0u64, 0u64, pos, k.view_of(), v.view_of())?
         }
         // the batch's k|v rows (positions S45_POS0 .. S45_POS0+S45_ROWS-1), one buffer
         let both: Vec<f32> = Vec.with_capacity(S45_ROWS * 512u64)
@@ -387,8 +387,8 @@ test "s45 g1 (GPU): same wrapped H32 attention, flag off vs on -- worst |dlogits
         // production order: snapshot the slots the batch overwrites, then put, then attend
         kv_snap_dev64(c0, 0u64, 0u64, S45_POS0, S45_ROWS)?
         kv_snap_dev64(c1, 0u64, 0u64, S45_POS0, S45_ROWS)?
-        kv_put_dev64(c0, 0u64, 0u64, S45_POS0, S45_ROWS, bothb)?
-        kv_put_dev64(c1, 0u64, 0u64, S45_POS0, S45_ROWS, bothb)?
+        kv_put_dev64(mut c0, 0u64, 0u64, S45_POS0, S45_ROWS, bothb)?
+        kv_put_dev64(mut c1, 0u64, 0u64, S45_POS0, S45_ROWS, bothb)?
         // ---- flag OFF (the shipped kv_attn_partial_h32 literal): three identical answers ----
         cuda.Gpu.kv_set_h32_f32(false)?
         kv_attend_dev64(mut c0, 0u64, 0u64, qb, ob, S45_POS0, true, S45_ROWS)?
@@ -466,10 +466,10 @@ test "s45 g3 (GPU): WIN=1 picks kv_attn_partial_h32_f32 on windowed layers only 
         // fill both layer groups to pos0 - 1 on both caches
         for pos in 0..S45_POS0 {
             let (k, v) = s45_kv(pos)
-            kv_write(c0, 0u64, 0u64, pos, k.view_of(), v.view_of())?
-            kv_write(c1, 0u64, 0u64, pos, k.view_of(), v.view_of())?
-            kv_write(c0, 0u64, 3u64, pos, k.view_of(), v.view_of())?
-            kv_write(c1, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut c0, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut c1, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut c0, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(mut c1, 0u64, 3u64, pos, k.view_of(), v.view_of())?
         }
         // the batch's k|v rows (positions S45_POS0 .. S45_POS0+S45_ROWS-1), one buffer
         let both: Vec<f32> = Vec.with_capacity(S45_ROWS * 512u64)
@@ -488,10 +488,10 @@ test "s45 g3 (GPU): WIN=1 picks kv_attn_partial_h32_f32 on windowed layers only 
         // (the global layer never wraps: no snapshot, wrapped=false at the attend)
         kv_snap_dev64(c0, 0u64, 0u64, S45_POS0, S45_ROWS)?
         kv_snap_dev64(c1, 0u64, 0u64, S45_POS0, S45_ROWS)?
-        kv_put_dev64(c0, 0u64, 0u64, S45_POS0, S45_ROWS, bothb)?
-        kv_put_dev64(c1, 0u64, 0u64, S45_POS0, S45_ROWS, bothb)?
-        kv_put_dev64(c0, 0u64, 3u64, S45_POS0, S45_ROWS, bothb)?
-        kv_put_dev64(c1, 0u64, 3u64, S45_POS0, S45_ROWS, bothb)?
+        kv_put_dev64(mut c0, 0u64, 0u64, S45_POS0, S45_ROWS, bothb)?
+        kv_put_dev64(mut c1, 0u64, 0u64, S45_POS0, S45_ROWS, bothb)?
+        kv_put_dev64(mut c0, 0u64, 3u64, S45_POS0, S45_ROWS, bothb)?
+        kv_put_dev64(mut c1, 0u64, 3u64, S45_POS0, S45_ROWS, bothb)?
         // ---- WIN off (the shipped kernel on BOTH layer groups): bit-identical repeat/twin ----
         cuda.Gpu.kv_set_h32_f32(false)?
         cuda.Gpu.kv_set_h32_f32_win(false)?

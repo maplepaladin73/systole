@@ -1292,7 +1292,10 @@ fn serve_lanes(port: i32, lanes: u64)
         // and only fits a card with nothing else resident (docs/serve8-design.md's memory math).
         let cap = if lanes == LANES8 { serve8_ctx() } else { serve4_ctx() }
         // vibe/attn-prec (BLOOD_KV_I16, default off): int16 windowed rings for the serving pair.
-        let (kv0, kv1) = kv_new_lanes_fp4(lanes, cap, kv_i16_on())?
+        // vibe/kv-paging (WORKPLAN 3.1, BLOOD_KV_PAGED=on, default off): the serving pair's global
+        // layers are paged block tables -- blocks of KV_PAGE=256 positions allocated on first
+        // touch -- so a lane pays for the context it uses, not the full cap up front.
+        let (kv0, kv1) = kv_new_lanes_fp4(lanes, cap, kv_i16_on(), kv_paged_on())?
         // The prompt-prefix pool: cached prompts' KV, so a request that extends one starts prefill
         // at the cut instead of from empty. Allocated once here so no request path ever allocates.
         // vibe/prefix-pool (PR #84, WORKPLAN 1.3): BLOOD_PREFIX_POOL=N (default 1) makes it an LRU
@@ -1302,13 +1305,20 @@ fn serve_lanes(port: i32, lanes: u64)
         // main's single entry -- the zz_s44 gate proves the two byte-identical.
         let pool_n = prefix_pool_env_n()
         let pool_budget = prefix_pool_env_budget(kv_i16_on())
-        let pool = prefix_set_new(pool_n, pool_budget, kv_i16_on())?
+        let pool = prefix_set_new(pool_n, pool_budget, kv_i16_on(), kv_paged_on())?
         if pool_n > 1u64 || pool_budget != pool.entry_bytes {
             std.sys.Stdio.write_out("  prefix pool: ${pool.cap} entries, ${pool.funded} funded, entry ${pool.entry_bytes} B, budget ${pool.budget} B\n") catch { _ => () }
         }
         let full_bytes = kv_bytes(kv0)
         let core_bytes = kv_bytes(kv1)
         std.sys.Stdio.write_out("  kv bytes: full ${full_bytes}, core only ${core_bytes}\n")?
+        // vibe/kv-paging: with BLOOD_KV_PAGED=on the startup allocation is the one initial block per
+        // paged global layer, not the full cap -- print both, per lane, at the configured cap.
+        if kv_paged_on() {
+            let lane_full = kv_lane_bytes_full(kv0, 0u64)
+            let lane_now = kv_lane_bytes_actual(kv0, 0u64)
+            std.sys.Stdio.write_out("  kv paged: per lane at cap ${cap}: full-cap ${lane_full} B, allocated now ${lane_now} B (block ${KV_PAGE} positions, grown on first touch)\n") catch { _ => () }
+        }
         // vibe/spec-i16: the i16 rings' memory math at startup -- the windowed layers hold
         // 1024 + 16 B a position instead of int8's 512 + 16, so the delta is 512 B a ring
         // position a windowed layer, printed only when BLOOD_KV_I16 is on.
@@ -1507,8 +1517,14 @@ fn serve_lanes(port: i32, lanes: u64)
                             // The ring picks the best entry (longest strict extension, keyed by
                             // the prompt hash) and stamps it used.
                             let reuse = prefix_set_match(mut pool, prompt.view_of())
+                            // vibe/kv-paging: a lane reused by a new request starts from a clean
+                            // block table (all blocks back on the free-list, device buffers kept
+                            // at their high-water mark), and the pool take below allocates the
+                            // entry's blocks on it.
+                            kv_page_reset(mut kv0, at)
+                            kv_page_reset(mut kv1, at)
                             if reuse >= PREFIX_MIN {
-                                prefix_set_take(pool, kv0, kv1, at)?
+                                prefix_set_take(pool, mut kv0, mut kv1, at)?
                                 slots[at].taken = reuse
                                 slots[at].pos = reuse
                                 std.sys.Stdio.write_out("  lane ${at}: ${reuse} of ${prompt.len()} tokens from the prefix pool\n") catch { _ => () }
@@ -1619,7 +1635,7 @@ fn serve_lanes(port: i32, lanes: u64)
                         // The ring picks the entry: the one already holding this exact cut (a
                         // re-capture is a copy for nothing), else the least-recently-used funded
                         // slot; a capture that would fund a slot past the VRAM budget is refused.
-                        let got = prefix_set_fill(mut pool, kv0, kv1, i, slots[i].prompt.view_of(), n)?
+                        let got = prefix_set_fill(mut pool, mut kv0, mut kv1, i, slots[i].prompt.view_of(), n)?
                         if got > 0i64 {
                             std.sys.Stdio.write_out("  prefix pool: captured ${n} tokens\n") catch { _ => () }
                         } else if got < 0i64 {

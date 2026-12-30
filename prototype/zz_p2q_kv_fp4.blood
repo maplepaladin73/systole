@@ -117,9 +117,9 @@ test "p2q NVFP4 KV drift: int8 caches vs fp4 global-layer caches, 128-token pref
         let agreed: u64 = 0u64
         for j in 0..8u64 {
             let one: [u32; 1] = [p2q_tok(500u64 + j)]
-            let a = forward_looped_res(mut ra, dev, p, g, one, 128u64 + j, i0, i1, w, lctx, false,
+            let a = forward_looped_res(mut ra, dev, p, g, one, 128u64 + j, mut i0, mut i1, w, lctx, false,
                 mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-            let b = forward_looped_res(mut rb, dev, p, g, one, 128u64 + j, f0, f1, w, lctx, false,
+            let b = forward_looped_res(mut rb, dev, p, g, one, 128u64 + j, mut f0, mut f1, w, lctx, false,
                 mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
             let (wdj, _, agj, _) = p2q_compare(a.view_of(), b.view_of(), 1u64)
             if wdj > wd { wd = wdj }
@@ -140,9 +140,9 @@ test "p2q NVFP4 KV drift: int8 caches vs fp4 global-layer caches, 128-token pref
         for j in 0..16u64 {
             let oa: [u32; 1] = [ta]
             let ob: [u32; 1] = [tb]
-            let a = forward_looped_res(mut ra, dev, p, g, oa, 136u64 + j, i0, i1, w, lctx, false,
+            let a = forward_looped_res(mut ra, dev, p, g, oa, 136u64 + j, mut i0, mut i1, w, lctx, false,
                 mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-            let b = forward_looped_res(mut rb, dev, p, g, ob, 136u64 + j, f0, f1, w, lctx, false,
+            let b = forward_looped_res(mut rb, dev, p, g, ob, 136u64 + j, mut f0, mut f1, w, lctx, false,
                 mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
             let na = p2q_argmax(a.view_of(), 0u64)
             let nb = p2q_argmax(b.view_of(), 0u64)

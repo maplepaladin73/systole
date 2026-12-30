@@ -47,7 +47,7 @@ test "s7q the wrapped windowed batch attention swept over its group count" {
         let kw = blood_inference.pattern(KV_ROWS, 3u64)
         let vw = blood_inference.pattern(KV_ROWS, 5u64)
         for p in 0..WING_RING {
-            kv_write(c, 0u64, 0u64, p, kw.view_of(), vw.view_of())?
+            kv_write(mut c, 0u64, 0u64, p, kw.view_of(), vw.view_of())?
         }
         cuda.Gpu.sync()?
         let outs: Vec<cuda.Buffer> = Vec.with_capacity(8u64)

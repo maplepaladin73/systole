@@ -79,8 +79,8 @@ priv fn audit_ref_run(
     g: pack.Section,
     tokens: [u32],
     at: u64,
-    ka: KvCache,
-    kb: KvCache,
+    mut ka: KvCache,
+    mut kb: KvCache,
     w: RunW,
     lctx: LoopDev,
 ) -> Vec<f32>
@@ -88,7 +88,7 @@ priv fn audit_ref_run(
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let sink: Vec<f32> = Vec.with_capacity(0u64)
     let tail: Vec<f32> = Vec.with_capacity(0u64)
-    forward_looped_res(mut r, dev, p, g, tokens, at, ka, kb, w, lctx, false, mut sink, mut tail, 0u64)?
+    forward_looped_res(mut r, dev, p, g, tokens, at, mut ka, mut kb, w, lctx, false, mut sink, mut tail, 0u64)?
 }
 
 /// The quantised cells two paths wrote, compared: the words that differ, the words compared, and the first
@@ -178,7 +178,7 @@ test "a four lane cache holds its lanes apart, and splits positions like one lan
                 k.push(audit_probe(lane, i, 1u64))
                 v.push(audit_probe(lane, i, 2u64))
             }
-            kv_write(four, lane, layer, pos, k.view_of(), v.view_of())?
+            kv_write(mut four, lane, layer, pos, k.view_of(), v.view_of())?
         }
 
         let q: Vec<f32> = Vec.with_capacity(32u64 * 128u64)

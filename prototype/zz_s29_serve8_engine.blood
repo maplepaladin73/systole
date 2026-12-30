@@ -95,7 +95,7 @@ priv fn s29_view1(c: KvCache, m: u64) -> KvCache fails { KvError } {
     }
     let lanes: Vec<KvLane> = Vec.with_capacity(1u64)
     lanes.push(c.lanes[m].clone())
-    KvCache { lanes: lanes, group: c.group, part64: c.part64 }
+    KvCache { lanes: lanes, group: c.group, part64: c.part64, paged: c.paged, view: true }
 }
 
 /// How many decode steps the timing arm runs per step kind.
@@ -134,8 +134,8 @@ priv fn s29_prefill(
     dev: Dev,
     p: pack.Pack,
     g: pack.Section,
-    kv0: KvCache,
-    kv1: KvCache,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
     w: RunW,
     lctx: LoopDev,
     lane: u64,
@@ -144,7 +144,7 @@ priv fn s29_prefill(
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let sink: Vec<f32> = Vec.with_capacity(0u64)
     let tail: Vec<f32> = Vec.with_capacity(0u64)
-    let _ = forward_looped_res(mut rr, dev, p, g, prompt, 0u64, kv0, kv1, w, lctx, false, mut sink,
+    let _ = forward_looped_res(mut rr, dev, p, g, prompt, 0u64, mut kv0, mut kv1, w, lctx, false, mut sink,
         mut tail, lane)?
 }
 
@@ -154,8 +154,8 @@ priv fn s29_ref_step(
     dev: Dev,
     p: pack.Pack,
     g: pack.Section,
-    ka: KvCache,
-    kb: KvCache,
+    mut ka: KvCache,
+    mut kb: KvCache,
     w: RunW,
     lctx: LoopDev,
     tok: u32,
@@ -165,7 +165,7 @@ priv fn s29_ref_step(
     let one: [u32; 1] = [tok]
     let sink: Vec<f32> = Vec.with_capacity(0u64)
     let tail: Vec<f32> = Vec.with_capacity(0u64)
-    forward_looped_res(mut rr, dev, p, g, one, at, ka, kb, w, lctx, false, mut sink,
+    forward_looped_res(mut rr, dev, p, g, one, at, mut ka, mut kb, w, lctx, false, mut sink,
         mut tail, 0u64)?
 }
 
@@ -239,7 +239,7 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
         // start from identical KV.
         for i in 0..LANES8 {
             let pr = s29_slice(flat.view_of(), offs[i], lens[i])
-            s29_prefill(mut rr, dev, p, g, kv0, kv1, w, lctx, i, pr.view_of())?
+            s29_prefill(mut rr, dev, p, g, mut kv0, mut kv1, w, lctx, i, pr.view_of())?
         }
 
         // The reference arm's prefills, into the one-lane view's lane 0 (the pair's lane 0) in the
@@ -247,7 +247,7 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
         // past the position being computed).
         for i in 0..LANES8 {
             let pr = s29_slice(flat.view_of(), offs[i], lens[i])
-            s29_prefill(mut rr, dev, p, g, kref0, kref1, w, lctx, 0u64, pr.view_of())?
+            s29_prefill(mut rr, dev, p, g, mut kref0, mut kref1, w, lctx, 0u64, pr.view_of())?
         }
 
         // The decode token and position each lane steps at: its prompt's first token at its length.
@@ -277,7 +277,7 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
         // Arm C first (the reference): one decode step per lane on the one-lane view.
         let refs: Vec<Vec<f32>> = Vec.with_capacity(LANES8)
         for i in 0..LANES8 {
-            let lg = s29_ref_step(mut rr, dev, p, g, kref0, kref1, w, lctx, toks[i], ats[i])?
+            let lg = s29_ref_step(mut rr, dev, p, g, mut kref0, mut kref1, w, lctx, toks[i], ats[i])?
             refs.push(lg)
         }
 
@@ -286,7 +286,7 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
         // own position before attending, so the arms share the pair safely).
         for i in 0..LANES8 {
             let pr = s29_slice(flat.view_of(), offs[i], lens[i])
-            s29_prefill(mut rr, dev, p, g, kv0, kv1, w, lctx, i, pr.view_of())?
+            s29_prefill(mut rr, dev, p, g, mut kv0, mut kv1, w, lctx, i, pr.view_of())?
         }
 
         // Arm A: the l8 step, elem4 form, recorded for the phase breakdown.
@@ -296,7 +296,7 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
             mut r7, dev, p, g, t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(), t4.view_of(),
             t5.view_of(), t6.view_of(), t7.view_of(),
             ats[0u64], ats[1u64], ats[2u64], ats[3u64], ats[4u64], ats[5u64], ats[6u64],
-            ats[7u64], kv0, kv1, w, lctx, true, mut coreA, mut phA, false)?
+            ats[7u64], mut kv0, mut kv1, w, lctx, true, mut coreA, mut phA, false)?
 
         // Arm B: the fallback's exact calls -- lanes 0..3 on the cache itself, lanes 4..7 through
         // the four-lane view, both stock forward_looped_res4, recorded.
@@ -304,7 +304,7 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
         let phB: Vec<f32> = Vec.with_capacity(0u64)
         let ha = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g,
             t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
-            ats[0u64], ats[1u64], ats[2u64], ats[3u64], kv0, kv1, w, lctx, true, step_eager(),
+            ats[0u64], ats[1u64], ats[2u64], ats[3u64], mut kv0, mut kv1, w, lctx, true, step_eager(),
             mut coreB, mut phB)?
         let coreB2: Vec<f32> = Vec.with_capacity(0u64)
         let phB2: Vec<f32> = Vec.with_capacity(0u64)
@@ -312,7 +312,7 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
         let v1 = kv_view4(kv1, 4u64, 5u64, 6u64, 7u64)?
         let hb = forward_looped_res4(mut r4, mut r5, mut r6, mut r7, dev, p, g,
             t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
-            ats[4u64], ats[5u64], ats[6u64], ats[7u64], v0, v1, w, lctx, true, step_eager(),
+            ats[4u64], ats[5u64], ats[6u64], ats[7u64], mut v0, mut v1, w, lctx, true, step_eager(),
             mut coreB2, mut phB2)?
 
         // Arm D: the l8 step with elem8 (one *_8 launch per elementwise site), recorded.
@@ -322,7 +322,7 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
             mut r7, dev, p, g, t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(), t4.view_of(),
             t5.view_of(), t6.view_of(), t7.view_of(),
             ats[0u64], ats[1u64], ats[2u64], ats[3u64], ats[4u64], ats[5u64], ats[6u64],
-            ats[7u64], kv0, kv1, w, lctx, true, mut coreD, mut phD, true)?
+            ats[7u64], mut kv0, mut kv1, w, lctx, true, mut coreD, mut phD, true)?
 
         // Gather the arms' logits per lane.
         let armA: Vec<Vec<f32>> = Vec.with_capacity(LANES8)
@@ -434,7 +434,7 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
                 t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
                 ats[0u64] + 1u64 + k, ats[1u64] + 1u64 + k, ats[2u64] + 1u64 + k,
                 ats[3u64] + 1u64 + k, ats[4u64] + 1u64 + k, ats[5u64] + 1u64 + k,
-                ats[6u64] + 1u64 + k, ats[7u64] + 1u64 + k, kv0, kv1, w, lctx, false,
+                ats[6u64] + 1u64 + k, ats[7u64] + 1u64 + k, mut kv0, mut kv1, w, lctx, false,
                 mut coreT, mut phT, false)?
         }
         cuda.Gpu.sync()?
@@ -445,13 +445,13 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
             let _ = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g,
                 t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
                 ats[0u64] + 1u64 + k, ats[1u64] + 1u64 + k, ats[2u64] + 1u64 + k,
-                ats[3u64] + 1u64 + k, kv0, kv1, w, lctx, false, step_eager(), mut coreT, mut phT)?
+                ats[3u64] + 1u64 + k, mut kv0, mut kv1, w, lctx, false, step_eager(), mut coreT, mut phT)?
             let w0 = kv_view4(kv0, 4u64, 5u64, 6u64, 7u64)?
             let w1 = kv_view4(kv1, 4u64, 5u64, 6u64, 7u64)?
             let _ = forward_looped_res4(mut r4, mut r5, mut r6, mut r7, dev, p, g,
                 t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
                 ats[4u64] + 1u64 + k, ats[5u64] + 1u64 + k, ats[6u64] + 1u64 + k,
-                ats[7u64] + 1u64 + k, w0, w1, w, lctx, false, step_eager(), mut coreT, mut phT)?
+                ats[7u64] + 1u64 + k, mut w0, mut w1, w, lctx, false, step_eager(), mut coreT, mut phT)?
         }
         cuda.Gpu.sync()?
         let msB = (std.sys.Clock.now() - t0b).to_f32() / 1.0e6f32 / S29_STEPS.to_f32()
@@ -463,7 +463,7 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
                 t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
                 ats[0u64] + 1u64 + k, ats[1u64] + 1u64 + k, ats[2u64] + 1u64 + k,
                 ats[3u64] + 1u64 + k, ats[4u64] + 1u64 + k, ats[5u64] + 1u64 + k,
-                ats[6u64] + 1u64 + k, ats[7u64] + 1u64 + k, kv0, kv1, w, lctx, false,
+                ats[6u64] + 1u64 + k, ats[7u64] + 1u64 + k, mut kv0, mut kv1, w, lctx, false,
                 mut coreT, mut phT, true)?
         }
         cuda.Gpu.sync()?

@@ -88,8 +88,8 @@ priv fn ref_generate(
     prompt: [u32],
     want: u64,
     seed: u64,
-    ka: KvCache,
-    kb: KvCache,
+    mut ka: KvCache,
+    mut kb: KvCache,
     w: RunW,
     lctx: LoopDev,
 ) -> RefOut
@@ -97,7 +97,7 @@ priv fn ref_generate(
     fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
     let sink: Vec<f32> = Vec.with_capacity(0u64)
     let tail: Vec<f32> = Vec.with_capacity(0u64)
-    let first = forward_looped_res(mut r, dev, p, g, prompt, 0u64, ka, kb, w, lctx, false, mut sink,
+    let first = forward_looped_res(mut r, dev, p, g, prompt, 0u64, mut ka, mut kb, w, lctx, false, mut sink,
         mut tail, 0u64)?
     let out: Vec<u32> = Vec.with_capacity(want + 1u64)
     let gaps: Vec<f32> = Vec.with_capacity(want + 1u64)
@@ -109,7 +109,7 @@ priv fn ref_generate(
         let tok = pick(cur.view_of(), 0.0f32, seed + t).to_u32()
         out.push(tok)
         let one: [u32; 1] = [tok]
-        let next = forward_looped_res(mut r, dev, p, g, one, pos + t, ka, kb, w, lctx, false,
+        let next = forward_looped_res(mut r, dev, p, g, one, pos + t, mut ka, mut kb, w, lctx, false,
             mut sink, mut tail, 0u64)?
         cur = next
         t = t + 1u64
@@ -187,10 +187,10 @@ test "four slots on one schedule answer what each request answers alone" {
         // reallocated, which is what the shim's 4096-buffer registry and a server both require.
         let ka = kv_new_sized(1u64, ref_cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let kb = kv_new_sized(1u64, ref_cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let r0a = ref_generate(mut rr, dev, p, g, p0, want0, 1u64, ka, kb, w, lctx) catch { failure => { p.close()?; fail failure } }
-        let r1a = ref_generate(mut rr, dev, p, g, p1, want1, 1u64, ka, kb, w, lctx) catch { failure => { p.close()?; fail failure } }
-        let r2a = ref_generate(mut rr, dev, p, g, p2, want2, 1u64, ka, kb, w, lctx) catch { failure => { p.close()?; fail failure } }
-        let r3a = ref_generate(mut rr, dev, p, g, p3, want3, 1u64, ka, kb, w, lctx) catch { failure => { p.close()?; fail failure } }
+        let r0a = ref_generate(mut rr, dev, p, g, p0, want0, 1u64, mut ka, mut kb, w, lctx) catch { failure => { p.close()?; fail failure } }
+        let r1a = ref_generate(mut rr, dev, p, g, p1, want1, 1u64, mut ka, mut kb, w, lctx) catch { failure => { p.close()?; fail failure } }
+        let r2a = ref_generate(mut rr, dev, p, g, p2, want2, 1u64, mut ka, mut kb, w, lctx) catch { failure => { p.close()?; fail failure } }
+        let r3a = ref_generate(mut rr, dev, p, g, p3, want3, 1u64, mut ka, mut kb, w, lctx) catch { failure => { p.close()?; fail failure } }
 
         // The subject: one cache of four, four slots, one schedule.
         let kv0 = kv_new_sized(4u64, ref_cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
@@ -267,7 +267,7 @@ test "four slots on one schedule answer what each request answers alone" {
         // lanes 1-3 already hold positions 14, 4 and 7. What it answers must be what it answers alone.
         let p4: [u32; 6] = [271u32, 4421u32, 923u32, 1137u32, 596u32, 315u32]
         let want4 = 3u64
-        let r4a = ref_generate(mut rr, dev, p, g, p4, want4, 1u64, ka, kb, w, lctx) catch { failure => { p.close()?; fail failure } }
+        let r4a = ref_generate(mut rr, dev, p, g, p4, want4, 1u64, mut ka, mut kb, w, lctx) catch { failure => { p.close()?; fail failure } }
 
         let slots2: Vec<Slot> = Vec.with_capacity(4u64)
         slots2.push(slot_open(p0, want0, 0.0f32, 1u64))
@@ -312,9 +312,9 @@ test "four slots on one schedule answer what each request answers alone" {
         let wa = kv_new_sized(1u64, wrap_cap, wrap_win, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let wb = kv_new_sized(1u64, wrap_cap, wrap_win, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         std.sys.Stdio.write_out("  wrap: reference for the long request, 2058 positions one at a time\n") catch { _ => () }
-        let g0 = ref_generate(mut rr, dev, p, g, pw0, 3u64, 1u64, wa, wb, w, lctx) catch { failure => { p.close()?; fail failure } }
+        let g0 = ref_generate(mut rr, dev, p, g, pw0, 3u64, 1u64, mut wa, mut wb, w, lctx) catch { failure => { p.close()?; fail failure } }
         std.sys.Stdio.write_out("  wrap: reference for the short request\n") catch { _ => () }
-        let g1 = ref_generate(mut rr, dev, p, g, pw1, 2u64, 1u64, wa, wb, w, lctx) catch { failure => { p.close()?; fail failure } }
+        let g1 = ref_generate(mut rr, dev, p, g, pw1, 2u64, 1u64, mut wa, mut wb, w, lctx) catch { failure => { p.close()?; fail failure } }
         std.sys.Stdio.write_out("  wrap: the four-lane engine, lanes 2 and 3 empty and parked\n") catch { _ => () }
         let kvw0 = kv_new_sized(4u64, wrap_cap, wrap_win, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let kvw1 = kv_new_sized(4u64, wrap_cap, wrap_win, KV_GROUP) catch { failure => { p.close()?; fail failure } }

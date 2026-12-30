@@ -25,7 +25,7 @@ fn core_layer(
     step: u64,
     x_in: [f32],
     pos: u64,
-    kv: KvCache,
+    mut kv: KvCache,
     w: RunW,
     lctx: LoopDev,
     lhost: LoopDev,
@@ -81,7 +81,7 @@ fn core_layer(
         rotate_heads(mut key_new.view_of_mut(), N_HEAD_KV, rope.cos.view_of(), rope.sin.view_of())
     }
     let seen = pos + 1u64
-    kv_write(kv, 0u64, l, pos, key_new.view_of(), val_new.view_of())?
+    kv_write(mut kv, 0u64, l, pos, key_new.view_of(), val_new.view_of())?
     let attn = kv_attend(kv, 0u64, l, q.view_of(), seen)?
     for i in 0..qd {
         attn[i] = attn[i] * sigmoid(qg[qd + i])
@@ -170,8 +170,8 @@ pub fn forward_looped_at(
     tokens: [u32],
     at: u64,
     mut trace: Vec<f32>,
-    kv0: KvCache,
-    kv1: KvCache,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
     mut spent: Vec<f32>,
     w: RunW,
     lctx: LoopDev,
@@ -188,7 +188,7 @@ pub fn forward_looped_at(
     // weight traffic, for nothing. The card cache is keyed by position, so the coda overwrites exactly the
     // slots pass 0 would have written and the numbers are unchanged -- the oracle and zeroed-adapter gates
     // both still pass at bit equality.
-    let _base = forward_at(dev, p, g, tokens, at, mut trace, kv0, mut spent, mut caps, CORE_END)?
+    let _base = forward_at(dev, p, g, tokens, at, mut trace, mut kv0, mut spent, mut caps, CORE_END)?
     if caps.len() != 2u64 * EMBED * tokens.len() {
         fail LoadError.HostCacheOffset
     }
@@ -228,7 +228,7 @@ pub fn forward_looped_at(
                 }
             }
             let nb = (l - CORE_START) * 4u64 * EMBED
-            r = core_layer(dev, p, g, elem, l, i, r.view_of(), at + t, kv1, w, lctx, lhost, true, mut core_spent,
+            r = core_layer(dev, p, g, elem, l, i, r.view_of(), at + t, mut kv1, w, lctx, lhost, true, mut core_spent,
                 norms.view_of()[nb..nb + EMBED],
                 norms.view_of()[nb + EMBED..nb + 2u64 * EMBED],
                 norms.view_of()[nb + 2u64 * EMBED..nb + 3u64 * EMBED],
@@ -242,7 +242,7 @@ pub fn forward_looped_at(
         // the coda: layers after the core, once, on the stream pass 1 produced
         for l in CORE_END..N_LAYER {
             let nb = (l - CORE_START) * 4u64 * EMBED
-            r = core_layer(dev, p, g, elem, l, 0u64, r.view_of(), at + t, kv0, w, lctx, lhost, false, mut core_spent,
+            r = core_layer(dev, p, g, elem, l, 0u64, r.view_of(), at + t, mut kv0, w, lctx, lhost, false, mut core_spent,
                 norms.view_of()[nb..nb + EMBED],
                 norms.view_of()[nb + EMBED..nb + 2u64 * EMBED],
                 norms.view_of()[nb + 2u64 * EMBED..nb + 3u64 * EMBED],
@@ -290,13 +290,13 @@ test "a zeroed adapter makes the looped pass reproduce the base logits" {
         let spent: Vec<f32> = Vec.with_capacity(0u64)
         let caps: Vec<f32> = Vec.with_capacity(2u64 * EMBED * 5u64)
         let base_kv = kv_new_sized(1u64, tokens.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let base = forward_at(dev, p, gguf, tokens, 0u64, mut trace, base_kv, mut spent, mut caps) catch { failure => { p.close()?; fail failure } }
+        let base = forward_at(dev, p, gguf, tokens, 0u64, mut trace, mut base_kv, mut spent, mut caps) catch { failure => { p.close()?; fail failure } }
         kv_free(base_kv)
 
         let kv0 = kv_new_sized(1u64, tokens.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let kv1 = kv_new_sized(1u64, tokens.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let sink: Vec<f32> = Vec.with_capacity(0u64)
-        let looped = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, kv0, kv1, mut spent, wz, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        let looped = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, mut kv0, mut kv1, mut spent, wz, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
         kv_free(kv0)
         kv_free(kv1)
         p.close()?
@@ -343,7 +343,7 @@ test "the looped forward matches the numpy oracle on the fixture prompt" {
         let kv0 = kv_new_sized(1u64, tokens.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let kv1 = kv_new_sized(1u64, tokens.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let sink: Vec<f32> = Vec.with_capacity(0u64)
-        let mine = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, kv0, kv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        let mine = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, mut kv0, mut kv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
         kv_free(kv0)
         kv_free(kv1)
         p.close()?
@@ -427,7 +427,7 @@ test "the entry moves the anchor by the amount the oracle reports" {
         let spent: Vec<f32> = Vec.with_capacity(0u64)
         let caps: Vec<f32> = Vec.with_capacity(2u64 * EMBED * 5u64)
         let kv = kv_new_sized(1u64, tokens.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let _base = forward_at(dev, p, gguf, tokens, 0u64, mut trace, kv, mut spent, mut caps, CORE_END) catch { failure => { p.close()?; fail failure } }
+        let _base = forward_at(dev, p, gguf, tokens, 0u64, mut trace, mut kv, mut spent, mut caps, CORE_END) catch { failure => { p.close()?; fail failure } }
         kv_free(kv)
         p.close()?
 
@@ -468,7 +468,7 @@ test "dump the pass-1 core stream for comparison" {
         let sink: Vec<f32> = Vec.with_capacity(CORE_LEN * EMBED)
         let kv0 = kv_new_sized(1u64, tokens.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let kv1 = kv_new_sized(1u64, tokens.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let _logits = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, kv0, kv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        let _logits = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, mut kv0, mut kv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
         kv_free(kv0)
         kv_free(kv1)
         p.close()?
@@ -509,15 +509,15 @@ test "one token at a time lands where the batch lands" {
         // the batch: all six tokens in one pass
         let b0 = kv_new_sized(1u64, 6u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let b1 = kv_new_sized(1u64, 6u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let batch = forward_looped_at(dev, p, gguf, six, 0u64, mut trace, b0, b1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        let batch = forward_looped_at(dev, p, gguf, six, 0u64, mut trace, mut b0, mut b1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
         kv_free(b0)
         kv_free(b1)
 
         // the served path: five, then one more at position 5
         let i0 = kv_new_sized(1u64, 6u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let i1 = kv_new_sized(1u64, 6u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let _pre = forward_looped_at(dev, p, gguf, five, 0u64, mut trace, i0, i1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
-        let stepped = forward_looped_at(dev, p, gguf, one, 5u64, mut trace, i0, i1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        let _pre = forward_looped_at(dev, p, gguf, five, 0u64, mut trace, mut i0, mut i1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        let stepped = forward_looped_at(dev, p, gguf, one, 5u64, mut trace, mut i0, mut i1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
         kv_free(i0)
         kv_free(i1)
         p.close()?
@@ -556,11 +556,11 @@ test "measure where a looped token spends its time" {
 
         // prefill, then six decode steps, so the numbers describe the served shape
         let t0 = std.sys.Clock.now()
-        let _pre = forward_looped_at(dev, p, gguf, five, 0u64, mut trace, kv0, kv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        let _pre = forward_looped_at(dev, p, gguf, five, 0u64, mut trace, mut kv0, mut kv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
         let prefill = std.sys.Clock.now() - t0
         let t1 = std.sys.Clock.now()
         for i in 0..6u64 {
-            let _l = forward_looped_at(dev, p, gguf, one, five.len() + i, mut trace, kv0, kv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+            let _l = forward_looped_at(dev, p, gguf, one, five.len() + i, mut trace, mut kv0, mut kv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
         }
         let decode = std.sys.Clock.now() - t1
         kv_free(kv0)

@@ -45,7 +45,7 @@ test "s7v2 h32 parity on a live cache: 64 queries against 8 shipped calls" {
             for p in 0..cap - 1u64 {
                 let kw = blood_inference.pattern(KV_ROWS, 3u64 + p * 7u64)
                 let vw = blood_inference.pattern(KV_ROWS, 5u64 + p * 11u64)
-                kv_write(c, 0u64, layer, p, kw.view_of(), vw.view_of())?
+                kv_write(mut c, 0u64, layer, p, kw.view_of(), vw.view_of())?
             }
             let l = kv_layer_at(c, 0u64, layer)?
             let g = l.groups
@@ -146,7 +146,7 @@ test "s7v2b dead-cell scores must not win the tile max (H32)" {
                     kw[128u64 + i] = q64v[i]
                 }
             }
-            kv_write(c, 0u64, layer, p, kw.view_of(), vw.view_of())?
+            kv_write(mut c, 0u64, layer, p, kw.view_of(), vw.view_of())?
         }
         cuda.Gpu.kv_attn_batch_h32(l.cells, l.scales, q64, out64, part64,
             pos0 + 1u64, 64u64, l.cap, g, false, none, none, false)?
@@ -246,7 +246,7 @@ test "s7v2c h32 parity at cap 1024, npos 1, groups 16 (the chunk-64 first-chunk 
         for p in 0..cap {
             let kw = blood_inference.pattern(KV_ROWS, 3u64 + p * 7u64)
             let vw = blood_inference.pattern(KV_ROWS, 5u64 + p * 11u64)
-            kv_write(c, 0u64, layer, p, kw.view_of(), vw.view_of())?
+            kv_write(mut c, 0u64, layer, p, kw.view_of(), vw.view_of())?
         }
         let l = kv_layer_at(c, 0u64, layer)?
         let g = l.groups

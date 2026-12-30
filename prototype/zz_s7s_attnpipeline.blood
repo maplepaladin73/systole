@@ -109,7 +109,7 @@ test "s7s the staging ring answers the shipped kernel bit-for-bit" {
         cuda.Gpu.upload(c.lanes[0u64].scratch.q, q.view_of())?
         let kw = blood_inference.pattern(KV_ROWS, 3u64)
         let vw = blood_inference.pattern(KV_ROWS, 5u64)
-        kv_write(c, 0u64, S7S_LAYER, S7S_CAP - 1u64, kw.view_of(), vw.view_of())?
+        kv_write(mut c, 0u64, S7S_LAYER, S7S_CAP - 1u64, kw.view_of(), vw.view_of())?
         let l = kv_layer_at(c, 0u64, S7S_LAYER)?
         let sc = c.lanes[0u64].scratch
         let npos0 = S7S_CAP - 8u64
@@ -179,7 +179,7 @@ test "s7s the staging ring answers the shipped kernel bit-for-bit" {
         // that straddles the ring (pos0 = 29..36).  The depth twins must agree bit-for-bit with
         // the shipped wrap kernel there too (same snapshot resolution and mask text).
         let one = kv_new_ranged_auto(1u64, 64u64, 32u64, 0u64, 4u64)?
-        s7s_fill(one, 0u64, 0u64, 29u64, 100u64)?
+        s7s_fill(mut one, 0u64, 0u64, 29u64, 100u64)?
         cuda.Gpu.sync()?
         let wl = kv_layer_at(one, 0u64, 0u64)?
         let wsc = one.lanes[0u64].scratch
@@ -195,7 +195,7 @@ test "s7s the staging ring answers the shipped kernel bit-for-bit" {
         }
         // the shipped wrap kernel's answer, then the depth twins on the same snapshot/write
         kv_snap_dev8(one, 0u64, 0u64, 29u64)?
-        kv_put_dev8(one, 0u64, 0u64, 29u64,
+        kv_put_dev8(mut one, 0u64, 0u64, 29u64,
             kvs[0u64], kvs[1u64], kvs[2u64], kvs[3u64],
             kvs[4u64], kvs[5u64], kvs[6u64], kvs[7u64])?
         // eight distinct outputs (the eight positions of this batch differ once the window
@@ -252,7 +252,7 @@ test "s7s the staging ring answers the shipped kernel bit-for-bit" {
         // is also what the scratch part8 holds (gmax = 1 for cap 64 / group 64).
         let tw = kv_new_ranged_split(1u64, 64u64, 32u64, 64u64, 64u64, 1u64, 4u64)?
         for p in 0..40u64 {
-            kv_write(tw, 0u64, 3u64, p, kw.view_of(), vw.view_of())?
+            kv_write(mut tw, 0u64, 3u64, p, kw.view_of(), vw.view_of())?
         }
         let tl = kv_layer_at(tw, 0u64, 3u64)?
         let tsc = tw.lanes[0u64].scratch
@@ -293,13 +293,13 @@ test "s7s the staging ring answers the shipped kernel bit-for-bit" {
     }
 }
 
-priv fn s7s_fill(c: KvCache, lane: u64, layer: u64, upto: u64, seed: u64)
+priv fn s7s_fill(mut c: KvCache, lane: u64, layer: u64, upto: u64, seed: u64)
     -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     for p in 0..upto {
         let kv = cuda.Gpu.alloc(2u64 * KV_ROWS * 4u64)?
         let pat = blood_inference.pattern(2u64 * KV_ROWS, seed + p * 13u64)
         cuda.Gpu.upload(kv, pat.view_of())?
-        kv_put_dev(c, lane, layer, p, kv)?
+        kv_put_dev(mut c, lane, layer, p, kv)?
         cuda.Gpu.release(kv)?
     }
 }
@@ -311,7 +311,7 @@ test "s7s the staging ring rate at 262136, depths 2/4/8 against the shipped kern
         cuda.Gpu.upload(c.lanes[0u64].scratch.q, q.view_of())?
         let kw = blood_inference.pattern(KV_ROWS, 3u64)
         let vw = blood_inference.pattern(KV_ROWS, 5u64)
-        kv_write(c, 0u64, S7S_LAYER, S7S_CAP - 1u64, kw.view_of(), vw.view_of())?
+        kv_write(mut c, 0u64, S7S_LAYER, S7S_CAP - 1u64, kw.view_of(), vw.view_of())?
         let l = kv_layer_at(c, 0u64, S7S_LAYER)?
         let sc = c.lanes[0u64].scratch
         let npos0 = S7S_CAP - 8u64
@@ -374,14 +374,14 @@ test "s7s the prefill chunk at 262144 with BLOOD_ATTN_DEPTH" {
         let ph: Vec<f32> = Vec.with_capacity(8u64)
 
         let _warm = forward_prefill(mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg,
-            mut rh, dev, p, g, q0, at8, s0, s1, w, lctx, false, true, mut ph) catch {
+            mut rh, dev, p, g, q0, at8, mut s0, mut s1, w, lctx, false, true, mut ph) catch {
             failure => { p.close()?; fail failure }
         }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
 
         let t0 = std.sys.Clock.now()
         let _got = forward_prefill(mut ra, mut rb, mut rc, mut rd, mut re, mut rf, mut rg,
-            mut rh, dev, p, g, q0, at8, s0, s1, w, lctx, false, true, mut ph) catch {
+            mut rh, dev, p, g, q0, at8, mut s0, mut s1, w, lctx, false, true, mut ph) catch {
             failure => { p.close()?; fail failure }
         }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
