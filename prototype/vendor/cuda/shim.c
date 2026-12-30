@@ -3991,6 +3991,8 @@ static void * g_kernel_elem_silu64 = 0;
 static void * g_kernel_res_gate64 = 0;
 static void * g_kernel_res_copy64 = 0;
 static void * g_kernel_res_qk64 = 0;
+static void * g_kernel_res_norm_add64 = 0;
+static void * g_kernel_res_qkv64 = 0;
 static void * g_kernel_copy_flat64 = 0;
 static void * g_kernel_loop_mixer_64 = 0;
 static void * g_kernel_loop_entry_64 = 0;
@@ -9822,6 +9824,98 @@ static const char * BI_A4_SRC =
     "    y[(long long) t * rows + r] = acc * (ts * gs[t]);\n"
     "  }\n"
     "}\n"
+    "\n"
+    "// --- s27 BLOOD_PREFILL_FUSE twins (default off): fused prefill epilogues for the chunk path.\n"
+    "// Each kernel is the stock kernel's body verbatim plus one arm, so every output element is\n"
+    "// computed by the same expression as the two launches it replaces -- bit-parity by construction.\n"
+    "extern \"C\" __global__ void res_norm_add64(float * __restrict__ x, const float * __restrict__ src,\n"
+    "    const float * __restrict__ w, float * __restrict__ dst, long long woff, long long n,\n"
+    "    long long rows, float eps) {\n"
+    "  __shared__ float red[32];\n"
+    "  __shared__ float total;\n"
+    "  const int row = blockIdx.y;\n"
+    "  if (row >= rows) return;\n"
+    "  const float * s = src + (long long) row * n;\n"
+    "  float * xr = x + (long long) row * n;\n"
+    "  float * d = (dst == 0) ? 0 : dst + (long long) row * n;\n"
+    "  float sumsq = 0.0f;\n"
+    "  for (int i = threadIdx.x; i < n; i += blockDim.x) sumsq += s[i] * s[i];\n"
+    "  for (int off = 16; off > 0; off >>= 1) sumsq += __shfl_down_sync(0xffffffffu, sumsq, off);\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  if (lane == 0) red[warp] = sumsq;\n"
+    "  __syncthreads();\n"
+    "  if (threadIdx.x == 0) {\n"
+    "    float t = 0.0f;\n"
+    "    for (int k = 0; k < (int) (blockDim.x >> 5); ++k) t += red[k];\n"
+    "    total = t;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const float inv = rsqrtf(total / (float) n + eps);\n"
+    "  for (int i = threadIdx.x; i < n; i += blockDim.x) {\n"
+    "    const float v = s[i] * inv * (w == 0 ? 1.0f : w[woff + i]);\n"
+    "    if (d != 0) d[i] = v;\n"
+    "    xr[i] += v;\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "extern \"C\" __global__ void res_qkv64(float * __restrict__ q, float * __restrict__ k,\n"
+    "    const float * __restrict__ src, long long src_rows, long long koff, long long krows,\n"
+    "    long long voff, long long vsoff, float qscale,\n"
+    "    const float * __restrict__ cos, const float * __restrict__ sin,\n"
+    "    int dim, int nq, int nk, int rope, float eps, int rows) {\n"
+    "  __shared__ float red[32];\n"
+    "  __shared__ float inv;\n"
+    "  const int row = blockIdx.y;\n"
+    "  if (row >= rows) return;\n"
+    "  const int blk = blockIdx.x;\n"
+    "  if (blk >= nq + nk) {\n"
+    "    /* the value copy res_copy64 launched separately: one block a KV head row, the same\n"
+    "       d[i] = s[i] over the same range (voff + h*dim, dim elements, h in [0, nk)) */\n"
+    "    const int h = blk - nq - nk;\n"
+    "    if (h >= nk) return;\n"
+    "    float * d = k + (long long) row * krows + voff + (long long) h * dim;\n"
+    "    const float * s = src + (long long) row * src_rows + vsoff + (long long) h * dim;\n"
+    "    for (int i = threadIdx.x; i < dim; i += blockDim.x) d[i] = s[i];\n"
+    "    return;\n"
+    "  }\n"
+    "  const int isq = blk < nq;\n"
+    "  const int h = isq ? blk : (blk - nq);\n"
+    "  if (!isq && h >= nk) return;\n"
+    "  const float * srow = src + (long long) row * src_rows;\n"
+    "  const float * pr = srow + (isq ? 0 : koff) + (long long) h * dim;\n"
+    "  float * qd = q + (long long) row * nq * dim + (long long) h * dim;\n"
+    "  float * kd = k + (long long) row * krows + (long long) h * dim;\n"
+    "  float * dst = isq ? qd : kd;\n"
+    "  float sumsq = 0.0f;\n"
+    "  for (int i = threadIdx.x; i < dim; i += blockDim.x) sumsq += pr[i] * pr[i];\n"
+    "  for (int off = 16; off > 0; off >>= 1) sumsq += __shfl_down_sync(0xffffffffu, sumsq, off);\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  if (lane == 0) red[warp] = sumsq;\n"
+    "  __syncthreads();\n"
+    "  if (threadIdx.x == 0) {\n"
+    "    float t = 0.0f;\n"
+    "    for (int w2 = 0; w2 < (int) (blockDim.x >> 5); ++w2) t += red[w2];\n"
+    "    inv = rsqrtf(t / (float) dim + eps);\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const float sc = inv * (isq ? qscale : 1.0f);\n"
+    "  if (rope == 0) {\n"
+    "    for (int i = threadIdx.x; i < dim; i += blockDim.x) dst[i] = pr[i] * sc;\n"
+    "    return;\n"
+    "  }\n"
+    "  const int half = dim >> 1;\n"
+    "  const float * cr = cos + (long long) row * half;\n"
+    "  const float * sr = sin + (long long) row * half;\n"
+    "  for (int i = threadIdx.x; i < half; i += blockDim.x) {\n"
+    "    const float a = pr[i] * sc;\n"
+    "    const float b = pr[i + half] * sc;\n"
+    "    dst[i] = a * cr[i] - b * sr[i];\n"
+    "    dst[i + half] = b * cr[i] + a * sr[i];\n"
+    "  }\n"
+    "}\n"
+    "\n"
     "\n";
 
 static int32_t bi_kernels_init(void) {
@@ -10050,6 +10144,8 @@ static int32_t bi_kernels_init(void) {
     void * fn_res_gate64 = 0;
     void * fn_res_copy64 = 0;
     void * fn_res_qk64 = 0;
+    void * fn_res_norm_add64 = 0;
+    void * fn_res_qkv64 = 0;
     void * fn_copy_flat64 = 0;
     void * fn_loop_mixer_64 = 0;
     void * fn_loop_entry_64 = 0;
@@ -10146,6 +10242,8 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_res_gate64, mod, "res_gate64") != 0
         || cu_fn(&fn_res_copy64, mod, "res_copy64") != 0
         || cu_fn(&fn_res_qk64, mod, "res_qk64") != 0
+        || cu_fn(&fn_res_norm_add64, mod, "res_norm_add64") != 0
+        || cu_fn(&fn_res_qkv64, mod, "res_qkv64") != 0
         || cu_fn(&fn_copy_flat64, mod, "copy_flat64") != 0
         || cu_fn(&fn_loop_mixer_64, mod, "loop_mixer_64") != 0
         || cu_fn(&fn_loop_entry_64, mod, "loop_entry_64") != 0
@@ -10254,6 +10352,8 @@ static int32_t bi_kernels_init(void) {
     g_kernel_res_gate64 = fn_res_gate64;
     g_kernel_res_copy64 = fn_res_copy64;
     g_kernel_res_qk64 = fn_res_qk64;
+    g_kernel_res_norm_add64 = fn_res_norm_add64;
+    g_kernel_res_qkv64 = fn_res_qkv64;
     g_kernel_copy_flat64 = fn_copy_flat64;
     g_kernel_loop_mixer_64 = fn_loop_mixer_64;
     g_kernel_loop_entry_64 = fn_loop_entry_64;
@@ -11075,6 +11175,7 @@ int32_t bi_arch_targets_device(void) {
 // is not free and the gates time real work.
 static bi_fn_culaunch g_launch_raw = 0;
 static unsigned long long g_launch_count = 0;
+static unsigned long long g_launch_total = 0;
 static unsigned long long g_launch_ns = 0;
 static int g_launch_timed = -1;
 
@@ -11097,6 +11198,7 @@ static int bi_launch_counted(void * f, unsigned gx, unsigned gy, unsigned gz,
                      + (unsigned long long) (ts1.tv_nsec - ts0.tv_nsec);
     }
     g_launch_count++;
+    g_launch_total++;
     return rc;
 }
 
@@ -11105,6 +11207,12 @@ int64_t bi_launch_count(void) {
     int64_t c = (int64_t) g_launch_count;
     g_launch_count = 0;
     return c;
+}
+
+/// Total kernel launches since process start; unlike `bi_launch_count` this never resets, so a
+/// host can print the process total at exit (BLOOD_LAUNCH_COUNT) beside the per-chunk reads.
+int64_t bi_launch_count_total(void) {
+    return (int64_t) g_launch_total;
 }
 
 /// Host nanoseconds spent inside cuLaunchKernel since the last read (zero unless
@@ -16289,6 +16397,114 @@ int32_t bi_res_qk64(int64_t q, int64_t k, int64_t src, int64_t src_rows,
      * waves of blocks instead of 0.8.  The kernel's in-block loop (`i += blockDim.x`)
      * still covers any dim, and red[32] covers up to 32 warps. */
     rc = launch(g_kernel_res_qk64, (unsigned) blocks, (unsigned) rows, 1, 128, 1, 1, 0,
+                (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+
+// s27 BLOOD_PREFILL_FUSE twin of bi_res_norm64 + bi_elem_add64: one launch computes the norm
+// into `dst` (when non-zero) and adds it into `x` in place -- the residual add the stock path
+// launches separately. Same grid/block, same reduction, same per-element expression, so the
+// result is bit-identical to the two stock launches on the same buffers. `src` and `x` must be
+// distinct buffers (they are at both call sites in layer_res64).
+int32_t bi_res_norm_add64(int64_t x, int64_t s, int64_t w, int64_t dst, int64_t woff,
+                          int64_t n, int64_t rows, int64_t eps_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (n <= 0 || rows <= 0 || rows > BI_ROWS_MAX) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_slot * sx = 0;
+    bi_slot * ss = 0;
+    bi_slot * sw = 0;
+    bi_slot * sd = 0;
+    int32_t rc = res_size(x, &sx, rows * n * 4);
+    if (rc != 0) return rc;
+    rc = res_size(s, &ss, rows * n * 4);
+    if (rc != 0) return rc;
+    if (w != 0) {
+        rc = res_size(w, &sw, (woff + n) * 4);
+        if (rc != 0) return rc;
+    }
+    if (dst != 0) {
+        rc = res_size(dst, &sd, rows * n * 4);
+        if (rc != 0) return rc;
+    }
+    int64_t x_addr = sx->address, s_addr = ss->address;
+    int64_t w_addr = (w != 0) ? sw->address : 0;
+    int64_t d_addr = (dst != 0) ? sd->address : 0;
+    int64_t i_n = n, i_rows = rows, i_woff = woff;
+    float eps;
+    int64_t eb = eps_bits;
+    memcpy(&eps, &eb, sizeof(float));
+    void * args[] = {&x_addr, &s_addr, &w_addr, &d_addr, &i_woff, &i_n, &i_rows, &eps};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    rc = launch(g_kernel_res_norm_add64, 1, (unsigned) rows, 1, 1024, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// s27 BLOOD_PREFILL_FUSE twin of bi_res_qk64 + bi_res_copy64: the value copy rides the qk
+// launch as `nk` extra blocks (grid.x = nq + 2*nk). The q/k arms are bi_res_qk64's verbatim;
+// the v arm copies the same range res_copy64 copied, one block a head row, so the result is
+// bit-identical to the two stock launches on the same buffers.
+int32_t bi_res_qkv64(int64_t q, int64_t k, int64_t src, int64_t src_rows,
+                     int64_t koff, int64_t krows, int64_t voff, int64_t vsoff,
+                     int64_t qscale_bits, int64_t cos, int64_t sin,
+                     int64_t dim, int64_t nq, int64_t nk, int64_t rope, int64_t eps_bits,
+                     int64_t rows) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (dim <= 0 || dim % 2 != 0 || nq <= 0 || nk <= 0 || rows <= 0 || rows > BI_ROWS_MAX
+        || krows < nk * dim) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (voff < 0 || vsoff < 0 || krows < voff + nk * dim || src_rows < vsoff + nk * dim) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_slot * sq = 0;
+    bi_slot * sk = 0;
+    bi_slot * ss = 0;
+    bi_slot * sc = 0;
+    bi_slot * sn = 0;
+    int32_t rc = res_size(q, &sq, rows * nq * dim * 4);
+    if (rc != 0) return rc;
+    rc = res_size(k, &sk, rows * krows * 4);
+    if (rc != 0) return rc;
+    rc = res_size(src, &ss, rows * src_rows * 4);
+    if (rc != 0) return rc;
+    rc = res_size(cos, &sc, rows * (dim / 2) * 4);
+    if (rc != 0) return rc;
+    rc = res_size(sin, &sn, rows * (dim / 2) * 4);
+    if (rc != 0) return rc;
+    int64_t q_addr = sq->address, k_addr = sk->address, s_addr = ss->address;
+    int64_t c_addr = sc->address, n_addr = sn->address;
+    int64_t i_src_rows = src_rows, i_krows = krows, i_koff = koff, i_voff = voff, i_vsoff = vsoff;
+    int64_t i_dim = dim, i_nq = nq, i_nk = nk, i_rope = rope;
+    int64_t i_rows = rows;
+    float qscale, eps;
+    int64_t qb = qscale_bits, eb = eps_bits;
+    memcpy(&qscale, &qb, sizeof(float));
+    memcpy(&eps, &eb, sizeof(float));
+    void * args[] = {&q_addr, &k_addr, &s_addr, &i_src_rows, &i_koff, &i_krows, &i_voff, &i_vsoff,
+                     &qscale, &c_addr, &n_addr, &i_dim, &i_nq, &i_nk, &i_rope, &eps, &i_rows};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    rc = launch(g_kernel_res_qkv64, (unsigned) (nq + 2 * nk), (unsigned) rows, 1, 128, 1, 1, 0,
                 (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;

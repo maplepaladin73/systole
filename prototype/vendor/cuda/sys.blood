@@ -78,6 +78,8 @@ pub extern service Sys {
 
     /// Kernel launches since the last read (resets on read).
     priv fn bi_launch_count() -> i64 = "bi_launch_count"
+    /// Total kernel launches since process start; unlike `bi_launch_count` it never resets.
+    priv fn bi_launch_count_total() -> i64 = "bi_launch_count_total"
 
     /// The cross-pass mixer on the card, four lanes one launch (8.51).
     priv fn bi_loop_mixer_l4(r0: i64, r1: i64, r2: i64, r3: i64,
@@ -303,6 +305,14 @@ pub extern service Sys {
     priv fn bi_res_qk64(q: i64, k: i64, src: i64, src_rows: i64, koff: i64, krows: i64,
                         qscale_bits: i64, cos: i64, sin: i64, dim: i64, nq: i64, nk: i64,
                         rope: i64, eps_bits: i64, rows: i64) -> i32 = "bi_res_qk64";
+    /// s27 BLOOD_PREFILL_FUSE twin of `bi_res_norm64` + `bi_elem_add64` (one launch).
+    priv fn bi_res_norm_add64(x: i64, s: i64, w: i64, dst: i64, woff: i64, n: i64, rows: i64,
+                              eps_bits: i64) -> i32 = "bi_res_norm_add64";
+    /// s27 twin of `bi_res_qk64` + `bi_res_copy64` (one launch, `nk` extra blocks for v).
+    priv fn bi_res_qkv64(q: i64, k: i64, src: i64, src_rows: i64, koff: i64, krows: i64,
+                         voff: i64, vsoff: i64, qscale_bits: i64, cos: i64, sin: i64,
+                         dim: i64, nq: i64, nk: i64, rope: i64, eps_bits: i64,
+                         rows: i64) -> i32 = "bi_res_qkv64";
     priv fn bi_kv_put_b64(cells: i64, scales: i64, kv: i64, pos0: i64, cap: i64,
                           rows: i64, fp4: i64) -> i32 = "bi_kv_put_b64";
     priv fn bi_kv_snap_b64(cells: i64, scales: i64, snap_cells: i64, snap_scales: i64,

@@ -183,6 +183,17 @@ pub service Gpu {
     fn res_qk64(q: Buffer, k: Buffer, src: Buffer, src_rows: u64, koff: u64, krows: u64,
         qscale: f32, cos: Buffer, sin: Buffer, dim: u64, nq: u64, nk: u64, rope: bool,
         eps: f32, rows: u64) fails { Error }
+    /// s27 BLOOD_PREFILL_FUSE twin: `res_norm64` + `elem_add64` in one launch -- `dst` receives
+    /// the normed row (when its handle is non-zero) and `x` is incremented by it in place.
+    /// Bit-identical to the two stock calls on the same buffers. `s` and `x` must differ.
+    fn res_norm_add64(x: Buffer, s: Buffer, w: Buffer, dst: Buffer, woff: u64, n: u64,
+        rows: u64, eps: f32) fails { Error }
+    /// s27 twin: `res_qk64` + `res_copy64` in one launch; the value copy rides as `nk` extra
+    /// blocks (grid.x = nq + 2*nk), `voff`/`vsoff` the copy's dst/src offsets in the row.
+    /// Bit-identical to the two stock calls on the same buffers.
+    fn res_qkv64(q: Buffer, k: Buffer, src: Buffer, src_rows: u64, koff: u64, krows: u64,
+        voff: u64, vsoff: u64, qscale: f32, cos: Buffer, sin: Buffer, dim: u64, nq: u64,
+        nk: u64, rope: bool, eps: f32, rows: u64) fails { Error }
     /// The 64-position batch KV write and the wrapped-ring snapshot: one launch for rows positions.
     fn kv_put_b64(cells: Buffer, scales: Buffer, kv: Buffer, pos0: u64, cap: u64, rows: u64, fp4: bool) fails { Error }
     fn kv_snap_b64(cells: Buffer, scales: Buffer, snap_cells: Buffer, snap_scales: Buffer,
@@ -503,6 +514,8 @@ pub service Gpu {
 
     /// Kernel launches since the last read. Reading resets the counter.
     fn launch_count() -> u64 fails { Error }
+    /// Kernel launches since process start; never resets, for the BLOOD_LAUNCH_COUNT exit total.
+    fn launch_count_total() -> u64 fails { Error }
 
     /// Host nanoseconds spent submitting kernels since the last read, when BI_LAUNCH_TIME=1
     /// is set for the process. Reading resets the counter.
@@ -1241,6 +1254,69 @@ pub layer Live: Gpu needs { Sys } {
             src_rows.to_i64(), koff.to_i64(), krows.to_i64(), qscale.to_bits().to_i64(),
             cos.handle.to_i64(), sin.handle.to_i64(), dim.to_i64(), nq.to_i64(), nk.to_i64(), r,
             eps.to_bits().to_i64(), rows.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn res_norm_add64(x: Buffer, s: Buffer, w: Buffer, dst: Buffer, woff: u64, n: u64,
+        rows: u64, eps: f32) fails { Error } {
+        if n == 0u64 || rows == 0u64 || rows > ROWS_MAX {
+            fail Error.SizeMismatch { expected: n, actual: rows }
+        }
+        if x.bytes < rows * n * 4u64 {
+            fail Error.SizeMismatch { expected: rows * n * 4u64, actual: x.bytes }
+        }
+        if s.bytes < rows * n * 4u64 {
+            fail Error.SizeMismatch { expected: rows * n * 4u64, actual: s.bytes }
+        }
+        if dst.handle.to_i64() != 0i64 && dst.bytes < rows * n * 4u64 {
+            fail Error.SizeMismatch { expected: rows * n * 4u64, actual: dst.bytes }
+        }
+        if w.handle.to_i64() != 0i64 && w.bytes < (woff + n) * 4u64 {
+            fail Error.SizeMismatch { expected: (woff + n) * 4u64, actual: w.bytes }
+        }
+        let rc = Sys.bi_res_norm_add64(x.handle.to_i64(), s.handle.to_i64(), w.handle.to_i64(),
+            dst.handle.to_i64(), woff.to_i64(), n.to_i64(), rows.to_i64(), eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn res_qkv64(q: Buffer, k: Buffer, src: Buffer, src_rows: u64, koff: u64, krows: u64,
+        voff: u64, vsoff: u64, qscale: f32, cos: Buffer, sin: Buffer, dim: u64, nq: u64,
+        nk: u64, rope: bool, eps: f32, rows: u64) fails { Error } {
+        if dim % 2u64 != 0u64 || nq == 0u64 || nk == 0u64 || rows == 0u64 || rows > ROWS_MAX {
+            fail Error.SizeMismatch { expected: dim, actual: rows }
+        }
+        if krows < nk * dim || voff + nk * dim > krows || vsoff + nk * dim > src_rows {
+            fail Error.SizeMismatch { expected: krows, actual: voff + nk * dim }
+        }
+        if q.bytes < rows * nq * dim * 4u64 {
+            fail Error.SizeMismatch { expected: rows * nq * dim * 4u64, actual: q.bytes }
+        }
+        if k.bytes < rows * krows * 4u64 {
+            fail Error.SizeMismatch { expected: rows * krows * 4u64, actual: k.bytes }
+        }
+        if src.bytes < rows * src_rows * 4u64 {
+            fail Error.SizeMismatch { expected: rows * src_rows * 4u64, actual: src.bytes }
+        }
+        if cos.bytes < rows * (dim / 2u64) * 4u64 || sin.bytes < rows * (dim / 2u64) * 4u64 {
+            fail Error.SizeMismatch { expected: rows * (dim / 2u64) * 4u64, actual: cos.bytes }
+        }
+        let r = if rope { 1i64 } else { 0i64 }
+        let rc = Sys.bi_res_qkv64(q.handle.to_i64(), k.handle.to_i64(), src.handle.to_i64(),
+            src_rows.to_i64(), koff.to_i64(), krows.to_i64(), voff.to_i64(), vsoff.to_i64(),
+            qscale.to_bits().to_i64(), cos.handle.to_i64(), sin.handle.to_i64(), dim.to_i64(),
+            nq.to_i64(), nk.to_i64(), r, eps.to_bits().to_i64(), rows.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }
@@ -3421,6 +3497,11 @@ fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffe
     fn launch_count() -> u64 fails { Error } {
         // A monotonically growing counter cannot be negative; no error branch is needed.
         Sys.bi_launch_count().to_u64()
+    }
+
+    fn launch_count_total() -> u64 fails { Error } {
+        // Same monotonicity argument as `launch_count`: never negative.
+        Sys.bi_launch_count_total().to_u64()
     }
 
     fn launch_ns() -> u64 fails { Error } {
