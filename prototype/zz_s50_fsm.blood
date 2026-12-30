@@ -534,8 +534,8 @@ priv fn s50_time_steps(
     fsm_tok: Option<Tok>,
     steps: u64,
 ) -> u64
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
-    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    needs { blas.Blas, std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { blas.Error, std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let slots: Vec<Slot> = Vec.with_capacity(4u64)
     for _ in 0..4u64 {
         let s = slot_open_p(prompt, want, 0.0f32, 1u64, 0u64, 1.0f32, 0.0f32, 0.0f32)
