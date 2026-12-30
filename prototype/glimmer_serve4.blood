@@ -106,6 +106,9 @@ pub enum Decision {
         /// which pays a whole verify per token against a step and a third -- the win is a
         /// greedy lane's.
         spec: bool
+        /// The draft cap this request asked for with `"spec_k"`; 0 (absent) leaves the schedule's
+        /// own cap (BLOOD_SPEC_K) in force. The schedule clamps it to the verify width either way.
+        spec_k: u64
     }
 }
 
@@ -965,6 +968,8 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool, ctx: u64) -> Decis
     let presence = clamp_penalty4(told_pre)
     let frequency = clamp_penalty4(told_fre)
     let spec = json_true4(body, text_bytes("spec").view_of())
+    // s34: a request may also name its own draft cap; absent or 0 leaves the schedule's BLOOD_SPEC_K.
+    let spec_k = json_u64(body, text_bytes("spec_k").view_of()) ?? 0u64
     let no_ids: Vec<u32> = Vec.with_capacity(0u64)
     let stop_ids = json_u32_list(body, text_bytes("stop_token_ids").view_of()) ?? no_ids
     if chat {
@@ -1000,6 +1005,7 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool, ctx: u64) -> Decis
             presence: presence,
             frequency: frequency,
             spec: spec,
+            spec_k: spec_k,
         },
         .Got { strings } => Decision.Admit {
             prompt: prompt,
@@ -1015,6 +1021,7 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool, ctx: u64) -> Decis
             presence: presence,
             frequency: frequency,
             spec: spec,
+            spec_k: spec_k,
         },
     }
 }
@@ -1408,6 +1415,14 @@ fn serve_lanes(port: i32, lanes: u64)
         // lane sits in the queue. Rebuilt per iteration it would admit a chunk every step and always give it
         // to the longest prompt, which is the head-of-line behaviour §8.8 measured.
         let sched = schedule4()
+        // s34: the spec knobs, read once at startup like the schedule's -- the draft cap passed to
+        // every iteration as `spec_k` (a request's own "spec_k" overrides it for its lane), plus the
+        // width and behavior flags the schedule reads from the env itself each iteration.
+        let spec_k4 = spec_k_env()
+        let spec_w4 = spec_w_env()
+        let sa4 = if spec_always_on() { "on" } else { "off" }
+        let sf4 = if spec_feed_on() { "on" } else { "off" }
+        std.sys.Stdio.write_out("  spec: BLOOD_SPEC_K=${spec_k4} BLOOD_SPEC_W=${spec_w4} BLOOD_SPEC_ALWAYS=${sa4} BLOOD_SPEC_FEED=${sf4} (a request spec:true opts its lane in)\n") catch { _ => () }
         let pick = sched.pick
         let base_duty = sched.duty
         let target_ms = sched.target_ms
@@ -1462,10 +1477,11 @@ fn serve_lanes(port: i32, lanes: u64)
                             net.write_all(got, out.view_of()) catch { _ => () }
                             net.close(got) catch { _ => () }
                         },
-                        .Admit { prompt, want, temperature, seed, stream, top_k, top_p, stops, stop_ids, chat, presence, frequency, spec } => {
+                        .Admit { prompt, want, temperature, seed, stream, top_k, top_p, stops, stop_ids, chat, presence, frequency, spec, spec_k } => {
                             let at = free_lane(slots.view_of())
                             slots[at] = slot_open_p(prompt.view_of(), want, temperature, seed, top_k, top_p, presence, frequency)
                             slots[at].spec = spec
+                            slots[at].spec_k = spec_k
                             // A prompt that extends the cached prefix takes the pool: its cells
                             // land in the lane and prefill resumes at the cut, which is what the
                             // seconds a shared system prompt costs come down to -- one device copy.
@@ -1542,11 +1558,11 @@ fn serve_lanes(port: i32, lanes: u64)
                     // (one call per half that holds a lane, on that half's own KV rows).
                     batch_step_duty8(dev, p, g, mut kv0, mut kv1, w, lctx, duty, pick, pace,
                         mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots,
-                        spec_on)?
+                        spec_on, spec_k4)?
                 } else {
                     batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, duty, pick, pace,
                         mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots,
-                        spec_on)?
+                        spec_on, spec_k4)?
                 }
                 slots = stepped.slots
                 pace = stepped.pace
@@ -1741,6 +1757,11 @@ fn serve_lanes(port: i32, lanes: u64)
                                 finish_lane(fds[i], shown, prompt_len, ms, tok_per_s, cut4[i], stopped4[i], chat4[i], maybe_tok)
                             }
                             std.sys.Stdio.write_out("  lane ${i}: ${out_len} tokens, ${ms} ms, ${tok_per_s} tok/s\n") catch { _ => () }
+                            if slots[i].spec {
+                                // s34: a speculating lane's own verify count and accepted tokens, from
+                                // its timing cell (reset at admission).
+                                std.sys.Stdio.write_out(spec_line(i, pace.timing[i].spec_runs, pace.timing[i].spec_toks)) catch { _ => () }
+                            }
                             if prefill_timing_on() {
                                 // One summary line per lane at retirement: the phase breakdown the
                                 // lane's chunks and steps accumulated (glimmer_timing.blood).
@@ -2084,6 +2105,22 @@ test "the spec flag reaches the lane the request is admitted to" {
             assert status == "a spec request must be admitted"
         }
         .Admit { spec, .. } => assert spec,
+    }
+}
+
+test "a request's spec_k reaches the admitted lane, and absent means the schedule's own" {
+    let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"spec\":true,\"spec_k\":16}")
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "") {
+        .Admit { spec, spec_k, .. } => {
+            assert spec
+            assert spec_k == 16u64
+        },
+        .Reply { status, .. } => assert status == "a spec request must be admitted",
+    }
+    let raw2 = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"spec\":true}")
+    match decide4(raw2.view_of(), 0u64, 0u64, Option.None, true, "") {
+        .Admit { spec_k, .. } => assert spec_k == 0u64,
+        .Reply { status, .. } => assert status == "a spec request must be admitted",
     }
 }
 

@@ -1,0 +1,322 @@
+/// Gate zz_s34: the speculative-decoding tuning flags (s34), all defaulting to the shipped 8.37
+/// behavior -- BLOOD_SPEC_K (draft cap, default 8), BLOOD_SPEC_W (verify chunk width, default the
+/// stock 8 positions), BLOOD_SPEC_ALWAYS (a verify may take the chunk slot every step, not
+/// duty-gated), BLOOD_SPEC_FEED (the verify feeds the draft itself instead of padding every
+/// position with the greedy first token), and the per-request "spec_k".
+///
+/// The CPU arms pin the parsing and the pure decisions with no card: the width/draft-cap clamps,
+/// the verify chunk's token build, the chunk gate's truth table, the spec line's format, and the
+/// request's "spec_k" reaching the admitted lane.
+///
+/// The GPU arm runs the four-lane schedule three ways on a repetitive toy -- eager (spec off), the
+/// drafter disabled (`spec_k = 1`), and the drafter on at the widest cap -- plus a duty-4 pair, and
+/// asserts the load-bearing property: the speculating lane's output is token-identical to the
+/// non-spec arms, with the flags on or off. It prints spec_runs/spec_toks acceptance per verify.
+/// The flags come from the GPU window's command line (the schedule reads the same env each
+/// iteration), e.g.:
+///   BLOOD_PACK=<the pack> BLOOD_SPEC_K=16 BLOOD_SPEC_W=16 BLOOD_SPEC_ALWAYS=1 BLOOD_SPEC_FEED=1 \
+///     blood test zz_s34_spec.blood --release --show-output -k "s34 GPU"
+namespace glimmer
+
+/// A `POST /v1/completions` carrying `body`, for the request-parsing arms.
+priv fn s34_request(body: str) -> Vec<u8> {
+    let head = "POST /v1/completions HTTP/1.1\r\nHost: t\r\nContent-Length: ${std.text.len(body)}\r\n\r\n"
+    text_bytes(std.text.concat(head, body))
+}
+
+test "s34 the spec env flags read the environment, and parse like the other knobs" {
+    provide { std.sys.Host } {
+        assert spec_feed_on() == env_on(std.sys.Env.var("BLOOD_SPEC_FEED"))
+        assert spec_always_on() == env_on(std.sys.Env.var("BLOOD_SPEC_ALWAYS"))
+        assert spec_w_env() == spec_w_parse(std.sys.Env.var("BLOOD_SPEC_W"))
+        assert spec_k_env() == spec_k_parse(std.sys.Env.var("BLOOD_SPEC_K"))
+    }
+    // on/1/true/yes mean on for the bools; anything else is off (the shared env_on rule)
+    assert env_on(Option.Some("on")) && env_on(Option.Some("1"))
+    assert env_on(Option.Some("true")) && env_on(Option.Some("yes"))
+    assert !env_on(Option.Some("off")) && !env_on(Option.None) && !env_on(Option.Some(""))
+}
+
+test "s34 the verify width and the draft cap clamp to each other" {
+    // unset, empty or not a number is the stock eight-position verify
+    assert spec_w_parse(Option.None) == PREFILL_K
+    assert spec_w_parse(Option.Some("")) == PREFILL_K
+    assert spec_w_parse(Option.Some("abc")) == PREFILL_K
+    assert spec_w_parse(Option.Some("16")) == 16u64
+    // below eight there is no narrower verify path; above 64 is the wide-chunk alloc for no gain
+    assert spec_w_parse(Option.Some("4")) == PREFILL_K
+    assert spec_w_parse(Option.Some("64")) == CHUNK64
+    assert spec_w_parse(Option.Some("1000")) == CHUNK64
+    // the draft cap: 0 means 1, and it never exceeds the width the chunk verifies in
+    assert spec_k_eff(8u64, PREFILL_K) == 8u64
+    assert spec_k_eff(16u64, PREFILL_K) == PREFILL_K
+    assert spec_k_eff(16u64, 16u64) == 16u64
+    assert spec_k_eff(0u64, 16u64) == 1u64
+    assert spec_k_eff(100u64, CHUNK64) == CHUNK64
+    // BLOOD_SPEC_K parses like any number knob, default the stock 8
+    assert SPEC_K_DEFAULT == PREFILL_K
+    assert spec_k_parse(Option.None) == SPEC_K_DEFAULT
+    assert spec_k_parse(Option.Some("16")) == 16u64
+    assert spec_k_parse(Option.Some("x")) == SPEC_K_DEFAULT
+}
+
+test "s34 the verify chunk's tokens: stock pads by default, the draft where it reaches under BLOOD_SPEC_FEED" {
+    let draft: Vec<u32> = Vec.with_capacity(3u64)
+    for t in [10u32, 11u32, 12u32] {
+        draft.push(t)
+    }
+    // default (flag off): every position is the greedy first token -- the shipped 8.37 feed
+    let pads = spec_tokens(draft.view_of(), 8u64, false)
+    assert pads.len() == 8u64
+    for j in 0..8u64 {
+        assert pads[j] == 10u32
+    }
+    // BLOOD_SPEC_FEED=on: the draft where it reaches, the greedy first token as the pad beyond it
+    let fed = spec_tokens(draft.view_of(), 8u64, true)
+    assert fed.len() == 8u64
+    assert fed[0u64] == 10u32 && fed[1u64] == 11u32 && fed[2u64] == 12u32
+    for j in 3..8u64 {
+        assert fed[j] == 10u32
+    }
+    // a wider chunk (BLOOD_SPEC_W=16) pads out to its own width
+    let wide = spec_tokens(draft.view_of(), 16u64, true)
+    assert wide.len() == 16u64
+    assert wide[2u64] == 12u32
+    assert wide[15u64] == 10u32
+    // a one-token draft (the drafter-disabled reference) is the same pads either way, which is
+    // what keeps that reference exact
+    let one: Vec<u32> = Vec.with_capacity(1u64)
+    one.push(7u32)
+    let a = spec_tokens(one.view_of(), 16u64, false)
+    let b = spec_tokens(one.view_of(), 16u64, true)
+    for j in 0..16u64 {
+        assert a[j] == 7u32 && b[j] == 7u32
+    }
+}
+
+test "s34 the chunk gate: a verify is duty-gated unless BLOOD_SPEC_ALWAYS, and a prompt never bypasses" {
+    // idle: everything runs every step, as shipped
+    assert chunk_gate(true, false, false, false)
+    assert chunk_gate(true, true, true, false)
+    // a lane decoding, flag off: both chunk kinds wait for the duty cycle
+    assert !chunk_gate(false, false, false, false)
+    assert chunk_gate(false, false, false, true)
+    assert !chunk_gate(false, true, false, false)
+    assert chunk_gate(false, true, false, true)
+    // BLOOD_SPEC_ALWAYS=on: a verify pick runs every step; a prompt pick still waits
+    assert chunk_gate(false, true, true, false)
+    assert !chunk_gate(false, false, true, false)
+    assert chunk_gate(false, false, true, true)
+}
+
+test "s34 the spec line carries the lane's verify count and acceptance" {
+    let line = spec_line(2u64, 4u64, 14u64)
+    assert std.bytes.eq(text_bytes(line).view_of()[0u64..24u64], text_bytes("  lane 2 spec: verifies=").view_of())
+    let empty = spec_line(0u64, 0u64, 0u64)
+    assert std.bytes.eq(text_bytes(empty).view_of()[0u64..24u64], text_bytes("  lane 0 spec: verifies=").view_of())
+}
+
+test "s34 a request's spec_k reaches the admitted lane, and absent means the schedule's own" {
+    let raw = s34_request("{\"tokens\":[1,2],\"max_tokens\":2,\"spec\":true,\"spec_k\":16}")
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "") {
+        .Admit { spec, spec_k, .. } => {
+            assert spec
+            assert spec_k == 16u64
+        },
+        .Reply { status, .. } => assert status == "a spec request must be admitted",
+    }
+    let raw2 = s34_request("{\"tokens\":[1,2],\"max_tokens\":2,\"spec\":true}")
+    match decide4(raw2.view_of(), 0u64, 0u64, Option.None, true, "") {
+        .Admit { spec_k, .. } => assert spec_k == 0u64,
+        .Reply { status, .. } => assert status == "a spec request must be admitted",
+    }
+}
+
+test "s34 GPU: with the tuning flags on, greedy spec output is token-identical to non-spec on a repetitive toy" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        // The flags as the GPU window's command line set them; the schedule reads the same env each
+        // iteration, so the arms below run exactly under them.
+        let wk = spec_k_env()
+        let ww = spec_w_env()
+        let fa = if spec_always_on() { "on" } else { "off" }
+        let ff = if spec_feed_on() { "on" } else { "off" }
+        let ke = spec_k_eff(16u64, ww)
+        std.sys.Stdio.write_out("  s34 env: BLOOD_SPEC_K=${wk} BLOOD_SPEC_W=${ww} BLOOD_SPEC_ALWAYS=${fa} BLOOD_SPEC_FEED=${ff} (draft cap in this arm: ${ke})\n") catch { _ => () }
+
+        // One lane, a prompt of one token 64 times, 24 greedy tokens wanted: the most repetition a
+        // drafter can be offered, so the argmax margins are wide and any divergence is a real one.
+        // The three empty lanes park through every iteration, which the schedule already supports.
+        let pr: [u32; 64] = [0u32; 64]
+        for i in 0..64u64 {
+            pr[i] = 279u32
+        }
+        let want = 24u64
+
+        // The eager arm: spec off, the non-spec reference.
+        let kv0a = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1a = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let eager: Vec<Slot> = Vec.with_capacity(4u64)
+        eager.push(slot_open(pr, want, 0.0f32, 1u64))
+        eager.push(slot_empty())
+        eager.push(slot_empty())
+        eager.push(slot_empty())
+        let pace_a = pace_new()
+        let iters_a = 0u64
+        let t_a = std.sys.Clock.now()
+        while !all_done(eager.view_of()) && iters_a < 400u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
+            eager = stepped.slots
+            pace_a = stepped.pace
+            iters_a = iters_a + 1u64
+        }
+        let ms_a = (std.sys.Clock.now() - t_a).to_f32() / 1.0e6f32
+
+        // The drafter-disabled arm: verify chunks that propose the greedy token alone (spec_k = 1).
+        let kv0c = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1c = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let plain: Vec<Slot> = Vec.with_capacity(4u64)
+        plain.push(slot_open(pr, want, 0.0f32, 1u64))
+        plain.push(slot_empty())
+        plain.push(slot_empty())
+        plain.push(slot_empty())
+        plain[0u64].spec = true
+        let pace_c = pace_new()
+        let iters_c = 0u64
+        let t_c = std.sys.Clock.now()
+        while !all_done(plain.view_of()) && iters_c < 400u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0c, mut kv1c, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_c, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move plain, true, 1u64) catch { failure => { p.close()?; fail failure } }
+            plain = stepped.slots
+            pace_c = stepped.pace
+            iters_c = iters_c + 1u64
+        }
+        let ms_c = (std.sys.Clock.now() - t_c).to_f32() / 1.0e6f32
+
+        // The speculative arm: the drafter on at the widest cap (16, clamped to the verify width).
+        let kv0b = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1b = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let spec: Vec<Slot> = Vec.with_capacity(4u64)
+        spec.push(slot_open(pr, want, 0.0f32, 1u64))
+        spec.push(slot_empty())
+        spec.push(slot_empty())
+        spec.push(slot_empty())
+        spec[0u64].spec = true
+        let pace_b = pace_new()
+        let iters_b = 0u64
+        let t_b = std.sys.Clock.now()
+        while !all_done(spec.view_of()) && iters_b < 400u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut kv1b, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move spec, true, 16u64) catch { failure => { p.close()?; fail failure } }
+            spec = stepped.slots
+            pace_b = stepped.pace
+            iters_b = iters_b + 1u64
+        }
+        let ms_b = (std.sys.Clock.now() - t_b).to_f32() / 1.0e6f32
+
+        std.sys.Stdio.write_out("  eager: ${iters_a} iterations, ${ms_a} ms\n") catch { _ => () }
+        std.sys.Stdio.write_out("  drafter off: ${iters_c} iterations, ${ms_c} ms, ") catch { _ => () }
+        std.sys.Stdio.write_out(spec_line(0u64, pace_c.spec_runs, pace_c.spec_toks)) catch { _ => () }
+        std.sys.Stdio.write_out("  drafter on: ${iters_b} iterations, ${ms_b} ms, ") catch { _ => () }
+        std.sys.Stdio.write_out(spec_line(0u64, pace_b.spec_runs, pace_b.spec_toks)) catch { _ => () }
+
+        // The load-bearing gate: with the flags on or off, the speculating lane answers the
+        // drafter-disabled arm and the non-spec eager arm token for token -- lossless. The
+        // mechanical invariants hold while acceptance is the measurement above.
+        assert spec[0u64].out.len() == want
+        assert spec[0u64].pos == 64u64 + want
+        assert pace_b.spec_runs > 0u64
+        assert pace_b.spec_toks >= pace_b.spec_runs
+        for j in 0..want {
+            assert spec[0u64].out[j] == plain[0u64].out[j]
+            assert spec[0u64].out[j] == eager[0u64].out[j]
+        }
+
+        // A duty-4 pair, so the log shows what BLOOD_SPEC_ALWAYS changes in verify count at a gated
+        // duty: with the flag on, verifies run every step; off, every fourth. Either way the
+        // output is token-identical to the drafter-off arm at the same duty.
+        let kv0d = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1d = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let plain4: Vec<Slot> = Vec.with_capacity(4u64)
+        plain4.push(slot_open(pr, want, 0.0f32, 1u64))
+        plain4.push(slot_empty())
+        plain4.push(slot_empty())
+        plain4.push(slot_empty())
+        plain4[0u64].spec = true
+        let pace_d = pace_new()
+        let iters_d = 0u64
+        while !all_done(plain4.view_of()) && iters_d < 400u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0d, mut kv1d, w, lctx, 4u64,
+                ChunkPick.MostRemaining, move pace_d, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move plain4, true, 1u64) catch { failure => { p.close()?; fail failure } }
+            plain4 = stepped.slots
+            pace_d = stepped.pace
+            iters_d = iters_d + 1u64
+        }
+        let kv0e = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv1e = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let spec4: Vec<Slot> = Vec.with_capacity(4u64)
+        spec4.push(slot_open(pr, want, 0.0f32, 1u64))
+        spec4.push(slot_empty())
+        spec4.push(slot_empty())
+        spec4.push(slot_empty())
+        spec4[0u64].spec = true
+        let pace_e = pace_new()
+        let iters_e = 0u64
+        while !all_done(spec4.view_of()) && iters_e < 400u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0e, mut kv1e, w, lctx, 4u64,
+                ChunkPick.MostRemaining, move pace_e, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move spec4, true, 16u64) catch { failure => { p.close()?; fail failure } }
+            spec4 = stepped.slots
+            pace_e = stepped.pace
+            iters_e = iters_e + 1u64
+        }
+        std.sys.Stdio.write_out("  duty 4 drafter off: ${iters_d} iterations, ") catch { _ => () }
+        std.sys.Stdio.write_out(spec_line(0u64, pace_d.spec_runs, pace_d.spec_toks)) catch { _ => () }
+        std.sys.Stdio.write_out("  duty 4 drafter on: ${iters_e} iterations, ") catch { _ => () }
+        std.sys.Stdio.write_out(spec_line(0u64, pace_e.spec_runs, pace_e.spec_toks)) catch { _ => () }
+        assert spec4[0u64].out.len() == want
+        for j in 0..want {
+            assert spec4[0u64].out[j] == plain4[0u64].out[j]
+        }
+
+        p.close()?
+    }
+}
