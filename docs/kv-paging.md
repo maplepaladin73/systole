@@ -131,3 +131,40 @@ BLOOD_PACK=$HOME/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
   `cap >= ceil((pos0+rows-1)/KV_PAGE) * KV_PAGE` with `cells.bytes >= cap * 256`; 6b captures
   n = 600 positions from a src lane holding only its initial block and asserts both block tables
   bill `ceil(n/KV_PAGE)` (pre-fix this arm dies with the same SizeMismatch).
+
+
+## E4M3 fp8 paged KV (WORKPLAN-R2 B2, vibe/kv-fp8, BLOOD_KV_FP8=1)
+
+With `BLOOD_KV_PAGED=1` **and** `BLOOD_KV_FP8=1`, a serving cache's paged global layers store
+their KV entries as **E4M3 fp8 cells** (format code 3) instead of NVFP4/int8: 512 B of cells +
+16 B of scales a position -- the int8 size -- with the scale of each 128-value group (K h0, K h1,
+V h0, V h1) stored alongside as the group's `absmax/448` in the existing f32 scales slot (448 is
+E4M3's max finite magnitude). Reads dequantise on the fly to f32/f16 in the kernels' `fp4 == 3`
+arms (`vendor/cuda/shim.c`: `kv8_val` decodes a byte exactly by bit-splice, `kv8_code` encodes
+round-to-nearest-even saturating at +-448; the put kernels `kv_put`/`kv_put_l4`/`kv_put_l4_pos`/
+`kv_put_b8`/`kv_put_b64` and the attend kernels `kv_attn_partial`/`_l4`/`_l4_pos`,
+`kv_attn_partial_m`, and the h32 family `kv_attn_partial_h32{,_f32,_r16}` all carry the arm).
+The block table, the growth, the accounting and the prefix `res_copy` are untouched: fp8 cells
+are the int8 size, so `kv_page_grow_phys`, the shim host size checks and `prefix_copy`'s word
+counts all fall through their int8 branches. Windowed rings are never fp8 (their ring already is
+the paging). The TensorRT-LLM `fp8_kv` / llama.cpp `-ctk q8_0` analog.
+
+Default off, and fp8 without paging is off too: only a paged layer can be fp8 (the constructors
+set `fp8 = fp8_paged && paged && !windowed`), so with `BLOOD_KV_FP8` unset -- or with paging
+off -- every cache, kernel call and byte is identical to main. The serving paths read the flag once
+per cache build (`kv_fp8_on()` in `glimmer_timing.blood`) and pass it through
+`kv_new_lanes_fp4` / `kv_new_ranged_auto_fp4` / `prefix_set_new` as the `fp8_paged` argument; the
+startup print adds a `kv fp8:` line when it is on. Note the size trade: fp8 is 528 B/pos against
+NVFP4's 288 B/pos, so at the full 262144 cap the fp8 layout costs more VRAM than the fp4 one --
+the point of the flag is the numerics (E4M3 has three mantissa bits against E2M1's one and no
+per-16 scale quantisation step), measured by the gate, not the bytes.
+
+Gate: `prototype/zz_s51_kv_fp8.blood` -- arm 1 (CPU) env parse + byte math; arm 2 (CPU) the codec
+(`fp8_val`/`fp8_code` host mirrors: exact decodes, RNE vectors, half-ulp round trip); arm 3
+flag-off bit-identity (also fp8-without-paging is a no-op); arm 4 cell-level: downloaded
+cells/scales match the host codec (scale `absmax/448` bit-exact, every cell within half an E4M3
+ulp) plus the KV-level `S51_DELTA` worst |delta| of `kv_attend` vs the flag-off cache; arm 5 the
+batched paged paths (dev4 per-lane, dev8/m, dev64/h32) with block accounting and printed
+deltas; arm 6 (BLOOD_PACK) the engine arm: the looped forward on a paged fp8 cache vs the flag-off
+cache over a fixed 300-token prompt, printing worst |dlogits| (`S51_ENGINE`) and asserting the
+argmax is unchanged.
