@@ -49,6 +49,10 @@ extern int cudaFree(void * dev_ptr);
 // device, so the per-chunk res64 free storm costs no host-side device sync (nsys on the served
 // 65k run: 784 cudaFree calls = 9.56 s of the 20.6 s wall).
 extern int cudaFreeAsync(void * dev_ptr, bi_stream stream);
+// Async-pool allocation paired with cudaFreeAsync: blocks freed on the stream become reusable by
+// later cudaMallocAsync calls on the same pool without any device sync (plain cudaMalloc does not
+// see async-freed blocks in time and OOMs under co-resident load - measured AllocFailed 28.7 MB).
+extern int cudaMallocAsync(void ** dev_ptr, bi_size_t size, bi_stream stream);
 extern int cudaMemcpyAsync(void * dst, const void * src, bi_size_t count, int kind, bi_stream stream);
 extern int cudaMemsetAsync(void * dev_ptr, int value, bi_size_t count, bi_stream stream);
 extern int cudaStreamCreate(bi_stream * stream);
@@ -390,7 +394,17 @@ int64_t bi_alloc(int64_t bytes, int32_t * err) {
         }
     }
     void * ptr = 0;
-    int rc = cudaMalloc(&ptr, (bi_size_t) bytes);
+    bi_stream st = stream();
+    int rc;
+    if (st != 0) {
+        rc = cudaMallocAsync(&ptr, (bi_size_t) bytes, st);
+        if (rc != 0) {
+            // pool exhausted or stream missing: fall back to the synchronizing allocator
+            rc = cudaMalloc(&ptr, (bi_size_t) bytes);
+        }
+    } else {
+        rc = cudaMalloc(&ptr, (bi_size_t) bytes);
+    }
     if (rc != 0) {
         *err = (int32_t) rc;
         return 0;
