@@ -749,7 +749,7 @@ priv fn schedule4() -> Sched needs { std.sys.Env } {
 /// `tok` is the tokenizer loaded at startup, or `None` when the pack carried no tokenizer sections: it is
 /// a parameter rather than a global so that the whole decision stays a pure function of the request bytes
 /// and can be tested without a pack, a card or a socket.
-pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_on: bool, today: str) -> Decision {
+pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_on: bool, today: str, max_lanes: u64 = LANES4, ctx: u64 = KV_CONTEXT) -> Decision {
     let .Some(h) = parse_head(raw) else {
         return Decision.Reply { status: "400 Bad Request", body: "{\"error\":\"incomplete request head\"}" }
     }
@@ -767,7 +767,7 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_o
     let is_post = is_method(raw, h, text_bytes("post").view_of())
 
     if is_get && is_path(raw, h, text_bytes("/health").view_of()) {
-        let freed = if busy >= LANES4 { 0u64 } else { LANES4 - busy }
+        let freed = if busy >= max_lanes { 0u64 } else { max_lanes - busy }
         let last_ms = last_step_ns.to_f64() / 1.0e6f64
         // The one field that changed meaning: `loaded` means this process can read `text`, and `missing`
         // means it cannot and will answer a text request with 501. Saying which is the point of the field.
@@ -796,10 +796,10 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_o
         }
     }
     if is_post && is_path(raw, h, text_bytes("/v1/completions").view_of()) {
-        if busy >= LANES4 {
+        if busy >= max_lanes {
             return Decision.Reply {
                 status: "503 Service Unavailable",
-                body: "{\"error\":\"all ${LANES4} lanes are busy\",\"lanes_busy\":${busy},\"lanes_free\":0}",
+                body: "{\"error\":\"all ${max_lanes} lanes are busy\",\"lanes_busy\":${busy},\"lanes_free\":0}",
             }
         }
         let body = raw[h.body_start..h.body_start + h.content_length]
@@ -828,7 +828,7 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_o
                 if prompt.len() == 0u64 {
                     return Decision.Reply { status: "400 Bad Request", body: "{\"error\":\"tokens is empty\"}" }
                 }
-                admit4(body, move prompt, false)
+                admit4(body, move prompt, false, ctx)
             },
             .NotString => {
                 // The key is there and its value is a number, an array, null: the client meant a prompt and
@@ -875,17 +875,17 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_o
                         body: "{\"error\":\"text encodes to zero tokens: send at least one character, a single space is one id\"}",
                     }
                 }
-                admit4(body, move prompt, false)
+                admit4(body, move prompt, false, ctx)
             },
         }
     }
     // The chat route: the same engine, the same knobs, one different reply shape. A client that speaks
     // only this route -- every chat UI -- can point at the server as-is.
     if is_post && is_path(raw, h, text_bytes("/v1/chat/completions").view_of()) {
-        if busy >= LANES4 {
+        if busy >= max_lanes {
             return Decision.Reply {
                 status: "503 Service Unavailable",
-                body: "{\"error\":\"all ${LANES4} lanes are busy\",\"lanes_busy\":${busy},\"lanes_free\":0}",
+                body: "{\"error\":\"all ${max_lanes} lanes are busy\",\"lanes_busy\":${busy},\"lanes_free\":0}",
             }
         }
         let body = raw[h.body_start..h.body_start + h.content_length]
@@ -913,7 +913,7 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_o
                         body: "{\"error\":\"the messages render to zero tokens\"}",
                     }
                 }
-                admit4(body, move tokens, true)
+                admit4(body, move tokens, true, ctx)
             },
         }
     }
@@ -938,13 +938,13 @@ priv fn clamp_penalty4(x: f64) -> f32 {
     }
 }
 
-priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool) -> Decision {
+priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool, ctx: u64) -> Decision {
     let want = json_u64(body, text_bytes("max_tokens").view_of())
         ?? (json_u64(body, text_bytes("max_completion_tokens").view_of()) ?? 16u64)
-    if prompt.len() + want > KV_CONTEXT {
+    if prompt.len() + want > ctx {
         return Decision.Reply {
             status: "400 Bad Request",
-            body: "{\"error\":\"prompt plus max_tokens exceeds the KV context of ${KV_CONTEXT} positions\"}",
+            body: "{\"error\":\"prompt plus max_tokens exceeds the KV context of ${ctx} positions\"}",
         }
     }
     let stream = json_true4(body, text_bytes("stream").view_of())
@@ -1235,6 +1235,33 @@ priv fn finish_lane(
 pub fn serve4(port: i32)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock, net.Sys }
     fails { std.sys.IoError, std.Malformed, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError, net.Error } {
+    serve_lanes(port, 4u64)?
+}
+
+/// Eight requests in flight through one decode step (serve8). Same binary, same routes, same
+/// queueing -- the width is 8 instead of 4, the KV pair holds 8 lanes, and the step dispatches the
+/// eight-lane W4A16 kernel `gemm_nvfp4_w8a16` (one weight read per step for eight requests) when
+/// BLOOD_SERVE8=on and all eight lanes are live. Otherwise the stock four-lane step runs over just
+/// the live lanes -- one `forward_looped_res4` per half (slots 0..3, 4..7) that holds a live lane, the
+/// second half on its own KV rows through `kv_view4`, so a single live lane pays exactly one shipped
+/// w4a16 step. Off by default: BLOOD_SERVE8 unset leaves the four-lane server answering as before,
+/// and this entry is only reached through BLOOD_SERVE8_PORT. Context cap: BLOOD_SERVE8_CTX (default
+/// 262144; 262144 x 8 lanes does not fit beside another resident workload on a 32.6 GB card --
+/// docs/serve8-design.md). BLOOD_SERVE8_ELEM8=on switches the eight-lane step's elementwise sites to the
+/// single `*_8` launches (bit-identical, fewer launches; default off).
+pub fn serve8(port: i32)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock, net.Sys }
+    fails { std.sys.IoError, std.Malformed, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError, net.Error } {
+    serve_lanes(port, LANES8)?
+}
+
+/// The serving loop at width `lanes` (4 for `serve4`, 8 for `serve8`): one admitted request per
+/// free lane per iteration, one prefill chunk per iteration at the duty-cycled rate, then one step
+/// for every lane -- four lanes through one `gemm_nvfp4_w4a16` read of the weights at width 4, eight
+/// lanes through one `gemm_nvfp4_w8a16` read at width 8 when all eight are live.
+fn serve_lanes(port: i32, lanes: u64)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock, net.Sys }
+    fails { std.sys.IoError, std.Malformed, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError, net.Error } {
     let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
     std.sys.Stdio.write_out("  opening ${path}\n")?
     // BLOOD_LOOP=off serves the pack without the loop: the forwards skip the entry, the core's second
@@ -1252,9 +1279,12 @@ pub fn serve4(port: i32)
         let dev = dev_new()?
         let n = dev_load_all(mut dev, p, g)?
         std.sys.Stdio.write_out("  uploaded ${n} four-bit tensors\n")?
-        // The four-lane pair: a full-width stream and one that holds only the core's layers, split by the
-        // group sizes measured for each layer kind. Four lanes of 262144 positions.
-        let (kv0, kv1) = kv_new_four_lane_fp4(KV_CONTEXT)?
+        // The serving KV pair at width `lanes`: a full-width stream and one that holds only the core's
+        // layers, split by the group sizes measured for each layer kind. serve8 (lanes = 8) takes its
+        // context cap from BLOOD_SERVE8_CTX, default KV_CONTEXT -- 262144 x 8 lanes is ~10.7 GB of KV
+        // and only fits a card with nothing else resident (docs/serve8-design.md's memory math).
+        let cap = if lanes == LANES8 { serve8_ctx() } else { KV_CONTEXT }
+        let (kv0, kv1) = kv_new_lanes_fp4(lanes, cap)?
         // The prompt-prefix pool: one cached prompt's KV, so a request that extends it starts
         // prefill at the cut instead of from empty. Allocated once here so no request path
         // ever allocates.
@@ -1313,7 +1343,12 @@ pub fn serve4(port: i32)
         }
 
         let l = net.listen(port, true, 8)?
-        std.sys.Stdio.write_out("  serving four lanes on 0.0.0.0:${port}\n")?
+        let lane_word = if lanes == LANES8 { "eight" } else { "four" }
+        std.sys.Stdio.write_out("  serving ${lane_word} lanes on 0.0.0.0:${port}\n")?
+        if lanes == LANES8 {
+            let on8 = if serve8_on() { "on" } else { "OFF (steps fall back to the four-lane path)" }
+            std.sys.Stdio.write_out("  serve8: BLOOD_SERVE8=${on8}, ctx cap ${cap} (BLOOD_SERVE8_CTX)\n")?
+        }
         if prefill_timing_on() {
             std.sys.Stdio.write_out("  prefill timing: BLOOD_PREFILL_TIMING=on -- one summary line per lane at retirement\n") catch { _ => () }
         }
@@ -1333,27 +1368,27 @@ pub fn serve4(port: i32)
         // Streaming state, one entry a lane: `streaming` says the client asked for frames and the pack
         // could detokenise, `sent` is how many bytes of the lane's text have already gone out. A lane that
         // is not streaming touches neither, so the whole-body path is the one it was.
-        let streaming: Vec<bool> = Vec.with_capacity(LANES4)
-        let sent: Vec<u64> = Vec.with_capacity(LANES4)
-        let sent_reason: Vec<u64> = Vec.with_capacity(LANES4)
+        let streaming: Vec<bool> = Vec.with_capacity(lanes)
+        let sent: Vec<u64> = Vec.with_capacity(lanes)
+        let sent_reason: Vec<u64> = Vec.with_capacity(lanes)
         // Stop state, one entry a lane: the strings and ids the request armed it with, whether one has
         // fired, where the text is cut when it was a string, and whether the last token is not part of the
         // reply because it was a named id.
         // A lane holds a list of stop strings, so this is a list of lists: `stops4[i]` is lane i's
         // stops, each already decoded to the bytes a reply is matched against.
-        let stops4: Vec<Vec<Vec<u8>>> = Vec.with_capacity(LANES4)
-        let stop_ids4: Vec<Vec<u32>> = Vec.with_capacity(LANES4)
-        let stopped4: Vec<bool> = Vec.with_capacity(LANES4)
-        let cut4: Vec<u64> = Vec.with_capacity(LANES4)
-        let drop4: Vec<bool> = Vec.with_capacity(LANES4)
+        let stops4: Vec<Vec<Vec<u8>>> = Vec.with_capacity(lanes)
+        let stop_ids4: Vec<Vec<u32>> = Vec.with_capacity(lanes)
+        let stopped4: Vec<bool> = Vec.with_capacity(lanes)
+        let cut4: Vec<u64> = Vec.with_capacity(lanes)
+        let drop4: Vec<bool> = Vec.with_capacity(lanes)
         // Which envelope the request asked its whole-body reply in: a plain completion or a chat one. The
         // frames are the same bytes for both, so only `finish_lane` reads this.
-        let chat4: Vec<bool> = Vec.with_capacity(LANES4)
-        let slots: Vec<Slot> = Vec.with_capacity(LANES4)
-        let fds: Vec<i64> = Vec.with_capacity(LANES4)
-        let started: Vec<u64> = Vec.with_capacity(LANES4)
-        let decode_at: Vec<u64> = Vec.with_capacity(LANES4)
-        for _ in 0..LANES4 {
+        let chat4: Vec<bool> = Vec.with_capacity(lanes)
+        let slots: Vec<Slot> = Vec.with_capacity(lanes)
+        let fds: Vec<i64> = Vec.with_capacity(lanes)
+        let started: Vec<u64> = Vec.with_capacity(lanes)
+        let decode_at: Vec<u64> = Vec.with_capacity(lanes)
+        for _ in 0..lanes {
             slots.push(slot_empty())
             fds.push(-1i64)
             started.push(0u64)
@@ -1396,7 +1431,7 @@ pub fn serve4(port: i32)
         }
         let running = true
         while running {
-            let busy = LANES4 - lanes_free(slots.view_of())
+            let busy = lanes - lanes_free(slots.view_of())
 
             // Admission: one connection per iteration, and the wait is bounded while lanes are in flight so
             // that the wait never becomes the thing the batch is waiting for.
@@ -1410,7 +1445,7 @@ pub fn serve4(port: i32)
                     // A peer that connected and left, or one that stalled past HEAD_MS. Nothing to answer.
                     net.close(got) catch { _ => () }
                 } else {
-                    match decide4(raw.view_of(), busy, last_step_ns, maybe_tok, loop_on, today) {
+                    match decide4(raw.view_of(), busy, last_step_ns, maybe_tok, loop_on, today, lanes, cap) {
                         .Reply { status, body } => {
                             // Refusals are logged, because a client that gets a 400 and the server that
                             // sent it should agree on which one it was; an admitted request already has its
@@ -1480,28 +1515,46 @@ pub fn serve4(port: i32)
             // One step per iteration that has work. A step advances every lane it is given: the one prefill
             // chunk (the lane with the most prompt left) and then one position per lane, which is why four
             // requests share one read of the weights instead of taking four turns on the card.
-            if LANES4 - lanes_free(slots.view_of()) > 0u64 {
+            if lanes - lanes_free(slots.view_of()) > 0u64 {
                 // The rate, from what the last steps cost rather than from a number chosen per context: the
                 // chunk's extra time over a plain step, divided by the delay a decoding lane may see. It
                 // settles within a few steps and then follows the span as the context grows.
                 duty = if target_ms > 0u64 { duty_for(target_ms, step_ns, extra_ns) } else { base_duty }
                 // What each lane still had to prefill, so the step's end can tell a chunk path that
                 // just finished from one that is merely between chunks.
-                let rem_pre: [u64; 4] = [slot_remaining(slots[0u64]), slot_remaining(slots[1u64]),
-                    slot_remaining(slots[2u64]), slot_remaining(slots[3u64])]
+                let rem_pre: Vec<u64> = Vec.with_capacity(lanes)
+                for i in 0..lanes {
+                    rem_pre.push(slot_remaining(slots[i]))
+                }
                 let began = std.sys.Clock.now()
                 // The schedule's master flag is the OR of the lanes' requests; the pick pass still
                 // decides per lane, from the slot's own flag and its eligibility.
-                let spec_on = slots[0u64].spec || slots[1u64].spec || slots[2u64].spec || slots[3u64].spec
-                let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, duty, pick, pace,
-                    mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots, spec_on)?
+                let spec_on = false
+                for i in 0..lanes {
+                    if slots[i].spec {
+                        spec_on = true
+                    }
+                }
+                let stepped = if lanes == LANES8 {
+                    // serve8's iteration: one chunk at the same duty, then ONE eight-lane step --
+                    // `forward_looped_res_l8` through the w8a16 kernel when BLOOD_SERVE8=on and all
+                    // eight lanes are live, else the stock four-lane step over just the live lanes
+                    // (one call per half that holds a lane, on that half's own KV rows).
+                    batch_step_duty8(dev, p, g, mut kv0, mut kv1, w, lctx, duty, pick, pace,
+                        mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots,
+                        spec_on)?
+                } else {
+                    batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, duty, pick, pace,
+                        mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots,
+                        spec_on)?
+                }
                 slots = stepped.slots
                 pace = stepped.pace
                 // The capture moment, per lane: a chunk path that just finished holds its rings as-of
                 // `taken` -- the one instant the pool can store -- and a prompt past the pool's cap is
                 // captured as it crosses the cap, for the same reason at the cut the cap names. Both
                 // before the tail positions and the decode steps advance the rings past it.
-                for i in 0..LANES4 {
+                for i in 0..lanes {
                     let rem_now = slot_remaining(slots[i])
                     let cap_n = if slots[i].taken == PREFIX_CAP { PREFIX_CAP } else { 0u64 }
                     let done_n = if rem_pre[i] >= PREFILL_K && rem_now < PREFILL_K && slots[i].state is .Prefill {
@@ -1554,7 +1607,7 @@ pub fn serve4(port: i32)
                 // so a stop string is never half sent and a stop token is never among the tokens a client
                 // reads. Checked against the whole text, so a stop spanning two tokens is caught the
                 // step it completes.
-                for i in 0..LANES4 {
+                for i in 0..lanes {
                     if fds[i] >= 0i64 && !stopped4[i] && slots[i].state is .Decode && slots[i].out.len() > 0u64 {
                         if stops4[i].len() > 0u64 || stop_ids4[i].len() > 0u64 {
                             if last_is_stop_id4(slots[i].out.view_of(), stop_ids4[i].view_of()) {
@@ -1583,7 +1636,7 @@ pub fn serve4(port: i32)
                 // Streamed lanes get their new text here: a step late rather than a request late, because
                 // the token is in `out` as soon as the step that produced it returns, and the write lands
                 // while the next step runs rather than in front of it.
-                for i in 0..LANES4 {
+                for i in 0..lanes {
                     if fds[i] >= 0i64 && streaming[i] {
                         // A reply ended by a stop token id does not include that token, so the slice the
                         // frames detokenise drops its last entry.
@@ -1637,7 +1690,7 @@ pub fn serve4(port: i32)
 
                 // Retirement: every lane whose request finished in this step is answered, closed and freed
                 // here, so the next admission can use it.
-                for i in 0..LANES4 {
+                for i in 0..lanes {
                     if fds[i] >= 0i64 {
                         // Decode time is the part of a request that is not its prompt, the same split the
                         // single-request server reports.
