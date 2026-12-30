@@ -422,10 +422,30 @@ pub fn spec_tokens(draft: [u32], w: u64, feed: bool) -> Vec<u32> {
     tokens
 }
 
+/// vibe/spec-i16-fix2: the accepted length a verify may keep, pure so the CPU gate asserts the
+/// rule. `min(acc, room)` is sound only when the verify fed the draft itself (FEED on): then the
+/// accepted span's ring cells hold exactly the accepted draft tokens. With the stock pads (FEED
+/// off) every verify position is fed the greedy first token, so only row 0 is computed against the
+/// true history and only position `pos` gets a cell for the token it really holds -- a take past 1
+/// would leave pad cells at pos+1..pos+take-1 inside the accepted span, which the next step reads
+/// as those positions' real cells (on a wrapped ring those slots are exactly the ones that alias
+/// live window positions), and greedy spec diverges from non-spec. A pad-fed verify therefore keeps
+/// the single sound token: min(1, room).
+pub fn spec_take(acc: u64, room: u64, feed: bool) -> u64 {
+    let t = if acc < room { acc } else { room }
+    if feed {
+        t
+    } else if t < 1u64 {
+        t
+    } else {
+        1u64
+    }
+}
+
 /// BLOOD_SPEC_FEED=on: feed the draft itself in the verify chunk (see `spec_tokens`). Default off:
 /// the stock greedy-token pads. Either way the output stays lossless -- acceptance keeps only the
-/// prefix the verify rows agree with, and row `take - 1` becomes the lane's stored logits exactly
-/// as before.
+/// prefix the verify rows agree with (`spec_take` keeps a pad-fed verify to the one sound token),
+/// and row `take - 1` becomes the lane's stored logits exactly as before.
 pub fn spec_feed_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_SPEC_FEED"))
 }

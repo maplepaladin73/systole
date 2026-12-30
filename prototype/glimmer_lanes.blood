@@ -825,7 +825,16 @@ pub fn batch_step_duty(
                 spec_accept(draft.view_of(), got.view_of(), VOCAB_ROWS)
             }
             let room = slots[chunk_at].want - slots[chunk_at].out.len()
-            let take = if acc < room { acc } else { room }
+            // vibe/spec-i16-fix2: the accepted length, through the pure `spec_take`
+            // (glimmer_timing.blood). With the stock pads (FEED off) every verify position is fed
+            // the greedy first token, so only row 0 runs against the true history: a take past 1
+            // would leave pad cells at pos+1..pos+take-1 inside the accepted span, which the
+            // next step reads as those positions' real cells -- on a wrapped ring those slots
+            // alias live window positions -- and greedy spec diverges from non-spec (the zz_s36 g1
+            // default-env failure). A pad-fed verify keeps the one sound token; a draft-fed
+            // verify (FEED on) keeps min(acc, room) as before. This line is inside the spec-verify
+            // branch, so with spec off it is unreachable and the default path is unchanged.
+            let take = spec_take(acc, room, spec_feed)
             // vibe/spec-i16-fix: write the rejected tail's ring slots back from the snapshot
             // taken above, so the stale cells a take<vw verify leaves at pos+take..pos+vw-1 do
             // not sit in slots the next step's window reads as real positions on a wrapped ring.
@@ -1303,7 +1312,16 @@ pub fn batch_step_duty8(
                 spec_accept(draft.view_of(), got.view_of(), VOCAB_ROWS)
             }
             let room = slots[chunk_at].want - slots[chunk_at].out.len()
-            let take = if acc < room { acc } else { room }
+            // vibe/spec-i16-fix2: the accepted length, through the pure `spec_take`
+            // (glimmer_timing.blood). With the stock pads (FEED off) every verify position is fed
+            // the greedy first token, so only row 0 runs against the true history: a take past 1
+            // would leave pad cells at pos+1..pos+take-1 inside the accepted span, which the
+            // next step reads as those positions' real cells -- on a wrapped ring those slots
+            // alias live window positions -- and greedy spec diverges from non-spec (the zz_s36 g1
+            // default-env failure). A pad-fed verify keeps the one sound token; a draft-fed
+            // verify (FEED on) keeps min(acc, room) as before. This line is inside the spec-verify
+            // branch, so with spec off it is unreachable and the default path is unchanged.
+            let take = spec_take(acc, room, spec_feed)
             // vibe/spec-i16-fix: write the rejected tail's ring slots back from the snapshot
             // taken above, so the stale cells a take<vw verify leaves at pos+take..pos+vw-1 do
             // not sit in slots the next step's window reads as real positions on a wrapped ring.

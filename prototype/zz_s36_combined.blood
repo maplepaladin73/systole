@@ -38,7 +38,8 @@
 ///   arm 4 (CPU): the wrap arg math at pos0 = 2048 exactly and 2048+16 -- ring slots, snapshot
 ///             rows, the fmt-2 kernel size args (the stale boolean check demanded cap*32 scale
 ///             bytes and refused every batched int16 put with -5) and the verify-snapshot region
-///             geometry.
+///             geometry -- plus vibe/spec-i16-fix2's spec_take rule (a pad-fed verify keeps one
+///             token) and the straddling W=8 wrap at pos0=2044 (slots 2044..2047,0..3).
 ///   g4 (GPU): the batched i16 snap+put+attend at pos0 = 2048 (rows 64) and pos0 = 2048+16
 ///             (rows 16) is bit-identical to the interleaved per-position arm on a twin cache,
 ///             and kv_vsnap_lane/kv_snap_restore_lane round-trip the ring to the untouched
@@ -613,6 +614,36 @@ test "s36 arm 4 (CPU): the wrap arg math at pos0 2048 and 2048+16 -- slots, snap
         assert spec_w_parse(Option.Some("64")) == CHUNK64
         assert spec_w_parse(Option.Some("2048")) == CHUNK64
         assert spec_w_clamp(16u64, 2188u64, 2100u64) == 16u64
+        // the stock W=8 route at the default env: vw = PREFILL_K either way
+        assert spec_w_clamp(PREFILL_K, 2188u64, 2100u64) == PREFILL_K
+        assert spec_w_clamp(PREFILL_K, 2188u64, 2044u64) == PREFILL_K
+        // vibe/spec-i16-fix2: the accepted length rule (glimmer_timing.blood). A draft-fed verify
+        // (FEED on) keeps min(acc, room); a pad-fed verify (FEED off -- the default) keeps the one
+        // sound token, because with pads only row 0 runs against the true history and a take past
+        // 1 would leave pad cells inside the accepted span, which the next step reads as real.
+        assert spec_take(8u64, 24u64, true) == 8u64
+        assert spec_take(2u64, 24u64, true) == 2u64
+        assert spec_take(30u64, 24u64, true) == 24u64
+        assert spec_take(8u64, 24u64, false) == 1u64
+        assert spec_take(2u64, 24u64, false) == 1u64
+        assert spec_take(1u64, 24u64, false) == 1u64
+        assert spec_take(30u64, 24u64, false) == 1u64
+        assert spec_take(8u64, 1u64, false) == 1u64
+        // the wrap STRADDLING the W=8 batch boundary: pos0=2044, rows=8 => positions 2044..2051,
+        // slots 2044..2047 then 0..3 -- the snap/restore xfer and the 8.72 wrap arm both map
+        // row k to slot (pos0+k)%cap, and the wrap predicate pos0+rows > cap fires exactly there
+        assert 2044u64 + PREFILL_K > S36_RING
+        assert (2044u64 + 0u64) % S36_RING == 2044u64
+        assert (2044u64 + 3u64) % S36_RING == 2047u64
+        assert (2044u64 + 4u64) % S36_RING == 0u64
+        assert (2044u64 + 7u64) % S36_RING == 3u64
+        // the old window positions the straddling batch clobbers are p = pos0+k-cap = k-4 ... 3,
+        // and their snapshot rows are sk = (slot - (pos0 % cap) + cap) % cap = k
+        assert ((0u64 % S36_RING) + S36_RING - (2044u64 % S36_RING)) % S36_RING == 4u64
+        assert ((3u64 % S36_RING) + S36_RING - (2044u64 % S36_RING)) % S36_RING == 7u64
+        // pos0 = 2040 does NOT wrap an 8-batch (2040+8 == 2048), pos0 = 2041 does
+        assert !(2040u64 + PREFILL_K > S36_RING)
+        assert 2041u64 + PREFILL_K > S36_RING
     }
 }
 
