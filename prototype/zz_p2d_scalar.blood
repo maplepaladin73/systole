@@ -1,0 +1,144 @@
+/// P2d-scalar (issue #58): the deep-context SCALAR decode group count after P2.
+///
+/// `kv_wave_groups()` moved 170 -> 255 when P2's fp4 branch dropped `kv_attn_partial` to 40
+/// registers, and `kv_span_groups` keeps the cache's `allocated` count (the wave) for spans past
+/// KV_SPAN_DEEP -- so scalar decode at 262144 now runs 255 groups where it ran 170 before P2
+/// (measured optimal at full depth then). The H32 prefill side was capped at 64 in 9.6b
+/// (KV_H32_DEEP_GROUPS, gate zz_p2d_groups); this gate sweeps the scalar kernel the same way.
+///
+/// p2d_scalar_a  rate vs group count: counts 128, 170, 192, 224, 255 for int8 and fp4, one filled
+///        cache a format (repeating 64-position pattern through kv_put_dev64), layer 3 global,
+///        cap 262144, ONE query position at npos = cap (the deepest decode step), median of 9
+///        calls. Parity: every count's output against the 170-count output of the same cache
+///        (schedule invariance, bound 0.05).
+/// The pin decision for `kv_span_groups`' deep entry (scalar path) follows from the printed table:
+/// cap it at the measured floor, or leave `allocated` if 255 wins. Record the number in
+/// PERFORMANCE.md next to 9.6b.
+namespace glimmer
+
+priv const PDS_CAP: u64 = 262144u64
+priv const PDS_REPS: u64 = 9u64
+
+priv fn pds_median(v: Vec<f32>) -> f32 {
+    let pick: f32 = v[0u64]
+    let half = v.len() / 2
+    for i in 0..v.len() {
+        let lo: u64 = 0u64
+        let hi: u64 = 0u64
+        for j in 0..v.len() {
+            if v[j] < v[i] {
+                lo = lo + 1u64
+            }
+            if v[j] > v[i] {
+                hi = hi + 1u64
+            }
+        }
+        if lo <= half && hi <= half {
+            pick = v[i]
+        }
+    }
+    pick
+}
+
+priv fn pds_worst(have: [f32], want: [f32], n: u64) -> f32 {
+    let most: f32 = 0.0f32
+    for i in 0..n {
+        let d = (have[i] - want[i]).abs()
+        if d > most {
+            most = d
+        }
+    }
+    most
+}
+
+priv fn pds_fill(c: KvCache, layer: u64, both: cuda.Buffer) needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let n = PDS_CAP / 64u64
+    for ch in 0..n {
+        kv_put_dev64(c, 0u64, layer, ch * 64u64, 64u64, both)?
+    }
+    cuda.Gpu.sync()?
+}
+
+test "p2d_scalar deep-context scalar decode: rate vs group count (int8 and fp4, cap 262144, one position)" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let c8 = kv_new_ranged_split(1u64, PDS_CAP, KV_RING, 1543u64, 64u64, 3u64, 4u64)?
+        let c4 = kv_new_ranged_split_fp4(1u64, PDS_CAP, KV_RING, 1543u64, 64u64, 3u64, 4u64)?
+        let bothv: Vec<f32> = Vec.with_capacity(64u64 * 512u64)
+        for j in 0..64u64 {
+            for i in 0..256u64 {
+                let head = i / 128u64
+                bothv.push(probe(j, i) * key_scale_factor(head))
+            }
+            for i in 0..256u64 {
+                let head = i / 128u64
+                bothv.push(probe(j + 1000u64, i) * value_scale_factor(head))
+            }
+        }
+        let both = cuda.Gpu.alloc(64u64 * 512u64 * 4u64)?
+        cuda.Gpu.upload(both, bothv.view_of())?
+        pds_fill(c8, 3u64, both)?
+        pds_fill(c4, 3u64, both)?
+
+        // one query position: 32 heads x 128, at the deepest step npos = cap
+        let n = 32u64 * 128u64
+        let q = cuda.Gpu.alloc(n * 4u64)?
+        let out = cuda.Gpu.alloc(n * 4u64)?
+        let part = cuda.Gpu.alloc(32u64 * 255u64 * 130u64 * 4u64)?
+        let qh = blood_inference.pattern(n, 97u64)
+        let qs: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n {
+            qs.push(qh[i] * 0.004f32)
+        }
+        cuda.Gpu.upload(q, qs.view_of())?
+        let npos = PDS_CAP
+
+        let counts: Vec<u64> = Vec.with_capacity(5u64)
+        counts.push(128u64)
+        counts.push(170u64)
+        counts.push(192u64)
+        counts.push(224u64)
+        counts.push(255u64)
+
+        for fmt in 0..2u64 {
+            let c = if fmt == 0u64 { c8 } else { c4 }
+            let l0 = kv_layer_at(c, 0u64, 3u64)?
+            let ref170: Vec<f32> = blood_inference.zeros(n)
+            let ms: Vec<f32> = Vec.with_capacity(5u64)
+            let got_by: Vec<Vec<f32>> = Vec.with_capacity(5u64)
+            for ci in 0..5u64 {
+                let g = counts[ci]
+                cuda.Gpu.kv_attn(l0.cells, l0.scales, q, part, out, npos, l0.cap, g, false, l0.fp4)?
+                cuda.Gpu.sync()?
+                let got: Vec<f32> = blood_inference.zeros(n)
+                cuda.Gpu.download(out, mut got.view_of_mut())?
+                got_by.push(got)
+                if g == 170u64 {
+                    for i in 0..n {
+                        ref170[i] = got_by[ci][i]
+                    }
+                }
+                let reps: Vec<f32> = Vec.with_capacity(PDS_REPS)
+                for _ in 0..PDS_REPS {
+                    let t0 = std.sys.Clock.now()
+                    cuda.Gpu.kv_attn(l0.cells, l0.scales, q, part, out, npos, l0.cap, g, false, l0.fp4)?
+                    cuda.Gpu.sync()?
+                    reps.push((std.sys.Clock.now() - t0).to_f32() / 1.0e6f32)
+                }
+                let med = pds_median(reps)
+                ms.push(med)
+                std.sys.Stdio.write_out("  P2DS format=${fmt} groups=${g} ms=${med}\n")?
+            }
+            for ci in 0..5u64 {
+                let w = pds_worst(got_by[ci].view_of(), ref170.view_of(), n)
+                std.sys.Stdio.write_out("  P2DS format=${fmt} groups=${counts[ci]} vs 170: rel=${ms[ci] / ms[1u64]} worst|d|=${w}\n")?
+                assert w <= 0.05f32
+            }
+        }
+        cuda.Gpu.release(both)?
+        cuda.Gpu.release(q)?
+        cuda.Gpu.release(out)?
+        cuda.Gpu.release(part)?
+        kv_free(c8)
+        kv_free(c4)
+    }
+}
