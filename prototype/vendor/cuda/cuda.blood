@@ -510,6 +510,11 @@ pub service Gpu {
     /// kernel selection the env var sets at the first `kv_attn_batch_h32` launch, so a gate
     /// can run the flag-off and flag-on arms in one process.
     fn kv_set_h32_f32(on: bool) fails { Error }
+    /// vibe/h32-hybrid BLOOD_ATTN_H32_F32_WIN (default off): runtime override of the H32
+    /// prefill kernel selection the env var sets at the first `kv_attn_batch_h32` launch,
+    /// per layer: `on` selects kv_attn_partial_h32_f32 only for windowed layers (whose
+    /// `windowed` argument is set); global layers keep the shipped kernel.
+    fn kv_set_h32_f32_win(on: bool) fails { Error }
     /// 8.76: the multi-stage cp.async twin of `kv_attn_batch_m_wrap`: `depth` selects 2, 4 or
     /// 8 shared-memory tile stages (a stage 4,224 B; Q 65,536 B fixed), the shipped single-stage
     /// kernel being depth 1.  Same partials, same fold, bit-identical arithmetic.
@@ -3346,6 +3351,15 @@ fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffe
     fn kv_set_h32_f32(on: bool) fails { Error } {
         let v = if on { 1i64 } else { 0i64 }
         let rc = Sys.bi_kv_set_h32_f32(v)
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// vibe/h32-hybrid BLOOD_ATTN_H32_F32_WIN (default off): `on` selects
+    /// kv_attn_partial_h32_f32 for windowed `kv_attn_batch_h32` calls only; global layers
+    /// keep the shipped kv_attn_partial_h32.  The env var sets the initial value.
+    fn kv_set_h32_f32_win(on: bool) fails { Error } {
+        let v = if on { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_set_h32_f32_win(v)
         fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
 

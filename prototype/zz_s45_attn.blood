@@ -16,6 +16,14 @@
 /// output is bit-identical to main.  cuda.Gpu.kv_set_h32_f32(on) overrides the selection at
 /// runtime (bi_kv_set_h32_f32) so a gate runs both arms in one process.
 ///
+/// vibe/h32-hybrid (workplan item 2.2): BLOOD_ATTN_H32_F32_WIN=1 (default off) makes the same
+/// kernel selection PER LAYER in bi_kv_attn_batch_h32 -- each layer's prefill attention is its
+/// own launch whose `windowed` argument is the layer's is_window (kv_layer_at), so a windowed
+/// launch runs kv_attn_partial_h32_f32 while a global launch keeps the shipped
+/// kv_attn_partial_h32.  BLOOD_ATTN_H32_F32 (all layers) wins when both are set, and with both
+/// flags off every launch is byte-identical to main.  cuda.Gpu.kv_set_h32_f32_win(on) overrides
+/// the WIN selection at runtime (bi_kv_set_h32_f32_win) so a gate runs both arms in one process.
+///
 /// Item 2.3 audit (the m kernel, BI_KV_M_SRC): already split -- its Q staging (shim.c ~4804)
 /// stores f16 hi AND lo for every row and the QK loop runs two mma per fragment; every P pack
 /// goes through split_f16 (shim.c ~5032) with two PV mma.  The only cvt.rn.f16 left in the m
@@ -30,8 +38,10 @@
 ///        R=4 geometry; the register/smem budget of the f32 kernel (236 regs, launch_bounds
 ///        (128,2), 26,368 B smem) and the unchanged partial-slot formula.
 ///   arm 3 (CPU): the wrap math at pos0 = 4032 over the 2048 ring -- batch slots 1984..2047,
-///        snap_base 1984, window rows resolving to snapshot rows ks in [1, 63], positions
-///        outside the batch slots reading the ring.
+///        snap_base 1984, window rows resolving to snapshot rows ks in [1, nbatch) when the
+///        position's slot is a batch slot, and to the ring (ks >= nbatch) otherwise: row 63's
+///        oldest position p = 2*cap lands on slot 0, outside the batch slots, so its ks ==
+///        nbatch (the kernel's `ks < nbatch` test is the snapshot rule).
 ///   g1 (GPU): the SAME wrapped H32 attention run twice in one process (flag off vs on) over
 ///        a synthetic 2048-ring wrap (pos0 = 4032, rows 64, int8-exact toy cells): prints
 ///        worst |dlogits| vs an f32 host reference for both arms plus the off/on delta, and
@@ -41,11 +51,22 @@
 ///   g2 (GPU): the zz_s36 g1 shape -- greedy spec vs non-spec at prompt 2100 over the 2048
 ///        ring, token-identical -- run with BLOOD_ATTN_H32_F32 as the window sets it (must
 ///        pass with the flag on and off).
+///   g3 (GPU): vibe/h32-hybrid (workplan 2.2) -- BLOOD_ATTN_H32_F32_WIN selects the f32 kernel
+///        ONLY on windowed launches.  One cache holds both layer groups (layer 0 windowed,
+///        ring 2048; layer 3 the first global, cap 4096); the same wrapped batch runs on both
+///        groups under WIN off / WIN on / F32 on.  Prints the per-layer-group worst deltas and
+///        asserts: flag-off is bit-identical across repeat and twin (the shipped kernel
+///        literal == main); WIN-on on the GLOBAL group is bit-identical to flag-off (global
+///        layers keep the shipped kernel); WIN-on on the WINDOWED group is bit-identical to
+///        F32-on (windowed layers get exactly the f32 kernel); the windowed WIN-on worst vs the
+///        f32 host reference is far below the shipped one; the global F32-on arm does move
+///        (sanity that the two layer groups differ).
 ///
 /// GPU window commands (never run in a CPU window; the GPU is busy):
 ///   cd prototype && BLOOD_PACK=<the serving host's Muse pack> \
 ///     blood test zz_s45_attn.blood --release --show-output -k "s45"
 ///   BLOOD_ATTN_H32_F32=1 ... -k "s45 g2"     (the spec arm with the flag on; also green with it off)
+///   BLOOD_ATTN_H32_F32_WIN=1 ... -k "s45"    (the hybrid arms with the env on; also green off)
 namespace glimmer
 
 /// The toy ring: the model's own window, so the toy wraps exactly where production wraps.
@@ -70,9 +91,10 @@ priv const S45_SMEM: u64 = 26368u64
 // arm 1 (CPU): the env flag parses like the other knobs
 // ------------------------------------------------------------------------------------------------
 
-test "s45 arm 1 (CPU): BLOOD_ATTN_H32_F32 reads the environment like the other flags" {
+test "s45 arm 1 (CPU): BLOOD_ATTN_H32_F32 and BLOOD_ATTN_H32_F32_WIN read the environment like the other flags" {
     provide { std.sys.Host } {
         assert attn_h32_f32_on() == env_on(std.sys.Env.var("BLOOD_ATTN_H32_F32"))
+        assert attn_h32_f32_win_on() == env_on(std.sys.Env.var("BLOOD_ATTN_H32_F32_WIN"))
     }
     assert env_on(Option.Some("on")) && env_on(Option.Some("1"))
     assert env_on(Option.Some("true")) && env_on(Option.Some("yes"))
@@ -92,12 +114,35 @@ priv fn s45_select(r16_on: bool, f32_on: bool) -> u64 {
     return 0u64
 }
 
-test "s45 arm 2 (CPU): selection, launch shape and register/smem budget of the f32 kernel" {
+/// bi_kv_attn_batch_h32's selection with the hybrid flag, replayed: kernel 0 = shipped
+/// kv_attn_partial_h32, 1 = the R16 kernel, 2 = the f32 kernel; `windowed` is the launch's
+/// layer flag (the caller's l.windowed from kv_layer_at).  BLOOD_ATTN_H32_F32 (f32_on) wins on
+/// EVERY layer; BLOOD_ATTN_H32_F32_WIN (win_on) selects the f32 kernel only on windowed
+/// launches; with both flags off the selection is the flag-off one -- byte-identical to
+/// main on both layer groups.
+priv fn s45_select_win(r16_on: bool, f32_on: bool, win_on: bool, windowed: bool) -> u64 {
+    if f32_on { return 2u64 }
+    if win_on && windowed { return 2u64 }
+    if r16_on { return 1u64 }
+    return 0u64
+}
+
+test "s45 arm 2 (CPU): selection (incl. the WIN windowed-only hybrid), launch shape and register/smem budget" {
     // flag off (and R16 off): the shipped kernel -- byte-identical off path
     assert s45_select(false, false) == 0u64
     assert s45_select(true, false) == 1u64
     assert s45_select(false, true) == 2u64
     assert s45_select(true, true) == 2u64
+    // vibe/h32-hybrid: WIN flips only windowed launches to the f32 kernel; global launches
+    // keep the flag-off selection (byte-identical off path on both layer groups)
+    assert s45_select_win(false, false, false, true) == 0u64
+    assert s45_select_win(false, false, false, false) == 0u64
+    assert s45_select_win(false, false, true, true) == 2u64
+    assert s45_select_win(false, false, true, false) == 0u64
+    assert s45_select_win(true, false, true, false) == 1u64
+    assert s45_select_win(true, false, true, true) == 2u64
+    assert s45_select_win(false, true, true, false) == 2u64
+    assert s45_select_win(false, true, false, true) == 2u64
     // both f32-off selections and the f32 kernel share the R=4 grid: 2 * ceil(nbatch/4)
     for nbatch in [1u64, 4u64, 64u64, 65u64, 2048u64] {
         let qtiles = (nbatch + 3u64) / 4u64
@@ -144,7 +189,17 @@ test "s45 arm 3 (CPU): batch slots, snap_base and snapshot-row resolution at the
         let p = my_lo
         let slot = p % cap
         let ks = (slot + cap - snap_base) % cap
-        assert ks >= 1u64 && ks < S45_ROWS          // row 0's oldest position: snapshot row 1
+        // the kernel's rule is `ks < nbatch` -> snapshot row ks; a position whose slot is NOT a
+        // batch slot reads the ring (ks >= nbatch).  Row 0's oldest position (p = 1985) is a
+        // batch slot -> snapshot row 1; row 63's oldest (p = 2*cap = 2048) lands on slot 0,
+        // outside the batch slots 1984..2047 -> the ring, ks == nbatch.  (The old arm asserted
+        // ks < nbatch for every row and failed exactly at pb = 63: 64 >= 64 -- test-math bug.)
+        assert ks >= 1u64 && ks <= S45_ROWS
+        if slot >= snap_base {
+            assert ks < S45_ROWS                  // a batch slot -> snapshot row
+        } else {
+            assert ks >= S45_ROWS                  // not a batch slot -> the ring
+        }
     }
     // a position outside the batch slots (slot < snap_base) reads the ring: ks >= nbatch
     let slot2 = 0u64                                 // slot 0 belongs to no batch row
@@ -247,12 +302,22 @@ priv fn s45_exp(x: f32) -> f32 {
     sum * scale
 }
 
-/// The f32 host reference for one query row j: its window [my_lo, my_end) with
-/// my_end = S45_NPOS + j, my_lo = my_end - S45_RING; f32 scores over the raw toy rows,
-/// softmax with s45_exp, weighted V.  32 heads x 128 dims.
+/// The f32 host reference for one query row j over its 2048-ring window [my_lo, my_end)
+/// with my_end = S45_NPOS + j, my_lo = my_end - S45_RING; f32 scores over the raw toy rows,
+/// softmax with s45_exp, weighted V.  32 heads x 128 dims.  (s45_ref_row_span generalizes the
+/// span's start for g3's global layer group.)
 priv fn s45_ref_row(j: u64, q: [f32]) -> Vec<f32> {
     let my_end = S45_NPOS + j
-    let my_lo = my_end - S45_RING
+    s45_ref_row_span(j, q, my_end - S45_RING)
+}
+
+/// The f32 host reference for one query row j over the span [lo, my_end) with
+/// my_end = S45_NPOS + j: f32 scores over the raw toy rows, softmax with s45_exp, weighted V.
+/// 32 heads x 128 dims.  The windowed ring passes lo = my_end - S45_RING; a global layer
+/// passes lo = 0 (s45 g3).
+priv fn s45_ref_row_span(j: u64, q: [f32], lo: u64) -> Vec<f32> {
+    let my_end = S45_NPOS + j
+    let my_lo = lo
     let out: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
     for h in 0..32u64 {
         let m: f32 = -1.0e30f32
@@ -374,6 +439,157 @@ test "s45 g1 (GPU): same wrapped H32 attention, flag off vs on -- worst |dlogits
         assert worst_off_ref > 0.0f32
         assert worst_on_ref <= worst_off_ref / 4.0f32
         assert worst_on_ref < 6.3e-3f32
+        kv_free(c0)
+        kv_free(c1)
+        let _ = cuda.Gpu.release(bothb) catch { _ => () }
+        let _ = cuda.Gpu.release(qb) catch { _ => () }
+        let _ = cuda.Gpu.release(ob) catch { _ => () }
+    }
+}
+
+
+// ------------------------------------------------------------------------------------------------
+// g3 (GPU): vibe/h32-hybrid -- WIN=1 selects the f32 kernel only on windowed layers
+// ------------------------------------------------------------------------------------------------
+
+test "s45 g3 (GPU): WIN=1 picks kv_attn_partial_h32_f32 on windowed layers only -- per-layer-group worst deltas, flag-off bit-identical" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        // layers 0..3 present: layer 0 windowed (ring 2048), layer 3 the first global (cap 4096)
+        let c0 = kv_new_ranged_split(1u64, 4096u64, S45_RING, 128u64, 64u64, 0u64, 4u64)?
+        let c1 = kv_new_ranged_split(1u64, 4096u64, S45_RING, 128u64, 64u64, 0u64, 4u64)?
+        assert !c0.lanes[0u64].layers[0u64].i16
+        assert !c0.lanes[0u64].layers[0u64].fp4
+        let l0 = kv_layer_at(c0, 0u64, 0u64)?
+        let l3 = kv_layer_at(c0, 0u64, 3u64)?
+        assert l0.windowed && l0.cap == S45_RING
+        assert !l3.windowed && l3.cap == 4096u64
+        // fill both layer groups to pos0 - 1 on both caches
+        for pos in 0..S45_POS0 {
+            let (k, v) = s45_kv(pos)
+            kv_write(c0, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+            kv_write(c1, 0u64, 0u64, pos, k.view_of(), v.view_of())?
+            kv_write(c0, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+            kv_write(c1, 0u64, 3u64, pos, k.view_of(), v.view_of())?
+        }
+        // the batch's k|v rows (positions S45_POS0 .. S45_POS0+S45_ROWS-1), one buffer
+        let both: Vec<f32> = Vec.with_capacity(S45_ROWS * 512u64)
+        for j in 0..S45_ROWS {
+            let (k, v) = s45_kv(S45_POS0 + j)
+            for i in 0..KV_ROWS { both.push(k[i]) }
+            for i in 0..KV_ROWS { both.push(v[i]) }
+        }
+        let bothb = cuda.Gpu.alloc(S45_ROWS * 512u64 * 4u64)?
+        cuda.Gpu.upload(bothb, both.view_of())?
+        let qv = s45_q64()
+        let qb = cuda.Gpu.alloc(S45_ROWS * 32u64 * 128u64 * 4u64)?
+        cuda.Gpu.upload(qb, qv.view_of())?
+        let ob = cuda.Gpu.alloc(S45_ROWS * 32u64 * 128u64 * 4u64)?
+        // production order: snapshot the windowed ring's slots the batch overwrites, then put
+        // (the global layer never wraps: no snapshot, wrapped=false at the attend)
+        kv_snap_dev64(c0, 0u64, 0u64, S45_POS0, S45_ROWS)?
+        kv_snap_dev64(c1, 0u64, 0u64, S45_POS0, S45_ROWS)?
+        kv_put_dev64(c0, 0u64, 0u64, S45_POS0, S45_ROWS, bothb)?
+        kv_put_dev64(c1, 0u64, 0u64, S45_POS0, S45_ROWS, bothb)?
+        kv_put_dev64(c0, 0u64, 3u64, S45_POS0, S45_ROWS, bothb)?
+        kv_put_dev64(c1, 0u64, 3u64, S45_POS0, S45_ROWS, bothb)?
+        // ---- WIN off (the shipped kernel on BOTH layer groups): bit-identical repeat/twin ----
+        cuda.Gpu.kv_set_h32_f32(false)?
+        cuda.Gpu.kv_set_h32_f32_win(false)?
+        kv_attend_dev64(mut c0, 0u64, 0u64, qb, ob, S45_POS0, true, S45_ROWS)?
+        cuda.Gpu.sync()?
+        let off_w1 = blood_inference.zeros(S45_ROWS * 32u64 * 128u64)
+        cuda.Gpu.download(ob, mut off_w1.view_of_mut())?
+        kv_attend_dev64(mut c0, 0u64, 0u64, qb, ob, S45_POS0, true, S45_ROWS)?
+        cuda.Gpu.sync()?
+        let off_w2 = blood_inference.zeros(S45_ROWS * 32u64 * 128u64)
+        cuda.Gpu.download(ob, mut off_w2.view_of_mut())?
+        kv_attend_dev64(mut c1, 0u64, 0u64, qb, ob, S45_POS0, true, S45_ROWS)?
+        cuda.Gpu.sync()?
+        let off_w3 = blood_inference.zeros(S45_ROWS * 32u64 * 128u64)
+        cuda.Gpu.download(ob, mut off_w3.view_of_mut())?
+        kv_attend_dev64(mut c0, 0u64, 3u64, qb, ob, S45_POS0, false, S45_ROWS)?
+        cuda.Gpu.sync()?
+        let off_g1 = blood_inference.zeros(S45_ROWS * 32u64 * 128u64)
+        cuda.Gpu.download(ob, mut off_g1.view_of_mut())?
+        kv_attend_dev64(mut c0, 0u64, 3u64, qb, ob, S45_POS0, false, S45_ROWS)?
+        cuda.Gpu.sync()?
+        let off_g2 = blood_inference.zeros(S45_ROWS * 32u64 * 128u64)
+        cuda.Gpu.download(ob, mut off_g2.view_of_mut())?
+        let bit_repeat_w = blood_inference.max_abs_diff(off_w1.view_of(), off_w2.view_of())
+        let bit_twin_w = blood_inference.max_abs_diff(off_w1.view_of(), off_w3.view_of())
+        let bit_repeat_g = blood_inference.max_abs_diff(off_g1.view_of(), off_g2.view_of())
+        // ---- WIN on: f32 kernel on the windowed group, shipped kernel on the global group ----
+        cuda.Gpu.kv_set_h32_f32_win(true)?
+        kv_attend_dev64(mut c0, 0u64, 0u64, qb, ob, S45_POS0, true, S45_ROWS)?
+        cuda.Gpu.sync()?
+        let win_w = blood_inference.zeros(S45_ROWS * 32u64 * 128u64)
+        cuda.Gpu.download(ob, mut win_w.view_of_mut())?
+        kv_attend_dev64(mut c0, 0u64, 3u64, qb, ob, S45_POS0, false, S45_ROWS)?
+        cuda.Gpu.sync()?
+        let win_g = blood_inference.zeros(S45_ROWS * 32u64 * 128u64)
+        cuda.Gpu.download(ob, mut win_g.view_of_mut())?
+        // ---- F32 on (workplan 2.1): the f32 kernel on EVERY layer ----
+        cuda.Gpu.kv_set_h32_f32(true)?
+        kv_attend_dev64(mut c0, 0u64, 0u64, qb, ob, S45_POS0, true, S45_ROWS)?
+        cuda.Gpu.sync()?
+        let f32_w = blood_inference.zeros(S45_ROWS * 32u64 * 128u64)
+        cuda.Gpu.download(ob, mut f32_w.view_of_mut())?
+        kv_attend_dev64(mut c0, 0u64, 3u64, qb, ob, S45_POS0, false, S45_ROWS)?
+        cuda.Gpu.sync()?
+        let f32_g = blood_inference.zeros(S45_ROWS * 32u64 * 128u64)
+        cuda.Gpu.download(ob, mut f32_g.view_of_mut())?
+        cuda.Gpu.kv_set_h32_f32(false)?
+        cuda.Gpu.kv_set_h32_f32_win(false)?
+        let d_win_w = blood_inference.max_abs_diff(off_w1.view_of(), win_w.view_of())
+        let d_win_g = blood_inference.max_abs_diff(off_g1.view_of(), win_g.view_of())
+        let d_win_w_vs_f32w = blood_inference.max_abs_diff(win_w.view_of(), f32_w.view_of())
+        let d_f32_g = blood_inference.max_abs_diff(off_g1.view_of(), f32_g.view_of())
+        // ---- f32 host reference per layer group (windowed: ring span; global: [0, my_end)) ----
+        let worst_off_ref_w: f32 = 0.0f32
+        let worst_win_ref_w: f32 = 0.0f32
+        for j in 0..S45_REF_ROWS {
+            let ref = s45_ref_row(j, qv.view_of())
+            for h in 0..S45_REF_HEADS {
+                for d in 0..128u64 {
+                    let idx = (j * 32u64 + h) * 128u64 + d
+                    let a = (off_w1[idx] - ref[h * 128u64 + d]).abs()
+                    let b = (win_w[idx] - ref[h * 128u64 + d]).abs()
+                    if a > worst_off_ref_w { worst_off_ref_w = a }
+                    if b > worst_win_ref_w { worst_win_ref_w = b }
+                }
+            }
+        }
+        let worst_off_ref_g: f32 = 0.0f32
+        let worst_f32_ref_g: f32 = 0.0f32
+        for j in 0..S45_REF_ROWS {
+            let ref = s45_ref_row_span(j, qv.view_of(), 0u64)
+            for h in 0..S45_REF_HEADS {
+                for d in 0..128u64 {
+                    let idx = (j * 32u64 + h) * 128u64 + d
+                    let a = (off_g1[idx] - ref[h * 128u64 + d]).abs()
+                    let b = (f32_g[idx] - ref[h * 128u64 + d]).abs()
+                    if a > worst_off_ref_g { worst_off_ref_g = a }
+                    if b > worst_f32_ref_g { worst_f32_ref_g = b }
+                }
+            }
+        }
+        std.sys.Stdio.write_out("S45_G3 env_win=${attn_h32_f32_win_on()} bit_repeat_w=${bit_repeat_w} bit_twin_w=${bit_twin_w} bit_repeat_g=${bit_repeat_g} d_win_w=${d_win_w} d_win_g=${d_win_g} d_win_w_vs_f32w=${d_win_w_vs_f32w} d_f32_g=${d_f32_g} worst_off_ref_w=${worst_off_ref_w} worst_win_ref_w=${worst_win_ref_w} worst_off_ref_g=${worst_off_ref_g} worst_f32_ref_g=${worst_f32_ref_g}\n")?
+        // flag-off is the shipped kernel literal: bit-identical across repeat and twin, both groups
+        assert bit_repeat_w == 0.0f32
+        assert bit_twin_w == 0.0f32
+        assert bit_repeat_g == 0.0f32
+        // WIN on the GLOBAL group changes nothing: the shipped kernel still runs there
+        assert d_win_g == 0.0f32
+        // WIN on the WINDOWED group is exactly the f32 kernel (bit-identical to the F32-on arm)
+        assert d_win_w_vs_f32w == 0.0f32
+        assert d_win_w > 0.0f32
+        // and it sits far closer to the f32 reference than the shipped kernel (as in g1)
+        assert worst_off_ref_w > 0.0f32
+        assert worst_win_ref_w <= worst_off_ref_w / 4.0f32
+        assert worst_win_ref_w < 6.3e-3f32
+        // sanity that the two layer groups differ: F32-on DOES move the global group's numerics
+        assert d_f32_g > 0.0f32
+        assert worst_f32_ref_g < worst_off_ref_g
         kv_free(c0)
         kv_free(c1)
         let _ = cuda.Gpu.release(bothb) catch { _ => () }
