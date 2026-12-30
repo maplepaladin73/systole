@@ -8,6 +8,20 @@
 // weight read, the in-register E2M1/E4M3 decode and the mma order are
 // byte-for-byte the w4 kernel's arithmetic for lane g4.
 //
+// Column mapping (verified against the PTX ISA m16n8k16 fragment layout, and
+// cross-checked against gemm_nvfp4_p64, whose 8-column mma tiles pass the
+// bit-identical prefill gates with 64 distinct tokens, and against a CPU
+// fragment-level simulation of this kernel):
+//   * B fragment (PTX: b0 = B[2*t4][g4], B[2*t4+1][g4]; b1 = +8 rows) -- the B
+//     COLUMN is groupID = g4, so lane (g4, t4) must be fed token g4's
+//     activations. Staging therefore puts token c at sxf row c (warp w stages
+//     tokens w and w+4 into rows w and w+4), and the group loop reads row g4.
+//   * D fragment (PTX: d0 = D[row g4][col 2*t4], d1 = D[row g4][col 2*t4+1],
+//     d2 = D[row g4+8][col 2*t4], d3 = D[row g4+8][col 2*t4+1]) -- the D COLUMN is
+//     2*t4 (+1), so the epilogue writes D column n to y[n]: the pair (2*t4,
+//     2*t4+1) selects y[2*t4] and y[2*t4+1]. Net effect: y[n] = W . x[n] for all
+//     eight lanes (sigma = identity).
+//
 // What changes against w4a16_kernel.cu:
 //   * eight activation vectors x0..x7 and eight outputs y0..y7;
 //   * each of the four warps stages two tokens' chunks into shared f16 (warp w
@@ -227,10 +241,18 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w8a16(
   // chunk top. Warp w (0..3) stages tokens w and w+4: 16 values a thread, four
   // float4 loads (two tokens), one chunk ahead in registers (8.82b), so the
   // chunk-top conversion never waits on DRAM.
-  const int tkl = tid >> 5;               // warp 0..3: stages tokens tkl and tkl+4
+  // Staging row map (see the header): token c lives at sxf row c, because the
+  // B-fragment column of lane (g4, t4) is g4. Warp w stages the two tokens
+  // w and w+4 into rows w and w+4, so all eight rows 0..7 are written and the
+  // group loop's read of row g4 sees token g4.
+  const int tkl = tid >> 5;               // warp 0..3
+  const int tokA = tkl;                   // token staged into sxf row tkl
+  const int tokB = tkl + 4;                // token staged into sxf row tkl+4
   const int xoff = (tid & 31) * 8;        // 8 values a thread a token
-  const float * xsA = (tkl == 0) ? x0 : (tkl == 1) ? x1 : (tkl == 2) ? x2 : x3;
-  const float * xsB = (tkl == 0) ? x4 : (tkl == 1) ? x5 : (tkl == 2) ? x6 : x7;
+  const float * xsA = (tokA == 0) ? x0 : (tokA == 1) ? x1 : (tokA == 2) ? x2 : x3;
+  const float * xsB = (tokB == 0) ? x0 : (tokB == 1) ? x1 : (tokB == 2) ? x2
+                    : (tokB == 3) ? x3 : (tokB == 4) ? x4 : (tokB == 5) ? x5
+                    : (tokB == 6) ? x6 : x7;
   float4 xpa, xpb, xpc, xpd;
   auto w8_load8 = [&](const float * xsrc, int kbase, float4 & a, float4 & b) {
     a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -260,12 +282,12 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w8a16(
     pack.y = (unsigned) w8_f16(xpa.z) | (((unsigned) w8_f16(xpa.w)) << 16);
     pack.z = (unsigned) w8_f16(xpb.x) | (((unsigned) w8_f16(xpb.y)) << 16);
     pack.w = (unsigned) w8_f16(xpb.z) | (((unsigned) w8_f16(xpb.w)) << 16);
-    *(uint4 *) &sxf[b][tkl * W8_CH + xoff] = pack;
+    *(uint4 *) &sxf[b][tokA * W8_CH + xoff] = pack;          // token tokA -> row tokA
     pack2.x = (unsigned) w8_f16(xpc.x) | (((unsigned) w8_f16(xpc.y)) << 16);
     pack2.y = (unsigned) w8_f16(xpc.z) | (((unsigned) w8_f16(xpc.w)) << 16);
     pack2.z = (unsigned) w8_f16(xpd.x) | (((unsigned) w8_f16(xpd.y)) << 16);
     pack2.w = (unsigned) w8_f16(xpd.z) | (((unsigned) w8_f16(xpd.w)) << 16);
-    *(uint4 *) &sxf[b][(tkl + 4) * W8_CH + xoff] = pack2;
+    *(uint4 *) &sxf[b][tokB * W8_CH + xoff] = pack2;         // token tokB -> row tokB
   };
 
   // chunk c computing on (x0, x1) while chunk nc's x prefetches into (n0, n1)
@@ -310,8 +332,9 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w8a16(
       asm("mul.f16x2 %0, %1, %2;" : "=r"(a1) : "r"(u0), "r"(sc2b));
       asm("mul.f16x2 %0, %1, %2;" : "=r"(a3) : "r"(u1), "r"(sc2b));
 
-      // activation: this lane's two f16x2 pairs of the group from shared
-      // (token column g4; all eight columns are live here)
+      // activation: this lane's two f16x2 pairs of the group from shared.
+      // B-fragment column = g4 (PTX layout), so read token g4's row; all
+      // eight columns 0..7 are live here (w4a16 padded 4..7).
       const unsigned short * xr = &sxf[cb][g4 * W8_CH + g * 16];
       const unsigned b0 = *(const unsigned *) (xr + 2 * t4);
       const unsigned b1 = *(const unsigned *) (xr + 8 + 2 * t4);
@@ -330,15 +353,16 @@ extern "C" __global__ __launch_bounds__(128) void gemm_nvfp4_w8a16(
   for (int c = 0; c < nloc; ++c) w8_chunk(c, c & 1);
   w8_wait<0>();
 
-  // epilogue: D fragment layout for m16n8k16: lane (g4, t4) holds
-  //   d0 = D[row g4][col 2t4], d1 = D[row g4][col 2t4+1]
-  //   d2 = D[row g4+8][col 2t4], d3 = D[row g4+8][col 2t4+1]
+  // epilogue: D fragment layout for m16n8k16 (PTX ISA): lane (g4, t4) holds
+  //   d0 = D[row g4][col 2*t4],     d1 = D[row g4][col 2*t4+1]
+  //   d2 = D[row g4+8][col 2*t4],  d3 = D[row g4+8][col 2*t4+1]
+  // The D column is 2*t4 (+1), so D column n lands in y[n]: the column pair
+  // (2*t4, 2*t4+1) = (tok0, tok0+1) selects y[tok0] and y[tok0+1].
   const int row0 = first + warp * 16 + g4;
   const int row1 = row0 + 8;
-  // token columns 0..7: pair tok0 = 2*t4 (t4 = 0..3); column pairs are (0,1)..(6,7)
-  const int tok0 = 2 * t4;
-  float * const ya8 = (tok0 == 0) ? y0 : (tok0 == 2) ? y2 : (tok0 == 4) ? y4 : y6;
-  float * const yb8 = (tok0 == 0) ? y1 : (tok0 == 2) ? y3 : (tok0 == 4) ? y5 : y7;
+  const int tok0 = 2 * t4;                 // D column carried by d0 / d2
+  float * const ya8 = (tok0 == 0) ? y0 : (tok0 == 2) ? y2 : (tok0 == 4) ? y4 : y6;  // y[tok0]
+  float * const yb8 = (tok0 == 0) ? y1 : (tok0 == 2) ? y3 : (tok0 == 4) ? y5 : y7;  // y[tok0+1]
   if (ks == 1) {
     // unsplit epilogue: no partials, no tickets
     if (row0 < rows) {

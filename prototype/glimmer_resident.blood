@@ -188,12 +188,15 @@ pub fn w8a16_enabled() -> bool needs { std.sys.Env } {
 /// the same product is one `gemm_nvfp4_w8a16` launch instead -- the eight-lane twin whose all eight
 /// N columns are live (9.9: parity 6.87e-5 vs bound 0.05, 8/8 lanes, 1.58x the two-launch
 /// eight-lane path). At four lanes the step puts its lanes in columns 0..3 and leaves 4..7 idle:
-/// the idle columns read the same activations (`x` is read-only, so aliasing x0..x3 into x4..x7
-/// is safe) and write into the `Dev`'s `w8y` scratch, so the live lanes' outputs y0..y3 are exactly
-/// what the w4a16 launch wrote. One weight read still serves the step -- the 1.58x is collected
-/// when all eight columns go live (an 8-lane step: serve8 / a second KV pair, the PR #55 follow-up),
-/// which is what this wiring prepares. The launcher's split-K ticket zeroing is a stream memset,
-/// capture-legal (8.56), so the launch records into the step graph like the w4a16 one it replaces.
+/// the idle columns read four DISTINCT idle activation buffers (`Dev.w8x`) and write into the
+/// `Dev`'s `w8y` scratch, so the live lanes' outputs y0..y3 are exactly what the w4a16 launch wrote.
+/// The idle x's are distinct buffers, not aliases of x0..x3: the kernel declares all eight x
+/// pointers `__restrict__`, so aliasing them is undefined behaviour (and would mask any
+/// {0..3}<->{4..7} column swap in a wiring gate). One weight read still serves the step -- the
+/// 1.58x is collected when all eight columns go live (an 8-lane step: serve8 / a second KV
+/// pair, the PR #55 follow-up), which is what this wiring prepares. The launcher's split-K ticket
+/// zeroing is a stream memset, capture-legal (8.56), so the launch records into the step graph
+/// like the w4a16 one it replaces.
 fn dev_matvec_into4(
     dev: Dev,
     offset: u64,
@@ -213,9 +216,11 @@ fn dev_matvec_into4(
         fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
     }
     if dev.w8a16 {
+        // lanes 0..3 live in columns 0..3; columns 4..7 read the Dev's distinct idle w8x buffers
+        // and write the w8y scratch, so no x pointer aliases another (all are __restrict__).
         cuda.Gpu.gemm_nvfp4_w8a16(y0, y1, y2, y3, dev.w8y[0u64], dev.w8y[1u64], dev.w8y[2u64],
-            dev.w8y[3u64], dev.codes[i], dev.scales[i], x0, x1, x2, x3, x0, x1, x2, x3, rows, k, ts,
-            0u64)?
+            dev.w8y[3u64], dev.codes[i], dev.scales[i], x0, x1, x2, x3, dev.w8x[0u64], dev.w8x[1u64],
+            dev.w8x[2u64], dev.w8x[3u64], rows, k, ts, 0u64)?
     } else {
         cuda.Gpu.gemm_nvfp4_w4a16(y0, y1, y2, y3, dev.codes[i], dev.scales[i], x0, x1, x2, x3, rows, k,
             ts, 0u64)?

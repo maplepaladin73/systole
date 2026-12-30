@@ -1,25 +1,35 @@
-/// P4b gate (DRAFT -- NOT validated on a GPU yet): the eight-lane W4A16 decode weight kernel
-/// `gemm_nvfp4_w8a16` (PR #55, PERFORMANCE.md 9.9) wired into the four-lane decode step behind
-/// `BLOOD_W8A16=on` / `Dev.w8a16`, with the kernel's columns 4..7 idle.
+/// P4b gate (DRAFT -- NOT re-validated on a GPU since the wiring fix): the eight-lane W4A16
+/// decode weight kernel `gemm_nvfp4_w8a16` (PR #55, PERFORMANCE.md 9.9) wired into the four-lane
+/// decode step behind `BLOOD_W8A16=on` / `Dev.w8a16`, with the kernel's columns 4..7 idle.
 ///
 /// 9.9 proved the kernel itself (gate `zz_s18_w8a16`: parity 48 x 6656 worst 6.87e-5 against the
 /// bound 0.05, 8/8 lanes argmax, cold 1,092-1,256 GB/s on the five layer shapes, 1.58x the
-/// two-w4a16-launch eight-lane path). What was missing is the wiring: `layer_res4`'s five
-/// projections and the step's head still read their weights through one `gemm_nvfp4_w4a16`
-/// launch each (8.83). This gate runs the wired path against the unwired path on the same
-/// four-lane prompt at 262144 and checks the logits, then checks the capture path still works
-/// with the w8a16 launch recorded in the step graph.
+/// two-w4a16-launch eight-lane path) -- but that version of the gate filled all eight x buffers
+/// with the SAME chunk, so it was blind to an output-column permutation. The gate is now
+/// un-blinded: per-lane DISTINCT x chunks, a per-lane CPU reference, and an exact-mapping assert
+/// (y[c] == W . x[c], worst |d| <= 1e-4, sigma identity) on two shapes incl. a multi-tile one;
+/// the kernel's D-column-n -> y[n] mapping is verified against the PTX ISA m16n8k16 fragment
+/// layout (B col = groupID = g4, D col = 2*t4) in w8a16_kernel.cu's header.
+///
+/// The first GPU run of this gate (2026-12-29, 64K-cap variant, PR #69) failed parity with
+/// worst |d| ~ 9.5-11 per lane; the wired launch aliased x0..x3 into x4..x7, which violates the
+/// kernel's `__restrict__` on all eight x pointers. `dev_matvec_into4` now passes four DISTINCT
+/// idle activation buffers (`Dev.w8x`, allocated in `dev_new`) for columns 4..7, so no x
+/// pointer aliases another. This gate runs the wired path against the unwired path on the
+/// same four-lane prompt at 262144 and checks the logits, then checks the capture path still
+/// works with the w8a16 launch recorded in the step graph.
 ///
 /// Arms:
 ///   1. parity at 262144: one four-token prompt a lane, `forward_looped_res4` with `dev.w8a16`
-///      off (shipped w4a16) against on (one w8a16 launch per projection, columns 4..7 idle).
-///      Worst logit |d| <= 0.05 per lane -- the bound the #55 gate measured 6.87e-5 against on the
-///      kernel, carried end-to-end here -- and >= 3 of 4 lanes agree on the argmax (the s8b
-///      wiring-gate convention).
+///      off (shipped w4a16) against on (one w8a16 launch per projection, columns 4..7 idle into
+///      `Dev.w8x`/`Dev.w8y` scratch -- distinct buffers, no aliased x). Worst logit |d| <= 0.05
+///      per lane -- the bound the #55 gate measured 6.87e-5 against on the kernel, carried
+///      end-to-end here -- and >= 3 of 4 lanes agree on the argmax (the s8b wiring-gate
+///      convention).
 ///   2. capture: the wired step captured (`step_capture`, 8.56) and replayed answers the wired
 ///      eager step bit-identically (0.0), like zz_graph_step -- the launcher's split-K ticket
 ///      zeroing is a stream memset, capture-legal. A warm wired step runs first so the w8 split-K
-///      workspace is grown before the capture, not inside it.
+///      workspace is grown before the capture, not inside it. (Unchanged by the wiring fix.)
 ///   3. rate: whole-step time, wired against unwired, mean of 5 -- the yardstick zz_s5_262k's
 ///      step runs, so the GPU window can read the delta directly. Expected at four lanes with
 ///      half the columns idle: the weight-read count is unchanged (one read a step either way),

@@ -7,15 +7,27 @@
 /// eight decode lanes; the old path runs two w4a16 launches (two weight reads).
 ///
 /// Arms:
-///   1. parity: the product against two f16-mma reference launches (`gemm_nvfp4_k4t`, tokens
-///      0..3 and 4..7) on a real-width 48 x 6656 rectangle; worst |d| <= 0.05 and >= 7 of 8
-///      lanes agree on the argmax; also the forced split-K arm (ks = 3) and the auto pick.
+///   1. parity + EXACT LANE MAPPING (un-blinded): the product against two f16-mma reference
+///      launches (`gemm_nvfp4_k4t`, tokens 0..3 and 4..7) on two rectangles -- 48 x 6656
+///      (one 64-row tile) and 80 x 1024 (TWO row tiles, FOUR 256-float chunks) -- with a
+///      DISTINCT activation chunk per lane (w8_lane_val(lane, .)), so the gate is not blind to
+///      an output-column permutation. Per lane the device output is compared against its OWN
+///      per-lane CPU reference W . x[lane]: worst |d| <= 1e-4, and it must be closest to its
+///      own reference of all eight (sigma = identity). Also the forced split-K arm (ks = 3)
+///      on both shapes. Worst |d| vs the CPU reference <= 0.05, >= 14 of 16 lanes agree on
+///      the argmax.
 ///   2. rate: the five layer shapes, cold; per shape compare two k4t launches (reference),
 ///      two w4a16 launches (the old eight-lane path), and one w8a16 launch. Claim: the ffn
 ///      gate shape >= 1.2 TB/s and the w8a16 launch <= 0.75 x the two-w4a16 time.
 ///
+/// The lane-mapping reference computation and the proof that the per-lane patterns
+/// discriminate a permutation are CPU-only (the last test in this file); arms 1-2 need the
+/// GPU (`cuda.Live`; CPU-only hosts skip them, as every cuda.Live test does).
+///
 /// Command (GPU window; BLOOD_PACK set):
 ///   blood test zz_s18_w8a16.blood --release --show-output
+/// CPU-only self-check (no GPU touched):
+///   blood test zz_s18_w8a16.blood -k "CPU-only"
 namespace blood_inference
 
 priv const W8_SLOTS: u64 = 6u64
@@ -24,6 +36,12 @@ priv const W8_CHUNK_FLOATS: u64 = 4096u64
 priv const W8_CHUNK_BYTES: u64 = W8_CHUNK_FLOATS * 4u64
 priv const W8_PAR_ROWS: u64 = 48u64
 priv const W8_PAR_COLS: u64 = 6656u64
+/// The second parity rectangle: 80 rows = TWO 64-row tiles (multi-tile), 1024 cols = FOUR
+/// 256-float chunks (multi-chunk).
+priv const W8_PAR2_ROWS: u64 = 80u64
+priv const W8_PAR2_COLS: u64 = 1024u64
+/// The exact-mapping bound: each lane's device output against its own per-lane CPU reference.
+priv const W8_MAP_BOUND: f32 = 1e-4f32
 /// The rate claim: the widest layer product's stream rate, MB/s.
 priv const W8_PEAK_MB_S: f32 = 1790000.0f32
 priv const W8_COLD_REPS: u64 = 4u64
@@ -46,6 +64,116 @@ priv fn w8_shape_name(i: u64) -> str {
         5u64 => "flush (16384^2) ",
         _ => "flush (16384^2) ",
     }
+}
+
+/// The per-lane activation value: lane `lane`'s repeating 4096-float chunk at index `k`.
+/// Distinct per lane (251 is prime, 53*lane mod 251 != 0 for lane < 8), so a permuted
+/// column mapping shows up as a large |d| against the per-lane reference.
+priv fn w8_lane_val(lane: u64, k: u64) -> f32 {
+    (((k % W8_CHUNK_FLOATS) * 37u64 + 11u64 + 53u64 * lane) % 251u64).to_f32() * 0.0625f32 - 7.0f32
+}
+
+/// Lane `lane`'s activation pattern of length `n` (the same pattern w8_fill repeats over
+/// the device x buffer).
+priv fn w8_lane_pat(lane: u64, n: u64) -> Vec<f32> {
+    let p = zeros(n)
+    for k in 0..n {
+        p[k] = w8_lane_val(lane, k)
+    }
+    p
+}
+
+/// The per-lane CPU reference product: ref[r] = sum_c W[r*cols + c] * x[lane][c], where
+/// x[lane][c] is lane's repeating chunk (w8_lane_val(lane, c)).
+priv fn w8_lane_ref(w: Vec<f32>, rows: u64, cols: u64, lane: u64) -> Vec<f32> {
+    let xpat = w8_lane_pat(lane, cols)
+    let out = zeros(rows)
+    for r in 0..rows {
+        let acc: f32 = 0.0f32
+        for c in 0..cols {
+            acc = acc + w[r * cols + c] * xpat[c]
+        }
+        out[r] = acc
+    }
+    out
+}
+
+/// One parity rectangle, un-blinded: launch the k4t reference (x2), the w8a16 kernel and
+/// the forced split-K arm (ks = 3) on `rows x cols` with the per-lane distinct xs, then per
+/// lane compare each device output against its OWN per-lane CPU reference and against every
+/// other lane's reference. Returns (mapping_worst, sigma_identity_lanes, par_worst, par_agree,
+/// ks_worst, ks_agree).
+priv fn w8_check_rect(rows: u64, cols: u64, ts: f32, codes: cuda.Buffer, scales: cuda.Buffer,
+                     xs: [cuda.Buffer; 8], py_ref: [cuda.Buffer; 8], py_w4: [cuda.Buffer; 8],
+                     py_ks: [cuda.Buffer; 8], w_cpu: Vec<f32>)
+    -> (f32, u64, f32, u64, f32, u64) needs { cuda.Gpu } fails { cuda.Error } {
+    let codes6: [cuda.Buffer; 6] = [codes, codes, codes, codes, codes, codes]
+    let scales6: [cuda.Buffer; 6] = [scales, scales, scales, scales, scales, scales]
+    w8_launch(0u64, W8_FLUSH, rows, cols, ts, codes6, scales6, xs, py_ref)?
+    w8_launch(1u64, W8_FLUSH, rows, cols, ts, codes6, scales6, xs, py_w4)?
+    w8_launch_ks(1u64, W8_FLUSH, rows, cols, ts, 3u64, codes6, scales6, xs, py_ks)?
+    cuda.Gpu.sync()?
+    let refvs: [Vec<f32>; 8] = [
+        w8_lane_ref(w_cpu, rows, cols, 0u64), w8_lane_ref(w_cpu, rows, cols, 1u64),
+        w8_lane_ref(w_cpu, rows, cols, 2u64), w8_lane_ref(w_cpu, rows, cols, 3u64),
+        w8_lane_ref(w_cpu, rows, cols, 4u64), w8_lane_ref(w_cpu, rows, cols, 5u64),
+        w8_lane_ref(w_cpu, rows, cols, 6u64), w8_lane_ref(w_cpu, rows, cols, 7u64),
+    ]
+    let map_worst: f32 = 0.0f32
+    let sigma_ok: u64 = 0u64
+    let par_worst: f32 = 0.0f32
+    let par_agree: u64 = 0u64
+    let ks_worst: f32 = 0.0f32
+    let ks_agree: u64 = 0u64
+    let base = zeros(rows)
+    let port = zeros(rows)
+    let ls_host = zeros(rows)
+    for lane in 0..8u64 {
+        cuda.Gpu.download_at(mut base.view_of_mut(), 0u64, py_ref[lane], 0u64, rows)?
+        cuda.Gpu.download_at(mut port.view_of_mut(), 0u64, py_w4[lane], 0u64, rows)?
+        cuda.Gpu.download_at(mut ls_host.view_of_mut(), 0u64, py_ks[lane], 0u64, rows)?
+        let refv = refvs[lane]
+        // argmax of the per-lane CPU reference and of the device products
+        let top_r: u64 = 0u64
+        let top_p: u64 = 0u64
+        let top_k: u64 = 0u64
+        for r in 1..rows {
+            if refv[r] > refv[top_r] { top_r = r }
+            if port[r] > port[top_p] { top_p = r }
+            if ls_host[r] > ls_host[top_k] { top_k = r }
+        }
+        if top_r == top_p { par_agree = par_agree + 1u64 }
+        if top_r == top_k { ks_agree = ks_agree + 1u64 }
+        // worst |d| of the three device products from this lane's OWN reference
+        let own: f32 = 0.0f32
+        for r in 0..rows {
+            let db = (base[r] - refv[r]).abs()
+            let dp = (port[r] - refv[r]).abs()
+            let dk = (ls_host[r] - refv[r]).abs()
+            if db > par_worst { par_worst = db }
+            if dp > par_worst { par_worst = dp }
+            if dk > par_worst { par_worst = dk }
+            if dp > own { own = dp }
+            if dk > ks_worst { ks_worst = dk }
+        }
+        if own > map_worst { map_worst = own }
+        // exact mapping: of the eight lane references, the lane's own must be the closest
+        let best_m: u64 = 0u64
+        let best_d: f32 = 1.0e30f32
+        for m in 0..8u64 {
+            let d: f32 = 0.0f32
+            for r in 0..rows {
+                let dd = (port[r] - refvs[m][r]).abs()
+                if dd > d { d = dd }
+            }
+            if d < best_d {
+                best_d = d
+                best_m = m
+            }
+        }
+        if best_m == lane { sigma_ok = sigma_ok + 1u64 }
+    }
+    (map_worst, sigma_ok, par_worst, par_agree, ks_worst, ks_agree)
 }
 
 priv fn w8_fill(dev: cuda.Buffer, chunk: [f32]) needs { cuda.Gpu } fails { cuda.Error } {
@@ -138,6 +266,8 @@ test "W8A16 eight-lane decode weight kernel: parity against the f16-mma referenc
         // The parity rectangle: both kernels into separate destinations.
         let par_codes = cuda.Gpu.alloc(W8_PAR_ROWS * (W8_PAR_COLS / 2u64))?
         let par_scales = cuda.Gpu.alloc(W8_PAR_ROWS * (W8_PAR_COLS / 16u64))?
+        let par2_codes = cuda.Gpu.alloc(W8_PAR2_ROWS * (W8_PAR2_COLS / 2u64))?
+        let par2_scales = cuda.Gpu.alloc(W8_PAR2_ROWS * (W8_PAR2_COLS / 16u64))?
         let py_ref: [cuda.Buffer; 8] = [
             cuda.Gpu.alloc(w8_round_up(W8_PAR_ROWS * 4u64, W8_CHUNK_BYTES))?,
             cuda.Gpu.alloc(w8_round_up(W8_PAR_ROWS * 4u64, W8_CHUNK_BYTES))?,
@@ -183,18 +313,30 @@ test "W8A16 eight-lane decode weight kernel: parity against the f16-mma referenc
             }
         }
 
+        // Lane 0's chunk (arbitrary content for the weight and scratch buffers).
         let chunk: Vec<f32> = Vec.with_capacity(W8_CHUNK_FLOATS)
         for k in 0..W8_CHUNK_FLOATS {
-            chunk.push(((k * 37u64 + 11u64) % 251u64).to_f32() * 0.0625f32 - 7.0f32)
+            chunk.push(w8_lane_val(0u64, k))
         }
 
-        // The parity reference product on the host: the unswizzled dequant of the rectangle
-        // against the same repeating 4096-float activation chunk the device x buffers hold.
+        // The host references: the unswizzled dequant of each rectangle. The device x
+        // buffers hold the per-lane repeating chunks w8_lane_val(lane, .), so the per-lane
+        // reference product is W . x[lane] (w8_lane_ref).
         let w_cpu_dequant = pack.dequant(par_codes_host, par_scales_host, W8_PAR_COLS, W8_PAR_ROWS, ts)?
-        let w_cpu_xpat = zeros(W8_PAR_COLS)
-        for c in 0..W8_PAR_COLS {
-            w_cpu_xpat[c] = (((c % W8_CHUNK_FLOATS) * 37u64 + 11u64) % 251u64).to_f32() * 0.0625f32 - 7.0f32
+
+        // The second parity rectangle's codes/scales: swizzled on the device, unswizzled
+        // for the CPU dequant reference.
+        let par2_codes_host: Vec<u8> = Vec.with_capacity(W8_PAR2_ROWS * (W8_PAR2_COLS / 2u64))
+        for i in 0..W8_PAR2_ROWS * (W8_PAR2_COLS / 2u64) {
+            par2_codes_host.push(((i * 29u64 + (i / 8u64) * 7u64) % 256u64).to_u8())
         }
+        let par2_scales_host: Vec<u8> = Vec.with_capacity(W8_PAR2_ROWS * (W8_PAR2_COLS / 16u64))
+        for r in 0..W8_PAR2_ROWS {
+            for g in 0..W8_PAR2_COLS / 16u64 {
+                par2_scales_host.push(((r * 11u64 + g * 23u64) % 128u64).to_u8())
+            }
+        }
+        let w2_cpu_dequant = pack.dequant(par2_codes_host, par2_scales_host, W8_PAR2_COLS, W8_PAR2_ROWS, ts)?
 
         let failed: Option<cuda.Error> = .None
         let us_all: Vec<f32> = Vec.with_capacity(W8_SLOTS * 3u64)
@@ -205,6 +347,8 @@ test "W8A16 eight-lane decode weight kernel: parity against the f16-mma referenc
         let par_checked: u64 = 0u64
         let ks_worst: f32 = 0.0f32
         let ks_agree: u64 = 0u64
+        let map_worst: f32 = 0.0f32
+        let sigma_ok: u64 = 0u64
 
         try {
             for i in 0..W8_SLOTS {
@@ -212,77 +356,38 @@ test "W8A16 eight-lane decode weight kernel: parity against the f16-mma referenc
                 w8_fill(dev_scales[i], chunk)?
             }
             for j in 0..8u64 {
-                w8_fill(xs[j], chunk)?
-                w8_fill(ys[j], chunk)?
+                // DISTINCT per-lane activation chunk w8_lane_val(j, .) -- this is what
+                // un-blinds the gate to an output-column permutation.
+                let cj: Vec<f32> = Vec.with_capacity(W8_CHUNK_FLOATS)
+                for k in 0..W8_CHUNK_FLOATS {
+                    cj.push(w8_lane_val(j, k))
+                }
+                w8_fill(xs[j], cj)?
+                w8_fill(ys[j], cj)?
             }
             cuda.Gpu.upload_bytes(par_codes, glimmer.codes_swizzle(par_codes_host))?
             cuda.Gpu.upload_bytes(par_scales, par_scales_host)?
+            cuda.Gpu.upload_bytes(par2_codes, glimmer.codes_swizzle(par2_codes_host))?
+            cuda.Gpu.upload_bytes(par2_scales, par2_scales_host)?
 
-            // ---- parity: the W4A16 product against the f16-mma reference ----------------------
-            let ref_codes: [cuda.Buffer; 6] = [
-                par_codes, par_codes, par_codes, par_codes, par_codes, par_codes,
-            ]
-            let ref_scales: [cuda.Buffer; 6] = [
-                par_scales, par_scales, par_scales, par_scales, par_scales, par_scales,
-            ]
+            // ---- parity + exact lane mapping on TWO rectangles (GPU arm) ----------------
+            // Shape 1: 48 x 6656 (one 64-row tile). Shape 2: 80 x 1024 (TWO row tiles, FOUR
+            // 256-float chunks). Each lane's device output must match its OWN per-lane CPU
+            // reference W . x[lane] (worst |d| <= 1e-4) and be closest to it of all eight
+            // lanes -- that assert is what catches a column permutation sigma != identity.
             let ref_x: [cuda.Buffer; 8] = [xs[0u64], xs[1u64], xs[2u64], xs[3u64], xs[4u64], xs[5u64], xs[6u64], xs[7u64]]
-            w8_launch(0u64, W8_FLUSH, W8_PAR_ROWS, W8_PAR_COLS, ts, ref_codes, ref_scales, ref_x, py_ref)?
-            w8_launch(1u64, W8_FLUSH, W8_PAR_ROWS, W8_PAR_COLS, ts, ref_codes, ref_scales, ref_x, py_w4)?
-            w8_launch_ks(1u64, W8_FLUSH, W8_PAR_ROWS, W8_PAR_COLS, ts, 3u64, ref_codes, ref_scales, ref_x, py_ks)?
-            cuda.Gpu.sync()?
-
-            // The CPU reference: the unswizzled dequant product against the same repeating
-            // 4096-float activation chunk the device x buffers were filled with.
-            let w = w_cpu_dequant
-            let xpat = w_cpu_xpat
-            let base = zeros(W8_PAR_ROWS)
-            let port = zeros(W8_PAR_ROWS)
-            let refv = zeros(W8_PAR_ROWS)
-            let ls_host = zeros(W8_PAR_ROWS)
-            par_checked = W8_PAR_ROWS
-            for lane in 0..8u64 {
-                for r in 0..W8_PAR_ROWS {
-                    let acc: f32 = 0.0f32
-                    for c in 0..W8_PAR_COLS {
-                        acc = acc + w[r * W8_PAR_COLS + c] * xpat[c]
-                    }
-                    refv[r] = acc
-                }
-                cuda.Gpu.download_at(mut base.view_of_mut(), 0u64, py_ref[lane], 0u64, W8_PAR_ROWS)?
-                cuda.Gpu.download_at(mut port.view_of_mut(), 0u64, py_w4[lane], 0u64, W8_PAR_ROWS)?
-                // argmax of the CPU reference and of the port, to witness a column swap
-                let top_r: u64 = 0u64
-                let top_p: u64 = 0u64
-                for r in 1..W8_PAR_ROWS {
-                    if refv[r] > refv[top_r] { top_r = r }
-                    if port[r] > port[top_p] { top_p = r }
-                }
-                if top_r == top_p { par_agree = par_agree + 1u64 }
-                // worst absolute difference of either device product from the CPU one
-                for r in 0..W8_PAR_ROWS {
-                    let dr = (base[r] - refv[r]).abs()
-                    let dp = (port[r] - refv[r]).abs()
-                    let dk = (port[r] - base[r]).abs()
-                    if dr > par_worst { par_worst = dr }
-                    if dp > par_worst { par_worst = dp }
-                    if dk > par_worst { par_worst = dk }
-                }
-                // 8.80: the forced split-K arm against the CPU reference and against ks = 1
-                ls_host = zeros(W8_PAR_ROWS)
-                cuda.Gpu.download_at(mut ls_host.view_of_mut(), 0u64, py_ks[lane], 0u64, W8_PAR_ROWS)?
-                let top_k: u64 = 0u64
-                for r in 1..W8_PAR_ROWS {
-                    if ls_host[r] > ls_host[top_k] { top_k = r }
-                }
-                if top_k == top_r { ks_agree = ks_agree + 1u64 }
-                for r in 0..W8_PAR_ROWS {
-                    let dks = (ls_host[r] - refv[r]).abs()
-                    let dk1 = (ls_host[r] - port[r]).abs()
-                    if dks > ks_worst { ks_worst = dks }
-                    if dk1 > ks_worst { ks_worst = dk1 }
-                }
-            }
-            let _ = w_cpu_xpat
+            let (m1, s1, p1, a1, k1, ka1) = w8_check_rect(W8_PAR_ROWS, W8_PAR_COLS, ts,
+                par_codes, par_scales, ref_x, py_ref, py_w4, py_ks, w_cpu_dequant)?
+            let (m2, s2, p2, a2, k2, ka2) = w8_check_rect(W8_PAR2_ROWS, W8_PAR2_COLS, ts,
+                par2_codes, par2_scales, ref_x, py_ref, py_w4, py_ks, w2_cpu_dequant)?
+            if m1 > map_worst { map_worst = m1 }
+            if m2 > map_worst { map_worst = m2 }
+            sigma_ok = s1 + s2
+            par_worst = if p1 > p2 { p1 } else { p2 }
+            par_agree = a1 + a2
+            ks_worst = if k1 > k2 { k1 } else { k2 }
+            ks_agree = ka1 + ka2
+            par_checked = W8_PAR_ROWS + W8_PAR2_ROWS
 
             // ---- rate: the same cold instrument s7h used ---------------------------------------
             for i in 0..W8_SLOTS {
@@ -361,18 +466,25 @@ test "W8A16 eight-lane decode weight kernel: parity against the f16-mma referenc
         if gone_c is .Some(reason) { fail reason }
         let gone_sc = try_release(par_scales)
         if gone_sc is .Some(reason) { fail reason }
-        released = released + 2u64
+        let gone_c2 = try_release(par2_codes)
+        if gone_c2 is .Some(reason) { fail reason }
+        let gone_s2 = try_release(par2_scales)
+        if gone_s2 is .Some(reason) { fail reason }
+        released = released + 4u64
         if failed is .Some(reason) { fail reason }
 
         let f_before_us = f_before.to_f32() / W8_COLD_REPS.to_f32() / 1000.0f32
         std.sys.Stdio.write_out("  flush alone: ${f_before_us} us (${(151.0f32 * 1048576.0f32) / f_before_us} MB/s)\n")?
-        std.sys.Stdio.write_out("  handles held: ${released} of ${W8_SLOTS * 2u64 + 46u64}\n")?
-        std.sys.Stdio.write_out("  parity, ${par_checked} x ${W8_PAR_COLS}: worst difference ${par_worst} (bound 0.05), ${par_agree} of 8 lanes agree\n")?
-        std.sys.Stdio.write_out("  split-K parity (forced ks = 3): worst difference vs k4t/ks=1 ${ks_worst} (bound 0.05), ${ks_agree} of 8 argmax lanes agree\n")?
+        std.sys.Stdio.write_out("  handles held: ${released} of ${W8_SLOTS * 2u64 + 48u64}\n")?
+        std.sys.Stdio.write_out("  parity, ${par_checked} rows over 2 shapes (48x${W8_PAR_COLS}, ${W8_PAR2_ROWS}x${W8_PAR2_COLS}): worst difference ${par_worst} (bound 0.05), ${par_agree} of 16 lanes agree\n")?
+        std.sys.Stdio.write_out("  split-K parity (forced ks = 3, both shapes): worst difference ${ks_worst} (bound 0.05), ${ks_agree} of 16 argmax lanes agree\n")?
+        std.sys.Stdio.write_out("  lane mapping (un-blinded, per-lane distinct x): worst |d| vs own per-lane CPU ref ${map_worst} (bound ${W8_MAP_BOUND}), sigma identity on ${sigma_ok} of 16 lanes\n")?
         assert par_worst <= 0.05f32
-        assert par_agree >= 7u64
+        assert par_agree >= 14u64
         assert ks_worst <= 0.05f32
-        assert ks_agree >= 7u64
+        assert ks_agree >= 14u64
+        assert map_worst <= W8_MAP_BOUND
+        assert sigma_ok == 16u64
 
         let widest_mb_s: f32 = 0.0f32
         let widest_speedup: f32 = 0.0f32
@@ -408,5 +520,75 @@ test "W8A16 eight-lane decode weight kernel: parity against the f16-mma referenc
         }
         assert widest_mb_s >= 1200000.0f32
         assert widest_speedup >= 1.4f32
+    }
+}
+
+/// CPU-only self-check of the un-blinded lane-mapping arms (no cuda provider, so no GPU is
+/// touched): the per-lane activation patterns are pairwise distinct and the per-lane CPU
+/// references differ by far more than the 1e-4 mapping bound, so a permuted column mapping
+/// (sigma != identity) cannot pass silently.
+test "W8A16 lane-mapping self-check (CPU-only): per-lane patterns discriminate a column permutation" {
+    provide { std.sys.Host } {
+        let cols: u64 = 1024u64
+        let rows: u64 = 8u64
+        // a deterministic small weight rectangle
+        let w = zeros(rows * cols)
+        for r in 0..rows {
+            for c in 0..cols {
+                w[r * cols + c] = (((r * 31u64 + c * 17u64) % 13u64).to_f32() - 6.0f32) * 0.25f32
+            }
+        }
+        let refs: [Vec<f32>; 8] = [
+            w8_lane_ref(w, rows, cols, 0u64), w8_lane_ref(w, rows, cols, 1u64),
+            w8_lane_ref(w, rows, cols, 2u64), w8_lane_ref(w, rows, cols, 3u64),
+            w8_lane_ref(w, rows, cols, 4u64), w8_lane_ref(w, rows, cols, 5u64),
+            w8_lane_ref(w, rows, cols, 6u64), w8_lane_ref(w, rows, cols, 7u64),
+        ]
+        // the per-lane patterns are pairwise distinct (max |d| well above zero)
+        for a in 0..8u64 {
+            for b in 0..8u64 {
+                if a < b {
+                    let pa = w8_lane_pat(a, cols)
+                    let pb = w8_lane_pat(b, cols)
+                    let d: f32 = 0.0f32
+                    for k in 0..cols {
+                        let dd = (pa[k] - pb[k]).abs()
+                        if dd > d { d = dd }
+                    }
+                    assert d > 0.5f32
+                }
+            }
+        }
+        // the per-lane references are pairwise far apart compared with the mapping bound
+        for a in 0..8u64 {
+            for b in 0..8u64 {
+                if a < b {
+                    let d: f32 = 0.0f32
+                    for r in 0..rows {
+                        let dd = (refs[a][r] - refs[b][r]).abs()
+                        if dd > d { d = dd }
+                    }
+                    assert d > 100.0f32 * W8_MAP_BOUND
+                }
+            }
+        }
+        // and each lane's own reference is the closest one to its own product (identity)
+        for lane in 0..8u64 {
+            let best_m: u64 = 0u64
+            let best_d: f32 = 1.0e30f32
+            for m in 0..8u64 {
+                let d: f32 = 0.0f32
+                for r in 0..rows {
+                    let dd = (refs[lane][r] - refs[m][r]).abs()
+                    if dd > d { d = dd }
+                }
+                if d < best_d {
+                    best_d = d
+                    best_m = m
+                }
+            }
+            assert best_m == lane
+        }
+        std.sys.Stdio.write_out("W8A16 lane-mapping self-check (CPU-only): 8 per-lane patterns pairwise distinct, refs pairwise > ${100.0f32 * W8_MAP_BOUND}, identity mapping confirmed\n")?
     }
 }

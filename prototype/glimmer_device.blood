@@ -28,6 +28,11 @@ pub struct Dev {
     /// The idle columns' destinations (lanes 4..7 of the w8a16 launch), each sized for the head's
     /// 202112 rows: the widest `rows` any projection in the step reads.
     pub w8y: [cuda.Buffer; 4]
+    /// The idle columns' activations (lanes 4..7 of the w8a16 launch): four DISTINCT idle buffers,
+    /// each sized for the widest `cols` any projection reads, so the launch never aliases x0..x3
+    /// into x4..x7 -- the kernel declares all eight x pointers `__restrict__`, and aliasing them
+    /// is undefined behaviour (it also masks any {0..3}<->{4..7} column swap in a wiring gate).
+    pub w8x: [cuda.Buffer; 4]
 }
 
 /// A device with nothing in it yet, and scratch big enough for any tensor the model has.
@@ -42,6 +47,12 @@ pub fn dev_new() -> Dev needs { cuda.Gpu } fails { cuda.Error } {
     let w8y1 = cuda.Gpu.alloc(VOCAB_ROWS * 4u64)?
     let w8y2 = cuda.Gpu.alloc(VOCAB_ROWS * 4u64)?
     let w8y3 = cuda.Gpu.alloc(VOCAB_ROWS * 4u64)?
+    // The w8a16 idle lanes' activations: four distinct scratch vectors of the widest row width,
+    // so x4..x7 never alias x0..x3 (the kernel's x pointers are all __restrict__).
+    let w8x0 = cuda.Gpu.alloc(widest * 4u64)?
+    let w8x1 = cuda.Gpu.alloc(widest * 4u64)?
+    let w8x2 = cuda.Gpu.alloc(widest * 4u64)?
+    let w8x3 = cuda.Gpu.alloc(widest * 4u64)?
     Dev {
         ready: false,
         offsets: Vec.with_capacity(0u64),
@@ -53,6 +64,7 @@ pub fn dev_new() -> Dev needs { cuda.Gpu } fails { cuda.Error } {
         y: y,
         w8a16: false,
         w8y: [w8y0, w8y1, w8y2, w8y3],
+        w8x: [w8x0, w8x1, w8x2, w8x3],
     }
 }
 
