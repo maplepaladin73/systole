@@ -1,0 +1,111 @@
+# Systole performance workplan - ROUND 2 (2026-12-30, after workplan PR #84)
+
+## Part 0 - Did Blood deliver? Performance report (session start -> now)
+
+Session start baseline = main 1836a48, run 2026-12-30 00:17 (mainbase_logs/20261230_001658).
+Now = main 50f9583, production systole-muse on :8011 (s43/s47/s54 logs). Same GPU (RTX 5090),
+same pack (Muse Glimmer 1.5 Unbound NVFP4, ~17 GB weights), same bench scripts.
+
+| metric (single stream unless noted) | session start | now (50f9583) | delta |
+|---|---|---|---|
+| prefill @1k ctx | 2904 tps | 3473 tps | +20% |
+| prefill @4k ctx | 2909 tps | 4474 tps | +54% |
+| prefill @16k ctx | 2787 tps | 5433 tps | +95% |
+| prefill @65k ctx | 2511 tps | 5031 tps | +100% |
+| prefill @233k ctx | (not served then) | 3170 tps | new |
+| decode @1k-65k ctx | 48.0-50.7 tok/s | 48.2-50.5 tok/s | ~flat |
+| decode @458 ctx, spec K=16 W=16 | ~49 tok/s (no working spec) | 141-142 tok/s (acc 6.76) | 2.9x |
+| decode @2158 ctx, spec live (#86) | 44.4 tok/s (acc 1.59) | 56.5 tok/s (acc 2.37) | +27% |
+| 4-lane aggregate | 165.9 tok/s | 169.4 tok/s | +2% |
+| 8-lane aggregate (opt-in) | n/a | 224.6 tok/s | new |
+| 16-lane capacity (opt-in) | n/a | 16 lanes, eval 24/24 @conc16 | new |
+| shared-prefix prefill (pool hit) | n/a | 15684 tps (2.97x) | new |
+| VRAM @262k ctx, 4 lanes | ~28 GB | 22.3 GB (paged KV, -5.0 GB) | -5 GB |
+| quick_eval | 23/24 | 23-24/24 | equal |
+| gates (>5k prefill, >100 decode, 4 lanes reliable) | NOT met | ALL MET (s43 gate audit) | met |
+
+Verdict: YES, Blood delivered a real, verifiable improvement over session start - prefill
+doubled at 65k+, short-context speculative decode went from broken to 141 tok/s, long-context
+decode +27%, capacity 4->16 lanes, prefix reuse 2.97x, 5 GB less VRAM at 262k. The remaining
+gap is vs basalt in absolute terms, not vs ourselves: basalt does prefill ~12.2k tps and decode
+257-392 tok/s on the same pack. Root cause already established (s44): the long-ctx spec
+acceptance collapse comes from f16 chunk-attention numerics in PREFILL writing degraded KV
+(span-dependent, starts ~1k ctx, before the 2048 ring wraps) - fp32 verify and i16 rings were
+tested and refuted; basalt avoids it with fp32 full-context attention and a real draft model
+(spec:16 at 75% acceptance).
+
+## Part 1 - What the major engines still offer that we have not taken (research 2026-12-30)
+
+Already adopted: continuous/in-flight batching (4/8/16 lanes), chunked prefill, paged KV
+(#88), sliding window + hybrid f32 windowed attention (#86), prefix caching/pool (#85, Radix-
+Attention-lite), n-gram speculative decode + FSMM structured output (#90), async alloc pool
+(#80), GBNF/JSON-schema analog.
+
+Not yet taken, ranked by expected value on our measured bottlenecks:
+
+1. External draft-model speculative decoding (TensorRT-LLM EAGLE-3/MTP DRAFT_TOKENS_EXTERNAL;
+   llama.cpp --draft/--draft-max/--draft-p-min; basalt spec:16). Our n-gram spec saturates at
+   acc ~6.8 short-ctx and collapses long-ctx; basalt gets 75% acceptance and 257-392 tok/s
+   decode with a draft model + fp32 full-ctx attention. Biggest single lever left.
+2. Spec acceptance threshold (llama.cpp --draft-p-min): drop draft tokens below a probability
+   instead of ALWAYS FEED. Cheap, may lift effective acceptance at long ctx.
+3. KV cache quantization (TensorRT-LLM --quantization fp8_kv; llama.cpp -ctk q8_0): 2x KV
+   memory and less KV bandwidth at long ctx. Risk: same numerics class that bit us in prefill;
+   must A/B acceptance.
+4. Full fp32 prefill attention on ALL layers (basalt fp32 full-ctx; we only did windowed
+   layers in #86). Direct fix for the stored-KV degradation; costs prefill tps - measure.
+5. Wider spec verify window W at served ctx <=65k (W=16 OOM'd at the 262k gate; fine at 65k).
+6. Physical-batch / prefill-chunk tuning (llama.cpp -ub analog): our prefill chunk is a 2048
+   ring; prefill is 5.0-5.4k vs basalt 12.2k tps. gemm_nvfp4_a4 is ~4.9s of the ~12.8s 65k
+   wall (timing_logs/20261230_022127) - GEMM tiling is the biggest prefill kernel.
+7. Decode-step fusion beyond s33 (BLOOD_STEP_FUSE / BLOOD_ARGMAX_GPU exist on branch
+   vibe/step-opt @4b46af8, default off, never gate-tested): step ~17-20 ms vs ~9.5-13 ms DRAM
+   floor.
+8. Prefill CUDA graphs (decode-step graphs were a measured negative in 1.1; chunked prefill
+   graphs are a different shape and untried).
+9. FP8 context FMHA (TensorRT-LLM --use_fp8_context_fmha): overlaps with #4/#3 numerics
+   question.
+
+## Part 2 - Round-2 batches (rules of engagement unchanged from PR #84)
+
+Rules: env flag default OFF, defaults byte-identical to main; zz gate arm + served A/B per
+change; merge only verifiable margin (>=5% prefill/decode tok/s, or spec acceptance +0.5 at
+2158 ctx, or VRAM -10% per lane); batch small/similar changes into one PR; every run logged in
+$HOME/w8a16_results_v2.md and appended here. GPU windows: stop systole-muse, >=19500
+MiB free, never kill comfy pid 1064000, restore systole-muse after; sub-agents may run
+`blood check`/`blood build` only, NEVER `blood test`/`blood run` (GPU windows are mine).
+
+### Batch R2-A (env-only / already-coded flags, 1-2 GPU windows, no agent coding needed)
+- A1: serve W=16 verify at CTX=65536 (OOM'd only at 262k gate) - expect acceptance >6.76.
+- A2: BLOOD_STEP_FUSE=1 + BLOOD_ARGMAX_GPU=1 from branch vibe/step-opt (4b46af8) - gate
+  zz_s36/s9 + served step ms and decode tok/s.
+- A3: prefill chunk/ubatch sweep at 65k (served prefill tps; if no env exists, agents add
+  BLOOD_PREFILL_CHUNK).
+
+### Batch R2-B (agent-precoded, flag OFF, zz gate armed)
+- B1: BLOOD_SPEC_PMIN=<float> - reject draft tokens with p < threshold (llama.cpp
+  --draft-p-min analog); gate: token-identical when pmin=0; served acceptance @2158/458.
+- B2: BLOOD_KV_FP8=1 - fp8 (e4m3) paged-KV storage (#88 paging makes this contained);
+  gate: worst |dlogits| arm vs f16 KV; served: VRAM at 262k, decode @2158, acceptance.
+- B3: BLOOD_ATTN_PREFILL_F32=1 - f32 attention on ALL prefill layers (extends #86 beyond
+  windowed); gate: zz_s35-style delta arm; served: acceptance @2158 (goal >3, toward 6.76)
+  and prefill tps (accept up to -10% if acceptance gain is real).
+
+### Batch R2-C (agent-precoded perf kernels)
+- C1: gemm_nvfp4_a4 tiling (biggest prefill kernel, ~4.9s/12.8s at 65k): split-K / larger
+  tile / wgmma path; gate bit-identical, served prefill tps @16k/65k.
+- C2: prefill CUDA-graph capture per chunk shape; gate token-identical, served prefill tps.
+- C3: decode-step fusion round 2 (epilogue/attention epilogue fused into one launch beyond
+  s33); gate token-identical, served step ms.
+
+### Batch R2-D (study -> prototype, the big decode lever)
+- D1: external draft-model speculative decoding. Study: pick a small draft (1-3B) from the
+  same tokenizer family, EAGLE-style hidden-state draft if feasible else token-draft;
+  verify in one batched pass (our W-wide verify already does this shape). Prototype behind
+  BLOOD_SPEC_DRAFT=<path>; gate: acceptance + tok/s vs n-gram spec at 458/2158/16k.
+- D2: fp8 context FMHA assessment folded into B2/B3 results.
+
+## Part 3 - Execution log (append per run)
+
+- 2026-12-30 ~15:00: R2 workplan PR opened (this file). Production: systole-muse :8011 on
+  f1d1e32 (50f9583-era env), basalt-muse stopped (rollback), comfy 1064000 co-resident.
