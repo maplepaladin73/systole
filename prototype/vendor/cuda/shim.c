@@ -45,6 +45,14 @@ extern int cudaGetDevice(int * device);
 extern int cudaMemGetInfo(bi_size_t * free_bytes, bi_size_t * total_bytes);
 extern int cudaMalloc(void ** dev_ptr, bi_size_t size);
 extern int cudaFree(void * dev_ptr);
+// Stream-ordered free (CUDA >= 11.2): unlike cudaFree it does not implicitly synchronize the
+// device, so the per-chunk res64 free storm costs no host-side device sync (nsys on the served
+// 65k run: 784 cudaFree calls = 9.56 s of the 20.6 s wall).
+extern int cudaFreeAsync(void * dev_ptr, bi_stream stream);
+// Async-pool allocation paired with cudaFreeAsync: blocks freed on the stream become reusable by
+// later cudaMallocAsync calls on the same pool without any device sync (plain cudaMalloc does not
+// see async-freed blocks in time and OOMs under co-resident load - measured AllocFailed 28.7 MB).
+extern int cudaMallocAsync(void ** dev_ptr, bi_size_t size, bi_stream stream);
 extern int cudaMemcpyAsync(void * dst, const void * src, bi_size_t count, int kind, bi_stream stream);
 extern int cudaMemsetAsync(void * dev_ptr, int value, bi_size_t count, bi_stream stream);
 extern int cudaStreamCreate(bi_stream * stream);
@@ -265,8 +273,21 @@ int32_t bi_last_error(void) {
 // through the driver instead of filling the card. bi_shutdown still releases every parked block.
 static int g_alloc_cache = -1;
 #define BI_CACHE_MAX 64
-// 512 MiB of parked blocks at most: small enough to leave headroom beside comfy + pack + KV.
-#define BI_CACHE_MAX_BYTES ((int64_t) 512 * 1024 * 1024)
+// 512 MiB of parked blocks at most by default: small enough to leave headroom beside comfy +
+// pack + KV. The budget is env-tunable (BI_CACHE_MAX_BYTES, bytes) so a co-resident workload can
+// shrink it (e.g. 128 MiB) instead of OOM-ing.
+#define BI_CACHE_MAX_BYTES_DEFAULT ((int64_t) 512 * 1024 * 1024)
+static int64_t g_cache_budget = -1;
+static int64_t cache_budget(void) {
+    if (g_cache_budget < 0) {
+        const char * e = getenv("BI_CACHE_MAX_BYTES");
+        g_cache_budget = (e != 0) ? strtoll(e, 0, 10) : BI_CACHE_MAX_BYTES_DEFAULT;
+        if (g_cache_budget <= 0) {
+            g_cache_budget = BI_CACHE_MAX_BYTES_DEFAULT;
+        }
+    }
+    return g_cache_budget;
+}
 static struct { int64_t address; int64_t bytes; } g_cache[BI_CACHE_MAX];
 static int32_t g_cache_n = 0;
 static int64_t g_cache_bytes = 0;
@@ -286,7 +307,12 @@ static void cache_evict_oldest(void) {
     if (g_cache_n <= 0) {
         return;
     }
-    cudaFree((void *) (intptr_t) g_cache[0].address);
+    bi_stream st = stream();
+    if (st != 0) {
+        cudaFreeAsync((void *) (intptr_t) g_cache[0].address, st);
+    } else {
+        cudaFree((void *) (intptr_t) g_cache[0].address);
+    }
     g_cache_bytes -= g_cache[0].bytes;
     for (int32_t i = 1; i < g_cache_n; i++) {
         g_cache[i - 1] = g_cache[i];
@@ -300,14 +326,15 @@ static void cache_evict_oldest(void) {
 // both the count and the byte budget hold. Returns 0 when parked, 1 when the caller must free the
 // block itself (it alone exceeds the byte budget).
 static int cache_park(int64_t address, int64_t bytes) {
-    if (bytes > BI_CACHE_MAX_BYTES) {
+    const int64_t budget = cache_budget();
+    if (bytes > budget) {
         return 1;
     }
     while (g_cache_n > 0 &&
-           (g_cache_n >= BI_CACHE_MAX || g_cache_bytes + bytes > BI_CACHE_MAX_BYTES)) {
+           (g_cache_n >= BI_CACHE_MAX || g_cache_bytes + bytes > budget)) {
         cache_evict_oldest();
     }
-    if (g_cache_n >= BI_CACHE_MAX || g_cache_bytes + bytes > BI_CACHE_MAX_BYTES) {
+    if (g_cache_n >= BI_CACHE_MAX || g_cache_bytes + bytes > budget) {
         return 1;
     }
     g_cache[g_cache_n].address = address;
@@ -323,9 +350,9 @@ int64_t bi_alloc_cache_parked_bytes(void) {
     return g_cache_bytes;
 }
 
-// The parked-byte ceiling bi_free evicts against (BI_CACHE_MAX_BYTES, 512 MiB).
+// The parked-byte ceiling bi_free evicts against (BI_CACHE_MAX_BYTES env, default 512 MiB).
 int64_t bi_alloc_cache_budget(void) {
-    return BI_CACHE_MAX_BYTES;
+    return cache_budget();
 }
 
 // Blocks currently parked on the free-list.
@@ -367,7 +394,17 @@ int64_t bi_alloc(int64_t bytes, int32_t * err) {
         }
     }
     void * ptr = 0;
-    int rc = cudaMalloc(&ptr, (bi_size_t) bytes);
+    bi_stream st = stream();
+    int rc;
+    if (st != 0) {
+        rc = cudaMallocAsync(&ptr, (bi_size_t) bytes, st);
+        if (rc != 0) {
+            // pool exhausted or stream missing: fall back to the synchronizing allocator
+            rc = cudaMalloc(&ptr, (bi_size_t) bytes);
+        }
+    } else {
+        rc = cudaMalloc(&ptr, (bi_size_t) bytes);
+    }
     if (rc != 0) {
         *err = (int32_t) rc;
         return 0;
@@ -404,6 +441,12 @@ int32_t bi_free(int64_t handle_) {
     slot->bytes = 0;
     if (alloc_cache_on() && cache_park(address, bytes) == 0) {
         return 0;
+    }
+    // Async free on the shim stream: the driver reclaims the block once the stream passes this
+    // point, and the host never blocks on a device sync here.
+    bi_stream st = stream();
+    if (st != 0) {
+        return (int32_t) cudaFreeAsync((void *) (intptr_t) address, st);
     }
     return (int32_t) cudaFree((void *) (intptr_t) address);
 }
