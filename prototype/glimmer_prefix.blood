@@ -24,9 +24,14 @@
 /// bytes, so the logits and the cells are bit-identical to a from-empty prefill of the same prompt.
 ///
 /// What is deliberately not here: logits are not cached (a request exactly as long as the cached
-/// prompt re-prefills, the rare case of a byte-identical resend), and there is no eviction beyond
-/// last-writer-wins, because one entry is what a shared system prompt needs and a tree is what the
-/// ring makes expensive.
+/// prompt re-prefills, the rare case of a byte-identical resend), and no tree, because a tree is
+/// what the ring makes expensive. What is here beyond one entry is a ring: `PrefixPoolSet` below
+/// keeps up to N entries (BLOOD_PREFIX_POOL, default 1) as an LRU ring keyed by the hash of the
+/// entry's tokens, each entry with exactly this whole-entry capture semantics -- cells, ring and
+/// taken count, captured only at the chunk-path finish -- and evicts the least-recently-used entry
+/// beyond N. Several sessions sharing one system prompt are then several entries, not one
+/// last-writer-wins. The default N=1 with the default VRAM budget allocates and behaves exactly
+/// like the single `PrefixPool` above: the zz_s44 gate proves the two byte-identical.
 namespace glimmer
 
 /// The smallest prefix the server will capture or reuse: below this the copies and the bookkeeping
@@ -168,5 +173,260 @@ priv fn prefix_copy(dst: KvCache, src: KvCache, dl: u64, sl: u64, n: u64)
                 }
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+/// The multi-entry pool: `PrefixPoolSet`, an LRU ring of up to N `PrefixPool` entries.
+///
+/// vibe/prefix-pool (WORKPLAN 1.3, PR #84): BLOOD_PREFIX_POOL=N (default 1) keeps up to N
+/// entries, keyed by the hash of the entry's tokens, so several requests sharing different system
+/// prompts each find their own entry instead of overwriting one. Each entry is a whole `PrefixPool`
+/// -- the same capture semantics as the single pool above: cells + ring + taken count, captured
+/// only when the chunk path finishes, reused only by a prompt that strictly extends the entry --
+/// and the ring evicts the least-recently-used entry beyond N. N=1 with the default VRAM budget is
+/// the single entry of main, byte-identical (the zz_s44 gate proves it against the single-pool API).
+///
+/// Memory: every entry is one lane's worth of cache at PREFIX_CAP, `prefix_set_entry_bytes` of it.
+/// BLOOD_PREFIX_VRAM_MIB budgets the pool's device memory; the default budget is exactly one
+/// entry (main's single-entry budget), so by default the ring funds one slot and a capture that
+/// would fund another is refused. Only slots within the budget ever hold a cache, so no capture
+/// can push the pool past it, and no request path ever allocates: the funded slots are allocated
+/// once, here, at construction.
+///
+/// One ring slot: a whole entry plus the LRU bookkeeping. `alloc` says the slot's caches are funded
+/// (inside the VRAM budget); an unfunded slot holds the empty cache and never captures.
+pub struct PrefixSlot {
+    pub pool: PrefixPool
+    pub alloc: bool
+    /// The LRU stamp: the pool clock at this slot's last use (capture or reuse). 0 means never used.
+    pub stamp: u64
+}
+
+/// The ring: `cap` slots, of which `funded` hold allocated caches. `hit` is the slot the last
+/// `prefix_set_match` chose, for `prefix_set_take` to copy.
+pub struct PrefixPoolSet {
+    /// N: how many entries the ring holds.
+    pub cap: u64
+    pub entries: Vec<PrefixSlot>
+    /// The LRU clock, moved forward on every capture and every reuse.
+    pub clock: u64
+    /// The slot `prefix_set_match` last chose, `cap` when none matched.
+    pub hit: u64
+    /// Device bytes one entry holds: both its caches at PREFIX_CAP.
+    pub entry_bytes: u64
+    /// The VRAM budget in bytes.
+    pub budget: u64
+    /// How many slots the budget funds: min(cap, budget / entry_bytes).
+    pub funded: u64
+}
+
+/// Device bytes one entry holds: the full-range cache plus the core-range cache, both one lane at
+/// PREFIX_CAP, computed without allocating anything (the same arithmetic `kv_bytes` reports for an
+/// allocated pool). This is the PREFIX_CAP-scaled per-entry cost the VRAM budget is counted in;
+/// the per-lane scratch is the same small constant for every one-lane cache and is not counted.
+pub fn prefix_set_entry_bytes(i16_window: bool) -> u64 {
+    kv_range_bytes_kind_i16(0u64, N_LAYER, PREFIX_CAP, KV_RING, true, i16_window)
+        + kv_range_bytes_kind_i16(CORE_START, CORE_END, PREFIX_CAP, KV_RING, true, i16_window)
+}
+
+/// An entry with no caches: the unfunded slot's placeholder, refused by `prefix_copy`'s lane check
+/// before any zero handle can reach a kernel.
+priv fn prefix_entry_empty() -> PrefixPool needs { cuda.Gpu } fails { cuda.Error } {
+    PrefixPool {
+        len: 0u64,
+        tokens: Vec.with_capacity(0u64),
+        hash: 0u64,
+        cache0: kv_empty()?,
+        cache1: kv_empty()?,
+    }
+}
+
+/// The ring of `cap` entries with `budget` bytes of device memory: slots `0..funded` are allocated
+/// now (so no request path ever allocates), the rest stay empty and refuse capture. `cap` of 0 is
+/// refused as 1: a pool that holds nothing would silently never capture.
+pub fn prefix_set_new(cap: u64, budget: u64, i16_window: bool = false) -> PrefixPoolSet
+    needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    let n = if cap == 0u64 { 1u64 } else { cap }
+    let eb = prefix_set_entry_bytes(i16_window)
+    let funded_raw = if eb == 0u64 { n } else { budget / eb }
+    let f = if funded_raw > n { n } else { funded_raw }
+    let entries: Vec<PrefixSlot> = Vec.with_capacity(n)
+    for k in 0..n {
+        if k < f {
+            let pool = prefix_pool_new(i16_window)?
+            entries.push(PrefixSlot { pool: pool, alloc: true, stamp: 0u64 })
+        } else {
+            let pool = prefix_entry_empty()?
+            entries.push(PrefixSlot { pool: pool, alloc: false, stamp: 0u64 })
+        }
+    }
+    PrefixPoolSet {
+        cap: n,
+        entries: entries,
+        clock: 0u64,
+        hit: n,
+        entry_bytes: eb,
+        budget: budget,
+        funded: f,
+    }
+}
+
+/// Gives every funded entry's caches back. A test calls this; the server's pool lives until exit.
+pub fn prefix_set_free(set: PrefixPoolSet) -> () needs { cuda.Gpu } {
+    for j in 0..set.cap {
+        if set.entries[j].alloc {
+            kv_free(set.entries[j].pool.cache0)
+            kv_free(set.entries[j].pool.cache1)
+        }
+    }
+}
+
+/// How many positions of `prompt` the ring can hand over, from the best entry: the longest
+/// strict extension among the entries, keyed by the hash of the prompt's first `entry.len` tokens.
+/// The chosen slot is remembered in `hit` for `prefix_set_take`, and its LRU stamp is moved
+/// forward -- a reuse is a use. 0 when no entry matches.
+pub fn prefix_set_match(mut set: PrefixPoolSet, prompt: [u32]) -> u64 {
+    let best = set.cap
+    let best_len = 0u64
+    for j in 0..set.cap {
+        let len = set.entries[j].pool.len
+        if len > 0u64 && len < prompt.len() {
+            // The entry's key: the hash of the prompt tokens it covers. Checked before the
+            // token-by-token compare, which is the exact rule `prefix_match` applies.
+            let h = prefix_hash(prompt[0u64..len])
+            if h == set.entries[j].pool.hash {
+                let m = prefix_match(set.entries[j].pool, prompt)
+                if m > best_len {
+                    best_len = m
+                    best = j
+                }
+            }
+        }
+    }
+    if best < set.cap {
+        set.clock = set.clock + 1u64
+        set.entries[best].stamp = set.clock
+        set.hit = best
+    } else {
+        set.hit = set.cap
+    }
+    best_len
+}
+
+/// Copy the matched entry into lane `lane` of the serving caches: the slot `prefix_set_match` last
+/// chose. A no-op when nothing matched.
+pub fn prefix_set_take(set: PrefixPoolSet, kv0: KvCache, kv1: KvCache, lane: u64)
+    needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if set.hit >= set.cap {
+        return
+    }
+    if set.entries[set.hit].pool.len == 0u64 {
+        return
+    }
+    prefix_take(set.entries[set.hit].pool, kv0, kv1, lane)?
+}
+
+/// Capture lane `lane`'s first `n` positions into the ring, with the prompt's first `n` tokens.
+///
+/// The slot is the entry already holding this exact cut (re-capturing it is a copy for nothing, so
+/// this returns 0 and copies nothing), else the least-recently-used slot -- funded slots win ties
+/// against unfunded ones, so the ring fills its funded slots before it refuses. Returns `n` when
+/// the capture happened, 0 when the cut is already cached, and -1 when refused: `n` out of range, or
+/// the target slot unfunded, which is what a capture past the VRAM budget comes to. The capture
+/// moment is still the caller's to name -- `n` 8-aligned, at least PREFIX_MIN, the rings as-of `n`
+/// because the chunk path just finished -- exactly as for the single pool.
+pub fn prefix_set_fill(mut set: PrefixPoolSet, kv0: KvCache, kv1: KvCache, lane: u64, prompt: [u32], n: u64) -> i64
+    needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if n == 0u64 || n > PREFIX_CAP || n > prompt.len() {
+        return -1i64
+    }
+    let h = prefix_hash(prompt[0u64..n])
+    for j in 0..set.cap {
+        if set.entries[j].pool.len == n && set.entries[j].pool.hash == h {
+            let same = true
+            for i in 0..n {
+                if set.entries[j].pool.tokens[i] != prompt[i] {
+                    same = false
+                }
+            }
+            if same {
+                return 0i64
+            }
+        }
+    }
+    // The target: least-recently-used slot, funded slots winning ties at stamp 0.
+    let target = set.cap
+    let tstamp = 0u64
+    let talloc = false
+    for j in 0..set.cap {
+        let st = set.entries[j].stamp
+        let al = set.entries[j].alloc
+        if target == set.cap || st < tstamp || (st == tstamp && al && !talloc) {
+            target = j
+            tstamp = st
+            talloc = al
+        }
+    }
+    if target == set.cap {
+        return -1i64
+    }
+    if !set.entries[target].alloc {
+        // Funding this slot would push the pool past its budget, so the capture is refused rather
+        // than the budget exceeded.
+        return -1i64
+    }
+    prefix_copy(set.entries[target].pool.cache0, kv0, 0u64, lane, n)?
+    prefix_copy(set.entries[target].pool.cache1, kv1, 0u64, lane, n)?
+    let toks: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        toks.push(prompt[i])
+    }
+    set.entries[target].pool.tokens = toks
+    set.entries[target].pool.hash = h
+    set.entries[target].pool.len = n
+    set.clock = set.clock + 1u64
+    set.entries[target].stamp = set.clock
+    n.to_i64()
+}
+
+/// A decimal env var, `None` when absent, empty or not a number.
+priv fn prefix_env_parse(text: str) -> Option<u64> {
+    let bytes = text_bytes(text)
+    if bytes.len() == 0u64 {
+        return Option.None
+    }
+    let n = 0u64
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            return Option.None
+        }
+        n = n * 10u64 + (b - 48u8).to_u64()
+    }
+    Option.Some(n)
+}
+
+/// BLOOD_PREFIX_POOL: how many entries the ring holds. Default 1 -- main's single entry -- and 0 or
+/// a non-number also means 1, because a pool that holds nothing would silently never capture.
+pub fn prefix_pool_env_n() -> u64 needs { std.sys.Env } {
+    let n = match std.sys.Env.var("BLOOD_PREFIX_POOL") {
+        .Some(text) => match prefix_env_parse(text) { .Some(v) => v, .None => 1u64 },
+        .None => 1u64,
+    }
+    if n == 0u64 { 1u64 } else { n }
+}
+
+/// The pool's VRAM budget in bytes from BLOOD_PREFIX_VRAM_MIB (MiB). Unset, empty or not a number
+/// means the current single-entry budget: exactly one entry's `prefix_set_entry_bytes`, which is
+/// what main's pool holds, so the default funds one slot and the default ring is the single entry.
+pub fn prefix_pool_env_budget(i16_window: bool) -> u64 needs { std.sys.Env } {
+    let one = prefix_set_entry_bytes(i16_window)
+    match std.sys.Env.var("BLOOD_PREFIX_VRAM_MIB") {
+        .Some(text) => match prefix_env_parse(text) {
+            .Some(mib) => mib * 1048576u64,
+            .None => one,
+        },
+        .None => one,
     }
 }
