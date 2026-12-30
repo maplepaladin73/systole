@@ -231,6 +231,36 @@ pub fn fuse_saves_per_layer(a4: bool) -> u64 {
     if a4 { 4u64 } else { 3u64 }
 }
 
+/// BLOOD_ARGMAX_GPU=1 (s33, branch vibe/step-opt): the decode step's head computes the four
+/// lanes' argmax ON THE CARD (the shim's `argmax4` kernel, same first-index-wins order as the
+/// host `argmax`) and downloads only 16 bytes -- the four token ids -- instead of 4 x 202112
+/// floats, which is a 3.2 MB synchronising D2H plus a host walk over 808k logits per step.
+/// Lanes that still need the full row on the host (temperature > 0, repetition penalties,
+/// speculative decoding, or a prefill lane the step may finish) keep it: the caller passes a
+/// per-lane mask (`step_logits_mask`) and only those rows are downloaded. A greedy lane without
+/// penalties picks the device argmax directly (`lane_action`), which is exactly what `pick_n`
+/// returns for it. Default off: the stock four 808 KB downloads run and nothing changes.
+pub fn argmax_gpu_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_ARGMAX_GPU"))
+}
+
+/// BLOOD_STEP_FUSE=1 (s33, branch vibe/step-opt): the four-lane decode step runs the fused
+/// width-4 epilogues instead of the stock pairs -- `res_norm_add4` for each res_norm4+elem_add4
+/// pair, `res_qkv4` for res_qk4+res_copy4, `res_softcap4` for the head's four res_softcap, and
+/// `res_norm4` for the head's four res_norm. Each fused kernel keeps the stock kernels' exact
+/// per-lane arithmetic and grid mapping, so the step is bit-identical; it saves
+/// `step_fuse_saves_per_layer` launches a layer plus 6 at the head. Default off: the stock
+/// launch sequence runs byte-identical.
+pub fn step_fuse_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_STEP_FUSE"))
+}
+
+/// Launches one `layer_res4` saves under BLOOD_STEP_FUSE: two res_norm4+elem_add4 pairs (2) and
+/// the res_qk4+res_copy4 pair (1). Pure, so the CPU gate can assert the per-step saving.
+pub fn step_fuse_saves_per_layer() -> u64 {
+    3u64
+}
+
 /// BLOOD_SERVE8=on/1/true/yes: the eight-lane serve (`serve8`). Default OFF -- unset, or any other
 /// value, leaves the four-lane server and its `gemm_nvfp4_w4a16` step exactly as they are. The flag
 /// gates the whole serve8 path: eight admitted lanes, the eight-lane KV pair, and the step's dispatch

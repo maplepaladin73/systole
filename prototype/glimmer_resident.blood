@@ -47,6 +47,10 @@ pub struct Res {
     pub rank_h: cuda.Buffer
     /// This lane's logits, so a four-lane head can write four lanes' rows in one product.
     pub logit: cuda.Buffer
+    /// s33 (BLOOD_ARGMAX_GPU): the head's on-card argmax writes the four lanes' packed results
+    /// here (unsigned long long[4], lane z in slot z); only these 32 bytes come down to the host
+    /// per step.
+    pub top: cuda.Buffer
     /// Which position the rope table currently on the card is for. Every head of every layer at one position
     /// turns by the same angles, so the table is a token's worth of work, and `layer_res` refreshes it itself
     /// rather than trusting a caller to: a table of zeros is invisible at position 0, where a window layer
@@ -85,6 +89,7 @@ resid: cuda.Gpu.alloc(EMBED * 4u64)?,
         gates: cuda.Gpu.alloc(CORE_LEN * N_TARGET * LOOP_RANK * 4u64)?,
         rank_h: cuda.Gpu.alloc(4u64 * LOOP_RANK * 4u64)?,
         logit: cuda.Gpu.alloc(VOCAB_ROWS * 4u64)?,
+        top: cuda.Gpu.alloc(32u64)?,
         rope_pos: 0u64,
         rope_set: false,
         ready: true,
@@ -116,6 +121,7 @@ pub fn res_free(r: Res) -> () needs { cuda.Gpu } {
     let _ = cuda.Gpu.release(r.gates) catch { _ => () }
     let _ = cuda.Gpu.release(r.rank_h) catch { _ => () }
     let _ = cuda.Gpu.release(r.logit) catch { _ => () }
+    let _ = cuda.Gpu.release(r.top) catch { _ => () }
 }
 
 /// Every norm weight and the output norm, read once and uploaded once.
@@ -1286,6 +1292,9 @@ pub fn layer_res4(
     step: u64,
     lora: bool,
     tab: cuda.Buffer,
+    // s33 (BLOOD_STEP_FUSE): run the fused width-4 epilogues (`res_qkv4`, `res_norm_add4`)
+    // instead of the stock pairs; bit-identical arithmetic, fewer launches. Default off.
+    fuse: bool = false,
 ) -> () needs { cuda.Gpu, libm.Math } fails { cuda.Error, KvError } {
     let nb = l * 4u64 * EMBED
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
@@ -1333,11 +1342,17 @@ pub fn layer_res4(
 
     // the queries and keys normed a head at a time, the queries scaled, both rotated on a window layer,
     // and the values copied beside the keys: same as the one-lane layer, once per lane
-    cuda.Gpu.res_qk4(r0.q, r1.q, r2.q, r3.q, r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf, r0.qg, r1.qg,
-        r2.qg, r3.qg, 2u64 * Q_ROWS, q_scale, r0.cos, r1.cos, r2.cos, r3.cos, r0.sin, r1.sin,
-        r2.sin, r3.sin, HEAD_DIM, N_HEAD, N_HEAD_KV, rope, RMS_EPS)?
-    cuda.Gpu.res_copy4(r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf, KV_ROWS, r0.qg, r1.qg, r2.qg, r3.qg,
-        2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
+    if fuse {
+        cuda.Gpu.res_qkv4(r0.q, r1.q, r2.q, r3.q, r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf, r0.qg, r1.qg,
+            r2.qg, r3.qg, 2u64 * Q_ROWS, q_scale, r0.cos, r1.cos, r2.cos, r3.cos, r0.sin, r1.sin,
+            r2.sin, r3.sin, HEAD_DIM, N_HEAD, N_HEAD_KV, rope, RMS_EPS)?
+    } else {
+        cuda.Gpu.res_qk4(r0.q, r1.q, r2.q, r3.q, r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf, r0.qg, r1.qg,
+            r2.qg, r3.qg, 2u64 * Q_ROWS, q_scale, r0.cos, r1.cos, r2.cos, r3.cos, r0.sin, r1.sin,
+            r2.sin, r3.sin, HEAD_DIM, N_HEAD, N_HEAD_KV, rope, RMS_EPS)?
+        cuda.Gpu.res_copy4(r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf, KV_ROWS, r0.qg, r1.qg, r2.qg,
+            r3.qg, 2u64 * Q_ROWS + KV_ROWS, KV_ROWS)?
+    }
     // The four lanes' writes as one launch (8.52): 68 launches a step instead of 272,
     // bit-identical to the four calls it replaces.
     if tab.handle != 0u64 {
@@ -1368,10 +1383,15 @@ pub fn layer_res4(
         lora_add_l4(r0, r1, r2, r3, w, step, 3u64, 0u64, r0.attn, r1.attn, r2.attn, r3.attn,
             r0.o, r1.o, r2.o, r3.o)?
     }
-    cuda.Gpu.res_norm4(r0.post, r1.post, r2.post, r3.post, r0.o, r1.o, r2.o, r3.o, r0.norms,
-        r1.norms, r2.norms, r3.norms, nb + EMBED, EMBED, POST_EPS)?
-    cuda.Gpu.elem_add4(r0.resid, r1.resid, r2.resid, r3.resid, r0.post, r1.post, r2.post, r3.post,
-        EMBED)?
+    if fuse {
+        cuda.Gpu.res_norm_add4(r0.resid, r1.resid, r2.resid, r3.resid, r0.o, r1.o, r2.o, r3.o,
+            r0.norms, r1.norms, r2.norms, r3.norms, nb + EMBED, EMBED, POST_EPS)?
+    } else {
+        cuda.Gpu.res_norm4(r0.post, r1.post, r2.post, r3.post, r0.o, r1.o, r2.o, r3.o, r0.norms,
+            r1.norms, r2.norms, r3.norms, nb + EMBED, EMBED, POST_EPS)?
+        cuda.Gpu.elem_add4(r0.resid, r1.resid, r2.resid, r3.resid, r0.post, r1.post, r2.post,
+            r3.post, EMBED)?
+    }
 
     // the ffn: gate and up read the same normed activation once each for four lanes
     cuda.Gpu.res_norm4(r0.m, r1.m, r2.m, r3.m, r0.resid, r1.resid, r2.resid, r3.resid, r0.norms,
@@ -1402,10 +1422,15 @@ pub fn layer_res4(
         lora_add_l4(r0, r1, r2, r3, w, step, 6u64, 0u64, r0.s, r1.s, r2.s, r3.s,
             r0.mlp, r1.mlp, r2.mlp, r3.mlp)?
     }
-    cuda.Gpu.res_norm4(r0.post, r1.post, r2.post, r3.post, r0.mlp, r1.mlp, r2.mlp, r3.mlp,
-        r0.norms, r1.norms, r2.norms, r3.norms, nb + 3u64 * EMBED, EMBED, POST_EPS)?
-    cuda.Gpu.elem_add4(r0.resid, r1.resid, r2.resid, r3.resid, r0.post, r1.post, r2.post, r3.post,
-        EMBED)?
+    if fuse {
+        cuda.Gpu.res_norm_add4(r0.resid, r1.resid, r2.resid, r3.resid, r0.mlp, r1.mlp, r2.mlp,
+            r3.mlp, r0.norms, r1.norms, r2.norms, r3.norms, nb + 3u64 * EMBED, EMBED, POST_EPS)?
+    } else {
+        cuda.Gpu.res_norm4(r0.post, r1.post, r2.post, r3.post, r0.mlp, r1.mlp, r2.mlp, r3.mlp,
+            r0.norms, r1.norms, r2.norms, r3.norms, nb + 3u64 * EMBED, EMBED, POST_EPS)?
+        cuda.Gpu.elem_add4(r0.resid, r1.resid, r2.resid, r3.resid, r0.post, r1.post, r2.post,
+            r3.post, EMBED)?
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1608,8 +1633,23 @@ pub struct Logits4 {
     pub l1: Vec<f32>,
     pub l2: Vec<f32>,
     pub l3: Vec<f32>,
+    /// s33: the four lanes' on-card argmaxes (lane i in `tops[i]`), present only when the step
+    /// ran with BLOOD_ARGMAX_GPU; empty otherwise. A lane whose `l` is empty read its token from
+    /// here instead of downloading the row.
+    pub tops: Vec<u64>,
     /// The graph a capture produced, or a dead handle when the step ran eagerly.
     pub graph: cuda.Graph,
+}
+
+/// s33: the logits row buffer, allocated on first use. The stock head allocates all four rows up
+/// front; under BLOOD_ARGMAX_GPU a lane that does not need its row on the host never pays the
+/// 808 KB host alloc+zero+download.
+priv fn logits_row(move v: Vec<f32>) -> Vec<f32> {
+    if v.len() == 0u64 {
+        blood_inference.zeros(VOCAB_ROWS)
+    } else {
+        v
+    }
 }
 
 /// Four lanes down one schedule: the same pass 0, entry, core, coda and head as `forward_looped_res`,
@@ -1675,6 +1715,15 @@ pub fn forward_looped_res4(
     sm: StepMode,
     mut core_out: Vec<f32>,
     mut phases: Vec<f32>,
+    // s33 (BLOOD_ARGMAX_GPU): compute the head's argmax on the card and download only the
+    // 32-byte result vector plus the rows `logits_mask` asks for (bit i = lane i), instead of
+    // all four 202112-float rows. The chosen tokens ride out in `tops`. Default off: the stock
+    // four full downloads run.
+    argmax_gpu: bool = false,
+    logits_mask: u64 = 15u64,
+    // s33 (BLOOD_STEP_FUSE): thread the fused width-4 epilogues through `layer_res4` and the
+    // head. Default off: the stock launch sequence runs byte-identical.
+    fuse: bool = false,
 ) -> Logits4
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -1686,10 +1735,14 @@ pub fn forward_looped_res4(
         fail LoadError.NoTokens
     }
     let looping = loop_enabled()
-    let out0 = blood_inference.zeros(VOCAB_ROWS)
-    let out1 = blood_inference.zeros(VOCAB_ROWS)
-    let out2 = blood_inference.zeros(VOCAB_ROWS)
-    let out3 = blood_inference.zeros(VOCAB_ROWS)
+    // s33: the logits rows are allocated on first use (`logits_row`), because under
+    // BLOOD_ARGMAX_GPU a lane that does not need its row on the host never gets one -- the stock
+    // path allocates all four up front exactly as before.
+    let out0 = blood_inference.zeros(0u64)
+    let out1 = blood_inference.zeros(0u64)
+    let out2 = blood_inference.zeros(0u64)
+    let out3 = blood_inference.zeros(0u64)
+    let tops: Vec<u64> = Vec.with_capacity(0u64)
     let anchor0 = blood_inference.zeros(EMBED)
     let anchor1 = blood_inference.zeros(EMBED)
     let anchor2 = blood_inference.zeros(EMBED)
@@ -1766,7 +1819,7 @@ pub fn forward_looped_res4(
                 }
             }
             layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, kv0, kv0, kv0,
-                kv0, w, 0u64, false, sm.tab)?
+                kv0, w, 0u64, false, sm.tab, fuse)?
         }
         if looping {
         if lctx.card {
@@ -1848,7 +1901,7 @@ pub fn forward_looped_res4(
                 }
             }
             layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, kv1, kv1, kv1,
-                kv1, w, i, true, sm.tab)?
+                kv1, w, i, true, sm.tab, fuse)?
             // lane 0's core stream, for the one comparison that can say which step of the loop diverged
             if record && t + 1u64 == n {
                 let step = blood_inference.zeros(EMBED)
@@ -1867,7 +1920,7 @@ pub fn forward_looped_res4(
         // the coda: the layers after the core, once, on the stream pass 1 produced
         for l in CORE_END..N_LAYER {
             layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, kv0, kv0, kv0,
-                kv0, w, 0u64, false, sm.tab)?
+                kv0, w, 0u64, false, sm.tab, fuse)?
         }
         if record && !capturing {
             cuda.Gpu.sync()?
@@ -1886,28 +1939,74 @@ pub fn forward_looped_res4(
 
         if t + 1u64 == n {
             let t_head = std.sys.Clock.now()
-            cuda.Gpu.res_norm(r0.m, r0.resid, r0.onorm, 0u64, EMBED, RMS_EPS)?
-            cuda.Gpu.res_norm(r1.m, r1.resid, r1.onorm, 0u64, EMBED, RMS_EPS)?
-            cuda.Gpu.res_norm(r2.m, r2.resid, r2.onorm, 0u64, EMBED, RMS_EPS)?
-            cuda.Gpu.res_norm(r3.m, r3.resid, r3.onorm, 0u64, EMBED, RMS_EPS)?
+            if fuse {
+                // One launch for the head's four output norms: res_norm4 with every lane's own
+                // onorm at woff 0, the same single-block 1024-thread mapping each res_norm call
+                // used, so bit-identical to the four stock calls.
+                cuda.Gpu.res_norm4(r0.m, r1.m, r2.m, r3.m, r0.resid, r1.resid, r2.resid, r3.resid,
+                    r0.onorm, r1.onorm, r2.onorm, r3.onorm, 0u64, EMBED, RMS_EPS)?
+            } else {
+                cuda.Gpu.res_norm(r0.m, r0.resid, r0.onorm, 0u64, EMBED, RMS_EPS)?
+                cuda.Gpu.res_norm(r1.m, r1.resid, r1.onorm, 0u64, EMBED, RMS_EPS)?
+                cuda.Gpu.res_norm(r2.m, r2.resid, r2.onorm, 0u64, EMBED, RMS_EPS)?
+                cuda.Gpu.res_norm(r3.m, r3.resid, r3.onorm, 0u64, EMBED, RMS_EPS)?
+            }
             let (ko, ro) = global_shape(G_OUTPUT)
             dev_matvec_into4(dev, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT), r0.m, r1.m,
                 r2.m, r3.m, r0.logit, r1.logit, r2.logit, r3.logit)?
-            cuda.Gpu.res_softcap(r0.logit, r0.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
-            cuda.Gpu.res_softcap(r1.logit, r1.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
-            cuda.Gpu.res_softcap(r2.logit, r2.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
-            cuda.Gpu.res_softcap(r3.logit, r3.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
-            cuda.Gpu.download_at(mut out0.view_of_mut(), 0u64, r0.logit, 0u64, VOCAB_ROWS)?
-            cuda.Gpu.download_at(mut out1.view_of_mut(), 0u64, r1.logit, 0u64, VOCAB_ROWS)?
-            cuda.Gpu.download_at(mut out2.view_of_mut(), 0u64, r2.logit, 0u64, VOCAB_ROWS)?
-            cuda.Gpu.download_at(mut out3.view_of_mut(), 0u64, r3.logit, 0u64, VOCAB_ROWS)?
+            if fuse {
+                cuda.Gpu.res_softcap4(r0.logit, r1.logit, r2.logit, r3.logit, r0.logit, r1.logit,
+                    r2.logit, r3.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+            } else {
+                cuda.Gpu.res_softcap(r0.logit, r0.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                cuda.Gpu.res_softcap(r1.logit, r1.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                cuda.Gpu.res_softcap(r2.logit, r2.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                cuda.Gpu.res_softcap(r3.logit, r3.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+            }
+            if argmax_gpu {
+                // s33: the argmax runs on the card (same first-index-wins order as the host
+                // argmax), then only the rows the mask asks for and the 32-byte result vector
+                // come down -- one synchronising D2H instead of four 808 KB ones.
+                cuda.Gpu.argmax4(r0.logit, r1.logit, r2.logit, r3.logit, r0.top, VOCAB_ROWS)?
+                if logits_mask & 1u64 != 0u64 {
+                    out0 = logits_row(move out0)
+                    cuda.Gpu.download_at(mut out0.view_of_mut(), 0u64, r0.logit, 0u64, VOCAB_ROWS)?
+                }
+                if logits_mask & 2u64 != 0u64 {
+                    out1 = logits_row(move out1)
+                    cuda.Gpu.download_at(mut out1.view_of_mut(), 0u64, r1.logit, 0u64, VOCAB_ROWS)?
+                }
+                if logits_mask & 4u64 != 0u64 {
+                    out2 = logits_row(move out2)
+                    cuda.Gpu.download_at(mut out2.view_of_mut(), 0u64, r2.logit, 0u64, VOCAB_ROWS)?
+                }
+                if logits_mask & 8u64 != 0u64 {
+                    out3 = logits_row(move out3)
+                    cuda.Gpu.download_at(mut out3.view_of_mut(), 0u64, r3.logit, 0u64, VOCAB_ROWS)?
+                }
+                let topf = blood_inference.zeros(8u64)
+                cuda.Gpu.download_at(mut topf.view_of_mut(), 0u64, r0.top, 0u64, 8u64)?
+                for ti in 0..4u64 {
+                    // slot ti's low word is ~index (see the shim's argmax4)
+                    tops.push(4294967295u64 - topf[2u64 * ti].to_bits().to_u64())
+                }
+            } else {
+                out0 = logits_row(move out0)
+                out1 = logits_row(move out1)
+                out2 = logits_row(move out2)
+                out3 = logits_row(move out3)
+                cuda.Gpu.download_at(mut out0.view_of_mut(), 0u64, r0.logit, 0u64, VOCAB_ROWS)?
+                cuda.Gpu.download_at(mut out1.view_of_mut(), 0u64, r1.logit, 0u64, VOCAB_ROWS)?
+                cuda.Gpu.download_at(mut out2.view_of_mut(), 0u64, r2.logit, 0u64, VOCAB_ROWS)?
+                cuda.Gpu.download_at(mut out3.view_of_mut(), 0u64, r3.logit, 0u64, VOCAB_ROWS)?
+            }
             if record {
                 cuda.Gpu.sync()?
                 phases.push((std.sys.Clock.now() - t_head).to_f32() / 1.0e6f32)
             }
         }
     }
-    Logits4 { l0: out0, l1: out1, l2: out2, l3: out3, graph: graph_made }
+    Logits4 { l0: out0, l1: out1, l2: out2, l3: out3, tops: tops, graph: graph_made }
 }
 
 /// One token step from a captured graph (8.56): the gather, the upload and the head run
@@ -2000,7 +2099,7 @@ pub fn forward_looped_res4_replay(
             cuda.Gpu.download_at(mut out3.view_of_mut(), 0u64, r3.logit, 0u64, VOCAB_ROWS)?
         }
     }
-    Logits4 { l0: out0, l1: out1, l2: out2, l3: out3, graph: graph }
+    Logits4 { l0: out0, l1: out1, l2: out2, l3: out3, tops: Vec.with_capacity(0u64), graph: graph }
 }
 
 // ------------------------------------------------------------------------------------------------

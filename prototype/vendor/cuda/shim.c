@@ -4191,6 +4191,10 @@ static void * g_kernel_res_lora_b2 = 0;
 static void * g_kernel_res_lora_a = 0;
 static void * g_kernel_res_lora_b = 0;
 static void * g_kernel_res_softcap = 0;
+static void * g_kernel_res_norm_add4 = 0;
+static void * g_kernel_res_qkv4 = 0;
+static void * g_kernel_res_softcap4 = 0;
+static void * g_kernel_argmax4 = 0;
 static void * g_kernel_gemv_nv4_k = 0;
 static void * g_kernel_gemv_nv4_probe = 0;
 // Which `--gpu-architecture` the kernel was actually compiled for, so a caller can print it and see
@@ -10139,6 +10143,185 @@ static const char * BI_EMBD_SRC =
     "}\n"
     "\n";
 
+
+// --- s33: the width-4 step fusions and the on-card argmax (branch vibe/step-opt) -------------
+// Behind BLOOD_STEP_FUSE / BLOOD_ARGMAX_GPU, both default off: the stock kernels above are
+// untouched and the stock launch sequence runs unchanged when the flags are unset. Each kernel
+// here is a width-4 twin of a shipped kernel with one body change, and every lane keeps its own
+// call's exact arithmetic and grid mapping, so a flag-on step is bit-identical to the stock
+// launches it replaces (the zz_s33 gate asserts argmax equality and worst |d| on the logits).
+static const char * BI_STEP_SRC =
+    "// res_norm_add4: res_norm4's body with the residual add folded in. The stock pair is\n"
+    "// res_norm4 (dst[i] = src[i] * inv * w) then elem_add4 (x[i] += dst[i]); the fused form\n"
+    "// computes the same v into a local and adds it (x[i] = x[i] + v), which NVRTC does not\n"
+    "// contract (mul-mul is left unfused and v is not an a*b+c shape), so it is bit-identical.\n"
+    "extern \"C\" __global__ void res_norm_add4(float * __restrict__ x0, float * __restrict__ x1,\n"
+    "                                         float * __restrict__ x2, float * __restrict__ x3,\n"
+    "                                         const float * __restrict__ s0, const float * __restrict__ s1,\n"
+    "                                         const float * __restrict__ s2, const float * __restrict__ s3,\n"
+    "                                         const float * __restrict__ w0, const float * __restrict__ w1,\n"
+    "                                         const float * __restrict__ w2, const float * __restrict__ w3,\n"
+    "                                         long long woff, int n, float eps) {\n"
+    "  __shared__ float red[32];\n"
+    "  __shared__ float total;\n"
+    "  const int stride = blockDim.x * gridDim.x;\n"
+    "  const int z = blockIdx.z;\n"
+    "  const float * src = (z == 0) ? s0 : (z == 1) ? s1 : (z == 2) ? s2 : s3;\n"
+    "  const float * w = (z == 0) ? w0 : (z == 1) ? w1 : (z == 2) ? w2 : w3;\n"
+    "  float * x = (z == 0) ? x0 : (z == 1) ? x1 : (z == 2) ? x2 : x3;\n"
+    "  float sumsq = 0.0f;\n"
+    "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) sumsq += src[i] * src[i];\n"
+    "  for (int off = 16; off > 0; off >>= 1) sumsq += __shfl_down_sync(0xffffffffu, sumsq, off);\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  if (lane == 0) red[warp] = sumsq;\n"
+    "  __syncthreads();\n"
+    "  if (threadIdx.x == 0) {\n"
+    "    float t = 0.0f;\n"
+    "    for (int k = 0; k < (int) (blockDim.x >> 5); ++k) t += red[k];\n"
+    "    total = t;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const float inv = rsqrtf(total / (float) n + eps);\n"
+    "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
+    "    const float wv = (w == 0 ? 1.0f : w[woff + i]);\n"
+    "    const float v = src[i] * inv * wv;\n"
+    "    x[i] = x[i] + v;\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// res_qkv4: res_qk4 plus the value copy res_copy4 launched separately. Blocks nq..nq+nk-1\n"
+    "// are res_qk4's k blocks unchanged; blocks nq+nk..nq+2*nk-1 are the v copy -- the same plain\n"
+    "// d[i] = s[i] over the same dim elements, from src at koff + nk*dim + h*dim into kv at\n"
+    "// nk*dim + h*dim, which is exactly res_copy4's doff/soff pair (KV_ROWS = nk*dim).\n"
+    "extern \"C\" __global__ void res_qkv4(float * __restrict__ q0, float * __restrict__ q1,\n"
+    "                                   float * __restrict__ q2, float * __restrict__ q3,\n"
+    "                                   float * __restrict__ k0, float * __restrict__ k1,\n"
+    "                                   float * __restrict__ k2, float * __restrict__ k3,\n"
+    "                                   const float * __restrict__ src0, const float * __restrict__ src1,\n"
+    "                                   const float * __restrict__ src2, const float * __restrict__ src3,\n"
+    "                                   long long koff, float qscale,\n"
+    "                                   const float * __restrict__ cos0, const float * __restrict__ cos1,\n"
+    "                                   const float * __restrict__ cos2, const float * __restrict__ cos3,\n"
+    "                                   const float * __restrict__ sin0, const float * __restrict__ sin1,\n"
+    "                                   const float * __restrict__ sin2, const float * __restrict__ sin3,\n"
+    "                                   int dim, int nq, int nk, int rope, float eps) {\n"
+    "  __shared__ float red[32];\n"
+    "  __shared__ float inv;\n"
+    "  const int z = blockIdx.z;\n"
+    "  float * q = (z == 0) ? q0 : (z == 1) ? q1 : (z == 2) ? q2 : q3;\n"
+    "  float * k = (z == 0) ? k0 : (z == 1) ? k1 : (z == 2) ? k2 : k3;\n"
+    "  const float * src = (z == 0) ? src0 : (z == 1) ? src1 : (z == 2) ? src2 : src3;\n"
+    "  const float * cos = (z == 0) ? cos0 : (z == 1) ? cos1 : (z == 2) ? cos2 : cos3;\n"
+    "  const float * sin = (z == 0) ? sin0 : (z == 1) ? sin1 : (z == 2) ? sin2 : sin3;\n"
+    "  const int blk = blockIdx.x;\n"
+    "  if (blk >= nq + nk) {\n"
+    "    const int h = blk - nq - nk;\n"
+    "    if (h >= nk) return;\n"
+    "    const float * srow = src + koff + (long long) nk * dim + (long long) h * dim;\n"
+    "    float * d = k + (long long) nk * dim + (long long) h * dim;\n"
+    "    for (int i = threadIdx.x; i < dim; i += blockDim.x) d[i] = srow[i];\n"
+    "    return;\n"
+    "  }\n"
+    "  const int isq = blk < nq;\n"
+    "  const int h = isq ? blk : (blk - nq);\n"
+    "  if (!isq && h >= nk) return;\n"
+    "  const float * row = src + (isq ? (long long) h * dim : koff + (long long) h * dim);\n"
+    "  float * dst = isq ? (q + (long long) h * dim) : (k + (long long) h * dim);\n"
+    "  float sumsq = 0.0f;\n"
+    "  for (int i = threadIdx.x; i < dim; i += blockDim.x) sumsq += row[i] * row[i];\n"
+    "  for (int off = 16; off > 0; off >>= 1) sumsq += __shfl_down_sync(0xffffffffu, sumsq, off);\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  if (lane == 0) red[warp] = sumsq;\n"
+    "  __syncthreads();\n"
+    "  if (threadIdx.x == 0) {\n"
+    "    float t = 0.0f;\n"
+    "    for (int w2 = 0; w2 < (int) (blockDim.x >> 5); ++w2) t += red[w2];\n"
+    "    inv = rsqrtf(t / (float) dim + eps);\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const float sc = inv * (isq ? qscale : 1.0f);\n"
+    "  if (rope == 0) {\n"
+    "    for (int i = threadIdx.x; i < dim; i += blockDim.x) dst[i] = row[i] * sc;\n"
+    "    return;\n"
+    "  }\n"
+    "  const int half = dim >> 1;\n"
+    "  for (int i = threadIdx.x; i < half; i += blockDim.x) {\n"
+    "    const float a = row[i] * sc;\n"
+    "    const float b = row[i + half] * sc;\n"
+    "    dst[i] = a * cos[i] - b * sin[i];\n"
+    "    dst[i + half] = b * cos[i] + a * sin[i];\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// res_softcap4: the four lanes' res_softcap in one launch, blockIdx.z the lane. Same body,\n"
+    "// same grid.x mapping a lane's own call used, so bit-identical to four bi_res_softcap calls.\n"
+    "extern \"C\" __global__ void res_softcap4(float * __restrict__ d0, float * __restrict__ d1,\n"
+    "                                        float * __restrict__ d2, float * __restrict__ d3,\n"
+    "                                        const float * __restrict__ s0, const float * __restrict__ s1,\n"
+    "                                        const float * __restrict__ s2, const float * __restrict__ s3,\n"
+    "                                        int n, float mult, float cap) {\n"
+    "  const int stride = blockDim.x * gridDim.x;\n"
+    "  const int z = blockIdx.z;\n"
+    "  const float * src = (z == 0) ? s0 : (z == 1) ? s1 : (z == 2) ? s2 : s3;\n"
+    "  float * dst = (z == 0) ? d0 : (z == 1) ? d1 : (z == 2) ? d2 : d3;\n"
+    "  const float k = mult / cap;\n"
+    "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
+    "    dst[i] = cap * tanhf(src[i] * k);\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// argmax4: the argmax of four logit rows on the card, out[z] = the winning index of row z.\n"
+    "// The host argmax (engine.blood) is `x[i] > best`, so the FIRST index of the maximum wins and\n"
+    "// NaN never wins. Each thread walks a grid-stride range keeping (sortable key, index) with\n"
+    "// that exact order -- key = bits ^ (sign ? 0xFFFFFFFF : 0x80000000) makes float order uint\n"
+    "// order, -0.0 is normalised to +0.0 (the host `>` ties them) and NaN is skipped -- then one\n"
+    "// warp/block reduction and a single atomicMax per block: the packed value is (key << 32) |\n"
+    "// (0xFFFFFFFF - index), so the maximum packed value is the maximum key and, on a tie, the\n"
+    "// SMALLEST index. `out` is unsigned long long[4], one 8-byte slot a lane (so the atomicMax\n"
+    "// is 8-byte aligned for every z), zeroed first by the launcher: any real float's key is > 0,\n"
+    "// so the zero seed can never win. The winning index is the low word's complement.\n"
+    "extern \"C\" __global__ void argmax4(const float * __restrict__ l0, const float * __restrict__ l1,\n"
+    "                                   const float * __restrict__ l2, const float * __restrict__ l3,\n"
+    "                                   unsigned long long * __restrict__ out, int n) {\n"
+    "  __shared__ unsigned int sk[32];\n"
+    "  __shared__ unsigned int si[32];\n"
+    "  const int z = blockIdx.z;\n"
+    "  const float * v = (z == 0) ? l0 : (z == 1) ? l1 : (z == 2) ? l2 : l3;\n"
+    "  const int stride = blockDim.x * gridDim.x;\n"
+    "  unsigned int bk = 0u;\n"
+    "  unsigned int bi = 0xFFFFFFFFu;\n"
+    "  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
+    "    const float x = v[i];\n"
+    "    if (x != x) continue;\n"
+    "    unsigned int bits = __float_as_uint(x);\n"
+    "    unsigned int k = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);\n"
+    "    if (x == 0.0f) k = 0x80000000u;\n"
+    "    if (k > bk || (k == bk && (unsigned int) i < bi)) { bk = k; bi = (unsigned int) i; }\n"
+    "  }\n"
+    "  for (int off = 16; off > 0; off >>= 1) {\n"
+    "    const unsigned int ok = __shfl_down_sync(0xffffffffu, bk, off);\n"
+    "    const unsigned int oi = __shfl_down_sync(0xffffffffu, bi, off);\n"
+    "    if (ok > bk || (ok == bk && oi < bi)) { bk = ok; bi = oi; }\n"
+    "  }\n"
+    "  const int lane = threadIdx.x & 31;\n"
+    "  const int warp = threadIdx.x >> 5;\n"
+    "  if (lane == 0) { sk[warp] = bk; si[warp] = bi; }\n"
+    "  __syncthreads();\n"
+    "  if (threadIdx.x == 0) {\n"
+    "    unsigned int k = 0u;\n"
+    "    unsigned int idx = 0xFFFFFFFFu;\n"
+    "    for (int w2 = 0; w2 < (int) (blockDim.x >> 5); ++w2) {\n"
+    "      if (sk[w2] > k || (sk[w2] == k && si[w2] < idx)) { k = sk[w2]; idx = si[w2]; }\n"
+    "    }\n"
+    "    const unsigned long long packed =\n"
+    "        ((unsigned long long) k << 32) | (unsigned long long) (0xFFFFFFFFu - idx);\n"
+    "    atomicMax(out + z, packed);\n"
+    "  }\n"
+    "}\n"
+    "\n";
+
 static int32_t bi_kernels_init(void) {
     if (g_kernel_state != 0) {
         return g_kernel_state < 0 ? g_kernel_state : 0;
@@ -10185,7 +10368,7 @@ static int32_t bi_kernels_init(void) {
     // pair, which needs KVC_DIM and the other defines.
     const char * const bi_src_parts[] = {BI_KERNEL_SRC, BI_LORA_L4_SRC, BI_KV_L4_SRC,
                                          BI_KV_F_SRC, BI_KV_M_SRC, BI_KV_MP_SRC, BI_KV_M4_SRC,
-                                         BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, BI_W4A16_SRC, BI_W8A16_SRC, BI_P64_SRC, BI_A4_SRC, BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, BI_ATTN_H32_R16_SRC, BI_CHUNK64_SRC, BI_EMBD_SRC, 0};
+                                         BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, BI_W4A16_SRC, BI_W8A16_SRC, BI_P64_SRC, BI_A4_SRC, BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, BI_ATTN_H32_R16_SRC, BI_CHUNK64_SRC, BI_EMBD_SRC, BI_STEP_SRC, 0};
     size_t src_len = 1;
     for (int i = 0; bi_src_parts[i] != 0; ++i) {
         src_len += strlen(bi_src_parts[i]);
@@ -10393,6 +10576,10 @@ static int32_t bi_kernels_init(void) {
     void * fn_res_lora_a2 = 0;
     void * fn_res_lora_b2 = 0;
     void * fn_res_softcap = 0;
+    void * fn_res_norm_add4 = 0;
+    void * fn_res_qkv4 = 0;
+    void * fn_res_softcap4 = 0;
+    void * fn_argmax4 = 0;
     void * fn_gemv_nv4_k = 0;
     void * fn_gemv_nv4_probe = 0;
     void * fn_gemv_nv4_kt = 0;
@@ -10494,6 +10681,10 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_res_lora_a2, mod, "res_lora_a2") != 0
         || cu_fn(&fn_res_lora_b2, mod, "res_lora_b2") != 0
         || cu_fn(&fn_res_softcap, mod, "res_softcap") != 0
+        || cu_fn(&fn_res_norm_add4, mod, "res_norm_add4") != 0
+        || cu_fn(&fn_res_qkv4, mod, "res_qkv4") != 0
+        || cu_fn(&fn_res_softcap4, mod, "res_softcap4") != 0
+        || cu_fn(&fn_argmax4, mod, "argmax4") != 0
         || cu_fn(&fn_gemv_nv4_k, mod, "gemv_nvfp4_k") != 0
         || cu_fn(&fn_gemv_nv4_probe, mod, "gemv_nvfp4_probe") != 0
         || cu_fn(&fn_gemv_nv4_kt, mod, "gemv_nvfp4_kt") != 0
@@ -10606,6 +10797,10 @@ static int32_t bi_kernels_init(void) {
     g_kernel_res_lora_a2 = fn_res_lora_a2;
     g_kernel_res_lora_b2 = fn_res_lora_b2;
     g_kernel_res_softcap = fn_res_softcap;
+    g_kernel_res_norm_add4 = fn_res_norm_add4;
+    g_kernel_res_qkv4 = fn_res_qkv4;
+    g_kernel_res_softcap4 = fn_res_softcap4;
+    g_kernel_argmax4 = fn_argmax4;
     g_kernel_gemv_nv4_k = fn_gemv_nv4_k;
     g_kernel_gemv_nv4_probe = fn_gemv_nv4_probe;
     g_kernel_gemv_nv4_kt = fn_gemv_nv4_kt;
@@ -10616,6 +10811,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_state = 1;
     return 0;
 }
+
 
 // 0 when the runtime compiler produced a kernel, otherwise the negative code from the attempt.
 int32_t bi_kernel_status(void) {
@@ -15791,6 +15987,213 @@ int32_t bi_res_lora_b_l4(int64_t y0, int64_t y1, int64_t y2, int64_t y3,
                       &ha[0], &ha[1], &ha[2], &ha[3],
                       &wa, &i_rank, &i_out, &yoff, &scale};
     return lora_launch2(g_kernel_res_lora_b_l4, (unsigned) per, args);
+}
+
+// --- s33 entry points (branch vibe/step-opt): width-4 step fusions + on-card argmax ----------
+// All four resolve handles and bounds-check exactly like the stock entry points above them; a
+// kernel launched past the end of a buffer corrupts the allocator's neighbours.
+
+// The four lanes' res_norm4+elem_add4 pair in one launch: x[i] += s[i] * inv * w[woff+i].
+int32_t bi_res_norm_add4(int64_t x0, int64_t x1, int64_t x2, int64_t x3,
+                         int64_t s0, int64_t s1, int64_t s2, int64_t s3,
+                         int64_t w0, int64_t w1, int64_t w2, int64_t w3,
+                         int64_t woff, int64_t n, int64_t eps_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (n <= 0 || woff < 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_slot * s;
+    int64_t xa[4];
+    int64_t sa[4];
+    int64_t wa[4];
+    int64_t xs[4] = {x0, x1, x2, x3};
+    int64_t ss[4] = {s0, s1, s2, s3};
+    int64_t ws[4] = {w0, w1, w2, w3};
+    for (int i = 0; i < 4; ++i) {
+        int32_t rc = res_size(xs[i], &s, n * 4);
+        if (rc != 0) return rc;
+        xa[i] = s->address;
+        rc = res_size(ss[i], &s, n * 4);
+        if (rc != 0) return rc;
+        sa[i] = s->address;
+        wa[i] = 0;
+        if (ws[i] != 0) {
+            rc = res_size(ws[i], &s, (woff + n) * 4);
+            if (rc != 0) return rc;
+            wa[i] = s->address;
+        }
+    }
+    int i_n = (int) n;
+    float eps;
+    memcpy(&eps, &eps_bits, sizeof(float));
+    void * args[] = {&xa[0], &xa[1], &xa[2], &xa[3], &sa[0], &sa[1], &sa[2], &sa[3],
+                     &wa[0], &wa[1], &wa[2], &wa[3], &woff, &i_n, &eps};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int rc = launch(g_kernel_res_norm_add4, 1, 1, 4, 1024, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// The four lanes' res_qk4 + res_copy4 in one launch: grid.x is nq + 2*nk, gridDim.z the lane.
+int32_t bi_res_qkv4(int64_t q0, int64_t q1, int64_t q2, int64_t q3,
+                    int64_t k0, int64_t k1, int64_t k2, int64_t k3,
+                    int64_t src0, int64_t src1, int64_t src2, int64_t src3, int64_t koff,
+                    int64_t qscale_bits,
+                    int64_t cos0, int64_t cos1, int64_t cos2, int64_t cos3,
+                    int64_t sin0, int64_t sin1, int64_t sin2, int64_t sin3,
+                    int64_t dim, int64_t nq, int64_t nk, int64_t rope, int64_t eps_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (dim <= 0 || nq <= 0 || nk <= 0 || dim % 2 != 0 || koff < 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_slot * s;
+    int64_t qa[4];
+    int64_t ka[4];
+    int64_t ra[4];
+    int64_t ca[4];
+    int64_t na[4];
+    int64_t qs[4] = {q0, q1, q2, q3};
+    int64_t ks[4] = {k0, k1, k2, k3};
+    int64_t rs[4] = {src0, src1, src2, src3};
+    int64_t cs[4] = {cos0, cos1, cos2, cos3};
+    int64_t ns[4] = {sin0, sin1, sin2, sin3};
+    for (int i = 0; i < 4; ++i) {
+        int32_t rc = res_size(qs[i], &s, nq * dim * 4);
+        if (rc != 0) return rc;
+        qa[i] = s->address;
+        rc = res_size(ks[i], &s, 2 * nk * dim * 4);
+        if (rc != 0) return rc;
+        ka[i] = s->address;
+        rc = res_size(rs[i], &s, (koff + 2 * nk * dim) * 4);
+        if (rc != 0) return rc;
+        ra[i] = s->address;
+        rc = res_size(cs[i], &s, (dim / 2) * 4);
+        if (rc != 0) return rc;
+        ca[i] = s->address;
+        rc = res_size(ns[i], &s, (dim / 2) * 4);
+        if (rc != 0) return rc;
+        na[i] = s->address;
+    }
+    int i_dim = (int) dim;
+    int i_nq = (int) nq;
+    int i_nk = (int) nk;
+    int i_rope = (int) rope;
+    float qscale;
+    memcpy(&qscale, &qscale_bits, sizeof(float));
+    float eps;
+    memcpy(&eps, &eps_bits, sizeof(float));
+    void * args[] = {&qa[0], &qa[1], &qa[2], &qa[3], &ka[0], &ka[1], &ka[2], &ka[3],
+                     &ra[0], &ra[1], &ra[2], &ra[3], &koff, &qscale,
+                     &ca[0], &ca[1], &ca[2], &ca[3], &na[0], &na[1], &na[2], &na[3],
+                     &i_dim, &i_nq, &i_nk, &i_rope, &eps};
+    unsigned blocks = (unsigned) (nq + 2 * nk);
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int rc = launch(g_kernel_res_qkv4, blocks, 1, 4, 128, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// The four lanes' res_softcap in one launch, gridDim.z the lane.
+int32_t bi_res_softcap4(int64_t d0, int64_t d1, int64_t d2, int64_t d3,
+                        int64_t s0, int64_t s1, int64_t s2, int64_t s3,
+                        int64_t n, int64_t mult_bits, int64_t cap_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (n <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_slot * s;
+    int64_t da[4];
+    int64_t sa[4];
+    int64_t ds[4] = {d0, d1, d2, d3};
+    int64_t ss[4] = {s0, s1, s2, s3};
+    for (int i = 0; i < 4; ++i) {
+        int32_t rc = res_size(ds[i], &s, n * 4);
+        if (rc != 0) return rc;
+        da[i] = s->address;
+        rc = res_size(ss[i], &s, n * 4);
+        if (rc != 0) return rc;
+        sa[i] = s->address;
+    }
+    int i_n = (int) n;
+    float mult;
+    memcpy(&mult, &mult_bits, sizeof(float));
+    float cap;
+    memcpy(&cap, &cap_bits, sizeof(float));
+    void * args[] = {&da[0], &da[1], &da[2], &da[3], &sa[0], &sa[1], &sa[2], &sa[3],
+                     &i_n, &mult, &cap};
+    unsigned blocks = (unsigned) ((n + 255) / 256);
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int rc = launch(g_kernel_res_softcap4, blocks, 1, 4, 256, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// The argmax of four logit rows on the card: out[z] = argmax(l_z) packed as (key << 32) |
+// ~index, first index winning ties, exactly the host argmax's order. `out` is 32 bytes
+// (unsigned long long[4], one 8-byte slot a lane) and is zeroed on the stream first.
+int32_t bi_argmax4(int64_t l0, int64_t l1, int64_t l2, int64_t l3, int64_t out, int64_t n) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (n <= 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_slot * s;
+    int64_t la[4];
+    int64_t ls[4] = {l0, l1, l2, l3};
+    for (int i = 0; i < 4; ++i) {
+        int32_t rc = res_size(ls[i], &s, n * 4);
+        if (rc != 0) return rc;
+        la[i] = s->address;
+    }
+    int32_t rc = res_size(out, &s, 32);
+    if (rc != 0) return rc;
+    int64_t out_addr = s->address;
+    bi_stream st = stream();
+    if (st == 0) {
+        return BI_ERR_NO_STREAM;
+    }
+    if (cudaMemsetAsync((void *) (intptr_t) out_addr, 0, (bi_size_t) 32, st) != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    int i_n = (int) n;
+    void * args[] = {&la[0], &la[1], &la[2], &la[3], &out_addr, &i_n};
+    unsigned blocks = (unsigned) ((n + 255) / 256);
+    if (blocks > 256u) blocks = 256u;
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    rc = launch(g_kernel_argmax4, blocks, 1, 4, 256, 1, 1, 0, (void *) st, args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
 }
 
 int32_t bi_res_softcap(int64_t dst, int64_t src, int64_t n, int64_t mult_bits, int64_t cap_bits) {

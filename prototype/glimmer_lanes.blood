@@ -135,6 +135,11 @@ pub struct Slot {
     pub spec: bool
     /// Next-token logits for the position last written, which is what the next decode token is picked from.
     pub logits: Vec<f32>
+    /// s33 (BLOOD_ARGMAX_GPU): the on-card argmax of `logits` from the last step, valid only when
+    /// `dev_top_valid`. A greedy lane without penalties picks this token directly, which is
+    /// exactly what `pick_n` returns for it, so the full logits row never has to come down.
+    pub dev_top: u64
+    pub dev_top_valid: bool
 }
 
 /// The (token, position) one lane writes in a step.
@@ -272,6 +277,8 @@ pub fn slot_empty() -> Slot {
         counts: Vec.with_capacity(0u64),
         spec: false,
         logits: Vec.with_capacity(0u64),
+        dev_top: 0u64,
+        dev_top_valid: false,
     }
 }
 
@@ -299,6 +306,8 @@ pub fn slot_open(prompt: [u32], want: u64, temperature: f32, seed: u64) -> Slot 
         counts: Vec.with_capacity(0u64),
         spec: false,
         logits: Vec.with_capacity(0u64),
+        dev_top: 0u64,
+        dev_top_valid: false,
     }
 }
 
@@ -375,12 +384,45 @@ pub fn slot_remaining(s: Slot) -> u64 {
     0u64
 }
 
+/// s33: whether this lane still needs its full logits row on the host after the step. A greedy
+/// decoding lane without penalties and without speculation picks the on-card argmax
+/// (`dev_top`), so its 808 KB row never comes down; everything else (a sampling lane, a lane
+/// with penalties, a speculating lane, or a prefill lane this step may finish -- its logits
+/// become the decode row) keeps the stock host download. Pure, so the CPU gate asserts the table.
+pub fn lane_needs_host_logits(s: Slot) -> bool {
+    if s.state is .Prefill {
+        return true
+    }
+    if s.state is .Decode && s.out.len() < s.want {
+        return s.temperature > 0.0f32 || s.counts.len() > 0u64 || s.spec
+    }
+    false
+}
+
+/// s33: the per-lane bitmask `forward_looped_res4` takes under BLOOD_ARGMAX_GPU: bit i set when
+/// lane i needs its logits row downloaded. Pure, so the CPU gate asserts it.
+pub fn step_logits_mask(slots: [Slot]) -> u64 {
+    let mask = 0u64
+    for i in 0..slots.len() {
+        if lane_needs_host_logits(slots[i]) {
+            mask = mask | (1u64 << i)
+        }
+    }
+    mask
+}
+
 /// The write one lane makes this step: the next prompt position, the next generated token, or the replay.
 priv fn lane_action(s: Slot) -> LaneAction needs { libm.Math } {
     if s.state is .Prefill {
         return LaneAction { tok: s.prompt[s.taken], at: s.pos, decode: false, park: false }
     }
     if s.state is .Decode && s.out.len() < s.want {
+        // s33: with BLOOD_ARGMAX_GPU the step left the argmax on the card; for a greedy lane
+        // without penalties that IS the token pick_n would return (pick_n at temperature <= 0
+        // with no penalties is the argmax, first index winning ties, same as the device kernel).
+        if s.dev_top_valid && s.temperature <= 0.0f32 && s.counts.len() == 0u64 {
+            return LaneAction { tok: s.dev_top.to_u32(), at: s.pos, decode: true, park: false }
+        }
         let tok = pick_n(s.logits.view_of(), s.temperature, s.top_k, s.top_p, s.presence, s.frequency,
             s.counts.view_of(), s.seed + s.out.len())
         return LaneAction { tok: tok.to_u32(), at: s.pos, decode: true, park: false }
@@ -389,7 +431,8 @@ priv fn lane_action(s: Slot) -> LaneAction needs { libm.Math } {
 }
 
 /// Records what a lane's write did. `logits` is that lane's next-token logits after the write.
-priv fn lane_apply(mut slots: Vec<Slot>, i: u64, a: LaneAction, move logits: Vec<f32>) {
+priv fn lane_apply(mut slots: Vec<Slot>, i: u64, a: LaneAction, move logits: Vec<f32>,
+    top: u64 = 0u64, top_ok: bool = false) {
     if a.decode {
         slots[i].out.push(a.tok)
         // A generated token joins the context the penalties read, counted as it is appended so the next
@@ -413,6 +456,8 @@ priv fn lane_apply(mut slots: Vec<Slot>, i: u64, a: LaneAction, move logits: Vec
         }
     }
     slots[i].logits = move logits
+    slots[i].dev_top = top
+    slots[i].dev_top_valid = top_ok
 }
 
 /// One iteration of the schedule as it was, at duty 1: a chunk every step that can carry one, given to the
@@ -527,6 +572,11 @@ pub fn batch_step_duty(
     // exists so the gate can report it).
     let embd_gpu = embd_gpu_on()
     let rope_async = rope_async_on()
+    // s33: the step flags, read once an iteration like the others -- BLOOD_ARGMAX_GPU (the head's
+    // argmax on the card, D2H only the ids plus the masked rows) and BLOOD_STEP_FUSE (the fused
+    // width-4 epilogues). Both default off, and with them off the step below is the stock call.
+    let ag_on = argmax_gpu_on()
+    let sf_on = step_fuse_on()
     for i in 0..4u64 {
         pace.timing[i].on = timing_on
         pace.timing[i].ht_on = ht_on
@@ -701,6 +751,7 @@ pub fn batch_step_duty(
                 row.push(got[(width - 1u64) * VOCAB_ROWS + j])
             }
             slots[chunk_at].logits = row
+            slots[chunk_at].dev_top_valid = false
             if after == plen {
                 slots[chunk_at].state = SlotState.Decode
             }
@@ -779,6 +830,7 @@ pub fn batch_step_duty(
             slots[chunk_at].park_tok = draft[take - 1u64]
             slots[chunk_at].park_pos = slots[chunk_at].pos + keep
             slots[chunk_at].logits = row
+            slots[chunk_at].dev_top_valid = false
             slots[chunk_at].pos = slots[chunk_at].pos + take
             pace.spec_runs = pace.spec_runs + 1u64
             pace.spec_toks = pace.spec_toks + take
@@ -838,9 +890,12 @@ pub fn batch_step_duty(
         // `step` bucket (one step serves all four lanes, so each live lane carries the same number).
         let ts = phase_time_scratch(timing_on)
         let mark = phase_begin(mut ts)?
+        // s33: under BLOOD_ARGMAX_GPU only the lanes that still need their row on the host are
+        // downloaded (a greedy no-penalty decode lane is not one of them).
+        let mask = step_logits_mask(slots.view_of())
         let out = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0.view_of(),
             t1.view_of(), t2.view_of(), t3.view_of(), a0.at, a1.at, a2.at, a3.at, kv0, kv1, w, lctx,
-            false, step_eager(), mut core, mut phases)?
+            false, step_eager(), mut core, mut phases, ag_on, mask, sf_on)?
         phase_end(mut ts, .Step, mark)?
         for i in 0..4u64 {
             if slots[i].state is .Prefill || slots[i].state is .Decode {
@@ -849,10 +904,15 @@ pub fn batch_step_duty(
             }
         }
 
-        lane_apply(mut slots, 0u64, a0, move out.l0)
-        lane_apply(mut slots, 1u64, a1, move out.l1)
-        lane_apply(mut slots, 2u64, a2, move out.l2)
-        lane_apply(mut slots, 3u64, a3, move out.l3)
+        let tv = out.tops.len() == 4u64
+        let t0v = if tv { out.tops[0u64] } else { 0u64 }
+        let t1v = if tv { out.tops[1u64] } else { 0u64 }
+        let t2v = if tv { out.tops[2u64] } else { 0u64 }
+        let t3v = if tv { out.tops[3u64] } else { 0u64 }
+        lane_apply(mut slots, 0u64, a0, move out.l0, t0v, tv)
+        lane_apply(mut slots, 1u64, a1, move out.l1, t1v, tv)
+        lane_apply(mut slots, 2u64, a2, move out.l2, t2v, tv)
+        lane_apply(mut slots, 3u64, a3, move out.l3, t3v, tv)
     }
     if lcount && chunked {
         // The interleaved step's launches land in the chunk lane's measured total, so no
@@ -1130,6 +1190,7 @@ pub fn batch_step_duty8(
                 row.push(got[(width - 1u64) * VOCAB_ROWS + j])
             }
             slots[chunk_at].logits = row
+            slots[chunk_at].dev_top_valid = false
             if after == plen {
                 slots[chunk_at].state = SlotState.Decode
             }
@@ -1193,6 +1254,7 @@ pub fn batch_step_duty8(
             slots[chunk_at].park_tok = draft[take - 1u64]
             slots[chunk_at].park_pos = slots[chunk_at].pos + keep
             slots[chunk_at].logits = row
+            slots[chunk_at].dev_top_valid = false
             slots[chunk_at].pos = slots[chunk_at].pos + take
             pace.spec_runs = pace.spec_runs + 1u64
             pace.spec_toks = pace.spec_toks + take

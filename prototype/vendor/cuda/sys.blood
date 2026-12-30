@@ -423,6 +423,24 @@ pub extern service Sys {
     /// `dst[i] = cap * tanh(src[i] * mult / cap)`, the head's softcap.
     priv fn bi_res_softcap(dst: i64, src: i64, n: i64, mult_bits: i64, cap_bits: i64) -> i32 = "bi_res_softcap";
 
+    /// s33 (branch vibe/step-opt): the width-4 step fusions and the on-card argmax.
+    /// `x[i] += s[i] * inv * w[woff+i]` for four lanes in one launch (res_norm4 + elem_add4).
+    priv fn bi_res_norm_add4(x0: i64, x1: i64, x2: i64, x3: i64, s0: i64, s1: i64, s2: i64, s3: i64,
+                             w0: i64, w1: i64, w2: i64, w3: i64, woff: i64, n: i64,
+                             eps_bits: i64) -> i32 = "bi_res_norm_add4";
+    /// res_qk4 with the value copy (res_copy4) folded in: grid.x is nq + 2*nk, blockIdx.z the lane.
+    priv fn bi_res_qkv4(q0: i64, q1: i64, q2: i64, q3: i64, k0: i64, k1: i64, k2: i64, k3: i64,
+                        src0: i64, src1: i64, src2: i64, src3: i64, koff: i64, qscale_bits: i64,
+                        cos0: i64, cos1: i64, cos2: i64, cos3: i64, sin0: i64, sin1: i64, sin2: i64,
+                        sin3: i64, dim: i64, nq: i64, nk: i64, rope: i64, eps_bits: i64) -> i32 = "bi_res_qkv4";
+    /// The four lanes' res_softcap in one launch, blockIdx.z the lane.
+    priv fn bi_res_softcap4(d0: i64, d1: i64, d2: i64, d3: i64, s0: i64, s1: i64, s2: i64, s3: i64,
+                            n: i64, mult_bits: i64, cap_bits: i64) -> i32 = "bi_res_softcap4";
+    /// The argmax of four logit rows on the card: slot z of `out` gets lane z's packed
+    /// (key << 32) | ~index, first index winning ties (the host argmax's order). `out` is 32
+    /// bytes, zeroed by the shim before the launch.
+    priv fn bi_argmax4(l0: i64, l1: i64, l2: i64, l3: i64, out: i64, n: i64) -> i32 = "bi_argmax4";
+
     /// Several activations against one read of the codes: `dst[r*k + j] = dequant(row r) * x[:, j] * ts`,
     /// with `x` column-major.
     priv fn bi_gemv_nvfp4_k(dst: i64, codes: i64, scales: i64, x: i64, rows: i64, cols: i64, k: i64,

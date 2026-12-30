@@ -143,6 +143,22 @@ pub service Gpu {
         cos0: Buffer, cos1: Buffer, cos2: Buffer, cos3: Buffer, sin0: Buffer, sin1: Buffer,
         sin2: Buffer, sin3: Buffer, dim: u64, nq: u64, nk: u64, rope: bool, eps: f32) fails { Error }
 
+    /// s33 (BLOOD_STEP_FUSE, branch vibe/step-opt): `res_qk4` with the value copy folded in --
+    /// grid.x is `nq + 2*nk`, the extra blocks copying the v rows exactly as `res_copy4` did, so
+    /// one launch is bit-identical to the `res_qk4` + `res_copy4` pair. Default off: the stock
+    /// pair runs.
+    fn res_qkv4(q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer, k0: Buffer, k1: Buffer, k2: Buffer,
+        k3: Buffer, src0: Buffer, src1: Buffer, src2: Buffer, src3: Buffer, koff: u64, qscale: f32,
+        cos0: Buffer, cos1: Buffer, cos2: Buffer, cos3: Buffer, sin0: Buffer, sin1: Buffer,
+        sin2: Buffer, sin3: Buffer, dim: u64, nq: u64, nk: u64, rope: bool, eps: f32) fails { Error }
+
+    /// s33 (BLOOD_STEP_FUSE): `res_norm4` + `elem_add4` in one launch: `x[i] += s[i] * inv *
+    /// w[woff+i]`, computed in the stock pair's exact operand order, so bit-identical to the two
+    /// calls it replaces. Default off: the stock pair runs.
+    fn res_norm_add4(x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, s0: Buffer, s1: Buffer,
+        s2: Buffer, s3: Buffer, w0: Buffer, w1: Buffer, w2: Buffer, w3: Buffer, woff: u64, n: u64,
+        eps: f32) fails { Error }
+
     /// The eight-position prefill twins (PERFORMANCE.md 8.69): `blockIdx.z` is the position and
     /// every position keeps its single-position kernel's exact mapping, so each is bit-identical
     /// to its own call. One launch stands in for eight per-position calls in `layer_res8`.
@@ -296,6 +312,17 @@ pub service Gpu {
 
     /// `dst[i] = cap * tanh(src[i] * mult / cap)`.
     fn res_softcap(dst: Buffer, src: Buffer, n: u64, mult: f32, cap: f32) fails { Error }
+
+    /// s33 (BLOOD_STEP_FUSE): the four lanes' `res_softcap` in one launch (blockIdx.z the lane),
+    /// bit-identical to four `res_softcap` calls. Default off.
+    fn res_softcap4(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, s0: Buffer, s1: Buffer,
+        s2: Buffer, s3: Buffer, n: u64, mult: f32, cap: f32) fails { Error }
+
+    /// s33 (BLOOD_ARGMAX_GPU): the argmax of four logit rows on the card into `out` (32 bytes:
+    /// unsigned long long[4], lane z's packed (key, ~index) in slot z), first index winning ties
+    /// exactly like the host `argmax`, so the D2H per step is 32 bytes instead of 4 x 202112
+    /// floats. Default off.
+    fn argmax4(l0: Buffer, l1: Buffer, l2: Buffer, l3: Buffer, out: Buffer, n: u64) fails { Error }
 
     /// Several activations against one read of the codes: `dst[r*k + j] = dequant(row r) * x[:, j] * ts`.
     /// `x` is column-major, `dst` is row-major with k to a row, and k is at most 8.
@@ -1059,6 +1086,64 @@ pub layer Live: Gpu needs { Sys } {
             fail Error.KernelLaunchFailed { code: rc }
         }
         fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn res_qkv4(q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer, k0: Buffer, k1: Buffer, k2: Buffer,
+        k3: Buffer, src0: Buffer, src1: Buffer, src2: Buffer, src3: Buffer, koff: u64, qscale: f32,
+        cos0: Buffer, cos1: Buffer, cos2: Buffer, cos3: Buffer, sin0: Buffer, sin1: Buffer,
+        sin2: Buffer, sin3: Buffer, dim: u64, nq: u64, nk: u64, rope: bool, eps: f32) fails { Error } {
+        if dim % 2u64 != 0u64 || nq == 0u64 || nk == 0u64 {
+            fail Error.SizeMismatch { expected: dim, actual: nq }
+        }
+        if q0.bytes < nq * dim * 4u64 || q1.bytes < nq * dim * 4u64 || q2.bytes < nq * dim * 4u64
+            || q3.bytes < nq * dim * 4u64 {
+            fail Error.SizeMismatch { expected: nq * dim * 4u64, actual: q0.bytes }
+        }
+        if k0.bytes < 2u64 * nk * dim * 4u64 || k1.bytes < 2u64 * nk * dim * 4u64
+            || k2.bytes < 2u64 * nk * dim * 4u64 || k3.bytes < 2u64 * nk * dim * 4u64 {
+            fail Error.SizeMismatch { expected: 2u64 * nk * dim * 4u64, actual: k0.bytes }
+        }
+        if src0.bytes < (koff + 2u64 * nk * dim) * 4u64 || src1.bytes < (koff + 2u64 * nk * dim) * 4u64
+            || src2.bytes < (koff + 2u64 * nk * dim) * 4u64 || src3.bytes < (koff + 2u64 * nk * dim) * 4u64 {
+            fail Error.SizeMismatch { expected: (koff + 2u64 * nk * dim) * 4u64, actual: src0.bytes }
+        }
+        if cos0.bytes < dim * 2u64 || cos1.bytes < dim * 2u64 || cos2.bytes < dim * 2u64
+            || cos3.bytes < dim * 2u64 || sin0.bytes < dim * 2u64 || sin1.bytes < dim * 2u64
+            || sin2.bytes < dim * 2u64 || sin3.bytes < dim * 2u64 {
+            fail Error.SizeMismatch { expected: dim * 2u64, actual: cos0.bytes }
+        }
+        let r = if rope { 1i64 } else { 0i64 }
+        let rc = Sys.bi_res_qkv4(q0.handle.to_i64(), q1.handle.to_i64(), q2.handle.to_i64(),
+            q3.handle.to_i64(), k0.handle.to_i64(), k1.handle.to_i64(), k2.handle.to_i64(),
+            k3.handle.to_i64(), src0.handle.to_i64(), src1.handle.to_i64(), src2.handle.to_i64(),
+            src3.handle.to_i64(), koff.to_i64(), qscale.to_bits().to_i64(), cos0.handle.to_i64(),
+            cos1.handle.to_i64(), cos2.handle.to_i64(), cos3.handle.to_i64(), sin0.handle.to_i64(),
+            sin1.handle.to_i64(), sin2.handle.to_i64(), sin3.handle.to_i64(), dim.to_i64(),
+            nq.to_i64(), nk.to_i64(), r, eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn res_norm_add4(x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer, s0: Buffer, s1: Buffer,
+        s2: Buffer, s3: Buffer, w0: Buffer, w1: Buffer, w2: Buffer, w3: Buffer, woff: u64, n: u64,
+        eps: f32) fails { Error } {
+        if n == 0u64 {
+            fail Error.SizeMismatch { expected: 1u64, actual: 0u64 }
+        }
+        if x0.bytes < n * 4u64 || x1.bytes < n * 4u64 || x2.bytes < n * 4u64 || x3.bytes < n * 4u64
+            || s0.bytes < n * 4u64 || s1.bytes < n * 4u64 || s2.bytes < n * 4u64 || s3.bytes < n * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4u64, actual: x0.bytes }
+        }
+        let rc = Sys.bi_res_norm_add4(x0.handle.to_i64(), x1.handle.to_i64(), x2.handle.to_i64(),
+            x3.handle.to_i64(), s0.handle.to_i64(), s1.handle.to_i64(), s2.handle.to_i64(),
+            s3.handle.to_i64(), w0.handle.to_i64(), w1.handle.to_i64(), w2.handle.to_i64(),
+            w3.handle.to_i64(), woff.to_i64(), n.to_i64(), eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
     fn res_norm8(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, d4: Buffer, d5: Buffer, d6: Buffer,
         d7: Buffer, s0: Buffer, s1: Buffer, s2: Buffer, s3: Buffer, s4: Buffer, s5: Buffer,
@@ -1974,6 +2059,36 @@ pub layer Live: Gpu needs { Sys } {
         }
         let rc = Sys.bi_res_softcap(dst.handle.to_i64(), src.handle.to_i64(), n.to_i64(),
             mult.to_bits().to_i64(), cap.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn res_softcap4(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, s0: Buffer, s1: Buffer,
+        s2: Buffer, s3: Buffer, n: u64, mult: f32, cap: f32) fails { Error } {
+        if d0.bytes < n * 4u64 || d1.bytes < n * 4u64 || d2.bytes < n * 4u64 || d3.bytes < n * 4u64
+            || s0.bytes < n * 4u64 || s1.bytes < n * 4u64 || s2.bytes < n * 4u64 || s3.bytes < n * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4u64, actual: d0.bytes }
+        }
+        let rc = Sys.bi_res_softcap4(d0.handle.to_i64(), d1.handle.to_i64(), d2.handle.to_i64(),
+            d3.handle.to_i64(), s0.handle.to_i64(), s1.handle.to_i64(), s2.handle.to_i64(),
+            s3.handle.to_i64(), n.to_i64(), mult.to_bits().to_i64(), cap.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn argmax4(l0: Buffer, l1: Buffer, l2: Buffer, l3: Buffer, out: Buffer, n: u64) fails { Error } {
+        if out.bytes < 32u64 {
+            fail Error.SizeMismatch { expected: 32u64, actual: out.bytes }
+        }
+        if l0.bytes < n * 4u64 || l1.bytes < n * 4u64 || l2.bytes < n * 4u64 || l3.bytes < n * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4u64, actual: l0.bytes }
+        }
+        let rc = Sys.bi_argmax4(l0.handle.to_i64(), l1.handle.to_i64(), l2.handle.to_i64(),
+            l3.handle.to_i64(), out.handle.to_i64(), n.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }
