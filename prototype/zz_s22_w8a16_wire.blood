@@ -1,0 +1,179 @@
+/// P4b gate (DRAFT -- NOT validated on a GPU yet): the eight-lane W4A16 decode weight kernel
+/// `gemm_nvfp4_w8a16` (PR #55, PERFORMANCE.md 9.9) wired into the four-lane decode step behind
+/// `BLOOD_W8A16=on` / `Dev.w8a16`, with the kernel's columns 4..7 idle.
+///
+/// 9.9 proved the kernel itself (gate `zz_s18_w8a16`: parity 48 x 6656 worst 6.87e-5 against the
+/// bound 0.05, 8/8 lanes argmax, cold 1,092-1,256 GB/s on the five layer shapes, 1.58x the
+/// two-w4a16-launch eight-lane path). What was missing is the wiring: `layer_res4`'s five
+/// projections and the step's head still read their weights through one `gemm_nvfp4_w4a16`
+/// launch each (8.83). This gate runs the wired path against the unwired path on the same
+/// four-lane prompt at 262144 and checks the logits, then checks the capture path still works
+/// with the w8a16 launch recorded in the step graph.
+///
+/// Arms:
+///   1. parity at 262144: one four-token prompt a lane, `forward_looped_res4` with `dev.w8a16`
+///      off (shipped w4a16) against on (one w8a16 launch per projection, columns 4..7 idle).
+///      Worst logit |d| <= 0.05 per lane -- the bound the #55 gate measured 6.87e-5 against on the
+///      kernel, carried end-to-end here -- and >= 3 of 4 lanes agree on the argmax (the s8b
+///      wiring-gate convention).
+///   2. capture: the wired step captured (`step_capture`, 8.56) and replayed answers the wired
+///      eager step bit-identically (0.0), like zz_graph_step -- the launcher's split-K ticket
+///      zeroing is a stream memset, capture-legal. A warm wired step runs first so the w8 split-K
+///      workspace is grown before the capture, not inside it.
+///   3. rate: whole-step time, wired against unwired, mean of 5 -- the yardstick zz_s5_262k's
+///      step runs, so the GPU window can read the delta directly. Expected at four lanes with
+///      half the columns idle: the weight-read count is unchanged (one read a step either way),
+///      so any delta is the kernel's staging, not bandwidth; the 1.58x weight-read saving is
+///      collected when all eight columns go live (an 8-lane step / serve8), which this wiring
+///      prepares.
+///
+/// The gate toggles `dev.w8a16` itself, so run it with BLOOD_W8A16 unset (the step would otherwise
+/// force the wired arm on for both runs).
+///
+/// Commands (GPU window; BLOOD_PACK set; CPU-only hosts skip, as every cuda.Live test does):
+///   cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+///   blood test --list                                  # this test's exact name
+///   BLOOD_PACK=<pack> blood test zz_s22_w8a16_wire.blood --release --show-output
+namespace glimmer
+
+test "wired eight-lane W4A16 decode step at 262144: parity vs the shipped w4a16 path, capture, step time" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let cap = 262144u64
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+
+        let (s0, s1) = kv_new_four_lane(cap) catch { failure => { p.close()?; fail failure } }
+        let tab = cuda.Gpu.alloc(32u64) catch { failure => { p.close()?; fail failure } }
+        // One four-token prompt a lane, all four lanes present: the served 4-lane step's shape.
+        let t0: [u32; 4] = [954u32, 13796u32, 323u32, 373u32]
+        let t1: [u32; 4] = [13796u32, 954u32, 373u32, 323u32]
+        let t2: [u32; 4] = [323u32, 373u32, 954u32, 13796u32]
+        let t3: [u32; 4] = [373u32, 323u32, 13796u32, 954u32]
+        let at = cap - 4u64
+        let sink: Vec<f32> = Vec.with_capacity(0u64)
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+
+        // Warm-up on the shipped path: compile the shim, first-touch every buffer, and write this
+        // span's cells so no arm below reads uninitialised memory at its own positions.
+        dev.w8a16 = false
+        let _warm = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+            at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        // Arm A: the shipped path, one gemm_nvfp4_w4a16 launch per projection and for the head.
+        let a = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+            at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        // Arm B: the wired path, dev.w8a16 on -- one gemm_nvfp4_w8a16 launch per projection, the
+        // four lanes in columns 0..3, columns 4..7 idle into the Dev's w8y scratch. The warm run
+        // grows the w8 split-K workspace here, before any capture sees it.
+        dev.w8a16 = true
+        let _warmw = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+            at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let b = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+            at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        // Arm 1: parity, wired against unwired, on the same prompt and span. The bound is the
+        // #55 gate's 0.05 (kernel parity measured 6.87e-5), now carried through all 68 layers.
+        let d0 = blood_inference.max_abs_diff(a.l0.view_of(), b.l0.view_of())
+        let d1 = blood_inference.max_abs_diff(a.l1.view_of(), b.l1.view_of())
+        let d2 = blood_inference.max_abs_diff(a.l2.view_of(), b.l2.view_of())
+        let d3 = blood_inference.max_abs_diff(a.l3.view_of(), b.l3.view_of())
+        std.sys.Stdio.write_out("  wired vs unwired logits at 262144: worst |d| ${d0} ${d1} ${d2} ${d3} (bound 0.05, the #55 gate's 6.87e-5 bound)\n") catch { _ => () }
+        assert d0 <= 0.05f32
+        assert d1 <= 0.05f32
+        assert d2 <= 0.05f32
+        assert d3 <= 0.05f32
+        let ag0 = if argmax(a.l0.view_of()) == argmax(b.l0.view_of()) { 1u64 } else { 0u64 }
+        let ag1 = if argmax(a.l1.view_of()) == argmax(b.l1.view_of()) { 1u64 } else { 0u64 }
+        let ag2 = if argmax(a.l2.view_of()) == argmax(b.l2.view_of()) { 1u64 } else { 0u64 }
+        let ag3 = if argmax(a.l3.view_of()) == argmax(b.l3.view_of()) { 1u64 } else { 0u64 }
+        let agree = ag0 + ag1 + ag2 + ag3
+        std.sys.Stdio.write_out("  argmax agreement: ${agree} of 4 lanes\n") catch { _ => () }
+        assert agree >= 3u64
+
+        // Arm 2: the capture path with the wired launch inside the recorded region (8.56). Same
+        // kernel sequence as arm B, so the answer is bit-identical, as zz_graph_step asserts.
+        let c = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+            at, at, at, at, s0, s1, w, lctx, false, step_capture(tab),
+            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        assert c.graph.handle >= 0i64
+        let graph = c.graph
+        let dc0 = blood_inference.max_abs_diff(b.l0.view_of(), c.l0.view_of())
+        let dc1 = blood_inference.max_abs_diff(b.l1.view_of(), c.l1.view_of())
+        let dc2 = blood_inference.max_abs_diff(b.l2.view_of(), c.l2.view_of())
+        let dc3 = blood_inference.max_abs_diff(b.l3.view_of(), c.l3.view_of())
+        std.sys.Stdio.write_out("  capture vs wired eager: |d| ${dc0} ${dc1} ${dc2} ${dc3} (bit-identical expected)\n") catch { _ => () }
+        assert dc0 == 0.0f32
+        assert dc1 == 0.0f32
+        assert dc2 == 0.0f32
+        assert dc3 == 0.0f32
+
+        let rp = forward_looped_res4_replay(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+            at, at, at, at, tab, graph) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let dr0 = blood_inference.max_abs_diff(b.l0.view_of(), rp.l0.view_of())
+        std.sys.Stdio.write_out("  replay vs wired eager: |d| ${dr0} (bit-identical expected)\n") catch { _ => () }
+        assert dr0 == 0.0f32
+
+        // Arm 3: the yardstick -- whole-step time at 262144, unwired against wired, mean of 5.
+        let rounds = 5u64
+        dev.w8a16 = false
+        let t_a0 = std.sys.Clock.now()
+        for _ in 0..rounds {
+            let _e = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+                at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+                mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        }
+        let ms_off = (std.sys.Clock.now() - t_a0).to_f32() / 1.0e6f32 / rounds.to_f32()
+        dev.w8a16 = true
+        let t_b0 = std.sys.Clock.now()
+        for _ in 0..rounds {
+            let _e = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
+                at, at, at, at, s0, s1, w, lctx, false, step_eager(),
+                mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        }
+        let ms_on = (std.sys.Clock.now() - t_b0).to_f32() / 1.0e6f32 / rounds.to_f32()
+        std.sys.Stdio.write_out("  one token step, four lanes at 262144: unwired ${ms_off} ms, wired ${ms_on} ms (${ms_off / ms_on}x)\n") catch { _ => () }
+        std.sys.Stdio.write_out("W8A16_WIRE_PARITY worst=${d0} ${d1} ${d2} ${d3} agree=${agree} capture=${dc0} replay=${dr0} step_off=${ms_off} step_on=${ms_on}\n") catch { failure => { p.close()?; fail failure } }
+
+        cuda.Gpu.graph_release(graph) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.release(tab) catch { failure => { p.close()?; fail failure } }
+        kv_free(s0)
+        kv_free(s1)
+        res_free(r0)
+        res_free(r1)
+        res_free(r2)
+        res_free(r3)
+        p.close()?
+    }
+}

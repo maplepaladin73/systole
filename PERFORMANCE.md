@@ -5882,3 +5882,33 @@ five layer shapes 1,092 / 1,041 / 1,256 / 1,258 / 1,179 GB/s (ffn gate claim
 sm_120 rc=0 (98 regs, 0 spills, 46,084 B smem), `blood check` and
 `blood build blood_inference.main --release` ok. Not yet wired into the engine
 (needs an 8-lane decode step: attention lane batching, second KV pair, serve8).
+
+### 9.10 P4b (DRAFT, unvalidated): the 8-lane kernel wired into the 4-lane decode step behind `BLOOD_W8A16`
+
+The wiring half of P4, pre-coded and gated but **not yet run on a GPU**. `dev_matvec_into4` — the
+one function `layer_res4`'s five projections and the step head all issue their weight read through —
+now branches on `Dev.w8a16`: off (default, and `BLOOD_W8A16` unset) it launches `gemm_nvfp4_w4a16`
+exactly as shipped (8.83); on (`BLOOD_W8A16=on`, read in `forward_looped_res4` /
+`forward_looped_res4_replay` next to `loop_enabled()`) it launches `gemm_nvfp4_w8a16` once with the
+four decode lanes in columns 0..3 and columns 4..7 idle — the idle columns alias the same read-only
+activations and write into four new `Dev.w8y` scratch planes, so the live lanes' outputs are what
+the w4a16 launch wrote. The launch sits inside the same `StepMode` region, so a capture (8.56)
+records whichever arm is on; the launcher's split-K ticket zeroing is a stream memset,
+capture-legal, and a warm wired step grows the w8 workspace before any capture sees it.
+
+At four lanes with half the columns idle the weight-read count is unchanged — one read a step
+either way — so the expected step delta is kernel staging only; the measured **1.58x weight read**
+(9.9, ffn gate, one w8a16 launch against two w4a16 launches) is collected when all eight columns go
+live, i.e. an 8-lane decode step (serve8 / a second KV pair / attention lane batching), which is the
+follow-up this wiring prepares.
+
+Gate `zz_s22_w8a16_wire` (to run in the GPU window; CPU hosts skip like every `cuda.Live` test):
+arm 1 runs one four-token prompt per lane at 262144 through `forward_looped_res4` with
+`dev.w8a16` off against on and asserts worst logit |d| <= 0.05 per lane (the 9.9 gate's bound,
+which measured 6.87e-5 on the kernel) and >= 3 of 4 argmax lanes; arm 2 captures the wired step
+(`step_capture`) and replays it, asserting bit-identical logits (0.0) against wired eager, as
+`zz_graph_step` does; arm 3 times the whole step both ways (mean of 5) — the `zz_s5_262k` yardstick.
+Command: `BLOOD_PACK=<pack> blood test zz_s22_w8a16_wire.blood --release --show-output`
+(`blood test --list` for the exact name), with `BLOOD_W8A16` unset so the gate can toggle the flag
+itself. CPU so far: `blood check` ok. **GPU validation pending** — this section is a draft until the
+gate passes in a window; the served 4x64 HTTP bench before/after is the comparison to read.

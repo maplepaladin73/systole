@@ -21,6 +21,13 @@ pub struct Dev {
     /// lanes at once so the batched product needs no second allocation.
     pub x: cuda.Buffer
     pub y: cuda.Buffer
+    /// P4b (PERFORMANCE.md 9.9/9.10, DRAFT): when on, the four-lane decode's weight reads go through
+    /// the eight-lane kernel `gemm_nvfp4_w8a16` with columns 4..7 idle instead of `gemm_nvfp4_w4a16`.
+    /// Off by default; `BLOOD_W8A16=on` turns it on (see `w8a16_enabled`) once zz_s22_w8a16_wire passes.
+    pub w8a16: bool
+    /// The idle columns' destinations (lanes 4..7 of the w8a16 launch), each sized for the head's
+    /// 202112 rows: the widest `rows` any projection in the step reads.
+    pub w8y: [cuda.Buffer; 4]
 }
 
 /// A device with nothing in it yet, and scratch big enough for any tensor the model has.
@@ -30,6 +37,11 @@ pub fn dev_new() -> Dev needs { cuda.Gpu } fails { cuda.Error } {
     // Four floats a position, four lanes: the batched product reads and writes float4 slots.
     let x = cuda.Gpu.alloc(widest * 16u64)?
     let y = cuda.Gpu.alloc(VOCAB_ROWS * 16u64)?
+    // The w8a16 idle lanes' outputs: four scratch planes of the head's row count (9.10).
+    let w8y0 = cuda.Gpu.alloc(VOCAB_ROWS * 4u64)?
+    let w8y1 = cuda.Gpu.alloc(VOCAB_ROWS * 4u64)?
+    let w8y2 = cuda.Gpu.alloc(VOCAB_ROWS * 4u64)?
+    let w8y3 = cuda.Gpu.alloc(VOCAB_ROWS * 4u64)?
     Dev {
         ready: false,
         offsets: Vec.with_capacity(0u64),
@@ -39,6 +51,8 @@ pub fn dev_new() -> Dev needs { cuda.Gpu } fails { cuda.Error } {
         k: Vec.with_capacity(0u64),
         x: x,
         y: y,
+        w8a16: false,
+        w8y: [w8y0, w8y1, w8y2, w8y3],
     }
 }
 

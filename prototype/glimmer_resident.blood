@@ -161,6 +161,19 @@ fn dev_matvec_into(
     cuda.Gpu.gemv_nvfp4(dst, dev.codes[i], dev.scales[i], xs, rows, k, ts)?
 }
 
+/// BLOOD_W8A16=on opts the four-lane decode step's weight reads into the eight-lane kernel
+/// `gemm_nvfp4_w8a16` (P4a, PERFORMANCE.md 9.9): `dev_matvec_into4` then issues one w8a16 launch
+/// with the four decode lanes in columns 0..3 and columns 4..7 idle, where today it issues one
+/// `gemm_nvfp4_w4a16` launch. Default (unset, or any value but on/1/true) is OFF until the wiring
+/// gate `zz_s22_w8a16_wire` passes in a GPU window -- same convention as BLOOD_LOOP.
+pub fn w8a16_enabled() -> bool needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var("BLOOD_W8A16") else { return false }
+    let b = text_bytes(text)
+    std.bytes.eq(b.view_of(), text_bytes("on").view_of())
+        || std.bytes.eq(b.view_of(), text_bytes("1").view_of())
+        || std.bytes.eq(b.view_of(), text_bytes("true").view_of())
+}
+
 /// Four products against one weight read, through the tensor-core GEMM `gemm_nvfp4_w4a16`: lanes
 /// 0..3 each get their own activation in and their own vector out, and the kernel reads the
 /// weights once as mma.sync f16 tiles with the E2M1 decode in registers (8.77-8.82, P0: the
@@ -170,6 +183,17 @@ fn dev_matvec_into(
 /// ks = 1 on the wide shapes and 2-3 on the 8704/6656-row ones (8.80: five-shape total
 /// 202.8 us for 272 MB vs k4t's 277.4 us). The shape knobs `gemm_nvfp4_k4t` accepted and
 /// ignored are gone.
+///
+/// P4b wiring (9.9/9.10, DRAFT, gate zz_s22_w8a16_wire): when `dev.w8a16` is on (BLOOD_W8A16=on),
+/// the same product is one `gemm_nvfp4_w8a16` launch instead -- the eight-lane twin whose all eight
+/// N columns are live (9.9: parity 6.87e-5 vs bound 0.05, 8/8 lanes, 1.58x the two-launch
+/// eight-lane path). At four lanes the step puts its lanes in columns 0..3 and leaves 4..7 idle:
+/// the idle columns read the same activations (`x` is read-only, so aliasing x0..x3 into x4..x7
+/// is safe) and write into the `Dev`'s `w8y` scratch, so the live lanes' outputs y0..y3 are exactly
+/// what the w4a16 launch wrote. One weight read still serves the step -- the 1.58x is collected
+/// when all eight columns go live (an 8-lane step: serve8 / a second KV pair, the PR #55 follow-up),
+/// which is what this wiring prepares. The launcher's split-K ticket zeroing is a stream memset,
+/// capture-legal (8.56), so the launch records into the step graph like the w4a16 one it replaces.
 fn dev_matvec_into4(
     dev: Dev,
     offset: u64,
@@ -188,8 +212,14 @@ fn dev_matvec_into4(
     let .Some(i) = dev_index(dev, offset) else {
         fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
     }
-    cuda.Gpu.gemm_nvfp4_w4a16(y0, y1, y2, y3, dev.codes[i], dev.scales[i], x0, x1, x2, x3, rows, k,
-        ts, 0u64)?
+    if dev.w8a16 {
+        cuda.Gpu.gemm_nvfp4_w8a16(y0, y1, y2, y3, dev.w8y[0u64], dev.w8y[1u64], dev.w8y[2u64],
+            dev.w8y[3u64], dev.codes[i], dev.scales[i], x0, x1, x2, x3, x0, x1, x2, x3, rows, k, ts,
+            0u64)?
+    } else {
+        cuda.Gpu.gemm_nvfp4_w4a16(y0, y1, y2, y3, dev.codes[i], dev.scales[i], x0, x1, x2, x3, rows, k,
+            ts, 0u64)?
+    }
 }
 
 /// One projection's LoRA delta added into `y` at `yoff`, in a single launch.
@@ -1267,6 +1297,11 @@ priv fn argmax_from(v: [f32], o: u64) -> u64 {
 /// A lane that is not in flight is passed duplicate state rather than a null: the kernel writes what
 /// it computes, and the caller ignores that lane's result. That keeps this function free of a mask
 /// that would have to be threaded through every launch.
+///
+/// The weight reads go through `dev_matvec_into4`, which picks the kernel: `gemm_nvfp4_w4a16`
+/// shipped, `gemm_nvfp4_w8a16` with idle columns 4..7 when `dev.w8a16` is on (P4b, 9.10, DRAFT —
+/// BLOOD_W8A16=on, gate zz_s22_w8a16_wire). Either way the launch is here, inside the StepMode region,
+/// so a capture records whichever arm is on (8.56).
 pub fn layer_res4(
     mut r0: Res,
     mut r1: Res,
@@ -1686,6 +1721,15 @@ pub fn forward_looped_res4(
         fail LoadError.NoTokens
     }
     let looping = loop_enabled()
+    // P4b (9.10, DRAFT): BLOOD_W8A16=on routes this step's weight reads through the eight-lane
+    // kernel (columns 4..7 idle at four lanes). Unset leaves the shipped w4a16 path. The flag rides
+    // on the local `Dev` copy, so `layer_res4` and the head below take the same branch with no
+    // signature change, and the launch sits inside the same StepMode region the step graph
+    // captures (8.56).
+    let devl = dev
+    if w8a16_enabled() {
+        devl.w8a16 = true
+    }
     let out0 = blood_inference.zeros(VOCAB_ROWS)
     let out1 = blood_inference.zeros(VOCAB_ROWS)
     let out2 = blood_inference.zeros(VOCAB_ROWS)
@@ -1765,7 +1809,7 @@ pub fn forward_looped_res4(
                     cuda.Gpu.download_at(mut anchor3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
                 }
             }
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, kv0, kv0, kv0,
+            layer_res4(mut r0, mut r1, mut r2, mut r3, devl, l, pos0, pos1, pos2, pos3, kv0, kv0, kv0,
                 kv0, w, 0u64, false, sm.tab)?
         }
         if looping {
@@ -1847,7 +1891,7 @@ pub fn forward_looped_res4(
                     }
                 }
             }
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, kv1, kv1, kv1,
+            layer_res4(mut r0, mut r1, mut r2, mut r3, devl, l, pos0, pos1, pos2, pos3, kv1, kv1, kv1,
                 kv1, w, i, true, sm.tab)?
             // lane 0's core stream, for the one comparison that can say which step of the loop diverged
             if record && t + 1u64 == n {
@@ -1866,7 +1910,7 @@ pub fn forward_looped_res4(
         let t_coda = std.sys.Clock.now()
         // the coda: the layers after the core, once, on the stream pass 1 produced
         for l in CORE_END..N_LAYER {
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, kv0, kv0, kv0,
+            layer_res4(mut r0, mut r1, mut r2, mut r3, devl, l, pos0, pos1, pos2, pos3, kv0, kv0, kv0,
                 kv0, w, 0u64, false, sm.tab)?
         }
         if record && !capturing {
@@ -1891,7 +1935,7 @@ pub fn forward_looped_res4(
             cuda.Gpu.res_norm(r2.m, r2.resid, r2.onorm, 0u64, EMBED, RMS_EPS)?
             cuda.Gpu.res_norm(r3.m, r3.resid, r3.onorm, 0u64, EMBED, RMS_EPS)?
             let (ko, ro) = global_shape(G_OUTPUT)
-            dev_matvec_into4(dev, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT), r0.m, r1.m,
+            dev_matvec_into4(devl, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT), r0.m, r1.m,
                 r2.m, r3.m, r0.logit, r1.logit, r2.logit, r3.logit)?
             cuda.Gpu.res_softcap(r0.logit, r0.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
             cuda.Gpu.res_softcap(r1.logit, r1.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
@@ -1935,7 +1979,7 @@ pub fn forward_looped_res4_replay(
     tab: cuda.Buffer,
     graph: cuda.Graph,
 ) -> Logits4
-    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, LoadError } {
     let n = tokens0.len()
     if n == 0u64 {
@@ -1943,6 +1987,13 @@ pub fn forward_looped_res4_replay(
     }
     if tokens1.len() != n || tokens2.len() != n || tokens3.len() != n {
         fail LoadError.NoTokens
+    }
+    // P4b (9.10, DRAFT): the replay's eager head takes the same branch the captured region took --
+    // BLOOD_W8A16=on here too, so a graph captured with the w8a16 launches replays against a head
+    // that reads the weights the same way.
+    let devl = dev
+    if w8a16_enabled() {
+        devl.w8a16 = true
     }
     let out0 = blood_inference.zeros(VOCAB_ROWS)
     let out1 = blood_inference.zeros(VOCAB_ROWS)
@@ -1988,7 +2039,7 @@ pub fn forward_looped_res4_replay(
             cuda.Gpu.res_norm(r2.m, r2.resid, r2.onorm, 0u64, EMBED, RMS_EPS)?
             cuda.Gpu.res_norm(r3.m, r3.resid, r3.onorm, 0u64, EMBED, RMS_EPS)?
             let (ko, ro) = global_shape(G_OUTPUT)
-            dev_matvec_into4(dev, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT), r0.m, r1.m,
+            dev_matvec_into4(devl, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT), r0.m, r1.m,
                 r2.m, r3.m, r0.logit, r1.logit, r2.logit, r3.logit)?
             cuda.Gpu.res_softcap(r0.logit, r0.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
             cuda.Gpu.res_softcap(r1.logit, r1.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
