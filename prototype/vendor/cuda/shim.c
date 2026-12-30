@@ -103,7 +103,12 @@ _Static_assert(sizeof(int) == 4, "cudaError_t/cublasStatus_t are 4-byte enums");
    the wide H32 accept, from BLOOD_PREFILL_CHUNK=<u64>. Accepted: a power of two in
    [64, BI_ROWS_MAX_CAP]; anything else -- unset, malformed, past the ceiling, not a power of two,
    under 64 -- falls back to 2048, so an unset flag keeps every cap exactly as shipped. Parsed
-   once and cached; whitespace is trimmed on both ends like the blood side's str.trim(). */
+   once and cached; whitespace is trimmed on both ends byte-wise over the same six-byte set
+   the blood side's is_env_ws (glimmer_prefill64.blood) trims. The final accept re-asserts the
+   BI_ROWS_MAX_CAP ceiling: the running guard below (p > BI_ROWS_MAX_CAP before each digit
+   folds in) alone still lets 16384/32768/65536 through as powers of two past the cap, which
+   the blood-side parse (prefill_chunk_of) refuses -- both parsers enforce the cap at the end
+   so they accept exactly the same strings. */
 static int64_t bi_rows_max(void) {
     static int64_t cached = -1;
     if (cached < 0) {
@@ -120,7 +125,7 @@ static int64_t bi_rows_max(void) {
                 if (*s < '0' || *s > '9' || p > BI_ROWS_MAX_CAP) { ok = 0; break; }
                 p = p * 10 + (int64_t) (*s - '0');
             }
-            if (ok && p >= 64 && (p & (p - 1)) == 0) v = p;
+            if (ok && p >= 64 && p <= BI_ROWS_MAX_CAP && (p & (p - 1)) == 0) v = p;
         }
         cached = v;
     }
