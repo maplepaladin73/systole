@@ -38,11 +38,17 @@
 /// CPU-only hosts run arms 1-3, as every cuda.Live test is skipped there):
 ///   cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
 ///   BLOOD_SERVE16=1 BLOOD_PACK=<pack> blood test zz_s48_serve16.blood --release --show-output
-///   full-context parity + VRAM (paged KV, as the 262144 serve runs):
+///   full-context parity + VRAM (paged KV, as the 262144 serve runs) -- the engine arm carries the
+///   pack load plus 16 single-lane prefills and ref steps, which at cap 262144 passes the 30 s
+///   default (window s51 hit exactly that), so give it 300 s:
 ///   BLOOD_SERVE16=1 BLOOD_KV_PAGED=1 BLOOD_PACK=<pack> BLOOD_S48_CTX=262144 \
-///     blood test zz_s48_serve16.blood --release --show-output
+///     blood test zz_s48_serve16.blood --release --show-output \
+///       --timeout='glimmer.serve16 engine parity (BLOOD_SERVE16=1, BLOOD_PACK): two l8 halves vs four 4-lane quarters vs single-lane refs, 16 lanes=300'
+///   flag-off env (byte-identity run; the engine arm SKIPs with BLOOD_SERVE16 off -- the flag-off
+///   dispatch is the stock quarters, asserted by the CPU plan arm):
+///   BLOOD_PACK=<pack> blood test zz_s48_serve16.blood --release --show-output
 ///   grep: 'SERVE16_PLAN', 'SERVE16_KV', 'SERVE16_HEALTH', 'SERVE16_ENGINE', 'SERVE16_STEP',
-///         'SERVE16_VRAM'
+///         'SERVE16_VRAM', 'SKIP'
 namespace glimmer
 
 /// The parity arm's default context cap: sized so ONE sixteen-lane fp4 pair fits beside the pack
@@ -226,6 +232,15 @@ priv fn s48_has(hay: str, needle: str) -> bool {
     false
 }
 
+/// A `POST /v1/completions` carrying `body`, with Content-Length computed from it (zz_s34's
+/// `s34_request` pattern): the admission arms must send a body that names a prompt, because a
+/// server with a free lane parses the body and refuses one that names none with 400 -- the 503
+/// refusal at a full server happens before the parse, so only the admission arm needs this.
+priv fn s48_post(body: str) -> Vec<u8> {
+    let head = "POST /v1/completions HTTP/1.1\r\nHost: t\r\nContent-Length: ${std.text.len(body)}\r\n\r\n"
+    text_bytes(std.text.concat(head, body))
+}
+
 test "serve16 dispatch and fallback plan (CPU): two l8 halves only at 16 live with the flag on; flag off = stock quarters" {
     provide { std.sys.Host } {
     // The dispatch truth table, asserted as pure functions with no card.
@@ -248,12 +263,14 @@ test "serve16 dispatch and fallback plan (CPU): two l8 halves only at 16 live wi
     // Nothing live: no step at all.
     assert lanes_live(slots.view_of()) == 0u64
     assert fallback_calls16(slots.view_of()) == 0u64
-    // Five live lanes in quarter 0: one stock w4a16 step, never the l8 path.
+    // Five live lanes at slots 0..4 span quarters 0 AND 1 (slot 4 is quarter 1's first lane), so the
+    // fallback runs one stock w4a16 step per quarter that holds a live lane -- two here, exactly
+    // fallback_calls16's rule -- and never the l8 path.
     for i in 0..5u64 {
         slots[i] = slot_open(prompt, 4u64, 0.0f32, 1u64)
     }
     assert lanes_live(slots.view_of()) == 5u64
-    assert fallback_calls16(slots.view_of()) == 1u64
+    assert fallback_calls16(slots.view_of()) == 2u64
     assert !w16_step_dispatch(true, lanes_live(slots.view_of()))
     assert !half8_live(slots.view_of(), 8u64)
     // All sixteen live: the two-l8-halves dispatch with the flag on, four quarters with it off.
@@ -355,7 +372,10 @@ test "serve16 KV budget, Pace width and health at 16 lanes (CPU)" {
             .Reply { body, .. } => assert s48_has(body, "\"lanes_free\":0"),
             .Admit { .. } => assert false,
         }
-        let post = text_bytes("POST /v1/completions HTTP/1.1\r\nHost: t\r\nContent-Length: 2\r\n\r\n{}")
+        // A real `tokens` prompt: at 16 busy the 503 is returned before the body is parsed, but at
+        // 15 busy the server parses it, and `{}` names no prompt (400) -- the 16th request is
+        // admitted only when the body is a request the engine can run.
+        let post = s48_post("{\"tokens\":[7]}")
         match decide4(post.view_of(), 16u64, 0u64, Option.None, true, "", LANES16, KV_CONTEXT) {
             .Reply { status, body } => {
                 assert status == "503 Service Unavailable"
@@ -374,6 +394,15 @@ test "serve16 KV budget, Pace width and health at 16 lanes (CPU)" {
 
 test "serve16 engine parity (BLOOD_SERVE16=1, BLOOD_PACK): two l8 halves vs four 4-lane quarters vs single-lane refs, 16 lanes" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        // The gate's run mode: the l8-halves arm needs the flag ON (the serve8 gates' rule). With
+        // BLOOD_SERVE16 off there is nothing to compare -- the dispatch is the stock four-lane
+        // quarters, asserted exhaustively by the CPU plan arm (w16_step_dispatch(false, *) ==
+        // false, fallback_calls16), which is also the flag-off byte-identity to main -- so the arm
+        // skips instead of failing, and the flag-off window run is 4/4.
+        if !serve16_on() {
+            std.sys.Stdio.write_out("  SKIP: BLOOD_SERVE16 off -- the two-l8-halves arm runs in the flag-on env; flag-off dispatch is the stock quarters (CPU plan arm)\n")?
+            return
+        }
         assert serve16_on()
         assert w16_step_dispatch(serve16_on(), LANES16)
         let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
@@ -595,6 +624,12 @@ test "serve16 engine parity (BLOOD_SERVE16=1, BLOOD_PACK): two l8 halves vs four
             std.sys.Stdio.write_out("  lane ${i}: |d| A-vs-B ${dab}, A-vs-ref ${dac}, B-vs-ref ${dbc}; argmax A=${ta} B=${tb} ref=${tc}\n") catch { _ => () }
         }
         std.sys.Stdio.write_out("SERVE16_ENGINE cap=${cap} paged=${kv_paged_on()} worst_ab=${worst_ab} agree_ab=${agree_ab} worst_ac=${worst_ac} worst_bc=${worst_bc} tok_agree=${tok_agree} lanes=${LANES16}\n")?
+        // The 0.05 A-vs-B bound is the repo's engine-shape bound, kept as-is: each lane's A-vs-B here
+        // is the SAME math-order comparison zz_s29's engine arm proved at 8 live lanes (one l8
+        // launch vs two stock l4 launches through kv_view4, bound 0.05, expected ~1e-4, and
+        // zz_s18 proved the w8a16 kernel itself against the f16 reference) -- this arm's halves are
+        // two independent l8 launches and its quarters four l4 launches, so widening the batch from
+        // 8 to 16 changes no lane's reduction order. Printed above as worst_ab for the window log.
         assert worst_ab <= 0.05f32
         assert agree_ab == LANES16
         assert worst_ac <= 0.28f32
