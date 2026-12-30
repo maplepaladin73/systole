@@ -1241,11 +1241,14 @@ pub fn serve4(port: i32)
 /// Eight requests in flight through one decode step (serve8). Same binary, same routes, same
 /// queueing -- the width is 8 instead of 4, the KV pair holds 8 lanes, and the step dispatches the
 /// eight-lane W4A16 kernel `gemm_nvfp4_w8a16` (one weight read per step for eight requests) when
-/// BLOOD_SERVE8=on and all eight lanes are live; otherwise the shipped four-lane step runs as two
-/// halves. Off by default: BLOOD_SERVE8 unset leaves the four-lane server answering as before, and
-/// this entry is only reached through BLOOD_SERVE8_PORT. Context cap: BLOOD_SERVE8_CTX (default
+/// BLOOD_SERVE8=on and all eight lanes are live. Otherwise the stock four-lane step runs over just
+/// the live lanes -- one `forward_looped_res4` per half (slots 0..3, 4..7) that holds a live lane, the
+/// second half on its own KV rows through `kv_view4`, so a single live lane pays exactly one shipped
+/// w4a16 step. Off by default: BLOOD_SERVE8 unset leaves the four-lane server answering as before,
+/// and this entry is only reached through BLOOD_SERVE8_PORT. Context cap: BLOOD_SERVE8_CTX (default
 /// 262144; 262144 x 8 lanes does not fit beside another resident workload on a 32.6 GB card --
-/// docs/serve8-design.md).
+/// docs/serve8-design.md). BLOOD_SERVE8_ELEM8=on switches the eight-lane step's elementwise sites to the
+/// single `*_8` launches (bit-identical, fewer launches; default off).
 pub fn serve8(port: i32)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock, net.Sys }
     fails { std.sys.IoError, std.Malformed, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError, net.Error } {
@@ -1525,7 +1528,8 @@ fn serve_lanes(port: i32, lanes: u64)
                 let stepped = if lanes == LANES8 {
                     // serve8's iteration: one chunk at the same duty, then ONE eight-lane step --
                     // `forward_looped_res_l8` through the w8a16 kernel when BLOOD_SERVE8=on and all
-                    // eight lanes are live, else the shipped four-lane step as two halves.
+                    // eight lanes are live, else the stock four-lane step over just the live lanes
+                    // (one call per half that holds a lane, on that half's own KV rows).
                     batch_step_duty8(dev, p, g, mut kv0, mut kv1, w, lctx, duty, pick, pace,
                         mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots,
                         spec_on)?

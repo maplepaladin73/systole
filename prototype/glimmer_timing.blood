@@ -144,6 +144,19 @@ pub fn serve8_ctx() -> u64 needs { std.sys.Env } {
     }
 }
 
+/// BLOOD_SERVE8_ELEM8=on/1/true/yes: inside the eight-lane step (`forward_looped_res_l8`), issue the
+/// eight-lane elementwise kernels (`res_norm8`, `res_qk8`, `res_copy8`, `res_gate8`, `elem_add8`,
+/// `elem_silu8`, `loop_entry_l8`, `loop_mixer_l8`) once per site instead of the four-lane kernels
+/// twice (lanes 0..3, then 4..7). Default OFF -- unset leaves the double-issued form, which is what the
+/// serve8 skeleton shipped. Only read when BLOOD_SERVE8 is on: the flag selects the *shape* of the
+/// eight-lane step, never whether it runs. The eight-lane kernels are bit-identical to the two
+/// four-lane launches per lane (zz_s7m proved them bit-identical to the single calls both sides equal),
+/// so this is a launch-count change, not a numerical one; gate zz_s29_serve8_engine asserts the parity
+/// at engine shapes and prints what it saves a step.
+pub fn serve8_elem8_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_SERVE8_ELEM8"))
+}
+
 /// The width of the chunk `left` prompt positions take: a wide chunk of up to CHUNK_WIDE when more
 /// than 64 remain, 64 when at least 64 do, else the eight-position path. Pure, so the CPU gate can
 /// assert the chunk count a prompt implies; the pick gate only calls it with `left >= PREFILL_K`.
