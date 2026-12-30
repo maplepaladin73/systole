@@ -789,8 +789,17 @@ pub fn kv_page_ensure(
     if lane >= c.lanes.len() {
         fail KvError.BadLane { lane: lane }
     }
-    let l = kv_layer_at(c, lane, layer)?
-    if !l.paged {
+    // vibe/kv-paging-fix: read the layer straight off the lane instead of through `kv_layer_at`:
+    // an ABSENT layer -- a ranged cache's outside-range entry, e.g. the core-only second stream's
+    // layers 0..CORE_START, which `kv_page_ensure_lane` walks on every step of a paged server --
+    // holds no blocks and needs no ensure, so it is a no-op here, not a refusal. Going through
+    // `kv_layer_at` failed NotPresent { layer: 0 } on the first served step with the flag on
+    // ('blood failure: NotPresent { layer: 0 }' in the s48 serve_B_on.log).
+    if layer >= c.lanes[lane].layers.len() {
+        fail KvError.NotPresent { layer: layer }
+    }
+    let l = c.lanes[lane].layers[layer]
+    if !l.present || !l.paged {
         return
     }
     if pos >= l.ctx {
@@ -1228,8 +1237,11 @@ pub fn kv_batch_ok(c: KvCache, lane: u64, layer: u64, pos0: u64, n: u64) -> bool
     if l.windowed && pos0 + n > l.cap {
         return false
     }
-    let first = kv_span_groups(l.groups, if pos0 + 1u64 < l.cap { pos0 + 1u64 } else { l.cap })
-    let last = kv_span_groups(l.groups, if pos0 + n < l.cap { pos0 + n } else { l.cap })
+    // vibe/kv-paging-fix: the span clamps below read the LOGICAL `ctx`, not the physical `cap`
+    // (a paged global layer's `cap` is its block-buffer capacity): unpaged `ctx == cap`, so the
+    // default path is unchanged, and paged now picks exactly the unpaged group counts.
+    let first = kv_span_groups(l.groups, if pos0 + 1u64 < l.ctx { pos0 + 1u64 } else { l.ctx })
+    let last = kv_span_groups(l.groups, if pos0 + n < l.ctx { pos0 + n } else { l.ctx })
     first == last
 }
 
@@ -1243,8 +1255,8 @@ pub fn kv_batch_wrap_ok(c: KvCache, lane: u64, layer: u64, pos0: u64, n: u64) ->
     if !l.windowed || pos0 + n <= l.cap {
         return false
     }
-    let first = kv_span_groups(l.groups, if pos0 + 1u64 < l.cap { pos0 + 1u64 } else { l.cap })
-    let last = kv_span_groups(l.groups, if pos0 + n < l.cap { pos0 + n } else { l.cap })
+    let first = kv_span_groups(l.groups, if pos0 + 1u64 < l.ctx { pos0 + 1u64 } else { l.ctx })
+    let last = kv_span_groups(l.groups, if pos0 + n < l.ctx { pos0 + n } else { l.ctx })
     first == last
 }
 
@@ -1279,7 +1291,7 @@ pub fn kv_attend_dev8(
         // vibe/spec-i16: the batched int16 ring kernel -- one launch over the eight positions
         // (blockIdx.x a position, row j attends `npos0 + j`, the same convention as before), no
         // snapshot on the unwrapped batch. Same arithmetic per position as the scalar calls.
-        let span = if npos0 < l.cap { npos0 } else { l.cap }
+        let span = if npos0 < l.ctx { npos0 } else { l.ctx }
         let groups = kv_span_groups(l.groups, span)
         let sc = c.lanes[lane].scratch
         let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
@@ -1293,7 +1305,7 @@ pub fn kv_attend_dev8(
     }
     // `kv_batch_ok` has already refused a batch whose spans split into different counts, so the
     // first position's count serves all eight.
-    let span = if npos0 < l.cap { npos0 } else { l.cap }
+    let span = if npos0 < l.ctx { npos0 } else { l.ctx }
     let groups = kv_span_groups(l.groups, span)
     // 8.76: depth 2, 4 or 8 selects the cp.async staging-ring twin of the shipped kernel; 0
     // (the default) is the shipped single-stage kernel.
@@ -1348,7 +1360,7 @@ pub fn kv_attend_dev8_wrap(
         // the snapshot `kv_snap_dev8` took before the put (eight rows of 1024 B + 16 B): a window
         // position whose slot a later batch write overwrote resolves to its snapshot row, the same
         // resolution the 8.72 m kernels do (snap_pos0 = the batch's first position).
-        let span = if npos0 < l.cap { npos0 } else { l.cap }
+        let span = if npos0 < l.ctx { npos0 } else { l.ctx }
         let groups = kv_span_groups(l.groups, span)
         let sc = c.lanes[lane].scratch
         cuda.Gpu.kv_attn_batch_i16(l.cells, l.scales,
@@ -1362,7 +1374,7 @@ pub fn kv_attend_dev8_wrap(
     }
     // A wrapped ringed layer's eight positions all have span cap (all past the ring), so one group
     // count serves all eight exactly as the unwrapped batch's does.
-    let span = if npos0 < l.cap { npos0 } else { l.cap }
+    let span = if npos0 < l.ctx { npos0 } else { l.ctx }
     let groups = kv_span_groups(l.groups, span)
     let sc = c.lanes[lane].scratch
     if depth == 2u64 || depth == 4u64 || depth == 8u64 {
@@ -1575,7 +1587,7 @@ pub fn kv_attend_dev64(
         while s < rows {
             let nb = if rows - s < PREFILL_K { rows - s } else { PREFILL_K }
             let nps = pos0 + s + 1u64
-            let span = if nps < l.cap { nps } else { l.cap }
+            let span = if nps < l.ctx { nps } else { l.ctx }
             let groups = kv_span_groups(l.groups, span)
             cuda.Gpu.kv_attn_batch_i16(l.cells, l.scales,
                 sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q,
@@ -1588,7 +1600,7 @@ pub fn kv_attend_dev64(
         return
     }
     let npos = pos0 + 1u64
-    let span0 = if pos0 + rows < l.cap { pos0 + rows } else { l.cap }
+    let span0 = if pos0 + rows < l.ctx { pos0 + rows } else { l.ctx }
     let gfull = kv_span_groups_h32(l.groups, span0)
     let groups = if rows > 64u64 {
         let gc = 2048u64 / rows
@@ -1752,10 +1764,10 @@ pub fn kv_attend_dev4_tab(
         // vibe/spec-i16: the l4_pos kernel's fmt-2 read arm -- one pair of launches for the four
         // lanes (the m4 tensor-core twin has no int16 arm, so at or above the wave the scalar
         // calls stay; windowed rings never reach it).
-        let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
-        let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
-        let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
-        let s3 = if npos3 < l3.cap { npos3 } else { l3.cap }
+        let s0 = if npos0 < l0.ctx { npos0 } else { l0.ctx }
+        let s1 = if npos1 < l1.ctx { npos1 } else { l1.ctx }
+        let s2 = if npos2 < l2.ctx { npos2 } else { l2.ctx }
+        let s3 = if npos3 < l3.ctx { npos3 } else { l3.ctx }
         let g0 = kv_span_groups(l0.groups, s0)
         let g1 = kv_span_groups(l1.groups, s1)
         let g2 = kv_span_groups(l2.groups, s2)
@@ -1781,10 +1793,10 @@ pub fn kv_attend_dev4_tab(
             table, g0, g1, g2, g3, l0.cap, l0.windowed, 2u64)?
         return
     }
-    let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
-    let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
-    let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
-    let s3 = if npos3 < l3.cap { npos3 } else { l3.cap }
+    let s0 = if npos0 < l0.ctx { npos0 } else { l0.ctx }
+    let s1 = if npos1 < l1.ctx { npos1 } else { l1.ctx }
+    let s2 = if npos2 < l2.ctx { npos2 } else { l2.ctx }
+    let s3 = if npos3 < l3.ctx { npos3 } else { l3.ctx }
     let g0 = kv_span_groups(l0.groups, s0)
     let g1 = kv_span_groups(l1.groups, s1)
     let g2 = kv_span_groups(l2.groups, s2)
@@ -1873,10 +1885,10 @@ pub fn kv_attend_dev4_at(
         // vibe/spec-i16: the l4 kernel's fmt-2 read arm -- one pair of launches for the four lanes
         // (the m4 tensor-core twin has no int16 arm, so at or above the wave the scalar calls
         // stay; windowed rings never reach it).
-        let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
-        let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
-        let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
-        let s3 = if npos3 < l3.cap { npos3 } else { l3.cap }
+        let s0 = if npos0 < l0.ctx { npos0 } else { l0.ctx }
+        let s1 = if npos1 < l1.ctx { npos1 } else { l1.ctx }
+        let s2 = if npos2 < l2.ctx { npos2 } else { l2.ctx }
+        let s3 = if npos3 < l3.ctx { npos3 } else { l3.ctx }
         let g0 = kv_span_groups(l0.groups, s0)
         let g1 = kv_span_groups(l1.groups, s1)
         let g2 = kv_span_groups(l2.groups, s2)
@@ -1903,10 +1915,10 @@ pub fn kv_attend_dev4_at(
             g0, g1, g2, g3, l0.cap, l0.windowed, 2u64)?
         return
     }
-    let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
-    let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
-    let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
-    let s3 = if npos3 < l3.cap { npos3 } else { l3.cap }
+    let s0 = if npos0 < l0.ctx { npos0 } else { l0.ctx }
+    let s1 = if npos1 < l1.ctx { npos1 } else { l1.ctx }
+    let s2 = if npos2 < l2.ctx { npos2 } else { l2.ctx }
+    let s3 = if npos3 < l3.ctx { npos3 } else { l3.ctx }
     let g0 = kv_span_groups(l0.groups, s0)
     let g1 = kv_span_groups(l1.groups, s1)
     let g2 = kv_span_groups(l2.groups, s2)
@@ -1959,7 +1971,7 @@ pub fn kv_attend_dev(
     npos: u64,
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
-    let span = if npos < l.cap { npos } else { l.cap }
+    let span = if npos < l.ctx { npos } else { l.ctx }
     let groups = kv_span_groups(l.groups, span)
     if l.i16 {
         // vibe/attn-prec (BLOOD_KV_I16): the int16 read arm is in the scalar partial kernel, so the
@@ -1981,7 +1993,7 @@ pub fn kv_attend(
     npos: u64,
 ) -> Vec<f32> needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
-    let span = if npos < l.cap { npos } else { l.cap }
+    let span = if npos < l.ctx { npos } else { l.ctx }
     let groups = kv_span_groups(l.groups, span)
     cuda.Gpu.upload(c.lanes[lane].scratch.q, q)?
     if l.i16 {
