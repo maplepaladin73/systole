@@ -141,6 +141,8 @@ Package {
             "bi_gemv_nvfp4_probe",
             "bi_gemv_nvfp4_r",
             "bi_gemv_nvfp4_kt",
+            "bi_copy_h2d_bytes_at_async",
+            "bi_embd_dequant",
         ]
         linux: Link {
             c_sources: ["shim.c"]
