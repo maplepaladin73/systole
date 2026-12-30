@@ -284,6 +284,13 @@ pub fn serve8_ctx() -> u64 needs { std.sys.Env } {
         .None => KV_CONTEXT,
     }
 }
+pub fn serve4_ctx() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("BLOOD_SERVE4_CTX") {
+        .Some(text) => env_u64_dec(text) ?? KV_CONTEXT,
+        .None => KV_CONTEXT,
+    }
+}
+
 
 /// BLOOD_SERVE8_ELEM8=on/1/true/yes: inside the eight-lane step (`forward_looped_res_l8`), issue the
 /// eight-lane elementwise kernels (`res_norm8`, `res_qk8`, `res_copy8`, `res_gate8`, `elem_add8`,
