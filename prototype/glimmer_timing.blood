@@ -519,6 +519,128 @@ pub fn spec_always_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_SPEC_ALWAYS"))
 }
 
+/// A decimal f32 out of an environment string -- optional '-', digits, at most one '.' -- or
+/// `.None` when it is anything else (an exponent, a second point, trailing junk). The
+/// `env_u64_dec` shape with a fraction, mirroring `json_f64`'s reading of a JSON number.
+priv fn env_f32_dec(s: str) -> Option<f32> {
+    let n = std.text.len(s)
+    let negative = n > 0u64 && std.text.byte(s, 0u64) == 45u8
+    let i = if negative { 1u64 } else { 0u64 }
+    if i >= n {
+        return .None
+    }
+    let b0 = std.text.byte(s, i)
+    if b0 < 48u8 || b0 > 57u8 {
+        return .None
+    }
+    let whole: f32 = 0.0f32
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        whole = whole * 10.0f32 + (b - 48u8).to_f32()
+        i = i + 1u64
+    }
+    let frac: f32 = 0.0f32
+    if i < n && std.text.byte(s, i) == 46u8 {
+        i = i + 1u64
+        let scale: f32 = 0.1f32
+        while i < n {
+            let b = std.text.byte(s, i)
+            if b < 48u8 || b > 57u8 {
+                break
+            }
+            frac = frac + (b - 48u8).to_f32() * scale
+            scale = scale * 0.1f32
+            i = i + 1u64
+        }
+    }
+    // Anything left over means this was not a plain decimal: `1e-3` is refused, not read as 1.
+    if i < n {
+        return .None
+    }
+    let v = whole + frac
+    if negative {
+        .Some(-v)
+    } else {
+        .Some(v)
+    }
+}
+
+/// The BLOOD_SPEC_PMIN value parsed: unset, empty, not a plain decimal, zero or negative is 0.0 --
+/// the flag OFF. A number is clamped to (0, 1]: a probability threshold above 1 would drop every
+/// continuation and one at or below 0 drops nothing, so both ends collapse onto the useful range.
+/// Pure, so the CPU gate asserts the parsing without an environment.
+pub fn spec_pmin_parse(v: Option<str>) -> f32 {
+    match v {
+        .Some(text) => {
+            let x = env_f32_dec(text) ?? 0.0f32
+            if x <= 0.0f32 {
+                0.0f32
+            } else if x > 1.0f32 {
+                1.0f32
+            } else {
+                x
+            }
+        }
+        .None => 0.0f32,
+    }
+}
+
+/// BLOOD_SPEC_PMIN=<float> (WORKPLAN-R2 item B1, the llama.cpp `--draft-p-min` analog): a
+/// speculative-decoding acceptance threshold. When set (e.g. 0.5-0.9), a drafted token whose
+/// probability under the lane's stored logits row is below the threshold is dropped before the
+/// verify is fed, so the verify proceeds from the last kept token instead of feeding all W draft
+/// tokens (the ALWAYS FEED behavior). Default unset/0 = off, and then the draft passes through
+/// untouched: the fed tokens, the verify and its output are byte-identical to main. Read once an
+/// iteration like the other spec knobs.
+pub fn spec_pmin_env() -> f32 needs { std.sys.Env } {
+    spec_pmin_parse(std.sys.Env.var("BLOOD_SPEC_PMIN"))
+}
+
+/// vibe/r2-spec-pmin (WORKPLAN-R2 B1): how many of `draft` survive the BLOOD_SPEC_PMIN threshold --
+/// the longest prefix whose every continuation token's probability under `row` (the lane's stored
+/// logits row, the only distribution the n-gram drafter has) is at least `pmin`. `draft[0]` is
+/// kept unconditionally: it is the token the stored row's own argmax/seeded draw chose, accepted
+/// by construction, so the verify always keeps its one sound first row and the emitted stream
+/// stays the greedy/seeded one. `pmin <= 0.0` (the default, flag off) keeps the whole draft for
+/// one compare -- the byte-identical default. An empty draft keeps 0; a draft token past the
+/// row's end stops the prefix there (no probability to read). Pure, so the CPU gate asserts the
+/// rule.
+pub fn spec_pmin_keep(draft: [u32], row: [f32], pmin: f32) -> u64 needs { libm.Math } {
+    let k = draft.len()
+    if k == 0u64 || pmin <= 0.0f32 || row.len() == 0u64 {
+        return k
+    }
+    let hi: f32 = row[0]
+    for i in 0..row.len() {
+        if row[i] > hi {
+            hi = row[i]
+        }
+    }
+    let total: f32 = 0.0f32
+    for i in 0..row.len() {
+        total = total + libm.Math.exp(row[i] - hi)
+    }
+    if !(total > 0.0f32) {
+        return k
+    }
+    let keep = 1u64
+    while keep < k {
+        let t = draft[keep].to_u64()
+        if t >= row.len() {
+            return keep
+        }
+        let p = libm.Math.exp(row[t] - hi) / total
+        if p < pmin {
+            return keep
+        }
+        keep = keep + 1u64
+    }
+    keep
+}
+
 /// BLOOD_FSMM_JSON=on/1/true/yes (WORKPLAN 2026-12-30 item 4.3): structured-output FSMM. A request
 /// carrying `tools` or a json `response_format` arms a per-lane JSON FSM (glimmer_fsm.blood) and the
 /// sampler masks tokens that cannot extend the JSON value being generated, so tool-call arguments
