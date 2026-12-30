@@ -126,6 +126,15 @@ static int64_t bi_rows_max(void) {
     }
     return cached;
 }
+
+/* R2-A3: exported query of the parsed BLOOD_PREFILL_CHUNK cap, so the blood-side wrapper layer
+   (vendor/cuda/cuda.blood's rows_max) can take the shim's own value over the FFI instead of
+   replaying the parse -- the wrapper and the shim then agree on every string by construction,
+   unset included (BI_ROWS_MAX_STOCK, 2048, on both sides). A pure read of the cached parse:
+   no driver call. */
+int64_t bi_rows_max_env(void) {
+    return bi_rows_max();
+}
 #define BI_SLOT_BITS 12
 #define BI_SLOT_MASK ((1 << BI_SLOT_BITS) - 1)
 #define BI_GEN_MASK 0xFFFFF
