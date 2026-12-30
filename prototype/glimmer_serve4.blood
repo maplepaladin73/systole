@@ -1290,7 +1290,7 @@ fn serve_lanes(port: i32, lanes: u64)
         // layers, split by the group sizes measured for each layer kind. serve8 (lanes = 8) takes its
         // context cap from BLOOD_SERVE8_CTX, default KV_CONTEXT -- 262144 x 8 lanes is ~10.7 GB of KV
         // and only fits a card with nothing else resident (docs/serve8-design.md's memory math).
-        let cap = if lanes == LANES8 { serve8_ctx() } else { KV_CONTEXT }
+        let cap = if lanes == LANES8 { serve8_ctx() } else { serve4_ctx() }
         // s36: BLOOD_KV_F16=1 allocates the global (non-windowed) layers in the wider
         // 528-byte-a-position format (`fp4_global = false`, via kv_new_lanes_kind) instead of
         // NVFP4 -- roughly twice the global-layer bytes, priced in the startup lines below.
