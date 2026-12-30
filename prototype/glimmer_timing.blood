@@ -457,6 +457,43 @@ pub fn spec_always_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_SPEC_ALWAYS"))
 }
 
+/// BLOOD_SPEC_FP32=on (vibe/spec-fp32-verify): a speculative verify's attention runs through the
+/// fp32 per-position attend -- `kv_put_dev` + `kv_attend_dev` a position at a time, the
+/// `kv_attn_partial` arithmetic the decode step's `kv_attn_l4` batch writes bit-identically per
+/// lane -- instead of the f16-mma batched chunk kernels (`kv_attn_batch_m`/`_wrap`, or
+/// `kv_attn_batch_h32` for a wide verify). Default OFF: with the flag unset the verify takes
+/// exactly the stock batched arm, so the defaults are byte-identical to origin/main 622d017.
+/// The arm choice is the pure `verify_attn_arm`/`verify_h32_ok` below, which zz_s36_combined's
+/// arm 5 asserts over the whole table.
+pub fn spec_fp32_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_SPEC_FP32"))
+}
+
+/// The attention arm an eight-position chunk takes, as a pure function so the CPU gate can assert
+/// the whole table with no card: 0 = the batched `kv_attn_batch_m` (`batch_ok`), 1 = the
+/// wrapped-ring batched arm (`kv_attn_batch_m_wrap`, `wrap_ok`), 2 = the interleaved per-position
+/// fp32 arm. With `fp32` off this is exactly the shipped `if batch_ok ... else if wrap_ok ...
+/// else ...` selection, so the flag-off path is byte-identical; with it on every chunk takes
+/// arm 2, the fp32 scalar attend the decode step's l4 kernel runs per lane.
+pub fn verify_attn_arm(fp32: bool, batch_ok: bool, wrap_ok: bool) -> u64 {
+    if fp32 {
+        2u64
+    } else if batch_ok {
+        0u64
+    } else if wrap_ok {
+        1u64
+    } else {
+        2u64
+    }
+}
+
+/// The wide-chunk (`layer_res64`) arm under BLOOD_SPEC_FP32: with the flag on the per-position
+/// fp32 arm always runs (`h32_ok` false); off, the shipped rule (`windowed || pos0 + rows <= cap`)
+/// passes through unchanged. Pure, so the CPU gate asserts both directions.
+pub fn verify_h32_ok(fp32: bool, h32_ok: bool) -> bool {
+    !fp32 && h32_ok
+}
+
 /// The chunk gate as a pure function, so the CPU gate can assert the whole truth table.
 /// `idle` is "no lane was decoding when the iteration began", `due_ok` is `now - last_chunk >= duty`,
 /// and `is_verify` says the pick is a speculative verify rather than a prompt chunk. With

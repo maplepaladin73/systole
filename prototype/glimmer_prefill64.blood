@@ -361,6 +361,7 @@ pub fn layer_res64(
     a4: bool = false,
     fuse: bool = false,
     rope_async: bool = false,
+    fp32_attn: bool = false,
 ) -> () needs { cuda.Gpu, libm.Math, std.sys.Clock } fails { cuda.Error, KvError, LoadError } {
     let nb = l * 4u64 * EMBED
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
@@ -433,7 +434,10 @@ pub fn layer_res64(
     // `kv_put_dev64` and `kv_attend_dev64` route the fmt-2 batched kernels internally (the H32
     // kernel itself stays int8/fp4-only), so the per-position arm below is only for a non-windowed
     // layer whose batch would reach past its cache.
-    let h32_ok = kvl.windowed || pos0 + rows <= kvl.cap
+    // vibe/spec-fp32-verify (BLOOD_SPEC_FP32): flag on, the per-position fp32 arm below always
+    // runs (the same kv_put_dev + kv_attend_dev pair the eight-position arm uses); flag off, the
+    // shipped rule -- windowed layers and in-cap batches take the H32 batch -- is unchanged.
+    let h32_ok = verify_h32_ok(fp32_attn, kvl.windowed || pos0 + rows <= kvl.cap)
     if h32_ok {
         mark = phase_begin(mut t)?
         if wrapped {
@@ -669,6 +673,7 @@ pub fn forward_prefill64(
     embd_batch: bool = false,
     embd_gpu: bool = false,
     rope_async: bool = false,
+    fp32_attn: bool = false,
 ) -> Vec<f32>
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -743,7 +748,7 @@ pub fn forward_prefill64(
                     rows * EMBED)?
             }
         }
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async)?
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async, fp32_attn)?
     }
     if looping {
     if lctx.card {
@@ -816,7 +821,7 @@ pub fn forward_prefill64(
                 phase_end(mut t, .Elem, mark)?
             }
         }
-        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, mut t, a4w, fuse, rope_async)?
+        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, mut t, a4w, fuse, rope_async, fp32_attn)?
     }
     if record {
         cuda.Gpu.sync()?
@@ -826,7 +831,7 @@ pub fn forward_prefill64(
     let t_coda = std.sys.Clock.now()
     // the coda: the layers after the core, once, on the stream pass 1 produced
     for l in CORE_END..N_LAYER {
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async)?
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async, fp32_attn)?
     }
     if record {
         cuda.Gpu.sync()?

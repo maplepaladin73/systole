@@ -2669,6 +2669,7 @@ pub fn layer_res8(
     step: u64,
     lora: bool,
     depth: u64 = 0u64,
+    fp32_attn: bool = false,
 ) -> () needs { cuda.Gpu, libm.Math } fails { cuda.Error, KvError } {
     let nb = l * 4u64 * EMBED
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
@@ -2774,7 +2775,15 @@ pub fn layer_res8(
     // vibe/spec-i16: an i16 layer takes the same batch arms as int8 -- `kv_put_dev8`,
     // `kv_attend_dev8`/`_wrap` and `kv_snap_dev8` route the fmt-2 batched kernels internally -- so
     // only a batch whose spans split into different group counts falls to the interleaved arm.
-    if kv_batch_ok(kv, lane, l, pos0, PREFILL_K)? {
+    // vibe/spec-fp32-verify (BLOOD_SPEC_FP32): the arm selection as the pure `verify_attn_arm`, so
+    // the CPU gate asserts the whole table. Flag off this is the shipped selection -- batch, else
+    // wrapped batch, else the interleaved arm -- byte-identical to origin/main; flag on, every
+    // chunk takes the interleaved arm, the fp32 scalar attend whose per-lane row the decode
+    // step's l4 kernel writes bit-identically (zz_s36 g3 asserts l4 == scalar).
+    let batch_ok = kv_batch_ok(kv, lane, l, pos0, PREFILL_K)?
+    let wrap_ok = if batch_ok { false } else { kv_batch_wrap_ok(kv, lane, l, pos0, PREFILL_K)? }
+    let arm = verify_attn_arm(fp32_attn, batch_ok, wrap_ok)
+    if arm == 0u64 {
         // The eight writes in one launch (8.70), then one attention launch over their queries.
         kv_put_dev8(kv, lane, l, pos0,
             r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf,
@@ -2782,7 +2791,7 @@ pub fn layer_res8(
         kv_attend_dev8(kv, lane, l, r0.q, r1.q, r2.q, r3.q, r4.q, r5.q, r6.q, r7.q,
             r0.attn, r1.attn, r2.attn, r3.attn, r4.attn, r5.attn, r6.attn, r7.attn,
             pos0 + 1u64, depth)?
-    } else if kv_batch_wrap_ok(kv, lane, l, pos0, PREFILL_K)? {
+    } else if arm == 1u64 {
         // Wrapped windowed ring (8.72): snapshot the eight slots, write the batch in one launch,
         // then one attention launch whose staging reads the snapshot wherever a later write landed.
         kv_snap_dev8(kv, lane, l, pos0)?
@@ -2942,6 +2951,7 @@ pub fn forward_prefill(
     mut phases: Vec<f32>,
     lane: u64 = 0u64,
     head_run: bool = true,
+    fp32_attn: bool = false,
 ) -> Vec<f32>
     needs { std.sys.Fs, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -3055,7 +3065,7 @@ pub fn forward_prefill(
             }
         }
         layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-            dev, l, at, kv0, lane, w, 0u64, false, attn_depth)?
+            dev, l, at, kv0, lane, w, 0u64, false, attn_depth, fp32_attn)?
     }
     if looping {
     if lctx.card {
@@ -3186,7 +3196,7 @@ pub fn forward_prefill(
             }
         }
         layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-            dev, l, at, kv1, lane, w, i, true, attn_depth)?
+            dev, l, at, kv1, lane, w, i, true, attn_depth, fp32_attn)?
     }
     if record {
         cuda.Gpu.sync()?
@@ -3197,7 +3207,7 @@ pub fn forward_prefill(
     // the coda: the layers after the core, once, on the stream pass 1 produced
     for l in CORE_END..N_LAYER {
         layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-            dev, l, at, kv0, lane, w, 0u64, false, attn_depth)?
+            dev, l, at, kv0, lane, w, 0u64, false, attn_depth, fp32_attn)?
     }
     if record {
         cuda.Gpu.sync()?

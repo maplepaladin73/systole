@@ -546,6 +546,9 @@ pub fn batch_step_duty(
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
+    // vibe/spec-fp32-verify: BLOOD_SPEC_FP32, read once an iteration like the s34 flags
+    // (default off). Only the verify arms below consume it; every prompt chunk is untouched.
+    let spec_fp32 = spec_fp32_on()
     for i in 0..4u64 {
         pace.timing[i].on = timing_on
         pace.timing[i].ht_on = ht_on
@@ -793,7 +796,7 @@ pub fn batch_step_duty(
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                     mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, kv0, kv1, w, lctx,
-                    false, true, mut phases, chunk_at, true)?
+                    false, true, mut phases, chunk_at, true, spec_fp32)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
                 tc.other_n = tc.other_n + ts.other_n
@@ -814,7 +817,7 @@ pub fn batch_step_duty(
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     slots[chunk_at].pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, true,
                     mut phases, mut tc, chunk_at, vw > CHUNK64, true, fuse_on, embd_batch,
-                    embd_gpu, rope_async)?
+                    embd_gpu, rope_async, spec_fp32)?
             }
             pace.timing[chunk_at] = tc
             let acc = if smp {
@@ -1099,6 +1102,9 @@ pub fn batch_step_duty8(
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
+    // vibe/spec-fp32-verify: BLOOD_SPEC_FP32, read once an iteration like the s34 flags
+    // (default off). Only the verify arms below consume it; every prompt chunk is untouched.
+    let spec_fp32 = spec_fp32_on()
     for i in 0..LANES8 {
         pace.timing[i].on = timing_on
     }
@@ -1283,7 +1289,7 @@ pub fn batch_step_duty8(
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                     mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, kv0, kv1, w, lctx,
-                    false, true, mut phases, chunk_at, true)?
+                    false, true, mut phases, chunk_at, true, spec_fp32)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
                 tc.other_n = tc.other_n + ts.other_n
@@ -1301,7 +1307,7 @@ pub fn batch_step_duty8(
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     slots[chunk_at].pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, true,
                     mut phases, mut tc, chunk_at, vw > CHUNK64, true, fuse_on, embd_batch,
-                    embd_gpu, rope_async)?
+                    embd_gpu, rope_async, spec_fp32)?
             }
             pace.timing[chunk_at] = tc
             let acc = if smp {

@@ -6,6 +6,10 @@
 ///   BLOOD_SPEC_K / BLOOD_SPEC_W / BLOOD_SPEC_ALWAYS / BLOOD_SPEC_FEED   (s34, spec decode)
 ///   BLOOD_KV_I16=1   windowed rings store int16 cells (1024 + 16 B a position, fmt 2)
 ///   BLOOD_ATTN_F32=1  accurate libdevice expf in every attention softmax
+///   BLOOD_SPEC_FP32=1 (vibe/spec-fp32-verify) a speculative verify's attention runs through the
+///                     fp32 per-position attend (kv_put_dev + kv_attend_dev a position at a time,
+///                     the l4/scalar arithmetic the decode step runs) instead of the f16-mma
+///                     chunk kernels -- default OFF, flag-off byte-identical to origin/main
 ///
 /// What this branch adds over s35: the batched i16 attend. attn-prec routed an i16 layer to
 /// SCALAR per-position calls everywhere (30 vs 45 tok/s served at 2158 ctx). This branch
@@ -44,6 +48,14 @@
 ///             (rows 16) is bit-identical to the interleaved per-position arm on a twin cache,
 ///             and kv_vsnap_lane/kv_snap_restore_lane round-trip the ring to the untouched
 ///             twin's answers (the lossless-verify machinery g1 needs at a wrapping ctx).
+///   arm 5 (CPU): BLOOD_SPEC_FP32 parses like the other knobs, and the pure arm tables
+///             (verify_attn_arm / verify_h32_ok, glimmer_timing.blood) prove the flag-off path
+///             byte-identical: flag off selects exactly the stock arm for every predicate
+///             combination, flag on forces the interleaved fp32 arm.
+///   g5 (GPU): with BLOOD_SPEC_FP32=1 -- at prompt 2100 over the 2048 ring, spec output is
+///             token-identical to non-spec; and at ctx 458 and 2158, the verify rows' argmax
+///             matches the step rows' argmax at the same positions (twin lanes from the same
+///             post-prefill state: one fp32 verify forward vs eight stock steps).
 ///
 /// GPU window commands (never run in a CPU window; the GPU is busy):
 ///   cd prototype && BLOOD_PACK=$HOME/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
@@ -756,5 +768,250 @@ test "s36 g4 (GPU): batched i16 snap+put+attend at pos0 = 2048 exactly and 2048+
         kv_free(c)
         kv_free(c1)
         kv_free(c2)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 5 (CPU): BLOOD_SPEC_FP32 and the pure arm tables
+// ------------------------------------------------------------------------------------------------
+
+test "s36 arm 5 (CPU): BLOOD_SPEC_FP32 reads the environment like the other knobs, and the pure arm tables prove the flag-off path byte-identical to origin/main" {
+    provide { std.sys.Host } {
+        assert spec_fp32_on() == env_on(std.sys.Env.var("BLOOD_SPEC_FP32"))
+    }
+    // Flag off: the eight-position chunk takes exactly the shipped arm for every combination of
+    // the batch predicates -- `if batch_ok { batch_m } else if wrap_ok { batch_m_wrap } else {
+    // interleaved fp32 }` -- and the wide chunk keeps the shipped h32 rule. Flag on: always the
+    // interleaved fp32 arm (the l4/scalar arithmetic the decode step runs).
+    for b in 0..2u64 {
+        for w in 0..2u64 {
+            let bo = b == 1u64
+            let wo = w == 1u64
+            let stock = if bo { 0u64 } else if wo { 1u64 } else { 2u64 }
+            assert verify_attn_arm(false, bo, wo) == stock
+            assert verify_attn_arm(true, bo, wo) == 2u64
+            assert verify_h32_ok(false, bo) == bo
+            assert !verify_h32_ok(true, bo)
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// g5 (GPU): BLOOD_SPEC_FP32=1 -- the verify through the fp32 l4/scalar attend
+// ------------------------------------------------------------------------------------------------
+
+test "s36 g5 (GPU): with BLOOD_SPEC_FP32=1, at prompt 2100 over the 2048 ring spec output is token-identical to non-spec, and at ctx 458 and 2158 the verify rows' argmax matches the step rows' argmax at the same positions" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        // The gate is live only with the flag on (the window sets BLOOD_SPEC_FP32=1); unset, the
+        // arm passes without exercising the fp32 path, so "s36 all arms" is green in both envs.
+        if !spec_fp32_on() {
+            std.sys.Stdio.write_out("  s36 g5: BLOOD_SPEC_FP32 unset -- arm skipped (the window with BLOOD_SPEC_FP32=1 runs the gate)
+") catch { _ => () }
+        } else {
+        assert spec_fp32_on()
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        // The caches take the window's BLOOD_KV_I16, as g1's do, so the gate runs in either env.
+        let i16 = kv_i16_on()
+        std.sys.Stdio.write_out("  s36 g5 env: BLOOD_SPEC_FP32=${spec_fp32_on()} BLOOD_KV_I16=${i16} (ring ${KV_RING})\n") catch { _ => () }
+
+        // ---- Part A: prompt 2100 over the 2048 ring -- eager vs spec, token-identical ----
+        let plen_a = 2100u64
+        let want_a = 24u64
+        let cap_a = plen_a + want_a + CHUNK64
+        let pr_a: [u32; 2100] = [0u32; 2100]
+        for i in 0..plen_a {
+            pr_a[i] = 279u32
+        }
+
+        // The eager arm: spec off, the non-spec reference.
+        let kv0a = kv_new_sized(4u64, cap_a, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let kv1a = kv_new_sized(4u64, cap_a, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let eager: Vec<Slot> = Vec.with_capacity(4u64)
+        eager.push(slot_open(pr_a, want_a, 0.0f32, 1u64))
+        eager.push(slot_empty())
+        eager.push(slot_empty())
+        eager.push(slot_empty())
+        let pace_a = pace_new()
+        let iters_a = 0u64
+        while !all_done(eager.view_of()) && iters_a < 1200u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
+            eager = stepped.slots
+            pace_a = stepped.pace
+            iters_a = iters_a + 1u64
+        }
+
+        // The speculative arm: with BLOOD_SPEC_FP32=1 the verify's attention runs through the
+        // fp32 per-position attend; the W=8 verify width (the stock default) is what the flag routes.
+        let kv0b = kv_new_sized(4u64, cap_a, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let kv1b = kv_new_sized(4u64, cap_a, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let spec: Vec<Slot> = Vec.with_capacity(4u64)
+        spec.push(slot_open(pr_a, want_a, 0.0f32, 1u64))
+        spec.push(slot_empty())
+        spec.push(slot_empty())
+        spec.push(slot_empty())
+        spec[0u64].spec = true
+        let pace_b = pace_new()
+        let iters_b = 0u64
+        while !all_done(spec.view_of()) && iters_b < 1200u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut kv1b, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move spec, true, 8u64) catch { failure => { p.close()?; fail failure } }
+            spec = stepped.slots
+            pace_b = stepped.pace
+            iters_b = iters_b + 1u64
+        }
+        std.sys.Stdio.write_out("  s36 g5 A: prompt ${plen_a} eager ${iters_a} iters, spec ${iters_b} iters, ") catch { _ => () }
+        std.sys.Stdio.write_out(spec_line(0u64, pace_b.spec_runs, pace_b.spec_toks)) catch { _ => () }
+
+        // Lossless at the wrapping context with the fp32 verify: token for token.
+        assert spec[0u64].out.len() == want_a
+        assert spec[0u64].pos == plen_a + want_a
+        assert pace_b.spec_runs > 0u64
+        for j in 0..want_a {
+            assert spec[0u64].out[j] == eager[0u64].out[j]
+        }
+
+        // ---- Part B: ctx 458 and 2158 -- verify rows vs step rows at the same positions ----
+        // Twin lanes from identical post-prefill states: twin V runs ONE verify forward with the
+        // fp32 arm (the schedule's own verify call shape, fp32_attn on), twin S runs eight stock
+        // steps. Verify row j is the row of position pos+j; after step k the lane's logits are the
+        // row of position pos+k-1, so s_am[j] is the step row at pos+j. The gate: argmax equal.
+        let plens: [u64; 2] = [458u64, 2158u64]
+        for pi in 0..2u64 {
+            let plen = plens[pi]
+            let want = 32u64
+            let cap = plen + want + CHUNK64
+            let pr: Vec<u32> = Vec.with_capacity(plen)
+            for i in 0..plen {
+                pr.push(279u32)
+            }
+
+            // twin V: prefill to Decode, then one fp32 verify forward.
+            let kv0v = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+            let kv1v = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+            let slots_v: Vec<Slot> = Vec.with_capacity(4u64)
+            slots_v.push(slot_open(pr.view_of(), want, 0.0f32, 1u64))
+            slots_v.push(slot_empty())
+            slots_v.push(slot_empty())
+            slots_v.push(slot_empty())
+            let pace_v = pace_new()
+            let guard = 0u64
+            while slots_v[0u64].state is .Prefill && guard < 4000u64 {
+                let stepped = batch_step_duty(dev, p, g, mut kv0v, mut kv1v, w, lctx, 1u64,
+                    ChunkPick.MostRemaining, move pace_v, mut r0, mut r1, mut r2, mut r3,
+                    mut r4, mut r5, mut r6, mut r7, move slots_v, false) catch { failure => { p.close()?; fail failure } }
+                slots_v = stepped.slots
+                pace_v = stepped.pace
+                guard = guard + 1u64
+            }
+            assert slots_v[0u64].state is .Decode
+            // Draft exactly as the schedule's verify does, at the lane's post-prefill position.
+            let ctx: Vec<u32> = Vec.with_capacity(slots_v[0u64].prompt.len() + slots_v[0u64].out.len())
+            for j in 0..slots_v[0u64].prompt.len() {
+                ctx.push(slots_v[0u64].prompt[j])
+            }
+            for j in 0..slots_v[0u64].out.len() {
+                ctx.push(slots_v[0u64].out[j])
+            }
+            let draft = spec_draft(ctx.view_of(), slots_v[0u64].logits.view_of(), PREFILL_K)
+            let tokens = spec_tokens(draft.view_of(), PREFILL_K, spec_feed_on())
+            let phases: Vec<f32> = Vec.with_capacity(0u64)
+            let got = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
+                mut r7, dev, p, g, tokens.view_of(), slots_v[0u64].pos, kv0v, kv1v, w, lctx,
+                false, true, mut phases, 0u64, true, spec_fp32_on()) catch { failure => { p.close()?; fail failure } }
+            let acc = spec_accept(draft.view_of(), got.view_of(), VOCAB_ROWS)
+            let v_am: Vec<u64> = Vec.with_capacity(PREFILL_K)
+            for j in 0..PREFILL_K {
+                let row: Vec<f32> = Vec.with_capacity(VOCAB_ROWS)
+                for i in 0..VOCAB_ROWS {
+                    row.push(got[j * VOCAB_ROWS + i])
+                }
+                v_am.push(argmax(row.view_of()))
+            }
+
+            // twin S: the same prefill, then eight stock four-lane steps (spec off).
+            let kv0s = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+            let kv1s = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+            let slots_s: Vec<Slot> = Vec.with_capacity(4u64)
+            slots_s.push(slot_open(pr.view_of(), want, 0.0f32, 1u64))
+            slots_s.push(slot_empty())
+            slots_s.push(slot_empty())
+            slots_s.push(slot_empty())
+            let pace_s = pace_new()
+            let guard = 0u64
+            while slots_s[0u64].state is .Prefill && guard < 4000u64 {
+                let stepped = batch_step_duty(dev, p, g, mut kv0s, mut kv1s, w, lctx, 1u64,
+                    ChunkPick.MostRemaining, move pace_s, mut r0, mut r1, mut r2, mut r3,
+                    mut r4, mut r5, mut r6, mut r7, move slots_s, false) catch { failure => { p.close()?; fail failure } }
+                slots_s = stepped.slots
+                pace_s = stepped.pace
+                guard = guard + 1u64
+            }
+            assert slots_s[0u64].state is .Decode
+            assert slots_s[0u64].pos == slots_v[0u64].pos
+            let s_am: Vec<u64> = Vec.with_capacity(PREFILL_K)
+            let guard2 = 0u64
+            while s_am.len() < PREFILL_K && guard2 < 100u64 {
+                let stepped = batch_step_duty(dev, p, g, mut kv0s, mut kv1s, w, lctx, 1u64,
+                    ChunkPick.MostRemaining, move pace_s, mut r0, mut r1, mut r2, mut r3,
+                    mut r4, mut r5, mut r6, mut r7, move slots_s, false) catch { failure => { p.close()?; fail failure } }
+                slots_s = stepped.slots
+                pace_s = stepped.pace
+                s_am.push(argmax(slots_s[0u64].logits.view_of()))
+                guard2 = guard2 + 1u64
+            }
+            assert s_am.len() == PREFILL_K
+
+            let mism = 0u64
+            for j in 0..PREFILL_K {
+                if v_am[j] != s_am[j] {
+                    mism = mism + 1u64
+                }
+            }
+            std.sys.Stdio.write_out("  s36 g5 B: ctx=${plen} pos=${slots_v[0u64].pos} verify_acc=${acc}/${PREFILL_K} argmax_mismatch=${mism} (v0=${v_am[0u64]} s0=${s_am[0u64]})\n") catch { _ => () }
+            // The load-bearing gate: with the fp32 attend on both sides, the verify row at
+            // position pos+j carries the same argmax as the step row at that position.
+            for j in 0..PREFILL_K {
+                assert v_am[j] == s_am[j]
+            }
+        }
+
+        p.close()?
+        }
     }
 }
