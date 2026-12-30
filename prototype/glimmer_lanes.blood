@@ -146,6 +146,9 @@ pub struct Slot {
     pub spec_k: u64
     /// Next-token logits for the position last written, which is what the next decode token is picked from.
     pub logits: Vec<f32>
+    /// WORKPLAN 4.3 (BLOOD_FSMM_JSON, glimmer_fsm.blood): the per-lane structured-output FSM state.
+    /// Mode NONE (the default, and the only mode with the flag off) never constrains the draw.
+    pub fsm: LaneFsm
 }
 
 /// The (token, position) one lane writes in a step.
@@ -156,6 +159,8 @@ pub struct LaneAction {
     pub decode: bool
     /// True when the lane is replaying its last position because it had nothing to write.
     pub park: bool
+    /// The lane's FSM state after this token (unchanged for prompt writes and parks).
+    pub fsm: LaneFsm
 }
 
 /// The schedule's own state, held by whoever runs the loop -- the server, or a test.
@@ -287,6 +292,7 @@ pub fn slot_empty() -> Slot {
         spec: false,
         spec_k: 0u64,
         logits: Vec.with_capacity(0u64),
+        fsm: fsm_lane_new(FSM_MODE_NONE),
     }
 }
 
@@ -315,6 +321,7 @@ pub fn slot_open(prompt: [u32], want: u64, temperature: f32, seed: u64) -> Slot 
         spec: false,
         spec_k: 0u64,
         logits: Vec.with_capacity(0u64),
+        fsm: fsm_lane_new(FSM_MODE_NONE),
     }
 }
 
@@ -392,16 +399,27 @@ pub fn slot_remaining(s: Slot) -> u64 {
 }
 
 /// The write one lane makes this step: the next prompt position, the next generated token, or the replay.
-priv fn lane_action(s: Slot) -> LaneAction needs { libm.Math } {
+///
+/// WORKPLAN 4.3: `fsm_tok` is the pack's tokenizer, passed by the server. A lane whose slot carries an
+/// FSM mode (set at admission only under BLOOD_FSMM_JSON=1, and only when the pack has a tokenizer) draws
+/// through `fsm_pick`, which masks tokens that cannot extend the JSON value the lane is inside; every other
+/// lane -- and every lane when no tokenizer is in scope -- takes the stock `pick_n` call, byte-identical.
+priv fn lane_action(s: Slot, fsm_tok: Option<Tok>) -> LaneAction needs { libm.Math } {
     if s.state is .Prefill {
-        return LaneAction { tok: s.prompt[s.taken], at: s.pos, decode: false, park: false }
+        return LaneAction { tok: s.prompt[s.taken], at: s.pos, decode: false, park: false, fsm: s.fsm }
     }
     if s.state is .Decode && s.out.len() < s.want {
+        let seed = s.seed + s.out.len()
+        if s.fsm.mode != FSM_MODE_NONE && fsm_tok is .Some(t) {
+            let (tok, fsm) = fsm_pick(t, s.fsm, s.logits.view_of(), s.temperature, s.top_k, s.top_p,
+                s.presence, s.frequency, s.counts.view_of(), seed)
+            return LaneAction { tok: tok.to_u32(), at: s.pos, decode: true, park: false, fsm: fsm }
+        }
         let tok = pick_n(s.logits.view_of(), s.temperature, s.top_k, s.top_p, s.presence, s.frequency,
-            s.counts.view_of(), s.seed + s.out.len())
-        return LaneAction { tok: tok.to_u32(), at: s.pos, decode: true, park: false }
+            s.counts.view_of(), seed)
+        return LaneAction { tok: tok.to_u32(), at: s.pos, decode: true, park: false, fsm: s.fsm }
     }
-    LaneAction { tok: s.park_tok, at: s.park_pos, decode: false, park: true }
+    LaneAction { tok: s.park_tok, at: s.park_pos, decode: false, park: true, fsm: s.fsm }
 }
 
 /// Records what a lane's write did. `logits` is that lane's next-token logits after the write.
@@ -429,6 +447,7 @@ priv fn lane_apply(mut slots: Vec<Slot>, i: u64, a: LaneAction, move logits: Vec
         }
     }
     slots[i].logits = move logits
+    slots[i].fsm = a.fsm
 }
 
 /// One iteration of the schedule as it was, at duty 1: a chunk every step that can carry one, given to the
@@ -455,12 +474,13 @@ pub fn batch_step(
     mut r6: Res,
     mut r7: Res,
     move slots: Vec<Slot>,
+    fsm_tok: Option<Tok> = Option.None,
 ) -> Vec<Slot>
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, 1u64,
         ChunkPick.MostRemaining, pace_new(), mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
-        mut r6, mut r7, move slots)?
+        mut r6, mut r7, move slots, false, 8u64, fsm_tok)?
     move stepped.slots
 }
 
@@ -518,6 +538,7 @@ pub fn batch_step_duty(
     move slots: Vec<Slot>,
     spec: bool = false,
     spec_k: u64 = 8u64,
+    fsm_tok: Option<Tok> = Option.None,
 ) -> StepOut
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -912,10 +933,10 @@ pub fn batch_step_duty(
             }
         }
     } else {
-        let a0 = lane_action(slots[0u64])
-        let a1 = lane_action(slots[1u64])
-        let a2 = lane_action(slots[2u64])
-        let a3 = lane_action(slots[3u64])
+        let a0 = lane_action(slots[0u64], fsm_tok)
+        let a1 = lane_action(slots[1u64], fsm_tok)
+        let a2 = lane_action(slots[2u64], fsm_tok)
+        let a3 = lane_action(slots[3u64], fsm_tok)
         let t0: Vec<u32> = Vec.with_capacity(1u64)
         let t1: Vec<u32> = Vec.with_capacity(1u64)
         let t2: Vec<u32> = Vec.with_capacity(1u64)
@@ -980,6 +1001,7 @@ pub fn run_slots(
     mut r6: Res,
     mut r7: Res,
     move slots: Vec<Slot>,
+    fsm_tok: Option<Tok> = Option.None,
 ) -> Vec<Slot>
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -987,7 +1009,7 @@ pub fn run_slots(
     let slot_cap = 1000000u64
     while !all_done(slots.view_of()) && guard < slot_cap {
         slots = batch_step(dev, p, g, mut kv0, mut kv1, w, lctx, mut r0, mut r1, mut r2, mut r3,
-            mut r4, mut r5, mut r6, mut r7, move slots)?
+            mut r4, mut r5, mut r6, mut r7, move slots, fsm_tok)?
         guard = guard + 1u64
     }
     slots
@@ -1154,6 +1176,7 @@ pub fn batch_step_duty8(
     move slots: Vec<Slot>,
     spec: bool = false,
     spec_k: u64 = 8u64,
+    fsm_tok: Option<Tok> = Option.None,
 ) -> StepOut
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -1446,14 +1469,14 @@ pub fn batch_step_duty8(
             }
         }
     } else {
-        let a0 = lane_action(slots[0u64])
-        let a1 = lane_action(slots[1u64])
-        let a2 = lane_action(slots[2u64])
-        let a3 = lane_action(slots[3u64])
-        let a4 = lane_action(slots[4u64])
-        let a5 = lane_action(slots[5u64])
-        let a6 = lane_action(slots[6u64])
-        let a7 = lane_action(slots[7u64])
+        let a0 = lane_action(slots[0u64], fsm_tok)
+        let a1 = lane_action(slots[1u64], fsm_tok)
+        let a2 = lane_action(slots[2u64], fsm_tok)
+        let a3 = lane_action(slots[3u64], fsm_tok)
+        let a4 = lane_action(slots[4u64], fsm_tok)
+        let a5 = lane_action(slots[5u64], fsm_tok)
+        let a6 = lane_action(slots[6u64], fsm_tok)
+        let a7 = lane_action(slots[7u64], fsm_tok)
         let t0: Vec<u32> = Vec.with_capacity(1u64)
         let t1: Vec<u32> = Vec.with_capacity(1u64)
         let t2: Vec<u32> = Vec.with_capacity(1u64)
@@ -1614,6 +1637,7 @@ pub fn batch_step_duty16(
     move slots: Vec<Slot>,
     spec: bool = false,
     spec_k: u64 = 8u64,
+    fsm_tok: Option<Tok> = Option.None,
 ) -> StepOut
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -1906,22 +1930,22 @@ pub fn batch_step_duty16(
             }
         }
     } else {
-        let a0 = lane_action(slots[0u64])
-        let a1 = lane_action(slots[1u64])
-        let a2 = lane_action(slots[2u64])
-        let a3 = lane_action(slots[3u64])
-        let a4 = lane_action(slots[4u64])
-        let a5 = lane_action(slots[5u64])
-        let a6 = lane_action(slots[6u64])
-        let a7 = lane_action(slots[7u64])
-        let a8 = lane_action(slots[8u64])
-        let a9 = lane_action(slots[9u64])
-        let a10 = lane_action(slots[10u64])
-        let a11 = lane_action(slots[11u64])
-        let a12 = lane_action(slots[12u64])
-        let a13 = lane_action(slots[13u64])
-        let a14 = lane_action(slots[14u64])
-        let a15 = lane_action(slots[15u64])
+        let a0 = lane_action(slots[0u64], fsm_tok)
+        let a1 = lane_action(slots[1u64], fsm_tok)
+        let a2 = lane_action(slots[2u64], fsm_tok)
+        let a3 = lane_action(slots[3u64], fsm_tok)
+        let a4 = lane_action(slots[4u64], fsm_tok)
+        let a5 = lane_action(slots[5u64], fsm_tok)
+        let a6 = lane_action(slots[6u64], fsm_tok)
+        let a7 = lane_action(slots[7u64], fsm_tok)
+        let a8 = lane_action(slots[8u64], fsm_tok)
+        let a9 = lane_action(slots[9u64], fsm_tok)
+        let a10 = lane_action(slots[10u64], fsm_tok)
+        let a11 = lane_action(slots[11u64], fsm_tok)
+        let a12 = lane_action(slots[12u64], fsm_tok)
+        let a13 = lane_action(slots[13u64], fsm_tok)
+        let a14 = lane_action(slots[14u64], fsm_tok)
+        let a15 = lane_action(slots[15u64], fsm_tok)
         let t0: Vec<u32> = Vec.with_capacity(1u64)
         let t1: Vec<u32> = Vec.with_capacity(1u64)
         let t2: Vec<u32> = Vec.with_capacity(1u64)

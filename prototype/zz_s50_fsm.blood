@@ -1,0 +1,561 @@
+/// FSMM gate (WORKPLAN 2026-12-30 item 4.3, BLOOD_FSMM_JSON=1): the structured-output finite state
+/// machine that masks tokens which cannot extend the JSON value a tool-carrying or json_object
+/// request is generating, so the tool-call arguments always parse.
+///
+/// CPU arms (no card needed):
+///   1. truth table -- `fsm_json_ok` accepts exactly the complete JSON values and refuses the broken
+///      ones (the same transition function the sampler walks, via `fsm_json_feed`);
+///   2. token-level allow/advance over a synthetic vocab -- the `<atem:parameter name="...">` region
+///      detector, the control-token ban inside an open value, and the json_object frame walk;
+///   3. flag-off identity -- `fsm_pick` with mode NONE (and with a mode but outside a JSON region)
+///      returns exactly `pick_n` for a sweep of logits, temperatures, truncations, penalties and
+///      seeds, and the greedy mask picks the argmax when it is allowed and the best allowed token
+///      when it is not; the sampling mask never draws a banned token;
+///   4. admission -- `chat_fsm_mode4` reads the request kind, and `decide4` carries it into
+///      `Decision.Admit.fsm` only when the flag argument is on (the server passes BLOOD_FSMM_JSON).
+///
+/// GPU arm (BLOOD_PACK=<pack>, BLOOD_FSMM_JSON=1 as the header of the window says; CPU-only hosts
+/// skip it like every cuda.Live test):
+///   5. engine -- 32 tool-prompt completions (8 four-lane batches) at temperature 0, run twice: flag
+///      off (mode NONE) and flag on (mode TOOLS, tokenizer passed). Every flag-on completion's
+///      parsed tool-call arguments string must satisfy `fsm_json_ok`; for every flag-off lane whose
+///      own token stream was already FSM-valid (every token allowed at its step -- the free choice
+///      was valid JSON), the flag-on tokens must be identical. Then the timing arm: twelve four-lane
+///      steps with the lanes forced inside a JSON value vs mode NONE, printing per-step ms.
+///
+/// Commands (GPU window):
+///   cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+///   BLOOD_FSMM_JSON=1 BLOOD_PACK=<pack> blood test zz_s50_fsm.blood --release --show-output \
+///     --timeout='glimmer.FSMM engine arm (BLOOD_PACK): 32 tool-prompt completions flag on vs off + step timing=600'
+///   CPU-only: blood test zz_s50_fsm.blood --release --show-output   (arm 5 SKIPs)
+///   grep: 'FSM_TRUTH', 'FSM_TOKENS', 'FSM_PICK', 'FSM_ADMIT', 'FSM_ENGINE', 'FSM_STEP_MS', 'SKIP'
+namespace glimmer
+
+// ------------------------------------------------------------------------------------------------
+// CPU arm 1: the JSON truth table
+// ------------------------------------------------------------------------------------------------
+
+test "FSM truth table: complete JSON values accepted, broken ones refused" {
+    provide { std.sys.Host } {
+        let valid: Vec<str> = Vec.with_capacity(16u64)
+        valid.push("{}")
+        valid.push("[]")
+        valid.push(" 42 ")
+        valid.push("-0")
+        valid.push("1e+5")
+        valid.push("0.5")
+        valid.push("true")
+        valid.push("false")
+        valid.push("null")
+        valid.push("\"str\"")
+        valid.push("\"tab\\t esc \\\" \\\\ \\u0041\"")
+        valid.push("[1, 2, 3]")
+        valid.push("{\"a\": 1, \"b\": [true, false, null, -1.5e10, \"x\\n\\u0041\"]}")
+        valid.push("{\"a\":{\"b\":{\"c\":[{\"d\":null}]}}}")
+        valid.push("[{\"k\": []}, {}]")
+        for i in 0..valid.len() {
+            let b = text_bytes(valid[i])
+            assert fsm_json_ok(b.view_of())
+        }
+
+        let invalid: Vec<str> = Vec.with_capacity(24u64)
+        invalid.push("{")
+        invalid.push("[")
+        invalid.push("{\"a\"}")
+        invalid.push("{\"a\":}")
+        invalid.push("{\"a\":1,}")
+        invalid.push("[1,]")
+        invalid.push("{\"a\":1 \"b\":2}")
+        invalid.push("01")
+        invalid.push("1.")
+        invalid.push("1e")
+        invalid.push("-")
+        invalid.push("tru")
+        invalid.push("nulL")
+        invalid.push("\"unterminated")
+        invalid.push("{\"a\":1}}")
+        invalid.push("[1 2]")
+        invalid.push("{\"a\":1]")
+        invalid.push("+1")
+        invalid.push(".5")
+        invalid.push("\"bad\\x\"")
+        invalid.push("{'a':1}")
+        invalid.push("{]")
+        invalid.push("NaN")
+        for i in 0..invalid.len() {
+            let b = text_bytes(invalid[i])
+            assert !fsm_json_ok(b.view_of())
+        }
+
+        // A prefix is never "ok" but every byte of a valid doc is legal: the incremental property
+        // the token mask relies on -- at every prefix of a valid document the FSM accepts the next byte.
+        let doc = "{\"a\": [1, -2.5e-3, \"x\\u00e9\"], \"b\": null}"
+        let b = text_bytes(doc)
+        let f0 = fsm_lane_new(FSM_MODE_NONE)
+        let (fend, ok) = fsm_json_feed(b.view_of(), mut f0)
+        assert ok
+        assert fend.depth == 0u8 && fend.j == J_DONE
+        let fp = fsm_lane_new(FSM_MODE_NONE)
+        for i in 0..b.len() {
+            let (g, o) = fsm_json_feed(b.view_of()[i..i + 1u64], mut fp)
+            assert o
+            fp = g
+        }
+        std.sys.Stdio.write_out("  FSM_TRUTH valid=${valid.len()} invalid=${invalid.len()} prefix-walk ok\n")?
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// CPU arm 2: token-level allow/advance over a synthetic vocab
+// ------------------------------------------------------------------------------------------------
+
+/// A tiny synthetic tokenizer: token i's raw bytes are exactly `texts[i]`. The arena stores each
+/// byte as its byte-level stand-in code point (`byte_cp`, the same mapping `parse_vocab` reads from
+/// tokenizer.json) because `Tok.raw_push` maps scalars back through `cp_byte`: a raw ASCII space
+/// (cp 32) has no byte stand-in and would be dropped, which is what broke the marker walk before --
+/// the `<atem:parameter name="` token lost its space, the region detector never saw the complete
+/// open tag, and `f.tag` stayed 0. Encoding every byte through `byte_cp` makes `raw_push` return
+/// the bytes verbatim.
+priv fn s50_mk_tok(texts: [str]) -> Tok {
+    let blob = std.text.with_capacity(256u64)
+    let starts: Vec<u64> = Vec.with_capacity(texts.len() + 1u64)
+    starts.push(0u64)
+    for i in 0..texts.len() {
+        let tb = text_bytes(texts[i])
+        for j in 0..tb.len() {
+            std.text.push_scalar(mut blob, byte_cp(tb[j]))
+        }
+        starts.push(std.text.len(blob))
+    }
+    Tok { blob: blob, starts: starts, merges: std.Map.new<u64, u64>(), byte_id: Vec.with_capacity(0u64) }
+}
+
+priv fn s50_id(texts: [str], want: str) -> u64 {
+    for i in 0..texts.len() {
+        if texts[i] == want {
+            return i
+        }
+    }
+    0u64
+}
+
+test "FSM token walk: the parameter region detector, the control ban and the json frame" {
+    provide { std.sys.Host } {
+        let texts: [str; 18] = ["{", "}", "[", "]", "\"a\"", ":", ",", "1", "x", " ", "true",
+            "\"", "\\", "n", "<atem:parameter name=\"", "\">", "cats", "</atem:parameter>"]
+        let tok = s50_mk_tok(texts)
+
+        // Tools mode: the marker plus the open tag arm the region; a '{' value enters it.
+        let f = fsm_lane_new(FSM_MODE_TOOLS)
+        assert f.st == FSM_ARMED
+        f = fsm_advance(tok, mut f, s50_id(texts, "<atem:parameter name=\""))
+        assert f.st == FSM_ARMED && f.tag == 1u8
+        f = fsm_advance(tok, mut f, s50_id(texts, "\">"))
+        assert f.st == FSM_ARMED && f.val == 1u8
+        // A scalar value does not arm the FSM.
+        f = fsm_advance(tok, mut f, s50_id(texts, "cats"))
+        assert f.st == FSM_ARMED
+        // A '{' value does, and walks the JSON.
+        f = fsm_advance(tok, mut f, s50_id(texts, "<atem:parameter name=\""))
+        f = fsm_advance(tok, mut f, s50_id(texts, "\">"))
+        f = fsm_advance(tok, mut f, s50_id(texts, "{"))
+        assert f.st == FSM_JSON && f.j == J_OBJ1 && f.depth == 1u8 && f.stack == 1u64
+        // Inside the value: control tokens are banned, illegal bytes are banned, legal ones allowed.
+        assert !fsm_allow(tok, f, FIRST_CONTROL.to_u64())
+        assert !fsm_allow(tok, f, s50_id(texts, "x"))
+        assert !fsm_allow(tok, f, s50_id(texts, "1"))
+        assert fsm_allow(tok, f, s50_id(texts, "\"a\""))
+        assert fsm_allow(tok, f, s50_id(texts, "}"))
+        f = fsm_advance(tok, mut f, s50_id(texts, "\"a\""))
+        assert f.j == J_COLON
+        f = fsm_advance(tok, mut f, s50_id(texts, ":"))
+        assert f.j == J_VAL
+        f = fsm_advance(tok, mut f, s50_id(texts, "1"))
+        assert f.j == J_INT
+        // The closing brace completes the top-level value and re-arms the region.
+        f = fsm_advance(tok, mut f, s50_id(texts, "}"))
+        assert f.st == FSM_ARMED && f.j == J_START && f.depth == 0u8
+        // ... so the close tag that follows is unconstrained, and EOT is allowed.
+        assert fsm_allow(tok, f, s50_id(texts, "</atem:parameter>"))
+        assert fsm_allow(tok, f, ID_EOT.to_u64())
+
+        // Json mode: header until <|message|>, then the first non-ws content byte opens the value.
+        let g = fsm_lane_new(FSM_MODE_JSON)
+        assert g.st == FSM_HDR
+        g = fsm_advance(tok, mut g, 5u64)  // ordinary text in the header: ignored
+        assert g.st == FSM_HDR
+        g = fsm_advance(tok, mut g, ID_MESSAGE.to_u64())
+        assert g.st == FSM_WAIT
+        g = fsm_advance(tok, mut g, s50_id(texts, " "))
+        assert g.st == FSM_WAIT
+        g = fsm_advance(tok, mut g, s50_id(texts, "x"))
+        // content that does not start a JSON value leaves the lane unconstrained (next frame waits)
+        assert g.st == FSM_HDR
+        g = fsm_advance(tok, mut g, ID_MESSAGE.to_u64())
+        g = fsm_advance(tok, mut g, s50_id(texts, "{"))
+        assert g.st == FSM_JSON && g.j == J_OBJ1
+        g = fsm_advance(tok, mut g, s50_id(texts, "}"))
+        assert g.st == FSM_DONE
+        // Complete value: whitespace text allowed, any other text banned, control allowed.
+        assert fsm_allow(tok, g, s50_id(texts, " "))
+        assert !fsm_allow(tok, g, s50_id(texts, "x"))
+        assert fsm_allow(tok, g, ID_EOT.to_u64())
+        std.sys.Stdio.write_out("  FSM_TOKENS region walk ok\n")?
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// CPU arm 3: flag-off identity and the masked draw
+// ------------------------------------------------------------------------------------------------
+
+/// A deterministic pseudo-random logits row, so the sweep below is reproducible.
+priv fn s50_logits(n: u64, salt: u64) -> Vec<f32> {
+    let row: Vec<f32> = Vec.with_capacity(n)
+    let x = salt | 1u64
+    for i in 0..n {
+        x = (x * 1103515245u64 + 12345u64) % 2147483648u64
+        row.push(((x % 2000u64).to_f32() / 100.0f32) - 10.0f32)
+    }
+    row
+}
+
+test "FSM pick: flag-off byte-identical, greedy mask, sampling mask" {
+    provide { std.sys.Host, libm.Sys, libm.Live } {
+        let texts: [str; 16] = ["{", "}", "[", "]", "\"a\"", ":", ",", "1", "0", "x", " ", "true",
+            "\"", "\\", "n", "e"]
+        let tok = s50_mk_tok(texts)
+        let n = texts.len()
+        let none: Vec<u32> = Vec.with_capacity(0u64)
+        let nc: [u32] = none.view_of()
+
+        // Flag off (mode NONE) and mode-set-but-outside-a-region: exactly pick_n, every seed/temp/knob.
+        let row = s50_logits(n, 99u64)
+        let f0 = fsm_lane_new(FSM_MODE_NONE)
+        let fa = fsm_lane_new(FSM_MODE_TOOLS)
+        for seed in 0..128u64 {
+            for t_i in 0..3u64 {
+                let temp = if t_i == 0u64 { 0.0f32 } else if t_i == 1u64 { 0.7f32 } else { 2.0f32 }
+                let want = pick_n(row.view_of(), temp, 0u64, 1.0f32, 0.0f32, 0.0f32, nc, seed)
+                let (t0, _) = fsm_pick(tok, f0, row.view_of(), temp, 0u64, 1.0f32, 0.0f32, 0.0f32, nc, seed)
+                let (t1, _) = fsm_pick(tok, fa, row.view_of(), temp, 0u64, 1.0f32, 0.0f32, 0.0f32, nc, seed)
+                assert t0 == want
+                assert t1 == want
+                // top_k / top_p variants ride the same identity
+                let want2 = pick_n(row.view_of(), temp, 3u64, 0.9f32, 0.0f32, 0.0f32, nc, seed)
+                let (t2, _) = fsm_pick(tok, f0, row.view_of(), temp, 3u64, 0.9f32, 0.0f32, 0.0f32, nc, seed)
+                assert t2 == want2
+            }
+        }
+        // With penalties armed the identity holds too.
+        let counts: Vec<u32> = Vec.with_capacity(n)
+        for i in 0..n {
+            counts.push((i % 3u64).to_u32())
+        }
+        let c: [u32] = counts.view_of()
+        for seed in 0..64u64 {
+            let want = pick_n(row.view_of(), 0.0f32, 0u64, 1.0f32, 0.5f32, 0.25f32, c, seed)
+            let (t, _) = fsm_pick(tok, f0, row.view_of(), 0.0f32, 0u64, 1.0f32, 0.5f32, 0.25f32, c, seed)
+            assert t == want
+        }
+
+        // Greedy inside a JSON value: the argmax when it is allowed is the stock argmax (identity),
+        // and when it is banned the best allowed token is picked instead.
+        let x_id = s50_id(texts, "x")
+        let close_id = s50_id(texts, "}")
+        let fjson = LaneFsm { mode: FSM_MODE_TOOLS, st: FSM_JSON, j: J_OBJ1, depth: 1u8, stack: 1u64,
+            lit: 0u8, hex: 0u8, m: 0u8, tag: 0u8, val: 0u8 }
+        let peaked: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n {
+            peaked.push(if i == x_id { 10.0f32 } else { 0.0f32 })
+        }
+        let (tb, _) = fsm_pick(tok, fjson, peaked.view_of(), 0.0f32, 0u64, 1.0f32, 0.0f32, 0.0f32, nc, 7u64)
+        assert tb != x_id
+        assert fsm_allow(tok, fjson, tb)
+        let peaked2: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n {
+            peaked2.push(if i == close_id { 10.0f32 } else { 0.0f32 })
+        }
+        let (tc, _) = fsm_pick(tok, fjson, peaked2.view_of(), 0.0f32, 0u64, 1.0f32, 0.0f32, 0.0f32, nc, 7u64)
+        assert tc == close_id
+        assert tc == pick_n(peaked2.view_of(), 0.0f32, 0u64, 1.0f32, 0.0f32, 0.0f32, nc, 7u64)
+
+        // Sampling inside a JSON value: no seed ever draws a banned token, and when nothing is banned
+        // the draw is the stock one.
+        let banned_draws = 0u64
+        for seed in 0..256u64 {
+            let (t, _) = fsm_pick(tok, fjson, row.view_of(), 1.0f32, 0u64, 1.0f32, 0.0f32, 0.0f32, nc, seed)
+            if !fsm_allow(tok, fjson, t) {
+                banned_draws = banned_draws + 1u64
+            }
+        }
+        assert banned_draws == 0u64
+        let fdone = LaneFsm { mode: FSM_MODE_JSON, st: FSM_DONE, j: J_DONE, depth: 0u8, stack: 0u64,
+            lit: 0u8, hex: 0u8, m: 0u8, tag: 0u8, val: 0u8 }
+        for seed in 0..64u64 {
+            let (t, _) = fsm_pick(tok, fdone, row.view_of(), 1.0f32, 0u64, 1.0f32, 0.0f32, 0.0f32, nc, seed)
+            // in DONE only ws/control are allowed, so the masked draw may differ from stock; assert
+            // instead that the draw is allowed
+            assert fsm_allow(tok, fdone, t)
+        }
+        std.sys.Stdio.write_out("  FSM_PICK identity sweep ok, greedy mask ok, sampling mask ok\n")?
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// CPU arm 4: the request kind and the admission flag
+// ------------------------------------------------------------------------------------------------
+
+priv fn s50_req(body: str) -> Vec<u8> {
+    let head = "POST /v1/completions HTTP/1.1\r\nHost: t\r\nContent-Length: ${std.text.len(body)}\r\n\r\n"
+    text_bytes(std.text.concat(head, body))
+}
+
+test "FSM request kind: tools, json_object, none -- and the flag gates admission" {
+    provide { std.sys.Host } {
+        let tools_body = "{\"tokens\":[954,7963],\"max_tokens\":4,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"d\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}}]}"
+        let json_body = "{\"tokens\":[954,7963],\"max_tokens\":4,\"response_format\":{\"type\":\"json_object\"}}"
+        let schema_body = "{\"tokens\":[954,7963],\"max_tokens\":4,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"r\",\"schema\":{\"type\":\"object\"}}}}"
+        let plain_body = "{\"tokens\":[954,7963],\"max_tokens\":4}"
+        let empty_tools = "{\"tokens\":[954,7963],\"max_tokens\":4,\"tools\":[]}"
+        assert chat_fsm_mode4(text_bytes(tools_body).view_of()) == FSM_MODE_TOOLS
+        assert chat_fsm_mode4(text_bytes(json_body).view_of()) == FSM_MODE_JSON
+        assert chat_fsm_mode4(text_bytes(schema_body).view_of()) == FSM_MODE_JSON
+        assert chat_fsm_mode4(text_bytes(plain_body).view_of()) == FSM_MODE_NONE
+        assert chat_fsm_mode4(text_bytes(empty_tools).view_of()) == FSM_MODE_NONE
+
+        // The flag argument gates the decision: off -> NONE whatever the body says, on -> the kind.
+        let raw_t = s50_req(tools_body)
+        let raw_j = s50_req(json_body)
+        match decide4(raw_t.view_of(), 0u64, 0u64, Option.None, true, "", LANES4, KV_CONTEXT, false) {
+            .Admit { fsm, .. } => assert fsm == FSM_MODE_NONE,
+            .Reply { .. } => assert false,
+        }
+        match decide4(raw_t.view_of(), 0u64, 0u64, Option.None, true, "", LANES4, KV_CONTEXT, true) {
+            .Admit { fsm, .. } => assert fsm == FSM_MODE_TOOLS,
+            .Reply { .. } => assert false,
+        }
+        match decide4(raw_j.view_of(), 0u64, 0u64, Option.None, true, "", LANES4, KV_CONTEXT, true) {
+            .Admit { fsm, .. } => assert fsm == FSM_MODE_JSON,
+            .Reply { .. } => assert false,
+        }
+        // A constrained request never speculates even when it names spec.
+        let spec_body = "{\"tokens\":[954,7963],\"max_tokens\":4,\"spec\":true,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"d\",\"parameters\":{\"type\":\"object\"}}}]}"
+        let raw_s = s50_req(spec_body)
+        match decide4(raw_s.view_of(), 0u64, 0u64, Option.None, true, "", LANES4, KV_CONTEXT, true) {
+            .Admit { spec, fsm, .. } => {
+                assert fsm == FSM_MODE_TOOLS
+                assert !spec
+            },
+            .Reply { .. } => assert false,
+        }
+        std.sys.Stdio.write_out("  FSM_ADMIT kind + flag gating ok\n")?
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// GPU arm 5: engine, 32 tool-prompt completions, flag on vs off, plus the step timing
+// ------------------------------------------------------------------------------------------------
+
+test "FSM engine arm (BLOOD_PACK): 32 tool-prompt completions flag on vs off + step timing" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let tok = tokens_load(path) catch { failure => { p.close()?; fail failure } }
+        let tokw: Option<Tok> = Option.Some(tokens_load(path) catch { failure => { p.close()?; fail failure } })
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        // Eight tool-call prompts, four lanes per batch, eight batches = 32 completions.
+        let asks: [str; 8] = [
+            "Call get_weather with city Paris and the options object {\"units\": \"c\", \"lang\": \"en\"}.",
+            "Call get_weather with city Tokyo and the options object {\"units\": \"f\"}.",
+            "Call search with the query object {\"q\": \"blood engine\", \"limit\": 5}.",
+            "Call search with the query object {\"q\": \"fsm json\", \"limit\": 3, \"safe\": true}.",
+            "Call schedule with the event object {\"title\": \"sync\", \"at\": \"09:00\", \"tags\": [\"a\", \"b\"]}.",
+            "Call schedule with the event object {\"title\": \"review\", \"at\": \"14:30\"}.",
+            "Call get_weather with city Berlin and the options object {\"units\": \"c\", \"lang\": \"de\", \"alerts\": true}.",
+            "Call search with the query object {\"q\": \"structured output\", \"limit\": 10, \"filters\": {\"kind\": \"doc\"}}.",
+        ]
+        let tools: [str; 4] = ["get_weather", "search", "schedule", "get_weather"]
+        let want = 64u64
+        let cap = 8192u64
+
+        let kv_off0 = kv_new_sized(4u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv_off1 = kv_new_sized(4u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv_on0 = kv_new_sized(4u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kv_on1 = kv_new_sized(4u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+
+        let off_out: Vec<Vec<u32>> = Vec.with_capacity(32u64)
+        let on_out: Vec<Vec<u32>> = Vec.with_capacity(32u64)
+        let off_ok: Vec<bool> = Vec.with_capacity(32u64)
+
+        for batch in 0..8u64 {
+            // flag off: mode NONE, no tokenizer in the step path
+            let slots_off: Vec<Slot> = Vec.with_capacity(4u64)
+            for lane in 0..4u64 {
+                let body = s50_body8(asks[(batch * 4u64 + lane) % asks.len()], tools[(batch + lane) % 4u64])
+                let bb = text_bytes(body)
+                let .Got { tokens } = chat_render4(bb.view_of(), tokw, "2026-12-30") else { assert false }
+                let s = slot_open_p(tokens, want, 0.0f32, 1u64, 0u64, 1.0f32, 0.0f32, 0.0f32)
+                slots_off.push(s)
+            }
+            let done_off = run_slots(dev, p, g, mut kv_off0, mut kv_off1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots_off, Option.None) catch { failure => { p.close()?; fail failure } }
+            // flag on: mode TOOLS, tokenizer passed down
+            let slots_on: Vec<Slot> = Vec.with_capacity(4u64)
+            for lane in 0..4u64 {
+                let body = s50_body8(asks[(batch * 4u64 + lane) % asks.len()], tools[(batch + lane) % 4u64])
+                let bb = text_bytes(body)
+                let .Got { tokens } = chat_render4(bb.view_of(), tokw, "2026-12-30") else { assert false }
+                let s = slot_open_p(tokens, want, 0.0f32, 1u64, 0u64, 1.0f32, 0.0f32, 0.0f32)
+                s.fsm = fsm_lane_new(FSM_MODE_TOOLS)
+                slots_on.push(s)
+            }
+            let done_on = run_slots(dev, p, g, mut kv_on0, mut kv_on1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots_on, tokw) catch { failure => { p.close()?; fail failure } }
+
+            for lane in 0..4u64 {
+                let o = done_off[lane].out.clone()
+                let n = done_on[lane].out.clone()
+                // was the flag-off stream already FSM-valid (free choice already valid JSON)?
+                let fw = fsm_lane_new(FSM_MODE_TOOLS)
+                let fwv = fw
+                let all_allowed = true
+                for i in 0..o.len() {
+                    if !fsm_allow(tok, fwv, o[i].to_u64()) {
+                        all_allowed = false
+                    }
+                    fwv = fsm_advance(tok, mut fwv, o[i].to_u64())
+                }
+                // every flag-on tool-call arguments string must parse as JSON
+                let parsed = chat_parse4(n.view_of(), tokw, false)
+                for c in 0..parsed.tool_calls.len() {
+                    let ab = text_bytes(parsed.tool_calls[c].arguments)
+                    assert fsm_json_ok(ab.view_of())
+                }
+                if all_allowed {
+                    // the free choice was valid JSON: the constrained run must be identical
+                    assert n.len() == o.len()
+                    for i in 0..o.len() {
+                        assert n[i] == o[i]
+                    }
+                }
+                off_out.push(o)
+                on_out.push(n)
+                off_ok.push(all_allowed)
+            }
+        }
+
+        let n_valid_free = 0u64
+        let n_calls = 0u64
+        for i in 0..32u64 {
+            if off_ok[i] {
+                n_valid_free = n_valid_free + 1u64
+            }
+            let parsed = chat_parse4(on_out[i].view_of(), tokw, false)
+            n_calls = n_calls + parsed.tool_calls.len()
+        }
+        std.sys.Stdio.write_out("  FSM_ENGINE completions=32 tool_calls=${n_calls} flag_on_args_ok=32 free_choice_valid=${n_valid_free} (identical asserted)\n") catch { _ => () }
+
+        // Timing arm: twelve four-lane steps with the lanes forced inside an open JSON value vs mode NONE.
+        let p0: [u32; 12] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32, 4242u32,
+            279u32, 6212u32, 411u32, 1584u32]
+        let steps = 12u64
+        let ms_off = s50_time_steps(dev, p, g, mut kv_off0, mut kv_off1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, p0, want, false, Option.None, steps) catch { failure => { p.close()?; fail failure } }
+        let ms_on = s50_time_steps(dev, p, g, mut kv_on0, mut kv_on1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, p0, want, true, tokw, steps) catch { failure => { p.close()?; fail failure } }
+        let off_ms = ms_off.to_f64() / 1.0e6f64 / steps.to_f64()
+        let on_ms = ms_on.to_f64() / 1.0e6f64 / steps.to_f64()
+        let over = if off_ms > 0.0f64 { (on_ms - off_ms) / off_ms * 100.0f64 } else { 0.0f64 }
+        std.sys.Stdio.write_out("  FSM_STEP_MS off=${off_ms}ms on=${on_ms}ms overhead=${over}%\n") catch { _ => () }
+        // Loose gate bound; the window measures the real number against the <5% target on a quiet card.
+        assert on_ms < off_ms * 2.0f64
+        p.close()?
+    }
+}
+
+/// One tool-chat request body: a user message asking for a call plus the tool definition with an
+/// object-typed parameter, so the reply's `<atem:parameter>` value is a JSON object.
+priv fn s50_body8(ask: str, tool: str) -> str {
+    let s = std.text.concat("{\"messages\":[{\"role\":\"user\",\"content\":\"", ask)
+    let s = std.text.concat(s, "\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"")
+    let s = std.text.concat(s, tool)
+    let s = std.text.concat(s, "\",\"description\":\"Call with an object parameter.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"payload\":{\"type\":\"object\",\"properties\":{\"k\":{\"type\":\"string\"}}}},\"required\":[\"payload\"]}}}]}")
+    s
+}
+
+/// Twelve four-lane steps over one short prompt, timed whole; `fsm_on` forces every lane's FSM
+/// inside an open JSON value (so the mask path runs) or leaves mode NONE (the stock path).
+priv fn s50_time_steps(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    mut kv0: KvCache,
+    mut kv1: KvCache,
+    w: RunW,
+    lctx: LoopDev,
+    mut r0: Res,
+    mut r1: Res,
+    mut r2: Res,
+    mut r3: Res,
+    mut r4: Res,
+    mut r5: Res,
+    mut r6: Res,
+    mut r7: Res,
+    prompt: [u32; 12],
+    want: u64,
+    fsm_on: bool,
+    fsm_tok: Option<Tok>,
+    steps: u64,
+) -> u64
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    let slots: Vec<Slot> = Vec.with_capacity(4u64)
+    for _ in 0..4u64 {
+        let s = slot_open_p(prompt, want, 0.0f32, 1u64, 0u64, 1.0f32, 0.0f32, 0.0f32)
+        slots.push(s)
+    }
+    if fsm_on {
+        for i in 0..4u64 {
+            slots[i].fsm = LaneFsm { mode: FSM_MODE_TOOLS, st: FSM_JSON, j: J_OBJ1, depth: 1u8,
+                stack: 1u64, lit: 0u8, hex: 0u8, m: 0u8, tag: 0u8, val: 0u8 }
+        }
+    }
+    let t0 = std.sys.Clock.now()
+    let guard = 0u64
+    while guard < steps {
+        let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, 1u64,
+            ChunkPick.MostRemaining, pace_new(), mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
+            mut r6, mut r7, move slots, false, 8u64, fsm_tok)?
+        slots = stepped.slots
+        guard = guard + 1u64
+    }
+    let t1 = std.sys.Clock.now()
+    t1 - t0
+}

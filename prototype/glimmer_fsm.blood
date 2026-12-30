@@ -1,0 +1,831 @@
+/// Structured-output FSMM (WORKPLAN 2026-12-30 item 4.3): mask invalid tokens at sample time so the
+/// tool-call arguments a tool-carrying request produces are always syntactically valid JSON, the
+/// sglang compressed-FSM idea for this engine. Everything here is behind BLOOD_FSMM_JSON=1, which
+/// the server reads once at admission: with the flag off no slot ever carries a mode, and the sampling
+/// path below is the stock `pick_n` call, byte-identical to before this file existed.
+///
+/// Design (contained, per the workplan): a tiny host-side JSON FSM state per lane, advanced by the
+/// bytes of each generated token. A token is allowed iff walking its raw bytes through the FSM never
+/// takes an illegal transition, so the emitted argument string is a valid JSON prefix at every step
+/// and a complete JSON value at the close. The whole ~202k vocab is NOT scanned per step: the greedy
+/// path checks the stock argmax first (one token walk) and only on a ban walks the vocab with a
+/// per-state 256-entry first-byte prefilter; the sampling path masks only the top-64 candidates the
+/// sampler can draw from anyway (`TOP_MAX`), which is exact with respect to the sampler support
+/// because `pick_n` never draws outside its 64 kept weights. The one approximation, documented: a
+/// banned token inside the top-64 is removed, and the 65th-ranked token is not promoted in its place
+/// (a full mask would); when nothing the sampler can draw is banned the draw is bit-identical to the
+/// unmasked one, which is the flag-off identity the gate asserts.
+///
+/// Two request kinds arm the FSM (`chat_fsm_mode4` in glimmer_chat.blood): a request carrying `tools`
+/// constrains the value region of each `<atem:parameter name="...">` that starts with `{` or `[`
+/// (lists and objects are JSON in this template; bare scalar values are left alone), and a request
+/// carrying `response_format` json_object/json_schema constrains the first assistant frame whose
+/// content starts with a JSON value. Control tokens are banned while a JSON value is open (an
+/// `<|eot|>` mid-arguments is exactly the broken tool call this exists to kill) and allowed once
+/// the value is complete.
+namespace glimmer
+
+// ------------------------------------------------------------------------------------------------
+// Request kinds (LaneFsm.mode) and region states (LaneFsm.st)
+// ------------------------------------------------------------------------------------------------
+
+/// No FSMM: the request carried neither tools nor a json response_format (or the flag is off).
+pub const FSM_MODE_NONE: u8 = 0u8
+/// The request carried a non-empty `tools` array: constrain `<atem:parameter>` JSON values.
+pub const FSM_MODE_TOOLS: u8 = 1u8
+/// The request carried `response_format` json_object/json_schema: the content is one JSON value.
+pub const FSM_MODE_JSON: u8 = 2u8
+
+/// Not constraining right now (between regions).
+pub const FSM_FREE: u8 = 0u8
+/// Tools mode: scanning the output for the next `<atem:parameter name="` open tag.
+pub const FSM_ARMED: u8 = 1u8
+/// Json mode: a `<|message|>` frame was seen, waiting for the first non-whitespace content byte.
+pub const FSM_WAIT: u8 = 2u8
+/// Inside a JSON value: only tokens that extend it legally are allowed.
+pub const FSM_JSON: u8 = 3u8
+/// Json mode only: the top-level value is complete; only whitespace and control tokens may follow.
+pub const FSM_DONE: u8 = 4u8
+/// Json mode: still in the header of a frame (before `<|message|>`), waiting for one.
+pub const FSM_HDR: u8 = 5u8
+
+// ------------------------------------------------------------------------------------------------
+// The JSON FSM states (LaneFsm.j)
+// ------------------------------------------------------------------------------------------------
+
+pub const J_START: u8 = 0u8   // before the top-level value: ws or a value start
+pub const J_VAL: u8 = 1u8     // expecting a value (after ':', ',', '[')
+pub const J_OBJ1: u8 = 2u8    // just after '{': ws, '"' (key) or '}'
+pub const J_OBJ2: u8 = 3u8    // after ',' inside an object: ws or '"'
+pub const J_KEY: u8 = 4u8     // inside an object key string
+pub const J_KESC: u8 = 5u8    // key string escape
+pub const J_KU: u8 = 6u8      // key string \u hex digits (hex = digits left)
+pub const J_COLON: u8 = 7u8   // after a key: ws or ':'
+pub const J_AFT: u8 = 8u8      // after a value inside a container: ws, ',' or the matching close
+pub const J_ARR1: u8 = 9u8    // just after '[': ws, a value or ']'
+pub const J_STR: u8 = 10u8     // inside a value string
+pub const J_SESC: u8 = 11u8   // value string escape
+pub const J_SU: u8 = 12u8     // value string \u hex digits
+pub const J_NEG: u8 = 13u8    // after '-'
+pub const J_INT0: u8 = 14u8    // after a leading '0'
+pub const J_INT: u8 = 15u8     // integer digits
+pub const J_FRAC: u8 = 16u8    // after '.'
+pub const J_FRACD: u8 = 17u8  // fraction digits
+pub const J_EXP: u8 = 18u8     // after 'e'/'E'
+pub const J_EXPS: u8 = 19u8    // after the exponent sign
+pub const J_EXPD: u8 = 20u8    // exponent digits
+pub const J_LIT: u8 = 21u8     // matching true/false/null (lit = (kind << 4) | chars matched)
+pub const J_DONE: u8 = 22u8    // the top-level value is complete: ws only
+
+/// The per-lane FSM state. Small and `Copy`, so it rides in the slot and the lane action like a
+/// scalar: the container stack is a bit per depth (1 = object, 0 = array), so 64 depths fit a u64.
+@derive(Copy)
+pub struct LaneFsm {
+    pub mode: u8,
+    pub st: u8,
+    pub j: u8,
+    pub depth: u8,
+    pub stack: u64,
+    pub lit: u8,
+    pub hex: u8,
+    /// Marker match progress while ARMED (bytes of the parameter open tag matched so far).
+    pub m: u8,
+    /// Inside the open tag (after the marker, in the key): waiting for the '>' that closes it.
+    pub tag: u8,
+    /// The next byte is a parameter value start.
+    pub val: u8,
+}
+
+/// A fresh lane state for a request kind. Mode NONE never leaves FREE, which is the flag-off path.
+pub fn fsm_lane_new(mode: u8) -> LaneFsm {
+    let st = if mode == FSM_MODE_TOOLS {
+        FSM_ARMED
+    } else if mode == FSM_MODE_JSON {
+        FSM_HDR
+    } else {
+        FSM_FREE
+    }
+    LaneFsm { mode: mode, st: st, j: J_START, depth: 0u8, stack: 0u64, lit: 0u8, hex: 0u8,
+        m: 0u8, tag: 0u8, val: 0u8 }
+}
+
+/// Whether this lane sampling is constrained right now (its logits row must come down to mask).
+pub fn fsm_active(f: LaneFsm) -> bool {
+    f.mode != FSM_MODE_NONE && (f.st == FSM_JSON || f.st == FSM_DONE)
+}
+
+priv fn fsm_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn fsm_is_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+priv fn fsm_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// States where a whitespace byte is a legal no-op (the "between tokens" states, plus the ones a
+/// number may end in). String states are not here: inside a string, whitespace is an ordinary
+/// character and is handled by the string branch itself.
+priv fn fsm_ws_ok(j: u8) -> bool {
+    j == J_START || j == J_VAL || j == J_OBJ1 || j == J_OBJ2 || j == J_COLON || j == J_ARR1
+        || j == J_AFT || j == J_DONE
+}
+
+/// The number-end states are deliberately not in `fsm_ws_ok`: a whitespace byte there ENDS the
+/// number (the value is over), which is what makes `[1 2]` invalid -- after the space the FSM sits in
+/// J_AFT/J_DONE and a digit no longer extends anything.
+priv fn fsm_num_end(j: u8) -> bool {
+    j == J_INT0 || j == J_INT || j == J_FRACD || j == J_EXPD
+}
+
+/// The state after a value ends: complete at depth 0, otherwise expect ',' or the container close.
+priv fn fsm_after_value(mut f: LaneFsm) -> LaneFsm {
+    if f.depth == 0u8 {
+        f.j = J_DONE
+    } else {
+        f.j = J_AFT
+    }
+    f
+}
+
+/// Pop one container and land in the after-value state.
+priv fn fsm_pop_after(mut f: LaneFsm) -> LaneFsm {
+    if f.depth > 0u8 {
+        f.depth = f.depth - 1u8
+        f.stack = f.stack >> 1u64
+    }
+    fsm_after_value(mut f)
+}
+
+/// A value start, shared by J_START/J_VAL/J_ARR1 (which differ only in the empty-close byte).
+priv fn fsm_value_start(mut f: LaneFsm, b: u8) -> (LaneFsm, bool) {
+    if b == 123u8 {
+        if f.depth >= 64u8 { return (f, false) }
+        f.depth = f.depth + 1u8
+        f.stack = (f.stack << 1u64) | 1u64
+        f.j = J_OBJ1
+        return (f, true)
+    }
+    if b == 91u8 {
+        if f.depth >= 64u8 { return (f, false) }
+        f.depth = f.depth + 1u8
+        f.stack = f.stack << 1u64
+        f.j = J_ARR1
+        return (f, true)
+    }
+    if b == 34u8 { f.j = J_STR; return (f, true) }
+    if b == 45u8 { f.j = J_NEG; return (f, true) }
+    if b == 48u8 { f.j = J_INT0; return (f, true) }
+    if fsm_is_digit(b) { f.j = J_INT; return (f, true) }
+    if b == 116u8 { f.j = J_LIT; f.lit = 0x11u8; return (f, true) }  // t of true
+    if b == 102u8 { f.j = J_LIT; f.lit = 0x21u8; return (f, true) }  // f of false
+    if b == 110u8 { f.j = J_LIT; f.lit = 0x31u8; return (f, true) }  // n of null
+    (f, false)
+}
+
+/// The escape alphabet after a backslash inside a string (including 'u' for \u).
+priv fn fsm_esc_ok(b: u8) -> bool {
+    b == 34u8 || b == 92u8 || b == 47u8 || b == 98u8 || b == 102u8 || b == 110u8 || b == 114u8
+        || b == 116u8 || b == 117u8
+}
+
+/// The n-th expected character of literal `kind` (1 true, 2 false, 3 null), or 0 past its end.
+priv fn fsm_lit_char(kind: u8, n: u8) -> u8 {
+    if kind == 1u8 {
+        let s = "true"
+        if n < 4u8 { std.text.byte(s, n.to_u64()) } else { 0u8 }
+    } else if kind == 2u8 {
+        let s = "false"
+        if n < 5u8 { std.text.byte(s, n.to_u64()) } else { 0u8 }
+    } else {
+        let s = "null"
+        if n < 4u8 { std.text.byte(s, n.to_u64()) } else { 0u8 }
+    }
+}
+
+priv fn fsm_lit_len(kind: u8) -> u8 {
+    if kind == 2u8 { 5u8 } else { 4u8 }
+}
+
+/// The after-value byte (',', '}' or ']') shared by J_AFT and the number-end states: a number has
+/// no closing delimiter of its own, so the byte that ends it is also the byte that must close or
+/// continue the container -- `{"a":1}` pops on that single '}'.
+priv fn fsm_aft_byte(mut f: LaneFsm, b: u8) -> (LaneFsm, bool) {
+    if b == 44u8 {
+        if f.depth == 0u8 {
+            return (f, false)
+        }
+        if (f.stack & 1u64) == 1u64 {
+            f.j = J_OBJ2
+        } else {
+            f.j = J_VAL
+        }
+        return (f, true)
+    }
+    if b == 125u8 {
+        if f.depth > 0u8 && (f.stack & 1u64) == 1u64 {
+            return (fsm_pop_after(mut f), true)
+        }
+        return (f, false)
+    }
+    if b == 93u8 {
+        if f.depth > 0u8 && (f.stack & 1u64) == 0u64 {
+            return (fsm_pop_after(mut f), true)
+        }
+        return (f, false)
+    }
+    (f, false)
+}
+
+/// One byte of the JSON FSM. Pure: on an illegal byte the state is returned unchanged with
+/// `false`, so a caller can test a candidate token by walking its bytes and checking every step.
+priv fn fsm_jstep(mut f: LaneFsm, b: u8) -> (LaneFsm, bool) {
+    let j = f.j
+    if fsm_is_ws(b) && fsm_ws_ok(j) {
+        return (f, true)
+    }
+    if fsm_is_ws(b) && fsm_num_end(j) {
+        return (fsm_after_value(mut f), true)
+    }
+    if j == J_START || j == J_VAL {
+        return fsm_value_start(mut f, b)
+    }
+    if j == J_ARR1 {
+        if b == 93u8 {
+            return (fsm_pop_after(mut f), true)
+        }
+        return fsm_value_start(mut f, b)
+    }
+    if j == J_OBJ1 {
+        if b == 125u8 {
+            return (fsm_pop_after(mut f), true)
+        }
+        if b == 34u8 {
+            f.j = J_KEY
+            return (f, true)
+        }
+        return (f, false)
+    }
+    if j == J_OBJ2 {
+        if b == 34u8 {
+            f.j = J_KEY
+            return (f, true)
+        }
+        return (f, false)
+    }
+    if j == J_KEY {
+        if b == 34u8 {
+            f.j = J_COLON
+            return (f, true)
+        }
+        if b == 92u8 {
+            f.j = J_KESC
+            return (f, true)
+        }
+        if b < 32u8 {
+            return (f, false)
+        }
+        return (f, true)
+    }
+    if j == J_KESC {
+        if fsm_esc_ok(b) {
+            if b == 117u8 {
+                f.j = J_KU
+                f.hex = 4u8
+            } else {
+                f.j = J_KEY
+            }
+            return (f, true)
+        }
+        return (f, false)
+    }
+    if j == J_KU {
+        if fsm_is_hex(b) {
+            f.hex = f.hex - 1u8
+            if f.hex == 0u8 {
+                f.j = J_KEY
+            }
+            return (f, true)
+        }
+        return (f, false)
+    }
+    if j == J_COLON {
+        if b == 58u8 {
+            f.j = J_VAL
+            return (f, true)
+        }
+        return (f, false)
+    }
+    if j == J_AFT {
+        return fsm_aft_byte(mut f, b)
+    }
+    if j == J_STR {
+        if b == 34u8 {
+            return (fsm_after_value(mut f), true)
+        }
+        if b == 92u8 {
+            f.j = J_SESC
+            return (f, true)
+        }
+        if b < 32u8 {
+            return (f, false)
+        }
+        return (f, true)
+    }
+    if j == J_SESC {
+        if fsm_esc_ok(b) {
+            if b == 117u8 {
+                f.j = J_SU
+                f.hex = 4u8
+            } else {
+                f.j = J_STR
+            }
+            return (f, true)
+        }
+        return (f, false)
+    }
+    if j == J_SU {
+        if fsm_is_hex(b) {
+            f.hex = f.hex - 1u8
+            if f.hex == 0u8 {
+                f.j = J_STR
+            }
+            return (f, true)
+        }
+        return (f, false)
+    }
+    if j == J_NEG {
+        if b == 48u8 {
+            f.j = J_INT0
+            return (f, true)
+        }
+        if fsm_is_digit(b) {
+            f.j = J_INT
+            return (f, true)
+        }
+        return (f, false)
+    }
+    if j == J_INT0 {
+        if b == 46u8 {
+            f.j = J_FRAC
+            return (f, true)
+        }
+        if b == 101u8 || b == 69u8 {
+            f.j = J_EXP
+            return (f, true)
+        }
+        if b == 44u8 || b == 125u8 || b == 93u8 {
+            return fsm_aft_byte(mut f, b)
+        }
+        return (f, false)
+    }
+    if j == J_INT {
+        if fsm_is_digit(b) {
+            return (f, true)
+        }
+        if b == 46u8 {
+            f.j = J_FRAC
+            return (f, true)
+        }
+        if b == 101u8 || b == 69u8 {
+            f.j = J_EXP
+            return (f, true)
+        }
+        if b == 44u8 || b == 125u8 || b == 93u8 {
+            return fsm_aft_byte(mut f, b)
+        }
+        return (f, false)
+    }
+    if j == J_FRAC {
+        if fsm_is_digit(b) {
+            f.j = J_FRACD
+            return (f, true)
+        }
+        return (f, false)
+    }
+    if j == J_FRACD {
+        if fsm_is_digit(b) {
+            return (f, true)
+        }
+        if b == 101u8 || b == 69u8 {
+            f.j = J_EXP
+            return (f, true)
+        }
+        if b == 44u8 || b == 125u8 || b == 93u8 {
+            return fsm_aft_byte(mut f, b)
+        }
+        return (f, false)
+    }
+    if j == J_EXP {
+        if b == 43u8 || b == 45u8 {
+            f.j = J_EXPS
+            return (f, true)
+        }
+        if fsm_is_digit(b) {
+            f.j = J_EXPD
+            return (f, true)
+        }
+        return (f, false)
+    }
+    if j == J_EXPS {
+        if fsm_is_digit(b) {
+            f.j = J_EXPD
+            return (f, true)
+        }
+        return (f, false)
+    }
+    if j == J_EXPD {
+        if fsm_is_digit(b) {
+            return (f, true)
+        }
+        if b == 44u8 || b == 125u8 || b == 93u8 {
+            return fsm_aft_byte(mut f, b)
+        }
+        return (f, false)
+    }
+    if j == J_LIT {
+        let kind = f.lit >> 4u8
+        let want = fsm_lit_char(kind, f.lit & 15u8)
+        if want == 0u8 {
+            return (f, false)
+        }
+        if b == want {
+            f.lit = f.lit + 1u8
+            if (f.lit & 15u8) == fsm_lit_len(kind) {
+                return (fsm_after_value(mut f), true)
+            }
+            return (f, true)
+        }
+        return (f, false)
+    }
+    (f, false)
+}
+
+/// Feeds `s` through the JSON FSM from state `f`, returning the end state and whether every byte
+/// was legal. Pub so the gate truth table drives the same transition function the sampler uses.
+pub fn fsm_json_feed(s: [u8], mut f: LaneFsm) -> (LaneFsm, bool) {
+    for i in 0..s.len() {
+        let (g, o) = fsm_jstep(mut f, s[i])
+        f = g
+        if !o {
+            return (f, false)
+        }
+    }
+    (f, true)
+}
+
+/// Whether `s` is exactly one complete JSON value (leading/trailing whitespace allowed).
+pub fn fsm_json_ok(s: [u8]) -> bool {
+    let f0 = fsm_lane_new(FSM_MODE_NONE)
+    let (f, ok) = fsm_json_feed(s, mut f0)
+    if !ok || f.depth != 0u8 {
+        return false
+    }
+    // a top-level value is complete in J_DONE (object/array/string/literal) or in a number-end
+    // state (a bare number has no closing delimiter of its own)
+    f.j == J_DONE || f.j == J_INT0 || f.j == J_INT || f.j == J_FRACD || f.j == J_EXPD
+}
+
+// ------------------------------------------------------------------------------------------------
+// Region tracking and the per-token allow check
+// ------------------------------------------------------------------------------------------------
+
+/// The `<atem:parameter name="` open tag the tools mode scans for.
+priv const PARAM_MARKER: str = "<atem:parameter name=\""
+
+priv fn fsm_marker_byte(i: u8) -> u8 {
+    std.text.byte(PARAM_MARKER, i.to_u64())
+}
+
+/// The raw bytes of token `id` appended to `out` (reused across calls, so no per-token alloc).
+priv fn fsm_token_bytes(tok: Tok, id: u64, mut out: Vec<u8>) -> [u8] {
+    Tok.raw_push(tok, id.to_u32(), mut out)
+    out.view_of()
+}
+
+/// Whether token `id` may be drawn while the lane is at FSM state `f`: outside a JSON region
+/// everything is allowed; inside one, the token bytes must extend the value legally, and control
+/// tokens are banned until the value is complete.
+pub fn fsm_allow(tok: Tok, f: LaneFsm, id: u64) -> bool {
+    if !fsm_active(f) {
+        return true
+    }
+    if id >= FIRST_CONTROL.to_u64() {
+        return f.st == FSM_DONE
+    }
+    let buf: Vec<u8> = Vec.with_capacity(16u64)
+    let v = fsm_token_bytes(tok, id, mut buf)
+    if v.len() == 0u64 {
+        return f.st == FSM_DONE
+    }
+    let g = f
+    for i in 0..v.len() {
+        let (g2, ok) = fsm_jstep(mut g, v[i])
+        if !ok {
+            return false
+        }
+        g = g2
+    }
+    true
+}
+
+/// Advances the lane state by one generated token. Text tokens are walked byte by byte through the
+/// region machine (marker scan in tools mode, JSON FSM inside a value); control tokens only move
+/// the frame bookkeeping, except that one landing inside an open value closes the region (reachable
+/// only through the all-banned fallback, where the sampler gives up constraining rather than stall).
+pub fn fsm_advance(tok: Tok, mut f: LaneFsm, id: u64) -> LaneFsm {
+    if f.mode == FSM_MODE_NONE {
+        return f
+    }
+    if id >= FIRST_CONTROL.to_u64() {
+        let c = id.to_u32()
+        if c == ID_MESSAGE || c == ID_EOM {
+            if f.st == FSM_HDR || f.st == FSM_DONE || f.st == FSM_WAIT {
+                f.st = FSM_WAIT
+            }
+            f.m = 0u8
+            f.tag = 0u8
+            f.val = 0u8
+        }
+        if f.st == FSM_JSON {
+            f.st = if f.mode == FSM_MODE_TOOLS { FSM_ARMED } else { FSM_DONE }
+            f.j = J_START
+            f.depth = 0u8
+            f.stack = 0u64
+            f.lit = 0u8
+            f.hex = 0u8
+        }
+        return f
+    }
+    let buf: Vec<u8> = Vec.with_capacity(16u64)
+    let v = fsm_token_bytes(tok, id, mut buf)
+    for i in 0..v.len() {
+        let b = v[i]
+        if f.st == FSM_JSON {
+            let (g, ok) = fsm_jstep(mut f, b)
+            f = g
+            if !ok || f.j == J_DONE {
+                f.st = if f.mode == FSM_MODE_TOOLS { FSM_ARMED } else { FSM_DONE }
+                f.j = J_START
+                f.depth = 0u8
+                f.stack = 0u64
+                f.lit = 0u8
+                f.hex = 0u8
+                f.m = 0u8
+                f.tag = 0u8
+                f.val = 0u8
+            }
+            continue
+        }
+        if f.st == FSM_DONE {
+            if !fsm_is_ws(b) {
+                f.st = FSM_FREE
+            }
+            continue
+        }
+        if f.st == FSM_WAIT {
+            if fsm_is_ws(b) {
+                continue
+            }
+            f.j = J_START
+            f.depth = 0u8
+            f.stack = 0u64
+            f.lit = 0u8
+            f.hex = 0u8
+            let (g, ok) = fsm_jstep(mut f, b)
+            if ok {
+                f = g
+                f.st = FSM_JSON
+            } else {
+                // the frame content does not start a JSON value: leave it unconstrained and wait
+                // for the next frame
+                f.st = FSM_HDR
+            }
+            continue
+        }
+        if f.st == FSM_ARMED {
+            if f.val == 1u8 {
+                f.val = 0u8
+                if b == 123u8 || b == 91u8 {
+                    f.st = FSM_JSON
+                    f.j = J_START
+                    f.depth = 0u8
+                    f.stack = 0u64
+                    f.lit = 0u8
+                    f.hex = 0u8
+                    let (g, ok) = fsm_jstep(mut f, b)
+                    if ok {
+                        f = g
+                    } else {
+                        f.st = FSM_ARMED
+                    }
+                }
+                // a scalar value (bare text, a quoted string, a number): not constrained
+                continue
+            }
+            if f.tag == 1u8 {
+                if b == 62u8 {
+                    f.tag = 0u8
+                    f.val = 1u8
+                }
+                continue
+            }
+            if b == fsm_marker_byte(f.m) {
+                f.m = f.m + 1u8
+                if f.m.to_u64() == std.text.len(PARAM_MARKER) {
+                    f.m = 0u8
+                    f.tag = 1u8
+                }
+            } else if b == fsm_marker_byte(0u8) {
+                f.m = 1u8
+            } else {
+                f.m = 0u8
+            }
+            continue
+        }
+    }
+    f
+}
+
+// ------------------------------------------------------------------------------------------------
+// The masked draw
+// ------------------------------------------------------------------------------------------------
+
+/// The penalized score of token `i`, the same arithmetic `pick_n` applies before it samples.
+priv fn fsm_score_of(logits: [f32], pen: bool, presence: f32, frequency: f32, counts: [u32], i: u64) -> f32 {
+    if pen {
+        let c = counts[i].to_f32()
+        if c > 0.0f32 {
+            logits[i] - (presence + frequency * c)
+        } else {
+            logits[i]
+        }
+    } else {
+        logits[i]
+    }
+}
+
+/// The `TOP_MAX` largest-scoring token ids, selected exactly the way `pick_n` selects its kept
+/// weights (a scan with an insertion into a descending list), so the sampling mask below checks the
+/// same candidates the sampler can actually draw.
+priv fn fsm_top64_ids(logits: [f32], pen: bool, presence: f32, frequency: f32, counts: [u32]) -> Vec<u64> {
+    let n = logits.len()
+    let kept: Vec<u64> = Vec.with_capacity(TOP_MAX)
+    let kv: Vec<f32> = Vec.with_capacity(TOP_MAX)
+    for i in 0..n {
+        let s = fsm_score_of(logits, pen, presence, frequency, counts, i)
+        if kept.len() < TOP_MAX {
+            kept.push(i)
+            kv.push(s)
+            let j = kept.len() - 1u64
+            while j > 0u64 && kv[j - 1u64] < kv[j] {
+                let ti = kept[j - 1u64]
+                let tv = kv[j - 1u64]
+                kept[j - 1u64] = kept[j]
+                kv[j - 1u64] = kv[j]
+                kept[j] = ti
+                kv[j] = tv
+                j = j - 1u64
+            }
+        } else if s > kv[TOP_MAX - 1u64] {
+            kept[TOP_MAX - 1u64] = i
+            kv[TOP_MAX - 1u64] = s
+            let j = TOP_MAX - 1u64
+            while j > 0u64 && kv[j - 1u64] < kv[j] {
+                let ti = kept[j - 1u64]
+                let tv = kv[j - 1u64]
+                kept[j - 1u64] = kept[j]
+                kv[j - 1u64] = kv[j]
+                kept[j] = ti
+                kv[j] = tv
+                j = j - 1u64
+            }
+        }
+    }
+    kept
+}
+
+/// The greedy masked fallback: the largest-scoring token whose bytes the FSM accepts, by a full-vocab
+/// walk prefiltered by a per-state first-byte table (the cached per-(state, first-byte) decision).
+/// The rare path -- it runs only when the stock argmax itself is banned.
+priv fn fsm_best(
+    tok: Tok,
+    f: LaneFsm,
+    logits: [f32],
+    pen: bool,
+    presence: f32,
+    frequency: f32,
+    counts: [u32],
+) -> Option<u64> {
+    let n = logits.len()
+    let fb: [bool; 256] = [false; 256]
+    for b in 0..256u64 {
+        let fc = f
+        let (_, ok) = fsm_jstep(mut fc, b.to_u8())
+        fb[b] = ok
+    }
+    let buf: Vec<u8> = Vec.with_capacity(16u64)
+    let best: Option<u64> = Option.None
+    let best_v = 0.0f32
+    for i in 0..n {
+        if i >= FIRST_CONTROL.to_u64() {
+            // control tokens are legal only once the value is complete
+            if f.st == FSM_DONE {
+                let sc = fsm_score_of(logits, pen, presence, frequency, counts, i)
+                if best is .None || sc > best_v {
+                    best = Option.Some(i)
+                    best_v = sc
+                }
+            }
+            continue
+        }
+        buf.clear()
+        let v = fsm_token_bytes(tok, i, mut buf)
+        if v.len() == 0u64 {
+            continue
+        }
+        if !fb[v[0u64].to_u64()] {
+            continue
+        }
+        let g = f
+        let walk_ok = for k in 0..v.len() {
+            let (g2, o) = fsm_jstep(mut g, v[k])
+            if !o {
+                break false
+            }
+            g = g2
+        } else {
+            true
+        }
+        if !walk_ok {
+            continue
+        }
+        let sc = fsm_score_of(logits, pen, presence, frequency, counts, i)
+        if best is .None || sc > best_v {
+            best = Option.Some(i)
+            best_v = sc
+        }
+    }
+    best
+}
+
+/// The next token for a lane, FSM-masked when the lane is inside a JSON region, plus the advanced
+/// lane state. Outside a region (and for every lane with mode NONE) this is the stock `pick_n` call
+/// with the state advanced afterwards, so the flag-off path is byte-identical by construction.
+///
+/// Greedy (temperature <= 0) checks the stock argmax first: when it is allowed the token is exactly
+/// what the unmasked sampler picks. Sampling masks the top-64 candidates on a copy of the logits row
+/// (banned ones pushed to -inf weight, which `pick_n` then never draws) and samples the copy.
+pub fn fsm_pick(
+    tok: Tok,
+    f: LaneFsm,
+    logits: [f32],
+    temperature: f32,
+    top_k: u64,
+    top_p: f32,
+    presence: f32,
+    frequency: f32,
+    counts: [u32],
+    seed: u64,
+) -> (u64, LaneFsm) needs { libm.Math } {
+    let fcl = f
+    if !fsm_active(f) {
+        let t = pick_n(logits, temperature, top_k, top_p, presence, frequency, counts, seed)
+        return (t, fsm_advance(tok, mut fcl, t))
+    }
+    let pen = counts.len() == logits.len()
+    if temperature <= 0.0f32 {
+        let t0 = pick_n(logits, temperature, top_k, top_p, presence, frequency, counts, seed)
+        if fsm_allow(tok, f, t0) {
+            return (t0, fsm_advance(tok, mut fcl, t0))
+        }
+        let best = fsm_best(tok, f, logits, pen, presence, frequency, counts)
+        let t = best ?? t0
+        return (t, fsm_advance(tok, mut fcl, t))
+    }
+    let n = logits.len()
+    let row: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        row.push(logits[i])
+    }
+    let hi_v = {
+        let h = row[0]
+        for i in 0..n {
+            if row[i] > h {
+                h = row[i]
+            }
+        }
+        h
+    }
+    let ids = fsm_top64_ids(logits, pen, presence, frequency, counts)
+    for k in 0..ids.len() {
+        if !fsm_allow(tok, f, ids[k]) {
+            row[ids[k]] = hi_v - 1.0e30f32
+        }
+    }
+    let t = pick_n(row.view_of(), temperature, top_k, top_p, presence, frequency, counts, seed)
+    (t, fsm_advance(tok, mut fcl, t))
+}
