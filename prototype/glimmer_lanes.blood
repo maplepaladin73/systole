@@ -831,8 +831,22 @@ pub fn batch_step_duty(
                     argmax(slots[chunk_at].logits.view_of()).to_u32()
                 }
                 let r64 = lctx.r64.clone()
-                dflash_propose(dev, p, g, pace.dflash_w, mut slots[chunk_at].dflash, r64,
+                let d = dflash_propose(dev, p, g, pace.dflash_w, mut slots[chunk_at].dflash, r64,
                     slots[chunk_at].park_tok, slots[chunk_at].park_pos, first, k)?
+                // s64 fix: never feed a zero-length draft to the verify -- a drafter that
+                // produced no proposal falls back to the n-gram/stored-logits draft path
+                // (draft[0] is the lane's own stored-logits token either way), so spec_tokens,
+                // the batched forward, spec_accept and spec_take always see at least one row.
+                if d.len() < 1u64 {
+                    if smp {
+                        d = spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
+                            slots[chunk_at].temperature, slots[chunk_at].top_k,
+                            slots[chunk_at].top_p, slots[chunk_at].seed, m)
+                    } else {
+                        d = spec_draft(ctx.view_of(), slots[chunk_at].logits.view_of(), k)
+                    }
+                }
+                d
             } else if smp {
                 spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
                     slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
@@ -1463,8 +1477,22 @@ pub fn batch_step_duty8(
                     argmax(slots[chunk_at].logits.view_of()).to_u32()
                 }
                 let r64 = lctx.r64.clone()
-                dflash_propose(dev, p, g, pace.dflash_w, mut slots[chunk_at].dflash, r64,
+                let d = dflash_propose(dev, p, g, pace.dflash_w, mut slots[chunk_at].dflash, r64,
                     slots[chunk_at].park_tok, slots[chunk_at].park_pos, first, k)?
+                // s64 fix: never feed a zero-length draft to the verify -- a drafter that
+                // produced no proposal falls back to the n-gram/stored-logits draft path
+                // (draft[0] is the lane's own stored-logits token either way), so spec_tokens,
+                // the batched forward, spec_accept and spec_take always see at least one row.
+                if d.len() < 1u64 {
+                    if smp {
+                        d = spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
+                            slots[chunk_at].temperature, slots[chunk_at].top_k,
+                            slots[chunk_at].top_p, slots[chunk_at].seed, m)
+                    } else {
+                        d = spec_draft(ctx.view_of(), slots[chunk_at].logits.view_of(), k)
+                    }
+                }
+                d
             } else if smp {
                 spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
                     slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
@@ -1956,8 +1984,22 @@ pub fn batch_step_duty16(
                     argmax(slots[chunk_at].logits.view_of()).to_u32()
                 }
                 let r64 = lctx.r64.clone()
-                dflash_propose(dev, p, g, pace.dflash_w, mut slots[chunk_at].dflash, r64,
+                let d = dflash_propose(dev, p, g, pace.dflash_w, mut slots[chunk_at].dflash, r64,
                     slots[chunk_at].park_tok, slots[chunk_at].park_pos, first, k)?
+                // s64 fix: never feed a zero-length draft to the verify -- a drafter that
+                // produced no proposal falls back to the n-gram/stored-logits draft path
+                // (draft[0] is the lane's own stored-logits token either way), so spec_tokens,
+                // the batched forward, spec_accept and spec_take always see at least one row.
+                if d.len() < 1u64 {
+                    if smp {
+                        d = spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
+                            slots[chunk_at].temperature, slots[chunk_at].top_k,
+                            slots[chunk_at].top_p, slots[chunk_at].seed, m)
+                    } else {
+                        d = spec_draft(ctx.view_of(), slots[chunk_at].logits.view_of(), k)
+                    }
+                }
+                d
             } else if smp {
                 spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
                     slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
