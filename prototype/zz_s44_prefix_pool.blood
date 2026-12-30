@@ -115,8 +115,19 @@ test "prefix pool set: LRU ring, budget and match rules, without the model" {
 
         // Each entry's copy: take entry j into lane 1 + j, compare against lane 0 bitwise over the
         // n positions, both streams, every layer -- words as bits, since an fp4 cell is arbitrary
-        // bytes.
+        // bytes. Lane 0 is rewritten by every capture above and so holds only the LAST entry's
+        // cells, so entry j's own source cells -- the pattern written just before its capture --
+        // are restored into lane 0 first: the compare is the take against the entry's source,
+        // not against whichever capture happened to run last.
         for j in 0..4u64 {
+            let kwj = blood_inference.pattern(KV_ROWS, 3u64 + 2u64 * j)
+            let vwj = blood_inference.pattern(KV_ROWS, 5u64 + 2u64 * j)
+            for l in 0..N_LAYER {
+                for pos in 0..n {
+                    kv_write(c0, write_lane, l, pos, kwj.view_of(), vwj.view_of())?
+                    kv_write(c1, write_lane, l, pos, kwj.view_of(), vwj.view_of())?
+                }
+            }
             let r = prefix_set_match(mut set, q[j].view_of())
             assert r == n
             prefix_set_take(set, c0, c1, 1u64 + j)?
