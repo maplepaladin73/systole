@@ -617,6 +617,11 @@ pub extern service Sys {
     /// windowed bi_kv_attn_batch_h32 launches use kv_attn_partial_h32_f32, 0 leaves the
     /// shipped kv_attn_partial_h32 everywhere (global layers keep it under either value).
     priv fn bi_kv_set_h32_f32_win(v: i64) -> i32 = "bi_kv_set_h32_f32_win";
+    /// WORKPLAN-R2 item B3 BLOOD_ATTN_PREFILL_F32 (default off): runtime override of the
+    /// all-layers f32 kernel selection the env var sets at the first launch -- 1 makes
+    /// every bi_kv_attn_batch_h32 launch (windowed and global layers alike) use
+    /// kv_attn_partial_h32_f32, 0 leaves the env-derived selection as it was.
+    priv fn bi_kv_set_prefill_f32(v: i64) -> i32 = "bi_kv_set_prefill_f32";
 
     /// Attention over one layer of four lanes in two launches: per lane its own cells, scales, query,
     /// partial buffer, span and group count, with `cap` and `windowed` shared because the four lanes
