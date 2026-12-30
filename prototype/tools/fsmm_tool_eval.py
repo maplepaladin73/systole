@@ -5,6 +5,8 @@ has an `arguments` string that parses as JSON (python json), and reports how man
 
 Usage: fsmm_tool_eval.py URL MODEL OUT.jsonl [N] [CONCURRENCY] [MAX_TOKENS]
    e.g. fsmm_tool_eval.py http://127.0.0.1:8011 glimmer  /tmp/fsmm_on.jsonl 32 4 96
+The URL is the server base; a trailing /v1 is stripped (like bench_prefix_pool.py), so both
+http://127.0.0.1:8011 and http://127.0.0.1:8011/v1 work -- requests go to BASE + /v1/chat/completions.
 """
 import concurrent.futures as cf, json, sys, time, urllib.request
 
@@ -77,8 +79,15 @@ def call(url, model, ask, tool, max_tokens):
     return out
 
 
+def norm_base(b):
+    b = b.rstrip("/")
+    if b.endswith("/v1"):
+        b = b[:-3]
+    return b
+
+
 def main():
-    url, model, out = sys.argv[1], sys.argv[2], sys.argv[3]
+    url, model, out = norm_base(sys.argv[1]), sys.argv[2], sys.argv[3]
     n = int(sys.argv[4]) if len(sys.argv) > 4 else 32
     conc = int(sys.argv[5]) if len(sys.argv) > 5 else 4
     max_tokens = int(sys.argv[6]) if len(sys.argv) > 6 else 96
