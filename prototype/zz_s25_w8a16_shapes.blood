@@ -1,0 +1,507 @@
+/// s25: the w8a16 kernel-scale value gate. For EACH of the five engine-scale shapes, does ONE
+/// `gemm_nvfp4_w8a16` launch (lanes 0..3 live, lanes 4..7 idle into scratch) agree with ONE
+/// `gemm_nvfp4_w4a16` launch on the same x0..x3 -- at the launcher's automatic split-K AND at
+/// forced ks in {1, 2, 3}?
+///
+/// Context: the w8a16 kernel passed value parity only at the small gate shapes (48 x 6656 and
+/// 80 x 1024, zz_s18_w8a16), and the end-to-end wire gate (zz_s22_w8a16_wire) fails with a
+/// deterministic |d| ~ 9.5. The engine-scale shapes were never value-run on their own:
+///   attn qgkv   8704 x 6656   auto ks 2,  272 blocks
+///   attn out    6656 x 4096   auto ks 3,  312 blocks
+///   ffn down    6656 x 19968  auto ks 3,  312 blocks
+///   ffn gate    19968 x 6656  auto ks 1,  312 blocks
+///   head        202112 x 6656 auto ks 2, 6316 blocks
+/// (rows x cols in the launches' terms; the table is glimmer_shapes.blood's own `layer_shape` /
+/// `global_shape` values, which the CPU-only arm below asserts. `blocks` is the launcher's
+/// grid, tiles * ks, mirrored here by `s25_tiles` / `s25_pick_ks`.)
+///
+/// Arms:
+///   1. value (GPU, cuda.Live -- CPU-only hosts skip this test, as every cuda.Live test does):
+///      per shape and ks mode, fill four live x lanes (0..3) with distinct pseudo-random values
+///      and four idle lanes (4..7) with zeros -- eight DISTINCT x buffers, because the kernel's
+///      eight x pointers are all __restrict__ -- then run ONE gemm_nvfp4_w8a16 launch (y0..y3
+///      live, y4..y7 scratch) and ONE gemm_nvfp4_w4a16 launch on the same x0..x3, sync, download
+///      both, and assert max |d| over lanes 0..3 and all rows <= 1e-3. Prints per-shape worst
+///      |d| and blocks. The weights are the real pack's codes/scales for each shape, resident
+///      via `dev_load_all` (layer 0's four projection families and the output head).
+///   2. CPU f16-mma reference (in the same GPU test): lane 0 of the smallest shape (attn out,
+///      6656 x 4096) against a host-side walk of the same pack tensor with the kernel's exact
+///      arithmetic -- A = the f16 of the e2m1 x ue4m3 product (mul.f16x2), B = f16(x)
+///      (cvt.rn.f16.f32), f32 accumulate, ts applied at the end. Bound 0.05, the kernel gates'
+///      parity bound (zz_s18 measured 6.87e-5 against its CPU reference).
+///   CPU-only arms (no cuda provider, so no GPU is touched):
+///   - the shape table matches glimmer_shapes.blood's `layer_shape` / `global_shape` values,
+///     the auto-ks mirror returns (2, 3, 3, 1, 2), and the head's blocks are 6316;
+///   - the f32 -> f16 round-to-nearest-even helper against known vectors and a round-trip sweep.
+///
+/// Commands (GPU window; BLOOD_PACK set):
+///   cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+///   BLOOD_PACK=<pack> BLOOD_TEST_COHORT=0 blood test zz_s25_w8a16_shapes.blood --release --show-output -k "engine-scale"
+///   (without -k the CPU-only arms run too; on a CPU-only host the GPU test skips, as every
+///   cuda.Live test does)
+/// CPU-only arms (no GPU touched):
+///   BLOOD_TEST_COHORT=0 blood test zz_s25_w8a16_shapes.blood -k "CPU-only"
+namespace glimmer
+
+/// The layer whose tensors stand in for every layer: all layers share these shapes.
+priv const S25_LAYER: u64 = 0u64
+priv const S25_N_SHAPES: u64 = 5u64
+/// The smallest engine shape by rows * cols: attn output, 6656 x 4096.
+priv const S25_SMALLEST: u64 = 1u64
+/// The table's head row: the output projection, a global (not a layer) tensor.
+priv const S25_HEAD: u64 = 4u64
+/// The w8-vs-w4 value bound over lanes 0..3 and all rows.
+priv const S25_BOUND: f32 = 1.0e-3f32
+/// The CPU f16-mma reference bound (the kernel gates' 0.05 parity bound).
+priv const S25_REF_BOUND: f32 = 0.05f32
+/// The widest cols / rows any engine shape has: the x and y buffers are sized for these once.
+priv const S25_WIDEST_COLS: u64 = 19968u64
+priv const S25_WIDEST_ROWS: u64 = 202112u64
+/// The ks modes the gate runs: 0 asks the launcher for its automatic pick, 1..3 force it.
+priv const S25_KS_MODES: [u64; 4] = [0u64, 1u64, 2u64, 3u64]
+/// The five engine shapes: four layer families of S25_LAYER, then the output head.
+priv const S25_FAMS: [u64; 5] = [F_ATTN_QGKV, F_ATTN_OUTPUT, F_FFN_DOWN, F_FFN_GATE, G_OUTPUT]
+
+priv fn s25_name(i: u64) -> str {
+    match i {
+        0u64 => "attn qgkv",
+        1u64 => "attn out ",
+        2u64 => "ffn down ",
+        3u64 => "ffn gate ",
+        _ => "head     ",
+    }
+}
+
+/// Shape `i` as (rows, cols) in the launches' terms. `layer_shape` / `global_shape` return
+/// `[k, rows]`, so the pair is swapped here.
+priv fn s25_rows_cols(i: u64) -> (u64, u64) {
+    if i == S25_HEAD {
+        let (cols, rows) = global_shape(S25_FAMS[i])
+        return (rows, cols)
+    }
+    let (cols, rows) = layer_shape(S25_LAYER, S25_FAMS[i])
+    return (rows, cols)
+}
+
+priv fn s25_offset(i: u64) -> u64 {
+    if i == S25_HEAD { return global_offset(S25_FAMS[i]) }
+    return layer_offset(S25_LAYER, S25_FAMS[i])
+}
+
+priv fn s25_scale(i: u64) -> f32 {
+    if i == S25_HEAD { return global_scale(S25_FAMS[i]) }
+    return layer_scale(S25_LAYER, S25_FAMS[i])
+}
+
+/// Lane `lane`'s activation at column `c`: a distinct pseudo-random value per lane (251 is
+/// prime and 53 * lane mod 251 != 0 for lane < 8) in [-7, 8.625), so a column permuted between
+/// lanes shows up as a large |d| instead of hiding.
+priv fn s25_xval(lane: u64, c: u64) -> f32 {
+    (((c * 37u64 + 11u64 + 53u64 * lane) % 251u64).to_f32()) * 0.0625f32 - 7.0f32
+}
+
+/// The launcher's row tiles: (rows + 63) / 64.
+priv fn s25_tiles(rows: u64) -> u64 {
+    (rows + 63u64) / 64u64
+}
+
+/// A host mirror of the shim's `bi_w4_pick_ks`: `want` 0 = automatic, >= 1 = forced (clamped to
+/// the chunk count). Candidates {1,2,3,4,5,6,8,10}, cost = waves * (chunks a slice + 1), 340
+/// slots, first minimum wins.
+priv fn s25_pick_ks(rows: u64, cols: u64, want: u64) -> u64 {
+    let tiles = s25_tiles(rows)
+    let nchunk = (cols / 16u64 + 15u64) / 16u64
+    let slots: u64 = 340u64
+    if want >= 1u64 {
+        if want > nchunk { return nchunk }
+        return want
+    }
+    let cand: [u64; 8] = [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 8u64, 10u64]
+    let best_ks: u64 = 1u64
+    let best_cost: u64 = (tiles + slots - 1u64) / slots * (nchunk + 1u64)
+    for c in 1..8u64 {
+        let ks = cand[c]
+        if ks > nchunk { break }
+        let cps = (nchunk + ks - 1u64) / ks
+        let waves = (tiles * ks + slots - 1u64) / slots
+        let cost = waves * (cps + 1u64)
+        if cost < best_cost {
+            best_cost = cost
+            best_ks = ks
+        }
+    }
+    return best_ks
+}
+
+/// The linear index of the tensor at `offset` in the device registry: the same scan `dev_index`
+/// makes (it is private to glimmer_device.blood).
+priv fn s25_index(dev: Dev, offset: u64) -> Option<u64> {
+    for i in 0..dev.offsets.len() {
+        if dev.offsets[i] == offset {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `cvt.rn.f16.f32`: round-to-nearest-even f32 -> f16 bits. This gate's values are all finite
+/// and inside f16's normal range (activations are multiples of 1/16 in [-7, 8.625]; the weights
+/// are e2m1 x ue4m3 products, at most 2688), but zero, subnormals, overflow and NaN are handled
+/// too, so the helper is the kernel's conversion exactly.
+priv fn s25_f32_to_f16(x: f32) -> u16 {
+    if x.is_nan() { return 0x7E00u16 }
+    let bits: u32 = x.to_bits()
+    let sign: u32 = (bits >> 16) & 0x8000u32
+    let exp: u32 = (bits >> 23) & 0xFFu32
+    let mant: u32 = bits & 0x007F_FFFFu32
+    let sf: u16 = sign.to_u16()
+    if exp == 0xFFu32 {
+        if mant == 0u32 { return sf | 0x7C00u16 }
+        return 0x7E00u16
+    }
+    if exp == 0u32 {
+        // an f32 subnormal is below 2^-126, far under half of f16's min subnormal: zero
+        return sf
+    }
+    let e: i32 = exp.to_i32() - 127i32
+    if e >= 16 {
+        // |x| >= 65536 > 65520, the RNE overflow threshold: infinity
+        return sf | 0x7C00u16
+    }
+    if e >= -14 {
+        // normal f16: keep the top 10 mantissa bits, RNE on the dropped 13
+        let m10: u32 = mant >> 13
+        let rem: u32 = mant & 0x1FFFu32
+        let r: u32 = m10 + 1u32
+        let rounded: u32 = if rem > 0x1000u32 || (rem == 0x1000u32 && (m10 & 1u32) != 0u32) { r } else { m10 }
+        let e16: i32 = e + 15i32 + (if rounded == 1024u32 { 1i32 } else { 0i32 })
+        if e16 >= 31i32 { return sf | 0x7C00u16 }
+        let mfin: u32 = if rounded == 1024u32 { 0u32 } else { rounded }
+        return (sign | ((e16.to_u32()) << 10) | mfin).to_u16()
+    }
+    // subnormal f16: quantum 2^-24; q = |x| * 2^24 < 1024, and adding 1.5 * 2^23 rounds q to the
+    // nearest integer, ties to even, exactly
+    let a: f32 = x.abs()
+    if a < 2.9802322387695312e-08f32 { return sf }
+    let q = a * 16777216.0f32
+    let t = q + 12582912.0f32 - 12582912.0f32
+    let r = t.to_u32()
+    if r >= 1024u32 { return sf | 0x0400u16 }
+    return sf | r.to_u16()
+}
+
+/// The CPU f16-mma reference for one lane: the kernel's own arithmetic on the host. The A
+/// fragment is `mul.f16x2(f16(e2m1 code), f16(ue4m3 scale))` -- both operands exact in f16 and
+/// their product has at most 7 significand bits, so it is exact in f16 as well -- tabulated as
+/// wtab[nib * 256 + scale byte]; B is f16(x); the mma accumulates in f32; ts is applied at the
+/// end. The pack tensor is walked a 128-row block at a time, like `matvec_nvfp4`.
+priv fn s25_f16mma_ref(p: pack.Pack, g: pack.Section, offset: u64, cols: u64, rows: u64, ts: f32, x: [f32]) -> Vec<f32>
+    needs { std.sys.Fs } fails { std.sys.IoError, pack.Status, pack.ShapeError } {
+    let groups = cols / pack.GROUP
+    let g_blocks = groups / pack.TILE_GROUPS
+    let codes_bytes = rows * (cols / 2u64)
+    let per_row = cols / 2u64
+    let wtab: Vec<u16> = Vec.with_capacity(4096u64)
+    for nib in 0..16u64 {
+        for scb in 0..256u64 {
+            wtab.push(s25_f32_to_f16(pack.e2m1(nib.to_u8()) * pack.ue4m3(scb.to_u8())))
+        }
+    }
+    let ftab: Vec<f32> = Vec.with_capacity(65536u64)
+    for b in 0..65536u64 {
+        ftab.push(blood_inference.f16_to_f32(b.to_u16()))
+    }
+    let x16: Vec<f32> = Vec.with_capacity(cols)
+    for c in 0..cols {
+        x16.push(ftab[s25_f32_to_f16(x[c]).to_u32()])
+    }
+    let out = blood_inference.zeros(rows)
+    let r0: u64 = 0u64
+    while r0 < rows {
+        let n = if rows - r0 < BLOCK_ROWS { rows - r0 } else { BLOCK_ROWS }
+        let codes = p.read_part(g, offset + r0 * per_row, n * per_row)?
+        let block_at = offset + codes_bytes + r0 / BLOCK_ROWS * (g_blocks * pack.TILE_BYTES)
+        let tiled = p.read_part(g, block_at, g_blocks * pack.TILE_BYTES)?
+        let scales = pack.untile(tiled, BLOCK_ROWS, groups)?
+        for r in 0..n {
+            let acc: f32 = 0.0f32
+            let sbase = r * groups
+            let crow = r * per_row
+            for c in 0..cols {
+                let byte = codes[crow + c / 2u64]
+                let nib = if c % 2u64 == 0u64 { byte & 0x0Fu8 } else { byte >> 4u8 }
+                let scb = scales[sbase + c / pack.GROUP]
+                let w16 = wtab[nib.to_u32() * 256u32 + scb.to_u32()]
+                acc = acc + ftab[w16.to_u32()] * x16[c]
+            }
+            out[r0 + r] = acc * ts
+        }
+        r0 = r0 + n
+    }
+    return out
+}
+
+test "s25 w8a16 engine-scale shapes: w8-vs-w4 value gate at auto and forced ks (GPU)" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let n_loaded = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+
+        // Arm 2 first, while the pack is still open on the host: the CPU f16-mma reference for
+        // lane 0 on the smallest shape, walked from the same pack tensor with the kernel's
+        // exact arithmetic. (The pack handle is linear, so it is closed here, before any `?`
+        // exit path below could skip it.)
+        let (srows, scols) = s25_rows_cols(S25_SMALLEST)
+        let x0: Vec<f32> = Vec.with_capacity(scols)
+        for c in 0..scols {
+            x0.push(s25_xval(0u64, c))
+        }
+        let refv = s25_f16mma_ref(p, g, s25_offset(S25_SMALLEST), scols, srows,
+            s25_scale(S25_SMALLEST), x0.view_of()) catch { failure => { p.close()?; fail failure } }
+        p.close()?
+
+        // Eight DISTINCT x buffers (the w8a16 kernel's x pointers are all __restrict__) and the
+        // two destination sets, sized once for the widest shape.
+        let xs: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(S25_WIDEST_COLS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_COLS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_COLS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_COLS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_COLS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_COLS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_COLS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_COLS * 4u64)?,
+        ]
+        let yw8: [cuda.Buffer; 8] = [
+            cuda.Gpu.alloc(S25_WIDEST_ROWS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_ROWS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_ROWS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_ROWS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_ROWS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_ROWS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_ROWS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_ROWS * 4u64)?,
+        ]
+        let yw4: [cuda.Buffer; 4] = [
+            cuda.Gpu.alloc(S25_WIDEST_ROWS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_ROWS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_ROWS * 4u64)?,
+            cuda.Gpu.alloc(S25_WIDEST_ROWS * 4u64)?,
+        ]
+
+        let lines: Vec<str> = Vec.with_capacity(64u64)
+        let shape_worst: Vec<f32> = Vec.with_capacity(S25_N_SHAPES)
+        let stash = blood_inference.zeros(S25_WIDEST_ROWS)
+        let failed: Option<cuda.Error> = .None
+        try {
+            // The eight x lanes, uploaded once: lanes 0..3 live with distinct pseudo-random
+            // values, lanes 4..7 idle with zeros. A shape reads the first `cols` of each.
+            for lane in 0..8u64 {
+                let xv: Vec<f32> = Vec.with_capacity(S25_WIDEST_COLS)
+                for c in 0..S25_WIDEST_COLS {
+                    if lane < 4u64 {
+                        xv.push(s25_xval(lane, c))
+                    } else {
+                        xv.push(0.0f32)
+                    }
+                }
+                cuda.Gpu.upload(xs[lane], xv.view_of())?
+            }
+            for si in 0..S25_N_SHAPES {
+                let (rows, cols) = s25_rows_cols(si)
+                let off = s25_offset(si)
+                let ts = s25_scale(si)
+                let .Some(idx) = s25_index(dev, off) else {
+                    fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
+                }
+                let codes = dev.codes[idx]
+                let scales = dev.scales[idx]
+                let sworst: f32 = 0.0f32
+                let blocks_auto: u64 = 0u64
+                for ki in 0..4u64 {
+                    let want = S25_KS_MODES[ki]
+                    // ONE w8a16 launch: y0..y3 live, y4..y7 scratch; ONE w4a16 launch on x0..x3.
+                    cuda.Gpu.gemm_nvfp4_w8a16(yw8[0u64], yw8[1u64], yw8[2u64], yw8[3u64],
+                        yw8[4u64], yw8[5u64], yw8[6u64], yw8[7u64], codes, scales,
+                        xs[0u64], xs[1u64], xs[2u64], xs[3u64],
+                        xs[4u64], xs[5u64], xs[6u64], xs[7u64],
+                        rows, cols, ts, want)?
+                    cuda.Gpu.gemm_nvfp4_w4a16(yw4[0u64], yw4[1u64], yw4[2u64], yw4[3u64],
+                        codes, scales, xs[0u64], xs[1u64], xs[2u64], xs[3u64],
+                        rows, cols, ts, want)?
+                    cuda.Gpu.sync()?
+                    let ks_eff = s25_pick_ks(rows, cols, want)
+                    let blocks = s25_tiles(rows) * ks_eff
+                    if want == 0u64 { blocks_auto = blocks }
+                    let worst: f32 = 0.0f32
+                    for lane in 0..4u64 {
+                        let a = blood_inference.zeros(rows)
+                        let b = blood_inference.zeros(rows)
+                        cuda.Gpu.download_at(mut a.view_of_mut(), 0u64, yw8[lane], 0u64, rows)?
+                        cuda.Gpu.download_at(mut b.view_of_mut(), 0u64, yw4[lane], 0u64, rows)?
+                        let d = blood_inference.max_abs_diff(a.view_of(), b.view_of())
+                        if d > worst { worst = d }
+                        if si == S25_SMALLEST && want == 0u64 && lane == 0u64 {
+                            for r in 0..rows { stash[r] = a[r] }
+                        }
+                    }
+                    if worst > sworst { sworst = worst }
+                    lines.push("  ${s25_name(si)} ${rows} x ${cols} ks=${ks_eff} (want ${want}): worst |d| ${worst} over lanes 0..3, all rows; blocks ${blocks}\n")
+                }
+                shape_worst.push(sworst)
+                lines.push("  ${s25_name(si)} ${rows} x ${cols}: worst |d| ${sworst} (bound ${S25_BOUND}); blocks at auto ks ${blocks_auto}\n")
+            }
+        } catch {
+            failure => { failed = .Some(failure) }
+        }
+
+        // Release our buffers, then report what ran.
+        let rel_err: Option<cuda.Error> = .None
+        for j in 0..8u64 {
+            let gone = blood_inference.try_release(xs[j])
+            if gone is .Some(r) {
+                if rel_err is .None { rel_err = .Some(r) }
+            }
+            let gone8 = blood_inference.try_release(yw8[j])
+            if gone8 is .Some(r) {
+                if rel_err is .None { rel_err = .Some(r) }
+            }
+        }
+        for j in 0..4u64 {
+            let gone = blood_inference.try_release(yw4[j])
+            if gone is .Some(r) {
+                if rel_err is .None { rel_err = .Some(r) }
+            }
+        }
+
+        lines.push("  tensors resident from the pack: ${n_loaded}\n")
+        for i in 0..lines.len() {
+            std.sys.Stdio.write_out(lines[i])?
+        }
+        if rel_err is .Some(r) { fail r }
+        if failed is .Some(r) { fail r }
+
+        // Arm 2's comparison: the stashed w8a16 launch (lane 0, auto ks, smallest shape) against
+        // the CPU f16-mma reference computed above.
+        let dref = blood_inference.max_abs_diff(stash.view_of()[0u64..srows], refv.view_of())
+        std.sys.Stdio.write_out("  CPU f16-mma reference, lane 0, ${s25_name(S25_SMALLEST)} ${srows} x ${scols}: worst |d| vs the w8a16 launch (auto ks) ${dref} (bound ${S25_REF_BOUND})\n")?
+        assert dref <= S25_REF_BOUND
+
+        for si in 0..S25_N_SHAPES {
+            assert shape_worst[si] <= S25_BOUND
+        }
+    }
+}
+
+/// CPU-only: the gate's shape table is exactly glimmer_shapes.blood's own values, the auto-ks
+/// mirror returns the launcher's picks (2, 3, 3, 1, 2), the head's blocks are 6316, and the
+/// live lanes' activation patterns are pairwise distinct.
+test "s25 shape table (CPU-only): matches glimmer_shapes layer_shape/global_shape, auto ks, head blocks" {
+    provide { std.sys.Host } {
+        let want_rows: [u64; 5] = [8704u64, 6656u64, 6656u64, 19968u64, 202112u64]
+        let want_cols: [u64; 5] = [6656u64, 4096u64, 19968u64, 6656u64, 6656u64]
+        let want_ks: [u64; 5] = [2u64, 3u64, 3u64, 1u64, 2u64]
+        for i in 0..S25_N_SHAPES {
+            let (rows, cols) = s25_rows_cols(i)
+            assert rows == want_rows[i]
+            assert cols == want_cols[i]
+            // the table is glimmer_shapes.blood's own readings, not just the literals above
+            let (gc, gr) = if i == S25_HEAD {
+                global_shape(S25_FAMS[i])
+            } else {
+                layer_shape(S25_LAYER, S25_FAMS[i])
+            }
+            assert gr == rows
+            assert gc == cols
+            let off = if i == S25_HEAD {
+                global_offset(S25_FAMS[i])
+            } else {
+                layer_offset(S25_LAYER, S25_FAMS[i])
+            }
+            let ts = if i == S25_HEAD {
+                global_scale(S25_FAMS[i])
+            } else {
+                layer_scale(S25_LAYER, S25_FAMS[i])
+            }
+            assert s25_offset(i) == off
+            assert s25_scale(i) == ts
+            assert ts > 0.0f32
+            let ks = s25_pick_ks(rows, cols, 0u64)
+            assert ks == want_ks[i]
+            let blocks = s25_tiles(rows) * ks
+            if i == S25_HEAD {
+                assert blocks == 6316u64
+            }
+        }
+        // the head ties to the model constants
+        let (hc, hr) = global_shape(G_OUTPUT)
+        assert hr == VOCAB_ROWS
+        assert hc == EMBED
+        assert QGKV_ROWS == 8704u64
+        assert FFN == 19968u64
+        assert EMBED == 6656u64
+        // the smallest shape by rows * cols is the attn output (index S25_SMALLEST)
+        let best: u64 = 0u64
+        let best_prod: u64 = 0u64
+        for i in 0..S25_N_SHAPES {
+            let (r, c) = s25_rows_cols(i)
+            let prod = r * c
+            if i == 0u64 || prod < best_prod {
+                best = i
+                best_prod = prod
+            }
+        }
+        assert best == S25_SMALLEST
+        // the forced-ks mirror: forced values pass through, clamped to the chunk count
+        assert s25_pick_ks(202112u64, 6656u64, 3u64) == 3u64
+        assert s25_pick_ks(6656u64, 4096u64, 99u64) == 16u64
+        // the live lanes' patterns are pairwise distinct, so a column permuted between lanes
+        // cannot hide
+        for a in 0..4u64 {
+            for b in 0..4u64 {
+                if a < b {
+                    let d: f32 = 0.0f32
+                    for c in 0..1024u64 {
+                        let dd = (s25_xval(a, c) - s25_xval(b, c)).abs()
+                        if dd > d { d = dd }
+                    }
+                    assert d > 0.5f32
+                }
+            }
+        }
+        std.sys.Stdio.write_out("s25 shape table (CPU-only): 5 engine shapes match glimmer_shapes layer_shape/global_shape, auto ks (2, 3, 3, 1, 2), head blocks 6316, lane patterns pairwise distinct\n")?
+    }
+}
+
+/// CPU-only: the f32 -> f16 round-to-nearest-even helper the CPU f16-mma reference relies on.
+test "s25 f16 round-to-nearest-even helper (CPU-only)" {
+    provide { std.sys.Host } {
+        assert s25_f32_to_f16(0.0f32) == 0x0000u16
+        assert s25_f32_to_f16(-0.0f32) == 0x8000u16
+        assert s25_f32_to_f16(1.0f32) == 0x3C00u16
+        assert s25_f32_to_f16(-2.0f32) == 0xC000u16
+        assert s25_f32_to_f16(0.5f32) == 0x3800u16
+        assert s25_f32_to_f16(6.0f32) == 0x4600u16
+        assert s25_f32_to_f16(65504.0f32) == 0x7BFFu16
+        assert s25_f32_to_f16(65520.0f32) == 0x7C00u16
+        assert s25_f32_to_f16(1.0e30f32) == 0x7C00u16
+        assert s25_f32_to_f16(5.960464477539063e-08f32) == 0x0001u16
+        assert s25_f32_to_f16(2.9802322387695312e-08f32) == 0x0000u16
+        assert s25_f32_to_f16(8.940696716308594e-08f32) == 0x0002u16
+        // RNE ties in the normal range: 1 + 2^-11 is halfway between 0x3C00 and 0x3C01 and
+        // rounds to the even one; 1 + 2^-10 is exactly 0x3C01
+        assert s25_f32_to_f16(1.00048828125f32) == 0x3C00u16
+        assert s25_f32_to_f16(1.0009765625f32) == 0x3C01u16
+        // round-trip sweep: f32 -> f16 -> f32 stays within half an f16 ulp
+        let vs = blood_inference.pattern(4096u64, 25u64)
+        for i in 0..vs.len() {
+            let x = vs[i]
+            let r = blood_inference.f16_to_f32(s25_f32_to_f16(x))
+            let d = (x - r).abs()
+            assert d <= x.abs() * 0.0005f32 + 6.0e-08f32
+        }
+        std.sys.Stdio.write_out("s25 f16 helper (CPU-only): 15 known vectors (incl. RNE ties, subnormals, overflow) and a 4096-value round-trip within half an ulp\n")?
+    }
+}
