@@ -63,6 +63,17 @@ pub fn loop_dev(card: bool) -> LoopDev needs { cuda.Gpu } fails { cuda.Error } {
     }
 }
 
+/// BLOOD_LOOP=off serves the pack without the loop: the forwards then run pass 0 to N_LAYER on kv0
+/// alone and skip the entry, the core's second pass and the coda re-run. Default (unset) is on.
+pub fn loop_enabled() -> bool needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var("BLOOD_LOOP") else { return true }
+    let b = text_bytes(text)
+    std.bytes.eq(b.view_of(), text_bytes("on").view_of())
+        || std.bytes.eq(b.view_of(), text_bytes("1").view_of())
+        || std.bytes.eq(b.view_of(), text_bytes("true").view_of())
+        || b.len() == 0u64
+}
+
 /// `rms_of(x) = sqrt(mean(x^2) + eps)`, the epsilon inside the root.
 pub fn loop_rms(v: [f32]) -> f32 {
     let sumsq: f32 = 0.0f32

@@ -84,7 +84,7 @@ priv fn audit_ref_run(
     w: RunW,
     lctx: LoopDev,
 ) -> Vec<f32>
-    needs { std.sys.Fs, cuda.Gpu, libm.Math, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let sink: Vec<f32> = Vec.with_capacity(0u64)
     let tail: Vec<f32> = Vec.with_capacity(0u64)

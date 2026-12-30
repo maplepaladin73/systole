@@ -37,7 +37,7 @@ fn generate(
     seed: u64,
     lane: u64,
 ) -> Completion
-    needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Env, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
     let started = std.sys.Clock.now()
     let out: Vec<u32> = Vec.with_capacity(max_new + prompt.len())
@@ -128,7 +128,7 @@ pub struct Answer {
 /// Everything a request can ask for, decided from the parsed head and body alone — no socket, so this is
 /// testable directly.
 pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, kv: KvCache, kv1: KvCache, mut r: Res, w: RunW, lctx: LoopDev, raw: [u8], lane: u64) -> Answer
-    needs { std.sys.Fs, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Env, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
     let .Some(h) = parse_head(raw) else {
         return Answer { status: "400 Bad Request", body: "{\"error\":\"incomplete request head\"}" }

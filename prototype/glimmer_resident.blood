@@ -360,7 +360,7 @@ pub fn forward_looped_res(
     mut phases: Vec<f32>,
     lane: u64 = 0u64,
 ) -> Vec<f32>
-    needs { std.sys.Fs, cuda.Gpu, libm.Math, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     if tokens.len() == 0u64 {
         fail LoadError.NoTokens
@@ -384,15 +384,17 @@ pub fn forward_looped_res(
         if record {
             cuda.Gpu.sync()?
         }
+        let looping = loop_enabled()
         let t_pass0 = std.sys.Clock.now()
-        // pass 0, stopping at the coda: the two streams pass 1 needs are the residual entering core step 0
-        // and the one leaving the last core step
-        for l in 0..CORE_END {
+        // pass 0: to the coda when the loop is on, the whole model when BLOOD_LOOP=off
+        let pass0_end = if looping { CORE_END } else { N_LAYER }
+        for l in 0..pass0_end {
             if l == CORE_START {
                 cuda.Gpu.download_at(mut anchor.view_of_mut(), 0u64, r.resid, 0u64, EMBED)?
             }
             layer_res(mut r, dev, l, pos, kv0, lane, w, 0u64, false, seen)?
         }
+        if looping {
         cuda.Gpu.download_at(mut mprev.view_of_mut(), 0u64, r.resid, 0u64, EMBED)?
         if record {
             cuda.Gpu.sync()?
@@ -445,6 +447,7 @@ pub fn forward_looped_res(
         if record {
             cuda.Gpu.sync()?
             phases.push((std.sys.Clock.now() - t_coda).to_f32() / 1.0e6f32)
+        }
         }
 
         if t + 1u64 == tokens.len() {
@@ -1673,7 +1676,7 @@ pub fn forward_looped_res4(
     mut core_out: Vec<f32>,
     mut phases: Vec<f32>,
 ) -> Logits4
-    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let n = tokens0.len()
     if n == 0u64 {
@@ -1682,6 +1685,7 @@ pub fn forward_looped_res4(
     if tokens1.len() != n || tokens2.len() != n || tokens3.len() != n {
         fail LoadError.NoTokens
     }
+    let looping = loop_enabled()
     let out0 = blood_inference.zeros(VOCAB_ROWS)
     let out1 = blood_inference.zeros(VOCAB_ROWS)
     let out2 = blood_inference.zeros(VOCAB_ROWS)
@@ -1743,8 +1747,9 @@ pub fn forward_looped_res4(
         if capturing {
             cuda.Gpu.graph_begin()?
         }
-        // pass 0, stopping at the coda, keeping the two streams pass 1 needs
-        for l in 0..CORE_END {
+        // pass 0: to the coda when the loop is on, the whole model when BLOOD_LOOP=off
+        let pass0_end = if looping { CORE_END } else { N_LAYER }
+        for l in 0..pass0_end {
             if l == CORE_START {
                 if lctx.card {
                     // Device-side snapshots, stream-ordered with the layers around them: no
@@ -1763,6 +1768,7 @@ pub fn forward_looped_res4(
             layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, kv0, kv0, kv0,
                 kv0, w, 0u64, false, sm.tab)?
         }
+        if looping {
         if lctx.card {
             cuda.Gpu.copy(r0.snap_m, r0.resid, EMBED * 4u64)?
             cuda.Gpu.copy(r1.snap_m, r1.resid, EMBED * 4u64)?
@@ -1866,6 +1872,7 @@ pub fn forward_looped_res4(
         if record && !capturing {
             cuda.Gpu.sync()?
             phases.push((std.sys.Clock.now() - t_coda).to_f32() / 1.0e6f32)
+        }
         }
 
         // The region ends with the coda. A capture instantiates what it recorded and runs it
@@ -2931,6 +2938,7 @@ pub fn forward_prefill(
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     // 8.76: the staging-ring depth, read from BLOOD_ATTN_DEPTH once a chunk; 0 (absent or any
     // other value) is the shipped single-stage kernel.
+    let looping = loop_enabled()
     let attn_depth = attn_depth_env()
     if tokens.len() != PREFILL_K {
         // A short batch is the caller's to split: position j would otherwise need a token it does
@@ -3011,8 +3019,9 @@ pub fn forward_prefill(
         cuda.Gpu.sync()?
     }
     let t_pass0 = std.sys.Clock.now()
-    // pass 0, stopping at the coda, keeping the two streams pass 1 needs
-    for l in 0..CORE_END {
+    // pass 0: to the coda when the loop is on, the whole model when BLOOD_LOOP=off
+    let pass0_end = if looping { CORE_END } else { N_LAYER }
+    for l in 0..pass0_end {
         if l == CORE_START {
             if lctx.card {
                 // Device-side snapshots, stream-ordered with the layers around them: no host
@@ -3039,6 +3048,7 @@ pub fn forward_prefill(
         layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
             dev, l, at, kv0, lane, w, 0u64, false, attn_depth)?
     }
+    if looping {
     if lctx.card {
         cuda.Gpu.copy(r0.snap_m, r0.resid, EMBED * 4u64)?
         cuda.Gpu.copy(r1.snap_m, r1.resid, EMBED * 4u64)?
@@ -3183,6 +3193,7 @@ pub fn forward_prefill(
     if record {
         cuda.Gpu.sync()?
         phases.push((std.sys.Clock.now() - t_coda).to_f32() / 1.0e6f32)
+    }
     }
 
     let t_head = std.sys.Clock.now()
