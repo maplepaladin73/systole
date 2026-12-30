@@ -391,6 +391,12 @@ priv fn r2d_pair(
         iters = iters + 1u64
     }
     let out = slots[0u64].out.clone()
+    // s68: the shim's handle registry holds 4096 buffers and a 4-lane cache is ~445 of them, so
+    // each pair's caches must go back before the next pair allocates -- leaked, the plen-4200
+    // pairs filled the registry and the arm died with cuda.Error AllocFailed (tag 3) after
+    // plen 2100 had passed. Same rule as zz_s7w_chunk64's kv_free block.
+    kv_free(kv0)
+    kv_free(kv1)
     (out, slots[0u64].pos, pace.spec_runs, pace.spec_toks)
 }
 
@@ -453,7 +459,9 @@ test "r2d g1 (GPU, flag-off window): at prompts 2100 and 4200 (ring wrap), spec 
             std.sys.Stdio.write_out("  SKIP: BLOOD_SPEC_DRAFT on -- the flag-off arm runs in the flag-off window; the flag-on window runs g2\n")?
             return
         }
-        assert !spec_draft_on()
+        // s68: assert the parse mirror, not the flag value -- in this flag-off window
+        // BLOOD_SPEC_DRAFT=false (or unset) must be accepted, exactly like arm 1's mirror
+        assert spec_draft_on() == spec_draft_parse(std.sys.Env.var("BLOOD_SPEC_DRAFT"))
         let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
@@ -521,7 +529,8 @@ test "r2d g2 (GPU, flag-on window BLOOD_SPEC_DRAFT=1): at prompts 2100 and 4200,
             std.sys.Stdio.write_out("  SKIP: BLOOD_SPEC_DRAFT unset -- the DFlash arm runs in the flag-on window (BLOOD_SPEC_DRAFT=1); flag-off propose is the stock n-gram drafter (g1, arm 4)\n")?
             return
         }
-        assert spec_draft_on()
+        // s68: the parse mirror, not the flag value, so the assert holds whichever window ran
+        assert spec_draft_on() == spec_draft_parse(std.sys.Env.var("BLOOD_SPEC_DRAFT"))
         let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
