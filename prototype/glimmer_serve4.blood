@@ -1291,11 +1291,12 @@ fn serve_lanes(port: i32, lanes: u64)
         // context cap from BLOOD_SERVE8_CTX, default KV_CONTEXT -- 262144 x 8 lanes is ~10.7 GB of KV
         // and only fits a card with nothing else resident (docs/serve8-design.md's memory math).
         let cap = if lanes == LANES8 { serve8_ctx() } else { KV_CONTEXT }
-        let (kv0, kv1) = kv_new_lanes_fp4(lanes, cap)?
+        // vibe/attn-prec (BLOOD_KV_I16, default off): int16 windowed rings for the serving pair.
+        let (kv0, kv1) = kv_new_lanes_fp4(lanes, cap, kv_i16_on())?
         // The prompt-prefix pool: one cached prompt's KV, so a request that extends it starts
         // prefill at the cut instead of from empty. Allocated once here so no request path
         // ever allocates.
-        let pool = prefix_pool_new()?
+        let pool = prefix_pool_new(kv_i16_on())?
         let full_bytes = kv_bytes(kv0)
         let core_bytes = kv_bytes(kv1)
         std.sys.Stdio.write_out("  kv bytes: full ${full_bytes}, core only ${core_bytes}\n")?
