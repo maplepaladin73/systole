@@ -1,23 +1,29 @@
 /// serve8 engine gate (BLOOD_SERVE8=1, BLOOD_PACK=<pack>): the eight-lane l8 step against the two
 /// four-lane steps and the single-lane reference, on REAL pack shapes -- real weights, real KV,
-/// small context -- comparing the 202112-row logits lane by lane. Plus the per-phase step-time
+/// one env-driven context -- comparing the 202112-row logits lane by lane. Plus the per-phase step-time
 /// breakdown of the l8 step against the fallback, and what the elem8 variant (BLOOD_SERVE8_ELEM8) saves.
 ///
 /// Why this gate exists: the serve8 skeleton's toy gate (zz_s28) proved the w8a16 kernel call
 /// pattern, and zz_s18/zz_s25 proved the kernel itself, but `forward_looped_res_l8` had never run at
 /// engine scale with real KV -- and the s28 window's quick eval lost 4 of 24 tasks at concurrency 8
-/// with parse-level corruption. This gate runs, on one pack and one small context:
+/// with parse-level corruption. This gate runs, on one pack and one context:
 ///
 ///   arm A  the l8 step: one `forward_looped_res_l8`, elem4 form (as shipped), record=true;
 ///   arm B  the fallback: two stock `forward_looped_res4` calls, lanes 0..3 on the cache itself and
 ///          lanes 4..7 through `kv_view4(kv, 4, 5, 6, 7)` -- the fixed dispatch's exact calls;
-///   arm C  the reference: each lane alone through `forward_looped_res` on a one-lane fp4 pair;
+///   arm C  the reference: each lane alone through `forward_looped_res` on a one-lane view of the
+///          gate's pair (no cache of its own);
 ///   arm D  the l8 step again with elem8=true (one `*_8` launch per elementwise site instead of the
 ///          four-lane pair), record=true.
 ///
-/// All four arms start from identical KV state: each lane's prompt is prefilled into its own row of
-/// each pair by the single-lane path, so any cross-lane contamination in an arm shows up as a per-lane
-/// logit difference. Comparisons, per lane over the whole vocab row:
+/// All four arms start from identical KV state and run on ONE eight-lane pair: each lane's prompt is
+/// prefilled into its own row of that pair by the single-lane path, and every arm steps the same
+/// position with the same token, so each step overwrites the one before it -- the arms are idempotent
+/// on one pair, and the reference arm runs through a one-lane view of lane 0, re-prefilled afterwards.
+/// Holding three pairs plus a reference pair beside the pack is what OOM'd the s29 window
+/// (cuda.Error tag 3, AllocFailed) on a shared card; one pair at the env-driven cap fits. Any
+/// cross-lane contamination in an arm still shows up as a per-lane logit difference. Comparisons,
+/// per lane over the whole vocab row:
 ///
 ///   A vs B   the l8 step vs the two four-lane steps -- the parked PR #69/#74 question, at engine
 ///            shapes: bound 0.05, argmax 8/8 (expected ~1e-4, the kernel gates' parity);
@@ -27,7 +33,7 @@
 ///            scale zz_s7 measured for a shared weight read (a pick can flip inside it; the logits
 ///            themselves stay within it).
 ///
-/// Then the timing arm: K decode steps on each arm's pair, timed wall (sync at the end), printed as
+/// Then the timing arm: K decode steps on the pair, timed wall (sync at the end), printed as
 /// ms per step for l8-elem4, l8-elem8 and the two-4-lane fallback, plus the recorded per-phase
 /// breakdown (pass 0 / entry / core / coda / head) of one l8 step and of the fallback's two halves --
 /// the answer to where the l8 step's time goes besides the weight reads.
@@ -35,12 +41,62 @@
 /// Commands (GPU window; run with BLOOD_SERVE8=1 as this header says; needs the pack):
 ///   cd prototype; export PATH=~/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
 ///   BLOOD_SERVE8=1 BLOOD_PACK=<pack> blood test zz_s29_serve8_engine.blood --release --show-output
+///   BLOOD_S29_CTX=<n> caps the KV context (default 32768) when the card is shared with more
 ///   grep: 'SERVE8_ENGINE', 'SERVE8_STEP', 'l8 phases', 'fallback phases'
 namespace glimmer
 
-/// The gate's context cap: small enough to prefill eight lanes quickly, large enough that the spans
-/// are real. The window ring stays KV_RING.
-priv const S29_CAP: u64 = 2048u64
+/// The gate's default context cap: large enough that the global spans are real (at 32768 the
+/// wave-derived group count fills all 255 groups), and sized so ONE eight-lane fp4 pair fits beside
+/// the pack on a shared 32.6 GB card: the full stream alone is 8 lanes x 13 global layers x 288 B x
+/// 32768 = 1.32 GB, the core-only stream 0.41 GB, the pair 1.73 GB, plus ~0.63 GB of per-lane
+/// scratch -- under 2.4 GB of KV in total. The window ring stays KV_RING.
+priv const S29_CAP_DEFAULT: u64 = 32768u64
+
+/// The smallest cap the gate can run at: the longest prompt is 96 tokens and the timing arm steps
+/// five more, so global layers must hold position 101.
+priv const S29_CAP_MIN: u64 = 128u64
+
+/// BLOOD_S29_CTX: the KV context cap the gate allocates its single eight-lane pair at, decimal.
+/// Default 32768; a value below S29_CAP_MIN (or not all digits) falls back to the default.
+priv fn s29_ctx() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("BLOOD_S29_CTX") {
+        .Some(text) => s29_env_u64(text) ?? S29_CAP_DEFAULT,
+        .None => S29_CAP_DEFAULT,
+    }
+}
+
+/// A decimal u64 out of an environment string, or `.None` when it is empty, not all digits, or zero
+/// (the gate's own copy of glimmer_timing's private parser, which is not visible across files).
+priv fn s29_env_u64(s: str) -> Option<u64> {
+    if std.text.len(s) == 0u64 {
+        return .None
+    }
+    let n = 0u64
+    for i in 0..std.text.len(s) {
+        let b = std.text.byte(s, i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        n = n * 10u64 + (b - 48u8).to_u64()
+    }
+    if n < S29_CAP_MIN {
+        return .None
+    }
+    .Some(n)
+}
+
+/// A one-lane view of a wider cache -- `kv_view4`'s single-lane form. The view clones the lane
+/// handle, not the cells: no bytes move, and the reference arm can run on lane `m` of the gate's
+/// one pair without allocating a cache of its own. Like `kv_view4`, the view is a transient
+/// argument, never handed to `kv_free`.
+priv fn s29_view1(c: KvCache, m: u64) -> KvCache fails { KvError } {
+    if m >= c.lanes.len() {
+        fail KvError.BadLane { lane: m }
+    }
+    let lanes: Vec<KvLane> = Vec.with_capacity(1u64)
+    lanes.push(c.lanes[m].clone())
+    KvCache { lanes: lanes, group: c.group, part64: c.part64 }
+}
 
 /// How many decode steps the timing arm runs per step kind.
 priv const S29_STEPS: u64 = 5u64
@@ -167,25 +223,31 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
         let r7 = s29_res(p, g, w)?
         let rr = s29_res(p, g, w)?
 
-        // Three eight-lane pairs (arms A, B, D) and one one-lane fp4 pair (arm C), all at S29_CAP.
-        let (kvA0, kvA1) = kv_new_lanes_fp4(LANES8, S29_CAP)?
-        let (kvB0, kvB1) = kv_new_lanes_fp4(LANES8, S29_CAP)?
-        let (kvC0, kvC1) = kv_new_lanes_fp4(LANES8, S29_CAP)?
-        let ka = kv_new_ranged_auto_fp4(1u64, S29_CAP, KV_RING, 0u64, N_LAYER)?
-        let kb = kv_new_ranged_auto_fp4(1u64, S29_CAP, KV_RING, CORE_START, CORE_END)?
+        // ONE eight-lane fp4 pair at the env-driven cap, shared by every arm (the s29 window's OOM
+        // came from holding three pairs plus a reference pair at once beside the pack on a shared
+        // card). Arms A, B and D each step the same position with the same token, so they overwrite
+        // one another idempotently; the reference arm runs on a one-lane view of lane 0.
+        let cap = s29_ctx()
+        let (kv0, kv1) = kv_new_lanes_fp4(LANES8, cap)?
+        let kref0 = s29_view1(kv0, 0u64)?
+        let kref1 = s29_view1(kv1, 0u64)?
+        std.sys.Stdio.write_out("  s29 ctx cap ${cap} (BLOOD_S29_CTX, default ${S29_CAP_DEFAULT}); one 8-lane pair: full stream ${kv_bytes(kv0)} B, core stream ${kv_bytes(kv1)} B\n")?
 
         let (flat, offs, lens) = s29_prompts()
 
-        // Prefill every lane into its own row of every pair, by the single-lane path, so all arms
-        // start from identical KV. The reference arm prefills into the one-lane pair's lane 0 in the
+        // Prefill every lane into its own row of the pair, by the single-lane path, so all arms
+        // start from identical KV.
+        for i in 0..LANES8 {
+            let pr = s29_slice(flat.view_of(), offs[i], lens[i])
+            s29_prefill(mut rr, dev, p, g, kv0, kv1, w, lctx, i, pr.view_of())?
+        }
+
+        // The reference arm's prefills, into the one-lane view's lane 0 (the pair's lane 0) in the
         // same pass (each prefill overwrites positions 0..len from empty, and attention never reads
         // past the position being computed).
         for i in 0..LANES8 {
             let pr = s29_slice(flat.view_of(), offs[i], lens[i])
-            s29_prefill(mut rr, dev, p, g, kvA0, kvA1, w, lctx, i, pr.view_of())?
-            s29_prefill(mut rr, dev, p, g, kvB0, kvB1, w, lctx, i, pr.view_of())?
-            s29_prefill(mut rr, dev, p, g, kvC0, kvC1, w, lctx, i, pr.view_of())?
-            s29_prefill(mut rr, dev, p, g, ka, kb, w, lctx, 0u64, pr.view_of())?
+            s29_prefill(mut rr, dev, p, g, kref0, kref1, w, lctx, 0u64, pr.view_of())?
         }
 
         // The decode token and position each lane steps at: its prompt's first token at its length.
@@ -212,11 +274,19 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
         t6.push(toks[6u64])
         t7.push(toks[7u64])
 
-        // Arm C first (the reference): one decode step per lane on the one-lane pair.
+        // Arm C first (the reference): one decode step per lane on the one-lane view.
         let refs: Vec<Vec<f32>> = Vec.with_capacity(LANES8)
         for i in 0..LANES8 {
-            let lg = s29_ref_step(mut rr, dev, p, g, ka, kb, w, lctx, toks[i], ats[i])?
+            let lg = s29_ref_step(mut rr, dev, p, g, kref0, kref1, w, lctx, toks[i], ats[i])?
             refs.push(lg)
+        }
+
+        // The reference arm ran on the pair's lane 0: re-prefill every lane so arms A, B and D start
+        // from identical KV, exactly as on a freshly built pair (each arm's step then overwrites its
+        // own position before attending, so the arms share the pair safely).
+        for i in 0..LANES8 {
+            let pr = s29_slice(flat.view_of(), offs[i], lens[i])
+            s29_prefill(mut rr, dev, p, g, kv0, kv1, w, lctx, i, pr.view_of())?
         }
 
         // Arm A: the l8 step, elem4 form, recorded for the phase breakdown.
@@ -226,7 +296,7 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
             mut r7, dev, p, g, t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(), t4.view_of(),
             t5.view_of(), t6.view_of(), t7.view_of(),
             ats[0u64], ats[1u64], ats[2u64], ats[3u64], ats[4u64], ats[5u64], ats[6u64],
-            ats[7u64], kvA0, kvA1, w, lctx, true, mut coreA, mut phA, false)?
+            ats[7u64], kv0, kv1, w, lctx, true, mut coreA, mut phA, false)?
 
         // Arm B: the fallback's exact calls -- lanes 0..3 on the cache itself, lanes 4..7 through
         // the four-lane view, both stock forward_looped_res4, recorded.
@@ -234,12 +304,12 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
         let phB: Vec<f32> = Vec.with_capacity(0u64)
         let ha = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g,
             t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
-            ats[0u64], ats[1u64], ats[2u64], ats[3u64], kvB0, kvB1, w, lctx, true, step_eager(),
+            ats[0u64], ats[1u64], ats[2u64], ats[3u64], kv0, kv1, w, lctx, true, step_eager(),
             mut coreB, mut phB)?
         let coreB2: Vec<f32> = Vec.with_capacity(0u64)
         let phB2: Vec<f32> = Vec.with_capacity(0u64)
-        let v0 = kv_view4(kvB0, 4u64, 5u64, 6u64, 7u64)?
-        let v1 = kv_view4(kvB1, 4u64, 5u64, 6u64, 7u64)?
+        let v0 = kv_view4(kv0, 4u64, 5u64, 6u64, 7u64)?
+        let v1 = kv_view4(kv1, 4u64, 5u64, 6u64, 7u64)?
         let hb = forward_looped_res4(mut r4, mut r5, mut r6, mut r7, dev, p, g,
             t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
             ats[4u64], ats[5u64], ats[6u64], ats[7u64], v0, v1, w, lctx, true, step_eager(),
@@ -252,7 +322,7 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
             mut r7, dev, p, g, t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(), t4.view_of(),
             t5.view_of(), t6.view_of(), t7.view_of(),
             ats[0u64], ats[1u64], ats[2u64], ats[3u64], ats[4u64], ats[5u64], ats[6u64],
-            ats[7u64], kvC0, kvC1, w, lctx, true, mut coreD, mut phD, true)?
+            ats[7u64], kv0, kv1, w, lctx, true, mut coreD, mut phD, true)?
 
         // Gather the arms' logits per lane.
         let armA: Vec<Vec<f32>> = Vec.with_capacity(LANES8)
@@ -308,7 +378,7 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
             std.sys.Stdio.write_out("  lane ${i}: |d| l8-vs-4lane=${dAB} l8-vs-elem8=${dAD} l8-vs-ref=${dAC} 4lane-vs-ref=${dBC}\n") catch { _ => () }
         }
         std.sys.Stdio.write_out("  worst |d|: l8 vs two 4-lane = ${wAB} (bound 0.05, argmax ${agAB}/8); elem8 vs elem4 = ${wAD} (bound 0.05, argmax ${agAD}/8); vs single-lane ref = ${wAC}/${wBC} (batch-noise bound 0.28, argmax ${agAC}/8, ${agBC}/8)\n")?
-        std.sys.Stdio.write_out("SERVE8_ENGINE worst_l8_vs_4lane=${wAB} agree=${agAB} worst_elem8=${wAD} agree_elem8=${agAD} worst_vs_ref=${wAC} worst_4lane_vs_ref=${wBC} agree_ref=${agAC}\n")?
+        std.sys.Stdio.write_out("SERVE8_ENGINE cap=${cap} worst_l8_vs_4lane=${wAB} agree=${agAB} worst_elem8=${wAD} agree_elem8=${agAD} worst_vs_ref=${wAC} worst_4lane_vs_ref=${wBC} agree_ref=${agAC}\n")?
         // The l8-vs-two-4-lane comparison -- the one the parked PR #69/#74 wiring never answered at
         // engine shapes -- must hold at the repo's 0.05 bound with every lane's argmax agreeing.
         assert wAB <= 0.05f32
@@ -351,7 +421,9 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
         std.sys.Stdio.write_out("  total ${totD}\n") catch { _ => () }
 
         // The timing arm: S29_STEPS decode steps per step kind, wall-clock with one sync at the end.
-        // l8 elem4 on pair A, fallback (two halves) on pair B, l8 elem8 on pair C.
+        // l8 elem4 on the pair, the fallback (two halves) on the pair, l8 elem8 on the pair -- the
+        // steps land on positions past the parity arms' and overwrite one another, which timing
+        // does not care about.
         let coreT: Vec<f32> = Vec.with_capacity(0u64)
         let phT: Vec<f32> = Vec.with_capacity(0u64)
         let t0a = std.sys.Clock.now()
@@ -361,7 +433,7 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
                 t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
                 ats[0u64] + 1u64 + k, ats[1u64] + 1u64 + k, ats[2u64] + 1u64 + k,
                 ats[3u64] + 1u64 + k, ats[4u64] + 1u64 + k, ats[5u64] + 1u64 + k,
-                ats[6u64] + 1u64 + k, ats[7u64] + 1u64 + k, kvA0, kvA1, w, lctx, false,
+                ats[6u64] + 1u64 + k, ats[7u64] + 1u64 + k, kv0, kv1, w, lctx, false,
                 mut coreT, mut phT, false)?
         }
         cuda.Gpu.sync()?
@@ -372,9 +444,9 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
             let _ = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g,
                 t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
                 ats[0u64] + 1u64 + k, ats[1u64] + 1u64 + k, ats[2u64] + 1u64 + k,
-                ats[3u64] + 1u64 + k, kvB0, kvB1, w, lctx, false, step_eager(), mut coreT, mut phT)?
-            let w0 = kv_view4(kvB0, 4u64, 5u64, 6u64, 7u64)?
-            let w1 = kv_view4(kvB1, 4u64, 5u64, 6u64, 7u64)?
+                ats[3u64] + 1u64 + k, kv0, kv1, w, lctx, false, step_eager(), mut coreT, mut phT)?
+            let w0 = kv_view4(kv0, 4u64, 5u64, 6u64, 7u64)?
+            let w1 = kv_view4(kv1, 4u64, 5u64, 6u64, 7u64)?
             let _ = forward_looped_res4(mut r4, mut r5, mut r6, mut r7, dev, p, g,
                 t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
                 ats[4u64] + 1u64 + k, ats[5u64] + 1u64 + k, ats[6u64] + 1u64 + k,
@@ -390,14 +462,14 @@ test "serve8 engine parity (BLOOD_SERVE8=1, BLOOD_PACK): l8 step vs two 4-lane s
                 t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
                 ats[0u64] + 1u64 + k, ats[1u64] + 1u64 + k, ats[2u64] + 1u64 + k,
                 ats[3u64] + 1u64 + k, ats[4u64] + 1u64 + k, ats[5u64] + 1u64 + k,
-                ats[6u64] + 1u64 + k, ats[7u64] + 1u64 + k, kvC0, kvC1, w, lctx, false,
+                ats[6u64] + 1u64 + k, ats[7u64] + 1u64 + k, kv0, kv1, w, lctx, false,
                 mut coreT, mut phT, true)?
         }
         cuda.Gpu.sync()?
         let msD = (std.sys.Clock.now() - t0d).to_f32() / 1.0e6f32 / S29_STEPS.to_f32()
 
-        std.sys.Stdio.write_out("  step time at cap ${S29_CAP}, ${S29_STEPS} steps: l8-elem4 ${msA} ms, l8-elem8 ${msD} ms, two 4-lane halves ${msB} ms; l8 vs fallback = ${msA / msB}x, elem8 saves ${msA - msD} ms a step\n")?
-        std.sys.Stdio.write_out("SERVE8_STEP cap=${S29_CAP} steps=${S29_STEPS} l8_elem4_ms=${msA} l8_elem8_ms=${msD} fallback_2x4_ms=${msB} ratio=${msA / msB} elem8_saving_ms=${msA - msD}\n")?
+        std.sys.Stdio.write_out("  step time at cap ${cap}, ${S29_STEPS} steps: l8-elem4 ${msA} ms, l8-elem8 ${msD} ms, two 4-lane halves ${msB} ms; l8 vs fallback = ${msA / msB}x, elem8 saves ${msA - msD} ms a step\n")?
+        std.sys.Stdio.write_out("SERVE8_STEP cap=${cap} steps=${S29_STEPS} l8_elem4_ms=${msA} l8_elem8_ms=${msD} fallback_2x4_ms=${msB} ratio=${msA / msB} elem8_saving_ms=${msA - msD}\n")?
         } catch {
             failure => { p.close()?; fail failure }
         }
