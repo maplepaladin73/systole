@@ -378,9 +378,14 @@ priv fn r2d_pair(
     let pace = pace_new()
     let iters = 0u64
     while !all_done(slots.view_of()) && iters < 1200u64 {
+        // s66 fix: the call shape is zz_s36 g1's exactly -- the eager (non-spec) arm passes
+        // `false` and takes the schedule's default spec_k (8), the spec arm passes
+        // `true, 16u64` (s36 g1 runs precisely these two forms). The old `spec, 16u64` for
+        // both arms was the r2d-only divergence in spec flags from the proven s36 g1 shape.
+        let k_arg = if spec { 16u64 } else { 8u64 }
         let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, 1u64,
             ChunkPick.MostRemaining, move pace, mut r0, mut r1, mut r2, mut r3, mut r4,
-            mut r5, mut r6, mut r7, move slots, spec, 16u64) catch { failure => fail failure }
+            mut r5, mut r6, mut r7, move slots, spec, k_arg) catch { failure => fail failure }
         slots = stepped.slots
         pace = stepped.pace
         iters = iters + 1u64
@@ -395,6 +400,42 @@ priv fn r2d_prompt(plen: u64) -> Vec<u32> {
         pr.push(279u32)
     }
     pr
+}
+
+/// The first index where the two streams differ (`min(len)` when they agree).
+priv fn r2d_first_bad(a: [u32], b: [u32]) -> u64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for j in 0..n {
+        if a[j] != b[j] {
+            return j
+        }
+    }
+    n
+}
+
+/// s66 diagnosis for a red g1/g2 arm: prints the first mismatching token index with the
+/// draft(spec) vs eager token ids there, then both streams, and returns the index (== want
+/// when the streams agree, so the arm can assert on it).
+priv fn r2d_report(arm: str, plen: u64, spec: [u32], eager: [u32], want: u64) -> u64
+    needs { std.sys.Stdio } {
+    let bad = r2d_first_bad(spec, eager)
+    if bad < want {
+        let st = spec[bad]
+        let et = eager[bad]
+        std.sys.Stdio.write_out("  ${arm} plen ${plen}: FIRST MISMATCH at j=${bad}: spec id ${st} vs eager id ${et}\n") catch { _ => () }
+        std.sys.Stdio.write_out("  ${arm} plen ${plen} spec stream:") catch { _ => () }
+        for j in 0..want {
+            let t = spec[j]
+            std.sys.Stdio.write_out(" ${t}") catch { _ => () }
+        }
+        std.sys.Stdio.write_out("\n  ${arm} plen ${plen} eager stream:") catch { _ => () }
+        for j in 0..want {
+            let t = eager[j]
+            std.sys.Stdio.write_out(" ${t}") catch { _ => () }
+        }
+        std.sys.Stdio.write_out("\n") catch { _ => () }
+    }
+    bad
 }
 
 test "r2d g1 (GPU, flag-off window): at prompts 2100 and 4200 (ring wrap), spec output is token-identical to non-spec with BLOOD_SPEC_DRAFT unset" {
@@ -448,6 +489,9 @@ test "r2d g1 (GPU, flag-off window): at prompts 2100 and 4200 (ring wrap), spec 
             assert eager.len() == want
             assert spec.len() == want
             assert runs > 0u64
+            // s66: on a mismatch, say where and what first (first differing index + both
+            // streams' ids), then the identity assert below fires as before
+            assert r2d_report("r2d g1", plen, spec.view_of(), eager.view_of(), want) == want
             for j in 0..want {
                 assert spec[j] == eager[j]
             }
@@ -512,7 +556,9 @@ test "r2d g2 (GPU, flag-on window BLOOD_SPEC_DRAFT=1): at prompts 2100 and 4200,
             assert spec.len() == want
             assert runs > 0u64
             // lossless: the DFlash-proposed lane answers the eager arm token for token, at a
-            // wrapping context, with the draft model on
+            // wrapping context, with the draft model on. s66: on a mismatch, report the first
+            // differing index and both streams' ids before the assert fires.
+            assert r2d_report("r2d g2", plen, spec.view_of(), eager.view_of(), want) == want
             for j in 0..want {
                 assert spec[j] == eager[j]
             }
