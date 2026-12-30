@@ -4528,6 +4528,20 @@ static void * g_kernel_gemm_w8a16 = 0;
 static void * g_kernel_gemm_p64 = 0;
 static void * g_kernel_a4_quant = 0;
 static void * g_kernel_gemm_a4 = 0;
+/* WORKPLAN-R2 item C1 (PR #91): BLOOD_GEMM_A4_TILE (default unset) -- an alternative tile /
+   ring / block order for gemm_nvfp4_a4, compiled by bi_kernels_init as the renamed twin
+   gemm_nvfp4_a4_t when the env parses to a valid non-default config.  Every value keeps the
+   per-element mma order (K chunk A4_CH = 128 = 2 x m16n8k64, ascending), so the twin is
+   bit-identical to the stock kernel; the zz gate asserts it.  With the env unset nothing
+   here is used: the module, the launch and the output stay byte-identical to origin/main.
+   bi_a4_set_tile overrides the env-derived mode at runtime (gate use). */
+static void * g_kernel_gemm_a4_t = 0;
+static int g_a4_tile_env = 0;       /* env-derived mode: 0 stock, 1 tiled */
+static int g_a4_tile_override = -1; /* bi_a4_set_tile override, -1 = follow the env */
+static int g_a4_env_parsed = 0;
+static int g_a4_br = 128, g_a4_bt = 64, g_a4_st = 4, g_a4_pf = 3;
+static int g_a4_threads = 256, g_a4_minb = 1, g_a4_gorder = 0;
+static int g_a4_smem = 55296;
 static void * g_kernel_a4_ref = 0;
 static void * g_kernel_embd_dequant = 0;
 static void * g_kernel_p64_cvt_x = 0;
@@ -10446,19 +10460,62 @@ static const char * BI_A4_SRC =
     "//   code = e2m1(v * inv)    -- basalt fp4_dense_quant.cu:29-51.\n"
     "// The product then is y[t][r] = ts * gs[t] * sum_k dequant_w * dequant_x.\n"
     "\n"
+    "// Tile shape, ring geometry and block order of the W4A4 GEMM.  The guarded values are\n"
+    "// the shipped 128x64 tile / 256 threads / 4 stages / prefetch 3.  WORKPLAN-R2 item C1\n"
+    "// (BLOOD_GEMM_A4_TILE, default unset) makes bi_kernels_init compile a second, renamed\n"
+    "// copy of this whole source (gemm_nvfp4_a4_t) with different values here; every guard\n"
+    "// keeps the flag-off compile identical to origin/main.  A4_CH is deliberately NOT\n"
+    "// parameterizable: the 128-value K chunk (2 x m16n8k64, ascending c) fixes the\n"
+    "// per-element mma order, which is what makes every tile variant bit-identical to stock.\n"
+    "#ifndef A4_BR\n"
     "#define A4_BR 128\n"
+    "#endif\n"
+    "#ifndef A4_BT\n"
     "#define A4_BT 64\n"
+    "#endif\n"
+    "#ifndef A4_THREADS\n"
     "#define A4_THREADS 256\n"
+    "#endif\n"
+    "#ifndef A4_ST\n"
     "#define A4_ST 4\n"
+    "#endif\n"
+    "#ifndef A4_PF\n"
     "#define A4_PF 3\n"
+    "#endif\n"
+    "#ifndef A4_MINB\n"
+    "#define A4_MINB 1\n"
+    "#endif\n"
+    "#ifndef A4_GORDER\n"
+    "#define A4_GORDER 0\n"
+    "#endif\n"
+    "#ifndef A4_CH\n"
     "#define A4_CH 128\n"
+    "#endif\n"
+    "#ifndef A4_GB\n"
     "#define A4_GB 64\n"
+    "#endif\n"
+    "#ifndef A4_SC\n"
     "#define A4_SC 8\n"
+    "#endif\n"
+    "#ifndef A4_MM\n"
+    "#define A4_MM (A4_BT / 16)\n"
+    "#endif\n"
+    "#ifndef A4_WK\n"
+    "#define A4_WK (A4_BR * 4 / A4_THREADS)\n"
+    "#endif\n"
+    "#ifndef A4_AK\n"
+    "#define A4_AK ((A4_BT * 4 + A4_THREADS - 1) / A4_THREADS)\n"
+    "#endif\n"
+    "#ifndef A4_SMEM\n"
     "#define A4_SMEM (A4_ST * (A4_BR * A4_GB + A4_BR * A4_SC + A4_BT * A4_GB + A4_BT * A4_SC))\n"
+    "#endif\n"
     "\n"
     "__device__ __forceinline__ float a4_abs(float v) { return v < 0.0f ? -v : v; }\n"
     "\n"
     "// ---- activation quantizer: one block a token row, 256 threads -----------------\n"
+    "// (skipped in the tile twin: its smax[8] assumes the stock 8 warps, and the host only\n"
+    "// ever launches the stock quantizer)\n"
+    "#ifndef A4_NO_QUANT\n"
     "extern \"C\" __global__ __launch_bounds__(A4_THREADS) void a4_quantize_rows(\n"
     "    const float * __restrict__ x,\n"
     "    unsigned char * __restrict__ codes,\n"
@@ -10552,6 +10609,7 @@ static const char * BI_A4_SRC =
     "    scales[(long long) t * nb + gi] = (unsigned char) sb;\n"
     "  }\n"
     "}\n"
+    "#endif\n"
     "\n"
     "// ---- the W4A4 GEMM ------------------------------------------------------------\n"
     "__device__ __forceinline__ unsigned a4_smem(const void * p) {\n"
@@ -10592,7 +10650,7 @@ static const char * BI_A4_SRC =
     "// wcodes/wscales: the pack's device plane [rows][cols/2] / [rows][cols/16].\n"
     "// acodes/ascales: a4_quantize_rows output [tokens][cols/2] / [tokens][cols/16],\n"
     "// gs: [tokens].  y: [tokens][rows] f32.\n"
-    "extern \"C\" __global__ __launch_bounds__(A4_THREADS, 1) void gemm_nvfp4_a4(\n"
+    "extern \"C\" __global__ __launch_bounds__(A4_THREADS, A4_MINB) void gemm_nvfp4_a4(\n"
     "    const unsigned char * __restrict__ wcodes,\n"
     "    const unsigned char * __restrict__ wscales,\n"
     "    const unsigned char * __restrict__ acodes,\n"
@@ -10604,8 +10662,14 @@ static const char * BI_A4_SRC =
     "  const int warp = tid >> 5;\n"
     "  const int lane = tid & 31;\n"
     "  const int tok_tiles = (tokens + A4_BT - 1) / A4_BT;\n"
+    "  const int row_tiles = (rows + A4_BR - 1) / A4_BR;\n"
+    "#if A4_GORDER == 0\n"
     "  const int tok_tile = (int) blockIdx.x % tok_tiles;\n"
     "  const int row_tile = (int) blockIdx.x / tok_tiles;\n"
+    "#else\n"
+    "  const int row_tile = (int) blockIdx.x % row_tiles;\n"
+    "  const int tok_tile = (int) blockIdx.x / row_tiles;\n"
+    "#endif\n"
     "  const int first = row_tile * A4_BR;\n"
     "  const int token_begin = tok_tile * A4_BT;\n"
     "  const int ngroups = cols >> 4;\n"
@@ -10620,7 +10684,7 @@ static const char * BI_A4_SRC =
     "\n"
     "  auto a4_stage = [&](int c, int slot) {\n"
     "    #pragma unroll\n"
-    "    for (int k = 0; k < 2; ++k) {\n"
+    "    for (int k = 0; k < A4_WK; ++k) {\n"
     "      const int p = tid + k * A4_THREADS;\n"
     "      const int r = p >> 2;\n"
     "      const int j = p & 3;\n"
@@ -10631,15 +10695,19 @@ static const char * BI_A4_SRC =
     "      const int swz = j ^ ((r >> 1) & 3);\n"
     "      a4_cp16(a4_smem(swc + slot * (A4_BR * A4_GB) + r * A4_GB + swz * 16), src, live);\n"
     "    }\n"
-    "    {\n"
-    "      const int r = tid >> 2;\n"
-    "      const int j = tid & 3;\n"
+    "    #pragma unroll\n"
+    "    for (int k = 0; k < A4_AK; ++k) {\n"
+    "      const int p = tid + k * A4_THREADS;\n"
+    "      if (p < A4_BT * 4) {\n"
+    "      const int r = p >> 2;\n"
+    "      const int j = p & 3;\n"
     "      const int gtok = token_begin + r;\n"
     "      const long long off = (long long) c * A4_GB + (long long) j * 16;\n"
     "      const bool live = (gtok < tokens) && (off + 16 <= halfcols);\n"
     "      const unsigned char * src = acodes + (live ? (long long) gtok * halfcols + off : 0);\n"
     "      const int swz = j ^ ((r >> 1) & 3);\n"
     "      a4_cp16(a4_smem(sac + slot * (A4_BT * A4_GB) + r * A4_GB + swz * 16), src, live);\n"
+    "      }\n"
     "    }\n"
     "    if (tid < A4_BR) {\n"
     "      const int r = tid;\n"
@@ -10666,9 +10734,9 @@ static const char * BI_A4_SRC =
     "    else a4_commit();\n"
     "  }\n"
     "\n"
-    "  float acc[4][2][4];\n"
+    "  float acc[A4_MM][2][4];\n"
     "  #pragma unroll\n"
-    "  for (int mm = 0; mm < 4; ++mm)\n"
+    "  for (int mm = 0; mm < A4_MM; ++mm)\n"
     "    #pragma unroll\n"
     "    for (int mn = 0; mn < 2; ++mn)\n"
     "      #pragma unroll\n"
@@ -10693,17 +10761,17 @@ static const char * BI_A4_SRC =
     "    const unsigned char * as = sas + slot * (A4_BT * A4_SC);\n"
     "    #pragma unroll\n"
     "    for (int k64 = 0; k64 < 2; ++k64) {\n"
-    "      unsigned af[4][4];\n"
+    "      unsigned af[A4_MM][4];\n"
     "      #pragma unroll\n"
-    "      for (int mm = 0; mm < 4; ++mm) {\n"
+    "      for (int mm = 0; mm < A4_MM; ++mm) {\n"
     "        const int row = mm * 16 + a_row_offset;\n"
     "        const int lb = k64 * 32 + a_column_byte;\n"
     "        const int pb = ((lb >> 4) ^ ((row >> 1) & 3)) * 16 + (lb & 15);\n"
     "        a4_ldmatrix_x4(af[mm][0], af[mm][1], af[mm][2], af[mm][3], a4_smem(ac + row * A4_GB + pb));\n"
     "      }\n"
-    "      unsigned asc[4];\n"
+    "      unsigned asc[A4_MM];\n"
     "      #pragma unroll\n"
-    "      for (int mm = 0; mm < 4; ++mm)\n"
+    "      for (int mm = 0; mm < A4_MM; ++mm)\n"
     "        asc[mm] = *(const unsigned *) (as + (mm * 16 + sfa_row) * A4_SC + k64 * 4);\n"
     "      unsigned bf[2][2];\n"
     "      {\n"
@@ -10717,7 +10785,7 @@ static const char * BI_A4_SRC =
     "      for (int mn = 0; mn < 2; ++mn)\n"
     "        bsc[mn] = *(const unsigned *) (ws + (warp * 16 + mn * 8 + sfb_row) * A4_SC + k64 * 4);\n"
     "      #pragma unroll\n"
-    "      for (int mm = 0; mm < 4; ++mm)\n"
+    "      for (int mm = 0; mm < A4_MM; ++mm)\n"
     "        #pragma unroll\n"
     "        for (int mn = 0; mn < 2; ++mn)\n"
     "          a4_mma(acc[mm][mn], af[mm], bf[mn][0], bf[mn][1], asc[mm], bsc[mn]);\n"
@@ -10731,7 +10799,7 @@ static const char * BI_A4_SRC =
     "  // epilogue: d[0],d[1] = token (lane>>2), weight rows 2t4, 2t4+1 of the\n"
     "  // fragment; d[2],d[3] = token (lane>>2)+8 (fp4_dense_tile.cuh:265-285).\n"
     "  #pragma unroll\n"
-    "  for (int mm = 0; mm < 4; ++mm) {\n"
+    "  for (int mm = 0; mm < A4_MM; ++mm) {\n"
     "    const int t0 = token_begin + mm * 16 + (lane >> 2);\n"
     "    const int t1 = t0 + 8;\n"
     "    const float g0 = (t0 < tokens) ? gs[t0] * ts : 0.0f;\n"
@@ -10955,6 +11023,68 @@ static const char * BI_EMBD_SRC =
     "}\n"
     "\n";
 
+/* BLOOD_GEMM_A4_TILE grammar: "BRxBTxSTxPFxTHREADS[xMINB[xGORDER]]" (5 to 7 fields).
+   Fills v with the parsed fields (defaults for a missing tail) and returns the field
+   count, or returns 0 when the string is not a config. */
+static int bi_a4_tile_fields(const char * e, int v[7]) {
+    if (e == 0) return 0;
+    int n = 0;
+    const char * p = e;
+    for (;;) {
+        if (n >= 7) return 0;
+        char * end = 0;
+        long x = strtol(p, &end, 10);
+        if (end == p || x < 0 || x > 4096) return 0;
+        v[n++] = (int) x;
+        if (*end == 0) break;
+        if (*end != 'x' && *end != 'X') return 0;
+        p = end + 1;
+        if (*p == 0) return 0;
+    }
+    return n >= 5 ? n : 0;
+}
+
+/* Validates a parsed config and fills the outputs; returns 1.  The constraints mirror
+   the kernel's structure: the B fragment covers warp*16 rows, so BR must be THREADS/2; the
+   token tile is A4_MM*16 with BT <= THREADS (the scale staging is one cp8 a thread); the
+   ring needs 1 <= PF < ST <= 8; the smem must fit the sm_120 opt-in per-block cap. */
+static int bi_a4_tile_config(const char * e, int * br, int * bt, int * st, int * pf,
+                             int * threads, int * minb, int * gorder, int * smem) {
+    int v[7] = {128, 64, 4, 3, 256, 1, 0};
+    int n = bi_a4_tile_fields(e, v);
+    if (n == 0) return 0;
+    int b = v[0], t = v[1], s = v[2], f = v[3], th = v[4];
+    int mb = n >= 6 ? v[5] : 1;
+    int go = n >= 7 ? v[6] : 0;
+    if (th != 128 && th != 256 && th != 512) return 0;
+    if (b != th / 2) return 0;
+    if (t <= 0 || t % 16 != 0 || t > th) return 0;
+    if (s < 2 || s > 8 || f < 1 || f >= s) return 0;
+    if (mb < 1 || mb > 4) return 0;
+    if (go != 0 && go != 1) return 0;
+    long sm = (long) s * (72L * b + 72L * t);
+    if (sm > 227L * 1024L) return 0;
+    *br = b; *bt = t; *st = s; *pf = f; *threads = th; *minb = mb; *gorder = go;
+    *smem = (int) sm;
+    return 1;
+}
+
+/* Reads BLOOD_GEMM_A4_TILE once.  A valid non-default config selects mode 1 and records the
+   geometry; anything else (unset, empty, invalid, or exactly the stock config) leaves mode 0,
+   in which case bi_kernels_init compiles no twin and every launch is the shipped one. */
+static void bi_a4_read_env(void) {
+    if (g_a4_env_parsed != 0) return;
+    g_a4_env_parsed = 1;
+    const char * e = getenv("BLOOD_GEMM_A4_TILE");
+    int br, bt, st, pf, th, mb, go, sm;
+    if (e != 0 && bi_a4_tile_config(e, &br, &bt, &st, &pf, &th, &mb, &go, &sm) &&
+        (br != 128 || bt != 64 || st != 4 || pf != 3 || th != 256 || mb != 1 || go != 0)) {
+        g_a4_tile_env = 1;
+        g_a4_br = br; g_a4_bt = bt; g_a4_st = st; g_a4_pf = pf;
+        g_a4_threads = th; g_a4_minb = mb; g_a4_gorder = go; g_a4_smem = sm;
+    }
+}
+
 static int32_t bi_kernels_init(void) {
     if (g_kernel_state != 0) {
         return g_kernel_state < 0 ? g_kernel_state : 0;
@@ -10999,9 +11129,56 @@ static int32_t bi_kernels_init(void) {
 
     // One translation unit from two sources: the kernels above and the four-lane attention
     // pair, which needs KVC_DIM and the other defines.
-    const char * const bi_src_parts[] = {BI_KERNEL_SRC, BI_LORA_L4_SRC, BI_KV_L4_SRC,
+    //
+    // WORKPLAN-R2 item C1 (PR #91): with BLOOD_GEMM_A4_TILE set to a valid non-default
+    // config, a renamed second copy of BI_A4_SRC is appended -- the prelude overrides the
+    // tile macros and #define-renames every a4_* / gemm_nvfp4_a4 identifier to a4t_* /
+    // gemm_nvfp4_a4_t, the postlude #undefs again -- so the stock gemm_nvfp4_a4 and the
+    // tile twin gemm_nvfp4_a4_t coexist in one module.  Unset / invalid / stock-valued:
+    // no prelude, no twin, the source string is exactly the flag-off one.
+    bi_a4_read_env();
+    char a4_prelude[2304];
+    char a4_postlude[1152];
+    a4_prelude[0] = 0;
+    a4_postlude[0] = 0;
+    if (g_a4_tile_env != 0) {
+        snprintf(a4_prelude, sizeof a4_prelude,
+                 "#undef A4_BR\n#undef A4_BT\n#undef A4_THREADS\n#undef A4_ST\n#undef A4_PF\n"
+                 "#undef A4_MINB\n#undef A4_GORDER\n#undef A4_CH\n#undef A4_GB\n#undef A4_SC\n"
+                 "#undef A4_MM\n#undef A4_WK\n#undef A4_AK\n#undef A4_SMEM\n"
+                 "#define A4_BR %d\n#define A4_BT %d\n#define A4_THREADS %d\n#define A4_ST %d\n"
+                 "#define A4_PF %d\n#define A4_MINB %d\n#define A4_GORDER %d\n"
+                 "#define a4_abs a4t_abs\n#define a4_quantize_rows a4t_quantize_rows\n"
+                 "#define a4_smem a4t_smem\n#define a4_cp16 a4t_cp16\n#define a4_cp8 a4t_cp8\n"
+                 "#define a4_commit a4t_commit\n#define a4_wait a4t_wait\n"
+                 "#define a4_ldmatrix_x4 a4t_ldmatrix_x4\n#define a4_mma a4t_mma\n"
+                 "#define gemm_nvfp4_a4 gemm_nvfp4_a4_t\n#define a4_e2m1 a4t_e2m1\n"
+                 "#define a4_e4m3 a4t_e4m3\n#define a4_ref a4t_ref\n"
+                 "#define A4_NO_QUANT\n",
+                 g_a4_br, g_a4_bt, g_a4_threads, g_a4_st, g_a4_pf, g_a4_minb, g_a4_gorder);
+        snprintf(a4_postlude, sizeof a4_postlude,
+                 "#undef A4_BR\n#undef A4_BT\n#undef A4_THREADS\n#undef A4_ST\n#undef A4_PF\n"
+                 "#undef A4_MINB\n#undef A4_GORDER\n#undef A4_CH\n#undef A4_GB\n#undef A4_SC\n"
+                 "#undef A4_MM\n#undef A4_WK\n#undef A4_AK\n#undef A4_SMEM\n"
+                 "#undef a4_abs\n#undef a4_quantize_rows\n#undef a4_smem\n#undef a4_cp16\n"
+                 "#undef a4_cp8\n#undef a4_commit\n#undef a4_wait\n#undef a4_ldmatrix_x4\n"
+                 "#undef a4_mma\n#undef gemm_nvfp4_a4\n#undef a4_e2m1\n#undef a4_e4m3\n"
+                 "#undef a4_ref\n#undef A4_NO_QUANT\n");
+    }
+    const char * const bi_src_base[] = {BI_KERNEL_SRC, BI_LORA_L4_SRC, BI_KV_L4_SRC,
                                          BI_KV_F_SRC, BI_KV_M_SRC, BI_KV_MP_SRC, BI_KV_M4_SRC,
                                          BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, BI_W4A16_SRC, BI_W8A16_SRC, BI_P64_SRC, BI_A4_SRC, BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, BI_ATTN_H32_R16_SRC, BI_ATTN_H32_F32_SRC, BI_CHUNK64_SRC, BI_EMBD_SRC, 0};
+    const char * bi_src_parts[32];
+    int nparts = 0;
+    for (int i = 0; bi_src_base[i] != 0; ++i) {
+        bi_src_parts[nparts++] = bi_src_base[i];
+    }
+    if (g_a4_tile_env != 0) {
+        bi_src_parts[nparts++] = a4_prelude;
+        bi_src_parts[nparts++] = BI_A4_SRC;
+        bi_src_parts[nparts++] = a4_postlude;
+    }
+    bi_src_parts[nparts] = 0;
     size_t src_len = 1;
     for (int i = 0; bi_src_parts[i] != 0; ++i) {
         src_len += strlen(bi_src_parts[i]);
@@ -11262,6 +11439,7 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_gemm_p64, mod, "gemm_nvfp4_p64") != 0
         || cu_fn(&fn_a4_quant, mod, "a4_quantize_rows") != 0
         || cu_fn(&fn_gemm_a4, mod, "gemm_nvfp4_a4") != 0
+        || (g_a4_tile_env != 0 && cu_fn(&g_kernel_gemm_a4_t, mod, "gemm_nvfp4_a4_t") != 0)
         || cu_fn(&fn_a4_ref, mod, "a4_ref") != 0
         || cu_fn(&fn_p64_cvt_x, mod, "p64_cvt_x") != 0
         || cu_fn(&fn_x_split8, mod, "x_split8i") != 0
@@ -14850,8 +15028,20 @@ int32_t bi_gemm_nvfp4_a4(int64_t wcodes, int64_t wscales, int64_t acodes, int64_
         s_y->bytes < (bi_size_t) (tokens * rows * 4)) {
         return BI_ERR_SIZE_MISMATCH;
     }
-    int64_t row_tiles = (rows + 127) / 128;
-    int64_t tok_tiles = (tokens + 63) / 64;
+    /* WORKPLAN-R2 item C1: mode 1 (BLOOD_GEMM_A4_TILE, or bi_a4_set_tile(1)) launches the
+       tile twin with its own tile / threads / smem geometry; mode 0 is exactly the shipped
+       launch (128x64 tile, 256 threads, 55,296 B smem, token-tile-fastest grid). */
+    int a4_mode = g_a4_tile_override >= 0 ? g_a4_tile_override : g_a4_tile_env;
+    if (a4_mode != 0 && g_kernel_gemm_a4_t == 0) {
+        return BI_ERR_KERNEL_LOAD;
+    }
+    int a4_br = a4_mode != 0 ? g_a4_br : 128;
+    int a4_bt = a4_mode != 0 ? g_a4_bt : 64;
+    int a4_threads = a4_mode != 0 ? g_a4_threads : 256;
+    int a4_smem = a4_mode != 0 ? g_a4_smem : 55296;
+    void * a4_fn = a4_mode != 0 ? g_kernel_gemm_a4_t : g_kernel_gemm_a4;
+    int64_t row_tiles = (rows + a4_br - 1) / a4_br;
+    int64_t tok_tiles = (tokens + a4_bt - 1) / a4_bt;
     int64_t gx = row_tiles * tok_tiles;
     if (gx <= 0 || gx > 0x7fffffff) {
         return BI_ERR_SIZE_MISMATCH;
@@ -14871,22 +15061,49 @@ int32_t bi_gemm_nvfp4_a4(int64_t wcodes, int64_t wscales, int64_t acodes, int64_
                      &i_rows, &i_cols, &ts, &i_tokens};
     // dynamic smem 55,296 B > 48 KB: one-time opt-in (attribute 8 = MAX_DYNAMIC_SHARED)
     static int smem_ready_a4 = 0;
-    if (smem_ready_a4 == 0) {
+    static int smem_ready_a4_t = 0;
+    if (a4_mode == 0) {
+        if (smem_ready_a4 == 0) {
+            static const char * const attr_drv_names[] = {"libcuda.so.1", "libcuda.so", 0};
+            void * attr_drv = bi_dlopen_first(attr_drv_names);
+            typedef int (*bi_fn_cufattr)(void *, int, int, void *);
+            bi_fn_cufattr cu_fattr = (bi_fn_cufattr) dlsym(attr_drv, "cuFuncSetAttribute");
+            if (cu_fattr == 0 || cu_fattr(g_kernel_gemm_a4, 8, 55296, 0) != 0) {
+                return BI_ERR_KERNEL_LAUNCH;
+            }
+            smem_ready_a4 = 1;
+        }
+    } else if (a4_smem > 48 * 1024 && smem_ready_a4_t == 0) {
         static const char * const attr_drv_names[] = {"libcuda.so.1", "libcuda.so", 0};
         void * attr_drv = bi_dlopen_first(attr_drv_names);
         typedef int (*bi_fn_cufattr)(void *, int, int, void *);
         bi_fn_cufattr cu_fattr = (bi_fn_cufattr) dlsym(attr_drv, "cuFuncSetAttribute");
-        if (cu_fattr == 0 || cu_fattr(g_kernel_gemm_a4, 8, 55296, 0) != 0) {
+        if (cu_fattr == 0 || cu_fattr(a4_fn, 8, a4_smem, 0) != 0) {
             return BI_ERR_KERNEL_LAUNCH;
         }
-        smem_ready_a4 = 1;
+        smem_ready_a4_t = 1;
     }
-    int rc = launch(g_kernel_gemm_a4, (unsigned) gx, 1, 1, 256, 1, 1, 55296,
-                    (void *) stream(), args, 0);
+    int rc = launch(a4_fn, (unsigned) gx, 1, 1, (unsigned) a4_threads, 1, 1,
+                    (unsigned) a4_smem, (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }
     return 0;
+}
+
+// BLOOD_GEMM_A4_TILE (WORKPLAN-R2 item C1, default unset): runtime override of the mode
+// bi_kernels_init derived from the env, so a gate can run the stock kernel and the tile
+// twin in one process.  v != 0 selects the twin (compiled only when the env was set --
+// bi_gemm_nvfp4_a4 then refuses with BI_ERR_KERNEL_LOAD), v == 0 the stock kernel.
+int32_t bi_a4_set_tile(int64_t v) {
+    g_a4_tile_override = (v < 0) ? -1 : ((v != 0) ? 1 : 0);
+    return 0;
+}
+
+// The effective gemm_nvfp4_a4 mode: 0 stock, 1 tile twin.
+int32_t bi_a4_tile_mode(void) {
+    bi_a4_read_env();
+    return g_a4_tile_override >= 0 ? g_a4_tile_override : g_a4_tile_env;
 }
 
 int32_t bi_a4_ref(int64_t wcodes, int64_t wscales, int64_t acodes, int64_t ascales,
