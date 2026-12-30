@@ -360,7 +360,7 @@ priv fn r2d_pair(
     plen: u64,
     want: u64,
     spec: bool,
-) -> (Vec<u32>, u64, u64)
+) -> (Vec<u32>, u64, u64, u64)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let cap = plen + want + CHUNK64
@@ -391,13 +391,19 @@ priv fn r2d_pair(
         iters = iters + 1u64
     }
     let out = slots[0u64].out.clone()
-    (out, pace.spec_runs, pace.spec_toks)
+    (out, slots[0u64].pos, pace.spec_runs, pace.spec_toks)
 }
 
 priv fn r2d_prompt(plen: u64) -> Vec<u32> {
+    // s67: zz_s36 g1's exact prompt construction -- a zero-filled buffer of the prompt
+    // length with every entry set to token 279 by index over 0..plen (s36 g1: `let pr:
+    // [u32; 2100] = [0u32; 2100]; for i in 0..plen { pr[i] = 279u32 }`).
     let pr: Vec<u32> = Vec.with_capacity(plen)
     for _ in 0..plen {
-        pr.push(279u32)
+        pr.push(0u32)
+    }
+    for i in 0..plen {
+        pr[i] = 279u32
     }
     pr
 }
@@ -482,12 +488,17 @@ test "r2d g1 (GPU, flag-off window): at prompts 2100 and 4200 (ring wrap), spec 
         let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
 
         let want = 24u64
+        // s67: print the env the arm runs under, exactly like zz_s36 g1's env line
+        std.sys.Stdio.write_out("  r2d env: BLOOD_KV_I16=${kv_i16_on()} BLOOD_SPEC_K=${spec_k_env()} BLOOD_SPEC_W=${spec_w_env()} ALWAYS=${spec_always_on()} FEED=${spec_feed_on()} BLOOD_SPEC_DRAFT=${spec_draft_on()}\n") catch { _ => () }
         for plen in [2100u64, 4200u64] {
-            let (eager, _, _) = r2d_pair(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, false) catch { failure => { p.close()?; fail failure } }
-            let (spec, runs, toks) = r2d_pair(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, true) catch { failure => { p.close()?; fail failure } }
+            let (eager, epos, _, _) = r2d_pair(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, false) catch { failure => { p.close()?; fail failure } }
+            let (spec, spos, runs, toks) = r2d_pair(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, true) catch { failure => { p.close()?; fail failure } }
             std.sys.Stdio.write_out("  r2d g1 plen ${plen}: eager ${eager.len()} toks, spec ${spec.len()} toks, verifies ${runs}, accepted ${toks}\n") catch { _ => () }
             assert eager.len() == want
             assert spec.len() == want
+            // s67: zz_s36 g1's position assert, on both arms
+            assert epos == plen + want
+            assert spos == plen + want
             assert runs > 0u64
             // s66: on a mismatch, say where and what first (first differing index + both
             // streams' ids), then the identity assert below fires as before
@@ -548,12 +559,17 @@ test "r2d g2 (GPU, flag-on window BLOOD_SPEC_DRAFT=1): at prompts 2100 and 4200,
         let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
 
         let want = 24u64
+        // s67: print the env the arm runs under, exactly like zz_s36 g1's env line
+        std.sys.Stdio.write_out("  r2d env: BLOOD_KV_I16=${kv_i16_on()} BLOOD_SPEC_K=${spec_k_env()} BLOOD_SPEC_W=${spec_w_env()} ALWAYS=${spec_always_on()} FEED=${spec_feed_on()} BLOOD_SPEC_DRAFT=${spec_draft_on()}\n") catch { _ => () }
         for plen in [2100u64, 4200u64] {
-            let (eager, _, _) = r2d_pair(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, false) catch { failure => { p.close()?; fail failure } }
-            let (spec, runs, toks) = r2d_pair(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, true) catch { failure => { p.close()?; fail failure } }
+            let (eager, epos, _, _) = r2d_pair(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, false) catch { failure => { p.close()?; fail failure } }
+            let (spec, spos, runs, toks) = r2d_pair(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, true) catch { failure => { p.close()?; fail failure } }
             std.sys.Stdio.write_out("  r2d g2 plen ${plen}: eager ${eager.len()} toks, spec ${spec.len()} toks, verifies ${runs}, accepted ${toks}\n") catch { _ => () }
             assert eager.len() == want
             assert spec.len() == want
+            // s67: zz_s36 g1's position assert, on both arms
+            assert epos == plen + want
+            assert spos == plen + want
             assert runs > 0u64
             // lossless: the DFlash-proposed lane answers the eager arm token for token, at a
             // wrapping context, with the draft model on. s66: on a mismatch, report the first
