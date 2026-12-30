@@ -40,6 +40,13 @@ pub extern service Sys {
     priv fn bi_buffer_bytes(handle: i64, @ptr mut bytes: [i64]) -> i32 = "bi_buffer_bytes";
     /// Releases a device buffer handle; a handle that is not live is refused, not freed.
     priv fn bi_free(handle: i64) -> i32 = "bi_free";
+    /// Bytes currently parked on the BLOOD_ALLOC_CACHE free-list (0 while the flag is off).
+    /// A pure counter read in the shim: no driver call.
+    priv fn bi_alloc_cache_parked_bytes() -> i64 = "bi_alloc_cache_parked_bytes";
+    /// The parked-byte ceiling `bi_free` evicts against (512 MiB).
+    priv fn bi_alloc_cache_budget() -> i64 = "bi_alloc_cache_budget";
+    /// Blocks currently parked on the free-list.
+    priv fn bi_alloc_cache_count() -> i32 = "bi_alloc_cache_count";
     /// Blocks until the shim's stream is drained.
     priv fn bi_sync() -> i32 = "bi_sync";
     /// Begins CUDA stream capture on the shim's stream; launches that follow are recorded.
@@ -232,6 +239,15 @@ pub extern service Sys {
 
     /// Uploads raw bytes (a whole allocation's worth) into a device buffer.
     priv fn bi_copy_h2d_bytes(dst: i64, @ptr src: [u8], bytes: i64) -> i32 = "bi_copy_h2d_bytes";
+
+    /// Enqueues `bytes` of `src` into `dst` at byte offset `dst_byte` without waiting for the
+    /// stream (s30 BLOOD_EMBD_GPU staging upload).
+    priv fn bi_copy_h2d_bytes_at_async(dst: i64, dst_byte: i64, @ptr src: [u8], bytes: i64) -> i32 = "bi_copy_h2d_bytes_at_async";
+
+    /// Dequantises `n` NVFP4 token rows staged in `stage` into f32 `out` on the stream (s30
+    /// BLOOD_EMBD_GPU): codes `n * k/2` bytes at stage offset 0, untiled per-row scale bytes
+    /// `n * k/16` at `scales_off`, `ts_bits` the tensor scale as f32 bits.
+    priv fn bi_embd_dequant(out: i64, stage: i64, n: i64, k: i64, scales_off: i64, ts_bits: i64) -> i32 = "bi_embd_dequant";
 
     /// Dequantizes `blocks` Q8_0 blocks (34 bytes each) into f32 (`128` bytes each) on the device,
     /// starting at block `src_block` in `src` and writing at block `dst_block` in `dst`.

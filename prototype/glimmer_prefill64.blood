@@ -77,6 +77,50 @@ pub struct Res64 {
     pub a4_codes: cuda.Buffer
     pub a4_scales: cuda.Buffer
     pub a4_gs: cuda.Buffer
+    /// s30 (BLOOD_EMBD_GPU): staging buffer for the packed `[codes][scales]` blob the GPU
+    /// dequant kernel reads, sized once for the widest chunk (`embd_stage_bytes(CHUNK_WIDE, EMBED)`).
+    pub embd_stage: cuda.Buffer
+    /// s30 (BLOOD_ROPE_ASYNC): wide-chunk rope keepalives, `[rows][HEAD_DIM/2]` each, so the
+    /// async table uploads have a host source that lives as long as the chunk's set.
+    pub rope_cos_w: Vec<f32>
+    pub rope_sin_w: Vec<f32>
+}
+
+/// s30: the byte layout of the packed embedding blob the GPU dequant kernel reads: the `n` rows'
+/// E2M1 code bytes (`n * k/2`) at offset 0, then the `n` rows' untiled UE4M3 scale bytes
+/// (`n * k/16`, row-major per token) at `scales_off`. Pure, so the CPU gate asserts it.
+pub struct EmbdBlob {
+    pub codes_off: u64
+    pub scales_off: u64
+    pub total: u64
+}
+
+/// s30: `embd_blob_layout(n, k)` -- see `EmbdBlob`. Pure.
+pub fn embd_blob_layout(n: u64, k: u64) -> EmbdBlob {
+    let codes = n * (k / 2u64)
+    EmbdBlob { codes_off: 0u64, scales_off: codes, total: codes + n * (k / pack.GROUP) }
+}
+
+/// s30: the staging buffer size for `n` rows of width `k` -- what `res64_new_sized` allocates for
+/// `embd_stage`. Pure.
+pub fn embd_stage_bytes(n: u64, k: u64) -> u64 {
+    embd_blob_layout(n, k).total
+}
+
+/// s30: the wide rope keepalive length for `rows` rows: `[rows][HEAD_DIM/2]` floats. Pure, so the
+/// CPU gate asserts the sizing rule `res64_new_sized` follows.
+pub fn rope_w_len(rows: u64) -> u64 {
+    rows * (HEAD_DIM / 2u64)
+}
+
+/// s30: a zeroed wide rope keepalive of `rope_w_len(rows)` floats.
+priv fn rope_keepalive(rows: u64) -> Vec<f32> {
+    let n = rope_w_len(rows)
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        v.push(0.0f32)
+    }
+    v
 }
 
 /// The 64-position set the serving chunk carries.
@@ -118,6 +162,12 @@ pub fn res64_new_sized(rows: u64, logit_rows: u64) -> Res64 needs { cuda.Gpu } f
         a4_codes: cuda.Gpu.alloc(rows * (FFN / 2u64))?,
         a4_scales: cuda.Gpu.alloc(rows * (FFN / 16u64))?,
         a4_gs: cuda.Gpu.alloc(rows * 4u64)?,
+        // s30: the GPU-dequant staging blob, sized for the widest chunk once (BLOOD_EMBD_GPU) --
+        // off by default, and an unused 7.7 MB when the flag is off.
+        embd_stage: cuda.Gpu.alloc(embd_stage_bytes(CHUNK_WIDE, EMBED))?,
+        // s30: the wide rope keepalives for the async uploads (BLOOD_ROPE_ASYNC).
+        rope_cos_w: rope_keepalive(rows),
+        rope_sin_w: rope_keepalive(rows),
     }
 }
 
@@ -131,6 +181,9 @@ pub fn res64_none() -> Res64 {
         rope_cos_h: [0.0f32; 4096], rope_sin_h: [0.0f32; 4096],
         q1: z, out1: z, kv1: z,
         a4_codes: z, a4_scales: z, a4_gs: z,
+        embd_stage: z,
+        rope_cos_w: Vec.with_capacity(0u64),
+        rope_sin_w: Vec.with_capacity(0u64),
     }
 }
 
@@ -161,6 +214,7 @@ pub fn res64_free(r: Res64) -> () needs { cuda.Gpu } {
     let _ = cuda.Gpu.release(r.a4_codes) catch { _ => () }
     let _ = cuda.Gpu.release(r.a4_scales) catch { _ => () }
     let _ = cuda.Gpu.release(r.a4_gs) catch { _ => () }
+    let _ = cuda.Gpu.release(r.embd_stage) catch { _ => () }
 }
 
 /// Refresh the 64-position rotation table on the stream: `rows` positions from `pos0`, one
@@ -168,10 +222,33 @@ pub fn res64_free(r: Res64) -> () needs { cuda.Gpu } {
 /// argument: the table must outlive the async copy, so the keepalive lives in `Res64`).
 /// s29: under host timing the two upload calls are timed into `ht_rope_up_ns` separately from
 /// the table build, because the wide path's uploads are synchronous and drain the stream.
-priv fn rope_upload64(mut r: Res64, pos0: u64, rows: u64, mut t: PhaseTime) -> ()
+priv fn rope_upload64(mut r: Res64, pos0: u64, rows: u64, rope_async: bool, mut t: PhaseTime) -> ()
     needs { cuda.Gpu, libm.Math, std.sys.Clock } fails { cuda.Error } {
     let half = HEAD_DIM / 2u64
     if rows > 64u64 {
+        if rope_async {
+            // s30 BLOOD_ROPE_ASYNC: build the same table into the wide keepalives held in `r`
+            // (they live until the chunk's set is released, past the copy) and enqueue both
+            // uploads WITHOUT the stream drain the stock `upload` performs. The table values
+            // are the same host `rope_table` output, so the kernels reading `r.cos`/`r.sin`
+            // see bit-identical data; only the host-side wait moves.
+            for j in 0..rows {
+                let tab = rope_table(HEAD_DIM, ROPE_BASE, pos0 + j)
+                for i in 0..half {
+                    r.rope_cos_w[j * half + i] = tab.cos[i]
+                    r.rope_sin_w[j * half + i] = tab.sin[i]
+                }
+            }
+            let up0 = if t.ht_on { std.sys.Clock.now() } else { 0u64 }
+            let cb = r.cos
+            let sb = r.sin
+            cuda.Gpu.upload_at_async(cb, 0u64, r.rope_cos_w[0u64..rows * half])?
+            cuda.Gpu.upload_at_async(sb, 0u64, r.rope_sin_w[0u64..rows * half])?
+            if t.ht_on {
+                t.ht_rope_up_ns = t.ht_rope_up_ns + (std.sys.Clock.now() - up0)
+            }
+            return ()
+        }
         // Wide chunk (P3): the fixed 4096-float keepalive holds only 64 rows, so the table goes
         // up in one synchronous upload from host vectors that live for the whole call -- the copy
         // is complete when `upload` returns, so no keepalive is needed past it.
@@ -283,6 +360,7 @@ pub fn layer_res64(
     mut t: PhaseTime,
     a4: bool = false,
     fuse: bool = false,
+    rope_async: bool = false,
 ) -> () needs { cuda.Gpu, libm.Math, std.sys.Clock } fails { cuda.Error, KvError, LoadError } {
     let nb = l * 4u64 * EMBED
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
@@ -296,7 +374,7 @@ pub fn layer_res64(
 
     if !r.rope_set || r.rope_pos != pos0 {
         mark = phase_begin(mut t)?
-        rope_upload64(mut r, pos0, rows, mut t)?
+        rope_upload64(mut r, pos0, rows, rope_async, mut t)?
         r.rope_pos = pos0
         r.rope_set = true
         phase_end(mut t, .Rope, mark)?
@@ -480,6 +558,63 @@ pub fn layer_res64(
     phase_end(mut t, .Elem, mark)?
 }
 
+/// s30 (BLOOD_EMBD_GPU): dequantise the chunk's `tokens.len()` embedding rows on the card into
+/// `r.resid`. The pack is read exactly as `rows_nvfp4` reads it -- each row's `k/2` code bytes, and
+/// each 128-row scale tile once per block, with the row's `k/16` untiled scale bytes pulled out of
+/// the in-memory tile by `embd_row_scales` (the s29-proven extraction, bit-identical to
+/// `pack.untile`'s row slice) -- packed into one blob `[codes][scales]`, uploaded with one async
+/// byte copy into `r.embd_stage`, and dequantised by the shim's `embd_dequant_rows` kernel, which
+/// evaluates `e2m1(nib) * (ue4m3(scale) * ts)` in the same operand order in f32 as `pack.dequant`.
+/// `r.resid` therefore ends up bit-identical to the stock host loop's upload.
+pub fn embd_gpu_rows(mut r: Res64, p: pack.Pack, g: pack.Section, tokens: [u32]) -> ()
+    needs { std.sys.Fs, cuda.Gpu }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error } {
+    let n = tokens.len()
+    let k = EMBED
+    let groups = k / pack.GROUP
+    let codes_row = k / 2u64
+    let lay = embd_blob_layout(n, k)
+    if r.embd_stage.bytes < lay.total {
+        fail cuda.Error.SizeMismatch { expected: lay.total, actual: r.embd_stage.bytes }
+    }
+    let offset = global_offset(G_TOKEN_EMBD)
+    let ts = global_scale(G_TOKEN_EMBD)
+    // The tensor's planes, located exactly as `row_nvfp4` locates them: the code plane is
+    // VOCAB_ROWS * (k/2) bytes, the scale plane follows it in 128-row blocks of g_blocks tiles.
+    let codes_bytes = VOCAB_ROWS * codes_row
+    let g_blocks = groups / pack.TILE_GROUPS
+    let tile_bytes = g_blocks * pack.TILE_BYTES
+    let blob: Vec<u8> = Vec.with_capacity(lay.total)
+    for j in 0..n {
+        let row = tokens[j].to_u64()
+        let codes = p.read_part(g, offset + row * codes_row, codes_row)?
+        for i in 0..codes_row {
+            blob.push(codes[i])
+        }
+    }
+    let held_block: u64 = 0u64
+    let held_any = false
+    let tile_h: Vec<u8> = Vec.with_capacity(0u64)
+    for j in 0..n {
+        let row = tokens[j].to_u64()
+        let blk = row / BLOCK_ROWS
+        if !held_any || blk != held_block {
+            tile_h = p.read_part(g, offset + codes_bytes + blk * tile_bytes, tile_bytes)?
+            held_block = blk
+            held_any = true
+        }
+        let scales = embd_row_scales(tile_h.view_of(), row, groups)
+        for i in 0..groups {
+            blob.push(scales[i])
+        }
+    }
+    // One async byte upload (no stream drain), then the dequant kernel straight into `resid`.
+    // The blob lives until this function returns; the copy is ordered against the chunk's head
+    // drain (or the next synchronous copy), the same convention as the resid f32 upload.
+    cuda.Gpu.upload_bytes_at_async(r.embd_stage, 0u64, blob.view_of())?
+    cuda.Gpu.embd_dequant(r.resid, r.embd_stage, n, k, lay.scales_off, ts)?
+}
+
 /// The looped schedule for `rows` (<= `CHUNK_WIDE`) consecutive positions of one lane: pass 0,
 /// the entry, the sixteen core steps with their adapters and mixers, the coda, and the head.
 /// A `rows` > 64 chunk runs the a4 GEMM and the wide H32 attention (`a4` is coerced, and `r`
@@ -528,6 +663,8 @@ pub fn forward_prefill64(
     head_run: bool = true,
     fuse: bool = false,
     embd_batch: bool = false,
+    embd_gpu: bool = false,
+    rope_async: bool = false,
 ) -> Vec<f32>
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -555,21 +692,29 @@ pub fn forward_prefill64(
     // rows on the host here); `embd_batch` (BLOOD_EMBD_BATCH=on) swaps the per-row loop for one
     // batched pass that reads each 128-row scale tile once per block -- bit-identical output.
     let emark = phase_begin(mut t)?
-    let rows_host: Vec<f32> = if embd_batch {
-        rows_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS, tokens,
-            global_scale(G_TOKEN_EMBD))?
+    if embd_gpu {
+        // s30 BLOOD_EMBD_GPU: stage the packed [codes][scales] blob and dequantise on the card
+        // straight into `r.resid` -- bit-identical to the host loops below (the zz_s30 gate
+        // asserts worst == 0.0); the host cost of this stage drops from the full dequant to the
+        // file reads + scale extraction.
+        embd_gpu_rows(mut r, p, g, tokens)?
     } else {
-        let rh: Vec<f32> = blood_inference.zeros(rows * EMBED)
-        for j in 0..rows {
-            let row = row_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS,
-                tokens[j].to_u64(), global_scale(G_TOKEN_EMBD))?
-            for i in 0..EMBED {
-                rh[j * EMBED + i] = row[i]
+        let rows_host: Vec<f32> = if embd_batch {
+            rows_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS, tokens,
+                global_scale(G_TOKEN_EMBD))?
+        } else {
+            let rh: Vec<f32> = blood_inference.zeros(rows * EMBED)
+            for j in 0..rows {
+                let row = row_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS,
+                    tokens[j].to_u64(), global_scale(G_TOKEN_EMBD))?
+                for i in 0..EMBED {
+                    rh[j * EMBED + i] = row[i]
+                }
             }
+            rh
         }
-        rh
+        cuda.Gpu.upload_at_async(r.resid, 0u64, rows_host.view_of())?
     }
-    cuda.Gpu.upload_at_async(r.resid, 0u64, rows_host.view_of())?
     phase_end(mut t, .Embd, emark)?
     cuda.Gpu.res_norm64(r.resid, r.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64,
         EMBED, rows, RMS_EPS)?
@@ -594,7 +739,7 @@ pub fn forward_prefill64(
                     rows * EMBED)?
             }
         }
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse)?
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async)?
     }
     if looping {
     if lctx.card {
@@ -667,7 +812,7 @@ pub fn forward_prefill64(
                 phase_end(mut t, .Elem, mark)?
             }
         }
-        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, mut t, a4w, fuse)?
+        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, mut t, a4w, fuse, rope_async)?
     }
     if record {
         cuda.Gpu.sync()?
@@ -677,7 +822,7 @@ pub fn forward_prefill64(
     let t_coda = std.sys.Clock.now()
     // the coda: the layers after the core, once, on the stream pass 1 produced
     for l in CORE_END..N_LAYER {
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse)?
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async)?
     }
     if record {
         cuda.Gpu.sync()?

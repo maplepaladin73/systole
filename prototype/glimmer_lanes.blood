@@ -514,6 +514,12 @@ pub fn batch_step_duty(
     // (BLOOD_EMBD_BATCH=on), both default off; read once an iteration like the others.
     let ht_on = host_timing_on()
     let embd_batch = embd_batch_on()
+    // s30: the overlap flags, read once an iteration like the others -- BLOOD_EMBD_GPU (the
+    // token-row dequant on the card) and BLOOD_ROPE_ASYNC (wide rope uploads with no stream
+    // drain). BLOOD_ALLOC_CACHE is shim-side (the shim reads the env itself; alloc_cache_on()
+    // exists so the gate can report it).
+    let embd_gpu = embd_gpu_on()
+    let rope_async = rope_async_on()
     for i in 0..4u64 {
         pace.timing[i].on = timing_on
         pace.timing[i].ht_on = ht_on
@@ -639,7 +645,7 @@ pub fn batch_step_duty(
                 phase_end(mut tc, .Alloc, mark)?
                 let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
-                    chunk_at, true, run_head, fuse_on, embd_batch)?
+                    chunk_at, true, run_head, fuse_on, embd_batch, embd_gpu, rope_async)?
                 let mark = phase_begin(mut tc)?
                 res64_free(rw)
                 phase_end(mut tc, .Alloc, mark)?
@@ -648,7 +654,7 @@ pub fn batch_step_duty(
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
                     lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at,
-                    true, run_head, fuse_on, embd_batch)?
+                    true, run_head, fuse_on, embd_batch, embd_gpu, rope_async)?
             } else {
                 // The eight-position tail chunk: timed whole on a scratch (its internals are the
                 // 8-position path's, not the chunk-64 twins'), folded into the lane's `other` bucket.
