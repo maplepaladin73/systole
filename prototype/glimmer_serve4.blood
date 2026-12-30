@@ -1511,7 +1511,9 @@ fn serve_lanes(port: i32, lanes: u64)
                                 prefix_set_take(pool, kv0, kv1, at)?
                                 slots[at].taken = reuse
                                 slots[at].pos = reuse
-                                std.sys.Stdio.write_out("  lane ${at}: ${reuse} of ${prompt.len()} tokens from the prefix pool\\n") catch { _ => () }
+                                std.sys.Stdio.write_out("  lane ${at}: ${reuse} of ${prompt.len()} tokens from the prefix pool\n") catch { _ => () }
+                            } else {
+                                std.sys.Stdio.write_out("  lane ${at}: prefix pool miss, ${prompt.len()} tokens from empty\n") catch { _ => () }
                             }
                             // The counts are read before the lists are moved into the lane's own state,
                             // because the log line below says what was armed.
@@ -1587,20 +1589,33 @@ fn serve_lanes(port: i32, lanes: u64)
                 }
                 slots = stepped.slots
                 pace = stepped.pace
-                // The capture moment, per lane: a chunk path that just finished holds its rings as-of
-                // `taken` -- the one instant the pool can store -- and a prompt past the pool's cap is
-                // captured as it crosses the cap, for the same reason at the cut the cap names. Both
+                // The capture moment, per lane: a prefill that finished this step holds its rings
+                // as-of the whole prompt -- the one instant the pool can store a prompt shorter
+                // than the cap whole -- so the capture records the actual prefilled prompt length,
+                // capped at PREFIX_CAP. A prompt past the cap is captured as it crosses the cap
+                // instead, when the rings are as-of PREFIX_CAP exactly, the cut the cap names. Both
                 // before the tail positions and the decode steps advance the rings past it.
                 for i in 0..lanes {
                     let rem_now = slot_remaining(slots[i])
-                    let cap_n = if slots[i].taken == PREFIX_CAP { PREFIX_CAP } else { 0u64 }
-                    let done_n = if rem_pre[i] >= PREFILL_K && rem_now < PREFILL_K && slots[i].state is .Prefill {
+                    // The prefill finished this step: it had prompt left before the step
+                    // (`rem_pre[i] > 0`) and none after. The finishing chunk flips the state to
+                    // Decode in the same step, so the finish is told by the remaining count,
+                    // not the state -- and the rings are as-of `taken`, the whole prompt when
+                    // `taken <= PREFIX_CAP`.
+                    let done_n = if rem_pre[i] > 0u64 && rem_now == 0u64 && slots[i].taken <= PREFIX_CAP {
                         slots[i].taken
                     } else {
                         0u64
                     }
+                    // Mid-prefill exactly at the cap: the rings are as-of PREFIX_CAP, the cut
+                    // the cap names.
+                    let cap_n = if slots[i].taken == PREFIX_CAP && rem_now > 0u64 {
+                        PREFIX_CAP
+                    } else {
+                        0u64
+                    }
                     let n = if cap_n > done_n { cap_n } else { done_n }
-                    if n >= PREFIX_MIN && n <= PREFIX_CAP && slots[i].state is .Prefill {
+                    if n >= PREFIX_MIN {
                         // The ring picks the entry: the one already holding this exact cut (a
                         // re-capture is a copy for nothing), else the least-recently-used funded
                         // slot; a capture that would fund a slot past the VRAM budget is refused.

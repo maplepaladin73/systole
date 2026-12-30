@@ -138,6 +138,11 @@ pub fn prefix_fill(move pool: PrefixPool, kv0: KvCache, kv1: KvCache, lane: u64,
 
 /// One shape's layers, `n` positions, dst lane `dl` from src lane `sl`.
 ///
+/// Only layers present in BOTH caches move: the pool's second cache is core-only
+/// (CORE_START..CORE_END) exactly like the server's core-only kv1, so an entry covers the core
+/// range of its second stream and the remaining layers of a wider dst are not the pool's to
+/// copy -- a partial copy of a mismatched pair is skipped, never half-copied.
+///
 /// A global layer copies positions 0..n-1. A window layer copies the ring whole, `min(n, cap)`
 /// positions slot for slot: the ring is the snapshot as-of `n`, and slot s holds the position
 /// `n - cap + s` -- so the destination ring is the same snapshot, and a lane resuming at position
