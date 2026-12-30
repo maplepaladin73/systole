@@ -253,10 +253,23 @@ int32_t bi_last_error(void) {
 // reissues a cached exact-size block, so a steady-state chunk loop performs no driver allocation at
 // all. Handles stay (generation, slot): a cached address is only ever reissued through remember(),
 // so a stale handle is still refused, and a parked block is never live while it sits here.
+//
+// s30.1 (vibe/prefill-overlap2): the free-list is BOUNDED, because the served window po_logs/
+// 20261230_014135 showed the unbounded list OOM-ing the card — requests of width 388/1072 parked
+// their activation sets, then the 3803-token request's 156 MB cudaMalloc was refused
+// (AllocFailed code 2) with comfy + pack + 4-lane KV resident. Parked blocks now cap at
+// BI_CACHE_MAX entries AND BI_CACHE_MAX_BYTES total (512 MiB): bi_free parks only while both
+// bounds hold, evicting the oldest parked blocks through the real cudaFree until the incoming
+// block fits, and a block larger than the whole budget is freed directly. Exact-size reuse is
+// unchanged, so a steady-state chunk width keeps its whole set parked; transient widths churn
+// through the driver instead of filling the card. bi_shutdown still releases every parked block.
 static int g_alloc_cache = -1;
 #define BI_CACHE_MAX 64
+// 512 MiB of parked blocks at most: small enough to leave headroom beside comfy + pack + KV.
+#define BI_CACHE_MAX_BYTES ((int64_t) 512 * 1024 * 1024)
 static struct { int64_t address; int64_t bytes; } g_cache[BI_CACHE_MAX];
 static int32_t g_cache_n = 0;
+static int64_t g_cache_bytes = 0;
 
 static int alloc_cache_on(void) {
     if (g_alloc_cache < 0) {
@@ -264,6 +277,60 @@ static int alloc_cache_on(void) {
         g_alloc_cache = (e != 0 && e[0] == '1') ? 1 : 0;
     }
     return g_alloc_cache;
+}
+
+// Removes the oldest parked block (index 0) and returns its memory to the driver. The list is kept
+// in parking order: bi_alloc's reuse removal shifts instead of swapping, so index 0 is always the
+// block parked longest ago, which is the one a transient width is least likely to ask for again.
+static void cache_evict_oldest(void) {
+    if (g_cache_n <= 0) {
+        return;
+    }
+    cudaFree((void *) (intptr_t) g_cache[0].address);
+    g_cache_bytes -= g_cache[0].bytes;
+    for (int32_t i = 1; i < g_cache_n; i++) {
+        g_cache[i - 1] = g_cache[i];
+    }
+    g_cache_n--;
+    g_cache[g_cache_n].address = 0;
+    g_cache[g_cache_n].bytes = 0;
+}
+
+// Parks `address`/`bytes` on the free-list, evicting oldest parked blocks through cudaFree until
+// both the count and the byte budget hold. Returns 0 when parked, 1 when the caller must free the
+// block itself (it alone exceeds the byte budget).
+static int cache_park(int64_t address, int64_t bytes) {
+    if (bytes > BI_CACHE_MAX_BYTES) {
+        return 1;
+    }
+    while (g_cache_n > 0 &&
+           (g_cache_n >= BI_CACHE_MAX || g_cache_bytes + bytes > BI_CACHE_MAX_BYTES)) {
+        cache_evict_oldest();
+    }
+    if (g_cache_n >= BI_CACHE_MAX || g_cache_bytes + bytes > BI_CACHE_MAX_BYTES) {
+        return 1;
+    }
+    g_cache[g_cache_n].address = address;
+    g_cache[g_cache_n].bytes = bytes;
+    g_cache_n++;
+    g_cache_bytes += bytes;
+    return 0;
+}
+
+// Bytes currently parked on the BLOOD_ALLOC_CACHE free-list (0 while the flag is off). Pure
+// counter read: no driver call, so it is safe to poll from a CPU-only check.
+int64_t bi_alloc_cache_parked_bytes(void) {
+    return g_cache_bytes;
+}
+
+// The parked-byte ceiling bi_free evicts against (BI_CACHE_MAX_BYTES, 512 MiB).
+int64_t bi_alloc_cache_budget(void) {
+    return BI_CACHE_MAX_BYTES;
+}
+
+// Blocks currently parked on the free-list.
+int32_t bi_alloc_cache_count(void) {
+    return g_cache_n;
 }
 
 // `err` receives 0 on success (or a negative sentinel); the handle is 0 when allocation failed.
@@ -277,13 +344,21 @@ int64_t bi_alloc(int64_t bytes, int32_t * err) {
         for (int32_t i = 0; i < g_cache_n; i++) {
             if (g_cache[i].bytes == bytes) {
                 int64_t address = g_cache[i].address;
-                g_cache[i] = g_cache[g_cache_n - 1];
+                // Remove in place, keeping the list in parking order (index 0 = oldest parked).
+                for (int32_t j = i; j < g_cache_n - 1; j++) {
+                    g_cache[j] = g_cache[j + 1];
+                }
                 g_cache_n--;
+                g_cache[g_cache_n].address = 0;
+                g_cache[g_cache_n].bytes = 0;
+                g_cache_bytes -= bytes;
                 int64_t handle_ = remember(address, bytes);
                 if (handle_ == 0) {
+                    // Registry full: re-park at the tail rather than dropping the block.
                     g_cache[g_cache_n].address = address;
                     g_cache[g_cache_n].bytes = bytes;
                     g_cache_n++;
+                    g_cache_bytes += bytes;
                     *err = BI_ERR_REGISTRY_FULL;
                     return 0;
                 }
@@ -327,10 +402,7 @@ int32_t bi_free(int64_t handle_) {
     slot->live = 0;
     slot->address = 0;
     slot->bytes = 0;
-    if (alloc_cache_on() && g_cache_n < BI_CACHE_MAX) {
-        g_cache[g_cache_n].address = address;
-        g_cache[g_cache_n].bytes = bytes;
-        g_cache_n++;
+    if (alloc_cache_on() && cache_park(address, bytes) == 0) {
         return 0;
     }
     return (int32_t) cudaFree((void *) (intptr_t) address);
@@ -458,6 +530,7 @@ int32_t bi_shutdown(void) {
         g_cache[g_cache_n].address = 0;
         g_cache[g_cache_n].bytes = 0;
     }
+    g_cache_bytes = 0;
     int32_t rc = 0;
     if (g_handle != 0) {
         if (cublasDestroy_v2(g_handle) != 0) {

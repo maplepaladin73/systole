@@ -40,6 +40,13 @@ pub extern service Sys {
     priv fn bi_buffer_bytes(handle: i64, @ptr mut bytes: [i64]) -> i32 = "bi_buffer_bytes";
     /// Releases a device buffer handle; a handle that is not live is refused, not freed.
     priv fn bi_free(handle: i64) -> i32 = "bi_free";
+    /// Bytes currently parked on the BLOOD_ALLOC_CACHE free-list (0 while the flag is off).
+    /// A pure counter read in the shim: no driver call.
+    priv fn bi_alloc_cache_parked_bytes() -> i64 = "bi_alloc_cache_parked_bytes";
+    /// The parked-byte ceiling `bi_free` evicts against (512 MiB).
+    priv fn bi_alloc_cache_budget() -> i64 = "bi_alloc_cache_budget";
+    /// Blocks currently parked on the free-list.
+    priv fn bi_alloc_cache_count() -> i32 = "bi_alloc_cache_count";
     /// Blocks until the shim's stream is drained.
     priv fn bi_sync() -> i32 = "bi_sync";
     /// Begins CUDA stream capture on the shim's stream; launches that follow are recorded.

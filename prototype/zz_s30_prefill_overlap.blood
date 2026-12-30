@@ -19,7 +19,13 @@
 ///     longer `cudaStreamSynchronize` the stream. Same table values, bit-identical.
 ///   * BLOOD_ALLOC_CACHE=1 -- shim-side: `bi_free` parks a block on an exact-size free-list and
 ///     `bi_alloc` reissues it, so the per-chunk `res64_new_sized`/`res64_free` (24 cudaMalloc +
-///     24 cudaFree) does no driver allocation in steady state. Read by the shim itself.
+///     24 cudaFree) does no driver allocation in steady state. Read by the shim itself. The list
+///     is BOUNDED (vibe/prefill-overlap2): at most 64 blocks and at most 512 MiB parked in total;
+///     past either bound `bi_free` evicts the oldest parked blocks through the real cudaFree (a
+///     block larger than the budget is freed directly), which is what keeps the card from OOM-ing
+///     when served widths vary (po_logs/20261230_014135: unbounded, the 3803-token request's
+///     156 MB alloc was refused). The parked total is exposed as `cuda.Gpu.alloc_cache_parked_bytes`
+///     and asserted in the tests below.
 ///
 /// All three default OFF; with the env unset every path is byte-identical to stock (the arms below
 /// run stock and flags-on in one process and assert worst == 0.0). Under BLOOD_HOST_TIMING=1 each
@@ -54,6 +60,26 @@ test "s30 env helpers parse the three new flags and match env_on" {
         let ra = if rope_async_on() { "on" } else { "off" }
         let ac = if alloc_cache_on() { "on" } else { "off" }
         std.sys.Stdio.write_out("  s30 env: BLOOD_EMBD_GPU=${eg} BLOOD_ROPE_ASYNC=${ra} BLOOD_ALLOC_CACHE=${ac}\n") catch { _ => () }
+    }
+}
+
+test "s30 alloc-cache bound (CPU, no device call): parked bytes stay within the 512 MiB budget" {
+    // Pure shim counter reads (the getters make no driver call), so this runs without a GPU.
+    // Invariant: whatever earlier arms parked, the free-list never holds more than the budget
+    // (512 MiB) or more than 64 blocks; with the flag off it holds nothing at all.
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        let budget = cuda.Gpu.alloc_cache_budget()
+        let parked = cuda.Gpu.alloc_cache_parked_bytes()
+        let count = cuda.Gpu.alloc_cache_count()
+        assert budget == 512u64 * 1024u64 * 1024u64
+        assert parked <= budget
+        assert count <= 64u64
+        let ac = if alloc_cache_on() { "on" } else { "off" }
+        if !alloc_cache_on() {
+            assert parked == 0u64
+            assert count == 0u64
+        }
+        std.sys.Stdio.write_out("  s30 alloc-cache bound: flag=${ac} budget=${budget} parked=${parked} count=${count}\n") catch { _ => () }
     }
 }
 
@@ -248,5 +274,48 @@ test "s30 GPU: BLOOD_EMBD_GPU dequant is bit-identical to rows_nvfp4; rope-async
         std.sys.Stdio.write_out("  s30 arm D served prefill: iters=${guard} chunks=${pace.timing[0u64].ht_chunks} out=${slots[0u64].out.len()} embd_gpu_env=${eg_env} rope_async_env=${ra_env}\n") catch { _ => () }
 
         p.close()?
+
+        // --------------------------------- arm E: BLOOD_ALLOC_CACHE parks, reuses, then evicts within budget
+        // The po_logs/20261230_014135 OOM was an unbounded free-list: varying chunk widths parked
+        // their activation sets until the card was full. Here a free must park, a same-size alloc
+        // must un-park (exact-size reuse), and a run of distinct sizes totalling more than the
+        // budget must evict through the real cudaFree instead of accumulating.
+        let budget = cuda.Gpu.alloc_cache_budget()
+        assert budget == 512u64 * 1024u64 * 1024u64
+        let ac_on = alloc_cache_on()
+        let ac_s = if ac_on { "on" } else { "off" }
+        let p0 = cuda.Gpu.alloc_cache_parked_bytes()
+        let c0 = cuda.Gpu.alloc_cache_count()
+        assert p0 <= budget
+        assert c0 <= 64u64
+        // exact-size reuse: release parks, the same-size alloc un-parks
+        let sz = 64u64 * 1024u64 * 1024u64
+        let e_a = cuda.Gpu.alloc(sz)?
+        let p1 = cuda.Gpu.alloc_cache_parked_bytes()
+        cuda.Gpu.release(e_a)?
+        let p2 = cuda.Gpu.alloc_cache_parked_bytes()
+        let e_b = cuda.Gpu.alloc(sz)?
+        let p3 = cuda.Gpu.alloc_cache_parked_bytes()
+        cuda.Gpu.release(e_b)?
+        if ac_on {
+            assert p2 == p1 + sz
+            assert p3 == p2 - sz
+        } else {
+            assert p2 == p1
+            assert p3 == p2
+            assert p2 == 0u64
+        }
+        // over-budget churn: 9 distinct sizes, ~936 MiB freed in total > 512 MiB budget
+        for i in 0..9u64 {
+            let s = (100u64 + i) * 1024u64 * 1024u64
+            let t = cuda.Gpu.alloc(s)?
+            cuda.Gpu.release(t)?
+        }
+        let p4 = cuda.Gpu.alloc_cache_parked_bytes()
+        let c4 = cuda.Gpu.alloc_cache_count()
+        assert p4 <= budget
+        assert c4 <= 64u64
+        if ac_on { assert p4 > 0u64 } else { assert p4 == 0u64 }
+        std.sys.Stdio.write_out("  s30 arm E alloc-cache: flag=${ac_s} budget=${budget} parked ${p0}->${p2}->${p4} count ${c0}->${c4} reuse ${p1}->${p3}\n") catch { _ => () }
     }
 }
