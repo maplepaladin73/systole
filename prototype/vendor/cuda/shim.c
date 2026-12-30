@@ -4109,6 +4109,7 @@ static void * g_kernel_kv_partial_m4 = 0;
 static void * g_kernel_kv_put_l4_pos = 0;
 static void * g_kernel_kv_put_b8 = 0;
 static void * g_kernel_kv_snap_b8 = 0;
+static void * g_kernel_kv_snap_xfer = 0;
 static void * g_kernel_kv_partial_l4_pos = 0;
 static void * g_kernel_kv_partial_m4_pos = 0;
 static void * g_kernel_loop_mixer_l4 = 0;
@@ -4739,6 +4740,32 @@ static const char * BI_KV_M_SRC =
     "  snap_cells[k * 512 + t * 4 + 3] = cells[slot * 512 + t * 4 + 3];\n"
     "  if (t < 4) {\n"
     "    snap_scales[k * 4 + t] = scales[slot * 4 + t];\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// s36: the verify snapshot transfer, both directions. dir 0 copies the ring slot of\n"
+    "// pos0+k into snapshot row k; dir 1 writes snapshot rows from..rows-1 back into the\n"
+    "// ring slots they came from, undoing a wrapped batch's rejected tail. The snapshot base\n"
+    "// is pre-offset by the caller (a per-layer region), so one buffer holds every layer's.\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void kv_snap_xfer(\n"
+    "    const signed char * __restrict__ cells, const float * __restrict__ scales,\n"
+    "    signed char * __restrict__ snap_cells, float * __restrict__ snap_scales,\n"
+    "    long long pos0, long long cap, long long from, long long rows, long long dir) {\n"
+    "  const int k = blockIdx.x;\n"
+    "  if (k >= rows) return;\n"
+    "  if (dir != 0 && k < from) return;\n"
+    "  const int t = threadIdx.x;\n"
+    "  const long long slot = (pos0 + k) % cap;\n"
+    "  signed char * cb = (signed char *) cells + slot * 512 + t * 4;\n"
+    "  float * sb = (float *) scales + slot * 4;\n"
+    "  signed char * nb = snap_cells + k * 512 + t * 4;\n"
+    "  float * ns = snap_scales + k * 4;\n"
+    "  if (dir == 0) {\n"
+    "    nb[0] = cb[0]; nb[1] = cb[1]; nb[2] = cb[2]; nb[3] = cb[3];\n"
+    "    if (t < 4) ns[t] = sb[t];\n"
+    "  } else {\n"
+    "    cb[0] = nb[0]; cb[1] = nb[1]; cb[2] = nb[2]; cb[3] = nb[3];\n"
+    "    if (t < 4) sb[t] = ns[t];\n"
     "  }\n"
     "}\n"
     "\n"
@@ -10316,6 +10343,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_kv_put_l4_pos = 0;
     void * fn_kv_put_b8 = 0;
     void * fn_kv_snap_b8 = 0;
+    void * fn_kv_snap_xfer = 0;
     void * fn_kv_partial_l4_pos = 0;
     void * fn_kv_partial_m4_pos = 0;
     void * fn_loop_mixer_l4 = 0;
@@ -10418,6 +10446,7 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_kv_put_l4_pos, mod, "kv_put_l4_pos") != 0
         || cu_fn(&fn_kv_put_b8, mod, "kv_put_b8") != 0
         || cu_fn(&fn_kv_snap_b8, mod, "kv_snap_b8") != 0
+        || cu_fn(&fn_kv_snap_xfer, mod, "kv_snap_xfer") != 0
         || cu_fn(&fn_kv_partial_l4_pos, mod, "kv_attn_partial_l4_pos") != 0
         || cu_fn(&fn_kv_partial_m4_pos, mod, "kv_attn_partial_m4_pos") != 0
         || cu_fn(&fn_loop_mixer_l4, mod, "loop_mixer_l4") != 0
@@ -10526,6 +10555,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_kv_put_l4_pos = fn_kv_put_l4_pos;
     g_kernel_kv_put_b8 = fn_kv_put_b8;
     g_kernel_kv_snap_b8 = fn_kv_snap_b8;
+    g_kernel_kv_snap_xfer = fn_kv_snap_xfer;
     g_kernel_kv_partial_l4_pos = fn_kv_partial_l4_pos;
     g_kernel_kv_partial_m4_pos = fn_kv_partial_m4_pos;
     g_kernel_loop_mixer_l4 = fn_loop_mixer_l4;
@@ -16280,6 +16310,51 @@ int32_t bi_kv_snap_b8(int64_t cells, int64_t scales, int64_t snap_cells, int64_t
     int64_t snap_s_addr = s_ss->address;
     void * pargs[] = {&cells_addr, &scales_addr, &snap_c_addr, &snap_s_addr, &pos0, &cap};
     int rc = launch(g_kernel_kv_snap_b8, 8, 1, 1, 128, 1, 1, 0, (void *) stream(), pargs, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// s36: snapshot/restore transfer between a ring and a (per-layer) region of a larger snap
+// buffer. dir 0 copies the ring slots (pos0+k)%cap into snapshot rows k (k in 0..rows-1);
+// dir 1 writes snapshot rows from..rows-1 back into those ring slots. `offc`/`offs` are byte
+// offsets into the snap buffers, added to the resolved base addresses, so one allocation holds
+// a region per layer and the snapshot survives a forward's layer loop.
+int32_t bi_kv_snap_xfer(int64_t cells, int64_t scales, int64_t snap_cells, int64_t snap_scales,
+                        int64_t pos0, int64_t cap, int64_t from, int64_t rows,
+                        int64_t offc, int64_t offs, int64_t dir) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (cap <= 0 || pos0 < 0 || rows <= 0 || rows > BI_ROWS_MAX || from < 0 || from > rows ||
+        dir < 0 || dir > 1 || offc < 0 || offs < 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_slot * sc = 0;
+    bi_slot * ss = 0;
+    bi_slot * san = 0;
+    bi_slot * sas = 0;
+    int32_t rc = res_size(cells, &sc, cap * 512);
+    if (rc != 0) return rc;
+    rc = res_size(scales, &ss, cap * 16);
+    if (rc != 0) return rc;
+    rc = res_size(snap_cells, &san, offc + rows * 512);
+    if (rc != 0) return rc;
+    rc = res_size(snap_scales, &sas, offs + rows * 16);
+    if (rc != 0) return rc;
+    int64_t c_addr = sc->address, s_addr = ss->address;
+    int64_t san_addr = san->address + offc, sas_addr = sas->address + offs;
+    int64_t i_pos = pos0, i_cap = cap, i_from = from, i_rows = rows, i_dir = dir;
+    void * args[] = {&c_addr, &s_addr, &san_addr, &sas_addr, &i_pos, &i_cap, &i_from, &i_rows,
+                     &i_dir};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    rc = launch(g_kernel_kv_snap_xfer, (unsigned) rows, 1, 1, 128, 1, 1, 0, (void *) stream(),
+                args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }

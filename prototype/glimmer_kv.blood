@@ -79,6 +79,10 @@ pub struct KvScratch {
     /// batch offset k. Only the wrapped-ring arm fills and reads these.
     /// chunk-64 grows them to the 64 slots a 64-position batch's wrapped arm needs; wide chunks
     /// (P3) grow them to `CHUNK_WIDE` slots.
+    /// s36: region 0 (the first `CHUNK_WIDE` slots) is that shipped transient snapshot. The
+    /// `N_LAYER` regions of `CHUNK64` slots past it are the verify's per-layer snapshot
+    /// (`kv_vsnap_lane` / `kv_snap_restore_lane`), so a snapshot survives the layer loop of a
+    /// verify's forward and a rejected tail can be written back after acceptance.
     pub snap_cells: cuda.Buffer
     pub snap_scales: cuda.Buffer
 }
@@ -213,8 +217,10 @@ pub fn kv_new_ranged_split_kind(
             part64: cuda.Buffer { handle: 0u64, bytes: 0u64 },
             kv: cuda.Gpu.alloc(512u64 * 4u64)?,
             // wide chunks (P3) snapshot up to CHUNK_WIDE ring slots a wrapped batch overwrites
-            snap_cells: cuda.Gpu.alloc(CHUNK_WIDE * 512u64)?,
-            snap_scales: cuda.Gpu.alloc(CHUNK_WIDE * 16u64)?,
+            // s36: region 0 (CHUNK_WIDE slots) is the shipped wrapped-batch snapshot; the
+            // N_LAYER regions of CHUNK64 slots past it hold a verify's per-layer snapshot.
+            snap_cells: cuda.Gpu.alloc((CHUNK_WIDE + N_LAYER * CHUNK64) * 512u64)?,
+            snap_scales: cuda.Gpu.alloc((CHUNK_WIDE + N_LAYER * CHUNK64) * 16u64)?,
         }
         let layers: Vec<KvLayer> = Vec.with_capacity(N_LAYER)
         for l in 0..N_LAYER {
@@ -369,13 +375,33 @@ pub fn kv_new_four_lane_fp4(cap_global: u64) -> (KvCache, KvCache)
 /// (docs/serve8-design.md).
 pub fn kv_new_lanes_fp4(lanes: u64, cap_global: u64) -> (KvCache, KvCache)
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    kv_new_lanes_kind(lanes, cap_global, true)?
+}
+
+/// s36: `kv_new_lanes_fp4` generalized over the global layers' format: `fp4_global = false`
+/// allocates the thirteen non-windowed layers in the wider 528-byte-a-position form (int8 cells
+/// with a scale, the `fp4_global = false` path of `kv_new_ranged_split_kind`) instead of NVFP4 --
+/// BLOOD_KV_F16=1 on the server (glimmer_serve4). The geometry is unchanged -- the same
+/// wave-derived group sizes, the full stream plus the core-only one -- so the default `true` is
+/// exactly the shipped P2 pair, byte-identical.
+pub fn kv_new_lanes_kind(lanes: u64, cap_global: u64, fp4_global: bool) -> (KvCache, KvCache)
+    needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let g_global = kv_wave_group_global(cap_global)?
     let g_window = kv_wave_group_window(KV_RING)?
     let kv0 = kv_new_ranged_split_kind(lanes, cap_global, KV_RING, g_global, g_window, 0u64,
-        N_LAYER, true)?
+        N_LAYER, fp4_global)?
     let kv1 = kv_new_ranged_split_kind(lanes, cap_global, KV_RING, g_global, g_window, CORE_START,
-        CORE_END, true)?
+        CORE_END, fp4_global)?
     (kv0, kv1)
+}
+
+/// s36: the layer bytes the serving KV pair takes at `cap_global` for `lanes` lanes, per stream
+/// (full `0..N_LAYER`, then core-only `CORE_START..CORE_END`), in either global format, without
+/// allocating anything. What the server prints at startup to price BLOOD_KV_F16: at 262144 and
+/// four lanes the fp4 pair is 5354422272 B and the wider pair 9632612352 B.
+pub fn kv_pair_bytes_kind(lanes: u64, cap_global: u64, fp4_global: bool) -> (u64, u64) {
+    (kv_range_bytes_kind(0u64, N_LAYER, cap_global, KV_RING, fp4_global) * lanes,
+        kv_range_bytes_kind(CORE_START, CORE_END, cap_global, KV_RING, fp4_global) * lanes)
 }
 
 /// The eight-lane serving pair (serve8, BLOOD_SERVE8=on): `kv_new_lanes_fp4` with 8 lanes. The full
@@ -909,6 +935,63 @@ pub fn kv_snap_dev64(
         fail KvError.BadGroup { group: rows }
     }
     cuda.Gpu.kv_snap_b64(l.cells, l.scales, sc.snap_cells, sc.snap_scales, pos0, l.cap, rows)?
+}
+
+/// s36: snapshot the ring slots `pos0 .. pos0+rows-1` of every present windowed layer whose ring
+/// the batch wraps (`pos0 + rows > cap`), each into its OWN region of the lane's snap buffers
+/// (region `l`, at byte offset `CHUNK_WIDE*512 + l*CHUNK64*512`; region 0 stays the shipped
+/// transient the wrapped batch arm uses), so the snapshot survives the layer loop of a verify's
+/// forward and can be written back after acceptance (`kv_snap_restore_lane`). One launch a
+/// wrapped windowed layer, and none at all when no windowed layer wraps, so the default path
+/// launches exactly what it launched before.
+pub fn kv_vsnap_lane(
+    c: KvCache,
+    lane: u64,
+    pos0: u64,
+    rows: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if lane >= c.lanes.len() {
+        fail KvError.BadLane { lane: lane }
+    }
+    for l in 0..N_LAYER {
+        let lay = c.lanes[lane].layers[l]
+        if lay.present && lay.windowed && pos0 + rows > lay.cap {
+            let sc = c.lanes[lane].scratch
+            cuda.Gpu.kv_snap_xfer(lay.cells, lay.scales, sc.snap_cells, sc.snap_scales, pos0,
+                lay.cap, 0u64, rows, CHUNK_WIDE * 512u64 + l * CHUNK64 * 512u64,
+                CHUNK_WIDE * 16u64 + l * CHUNK64 * 16u64, 0u64)?
+        }
+    }
+}
+
+/// s36: the twin restore. After a verify of width `rows` starting at `pos0` accepted only `from`
+/// of them, write the snapshot rows `from .. rows-1` back into the ring slots they were taken
+/// from, so the rejected tail's stale cells do not sit in slots the next step's window reads as
+/// real positions (on a wrapped ring those slots alias the window's oldest positions). One
+/// launch a wrapped windowed layer; nothing when the ring did not wrap or `from >= rows`, so
+/// the default path launches exactly what it launched before.
+pub fn kv_snap_restore_lane(
+    c: KvCache,
+    lane: u64,
+    pos0: u64,
+    from: u64,
+    rows: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    if lane >= c.lanes.len() {
+        fail KvError.BadLane { lane: lane }
+    }
+    if from >= rows {
+        return
+    }
+    for l in 0..N_LAYER {
+        let lay = c.lanes[lane].layers[l]
+        if lay.present && lay.windowed && pos0 + rows > lay.cap {
+            let sc = c.lanes[lane].scratch
+            cuda.Gpu.kv_snap_xfer(lay.cells, lay.scales, sc.snap_cells, sc.snap_scales, pos0,
+                lay.cap, from, rows, CHUNK_WIDE * 512u64 + l * CHUNK64 * 512u64,
+                CHUNK_WIDE * 16u64 + l * CHUNK64 * 16u64, 1u64)?
+        }
+    }
 }
 
 /// chunk-64 (P1) and wide chunks (P3): attention over `rows` consecutive positions in ONE call

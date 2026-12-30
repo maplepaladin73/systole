@@ -458,6 +458,12 @@ pub service Gpu {
     fn kv_attn_batch_m_wrap(cells: Buffer, scales: Buffer, q0: Buffer, q1: Buffer, q2: Buffer, q3: Buffer, q4: Buffer, q5: Buffer, q6: Buffer, q7: Buffer, part: Buffer, o0: Buffer, o1: Buffer, o2: Buffer, o3: Buffer, o4: Buffer, o5: Buffer, o6: Buffer, o7: Buffer, npos: u64, nbatch: u64, cap: u64, groups: u64, windowed: bool, snap_cells: Buffer, snap_scales: Buffer) fails { Error }
     /// 8.72: snapshot the eight ring slots a wrapped batch is about to overwrite.
     fn kv_snap_b8(cells: Buffer, scales: Buffer, snap_cells: Buffer, snap_scales: Buffer, pos0: u64, cap: u64) fails { Error }
+    /// s36: snapshot/restore transfer between a ring and a per-layer region of a snap buffer:
+    /// dir 0 copies the ring slots `pos0..pos0+rows-1` into snapshot rows `0..rows-1` at byte
+    /// offsets `off_cells`/`off_scales`; dir 1 writes snapshot rows `from..rows-1` back into
+    /// those ring slots (undoing a wrapped batch's rejected tail).
+    fn kv_snap_xfer(cells: Buffer, scales: Buffer, snap_cells: Buffer, snap_scales: Buffer,
+        pos0: u64, cap: u64, from: u64, rows: u64, off_cells: u64, off_scales: u64, dir: u64) fails { Error }
     /// One layer of four lanes in two launches, the partial and the fold, where four single-lane
     /// calls make eight. `cells{j}`, `scales{j}`, `q{j}`, `part{j}` and `o{j}` are lane `j`'s, and
     /// `npos{j}`/`groups{j}` are lane `j`'s own span and group count -- the split follows the live
@@ -3013,6 +3019,32 @@ fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffe
         }
         let rc = Sys.bi_kv_snap_b8(cells.handle.to_i64(), scales.handle.to_i64(),
             snap_cells.handle.to_i64(), snap_scales.handle.to_i64(), pos0.to_i64(), cap.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    fn kv_snap_xfer(cells: Buffer, scales: Buffer, snap_cells: Buffer, snap_scales: Buffer,
+        pos0: u64, cap: u64, from: u64, rows: u64, off_cells: u64, off_scales: u64, dir: u64) fails { Error } {
+        if cap == 0u64 || rows == 0u64 || rows > ROWS_MAX || from > rows || dir > 1u64 {
+            fail Error.SizeMismatch { expected: rows, actual: 64u64 }
+        }
+        if cells.bytes < cap * 512u64 {
+            fail Error.SizeMismatch { expected: cap * 512u64, actual: cells.bytes }
+        }
+        if scales.bytes < cap * 16u64 {
+            fail Error.SizeMismatch { expected: cap * 16u64, actual: scales.bytes }
+        }
+        if snap_cells.bytes < off_cells + rows * 512u64 {
+            fail Error.SizeMismatch { expected: off_cells + rows * 512u64, actual: snap_cells.bytes }
+        }
+        if snap_scales.bytes < off_scales + rows * 16u64 {
+            fail Error.SizeMismatch { expected: off_scales + rows * 16u64, actual: snap_scales.bytes }
+        }
+        let rc = Sys.bi_kv_snap_xfer(cells.handle.to_i64(), scales.handle.to_i64(),
+            snap_cells.handle.to_i64(), snap_scales.handle.to_i64(), pos0.to_i64(), cap.to_i64(),
+            from.to_i64(), rows.to_i64(), off_cells.to_i64(), off_scales.to_i64(), dir.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }

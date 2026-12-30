@@ -149,6 +149,12 @@ pub extern service Sys {
     /// 8.72: snapshot the eight ring slots a wrapped batch overwrites, row k = slot of pos0 + k.
     priv fn bi_kv_snap_b8(cells: i64, scales: i64, snap_cells: i64, snap_scales: i64,
                           pos0: i64, cap: i64) -> i32 = "bi_kv_snap_b8"
+    /// s36: snapshot/restore transfer between a ring and a per-layer region of a snap buffer
+    /// (dir 0 snap rows 0..rows-1, dir 1 restore rows from..rows-1; offc/offs byte offsets into
+    /// the snap buffers, added to their base addresses).
+    priv fn bi_kv_snap_xfer(cells: i64, scales: i64, snap_cells: i64, snap_scales: i64,
+                            pos0: i64, cap: i64, from: i64, rows: i64,
+                            offc: i64, offs: i64, dir: i64) -> i32 = "bi_kv_snap_xfer"
     /// 8.72: the wrapped-ring tensor-core attention with the pre-batch snapshot.
     priv fn bi_kv_attn_batch_m_wrap(cells: i64, scales: i64,
                                     q0: i64, q1: i64, q2: i64, q3: i64,

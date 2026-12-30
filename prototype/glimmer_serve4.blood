@@ -1291,14 +1291,33 @@ fn serve_lanes(port: i32, lanes: u64)
         // context cap from BLOOD_SERVE8_CTX, default KV_CONTEXT -- 262144 x 8 lanes is ~10.7 GB of KV
         // and only fits a card with nothing else resident (docs/serve8-design.md's memory math).
         let cap = if lanes == LANES8 { serve8_ctx() } else { KV_CONTEXT }
-        let (kv0, kv1) = kv_new_lanes_fp4(lanes, cap)?
+        // s36: BLOOD_KV_F16=1 allocates the global (non-windowed) layers in the wider
+        // 528-byte-a-position format (`fp4_global = false`, via kv_new_lanes_kind) instead of
+        // NVFP4 -- roughly twice the global-layer bytes, priced in the startup lines below.
+        // Default off: the shipped P2 NVFP4 pair, byte-identical (kv_new_lanes_fp4 is
+        // kv_new_lanes_kind with true). Windowed rings stay int8 either way (int8-only wrap).
+        let kv_f16 = kv_f16_on()
+        let kv_fmt = if kv_f16 { "f16" } else { "fp4" }
+        let kv_env_txt = if kv_f16 { "on" } else { "off" }
+        let (kv0, kv1) = kv_new_lanes_kind(lanes, cap, !kv_f16)?
         // The prompt-prefix pool: one cached prompt's KV, so a request that extends it starts
         // prefill at the cut instead of from empty. Allocated once here so no request path
         // ever allocates.
         let pool = prefix_pool_new()?
         let full_bytes = kv_bytes(kv0)
         let core_bytes = kv_bytes(kv1)
-        std.sys.Stdio.write_out("  kv bytes: full ${full_bytes}, core only ${core_bytes}\n")?
+        std.sys.Stdio.write_out("  kv bytes: full ${full_bytes}, core only ${core_bytes} (global layers ${kv_fmt}, BLOOD_KV_F16=${kv_env_txt})\n")?
+        // s36 memory math, once at startup: the pair's layer bytes at the full context in both
+        // global formats for this lane count, and at the cap that still fits co-resident with
+        // comfy (~8.2 GiB) plus the ~17.1 GiB of weights on the 32.6 GiB card -- with
+        // BLOOD_KV_F16=on that cap is 65536 (the wider pair scales linearly in cap_global).
+        let (pf, pc) = kv_pair_bytes_kind(lanes, KV_CONTEXT, true)
+        let (hf, hc) = kv_pair_bytes_kind(lanes, KV_CONTEXT, false)
+        let (cf, cc) = kv_pair_bytes_kind(lanes, 65536u64, false)
+        let pfp = pf + pc
+        let hfp = hf + hc
+        let cfp = cf + cc
+        std.sys.Stdio.write_out("  kv pair layer bytes at ${KV_CONTEXT} x ${lanes} lanes: fp4 ${pfp} B, f16 ${hfp} B; BLOOD_KV_F16=on co-resident with comfy: cap <= 65536 (pair ${cfp} B)\n")?
         let lctx = loop_dev(true)?
         let gk = golden_open("tools/loop_ckpt")?
         let w = loop_run_load(gk, lctx, 1.0f32)?

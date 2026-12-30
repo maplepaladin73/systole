@@ -415,6 +415,17 @@ pub fn spec_always_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_SPEC_ALWAYS"))
 }
 
+/// BLOOD_KV_F16=1: the serving caches allocate the global (non-windowed) layers in the wider
+/// 528-byte-a-position format -- the `fp4_global = false` path of `kv_new_ranged_split_kind` --
+/// instead of NVFP4 (288 bytes a position), at roughly twice the bytes of the thirteen global
+/// layers. The hypothesis behind s36 is that fp4 global KV makes long-context verify-row argmaxes
+/// noisy on near-tied periodic tokens (acceptance ~1.5 at 2158 tokens against basalt at ~75% at
+/// the same context), where the wider format keeps them exact. Default off: the shipped P2 NVFP4
+/// globals, byte-identical. Windowed rings stay int8 either way (the ring wrap is int8-only).
+pub fn kv_f16_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_KV_F16"))
+}
+
 /// The chunk gate as a pure function, so the CPU gate can assert the whole truth table.
 /// `idle` is "no lane was decoding when the iteration began", `due_ok` is `now - last_chunk >= duty`,
 /// and `is_verify` says the pick is a speculative verify rather than a prompt chunk. With
