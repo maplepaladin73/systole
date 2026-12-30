@@ -892,7 +892,9 @@ priv fn topk(v: [f32], k: u64) -> (Vec<u32>, Vec<f32>) {
     let vals: Vec<f32> = Vec.with_capacity(k)
     for i in 0..v.len() {
         let x = v[i]
-        if ids.len() == k && x <= vals[k - 1u64] {
+        // s69: !(x > min) instead of x <= min so a NaN score can never reach the shift-insert
+        // with j == k (NaN compares false everywhere and would leave j == ids.len() == k)
+        if ids.len() == k && !(x > vals[k - 1u64]) {
             continue
         }
         let j = ids.len()
