@@ -47,7 +47,7 @@ priv fn w64s_layer(
     toks: [u32],
     r0: Res,
 ) -> f32
-    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math }
+    needs { std.sys.Fs, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let rows = toks.len()
     let zero = cuda.Buffer { handle: 0u64, bytes: 0u64 }
@@ -72,7 +72,7 @@ priv fn w64s_layer(
     }
     cuda.Gpu.res_norm64(r64.resid, r64.resid, zero, 0u64, EMBED, rows, RMS_EPS)?
     layer_res64(mut r64, mut ba, dev, l, 0u64, rows, 0u64, w, 0u64, false, r0.norms,
-        r0.gates)?
+        r0.gates, mut phase_time_off())?
     let sub = blood_inference.zeros(rows * EMBED)
     cuda.Gpu.download_at(mut sub.view_of_mut(), 0u64, r64.resid, 0u64, rows * EMBED)?
 

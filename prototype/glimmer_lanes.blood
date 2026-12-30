@@ -147,6 +147,10 @@ pub struct LaneAction {
 /// It travels with the caller rather than in the slots or in a global, so it survives admission and
 /// retirement untouched: `step` and `last_chunk` only ever move forward, and `due_at` is per lane. `step`
 /// is the iteration being run, numbered from 1, and `last_chunk = 0` means no chunk has run yet.
+///
+/// `timing` is the per-lane phase accumulator for BLOOD_PREFILL_TIMING (glimmer_timing.blood): the
+/// cell is reset at admission (`pace_admit`), filled by `batch_step_duty` and printed by the server
+/// as one summary line when the lane retires. It is inert unless its `on` flag is set.
 pub struct Pace {
     pub step: u64
     pub last_chunk: u64
@@ -157,6 +161,8 @@ pub struct Pace {
     /// workload offers is `spec_toks` against `spec_runs` and the draft length.
     pub spec_runs: u64
     pub spec_toks: u64
+    /// Per-lane BLOOD_PREFILL_TIMING accumulators, one per lane.
+    pub timing: [PhaseTime; 4],
 }
 
 /// A fresh schedule: step 0, no chunk yet, every lane due at once.
@@ -165,7 +171,14 @@ pub fn pace_new() -> Pace {
     for i in 0..4u64 {
         due.push(0u64)
     }
-    Pace { step: 0u64, last_chunk: 0u64, due_at: due, spec_runs: 0u64, spec_toks: 0u64 }
+    Pace {
+        step: 0u64,
+        last_chunk: 0u64,
+        due_at: due,
+        spec_runs: 0u64,
+        spec_toks: 0u64,
+        timing: [phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off()],
+    }
 }
 
 /// Records a request arriving on `lane`: it is stamped with the last completed step, so it joins the back
@@ -175,6 +188,8 @@ pub fn pace_admit(move pace: Pace, lane: u64) -> Pace {
     if lane < 4u64 {
         let at = pace.step
         pace.due_at[lane] = at
+        // A new request's timing summary covers exactly its own life.
+        pace.timing[lane] = phase_time_off()
     }
     pace
 }
@@ -197,6 +212,9 @@ pub fn pace_open(move pace: Pace, duty: u64) -> Pace {
 pub struct StepOut {
     pub slots: Vec<Slot>
     pub chunked: bool
+    /// True when BLOOD_SKIP_IDLE_STEP=on skipped this iteration's interleaved four-lane step (no lane
+    /// was decoding and the iteration spent a chunk).
+    pub step_skipped: bool
     /// The schedule this iteration ran under, carried out so a caller can hand it back. A server that keeps
     /// no `Pace` is a server that forgets which lane it served last and how many steps are left in the duty
     /// cycle, which is exactly the schedule the duty gate exists to replace.
@@ -432,6 +450,11 @@ pub fn batch_step(
 /// its seeded draws agree with (8.58), which is the same property one level up: the emitted
 /// stream is the stream the lane's own sampler produces. A request that names repetition
 /// penalties never speculates, at any temperature.
+///
+/// Three candidate knobs ride this iteration, all default off (glimmer_timing.blood): BLOOD_PREFILL_TIMING
+/// fills the pace's per-lane phase accumulators, BLOOD_SKIP_IDLE_STEP skips the interleaved step when no
+/// lane is decoding and a chunk was spent, and BLOOD_HEAD_LAST runs the LM head only on the chunk that
+/// finishes a prompt.
 pub fn batch_step_duty(
     dev: Dev,
     p: pack.Pack,
@@ -467,10 +490,25 @@ pub fn batch_step_duty(
         fail LoadError.NoTokens
     }
 
+    // The three candidate knobs, read once an iteration (glimmer_timing.blood): the timing flag, the
+    // skip-idle-step flag and the head-last flag. All default off, and each decision below is the pure
+    // helper there, so the CPU gate zz_s24_prefill_timing asserts the same rules with no card.
+    let timing_on = prefill_timing_on()
+    let skip_on = skip_idle_step_on()
+    let head_last = head_last_on()
+    for i in 0..4u64 {
+        pace.timing[i].on = timing_on
+    }
+
     // The step number this iteration runs under. It only ever goes up, which is what makes the gate below a
     // bound rather than a function of which lanes happen to be live.
     let now = pace.step + 1u64
     pace.step = now
+
+    // Whether any lane is waiting on a token, read before the chunk runs: the chunk may finish a
+    // prompt and turn its lane into a decoding one, and the skip decision below must see the lanes
+    // as they were when the iteration began.
+    let idle = !any_decoding(slots.view_of())
 
     // Which lane would carry the chunk, by the choice this schedule was asked for.
     let pick_at = 4u64
@@ -529,7 +567,7 @@ pub fn batch_step_duty(
     // `last_chunk` is the only thing that decides when the next may run.
     let allowed = if pick_at == 4u64 {
         false
-    } else if !any_decoding(slots.view_of()) {
+    } else if idle {
         true
     } else {
         now - pace.last_chunk >= duty
@@ -545,36 +583,59 @@ pub fn batch_step_duty(
             let phases: Vec<f32> = Vec.with_capacity(0u64)
             // P1/P3: a full 64-position chunk when 64 prompt positions remain; more than 64 take a
             // wide chunk of up to CHUNK_WIDE positions (the a4 GEMM and the generalized H32 grid);
-            // a shorter tail takes the 8-position path, then the step.
-            let w64 = left >= CHUNK64
-            let wide = left > CHUNK64
-            let width = if wide {
-                if left > CHUNK_WIDE { CHUNK_WIDE } else { left }
-            } else if w64 { CHUNK64 } else { PREFILL_K }
+            // a shorter tail takes the 8-position path, then the step. The width rule is the pure
+            // `chunk_width`, which the CPU gate asserts.
+            let width = chunk_width(left)
+            // BLOOD_HEAD_LAST: the head runs only on the chunk that finishes the prompt, because every
+            // earlier chunk's last-row logits are overwritten by the step that follows.
+            let final_chunk = start + width == plen
+            let run_head = head_runs(head_last, final_chunk)
+            // The lane's timing cell, copied out of the pace, threaded through the chunk, written back.
+            let tc = pace.timing[chunk_at].clone()
+            tc.on = timing_on
+            tc.chunks = tc.chunks + 1u64
+            if run_head {
+                tc.heads = tc.heads + 1u64
+            }
             let tokens: Vec<u32> = Vec.with_capacity(width)
             for j in 0..width {
                 tokens.push(slots[chunk_at].prompt[start + j])
             }
             // head_all = false: the step that follows picks the next token from the last position's logits.
-            let got = if wide {
+            let got = if width > CHUNK64 {
                 // A wide chunk carries its own wide activation set, allocated for the chunk and
                 // released after it: the serving seat never holds 2048 rows of activations
-                // permanently (the 262K four-lane gates have no headroom for them).
+                // permanently (the 262K four-lane gates have no headroom for them). The alloc and
+                // the free are timed on the lane's cell.
+                let mark = phase_begin(mut tc)?
                 let rw = res64_new_sized(width, CHUNK64)?
+                phase_end(mut tc, .Alloc, mark)?
                 let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
-                    pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, chunk_at,
-                    true)?
+                    pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
+                    chunk_at, true, run_head)?
+                let mark = phase_begin(mut tc)?
                 res64_free(rw)
+                phase_end(mut tc, .Alloc, mark)?
                 gotw
-            } else if w64 {
+            } else if width == CHUNK64 {
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
-                    lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, chunk_at, true)?
+                    lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at,
+                    true, run_head)?
             } else {
-                forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev,
-                    p, g, tokens.view_of(), pos, kv0, kv1, w, lctx, false, false, mut phases,
-                    chunk_at)?
+                // The eight-position tail chunk: timed whole on a scratch (its internals are the
+                // 8-position path's, not the chunk-64 twins'), folded into the lane's `other` bucket.
+                let ts = phase_time_scratch(timing_on)
+                let mark = phase_begin(mut ts)?
+                let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
+                    mut r7, dev, p, g, tokens.view_of(), pos, kv0, kv1, w, lctx, false, false,
+                    mut phases, chunk_at, run_head)?
+                phase_end(mut ts, .Other, mark)?
+                tc.other_ns = tc.other_ns + ts.other_ns
+                tc.other_n = tc.other_n + ts.other_n
+                got8
             }
+            pace.timing[chunk_at] = tc
             let last = tokens[width - 1u64]
             let after = start + width
             slots[chunk_at].taken = after
@@ -625,10 +686,22 @@ pub fn batch_step_duty(
                 tokens.push(draft[0u64])
             }
             let phases: Vec<f32> = Vec.with_capacity(0u64)
-            // head_all = true: acceptance needs every position's logits, not only the last.
+            // head_all = true: acceptance needs every position's logits, not only the last, so the
+            // head always runs on a verify (BLOOD_HEAD_LAST never gates it). Timed whole like the
+            // eight-position prompt tail, into the lane's `other` bucket.
+            let ts = phase_time_scratch(timing_on)
+            let mark = phase_begin(mut ts)?
             let got = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                 mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, kv0, kv1, w, lctx,
-                false, true, mut phases, chunk_at)?
+                false, true, mut phases, chunk_at, true)?
+            phase_end(mut ts, .Other, mark)?
+            let tc = pace.timing[chunk_at].clone()
+            tc.on = timing_on
+            tc.chunks = tc.chunks + 1u64
+            tc.heads = tc.heads + 1u64
+            tc.other_ns = tc.other_ns + ts.other_ns
+            tc.other_n = tc.other_n + ts.other_n
+            pace.timing[chunk_at] = tc
             let acc = if smp {
                 spec_accept_s(draft.view_of(), got.view_of(), VOCAB_ROWS,
                     slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
@@ -668,29 +741,55 @@ pub fn batch_step_duty(
     // The step: one position a lane, all four lanes present. It runs whether or not this iteration carried
     // a chunk, which is why the duty cycle costs a decoding lane the price of a step and not its token: a
     // chunk in the same iteration delays the token by the chunk and never skips it.
-    let a0 = lane_action(slots[0u64])
-    let a1 = lane_action(slots[1u64])
-    let a2 = lane_action(slots[2u64])
-    let a3 = lane_action(slots[3u64])
-    let t0: Vec<u32> = Vec.with_capacity(1u64)
-    let t1: Vec<u32> = Vec.with_capacity(1u64)
-    let t2: Vec<u32> = Vec.with_capacity(1u64)
-    let t3: Vec<u32> = Vec.with_capacity(1u64)
-    t0.push(a0.tok)
-    t1.push(a1.tok)
-    t2.push(a2.tok)
-    t3.push(a3.tok)
-    let core: Vec<f32> = Vec.with_capacity(0u64)
-    let phases: Vec<f32> = Vec.with_capacity(0u64)
-    let out = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0.view_of(),
-        t1.view_of(), t2.view_of(), t3.view_of(), a0.at, a1.at, a2.at, a3.at, kv0, kv1, w, lctx,
-        false, step_eager(), mut core, mut phases)?
+    //
+    // BLOOD_SKIP_IDLE_STEP=on skips it when no lane was decoding when the iteration began and the chunk was
+    // spent: the only writes the step would make then are one prompt position the next chunk covers anyway
+    // (positions stay consecutive -- the step writes after the chunk within an iteration) and park replays,
+    // which are idempotent. A short tail that carries no chunk still gets its step, because its positions
+    // are written only by the step.
+    let skip = step_skipped(skip_on, idle, chunked)
+    if skip {
+        for i in 0..4u64 {
+            if slots[i].state is .Prefill || slots[i].state is .Decode {
+                pace.timing[i].skipped_steps = pace.timing[i].skipped_steps + 1u64
+            }
+        }
+    } else {
+        let a0 = lane_action(slots[0u64])
+        let a1 = lane_action(slots[1u64])
+        let a2 = lane_action(slots[2u64])
+        let a3 = lane_action(slots[3u64])
+        let t0: Vec<u32> = Vec.with_capacity(1u64)
+        let t1: Vec<u32> = Vec.with_capacity(1u64)
+        let t2: Vec<u32> = Vec.with_capacity(1u64)
+        let t3: Vec<u32> = Vec.with_capacity(1u64)
+        t0.push(a0.tok)
+        t1.push(a1.tok)
+        t2.push(a2.tok)
+        t3.push(a3.tok)
+        let core: Vec<f32> = Vec.with_capacity(0u64)
+        let phases: Vec<f32> = Vec.with_capacity(0u64)
+        // The interleaved four-lane step, timed whole on a scratch and folded into every live lane's
+        // `step` bucket (one step serves all four lanes, so each live lane carries the same number).
+        let ts = phase_time_scratch(timing_on)
+        let mark = phase_begin(mut ts)?
+        let out = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0.view_of(),
+            t1.view_of(), t2.view_of(), t3.view_of(), a0.at, a1.at, a2.at, a3.at, kv0, kv1, w, lctx,
+            false, step_eager(), mut core, mut phases)?
+        phase_end(mut ts, .Step, mark)?
+        for i in 0..4u64 {
+            if slots[i].state is .Prefill || slots[i].state is .Decode {
+                pace.timing[i].step_ns = pace.timing[i].step_ns + ts.step_ns
+                pace.timing[i].step_n = pace.timing[i].step_n + ts.step_n
+            }
+        }
 
-    lane_apply(mut slots, 0u64, a0, move out.l0)
-    lane_apply(mut slots, 1u64, a1, move out.l1)
-    lane_apply(mut slots, 2u64, a2, move out.l2)
-    lane_apply(mut slots, 3u64, a3, move out.l3)
-    StepOut { slots: slots, chunked: chunked, pace: pace }
+        lane_apply(mut slots, 0u64, a0, move out.l0)
+        lane_apply(mut slots, 1u64, a1, move out.l1)
+        lane_apply(mut slots, 2u64, a2, move out.l2)
+        lane_apply(mut slots, 3u64, a3, move out.l3)
+    }
+    StepOut { slots: slots, chunked: chunked, step_skipped: skip, pace: pace }
 }
 
 /// Drives four slots to completion and returns them. The server calls `batch_step` itself so it can admit
