@@ -35,12 +35,21 @@
 ///   g3 (GPU): the int8 off path at the wrap -- default caches are fmt 0, the l4 batch is
 ///             bit-identical to the four scalar calls, and two identically filled caches agree
 ///             bit-for-bit on both batched paths.
+///   arm 4 (CPU): the wrap arg math at pos0 = 2048 exactly and 2048+16 -- ring slots, snapshot
+///             rows, the fmt-2 kernel size args (the stale boolean check demanded cap*32 scale
+///             bytes and refused every batched int16 put with -5) and the verify-snapshot region
+///             geometry.
+///   g4 (GPU): the batched i16 snap+put+attend at pos0 = 2048 (rows 64) and pos0 = 2048+16
+///             (rows 16) is bit-identical to the interleaved per-position arm on a twin cache,
+///             and kv_vsnap_lane/kv_snap_restore_lane round-trip the ring to the untouched
+///             twin's answers (the lossless-verify machinery g1 needs at a wrapping ctx).
 ///
 /// GPU window commands (never run in a CPU window; the GPU is busy):
 ///   cd prototype && BLOOD_PACK=/home/robert/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
 ///     BLOOD_SPEC_K=16 BLOOD_SPEC_W=16 BLOOD_SPEC_ALWAYS=1 BLOOD_SPEC_FEED=1 BLOOD_KV_I16=1 \
 ///     blood test zz_s36_combined.blood --release --show-output -k "s36"
-///   (same without BLOOD_KV_I16 for the int8 arm of g1; g3 runs green in either env)
+///   (same without BLOOD_KV_I16 for the int8 arm of g1 -- g1 must pass in BOTH envs; g3 and g4
+///    build their own caches and run green in either env)
 namespace glimmer
 
 /// The toy ring: the model's own window, so the toy wraps exactly where production wraps.
@@ -557,5 +566,164 @@ test "s36 g3 (GPU): int8 off path -- default caches are fmt 0, l4 batch bit-iden
         assert d_w == 0.0f32
         kv_free(c0)
         kv_free(c1)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 4 (CPU): the wrap arg math at pos0 = 2048 exactly and 2048+16
+// ------------------------------------------------------------------------------------------------
+
+test "s36 arm 4 (CPU): the wrap arg math at pos0 2048 and 2048+16 -- slots, snapshot rows, fmt-2 size args, region geometry" {
+    provide { std.sys.Host } {
+        // the ring slot a batch position owns: pos0=2048 rows=64 claims slots 0..63, pos0=2064
+        // rows=16 claims slots 16..31
+        assert (2048u64 + 63u64) % S36_RING == 63u64
+        assert (2048u64 + 16u64 + 15u64) % S36_RING == 31u64
+        // the snapshot row an old window position resolves to when the batch overwrote its slot:
+        // sk = (slot - (snap_pos0 % cap) + cap) % cap, resolved only when sk < snap_n (= rows).
+        // pos0=2064: old p=17 owns slot 17, batch row k=1 owns that slot, so sk=1
+        assert ((17u64 % S36_RING) + S36_RING - (2064u64 % S36_RING)) % S36_RING == 1u64
+        // pos0=2048: old p=5 owns slot 5, sk=5
+        assert ((5u64 % S36_RING) + S36_RING - (2048u64 % S36_RING)) % S36_RING == 5u64
+        // the resolved old positions are exactly those below pos0 + rows - cap: at pos0=2048,
+        // rows=64 that is p < 64; at pos0=2064, rows=16 it is p < 32
+        assert 2048u64 + 64u64 - S36_RING == 64u64
+        assert 2064u64 + 16u64 - S36_RING == 32u64
+        // the fmt-2 kernel size args at cap=2048: cells cap*1024, scales cap*16 -- the stale
+        // boolean form (`fp4 ? cap*32 : cap*16`) demanded cap*32 scales for fmt 2 and refused
+        // every batched int16 put with BI_ERR_SIZE_MISMATCH (-5, CopyFailed{code:-5} served)
+        assert S36_RING * 1024u64 == 2097152u64
+        assert S36_RING * 16u64 == 32768u64
+        assert S36_RING * 32u64 == 65536u64
+        // the batched snap/attend row args at the two gate positions fit the transient snap
+        // buffer (CHUNK_WIDE rows of cbytes)
+        assert 64u64 * 1024u64 == 65536u64
+        assert 16u64 * 1024u64 == 16384u64
+        assert CHUNK_WIDE * 1024u64 >= 64u64 * 1024u64
+        assert CHUNK_WIDE >= 64u64
+        // the verify-snapshot regions: N_LAYER regions of CHUNK64 rows each, cbytes 512/1024,
+        // scales 16 B a row -- sized by kv_vsnap_lane on the first wrapped verify
+        assert N_LAYER * CHUNK64 * 1024u64 == 3407872u64
+        assert N_LAYER * CHUNK64 * 512u64 == 1703936u64
+        assert N_LAYER * CHUNK64 * 16u64 == 53248u64
+        assert (N_LAYER - 1u64) * CHUNK64 * 1024u64 + CHUNK64 * 1024u64
+            == N_LAYER * CHUNK64 * 1024u64
+        // the verify width never exceeds the CHUNK64-row regions: spec_w_parse clamps to CHUNK64
+        assert spec_w_parse(Option.None) == PREFILL_K
+        assert spec_w_parse(Option.Some("64")) == CHUNK64
+        assert spec_w_parse(Option.Some("2048")) == CHUNK64
+        assert spec_w_clamp(16u64, 2188u64, 2100u64) == 16u64
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// g4 (GPU): the batched i16 snap+put+attend at pos0 = 2048 exactly and 2048+16
+// ------------------------------------------------------------------------------------------------
+
+/// One g4 case: on `c` run the batched wrapped arm (kv_snap_dev64 + kv_put_dev64 + the strided
+/// kv_attend_dev64), on the identically filled `c1` run the interleaved per-position arm
+/// (kv_put_dev + kv_attend_dev one position at a time) -- the semantics the batched arm must
+/// reproduce, including the snapshot resolution of the slots the batch overwrote. Returns the
+/// worst abs diff between the two answers.
+priv fn s36_g4_case(mut c: KvCache, mut c1: KvCache, pos0: u64, rows: u64, q: [f32]) -> f32
+    needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    // the batch's k|v rows and query rows, built on the host from the toy
+    let both: Vec<f32> = Vec.with_capacity(rows * 512u64)
+    for j in 0..rows {
+        let (k, v) = s36_kv(pos0 + j)
+        for i in 0..KV_ROWS { both.push(k[i]) }
+        for i in 0..KV_ROWS { both.push(v[i]) }
+    }
+    let bothb = cuda.Gpu.alloc(rows * 512u64 * 4u64)?
+    cuda.Gpu.upload(bothb, both.view_of())?
+    let qrows: Vec<f32> = Vec.with_capacity(rows * 32u64 * 128u64)
+    for j in 0..rows {
+        for i in 0..32u64 * 128u64 { qrows.push(q[i]) }
+    }
+    let qb = cuda.Gpu.alloc(rows * 32u64 * 128u64 * 4u64)?
+    cuda.Gpu.upload(qb, qrows.view_of())?
+    let ob = cuda.Gpu.alloc(rows * 32u64 * 128u64 * 4u64)?
+    // the batched wrapped arm on c (a refusal here is the CopyFailed{-5} the gate exists for)
+    kv_snap_dev64(c, 0u64, 0u64, pos0, rows)?
+    kv_put_dev64(c, 0u64, 0u64, pos0, rows, bothb)?
+    kv_attend_dev64(mut c, 0u64, 0u64, qb, ob, pos0, true, rows)?
+    // the interleaved arm on c1: put then attend, one position at a time
+    let q1 = cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?
+    let o1 = cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?
+    cuda.Gpu.upload(q1, q)?
+    let ref: Vec<f32> = Vec.with_capacity(rows * 32u64 * 128u64)
+    for j in 0..rows {
+        let (k, v) = s36_kv(pos0 + j)
+        let one: Vec<f32> = Vec.with_capacity(512u64)
+        for i in 0..KV_ROWS { one.push(k[i]) }
+        for i in 0..KV_ROWS { one.push(v[i]) }
+        cuda.Gpu.upload(c1.lanes[0u64].scratch.kv, one.view_of())?
+        kv_put_dev(c1, 0u64, 0u64, pos0 + j, c1.lanes[0u64].scratch.kv)?
+        kv_attend_dev(c1, 0u64, 0u64, q1, o1, pos0 + j + 1u64)?
+        let got1 = blood_inference.zeros(32u64 * 128u64)
+        cuda.Gpu.download(o1, mut got1.view_of_mut())?
+        for i in 0..got1.len() { ref.push(got1[i]) }
+    }
+    let got = blood_inference.zeros(rows * 32u64 * 128u64)
+    cuda.Gpu.download(ob, mut got.view_of_mut())?
+    blood_inference.max_abs_diff(got.view_of(), ref.view_of())
+}
+
+test "s36 g4 (GPU): batched i16 snap+put+attend at pos0 = 2048 exactly and 2048+16 -- bit-identical to the interleaved per-position arm, and the verify snapshot round-trips the ring" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        // three identically filled i16 caches: c takes the batched wrapped arm, c1 the
+        // interleaved arm, c2 stays untouched as the pre-put reference
+        let c = kv_new_ranged_split(1u64, 4096u64, S36_RING, 128u64, 64u64, 0u64, 1u64, true)?
+        let c1 = kv_new_ranged_split(1u64, 4096u64, S36_RING, 128u64, 64u64, 0u64, 1u64, true)?
+        let c2 = kv_new_ranged_split(1u64, 4096u64, S36_RING, 128u64, 64u64, 0u64, 1u64, true)?
+        assert c.lanes[0u64].layers[0u64].i16
+        assert kv_fmt(c.lanes[0u64].layers[0u64]) == 2u64
+        s36_fill_lane(c, 0u64)?
+        s36_fill_lane(c1, 0u64)?
+        s36_fill_lane(c2, 0u64)?
+        let q = s36_q32()
+
+        // the verify snapshot round-trip first, while c is still pristine: vsnap the wrapped
+        // slots, overwrite them with the batched put, restore them all, and the ring must answer
+        // exactly as the untouched twin's -- proving the snapshot held the pre-put cells and the
+        // restore wrote them back (the stale-cell fix g1's lossless assert needs at a wrap)
+        let pos0 = 2048u64 + 16u64
+        let rows = 16u64
+        let both: Vec<f32> = Vec.with_capacity(rows * 512u64)
+        for j in 0..rows {
+            let (k, v) = s36_kv(pos0 + j)
+            for i in 0..KV_ROWS { both.push(k[i]) }
+            for i in 0..KV_ROWS { both.push(v[i]) }
+        }
+        let bothb = cuda.Gpu.alloc(rows * 512u64 * 4u64)?
+        cuda.Gpu.upload(bothb, both.view_of())?
+        kv_vsnap_lane(mut c, 0u64, pos0, rows)?
+        kv_put_dev64(c, 0u64, 0u64, pos0, rows, bothb)?
+        kv_snap_restore_lane(mut c, 0u64, pos0, 0u64, rows)?
+        let q1 = cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?
+        let o1 = cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?
+        let o2 = cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?
+        cuda.Gpu.upload(q1, q.view_of())?
+        kv_attend_dev(c, 0u64, 0u64, q1, o1, pos0 + rows)?
+        kv_attend_dev(c2, 0u64, 0u64, q1, o2, pos0 + rows)?
+        let a = blood_inference.zeros(32u64 * 128u64)
+        let b = blood_inference.zeros(32u64 * 128u64)
+        cuda.Gpu.download(o1, mut a.view_of_mut())?
+        cuda.Gpu.download(o2, mut b.view_of_mut())?
+        let d_rt = blood_inference.max_abs_diff(a.view_of(), b.view_of())
+        std.sys.Stdio.write_out("S36_G4 vsnap_restore pos0=${pos0} rows=${rows} worst=${d_rt}\n")?
+        assert d_rt == 0.0f32
+
+        // the two gate positions: pos0 = 2048 exactly (rows 64, the chunk-64 boundary) and
+        // pos0 = 2048+16 (rows 16, a W=16 verify width)
+        let d1 = s36_g4_case(mut c, mut c1, 2048u64, 64u64, q.view_of())?
+        std.sys.Stdio.write_out("S36_G4 pos0=2048 rows=64 batched_vs_interleaved=${d1}\n")?
+        assert d1 == 0.0f32
+        let d2 = s36_g4_case(mut c, mut c1, 2048u64 + 16u64, 16u64, q.view_of())?
+        std.sys.Stdio.write_out("S36_G4 pos0=2064 rows=16 batched_vs_interleaved=${d2}\n")?
+        assert d2 == 0.0f32
+        kv_free(c)
+        kv_free(c1)
+        kv_free(c2)
     }
 }

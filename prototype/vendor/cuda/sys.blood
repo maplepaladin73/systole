@@ -574,6 +574,14 @@ pub extern service Sys {
     priv fn bi_kv_snap_i16(cells: i64, scales: i64, snap_cells: i64, snap_scales: i64,
                            pos0: i64, cap: i64, rows: i64) -> i32 = "bi_kv_snap_i16";
 
+    /// vibe/spec-i16-fix: snapshot/restore transfer between a ring and a per-layer region of a
+    /// verify-snapshot buffer (dir 0 snap rows 0..rows-1, dir 1 restore rows from..rows-1;
+    /// offc/offs byte offsets into the snap buffers, added to their base addresses; cbytes
+    /// 512 int8 / 1024 int16 a cell row).
+    priv fn bi_kv_snap_xfer(cells: i64, scales: i64, snap_cells: i64, snap_scales: i64,
+                            pos0: i64, cap: i64, from: i64, rows: i64,
+                            offc: i64, offs: i64, dir: i64, cbytes: i64) -> i32 = "bi_kv_snap_xfer";
+
     /// The same eight positions through the fused single-walk kernel: one walk loads a position's key
     /// and value once and rescales the running sums online, where the split kernel walks every cell
     /// twice and stages the scores in shared memory. Same partial layout, same fold.

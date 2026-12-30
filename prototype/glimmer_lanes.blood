@@ -770,6 +770,14 @@ pub fn batch_step_duty(
             // cut (the pads sit beyond the span, share the chunk's one batched activation
             // quantisation, and match the drafter-disabled reference's pads exactly).
             let tokens = spec_tokens(draft.view_of(), vw, spec_feed)
+            // vibe/spec-i16-fix: snapshot the wrapped windowed rings BEFORE the verify's
+            // batched put overwrites them, one region per layer (kv_vsnap_lane), so a rejected
+            // tail can be written back after acceptance: a wrapped verify leaves stale cells at
+            // pos+take..pos+vw-1 whose ring slots alias real window positions the next step
+            // reads. When no windowed layer wraps this launches nothing and allocates nothing,
+            // so the default path is unchanged.
+            kv_vsnap_lane(mut kv0, chunk_at, slots[chunk_at].pos, vw)?
+            kv_vsnap_lane(mut kv1, chunk_at, slots[chunk_at].pos, vw)?
             let phases: Vec<f32> = Vec.with_capacity(0u64)
             // head_all = true: acceptance needs every position's logits, not only the last, so the
             // head always runs on a verify (BLOOD_HEAD_LAST never gates it).
@@ -818,6 +826,14 @@ pub fn batch_step_duty(
             }
             let room = slots[chunk_at].want - slots[chunk_at].out.len()
             let take = if acc < room { acc } else { room }
+            // vibe/spec-i16-fix: write the rejected tail's ring slots back from the snapshot
+            // taken above, so the stale cells a take<vw verify leaves at pos+take..pos+vw-1 do
+            // not sit in slots the next step's window reads as real positions on a wrapped ring.
+            // Unwrapped rings (and take==vw) launch nothing, so the default path is unchanged.
+            if take < vw {
+                kv_snap_restore_lane(mut kv0, chunk_at, slots[chunk_at].pos, take, vw)?
+                kv_snap_restore_lane(mut kv1, chunk_at, slots[chunk_at].pos, take, vw)?
+            }
             for j in 0..take {
                 slots[chunk_at].out.push(draft[j])
             }
@@ -1240,6 +1256,14 @@ pub fn batch_step_duty8(
             // s34: the verify chunk's tokens, the pure `spec_tokens` (the draft where it reaches
             // under BLOOD_SPEC_FEED, the greedy first token as the pad; flag off = the stock pads).
             let tokens = spec_tokens(draft.view_of(), vw, spec_feed)
+            // vibe/spec-i16-fix: snapshot the wrapped windowed rings BEFORE the verify's
+            // batched put overwrites them, one region per layer (kv_vsnap_lane), so a rejected
+            // tail can be written back after acceptance: a wrapped verify leaves stale cells at
+            // pos+take..pos+vw-1 whose ring slots alias real window positions the next step
+            // reads. When no windowed layer wraps this launches nothing and allocates nothing,
+            // so the default path is unchanged.
+            kv_vsnap_lane(mut kv0, chunk_at, slots[chunk_at].pos, vw)?
+            kv_vsnap_lane(mut kv1, chunk_at, slots[chunk_at].pos, vw)?
             let phases: Vec<f32> = Vec.with_capacity(0u64)
             let tc = pace.timing[chunk_at].clone()
             tc.on = timing_on
@@ -1280,6 +1304,14 @@ pub fn batch_step_duty8(
             }
             let room = slots[chunk_at].want - slots[chunk_at].out.len()
             let take = if acc < room { acc } else { room }
+            // vibe/spec-i16-fix: write the rejected tail's ring slots back from the snapshot
+            // taken above, so the stale cells a take<vw verify leaves at pos+take..pos+vw-1 do
+            // not sit in slots the next step's window reads as real positions on a wrapped ring.
+            // Unwrapped rings (and take==vw) launch nothing, so the default path is unchanged.
+            if take < vw {
+                kv_snap_restore_lane(mut kv0, chunk_at, slots[chunk_at].pos, take, vw)?
+                kv_snap_restore_lane(mut kv1, chunk_at, slots[chunk_at].pos, take, vw)?
+            }
             for j in 0..take {
                 slots[chunk_at].out.push(draft[j])
             }
