@@ -130,6 +130,7 @@ test "prefix pool set: LRU ring, budget and match rules, without the model" {
             }
             let r = prefix_set_match(mut set, q[j].view_of())
             assert r == n
+            let hitj = set.hit
             prefix_set_take(set, c0, c1, 1u64 + j)?
             let bad = 0u64
             for l in 0..N_LAYER {
@@ -157,28 +158,37 @@ test "prefix pool set: LRU ring, budget and match rules, without the model" {
                         bad = bad + 1u64
                     }
                 }
-                let ea = c1.lanes[0u64].layers[l]
-                let eb2 = c1.lanes[1u64 + j].layers[l]
-                let cw2 = if ea.fp4 { 64u64 } else { 128u64 }
-                let cap_f2 = ea.cap * cw2
-                let ha: Vec<f32> = blood_inference.zeros(cap_f2)
-                cuda.Gpu.download(ea.cells, mut ha.view_of_mut())?
-                let hb: Vec<f32> = blood_inference.zeros(cap_f2)
-                cuda.Gpu.download(eb2.cells, mut hb.view_of_mut())?
-                for i in 0..n * cw2 {
-                    if ha[i].to_bits() != hb[i].to_bits() {
-                        bad = bad + 1u64
+                // The entry's second stream holds only the layers its cache1 has -- the core
+                // range, exactly the server's core-only kv1 -- so the take fills those layers and
+                // leaves the rest of this full-range c1 alone. Compare only the layers the entry
+                // covers; the non-core layers are outside every entry by design (the 36 of them
+                // are what a 134784-word mismatch here was: 9 global fp4 x 2304 + 27 windowed
+                // int8 x 4224 words at n=32, all presence skips, none a wrong byte copied).
+                let ent1 = set.entries[hitj].pool.cache1.lanes[0u64].layers[l]
+                if ent1.present {
+                    let ea = c1.lanes[0u64].layers[l]
+                    let eb2 = c1.lanes[1u64 + j].layers[l]
+                    let cw2 = if ea.fp4 { 64u64 } else { 128u64 }
+                    let cap_f2 = ea.cap * cw2
+                    let ha: Vec<f32> = blood_inference.zeros(cap_f2)
+                    cuda.Gpu.download(ea.cells, mut ha.view_of_mut())?
+                    let hb: Vec<f32> = blood_inference.zeros(cap_f2)
+                    cuda.Gpu.download(eb2.cells, mut hb.view_of_mut())?
+                    for i in 0..n * cw2 {
+                        if ha[i].to_bits() != hb[i].to_bits() {
+                            bad = bad + 1u64
+                        }
                     }
-                }
-                let sw2 = if ea.fp4 { 8u64 } else { 4u64 }
-                let sc_f2 = ea.cap * sw2
-                let ta: Vec<f32> = blood_inference.zeros(sc_f2)
-                cuda.Gpu.download(ea.scales, mut ta.view_of_mut())?
-                let tb: Vec<f32> = blood_inference.zeros(sc_f2)
-                cuda.Gpu.download(eb2.scales, mut tb.view_of_mut())?
-                for i in 0..n * sw2 {
-                    if ta[i].to_bits() != tb[i].to_bits() {
-                        bad = bad + 1u64
+                    let sw2 = if ea.fp4 { 8u64 } else { 4u64 }
+                    let sc_f2 = ea.cap * sw2
+                    let ta: Vec<f32> = blood_inference.zeros(sc_f2)
+                    cuda.Gpu.download(ea.scales, mut ta.view_of_mut())?
+                    let tb: Vec<f32> = blood_inference.zeros(sc_f2)
+                    cuda.Gpu.download(eb2.scales, mut tb.view_of_mut())?
+                    for i in 0..n * sw2 {
+                        if ta[i].to_bits() != tb[i].to_bits() {
+                            bad = bad + 1u64
+                        }
                     }
                 }
             }
