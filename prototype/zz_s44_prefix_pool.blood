@@ -1,0 +1,571 @@
+/// The multi-entry prefix pool's gates (vibe/prefix-pool, PR #84, WORKPLAN 1.3): the LRU ring's
+/// mechanics without the model, the N=1 path's byte-identity with main's single pool, and with the
+/// model the load-bearing claim -- four different prompts cached at once in a BLOOD_PREFIX_POOL=4
+/// ring, each reuse bit-identical to a from-empty prefill of the same prompt.
+///
+/// The exactness test is the one that matters: for each of the four prompts, a prefill from empty
+/// against a prefill whose first 2048 tokens come from the pool entry (rings wrapping exactly at
+/// the cut, as at the server's capture moment) must agree bitwise in logits AND in every layer's
+/// cells and scales -- the same kernels reading the same bytes is the whole claim of the pool, and
+/// a tolerance here would hide a wrong-slot or stale-ring copy that would silently be a different
+/// model. The N=1 test is the flag-off proof: the same operation sequence through the ring API with
+/// the default budget must land byte-identical to the same sequence through main's single-pool API.
+namespace glimmer
+
+test "prefix pool set: LRU ring, budget and match rules, without the model" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        // Five lanes: lane 0 is the prompt's (rewritten before each capture), lanes 1..4 take
+        // entries. P2 shapes: NVFP4 global layers, int8 window rings, as the server builds.
+        let c0 = kv_new_ranged_split_fp4(5u64, 64u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER)?
+        let c1 = kv_new_ranged_split_fp4(5u64, 64u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER)?
+        let n = 32u64
+
+        // The per-entry cost arithmetic must agree with a real allocation: the budget is counted in
+        // exactly the bytes one entry holds.
+        let probe = prefix_pool_new()?
+        assert prefix_set_entry_bytes(false) == kv_bytes(probe.cache0) + kv_bytes(probe.cache1)
+        kv_free(probe.cache0)
+        kv_free(probe.cache1)
+
+        // The env defaults: unset BLOOD_PREFIX_POOL means 1 entry, unset BLOOD_PREFIX_VRAM_MIB
+        // means exactly one entry's bytes -- main's single-entry budget.
+        match std.sys.Env.var("BLOOD_PREFIX_POOL") {
+            .None => assert prefix_pool_env_n() == 1u64,
+            .Some(_) => assert prefix_pool_env_n() >= 1u64,
+        }
+        match std.sys.Env.var("BLOOD_PREFIX_VRAM_MIB") {
+            .None => assert prefix_pool_env_budget(false) == prefix_set_entry_bytes(false),
+            .Some(_) => (),
+        }
+
+        // Five distinct prompts of n + 8 tokens (the extra 8 make them strict extensions of their
+        // own first n tokens), on different token bases so no two entries can collide.
+        let q: Vec<Vec<u32>> = Vec.with_capacity(5u64)
+        for k in 0..5u64 {
+            let t: Vec<u32> = Vec.with_capacity(n + 8u64)
+            for i in 0..n + 8u64 {
+                t.push(2000u32 + k.to_u32() * 100u32 + i.to_u32())
+            }
+            q.push(t)
+        }
+
+        // Writes patterned keys and values into lane 0 of both caches, every layer, so each
+        // capture copies distinct bytes.
+        let write_lane = 0u64
+        let write_pat = 0u64
+        while write_pat < 5u64 {
+            let kw = blood_inference.pattern(KV_ROWS, 3u64 + 2u64 * write_pat)
+            let vw = blood_inference.pattern(KV_ROWS, 5u64 + 2u64 * write_pat)
+            for l in 0..N_LAYER {
+                for pos in 0..n {
+                    kv_write(c0, write_lane, l, pos, kw.view_of(), vw.view_of())?
+                    kv_write(c1, write_lane, l, pos, kw.view_of(), vw.view_of())?
+                }
+            }
+            write_pat = write_pat + 1u64
+        }
+
+        // A ring of 4 entries with a budget for 4: all four slots funded; the first capture
+        // lands, and re-capturing the same cut is a copy for nothing.
+        let eb = prefix_set_entry_bytes(false)
+        let set4 = prefix_set_new(4u64, 4u64 * eb, false)?
+        assert set4.cap == 4u64
+        assert set4.funded == 4u64
+        let got = prefix_set_fill(mut set4, c0, c1, 0u64, q[0u64].view_of(), n)?
+        assert got > 0i64
+        let again = prefix_set_fill(mut set4, c0, c1, 0u64, q[0u64].view_of(), n)?
+        assert again == 0i64
+        assert set4.entries[0u64].pool.len == n
+        prefix_set_free(set4)
+
+        // The full ring: four captures, then all four match at their cut.
+        let set = prefix_set_new(4u64, 4u64 * eb, false)?
+        for j in 0..4u64 {
+            let kw2 = blood_inference.pattern(KV_ROWS, 3u64 + 2u64 * j)
+            let vw2 = blood_inference.pattern(KV_ROWS, 5u64 + 2u64 * j)
+            for l in 0..N_LAYER {
+                for pos in 0..n {
+                    kv_write(c0, write_lane, l, pos, kw2.view_of(), vw2.view_of())?
+                    kv_write(c1, write_lane, l, pos, kw2.view_of(), vw2.view_of())?
+                }
+            }
+            let gotj = prefix_set_fill(mut set, c0, c1, 0u64, q[j].view_of(), n)?
+            assert gotj == n.to_i64()
+        }
+        for j in 0..4u64 {
+            let r = prefix_set_match(mut set, q[j].view_of())
+            assert r == n
+        }
+
+        // Per-entry match rules: strict extension matches at the cut, equal length refuses, one
+        // differing token inside the cut refuses.
+        for j in 0..4u64 {
+            let eq = q[j].view_of()[0u64..n]
+            let r0 = prefix_set_match(mut set, eq)
+            assert r0 == 0u64
+            let dv: Vec<u32> = Vec.with_capacity(n + 8u64)
+            for i in 0..n + 8u64 {
+                dv.push(if i == 5u64 { 999999u32 } else { q[j][i] })
+            }
+            let r1 = prefix_set_match(mut set, dv.view_of())
+            assert r1 == 0u64
+            let r2 = prefix_set_match(mut set, q[j].view_of())
+            assert r2 == n
+        }
+
+        // Each entry's copy: take entry j into lane 1 + j, compare against lane 0 bitwise over the
+        // n positions, both streams, every layer -- words as bits, since an fp4 cell is arbitrary
+        // bytes.
+        for j in 0..4u64 {
+            let r = prefix_set_match(mut set, q[j].view_of())
+            assert r == n
+            prefix_set_take(set, c0, c1, 1u64 + j)?
+            let bad = 0u64
+            for l in 0..N_LAYER {
+                let da = c0.lanes[0u64].layers[l]
+                let db = c0.lanes[1u64 + j].layers[l]
+                let cw = if da.fp4 { 64u64 } else { 128u64 }
+                let cap_f = da.cap * cw
+                let ga: Vec<f32> = blood_inference.zeros(cap_f)
+                cuda.Gpu.download(da.cells, mut ga.view_of_mut())?
+                let gb: Vec<f32> = blood_inference.zeros(cap_f)
+                cuda.Gpu.download(db.cells, mut gb.view_of_mut())?
+                for i in 0..n * cw {
+                    if ga[i].to_bits() != gb[i].to_bits() {
+                        bad = bad + 1u64
+                    }
+                }
+                let sw = if da.fp4 { 8u64 } else { 4u64 }
+                let sc_f = da.cap * sw
+                let sa: Vec<f32> = blood_inference.zeros(sc_f)
+                cuda.Gpu.download(da.scales, mut sa.view_of_mut())?
+                let sb: Vec<f32> = blood_inference.zeros(sc_f)
+                cuda.Gpu.download(db.scales, mut sb.view_of_mut())?
+                for i in 0..n * sw {
+                    if sa[i].to_bits() != sb[i].to_bits() {
+                        bad = bad + 1u64
+                    }
+                }
+                let ea = c1.lanes[0u64].layers[l]
+                let eb2 = c1.lanes[1u64 + j].layers[l]
+                let cw2 = if ea.fp4 { 64u64 } else { 128u64 }
+                let cap_f2 = ea.cap * cw2
+                let ha: Vec<f32> = blood_inference.zeros(cap_f2)
+                cuda.Gpu.download(ea.cells, mut ha.view_of_mut())?
+                let hb: Vec<f32> = blood_inference.zeros(cap_f2)
+                cuda.Gpu.download(eb2.cells, mut hb.view_of_mut())?
+                for i in 0..n * cw2 {
+                    if ha[i].to_bits() != hb[i].to_bits() {
+                        bad = bad + 1u64
+                    }
+                }
+                let sw2 = if ea.fp4 { 8u64 } else { 4u64 }
+                let sc_f2 = ea.cap * sw2
+                let ta: Vec<f32> = blood_inference.zeros(sc_f2)
+                cuda.Gpu.download(ea.scales, mut ta.view_of_mut())?
+                let tb: Vec<f32> = blood_inference.zeros(sc_f2)
+                cuda.Gpu.download(eb2.scales, mut tb.view_of_mut())?
+                for i in 0..n * sw2 {
+                    if ta[i].to_bits() != tb[i].to_bits() {
+                        bad = bad + 1u64
+                    }
+                }
+            }
+            std.sys.Stdio.write_out("  entry ${j} take differing words: ${bad}\n")?
+            assert bad == 0u64
+        }
+
+        // LRU eviction: a fifth distinct prompt evicts the least-recently-used entry, which after
+        // the match pass above is the entry that held q[0].
+        let kw5 = blood_inference.pattern(KV_ROWS, 99u64)
+        let vw5 = blood_inference.pattern(KV_ROWS, 101u64)
+        for l in 0..N_LAYER {
+            for pos in 0..n {
+                kv_write(c0, write_lane, l, pos, kw5.view_of(), vw5.view_of())?
+                kv_write(c1, write_lane, l, pos, kw5.view_of(), vw5.view_of())?
+            }
+        }
+        let got5 = prefix_set_fill(mut set, c0, c1, 0u64, q[4u64].view_of(), n)?
+        assert got5 == n.to_i64()
+        let e0 = prefix_set_match(mut set, q[0u64].view_of())
+        let e1 = prefix_set_match(mut set, q[1u64].view_of())
+        let e4 = prefix_set_match(mut set, q[4u64].view_of())
+        std.sys.Stdio.write_out("  after the 5th capture: evicted-entry match ${e0}, kept ${e1}, new ${e4}\n")?
+        assert e0 == 0u64
+        assert e1 == n
+        assert e4 == n
+        prefix_set_free(set)
+
+        // The VRAM budget: default (one entry's bytes) funds one slot and refuses the second
+        // distinct capture; a two-entry budget funds two and refuses the third.
+        let setb = prefix_set_new(4u64, eb, false)?
+        assert setb.funded == 1u64
+        let g0 = prefix_set_fill(mut setb, c0, c1, 0u64, q[0u64].view_of(), n)?
+        assert g0 == n.to_i64()
+        let g1 = prefix_set_fill(mut setb, c0, c1, 0u64, q[1u64].view_of(), n)?
+        assert g1 == -1i64
+        let m0 = prefix_set_match(mut setb, q[0u64].view_of())
+        let m1 = prefix_set_match(mut setb, q[1u64].view_of())
+        std.sys.Stdio.write_out("  one-entry budget: first ${m0}, refused-second ${m1}\n")?
+        assert m0 == n
+        assert m1 == 0u64
+        prefix_set_free(setb)
+
+        let setc = prefix_set_new(4u64, 2u64 * eb, false)?
+        assert setc.funded == 2u64
+        let h0 = prefix_set_fill(mut setc, c0, c1, 0u64, q[0u64].view_of(), n)?
+        let h1 = prefix_set_fill(mut setc, c0, c1, 0u64, q[1u64].view_of(), n)?
+        let h2 = prefix_set_fill(mut setc, c0, c1, 0u64, q[2u64].view_of(), n)?
+        assert h0 == n.to_i64()
+        assert h1 == n.to_i64()
+        assert h2 == -1i64
+        prefix_set_free(setc)
+
+        // A cap of 0 is refused as 1.
+        let setz = prefix_set_new(0u64, 4u64 * eb, false)?
+        assert setz.cap == 1u64
+        prefix_set_free(setz)
+
+        kv_free(c0)
+        kv_free(c1)
+    }
+}
+
+test "prefix pool set: N=1 with the default budget is byte-identical to main's single pool" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        // Lane 0 is the prompt's, lane 1 takes the single pool, lane 2 takes the ring's one entry:
+        // the same capture through both APIs must land the same bytes in both lanes.
+        let c0 = kv_new_ranged_split_fp4(3u64, 64u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER)?
+        let c1 = kv_new_ranged_split_fp4(3u64, 64u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER)?
+        let n = 32u64
+        let kw = blood_inference.pattern(KV_ROWS, 3u64)
+        let vw = blood_inference.pattern(KV_ROWS, 5u64)
+        for l in 0..N_LAYER {
+            for pos in 0..n {
+                kv_write(c0, 0u64, l, pos, kw.view_of(), vw.view_of())?
+                kv_write(c1, 0u64, l, pos, kw.view_of(), vw.view_of())?
+            }
+        }
+        let prompt: Vec<u32> = Vec.with_capacity(n + 8u64)
+        for i in 0..n + 8u64 {
+            prompt.push(1000u32 + i.to_u32())
+        }
+
+        // Main's single-pool API: the exact calls serve4 makes on main.
+        let single = prefix_pool_new()?
+        let filled = prefix_fill(move single, c0, c1, 0u64, prompt.view_of(), n)?
+        assert prefix_match(filled, prompt.view_of()) == n
+        prefix_take(filled, c0, c1, 1u64)?
+
+        // The ring API with N=1 and the default budget: the flag-off path of this change.
+        let set = prefix_set_new(1u64, prefix_pool_env_budget(false), false)?
+        assert set.cap == 1u64
+        assert set.funded == 1u64
+        let got = prefix_set_fill(mut set, c0, c1, 0u64, prompt.view_of(), n)?
+        assert got == n.to_i64()
+        let reuse = prefix_set_match(mut set, prompt.view_of())
+        assert reuse == n
+        prefix_set_take(set, c0, c1, 2u64)?
+
+        // The entry state agrees with the single pool, token for token.
+        assert set.entries[0u64].pool.len == filled.len
+        assert set.entries[0u64].pool.hash == filled.hash
+        for i in 0..n {
+            assert set.entries[0u64].pool.tokens[i] == filled.tokens[i]
+        }
+
+        // And the bytes both paths copied agree bitwise: lane 1 (single pool) against lane 2 (ring),
+        // both streams, every layer, over the n positions the entry covers.
+        let bad = 0u64
+        for l in 0..N_LAYER {
+            let da = c0.lanes[1u64].layers[l]
+            let db = c0.lanes[2u64].layers[l]
+            let cw = if da.fp4 { 64u64 } else { 128u64 }
+            let cap_f = da.cap * cw
+            let ga: Vec<f32> = blood_inference.zeros(cap_f)
+            cuda.Gpu.download(da.cells, mut ga.view_of_mut())?
+            let gb: Vec<f32> = blood_inference.zeros(cap_f)
+            cuda.Gpu.download(db.cells, mut gb.view_of_mut())?
+            for i in 0..n * cw {
+                if ga[i].to_bits() != gb[i].to_bits() {
+                    bad = bad + 1u64
+                }
+            }
+            let sw = if da.fp4 { 8u64 } else { 4u64 }
+            let sc_f = da.cap * sw
+            let sa: Vec<f32> = blood_inference.zeros(sc_f)
+            cuda.Gpu.download(da.scales, mut sa.view_of_mut())?
+            let sb: Vec<f32> = blood_inference.zeros(sc_f)
+            cuda.Gpu.download(db.scales, mut sb.view_of_mut())?
+            for i in 0..n * sw {
+                if sa[i].to_bits() != sb[i].to_bits() {
+                    bad = bad + 1u64
+                }
+            }
+            let ea = c1.lanes[1u64].layers[l]
+            let eb = c1.lanes[2u64].layers[l]
+            let cw2 = if ea.fp4 { 64u64 } else { 128u64 }
+            let cap_f2 = ea.cap * cw2
+            let ha: Vec<f32> = blood_inference.zeros(cap_f2)
+            cuda.Gpu.download(ea.cells, mut ha.view_of_mut())?
+            let hb: Vec<f32> = blood_inference.zeros(cap_f2)
+            cuda.Gpu.download(eb.cells, mut hb.view_of_mut())?
+            for i in 0..n * cw2 {
+                if ha[i].to_bits() != hb[i].to_bits() {
+                    bad = bad + 1u64
+                }
+            }
+            let sw2 = if ea.fp4 { 8u64 } else { 4u64 }
+            let sc_f2 = ea.cap * sw2
+            let ta: Vec<f32> = blood_inference.zeros(sc_f2)
+            cuda.Gpu.download(ea.scales, mut ta.view_of_mut())?
+            let tb: Vec<f32> = blood_inference.zeros(sc_f2)
+            cuda.Gpu.download(eb.scales, mut tb.view_of_mut())?
+            for i in 0..n * sw2 {
+                if ta[i].to_bits() != tb[i].to_bits() {
+                    bad = bad + 1u64
+                }
+            }
+        }
+        std.sys.Stdio.write_out("  N=1 ring vs main single pool, differing words: ${bad}\n")?
+        assert bad == 0u64
+
+        kv_free(c0)
+        kv_free(c1)
+        kv_free(filled.cache0)
+        kv_free(filled.cache1)
+        prefix_set_free(set)
+    }
+}
+
+test "prefix pool set N=4: four cached prompts, each reuse bit-identical to from-empty prefill" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        // Eight state blocks, as every prefill chunk needs.
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        // Four different prompts, 2064 tokens each: 258 chunks, the cut at 2048 so the windowed
+        // rings are exactly full at the moment the pool captures them. Deterministic ids from a
+        // small LCG per prompt, in vocabulary range.
+        let cut = 2048u64
+        let plen = 2064u64
+        let npr = 4u64
+        let prompts: Vec<Vec<u32>> = Vec.with_capacity(npr + 1u64)
+        for k in 0..npr + 1u64 {
+            let t: Vec<u32> = Vec.with_capacity(plen)
+            let seed: u64 = 88172645463325252u64 + k * 1013904223u64
+            let state = seed % 2147483648u64
+            for i in 0..plen {
+                let st = (state * 1103515245u64 + 12345u64) % 2147483648u64
+                state = st
+                t.push((st % VOCAB_ROWS).to_u32())
+            }
+            prompts.push(t)
+        }
+
+        // The ring: N=4 with a budget for four entries, as BLOOD_PREFIX_POOL=4 with
+        // BLOOD_PREFIX_VRAM_MIB set past four entries would build it.
+        let eb = prefix_set_entry_bytes(false)
+        let set = prefix_set_new(npr, npr * eb, false) catch { failure => { p.close()?; fail failure } }
+        assert set.cap == npr
+        assert set.funded == npr
+
+        // Arm A caches, one pair per prompt, and their from-empty prefills, kept for the compare.
+        let fA: Vec<KvCache> = Vec.with_capacity(2u64 * npr)
+        for k in 0..npr {
+            fA.push(kv_new_ranged_split_fp4(1u64, 4096u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER) catch { failure => { p.close()?; fail failure } })
+            fA.push(kv_new_ranged_split_fp4(1u64, 4096u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER) catch { failure => { p.close()?; fail failure } })
+        }
+        let gotA: Vec<Vec<f32>> = Vec.with_capacity(npr)
+        let phases: Vec<f32> = Vec.with_capacity(0u64)
+        let run_chunk = false
+        let head_all = false
+        for k in 0..npr {
+            let at = 0u64
+            let got: Vec<f32> = Vec.with_capacity(0u64)
+            while at < plen {
+                let eight: Vec<u32> = Vec.with_capacity(PREFILL_K)
+                for j in 0..PREFILL_K {
+                    eight.push(prompts[k][at + j])
+                }
+                got = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
+                    dev, p, g, eight.view_of(), at, fA[2u64 * k], fA[2u64 * k + 1u64], w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
+                at = at + PREFILL_K
+            }
+            gotA.push(got)
+            std.sys.Stdio.write_out("  arm A prompt ${k}: ${plen} positions from empty\n") catch { _ => () }
+        }
+
+        // Arm B: each prompt's first `cut` positions on a shared pair, captured into the ring at
+        // the cut -- the rings exactly full, the moment the server captures.
+        let s0 = kv_new_ranged_split_fp4(1u64, 4096u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER) catch { failure => { p.close()?; fail failure } }
+        let s1 = kv_new_ranged_split_fp4(1u64, 4096u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER) catch { failure => { p.close()?; fail failure } }
+        for k in 0..npr {
+            let at = 0u64
+            while at < cut {
+                let eight: Vec<u32> = Vec.with_capacity(PREFILL_K)
+                for j in 0..PREFILL_K {
+                    eight.push(prompts[k][at + j])
+                }
+                let _ = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
+                    dev, p, g, eight.view_of(), at, s0, s1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
+                at = at + PREFILL_K
+            }
+            let got = prefix_set_fill(mut set, s0, s1, 0u64, prompts[k].view_of(), cut) catch { failure => { p.close()?; fail failure } }
+            assert got == cut.to_i64()
+        }
+
+        // All four entries cached at once: each prompt's strict extension still matches at the cut.
+        for k in 0..npr {
+            let r = prefix_set_match(mut set, prompts[k].view_of())
+            assert r == cut
+        }
+        std.sys.Stdio.write_out("  ring holds ${npr} entries at once, each matching at ${cut}\n") catch { _ => () }
+
+        // The reuse: each entry taken into a third pair, only the tail prefilled, and compared
+        // against that prompt's from-empty prefill -- logits bitwise, then every layer's cells and
+        // scales as bits over the whole span the arms hold.
+        let t0 = kv_new_ranged_split_fp4(1u64, 4096u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER) catch { failure => { p.close()?; fail failure } }
+        let t1 = kv_new_ranged_split_fp4(1u64, 4096u64, KV_RING, KV_GROUP, KV_GROUP, 0u64, N_LAYER) catch { failure => { p.close()?; fail failure } }
+        for k in 0..npr {
+            let r = prefix_set_match(mut set, prompts[k].view_of())
+            assert r == cut
+            prefix_set_take(set, t0, t1, 0u64) catch { failure => { p.close()?; fail failure } }
+            let at = cut
+            let got_b: Vec<f32> = Vec.with_capacity(0u64)
+            while at < plen {
+                let eight: Vec<u32> = Vec.with_capacity(PREFILL_K)
+                for j in 0..PREFILL_K {
+                    eight.push(prompts[k][at + j])
+                }
+                got_b = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
+                    dev, p, g, eight.view_of(), at, t0, t1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
+                at = at + PREFILL_K
+            }
+            let lw: f32 = 0.0f32
+            for i in 0..VOCAB_ROWS {
+                let d = (gotA[k][i] - got_b[i]).abs()
+                if d > lw {
+                    lw = d
+                }
+            }
+            let cw: u64 = 0u64
+            for l in 0..N_LAYER {
+                let da = fA[2u64 * k].lanes[0u64].layers[l]
+                let db = t0.lanes[0u64].layers[l]
+                let cwords = if da.fp4 { 64u64 } else { 128u64 }
+                let cap_f = da.cap * cwords
+                let ga: Vec<f32> = blood_inference.zeros(cap_f)
+                cuda.Gpu.download(da.cells, mut ga.view_of_mut()) catch { failure => { p.close()?; fail failure } }
+                let gb: Vec<f32> = blood_inference.zeros(cap_f)
+                cuda.Gpu.download(db.cells, mut gb.view_of_mut()) catch { failure => { p.close()?; fail failure } }
+                for i in 0..cap_f {
+                    if ga[i].to_bits() != gb[i].to_bits() {
+                        cw = cw + 1u64
+                    }
+                }
+                let swords = if da.fp4 { 8u64 } else { 4u64 }
+                let sc_f = da.cap * swords
+                let sa: Vec<f32> = blood_inference.zeros(sc_f)
+                cuda.Gpu.download(da.scales, mut sa.view_of_mut()) catch { failure => { p.close()?; fail failure } }
+                let sb: Vec<f32> = blood_inference.zeros(sc_f)
+                cuda.Gpu.download(db.scales, mut sb.view_of_mut()) catch { failure => { p.close()?; fail failure } }
+                for i in 0..sc_f {
+                    if sa[i].to_bits() != sb[i].to_bits() {
+                        cw = cw + 1u64
+                    }
+                }
+                let ea = fA[2u64 * k + 1u64].lanes[0u64].layers[l]
+                let eb2 = t1.lanes[0u64].layers[l]
+                let cwords2 = if ea.fp4 { 64u64 } else { 128u64 }
+                let cap_f2 = ea.cap * cwords2
+                let ha: Vec<f32> = blood_inference.zeros(cap_f2)
+                cuda.Gpu.download(ea.cells, mut ha.view_of_mut()) catch { failure => { p.close()?; fail failure } }
+                let hb: Vec<f32> = blood_inference.zeros(cap_f2)
+                cuda.Gpu.download(eb2.cells, mut hb.view_of_mut()) catch { failure => { p.close()?; fail failure } }
+                for i in 0..cap_f2 {
+                    if ha[i].to_bits() != hb[i].to_bits() {
+                        cw = cw + 1u64
+                    }
+                }
+                let swords2 = if ea.fp4 { 8u64 } else { 4u64 }
+                let sc_f2 = ea.cap * swords2
+                let ta: Vec<f32> = blood_inference.zeros(sc_f2)
+                cuda.Gpu.download(ea.scales, mut ta.view_of_mut()) catch { failure => { p.close()?; fail failure } }
+                let tb: Vec<f32> = blood_inference.zeros(sc_f2)
+                cuda.Gpu.download(eb2.scales, mut tb.view_of_mut()) catch { failure => { p.close()?; fail failure } }
+                for i in 0..sc_f2 {
+                    if ta[i].to_bits() != tb[i].to_bits() {
+                        cw = cw + 1u64
+                    }
+                }
+            }
+            std.sys.Stdio.write_out("  prompt ${k}: logits worst ${lw}, cells+scales differing words ${cw}\n") catch { _ => () }
+            assert lw == 0.0f32
+            assert cw == 0u64
+        }
+
+        // Eviction beyond N: a fifth prompt captured into the full ring evicts the least-recently-used
+        // entry (the one the match pass above left oldest), and the others still match.
+        let at = 0u64
+        while at < cut {
+            let eight: Vec<u32> = Vec.with_capacity(PREFILL_K)
+            for j in 0..PREFILL_K {
+                eight.push(prompts[npr][at + j])
+            }
+            let _ = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
+                dev, p, g, eight.view_of(), at, s0, s1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
+            at = at + PREFILL_K
+        }
+        let got5 = prefix_set_fill(mut set, s0, s1, 0u64, prompts[npr].view_of(), cut) catch { failure => { p.close()?; fail failure } }
+        assert got5 == cut.to_i64()
+        let m0 = prefix_set_match(mut set, prompts[0u64].view_of())
+        let m1 = prefix_set_match(mut set, prompts[1u64].view_of())
+        let m5 = prefix_set_match(mut set, prompts[npr].view_of())
+        std.sys.Stdio.write_out("  after the 5th capture into the full ring: evicted ${m0}, kept ${m1}, new ${m5}\n") catch { _ => () }
+        assert m0 == 0u64
+        assert m1 == cut
+        assert m5 == cut
+
+        for k in 0..fA.len() {
+            kv_free(fA[k])
+        }
+        kv_free(s0)
+        kv_free(s1)
+        kv_free(t0)
+        kv_free(t1)
+        prefix_set_free(set)
+        p.close()?
+    }
+}
