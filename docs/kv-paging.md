@@ -68,6 +68,29 @@ full-cap KV. (Exact numbers print in the gate log.)
 - With the flag on, the 4-lane put/attend batches issue 4 launches instead of 1 (per-lane
   fallback) -- a launch-count cost, not a numerical one.
 
+## Fix round (vibe/kv-paging-fix, after window_s48)
+
+- Served crash `blood failure: NotPresent { layer: 0 }` (s48 serve_B_on.log): `kv_page_ensure` went
+  through `kv_layer_at`, which refuses an ABSENT layer, and `kv_page_ensure_lane` /
+  `kv_page_step_lanes4` walk every layer index 0..N_LAYER of a lane -- including the core-only
+  second stream (kv1, layers CORE_START..CORE_END), whose layers 0..CORE_START-1 are absent.
+  The first served step with the flag on therefore failed on kv1's layer 0. `kv_page_ensure` now
+  reads the layer straight off the lane: an absent (or non-paged) layer is a no-op, an index past
+  the model's layers still refuses NotPresent.
+- Host-side span clamps in the read path (`kv_batch_ok`, `kv_batch_wrap_ok`, `kv_attend_dev8[_wrap]`,
+  `kv_attend_dev64`, `kv_attend_dev4[_at]`, `kv_attend_dev4_tab`, `kv_attend_dev`, `kv_attend`) read
+  the LOGICAL `ctx` instead of the physical `cap`, so a paged cache picks exactly the unpaged
+  group counts at the same logical span (unpaged `ctx == cap`, so the flag-off path is unchanged).
+  The `cap` handed to the shim kernels stays the physical one (the shim size-checks the buffer).
+- Gate fixes in zz_s46_paging.blood (test-expectation bugs; the default path was never wrong):
+  arm 1's `kv_bytes` asserts on the four-lane serving pair were missing the `* 4` lane factor
+  (`kv_bytes` sums every lane); arm 2's view-refusal used pos 400, which the two billed blocks
+  (positions 0..511) already cover, so the ensure was a legitimate no-op -- it now asks for
+  512 (block 2) and also asserts the no-op within the billed blocks; arm 5 asserted
+  `cap / KV_PAGE` blocks after a forward that writes only `tokens.len()` positions -- it now runs a
+  300-token forward (blocks 0..1, crossing the 256 boundary in the engine's own put/attend path)
+  and asserts `ceil(300 / KV_PAGE) == 2`.
+
 ## Gate commands (GPU window)
 
 ```

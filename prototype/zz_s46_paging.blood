@@ -21,8 +21,9 @@
 ///   4. VRAM: per-lane bytes at the 262144 cap with the paged layout on (initial, and after 1024
 ///      written positions) against the flag-off full-cap number -- the saving the flag exists
 ///      for, printed for the GPU-window log.
-///   5. engine (needs BLOOD_PACK): the full looped forward on a paged one-lane cache at cap 700
-///      (3 blocks a global layer) bit-identical in logits to the same forward unpaged.
+///   5. engine (needs BLOOD_PACK): the full looped forward (300 tokens, so positions 0..299 and
+///      blocks 0..1 of every paged global layer) on a paged one-lane cache at cap 700
+///      bit-identical in logits to the same forward unpaged.
 ///
 /// Commands (GPU window; run in the worktree's prototype dir; the flag itself is exercised through
 /// the constructors' `paged` argument, so no env is needed for the gate -- but the served A/B sets it):
@@ -83,8 +84,9 @@ test "s46 arm 1 (shape): flag-off caches are exactly main's, and the env parse r
         let (kv0, kv1) = kv_new_lanes_fp4(4u64, 2048u64)?
         assert !kv0.paged && !kv1.paged
         assert !kv0.view
-        assert kv_bytes(kv0) == kv_range_bytes_kind(0u64, N_LAYER, 2048u64, KV_RING, true)
-        assert kv_bytes(kv1) == kv_range_bytes_kind(CORE_START, CORE_END, 2048u64, KV_RING, true)
+        // kv_bytes sums every lane: the pair is four lanes, so the per-lane arithmetic takes * 4
+        assert kv_bytes(kv0) == kv_range_bytes_kind(0u64, N_LAYER, 2048u64, KV_RING, true) * 4u64
+        assert kv_bytes(kv1) == kv_range_bytes_kind(CORE_START, CORE_END, 2048u64, KV_RING, true) * 4u64
         let lg = kv0.lanes[0u64].layers[3u64]
         assert lg.fp4 && !lg.windowed && lg.cap == 2048u64 && lg.ctx == 2048u64 && !lg.paged
         let lw = kv0.lanes[0u64].layers[0u64]
@@ -158,20 +160,27 @@ test "s46 arm 2: block-table accounting -- billed blocks, geometric growth, free
         assert c.lanes[0u64].layers[gl].cap == phys_before
 
         // a view refuses to grow (its lanes are clones; the real cache is ensured before views)
-        let c4 = kv_new_sized(4u64, 512u64, 64u64, 128u64, false, true)?
+        // cap 2048, so a position past the two billed blocks is inside the LOGICAL cap and
+        // the refusal the view earns is the view refusal, not PastCapacity from the logical cap
+        let c4 = kv_new_sized(4u64, 2048u64, 64u64, 128u64, false, true)?
         for pos in 0..300u64 {
             kv_write(mut c4, 0u64, gl, pos, k.view_of(), v.view_of())?
         }
         assert c4.lanes[0u64].pages[gl].blocks == 2u64
         let view = kv_view4(c4, 0u64, 1u64, 2u64, 3u64)?
         assert view.view && view.paged
-        let grew = try { kv_page_ensure(mut view, 0u64, gl, 400u64)?; false }
+        // within the billed blocks (300 positions billed blocks 0..1, covering 0..511) a view's
+        // ensure is a no-op -- reads never grow, only a growth past the billed blocks is refused
+        kv_page_ensure(mut view, 0u64, gl, 400u64)?
+        assert view.lanes[0u64].layers[gl].cap == KV_PAGE * 2u64
+        // past them (512 needs block 2) the view refuses loudly instead of growing
+        let grew = try { kv_page_ensure(mut view, 0u64, gl, 512u64)?; false }
             catch { KvError.PastCapacity { .. } => true, _ => ? }
         assert grew // the view did NOT grow
         assert view.lanes[0u64].layers[gl].cap == KV_PAGE * 2u64
         // the real cache can
-        kv_page_ensure(mut c4, 0u64, gl, 400u64)?
-        assert c4.lanes[0u64].pages[gl].blocks == 400u64 / KV_PAGE + 1u64
+        kv_page_ensure(mut c4, 0u64, gl, 512u64)?
+        assert c4.lanes[0u64].pages[gl].blocks == 512u64 / KV_PAGE + 1u64
 
         kv_free(c4)
         kv_free(c)
@@ -309,7 +318,13 @@ test "s46 arm 4: VRAM per lane at 262144, paged on vs the flag-off full cap" {
 /// through the block table's identity map is the whole claim of the flag.
 test "s46 arm 5 (BLOOD_PACK): the looped forward on a paged cache is bit-identical to unpaged" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        let tokens: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
+        // 300 tokens: the forward writes positions 0..299, so the paged layers bill blocks 0
+        // and 1 -- the engine's own put/attend path crosses the block boundary at 256.
+        let toks: Vec<u32> = Vec.with_capacity(300u64)
+        for i in 0..300u64 {
+            toks.push((954u64 + (i * 7919u64) % 201000u64).to_u32())
+        }
+        let tokens = toks.view_of()
         let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let opened: Option<pack.Pack> = try {
             Option.Some(pack.open(path)?)
@@ -328,7 +343,9 @@ test "s46 arm 5 (BLOOD_PACK): the looped forward on a paged cache is bit-identic
         let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
         let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
 
-        // 700 positions of cap: blocks 0, 1, 2 on the paged cache, one full buffer on the plain one
+        // cap 700 (3 blocks a paged global layer can bill); the 300-token forward writes
+        // positions 0..299, billing blocks 0..1 on the paged cache; the plain cache holds one
+        // full buffer of the same logical cap
         let cap = 700u64
         let trace: Vec<f32> = Vec.with_capacity(0u64)
         let spent: Vec<f32> = Vec.with_capacity(0u64)
@@ -341,15 +358,17 @@ test "s46 arm 5 (BLOOD_PACK): the looped forward on a paged cache is bit-identic
         let paged_logits = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, mut pkv0, mut pkv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
         let plain_logits = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, mut ukv0, mut ukv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
         assert s46_same(paged_logits.view_of(), plain_logits.view_of())
-        // the paged pair billed exactly ceil(cap / KV_PAGE) blocks per global layer
+        // the paged pair billed exactly ceil(positions written / KV_PAGE) = ceil(300/256) = 2
+        // blocks per global layer
+        let billed = (300u64 + KV_PAGE - 1u64) / KV_PAGE
         for l in 0..N_LAYER {
             let lay = pkv0.lanes[0u64].layers[l]
             if lay.paged {
-                assert pkv0.lanes[0u64].pages[l].blocks == cap / KV_PAGE
-                assert s46_popcount(pkv0.lanes[0u64].pages[l].map.view_of()) == cap / KV_PAGE
+                assert pkv0.lanes[0u64].pages[l].blocks == billed
+                assert s46_popcount(pkv0.lanes[0u64].pages[l].map.view_of()) == billed
             }
         }
-        std.sys.Stdio.write_out("  s46 engine: looped forward on a paged cache (cap ${cap}, ${cap / KV_PAGE} blocks/layer) bit-identical to unpaged over ${paged_logits.len()} logits\n") catch { _ => () }
+        std.sys.Stdio.write_out("  s46 engine: looped forward on a paged cache (cap ${cap}, ${billed} blocks/layer over 300 positions) bit-identical to unpaged over ${paged_logits.len()} logits\n") catch { _ => () }
         kv_free(pkv0)
         kv_free(pkv1)
         kv_free(ukv0)
