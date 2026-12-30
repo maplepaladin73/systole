@@ -27,6 +27,12 @@
 ///                and the byte sums. SKIP when no pack is present.
 ///   arm 3 (CPU): the memory budget — main group + dflash NVFP4 groups + KV pair + scratch +
 ///                co-resident workload vs the 32.6 GB card must leave >= 4 GiB headroom at 4 lanes.
+///   arm 4 (CPU): the flag-off call graph is origin/main's — glimmer_lanes.blood holds no blas
+///                reference at all, the five schedule functions carry main's exact needs/fails,
+///                and every dflash call in the schedule/serve path sits behind `if dflash_on`.
+///   arm 5 (CPU): the dflash layouts fit their arrays — the conv weight/base offsets at every
+///                (side, block), and the ring cell at every wrapping position (2048 boundary
+///                included), plus the empty (flag-off) ring/weights allocating nothing.
 ///   g1 (GPU, flag-OFF window): at prompts 2100 and 4200 (past the 2048 ring, so prefill, verifies
 ///                and steps all wrap), a speculating lane's output is token-identical to the
 ///                non-spec eager arm -- the zz_s36 g1 shape on this branch, flag off.
@@ -226,6 +232,111 @@ test "r2d arm 3 (CPU): the budget -- main group + dflash groups + KV + scratch +
 }
 
 // ------------------------------------------------------------------------------------------------
+// arm 4 (CPU): the flag-off call graph is unchanged -- origin/main's signatures, dflash only
+// behind BLOOD_SPEC_DRAFT. Reads the sources, so it replays on any CPU window.
+// ------------------------------------------------------------------------------------------------
+
+/// Occurrences of `needle` in `hay`, via split (str has no count).
+priv fn r2d_count(hay: str, needle: str) -> u64 {
+    let parts = hay.split(needle)
+    parts.len() - 1u64
+}
+
+test "r2d arm 4 (CPU): flag-off, the schedule is origin/main's call graph — no blas in glimmer_lanes.blood, main's needs/fails on the five schedule functions, every dflash call behind `if dflash_on`" {
+    provide { std.sys.Host } {
+        // the flag itself: unset means the stock n-gram drafter (arm 1 has the full table)
+        assert !spec_draft_parse(Option.None)
+        assert !spec_draft_parse(std.sys.Env.var("BLOOD_SPEC_DRAFT")) || spec_draft_on()
+
+        let lanes = std.sys.Fs.read_text("glimmer_lanes.blood")?
+        // the s62 regression was the blas ripple on the shared schedule: with the flag unset
+        // the lanes file must not reference blas at all, so batch_step/batch_step_duty{,8,16}/
+        // run_slots hold exactly origin/main's needs set
+        assert r2d_count(lanes, "blas") == 0u64
+        let main_needs = "    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }"
+        let main_fails = "    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError }"
+        assert r2d_count(lanes, main_needs) == 5u64
+        assert r2d_count(lanes, main_fails) == 5u64
+        // the draft path is reachable only through the flag: three verify arms, three guards,
+        // and the guard is the first thing each arm evaluates
+        assert r2d_count(lanes, "let dflash_on = spec_draft_on()") == 3u64
+        assert r2d_count(lanes, "if dflash_on {") == 3u64
+        assert r2d_count(lanes, "} else if smp {") == 3u64
+        assert r2d_count(lanes, "dflash_propose(") == 3u64
+        assert r2d_count(lanes, "dflash_host_load(") == 3u64
+        assert r2d_count(lanes, "pace.dflash_w = dflash_host_load(p, g)?") == 3u64
+        // the inert flag-off state: the empty ring/weights allocate nothing
+        let e = dflash_ring_empty()
+        assert !e.live && e.cells == 0u64 && e.k.len() == 0u64 && e.v.len() == 0u64 && e.pos.len() == 0u64
+        let w = dflash_w_empty()
+        assert !w.live && w.scale.len() == 0u64 && w.conv_w.len() == 0u64 && w.conv_base.len() == 0u64
+        // serve4's extra upload is behind the same flag
+        let serve = std.sys.Fs.read_text("glimmer_serve4.blood")?
+        assert serve.contains("let dflash_on = spec_draft_on()")
+        assert serve.contains("let nd = if dflash_on {")
+        assert r2d_count(serve, "dev_load_dflash(") == 1u64
+        std.sys.Stdio.write_out("  PASS: flag-off call graph is origin/main's (no blas in glimmer_lanes.blood, 5 main signatures, 3 dflash guards)\n") catch { _ => () }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 5 (CPU): the dflash layouts fit their arrays — the s62 bounds traps, replayed on CPU
+// ------------------------------------------------------------------------------------------------
+
+test "r2d arm 5 (CPU): the conv offsets fit the pre-sized arrays at every (side, block) and the ring cell fits at every wrapping position, 2048 boundary included" {
+    provide { std.sys.Host } {
+        // dflash_host_load sizes conv_w/conv_base once, whole (the s62 crash: the old pass
+        // pushed zeros per (block, side) while writing at the whole-array offset, so side 1 of
+        // block 0 wrote at 5*C over a len-2*C Vec -- bounds_check at the old line 597).
+        let cw_len = 2u64 * DFLASH_BLOCKS * DFLASH_CONV_OUT * EMBED
+        let cb_len = 2u64 * DFLASH_BLOCKS * 2u64 * DFLASH_CONV_TAPS * EMBED
+        for which in 0..2u64 {
+            for b in 0..DFLASH_BLOCKS {
+                assert conv_w_off(which, b) + DFLASH_CONV_OUT * EMBED <= cw_len
+                assert conv_b_off(which, b) + 2u64 * DFLASH_CONV_TAPS * EMBED <= cb_len
+            }
+        }
+        // the old (buggy) index, for the record: it must exceed the then-current length
+        assert DFLASH_BLOCKS * DFLASH_CONV_OUT * EMBED + DFLASH_CONV_OUT * EMBED
+            > 2u64 * DFLASH_CONV_OUT * EMBED
+        // the ring: window + block cells, so any pos0 wraps into a cell that fits
+        let cells = DFLASH_RING_CELLS
+        assert cells == DFLASH_WINDOW + DFLASH_BLOCK
+        let ring_len = DFLASH_BLOCKS * cells * DFLASH_KV_DIM
+        for pos0 in [0u64, 1u64, 2047u64, 2048u64, 2049u64, 2063u64, 2064u64, 4200u64, 58415u64, 262144u64] {
+            let cell = pos0 % cells
+            assert cell < cells
+            for b in 0..DFLASH_BLOCKS {
+                assert (b * cells + cell) * DFLASH_KV_DIM + DFLASH_KV_DIM <= ring_len
+                assert b * cells + cell < DFLASH_BLOCKS * cells
+            }
+            // and the block rows pos0..pos0+15 land in cells that fit too
+            for rr in 0..DFLASH_BLOCK {
+                let c2 = (pos0 + rr) % cells
+                for b in 0..DFLASH_BLOCKS {
+                    assert (b * cells + c2) * DFLASH_KV_DIM + DFLASH_KV_DIM <= ring_len
+                    assert b * cells + c2 < DFLASH_BLOCKS * cells
+                }
+            }
+        }
+        // a live ring really has those lengths and starts empty-tagged
+        let ring = dflash_ring_new()
+        assert ring.live
+        assert ring.cells == cells
+        assert ring.k.len() == ring_len
+        assert ring.v.len() == ring_len
+        assert ring.pos.len() == DFLASH_BLOCKS * cells
+        for i in 0..ring.pos.len() {
+            assert ring.pos[i] == DFLASH_EMPTY
+        }
+        // the selector: head rows are VOCAB_ROWS wide, the tables VOCAB wide — a pad id must be
+        // maskable, and the score array must cover the whole head row
+        assert VOCAB_ROWS > VOCAB
+        std.sys.Stdio.write_out("  PASS: conv offsets fit (cw_len ${cw_len}, cb_len ${cb_len}); ring cells fit at every wrap pos; ring ${ring_len} f32 k/v per layer-set\n") catch { _ => () }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
 // g1/g2 (GPU): the zz_s36 g1 shape -- token-identical spec vs non-spec at wrapping contexts
 // ------------------------------------------------------------------------------------------------
 
@@ -250,8 +361,8 @@ priv fn r2d_pair(
     want: u64,
     spec: bool,
 ) -> (Vec<u32>, u64, u64)
-    needs { blas.Blas, std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
-    fails { blas.Error, std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let cap = plen + want + CHUNK64
     let i16 = kv_i16_on()
     let kv0 = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16)?
