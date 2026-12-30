@@ -1300,6 +1300,15 @@ fn serve_lanes(port: i32, lanes: u64)
         let full_bytes = kv_bytes(kv0)
         let core_bytes = kv_bytes(kv1)
         std.sys.Stdio.write_out("  kv bytes: full ${full_bytes}, core only ${core_bytes}\n")?
+        // vibe/spec-i16: the i16 rings' memory math at startup -- the windowed layers hold
+        // 1024 + 16 B a position instead of int8's 512 + 16, so the delta is 512 B a ring
+        // position a windowed layer, printed only when BLOOD_KV_I16 is on.
+        if kv_i16_on() {
+            let d8 = kv_range_bytes_kind_i16(0u64, N_LAYER, cap, KV_RING, true, false)
+            let d16 = kv_range_bytes_kind_i16(0u64, N_LAYER, cap, KV_RING, true, true)
+            let delta = (d16 - d8) * lanes
+            std.sys.Stdio.write_out("  kv i16 rings: +${delta} B (+${delta / 1048576u64} MiB) at ${lanes} lanes, cap ${cap}, ring ${KV_RING} (windowed layers int16 1040 B/pos vs int8 528 B/pos)\n")?
+        }
         let lctx = loop_dev(true)?
         let gk = golden_open("tools/loop_ckpt")?
         let w = loop_run_load(gk, lctx, 1.0f32)?

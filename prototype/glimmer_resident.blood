@@ -2770,10 +2770,11 @@ pub fn layer_res8(
     // to overwrite (kv_snap_dev8), the same fused write (kv_put_dev8), and the wrapped batch
     // attention (kv_attend_dev8_wrap), whose staging resolves a window position whose slot a later
     // write of the same batch clobbered to the snapshot row. Same arithmetic as the interleaved arm.
-    let kvl8 = kv_layer_at(kv, lane, l)?
-    // vibe/attn-prec (BLOOD_KV_I16): no int16 arm in the batched kernels, so an i16 layer always
-    // takes the interleaved arm below (write a position, then it attends).
-    if !kvl8.i16 && kv_batch_ok(kv, lane, l, pos0, PREFILL_K)? {
+    let _kvl8 = kv_layer_at(kv, lane, l)?
+    // vibe/spec-i16: an i16 layer takes the same batch arms as int8 -- `kv_put_dev8`,
+    // `kv_attend_dev8`/`_wrap` and `kv_snap_dev8` route the fmt-2 batched kernels internally -- so
+    // only a batch whose spans split into different group counts falls to the interleaved arm.
+    if kv_batch_ok(kv, lane, l, pos0, PREFILL_K)? {
         // The eight writes in one launch (8.70), then one attention launch over their queries.
         kv_put_dev8(kv, lane, l, pos0,
             r0.kvbuf, r1.kvbuf, r2.kvbuf, r3.kvbuf,
@@ -2781,7 +2782,7 @@ pub fn layer_res8(
         kv_attend_dev8(kv, lane, l, r0.q, r1.q, r2.q, r3.q, r4.q, r5.q, r6.q, r7.q,
             r0.attn, r1.attn, r2.attn, r3.attn, r4.attn, r5.attn, r6.attn, r7.attn,
             pos0 + 1u64, depth)?
-    } else if !kvl8.i16 && kv_batch_wrap_ok(kv, lane, l, pos0, PREFILL_K)? {
+    } else if kv_batch_wrap_ok(kv, lane, l, pos0, PREFILL_K)? {
         // Wrapped windowed ring (8.72): snapshot the eight slots, write the batch in one launch,
         // then one attention launch whose staging reads the snapshot wherever a later write landed.
         kv_snap_dev8(kv, lane, l, pos0)?

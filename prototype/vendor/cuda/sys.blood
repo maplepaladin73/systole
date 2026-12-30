@@ -551,6 +551,29 @@ pub extern service Sys {
                              npos: i64, nbatch: i64, cap: i64, groups: i64,
                              windowed: i64, fp4: i64) -> i32 = "bi_kv_attn_batch";
 
+    /// vibe/spec-i16 (BLOOD_KV_I16 on path): the same eight positions through the batched int16 ring
+    /// kernel (fmt-2 cells, 1024 + 16 B a position). `qstride > 0` is the strided mode the chunk-64
+    /// path uses: block b's query row is `qall + (qrow0 + b) * qstride` floats and its answer lands at
+    /// `oall + (orow0 + b) * ostride`; otherwise the q0..q7 / o0..o7 pointer arrays serve. The
+    /// optional snapshot (`snap_cells != 0`) resolves a wrapped ring's overwritten slots: snap row sk
+    /// holds the pre-batch content of the slot batch position `snap_pos0 + sk` overwrote.
+    priv fn bi_kv_attn_batch_i16(cells: i64, scales: i64,
+                                 q0: i64, q1: i64, q2: i64, q3: i64,
+                                 q4: i64, q5: i64, q6: i64, q7: i64,
+                                 qall: i64, qrow0: i64, qstride: i64, part: i64,
+                                 o0: i64, o1: i64, o2: i64, o3: i64,
+                                 o4: i64, o5: i64, o6: i64, o7: i64,
+                                 oall: i64, orow0: i64, ostride: i64,
+                                 npos: i64, nbatch: i64, cap: i64, groups: i64,
+                                 windowed: i64,
+                                 snap_cells: i64, snap_scales: i64,
+                                 snap_pos0: i64, snap_n: i64) -> i32 = "bi_kv_attn_batch_i16";
+
+    /// vibe/spec-i16: the pre-batch snapshot of a wrapped int16 ring -- `rows` slots of 1024 B cells
+    /// plus 16 B scales a row, copied into snapshot row k (the slot pos0 + k owns).
+    priv fn bi_kv_snap_i16(cells: i64, scales: i64, snap_cells: i64, snap_scales: i64,
+                           pos0: i64, cap: i64, rows: i64) -> i32 = "bi_kv_snap_i16";
+
     /// The same eight positions through the fused single-walk kernel: one walk loads a position's key
     /// and value once and rescales the running sums online, where the split kernel walks every cell
     /// twice and stages the scores in shared memory. Same partial layout, same fold.

@@ -245,6 +245,7 @@ pub fn kv_new_ranged_split_kind(
     for _ in 0..lanes {
         // This lane's own scratch, allocated before its layers in the order the shared scratch used
         // to be allocated: q, out, part, kv. One part buffer covers whichever kind needs more groups.
+        let snap_bytes = if i16_window { CHUNK_WIDE * 1024u64 } else { CHUNK_WIDE * 512u64 }
         let scratch = KvScratch {
             q: cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
             out: cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?,
@@ -253,7 +254,7 @@ pub fn kv_new_ranged_split_kind(
             part64: cuda.Buffer { handle: 0u64, bytes: 0u64 },
             kv: cuda.Gpu.alloc(512u64 * 4u64)?,
             // wide chunks (P3) snapshot up to CHUNK_WIDE ring slots a wrapped batch overwrites
-            snap_cells: cuda.Gpu.alloc(CHUNK_WIDE * 512u64)?,
+            snap_cells: cuda.Gpu.alloc(snap_bytes)?,
             snap_scales: cuda.Gpu.alloc(CHUNK_WIDE * 16u64)?,
         }
         let layers: Vec<KvLayer> = Vec.with_capacity(N_LAYER)
@@ -467,8 +468,9 @@ pub fn kv_new_sized(
     cap_global: u64,
     cap_window: u64,
     group: u64,
+    i16_window: bool = false,
 ) -> KvCache needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    kv_new_ranged(lanes, cap_global, cap_window, group, 0u64, N_LAYER)?
+    kv_new_ranged(lanes, cap_global, cap_window, group, 0u64, N_LAYER, i16_window)?
 }
 
 /// A cache with no lanes and no scratch: what a caller passes to ask for the host path, which reads
@@ -702,13 +704,11 @@ pub fn kv_put_dev4_at(
         fail KvError.PastCapacity { pos: pos3, cap: l3.cap }
     }
     if l0.i16 {
-        // vibe/attn-prec (BLOOD_KV_I16): the int16 arm lives in the single-position kernel, so
-        // an i16 layer's four writes are the four `kv_put_dev` calls it replaces (bit-identical
-        // arithmetic per lane, one launch each, under the flag only).
-        kv_put_dev(c, lane0, layer, pos0, both0)?
-        kv_put_dev(c, lane0 + 1u64, layer, pos1, both1)?
-        kv_put_dev(c, lane0 + 2u64, layer, pos2, both2)?
-        kv_put_dev(c, lane0 + 3u64, layer, pos3, both3)?
+        // vibe/spec-i16: the l4 put kernel's fmt-2 arm writes the same cells the four scalar
+        // calls wrote, in one launch (the batched int16 path; under the flag only).
+        cuda.Gpu.kv_put_l4_fmt(l0.cells, l1.cells, l2.cells, l3.cells,
+            l0.scales, l1.scales, l2.scales, l3.scales,
+            both0, both1, both2, both3, pos0, pos1, pos2, pos3, l0.cap, 2u64)?
         return
     }
     cuda.Gpu.kv_put_l4(l0.cells, l1.cells, l2.cells, l3.cells,
@@ -747,14 +747,12 @@ pub fn kv_put_dev8(
         fail KvError.PastCapacity { pos: p, cap: l.cap }
     }
     if l.i16 {
-        kv_put_dev(c, lane, layer, pos0, both0)?
-        kv_put_dev(c, lane, layer, pos0 + 1u64, both1)?
-        kv_put_dev(c, lane, layer, pos0 + 2u64, both2)?
-        kv_put_dev(c, lane, layer, pos0 + 3u64, both3)?
-        kv_put_dev(c, lane, layer, pos0 + 4u64, both4)?
-        kv_put_dev(c, lane, layer, pos0 + 5u64, both5)?
-        kv_put_dev(c, lane, layer, pos0 + 6u64, both6)?
-        kv_put_dev(c, lane, layer, pos0 + 7u64, both7)?
+        // vibe/spec-i16: the b8 put kernel's fmt-2 arm -- one launch for the eight positions.
+        cuda.Gpu.kv_put_b8_fmt(l.cells, l.cells, l.cells, l.cells, l.cells, l.cells, l.cells, l.cells,
+            l.scales, l.scales, l.scales, l.scales, l.scales, l.scales, l.scales, l.scales,
+            both0, both1, both2, both3, both4, both5, both6, both7,
+            pos0, pos0 + 1u64, pos0 + 2u64, pos0 + 3u64,
+            pos0 + 4u64, pos0 + 5u64, pos0 + 6u64, pos0 + 7u64, l.cap, 2u64)?
         return
     }
     cuda.Gpu.kv_put_b8(l.cells, l.cells, l.cells, l.cells, l.cells, l.cells, l.cells, l.cells,
@@ -877,17 +875,19 @@ pub fn kv_attend_dev8(
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
     if l.i16 {
-        // vibe/attn-prec (BLOOD_KV_I16): no batched int16 read arm exists, so the eight positions
-        // attend as the eight `kv_attend_dev` calls (row j attends `npos0 + j` positions, the same
-        // convention the batch kernel uses). Under the flag only.
-        kv_attend_dev(c, lane, layer, q0, o0, npos0)?
-        kv_attend_dev(c, lane, layer, q1, o1, npos0 + 1u64)?
-        kv_attend_dev(c, lane, layer, q2, o2, npos0 + 2u64)?
-        kv_attend_dev(c, lane, layer, q3, o3, npos0 + 3u64)?
-        kv_attend_dev(c, lane, layer, q4, o4, npos0 + 4u64)?
-        kv_attend_dev(c, lane, layer, q5, o5, npos0 + 5u64)?
-        kv_attend_dev(c, lane, layer, q6, o6, npos0 + 6u64)?
-        kv_attend_dev(c, lane, layer, q7, o7, npos0 + 7u64)?
+        // vibe/spec-i16: the batched int16 ring kernel -- one launch over the eight positions
+        // (blockIdx.x a position, row j attends `npos0 + j`, the same convention as before), no
+        // snapshot on the unwrapped batch. Same arithmetic per position as the scalar calls.
+        let span = if npos0 < l.cap { npos0 } else { l.cap }
+        let groups = kv_span_groups(l.groups, span)
+        let sc = c.lanes[lane].scratch
+        let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+        cuda.Gpu.kv_attn_batch_i16(l.cells, l.scales,
+            q0, q1, q2, q3, q4, q5, q6, q7,
+            q0, 0u64, 0u64, sc.part8,
+            o0, o1, o2, o3, o4, o5, o6, o7,
+            o0, 0u64, 0u64,
+            npos0, PREFILL_K, l.cap, groups, l.windowed, none, none, 0u64, 0u64)?
         return
     }
     // `kv_batch_ok` has already refused a batch whose spans split into different counts, so the
@@ -943,18 +943,20 @@ pub fn kv_attend_dev8_wrap(
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
     if l.i16 {
-        // vibe/attn-prec (BLOOD_KV_I16): the scalar kernel has no snapshot arm, so an i16 ring
-        // never takes this wrapped-batch path -- `layer_res64`'s chunk loop interleaves the
-        // write and the read a position at a time instead (see glimmer_prefill64.blood). This
-        // branch is the defense: it refuses nothing, it just keeps the eight calls scalar.
-        kv_attend_dev(c, lane, layer, q0, o0, npos0)?
-        kv_attend_dev(c, lane, layer, q1, o1, npos0 + 1u64)?
-        kv_attend_dev(c, lane, layer, q2, o2, npos0 + 2u64)?
-        kv_attend_dev(c, lane, layer, q3, o3, npos0 + 3u64)?
-        kv_attend_dev(c, lane, layer, q4, o4, npos0 + 4u64)?
-        kv_attend_dev(c, lane, layer, q5, o5, npos0 + 5u64)?
-        kv_attend_dev(c, lane, layer, q6, o6, npos0 + 6u64)?
-        kv_attend_dev(c, lane, layer, q7, o7, npos0 + 7u64)?
+        // vibe/spec-i16: the wrapped-ring batched int16 attend -- one launch for the batch, with
+        // the snapshot `kv_snap_dev8` took before the put (eight rows of 1024 B + 16 B): a window
+        // position whose slot a later batch write overwrote resolves to its snapshot row, the same
+        // resolution the 8.72 m kernels do (snap_pos0 = the batch's first position).
+        let span = if npos0 < l.cap { npos0 } else { l.cap }
+        let groups = kv_span_groups(l.groups, span)
+        let sc = c.lanes[lane].scratch
+        cuda.Gpu.kv_attn_batch_i16(l.cells, l.scales,
+            q0, q1, q2, q3, q4, q5, q6, q7,
+            q0, 0u64, 0u64, sc.part8,
+            o0, o1, o2, o3, o4, o5, o6, o7,
+            o0, 0u64, 0u64,
+            npos0, PREFILL_K, l.cap, groups, l.windowed,
+            sc.snap_cells, sc.snap_scales, npos0 - 1u64, PREFILL_K)?
         return
     }
     // A wrapped ringed layer's eight positions all have span cap (all past the ring), so one group
@@ -982,8 +984,10 @@ pub fn kv_snap_dev8(
 ) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let l = kv_layer_at(c, lane, layer)?
     if l.i16 {
-        // vibe/attn-prec: the int16 path attends per position, interleaved with the writes, so
-        // there is no pre-batch snapshot to take.
+        // vibe/spec-i16: the int16 snapshot -- eight rows of 1024 B cells + 16 B scales the wrapped
+        // batched attend resolves overwritten ring slots against.
+        cuda.Gpu.kv_snap_i16(l.cells, l.scales, c.lanes[lane].scratch.snap_cells,
+            c.lanes[lane].scratch.snap_scales, pos0, l.cap, PREFILL_K)?
         return
     }
     let sc = c.lanes[lane].scratch
@@ -1008,14 +1012,9 @@ pub fn kv_put_dev64(
         fail KvError.PastCapacity { pos: pos0 + rows - 1u64, cap: l.cap }
     }
     if l.i16 {
-        // vibe/attn-prec: per-position writes through the int16 arm -- row j of `both` is copied
-        // into the lane's single-position scratch and written with `kv_put_dev`, the same two
-        // steps the interleaved prefill arm runs a row at a time.
-        let kvs = c.lanes[lane].scratch.kv
-        for j in 0..rows {
-            cuda.Gpu.copy_flat64(kvs, 0u64, both, j * 512u64, 512u64)?
-            kv_put_dev(c, lane, layer, pos0 + j, kvs)?
-        }
+        // vibe/spec-i16: the b64 put kernel's fmt-2 arm -- one launch for all `rows` positions,
+        // no per-row copy into the single-position scratch.
+        cuda.Gpu.kv_put_b64_fmt(l.cells, l.scales, both, pos0, l.cap, rows, 2u64)?
         return
     }
     cuda.Gpu.kv_put_b64(l.cells, l.scales, both, pos0, l.cap, rows, l.fp4)?
@@ -1035,7 +1034,9 @@ pub fn kv_snap_dev64(
         fail KvError.BadGroup { group: rows }
     }
     if l.i16 {
-        // vibe/attn-prec: no snapshot on the int16 path (see kv_snap_dev8).
+        // vibe/spec-i16: the int16 snapshot for a wrapped `rows`-position batch -- `rows` rows of
+        // 1024 B cells + 16 B scales.
+        cuda.Gpu.kv_snap_i16(l.cells, l.scales, sc.snap_cells, sc.snap_scales, pos0, l.cap, rows)?
         return
     }
     cuda.Gpu.kv_snap_b64(l.cells, l.scales, sc.snap_cells, sc.snap_scales, pos0, l.cap, rows)?
@@ -1073,15 +1074,27 @@ pub fn kv_attend_dev64(
     let l = kv_layer_at(c, lane, layer)?
     let sc = c.lanes[lane].scratch
     if l.i16 {
-        // vibe/attn-prec (BLOOD_KV_I16): no int16 read arm in the H32 kernel, so the rows attend
-        // one at a time through the scalar kernel -- row j's query is copied into the lane's
-        // scratch, attended at `pos0 + j + 1`, and the answer copied back into `out`'s row.
-        // glimmer_prefill64.blood keeps i16 layers on the interleaved per-position arm, so the
-        // wrapped-ring hazard this avoids never reaches here. Under the flag only.
-        for j in 0..rows {
-            cuda.Gpu.copy_flat64(sc.q, 0u64, q, j * 32u64 * 128u64, 32u64 * 128u64)?
-            kv_attend_dev(c, lane, layer, sc.q, sc.out, pos0 + j + 1u64)?
-            cuda.Gpu.copy_flat64(out, j * 32u64 * 128u64, sc.out, 0u64, 32u64 * 128u64)?
+        // vibe/spec-i16: the batched int16 attend over the rows -- ceil(rows/8) launches of the
+        // batched int16 kernel, eight rows a launch in its strided mode (block b reads query row
+        // `s + b` of `q`, writes answer row `s + b` of `out`). A wrapped ring's snapshot -- taken
+        // by kv_snap_dev64 before the put -- covers all `rows` slots (snap_pos0 = pos0, snap_n =
+        // rows), so every window position the batch overwrote resolves to its snapshot row.
+        let none = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+        let snap_c = if wrapped { sc.snap_cells } else { none }
+        let snap_s = if wrapped { sc.snap_scales } else { none }
+        let s = 0u64
+        while s < rows {
+            let nb = if rows - s < PREFILL_K { rows - s } else { PREFILL_K }
+            let nps = pos0 + s + 1u64
+            let span = if nps < l.cap { nps } else { l.cap }
+            let groups = kv_span_groups(l.groups, span)
+            cuda.Gpu.kv_attn_batch_i16(l.cells, l.scales,
+                sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q, sc.q,
+                q, s, 32u64 * 128u64, sc.part8,
+                sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out, sc.out,
+                out, s, 32u64 * 128u64,
+                nps, nb, l.cap, groups, l.windowed, snap_c, snap_s, pos0, rows)?
+            s = s + PREFILL_K
         }
         return
     }
@@ -1161,12 +1174,10 @@ pub fn kv_put_dev4_tab(
         fail KvError.PastCapacity { pos: pos3, cap: l3.cap }
     }
     if l0.i16 {
-        // vibe/attn-prec (BLOOD_KV_I16): the l4_pos put kernel has no int16 arm, so an i16 layer's
-        // four writes are the four `kv_put_dev` calls (the table only feeds the batched kernels).
-        kv_put_dev(c, 0u64, layer, pos0, both0)?
-        kv_put_dev(c, 1u64, layer, pos1, both1)?
-        kv_put_dev(c, 2u64, layer, pos2, both2)?
-        kv_put_dev(c, 3u64, layer, pos3, both3)?
+        // vibe/spec-i16: the l4_pos put kernel's fmt-2 arm -- one launch, positions from the table.
+        cuda.Gpu.kv_put_l4_pos_fmt(l0.cells, l1.cells, l2.cells, l3.cells,
+            l0.scales, l1.scales, l2.scales, l3.scales,
+            both0, both1, both2, both3, table, l0.cap, 2u64)?
         return
     }
     cuda.Gpu.kv_put_l4_pos(l0.cells, l1.cells, l2.cells, l3.cells,
@@ -1200,11 +1211,36 @@ pub fn kv_attend_dev4_tab(
     let l2 = kv_layer_at(c, 2u64, layer)?
     let l3 = kv_layer_at(c, 3u64, layer)?
     if l0.i16 {
-        // vibe/attn-prec (BLOOD_KV_I16): as `kv_attend_dev4_at`, the four scalar calls.
-        kv_attend_dev(c, 0u64, layer, q0, o0, npos0)?
-        kv_attend_dev(c, 1u64, layer, q1, o1, npos1)?
-        kv_attend_dev(c, 2u64, layer, q2, o2, npos2)?
-        kv_attend_dev(c, 3u64, layer, q3, o3, npos3)?
+        // vibe/spec-i16: the l4_pos kernel's fmt-2 read arm -- one pair of launches for the four
+        // lanes (the m4 tensor-core twin has no int16 arm, so at or above the wave the scalar
+        // calls stay; windowed rings never reach it).
+        let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
+        let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
+        let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
+        let s3 = if npos3 < l3.cap { npos3 } else { l3.cap }
+        let g0 = kv_span_groups(l0.groups, s0)
+        let g1 = kv_span_groups(l1.groups, s1)
+        let g2 = kv_span_groups(l2.groups, s2)
+        let g3 = kv_span_groups(l3.groups, s3)
+        let wave = cuda.Gpu.kv_wave_groups()?
+        let fill = if wave > 0i64 { wave.to_u64() } else { 170u64 }
+        let widest = if g0 > g1 { g0 } else { g1 }
+        let widest = if widest > g2 { widest } else { g2 }
+        let widest = if widest > g3 { widest } else { g3 }
+        if widest >= fill {
+            kv_attend_dev(c, 0u64, layer, q0, o0, npos0)?
+            kv_attend_dev(c, 1u64, layer, q1, o1, npos1)?
+            kv_attend_dev(c, 2u64, layer, q2, o2, npos2)?
+            kv_attend_dev(c, 3u64, layer, q3, o3, npos3)?
+            return
+        }
+        cuda.Gpu.kv_attn_l4_pos_fmt(l0.cells, l1.cells, l2.cells, l3.cells,
+            l0.scales, l1.scales, l2.scales, l3.scales,
+            q0, q1, q2, q3,
+            c.lanes[0u64].scratch.part, c.lanes[1u64].scratch.part,
+            c.lanes[2u64].scratch.part, c.lanes[3u64].scratch.part,
+            o0, o1, o2, o3,
+            table, g0, g1, g2, g3, l0.cap, l0.windowed, 2u64)?
         return
     }
     let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
@@ -1287,12 +1323,37 @@ pub fn kv_attend_dev4_at(
     let l2 = kv_layer_at(c, lane0 + 2u64, layer)?
     let l3 = kv_layer_at(c, lane0 + 3u64, layer)?
     if l0.i16 {
-        // vibe/attn-prec (BLOOD_KV_I16): the int16 read arm is scalar, so the four lanes attend as
-        // the four `kv_attend_dev` calls the l4/m4 pair would replace. Under the flag only.
-        kv_attend_dev(c, lane0, layer, q0, o0, npos0)?
-        kv_attend_dev(c, lane0 + 1u64, layer, q1, o1, npos1)?
-        kv_attend_dev(c, lane0 + 2u64, layer, q2, o2, npos2)?
-        kv_attend_dev(c, lane0 + 3u64, layer, q3, o3, npos3)?
+        // vibe/spec-i16: the l4 kernel's fmt-2 read arm -- one pair of launches for the four lanes
+        // (the m4 tensor-core twin has no int16 arm, so at or above the wave the scalar calls
+        // stay; windowed rings never reach it).
+        let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
+        let s1 = if npos1 < l1.cap { npos1 } else { l1.cap }
+        let s2 = if npos2 < l2.cap { npos2 } else { l2.cap }
+        let s3 = if npos3 < l3.cap { npos3 } else { l3.cap }
+        let g0 = kv_span_groups(l0.groups, s0)
+        let g1 = kv_span_groups(l1.groups, s1)
+        let g2 = kv_span_groups(l2.groups, s2)
+        let g3 = kv_span_groups(l3.groups, s3)
+        let wave = cuda.Gpu.kv_wave_groups()?
+        let fill = if wave > 0i64 { wave.to_u64() } else { 170u64 }
+        let widest = if g0 > g1 { g0 } else { g1 }
+        let widest = if widest > g2 { widest } else { g2 }
+        let widest = if widest > g3 { widest } else { g3 }
+        if widest >= fill {
+            kv_attend_dev(c, lane0, layer, q0, o0, npos0)?
+            kv_attend_dev(c, lane0 + 1u64, layer, q1, o1, npos1)?
+            kv_attend_dev(c, lane0 + 2u64, layer, q2, o2, npos2)?
+            kv_attend_dev(c, lane0 + 3u64, layer, q3, o3, npos3)?
+            return
+        }
+        cuda.Gpu.kv_attn_l4_fmt(l0.cells, l1.cells, l2.cells, l3.cells,
+            l0.scales, l1.scales, l2.scales, l3.scales,
+            q0, q1, q2, q3,
+            c.lanes[lane0].scratch.part, c.lanes[lane0 + 1u64].scratch.part,
+            c.lanes[lane0 + 2u64].scratch.part, c.lanes[lane0 + 3u64].scratch.part,
+            o0, o1, o2, o3,
+            npos0, npos1, npos2, npos3,
+            g0, g1, g2, g3, l0.cap, l0.windowed, 2u64)?
         return
     }
     let s0 = if npos0 < l0.cap { npos0 } else { l0.cap }
