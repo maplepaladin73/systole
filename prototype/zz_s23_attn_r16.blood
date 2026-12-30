@@ -1,0 +1,211 @@
+/// s23: the R=16 query-tile widening of the H32 chunked-prefill attention, behind the
+/// BLOOD_ATTN_R16 env flag (default off).  CPU-only gate for the prototype/vendor/cuda/shim.c
+/// change; no GPU is touched by any arm below.
+///
+/// The shim change in one paragraph: `kv_attn_partial_h32_r16` (a second kernel in the same
+/// NVRTC translation unit, picked by `bi_kv_attn_batch_h32` only when BLOOD_ATTN_R16 is set)
+/// widens the query tile from R=4 to R=16 positions per block as a per-warp position loop --
+/// `for (rr = 0; rr < 16; rr += 4)` with `pb = tile*16 + warp + rr`, so the block is NOT grown
+/// (still 128 threads / 4 warps) and each warp walks every fourth position of its tile.  The
+/// per-position state (qh fragments, the m/l online-softmax anchors, the 64 dreg accumulators)
+/// is reused per loop pass and the K/V smem tile staging (cp.async raw tile + block-cooperative
+/// dequant, 26,368 B) is unchanged, so registers / smem / occupancy match the R=4 kernel exactly
+/// (ptxas sm_120a on the extracted TU: both h32 kernels 168 registers, 0 spill stores/loads,
+/// 1536 B static smem; NVRTC rc=0).  With the flag off the shipped R=4 kernel literal, its
+/// launch and its grid.x = 2*ceil(nbatch/4) are byte-identical.
+///
+/// Arms (all CPU):
+///   1. byte-count formula -- each query tile of R positions is one KV-span re-read per kv head,
+///      so a launch re-reads the span 2*ceil(nbatch/R) times and touches
+///      2*ceil(nbatch/R)*span*cell_bytes bytes (256 B a cell per kv head int8, 128 B fp4).  At the
+///      served wide chunk C=2048 that is 512 re-reads at R=4 and 128 at R=16: exactly a 4x cut.
+///   2. schedule simulation -- for R in {4, 16} over every batch width 1..2048, replay the
+///      launcher grid (grid.x = 2*qtiles, grid.y = groups) and the kernel decode
+///      (kvh = blockIdx.x / qtiles, tile = blockIdx.x - kvh*qtiles, warp 0..3, rr stride 4) and
+///      assert every position pb in [0, nbatch) is covered exactly once per (kv head, group),
+///      the last tile's dead rows are guarded by pb < nbatch, and the R=4 and R=16 geometries
+///      write the same partial slots (same coverage, same part[((pb*32+head)*groups+grp)*130]).
+///   3. flag default -- BLOOD_ATTN_R16 unset, empty or starting with '0' picks R=4 (the shipped
+///      path), anything else picks R=16, mirroring the launcher's getenv test in shim.c.
+///
+/// GPU arms (SKETCHED, MARKED -- not run in this CPU window; run them in a GPU window with
+/// BLOOD_S23_GPU=1, e.g. `cd prototype && BLOOD_S23_GPU=1 blood test zz_s23_attn_r16.blood --release`):
+///   g1 parity: one `kv_attend_dev64` H32 call with BLOOD_ATTN_R16=1 against the same call with
+///      the flag off, same cache and Q, nbatch 64 and 512, all 32*nbatch rows: the per-position
+///      mma body and tile walk order are unchanged, so worst |diff| must be 0.0, argmax equal.
+///   g2 rate: one 2048-wide chunk attention call, flag on vs off, median of 3, assert the R=16 arm
+///      is <= the R=4 arm (4x fewer query tiles re-read the span; the cut shows once the span
+///      misses L2).
+namespace glimmer
+
+/// ceil(nbatch / R): the query-tile count per kv head, hence grid.x = 2 * qtiles.
+priv fn s23_qtiles(r: u64, nbatch: u64) -> u64 {
+    (nbatch + r - 1u64) / r
+}
+
+/// KV bytes one H32 launch touches: 2 kv heads x qtiles query tiles, each one span re-read,
+/// x span cells x cell_bytes (256 B a cell per kv head int8, 128 B fp4).
+priv fn s23_kv_bytes(r: u64, nbatch: u64, span: u64, cell_bytes: u64) -> u64 {
+    2u64 * s23_qtiles(r, nbatch) * span * cell_bytes
+}
+
+/// Replay the launcher grid + kernel decode for query-tile width R; returns the per-position
+/// work-item count (one per kv head per group per position pass).
+priv fn s23_cover(r: u64, nbatch: u64, groups: u64) -> Vec<u64> {
+    let cov: Vec<u64> = Vec.filled(nbatch, 0u64)
+    let qtiles = s23_qtiles(r, nbatch)
+    let grid_x = 2u64 * qtiles
+    for bx in 0..grid_x {
+        let kvh = bx / qtiles
+        assert kvh < 2u64
+        let tile = bx - kvh * qtiles
+        for warp in 0..4u64 {
+            let rr = 0u64
+            while rr < r {
+                let pb = tile * r + warp + rr
+                if pb < nbatch {
+                    for grp in 0..groups {
+                        cov[pb] = cov[pb] + 1u64
+                    }
+                }
+                rr = rr + 4u64
+            }
+        }
+    }
+    cov
+}
+
+/// Dead (pb >= nbatch) slots the schedule visits in one launch: qtiles*R slots a kv head,
+/// nbatch of them live, both kv heads.
+priv fn s23_dead_slots(r: u64, nbatch: u64) -> u64 {
+    2u64 * (s23_qtiles(r, nbatch) * r - nbatch)
+}
+
+/// One geometry check: grid shape, exact coverage, dead-row count, partial-slot bounds.
+priv fn s23_check_geom(r: u64, nbatch: u64, groups: u64) {
+    let qtiles = s23_qtiles(r, nbatch)
+    let grid_x = 2u64 * qtiles
+    assert grid_x == 2u64 * qtiles   // grid.x = 2 kv heads x qtiles query tiles
+    let cov = s23_cover(r, nbatch, groups)
+    assert cov.len() == nbatch
+    for pb in 0..nbatch {
+        assert cov[pb] == 2u64 * groups   // exactly once per kv head per group
+    }
+    assert s23_dead_slots(r, nbatch) == 2u64 * (qtiles * r - nbatch)
+    // the partial slot is unchanged: part[((pb*32 + head)*groups + grp)*130]
+    let pb = nbatch - 1u64
+    let head = 31u64
+    let grp = groups - 1u64
+    let slot = (((pb * 32u64) + head) * groups + grp) * 130u64
+    assert slot + 129u64 < nbatch * 32u64 * groups * 130u64
+}
+
+/// shim.c's flag test mirrored: unset / empty / first byte '0' -> R=4 (default off), else R=16.
+priv fn s23_pick_r() -> u64 needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOOD_ATTN_R16")
+    if v is .Some(raw) {
+        if !raw.is_empty() && raw.byte(0) != 48u8 {
+            return 16u64
+        }
+    }
+    4u64
+}
+
+test "s23 arm 1 (CPU): the byte-count formula -- 512x -> 128x re-reads at C=2048, exactly 4x" {
+    // the served wide chunk C = 2048 at the shipped R = 4: 512 query tiles a kv head, grid.x = 1024
+    assert s23_qtiles(4u64, 2048u64) == 512u64
+    assert 2u64 * s23_qtiles(4u64, 2048u64) == 1024u64
+    // R = 16: 128 query tiles a kv head, grid.x = 256 -- the KV re-read factor drops 512 -> 128
+    assert s23_qtiles(16u64, 2048u64) == 128u64
+    assert s23_qtiles(16u64, 2048u64) * 4u64 == s23_qtiles(4u64, 2048u64)
+    // the shipped 64-row geometry is untouched: 16 tiles a kv head, grid.x = 32
+    assert s23_qtiles(4u64, 64u64) == 16u64
+    assert 2u64 * s23_qtiles(4u64, 64u64) == 32u64
+    assert s23_qtiles(16u64, 64u64) == 4u64
+
+    // bytes: 2 kv heads x qtiles x span x 256 B (int8 a cell per kv head), span = npos + C
+    let span = 65536u64 + 2048u64
+    let b4 = s23_kv_bytes(4u64, 2048u64, span, 256u64)
+    let b16 = s23_kv_bytes(16u64, 2048u64, span, 256u64)
+    assert b4 == 2u64 * 512u64 * span * 256u64
+    assert b16 == 2u64 * 128u64 * span * 256u64
+    assert b16 * 4u64 == b4            // exactly a 4x byte cut at C = 2048
+    assert s23_kv_bytes(16u64, 2048u64, span, 128u64) * 8u64 == b4   // fp4 halves it, same factor
+
+    // every width: R=16 never has more tiles, and at widths divisible by 16 the cut is exactly 4x
+    for n in 1..2049u64 {
+        assert s23_qtiles(16u64, n) <= s23_qtiles(4u64, n)
+        assert s23_qtiles(4u64, n) <= 4u64 * s23_qtiles(16u64, n)
+        if n % 16u64 == 0u64 {
+            assert s23_qtiles(16u64, n) * 4u64 == s23_qtiles(4u64, n)
+        }
+    }
+    // ceil edges
+    assert s23_qtiles(4u64, 1u64) == 1u64
+    assert s23_qtiles(16u64, 1u64) == 1u64
+    assert s23_qtiles(16u64, 17u64) == 2u64
+    assert s23_qtiles(4u64, 17u64) == 5u64
+}
+
+test "s23 arm 2 (CPU): schedule simulation -- R=4 and R=16 cover every position exactly once per kv head and group" {
+    // every batch width 1..2048, one group (the wide-chunk serving geometry caps groups at 2048/rows)
+    for n in 1..2049u64 {
+        s23_check_geom(4u64, n, 1u64)
+        s23_check_geom(16u64, n, 1u64)
+    }
+    // deeper group splits on the interesting widths
+    for n in 1..2049u64 {
+        if n == 1u64 || n == 17u64 || n == 64u64 || n == 65u64 || n == 512u64 || n == 2048u64 {
+            s23_check_geom(4u64, n, 16u64)
+            s23_check_geom(16u64, n, 16u64)
+        }
+    }
+    // the two geometries write the same partial slots: identical coverage vectors
+    for n in 1..2049u64 {
+        if n == 3u64 || n == 16u64 || n == 17u64 || n == 64u64 || n == 100u64 || n == 512u64 || n == 2047u64 || n == 2048u64 {
+            let c4 = s23_cover(4u64, n, 16u64)
+            let c16 = s23_cover(16u64, n, 16u64)
+            assert c4.len() == c16.len()
+            for pb in 0..n {
+                assert c4[pb] == c16[pb]
+            }
+        }
+    }
+    // group span split (blockIdx.y): the groups partition [lo, end_max) exactly once
+    let end_max = 67583u64   // npos = 65536, nbatch = 2048, unwrapped: lo = 0
+    let groups = 16u64
+    let span = end_max
+    let per = (span + groups - 1u64) / groups
+    let covered = 0u64
+    let prev_begin = 0u64
+    for grp in 0..groups {
+        let begin = grp * per
+        let end = begin + per
+        if end > end_max { end = end_max }
+        assert begin == prev_begin   // disjoint, in order
+        prev_begin = end
+        covered = covered + (end - begin)
+    }
+    assert covered == span
+}
+
+test "s23 arm 3 (CPU): BLOOD_ATTN_R16 default off -- the launcher's R pick mirrored from the env" {
+    provide { std.sys.Host } {
+        let r = s23_pick_r()
+        let v = std.sys.Env.var("BLOOD_ATTN_R16")
+        if v is .Some(raw) {
+            if !raw.is_empty() && raw.byte(0) != 48u8 {
+                assert r == 16u64
+                assert s23_qtiles(r, 2048u64) == 128u64
+            } else {
+                assert r == 4u64
+                assert s23_qtiles(r, 2048u64) == 512u64
+            }
+        } else {
+            // unset: the default-off path, the shipped R=4 kernel and grid.x = 2*ceil(nbatch/4)
+            assert r == 4u64
+            assert s23_qtiles(r, 2048u64) == 512u64
+        }
+        std.sys.Stdio.write_out("s23: BLOOD_ATTN_R16 pick r=${r} (default off = 4); GPU arms g1/g2 sketched in the header, marked, not run in this CPU window\n")?
+    }
+}
