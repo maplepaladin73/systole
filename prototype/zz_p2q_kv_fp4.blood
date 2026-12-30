@@ -47,8 +47,8 @@ priv fn p2q_compare(ia: [f32], ib: [f32], npos: u64) -> (f32, f32, u64, f32) {
 
 /// The argmax token of one position's logits (the greedy continuation step).
 priv fn p2q_argmax(ia: [f32], pos: u64) -> u32 {
-    let mut best: f32 = -1.0e30f32
-    let mut bt: u32 = 0u32
+    let best: f32 = -1.0e30f32
+    let bt: u32 = 0u32
     for i in 0..VOCAB_ROWS {
         let x = ia[pos * VOCAB_ROWS + i]
         if x > best { best = x; bt = i.to_u32() }
@@ -134,9 +134,9 @@ test "p2q NVFP4 KV drift: int8 caches vs fp4 global-layer caches, 128-token pref
         // and the arm token streams must agree step for step (issue #48 follow-up; same
         // criterion recommended for #38). The bound is set with slack below 16 pending the
         // first measurement on the card; tighten to 16/16 if the run shows full agreement.
-        let mut ta: u32 = p2q_tok(500u64)
-        let mut tb: u32 = ta
-        let mut geq: u64 = 0u64
+        let ta: u32 = p2q_tok(500u64)
+        let tb: u32 = ta
+        let geq: u64 = 0u64
         for j in 0..16u64 {
             let oa: [u32; 1] = [ta]
             let ob: [u32; 1] = [tb]
