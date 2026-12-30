@@ -1,0 +1,561 @@
+/// Gate zz_s36_combined for branch vibe/spec-i16: the spec-tuning flags (s34, from
+/// vibe/spec-debug2) combined with the KV-precision flags (s35, from vibe/attn-prec) and the
+/// BATCHED int16 ring attend that this branch adds on top -- every flag default OFF, and with
+/// them all unset the 4-lane path is byte-identical to origin/main 57df5f7.
+///
+///   BLOOD_SPEC_K / BLOOD_SPEC_W / BLOOD_SPEC_ALWAYS / BLOOD_SPEC_FEED   (s34, spec decode)
+///   BLOOD_KV_I16=1   windowed rings store int16 cells (1024 + 16 B a position, fmt 2)
+///   BLOOD_ATTN_F32=1  accurate libdevice expf in every attention softmax
+///
+/// What this branch adds over s35: the batched i16 attend. attn-prec routed an i16 layer to
+/// SCALAR per-position calls everywhere (30 vs 45 tok/s served at 2158 ctx). This branch
+/// routes it to the batched kernels instead, reading the same fmt-2 cells:
+///   - decode step: `kv_attn_l4` / `kv_attn_l4_pos` with fmt 2 (their int16 arms already existed) --
+///     one pair of launches for four lanes instead of four scalar pairs;
+///   - 8-position prefill/verify: new `kv_attn_partial_i16` (+ `kv_attn_combine_i16`), one launch
+///     over the batch (blockIdx.x a position), with a strided-query mode for the chunk-64 path;
+///   - wrapped rings: new `kv_snap_i16` (rows of 1024 B + 16 B) plus the snapshot resolution in
+///     `kv_attn_partial_i16`, mirroring the 8.72 m kernels: an old window position whose slot a
+///     later batch write overwrote reads snapshot row sk = (slot - (snap_pos0 % cap) + cap) % cap
+///     when sk < snap_n;
+///   - puts: the l4/l4_pos/b8/b64 put kernels' fmt-2 arms, one launch a batch.
+/// The int8/fp4 kernels are untouched (the vendor diff is purely additive), so the default path is
+/// byte-identical; the i16 routing lives entirely inside `if l.i16` branches.
+///
+/// Arms:
+///   arm 1 (CPU): the combined flag set parses -- SPEC_K/W/ALWAYS/FEED, KV_I16, ATTN_F32.
+///   arm 2 (CPU): the combined memory math -- i16 rings add 512 B a ring position, 163577856 B
+///                (156 MiB) at 4 lanes and the 262144 cap.
+///   arm 3 (CPU): the format selection -- kv_fmt is 0/1/2 exactly when the layer is int8/fp4/i16.
+///   g1 (GPU): lossless greedy spec == non-spec at a WRAPPING context (prompt 2100 over the 2048
+///             ring), caches built with kv_i16_on() so the window's BLOOD_KV_I16 picks the format.
+///   g2 (GPU): the batched i16 path at the wrap -- l4 fmt-2 and the wrapped 8-batch are
+///             bit-identical to the scalar fmt-2 calls, the output argmax agrees with an f32 host
+///             reference, and the i16 output is no farther from it than the int8 one.
+///   g3 (GPU): the int8 off path at the wrap -- default caches are fmt 0, the l4 batch is
+///             bit-identical to the four scalar calls, and two identically filled caches agree
+///             bit-for-bit on both batched paths.
+///
+/// GPU window commands (never run in a CPU window; the GPU is busy):
+///   cd prototype && BLOOD_PACK=$HOME/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
+///     BLOOD_SPEC_K=16 BLOOD_SPEC_W=16 BLOOD_SPEC_ALWAYS=1 BLOOD_SPEC_FEED=1 BLOOD_KV_I16=1 \
+///     blood test zz_s36_combined.blood --release --show-output -k "s36"
+///   (same without BLOOD_KV_I16 for the int8 arm of g1; g3 runs green in either env)
+namespace glimmer
+
+/// The toy ring: the model's own window, so the toy wraps exactly where production wraps.
+priv const S36_RING: u64 = KV_RING          // 2048
+/// The toy span: 2048 + 64 positions, past the ring, so every window read resolves a wrapped slot.
+priv const S36_NPOS: u64 = 2048u64 + 64u64 // 2112
+
+// ------------------------------------------------------------------------------------------------
+// arm 1: the combined flag set
+// ------------------------------------------------------------------------------------------------
+
+test "s36 arm 1 (CPU): SPEC_K/W/ALWAYS/FEED + KV_I16 + ATTN_F32 read the environment and parse like the other knobs" {
+    provide { std.sys.Host } {
+        assert spec_feed_on() == env_on(std.sys.Env.var("BLOOD_SPEC_FEED"))
+        assert spec_always_on() == env_on(std.sys.Env.var("BLOOD_SPEC_ALWAYS"))
+        assert spec_w_env() == spec_w_parse(std.sys.Env.var("BLOOD_SPEC_W"))
+        assert spec_k_env() == spec_k_parse(std.sys.Env.var("BLOOD_SPEC_K"))
+        assert kv_i16_on() == env_on(std.sys.Env.var("BLOOD_KV_I16"))
+        assert attn_f32_on() == env_on(std.sys.Env.var("BLOOD_ATTN_F32"))
+    }
+    // on/1/true/yes mean on for the bools; anything else is off (the shared env_on rule)
+    assert env_on(Option.Some("on")) && env_on(Option.Some("1"))
+    assert env_on(Option.Some("true")) && env_on(Option.Some("yes"))
+    assert !env_on(Option.Some("off")) && !env_on(Option.None) && !env_on(Option.Some(""))
+    // the numeric knobs: unset/garbage is the stock eight
+    assert spec_w_parse(Option.None) == PREFILL_K
+    assert spec_w_parse(Option.Some("16")) == 16u64
+    assert spec_k_parse(Option.None) == SPEC_K_DEFAULT
+    assert spec_k_parse(Option.Some("16")) == 16u64
+    assert spec_k_eff(16u64, 16u64) == 16u64
+    assert spec_k_eff(16u64, PREFILL_K) == PREFILL_K
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 2: the combined memory math
+// ------------------------------------------------------------------------------------------------
+
+test "s36 arm 2 (CPU): byte math -- i16 rings add 512 B a ring position: +163577856 B (156 MiB) at 4 lanes, 262144 cap" {
+    // a position: int8 512+16, NVFP4 256+32, int16 1024+16
+    assert kv_layer_bytes_fmt(1u64, 0u64) == 528u64
+    assert kv_layer_bytes_fmt(1u64, 1u64) == 288u64
+    assert kv_layer_bytes_fmt(1u64, 2u64) == 1040u64
+    let nwin: u64 = 0u64
+    for l in 0..N_LAYER {
+        if is_window(l) { nwin = nwin + 1u64 }
+    }
+    assert nwin == 39u64
+    assert N_LAYER - nwin == 13u64
+    // the windowed delta a lane carries when the rings go int16: 39 rings x 2048 x 512 B
+    let r8 = 39u64 * KV_RING * 528u64
+    let r16 = 39u64 * KV_RING * 1040u64
+    assert r16 - r8 == 39u64 * KV_RING * 512u64
+    assert (r16 - r8) * 4u64 == 163577856u64     // 156 MiB at 4 lanes
+    assert (r16 - r8) * 4u64 / 1048576u64 == 156u64
+    // the budget functions agree with the hand math (fp4 globals, as the serving pair builds them)
+    let g4 = 13u64 * KV_CONTEXT * 288u64
+    assert kv_range_bytes_kind_i16(0u64, N_LAYER, KV_CONTEXT, KV_RING, true, false) == g4 + r8
+    assert kv_range_bytes_kind_i16(0u64, N_LAYER, KV_CONTEXT, KV_RING, true, true) == g4 + r16
+    // defaults unchanged: int8 off path is the same number main prints
+    let g8 = 13u64 * KV_CONTEXT * 528u64
+    assert kv_range_bytes_kind(0u64, N_LAYER, KV_CONTEXT, KV_RING, false) == g8 + r8
+    assert kv_range_bytes_kind(0u64, N_LAYER, KV_CONTEXT, KV_RING, true) == g4 + r8
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 3: the format selection
+// ------------------------------------------------------------------------------------------------
+
+test "s36 arm 3 (CPU): kv_fmt is 0 int8, 1 NVFP4, 2 int16 -- exactly the layer's own flags" {
+    let zero = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+    let l8 = KvLayer { cells: zero, scales: zero, cap: S36_RING, groups: 64u64,
+        windowed: true, fp4: false, i16: false, present: true }
+    let l4 = KvLayer { cells: zero, scales: zero, cap: 262144u64, groups: 16u64,
+        windowed: false, fp4: true, i16: false, present: true }
+    let l16 = KvLayer { cells: zero, scales: zero, cap: S36_RING, groups: 64u64,
+        windowed: true, fp4: false, i16: true, present: true }
+    assert kv_fmt(l8) == 0u64
+    assert kv_fmt(l4) == 1u64
+    assert kv_fmt(l16) == 2u64
+    // the i16 scratch sizing: snap rows are 1024 B under the flag, 512 B off it (pure arithmetic
+    // is checked through the constructors on GPU; here the layer bytes already pin it)
+    assert kv_layer_bytes_fmt(S36_RING, 2u64) - kv_layer_bytes_fmt(S36_RING, 0u64)
+        == S36_RING * 512u64
+}
+
+// ------------------------------------------------------------------------------------------------
+// toy helpers (procedural, so this gate stands alone): a periodic K pattern, a V marker on the
+// newest position, and an f32 host reference over the wrapping window.
+// ------------------------------------------------------------------------------------------------
+
+priv fn s36_k_row(pos: u64) -> Vec<f32> {
+    let row: Vec<f32> = Vec.with_capacity(128u64)
+    for d in 0..128u64 {
+        row.push(1.0f32 + 0.01f32 * ((pos % 97u64).to_f32()) + 0.001f32 * d.to_f32())
+    }
+    row
+}
+
+/// The toy V row: the newest position carries 1.0 at dim 0, so the output argmax is dim 0 of
+/// head 0 with a wide margin; everything else is tiny.
+priv fn s36_v_row(pos: u64) -> Vec<f32> {
+    let row: Vec<f32> = Vec.with_capacity(128u64)
+    for d in 0..128u64 {
+        if pos == S36_NPOS - 1u64 && d == 0u64 {
+            row.push(1.0f32)
+        } else {
+            row.push(0.001f32 * ((pos % 5u64).to_f32() + 1.0f32))
+        }
+    }
+    row
+}
+
+/// kv_write's `k`/`v` for `pos`: KV_ROWS = 256 = two kv heads of 128, both heads the same toy row.
+priv fn s36_kv(pos: u64) -> (Vec<f32>, Vec<f32>) {
+    let k = s36_k_row(pos)
+    let k2: Vec<f32> = Vec.with_capacity(KV_ROWS)
+    for d in 0..128u64 { k2.push(k[d]) }
+    for d in 0..128u64 { k2.push(k[d]) }
+    let v = s36_v_row(pos)
+    let v2: Vec<f32> = Vec.with_capacity(KV_ROWS)
+    for d in 0..128u64 { v2.push(v[d]) }
+    for d in 0..128u64 { v2.push(v[d]) }
+    (k2, v2)
+}
+
+/// The toy query: head 0 is the newest position's key row (its score is the max), the other heads
+/// a scaled-down copy.
+priv fn s36_q32() -> Vec<f32> {
+    let base = s36_k_row(S36_NPOS - 1u64)
+    let q: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+    for h in 0..32u64 {
+        for d in 0..128u64 {
+            if h == 0u64 {
+                q.push(base[d])
+            } else {
+                q.push(base[d] * 0.001f32)
+            }
+        }
+    }
+    q
+}
+
+/// Fills `c`'s `lane`, layer 0, with the toy rows, S36_NPOS positions (the 2048 ring wraps).
+priv fn s36_fill_lane(c: KvCache, lane: u64) -> () needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    for pos in 0..S36_NPOS {
+        let (k, v) = s36_kv(pos)
+        kv_write(c, lane, 0u64, pos, k.view_of(), v.view_of())?
+    }
+}
+
+/// exp for the host reference: range-reduced Taylor, good to ~1e-7 relative over [-40, 0].
+priv fn s36_exp(x: f32) -> f32 {
+    let ln2: f32 = 0.6931471805599453f32
+    let half: f32 = 0.34657359027997264f32
+    let k: i64 = 0i64
+    let r: f32 = x
+    while r < -half { r = r + ln2; k = k - 1i64 }
+    while r > half { r = r - ln2; k = k + 1i64 }
+    let term: f32 = 1.0f32
+    let sum: f32 = 1.0f32
+    for i in 1..19u64 {
+        term = term * r / i.to_f32()
+        sum = sum + term
+    }
+    let scale: f32 = 1.0f32
+    let n: i64 = if k >= 0i64 { k } else { -k }
+    let i: i64 = 0i64
+    while i < n {
+        if k >= 0i64 { scale = scale * 2.0f32 } else { scale = scale / 2.0f32 }
+        i = i + 1i64
+    }
+    sum * scale
+}
+
+/// The f32 host reference for attention over the wrapping window: 32 heads, kvh = h / 16,
+/// f32 scores, softmax with s36_exp, weighted V.
+priv fn s36_ref_attn(q: [f32]) -> Vec<f32> {
+    let lo = S36_NPOS - S36_RING
+    let out: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
+    for h in 0..32u64 {
+        let kvh = h / 16u64
+        let m: f32 = -1.0e30f32
+        let scores: Vec<f32> = Vec.with_capacity(S36_RING)
+        for p in lo..S36_NPOS {
+            let k = s36_k_row(p)
+            let kb = k.view_of()
+            let s: f32 = 0.0f32
+            for d in 0..128u64 {
+                s = s + q[h * 128u64 + d] * kb[d]
+            }
+            if s > m { m = s }
+            scores.push(s)
+        }
+        let l: f32 = 0.0f32
+        for i in 0..scores.len() {
+            let e = s36_exp(scores[i] - m)
+            scores[i] = e
+            l = l + e
+        }
+        for d in 0..128u64 {
+            let acc: f32 = 0.0f32
+            for i in 0..scores.len() {
+                let p = lo + i
+                let v = s36_v_row(p)
+                acc = acc + scores[i] * v[d]
+            }
+            out.push(acc / l)
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------------------------------------
+// g1 (GPU): lossless greedy spec == non-spec at a wrapping context
+// ------------------------------------------------------------------------------------------------
+
+test "s36 g1 (GPU): at a wrapping ctx (prompt 2100 over the 2048 ring), greedy spec output is token-identical to non-spec" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        // The caches take the window's BLOOD_KV_I16: i16 rings when it is on, int8 when off.
+        // cap covers the prompt plus want plus the widest verify's batched put headroom.
+        let plen = 2100u64
+        let want = 24u64
+        let cap = plen + want + CHUNK64
+        let i16 = kv_i16_on()
+        std.sys.Stdio.write_out("  s36 g1 env: BLOOD_KV_I16=${i16} BLOOD_SPEC_K=${spec_k_env()} BLOOD_SPEC_W=${spec_w_env()} ALWAYS=${spec_always_on()} FEED=${spec_feed_on()} (prompt ${plen}, ring ${KV_RING}, cap ${cap})\n") catch { _ => () }
+
+        // One lane, a prompt of one token `plen` times, `want` greedy tokens wanted: past the
+        // 2048 ring, so the prefill, the verifies and the steps all wrap.
+        let pr: [u32; 2100] = [0u32; 2100]
+        for i in 0..plen {
+            pr[i] = 279u32
+        }
+
+        // The eager arm: spec off, the non-spec reference.
+        let kv0a = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let kv1a = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let eager: Vec<Slot> = Vec.with_capacity(4u64)
+        eager.push(slot_open(pr, want, 0.0f32, 1u64))
+        eager.push(slot_empty())
+        eager.push(slot_empty())
+        eager.push(slot_empty())
+        let pace_a = pace_new()
+        let iters_a = 0u64
+        let t_a = std.sys.Clock.now()
+        while !all_done(eager.view_of()) && iters_a < 1200u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
+            eager = stepped.slots
+            pace_a = stepped.pace
+            iters_a = iters_a + 1u64
+        }
+        let ms_a = (std.sys.Clock.now() - t_a).to_f32() / 1.0e6f32
+
+        // The speculative arm: the drafter on at the widest cap (16, clamped to the verify width).
+        let kv0b = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let kv1b = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16) catch { failure => { p.close()?; fail failure } }
+        let spec: Vec<Slot> = Vec.with_capacity(4u64)
+        spec.push(slot_open(pr, want, 0.0f32, 1u64))
+        spec.push(slot_empty())
+        spec.push(slot_empty())
+        spec.push(slot_empty())
+        spec[0u64].spec = true
+        let pace_b = pace_new()
+        let iters_b = 0u64
+        let t_b = std.sys.Clock.now()
+        while !all_done(spec.view_of()) && iters_b < 1200u64 {
+            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut kv1b, w, lctx, 1u64,
+                ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
+                mut r5, mut r6, mut r7, move spec, true, 16u64) catch { failure => { p.close()?; fail failure } }
+            spec = stepped.slots
+            pace_b = stepped.pace
+            iters_b = iters_b + 1u64
+        }
+        let ms_b = (std.sys.Clock.now() - t_b).to_f32() / 1.0e6f32
+
+        std.sys.Stdio.write_out("  eager: ${iters_a} iterations, ${ms_a} ms\n") catch { _ => () }
+        std.sys.Stdio.write_out("  spec:  ${iters_b} iterations, ${ms_b} ms, ") catch { _ => () }
+        std.sys.Stdio.write_out(spec_line(0u64, pace_b.spec_runs, pace_b.spec_toks)) catch { _ => () }
+
+        // The load-bearing gate: with the flags on or off, the speculating lane answers the
+        // non-spec eager arm token for token -- lossless, at a wrapping context.
+        assert spec[0u64].out.len() == want
+        assert spec[0u64].pos == plen + want
+        assert pace_b.spec_runs > 0u64
+        assert pace_b.spec_toks >= pace_b.spec_runs
+        for j in 0..want {
+            assert spec[0u64].out[j] == eager[0u64].out[j]
+        }
+
+        p.close()?
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// g2 (GPU): the batched i16 path at the wrap
+// ------------------------------------------------------------------------------------------------
+
+test "s36 g2 (GPU): batched i16 at the wrap -- l4 fmt-2 and the wrapped 8-batch are bit-identical to the scalar fmt-2 calls; argmax agrees with the f32 reference" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        // 4-lane cache, layer 0 only, i16 rings (fmt 2)
+        let c = kv_new_ranged_split(4u64, 4096u64, S36_RING, 128u64, 64u64, 0u64, 1u64, true)?
+        assert c.lanes[0u64].layers[0u64].i16
+        assert kv_fmt(c.lanes[0u64].layers[0u64]) == 2u64
+        for lane in 0..4u64 {
+            s36_fill_lane(c, lane)?
+        }
+        let q = s36_q32()
+
+        // scalar fmt-2 references per lane (the host path downloads the answer)
+        let refs: Vec<Vec<f32>> = Vec.with_capacity(4u64)
+        for j in 0..4u64 {
+            refs.push(kv_attend(c, j, 0u64, q.view_of(), S36_NPOS)?)
+        }
+        // the batched l4 fmt-2 call: each lane's scratch.q/out, all spans S36_NPOS (wrapped)
+        for j in 0..4u64 {
+            cuda.Gpu.upload(c.lanes[j].scratch.q, q.view_of())?
+        }
+        kv_attend_dev4(c, 0u64,
+            c.lanes[0u64].scratch.q, c.lanes[1u64].scratch.q,
+            c.lanes[2u64].scratch.q, c.lanes[3u64].scratch.q,
+            c.lanes[0u64].scratch.out, c.lanes[1u64].scratch.out,
+            c.lanes[2u64].scratch.out, c.lanes[3u64].scratch.out,
+            S36_NPOS, S36_NPOS, S36_NPOS, S36_NPOS)?
+        let d_l4: f32 = 0.0f32
+        for j in 0..4u64 {
+            let got = blood_inference.zeros(32u64 * 128u64)
+            cuda.Gpu.download(c.lanes[j].scratch.out, mut got.view_of_mut())?
+            let d = blood_inference.max_abs_diff(got.view_of(), refs[j].view_of())
+            if d > d_l4 { d_l4 = d }
+        }
+        std.sys.Stdio.write_out("S36_G2 l4_fmt2_vs_scalar_worst=${d_l4}\n")?
+        assert d_l4 == 0.0f32
+
+        // the wrapped 8-batch on lane 0: snapshot the eight slots, then one batched launch;
+        // position j attends pos0 + 1 + j. No put happens, so the snapshot rows hold the ring's
+        // own content and the resolution must be a no-op -- bit-identical to the scalar calls.
+        let pos0 = S36_NPOS - 8u64
+        let qb: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let ob: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for j in 0..8u64 {
+            qb.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+            ob.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+            cuda.Gpu.upload(qb[j], q.view_of())?
+        }
+        kv_snap_dev8(c, 0u64, 0u64, pos0)?
+        kv_attend_dev8_wrap(c, 0u64, 0u64,
+            qb[0u64], qb[1u64], qb[2u64], qb[3u64], qb[4u64], qb[5u64], qb[6u64], qb[7u64],
+            ob[0u64], ob[1u64], ob[2u64], ob[3u64], ob[4u64], ob[5u64], ob[6u64], ob[7u64],
+            pos0 + 1u64, 0u64)?
+        let d_w8: f32 = 0.0f32
+        for j in 0..8u64 {
+            let got = blood_inference.zeros(32u64 * 128u64)
+            cuda.Gpu.download(ob[j], mut got.view_of_mut())?
+            let rj = kv_attend(c, 0u64, 0u64, q.view_of(), pos0 + 1u64 + j)?
+            let d = blood_inference.max_abs_diff(got.view_of(), rj.view_of())
+            if d > d_w8 { d_w8 = d }
+        }
+        std.sys.Stdio.write_out("S36_G2 wrap8_batched_vs_scalar_worst=${d_w8}\n")?
+        assert d_w8 == 0.0f32
+
+        // the f32 reference: the batched path's argmax agrees, and i16 is no farther from the
+        // reference than int8 (the int8 cache filled with the same toy)
+        let ref = s36_ref_attn(q.view_of())
+        let out16 = kv_attend(c, 0u64, 0u64, q.view_of(), S36_NPOS)?
+        let am16 = argmax(out16.view_of())
+        let amr = argmax(ref.view_of())
+        let d16 = blood_inference.max_abs_diff(out16.view_of(), ref.view_of())
+        let c8 = kv_new_ranged_split(1u64, 4096u64, S36_RING, 128u64, 64u64, 0u64, 1u64)?
+        assert !c8.lanes[0u64].layers[0u64].i16
+        assert kv_fmt(c8.lanes[0u64].layers[0u64]) == 0u64
+        s36_fill_lane(c8, 0u64)?
+        let out8 = kv_attend(c8, 0u64, 0u64, q.view_of(), S36_NPOS)?
+        let d8 = blood_inference.max_abs_diff(out8.view_of(), ref.view_of())
+        std.sys.Stdio.write_out("S36_G2 argmax ref=${amr} i16=${am16} worst16=${d16} worst8=${d8}\n")?
+        assert am16 == amr
+        assert d16 <= d8
+        kv_free(c)
+        kv_free(c8)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// g3 (GPU): the int8 off path at the wrap
+// ------------------------------------------------------------------------------------------------
+
+test "s36 g3 (GPU): int8 off path -- default caches are fmt 0, l4 batch bit-identical to scalar, two caches agree bit-for-bit on both batched paths" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        // default construction: int8, fmt 0 -- byte-identical layout to main
+        let c0 = kv_new_ranged_split(4u64, 4096u64, S36_RING, 128u64, 64u64, 0u64, 1u64)?
+        let c1 = kv_new_ranged_split(4u64, 4096u64, S36_RING, 128u64, 64u64, 0u64, 1u64)?
+        assert !c0.lanes[0u64].layers[0u64].i16
+        assert !c0.lanes[0u64].layers[0u64].fp4
+        assert kv_fmt(c0.lanes[0u64].layers[0u64]) == 0u64
+        // kv_new_sized without the fifth argument is int8 as well
+        let cs = kv_new_sized(1u64, 4096u64, S36_RING, 128u64)?
+        assert !cs.lanes[0u64].layers[0u64].i16
+        assert kv_fmt(cs.lanes[0u64].layers[0u64]) == 0u64
+        kv_free(cs)
+        for lane in 0..4u64 {
+            s36_fill_lane(c0, lane)?
+            s36_fill_lane(c1, lane)?
+        }
+        let q = s36_q32()
+
+        // l4 batch vs the four scalar calls: bit-identical (the 8.6 property, unchanged)
+        let refs: Vec<Vec<f32>> = Vec.with_capacity(4u64)
+        for j in 0..4u64 {
+            refs.push(kv_attend(c0, j, 0u64, q.view_of(), S36_NPOS)?)
+        }
+        for j in 0..4u64 {
+            cuda.Gpu.upload(c0.lanes[j].scratch.q, q.view_of())?
+        }
+        kv_attend_dev4(c0, 0u64,
+            c0.lanes[0u64].scratch.q, c0.lanes[1u64].scratch.q,
+            c0.lanes[2u64].scratch.q, c0.lanes[3u64].scratch.q,
+            c0.lanes[0u64].scratch.out, c0.lanes[1u64].scratch.out,
+            c0.lanes[2u64].scratch.out, c0.lanes[3u64].scratch.out,
+            S36_NPOS, S36_NPOS, S36_NPOS, S36_NPOS)?
+        let d_l4: f32 = 0.0f32
+        for j in 0..4u64 {
+            let got = blood_inference.zeros(32u64 * 128u64)
+            cuda.Gpu.download(c0.lanes[j].scratch.out, mut got.view_of_mut())?
+            let d = blood_inference.max_abs_diff(got.view_of(), refs[j].view_of())
+            if d > d_l4 { d_l4 = d }
+        }
+        // the second cache's l4 answers cross-compared: bit-for-bit
+        for j in 0..4u64 {
+            cuda.Gpu.upload(c1.lanes[j].scratch.q, q.view_of())?
+        }
+        kv_attend_dev4(c1, 0u64,
+            c1.lanes[0u64].scratch.q, c1.lanes[1u64].scratch.q,
+            c1.lanes[2u64].scratch.q, c1.lanes[3u64].scratch.q,
+            c1.lanes[0u64].scratch.out, c1.lanes[1u64].scratch.out,
+            c1.lanes[2u64].scratch.out, c1.lanes[3u64].scratch.out,
+            S36_NPOS, S36_NPOS, S36_NPOS, S36_NPOS)?
+        let d_x: f32 = 0.0f32
+        for j in 0..4u64 {
+            let got = blood_inference.zeros(32u64 * 128u64)
+            cuda.Gpu.download(c1.lanes[j].scratch.out, mut got.view_of_mut())?
+            let d = blood_inference.max_abs_diff(got.view_of(), refs[j].view_of())
+            if d > d_x { d_x = d }
+        }
+        std.sys.Stdio.write_out("S36_G3 int8 l4_vs_scalar=${d_l4} cross_cache=${d_x}\n")?
+        assert d_l4 == 0.0f32
+        assert d_x == 0.0f32
+
+        // the wrapped 8-batch int8 path: repeat and cross-cache bit-identical (deterministic,
+        // unchanged off path)
+        let pos0 = S36_NPOS - 8u64
+        let qb: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let ob: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        let ob1: Vec<cuda.Buffer> = Vec.with_capacity(8u64)
+        for j in 0..8u64 {
+            qb.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+            ob.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+            ob1.push(cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?)
+            cuda.Gpu.upload(qb[j], q.view_of())?
+        }
+        kv_snap_dev8(c0, 0u64, 0u64, pos0)?
+        kv_attend_dev8_wrap(c0, 0u64, 0u64,
+            qb[0u64], qb[1u64], qb[2u64], qb[3u64], qb[4u64], qb[5u64], qb[6u64], qb[7u64],
+            ob[0u64], ob[1u64], ob[2u64], ob[3u64], ob[4u64], ob[5u64], ob[6u64], ob[7u64],
+            pos0 + 1u64, 0u64)?
+        kv_snap_dev8(c1, 0u64, 0u64, pos0)?
+        kv_attend_dev8_wrap(c1, 0u64, 0u64,
+            qb[0u64], qb[1u64], qb[2u64], qb[3u64], qb[4u64], qb[5u64], qb[6u64], qb[7u64],
+            ob1[0u64], ob1[1u64], ob1[2u64], ob1[3u64], ob1[4u64], ob1[5u64], ob1[6u64], ob1[7u64],
+            pos0 + 1u64, 0u64)?
+        let d_w: f32 = 0.0f32
+        for j in 0..8u64 {
+            let a = blood_inference.zeros(32u64 * 128u64)
+            let b = blood_inference.zeros(32u64 * 128u64)
+            cuda.Gpu.download(ob[j], mut a.view_of_mut())?
+            cuda.Gpu.download(ob1[j], mut b.view_of_mut())?
+            let d = blood_inference.max_abs_diff(a.view_of(), b.view_of())
+            if d > d_w { d_w = d }
+        }
+        std.sys.Stdio.write_out("S36_G3 int8 wrap8 cross_cache_worst=${d_w}\n")?
+        assert d_w == 0.0f32
+        kv_free(c0)
+        kv_free(c1)
+    }
+}
