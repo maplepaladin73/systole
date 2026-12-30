@@ -695,16 +695,31 @@ pub fn dflash_ring_new() -> DflashRing {
 // ------------------------------------------------------------------------------------------------
 
 /// Centred RMS norm: `x / sqrt(mean(x^2) + eps) * w` with `w` already `1 + w`.
+///
+/// `x` may carry several rows of `w.len()` values each -- the block forward norms all `rows`
+/// token rows of a `[rows][EMBED]` activation at once with the layer's shared weight -- and
+/// every row is normed on its own sum of squares (RMS norm is per token row; one norm over
+/// the concatenated rows would mix tokens). A single-row `x` (rows == 1) is exactly the old
+/// arithmetic. The s66 trap at the old line 707 (index 6656 out of bounds for len 6656) was the
+/// old loop indexing `w` with the whole-`x` range: with `x` of `rows * EMBED` and `w` of
+/// `EMBED`, `w[EMBED]` read one past the end.
 priv fn rms(x: [f32], w: [f32], eps: f32) -> Vec<f32> {
     let n = x.len()
-    let ss = 0.0f32
-    for i in 0..n {
-        ss = ss + x[i] * x[i]
-    }
-    let d = (ss / n.to_f32() + eps).sqrt()
+    let wl = w.len()
+    assert wl > 0u64
+    assert n % wl == 0u64
+    let rows = n / wl
     let out: Vec<f32> = Vec.with_capacity(n)
-    for i in 0..n {
-        out.push(x[i] / d * w[i])
+    for r in 0..rows {
+        let base = r * wl
+        let ss = 0.0f32
+        for i in 0..wl {
+            ss = ss + x[base + i] * x[base + i]
+        }
+        let d = (ss / wl.to_f32() + eps).sqrt()
+        for i in 0..wl {
+            out.push(x[base + i] / d * w[i])
+        }
     }
     out
 }
