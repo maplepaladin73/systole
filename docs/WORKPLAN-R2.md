@@ -109,3 +109,8 @@ MiB free, never kill comfy pid 1064000, restore systole-muse after; sub-agents m
 
 - 2026-12-30 ~15:00: R2 workplan PR opened (this file). Production: systole-muse :8011 on
   f1d1e32 (50f9583-era env), basalt-muse stopped (rollback), comfy 1064000 co-resident.
+
+- 2026-12-30 14:53 — window_s55 (s55_logs/20261230_145342), batch R2-A. main gates s36 8/8, s9 8/8.
+  A1: W=16 vs W=8 at CTX=65536 — W16 spec 142.5 tok/s @458 (acc 6.76) vs W8 131.1 (acc 4.95); @2158 W16 44.6 (1.59) vs W8 49.7 (1.51). No OOM at 65k served. No change (prod W=16).
+  A2: vibe/step-opt zz_s33 parity FAILS with flags off AND on (worst |d| logits 12.0) -> PARKED negative; served gains (+2.6% agg) moot, not mergeable.
+  Sub-agents: B3 -> PR #92 (vibe/r2-prefill-f32), B1 -> PR #93 (vibe/r2-spec-pmin); B2 + D1 in flight.
