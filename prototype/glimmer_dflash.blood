@@ -1164,13 +1164,18 @@ pub fn dflash_propose(
             ring.v[lo..lo + cells * DFLASH_KV_DIM],
             ring.pos[b * cells..(b + 1u64) * cells],
             cells, pos0)
-        // attention conv finish (side 1), then the output projection
-        let oc = dflash_conv(attn.view_of(), rows, da.view_of(), cb, 1u64)
-        cuda.Gpu.upload_at(r.attn, 0u64, oc.view_of())?
+        // the output projection first -- r.attn is Q_ROWS wide, so it takes the raw attention
+        // output (DFLASH_Q_DIM per row), never the EMBED-wide conv result -- then the attention
+        // conv finish (side 1) on the projection rows, EMBED wide, like the reference post_conv
+        // on b.tmp after prod(O). The s68 trap at the dflash_conv :767 assert was this call fed
+        // the Q_DIM-wide attn as x, short of the rows * EMBED the conv indexes; the zeros buffer
+        // is sized rows * EMBED to match exactly (rows is always DFLASH_BLOCK here).
+        cuda.Gpu.upload_at(r.attn, 0u64, attn.view_of())?
         let go = dflash_group(df_blk(b, DF_ATTN_O))
         dev_product64(dev, go.offset, go.k, go.rows, w.scale[df_blk(b, DF_ATTN_O)], r.attn, r.normed, rows)?
         let oh: Vec<f32> = blood_inference.zeros(rows * EMBED)
         cuda.Gpu.download_at(mut oh.view_of_mut(), 0u64, r.normed, 0u64, rows * EMBED)?
+        let oc = dflash_conv(oh.view_of(), rows, da.view_of(), cb, 1u64)
         // residual + post-attention norm; MLP conv prepare (side 0)
         assert xh.len() == rows * EMBED
         assert oc.len() == rows * EMBED
