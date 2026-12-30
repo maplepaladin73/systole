@@ -749,7 +749,7 @@ priv fn schedule4() -> Sched needs { std.sys.Env } {
 /// `tok` is the tokenizer loaded at startup, or `None` when the pack carried no tokenizer sections: it is
 /// a parameter rather than a global so that the whole decision stays a pure function of the request bytes
 /// and can be tested without a pack, a card or a socket.
-pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>) -> Decision {
+pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_on: bool) -> Decision {
     let .Some(h) = parse_head(raw) else {
         return Decision.Reply { status: "400 Bad Request", body: "{\"error\":\"incomplete request head\"}" }
     }
@@ -773,7 +773,8 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>) -> Dec
         // means it cannot and will answer a text request with 501. Saying which is the point of the field.
         let tokenizer = if tok is .Some(_) { "loaded" } else { "missing" }
         let s = std.text.with_capacity(256u64)
-        std.text.push(mut s, "{\"ok\":true,\"engine\":\"blood\",\"loop\":\"on\",\"tokenizer\":\"${tokenizer}\",\"lanes_busy\":")
+        let loop_txt = if loop_on { "on" } else { "off" }
+        std.text.push(mut s, "{\"ok\":true,\"engine\":\"blood\",\"loop\":\"${loop_txt}\",\"tokenizer\":\"${tokenizer}\",\"lanes_busy\":")
         std.text.push(mut s, "${busy}")
         std.text.push(mut s, ",\"lanes_free\":")
         std.text.push(mut s, "${freed}")
@@ -783,9 +784,15 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>) -> Dec
         return Decision.Reply { status: "200 OK", body: s }
     }
     if is_get && is_path(raw, h, text_bytes("/v1/models").view_of()) {
+        if loop_on {
+            return Decision.Reply {
+                status: "200 OK",
+                body: "{\"object\":\"list\",\"data\":[{\"id\":\"glummer-looped\",\"object\":\"model\"}]}",
+            }
+        }
         return Decision.Reply {
             status: "200 OK",
-            body: "{\"object\":\"list\",\"data\":[{\"id\":\"glummer-looped\",\"object\":\"model\"}]}",
+            body: "{\"object\":\"list\",\"data\":[{\"id\":\"glummer\",\"object\":\"model\"}]}",
         }
     }
     if is_post && is_path(raw, h, text_bytes("/v1/completions").view_of()) {
@@ -1230,6 +1237,12 @@ pub fn serve4(port: i32)
     fails { std.sys.IoError, std.Malformed, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError, net.Error } {
     let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
     std.sys.Stdio.write_out("  opening ${path}\n")?
+    // BLOOD_LOOP=off serves the pack without the loop: the forwards skip the entry, the core's second
+    // pass and the coda re-run (pass 0 runs to N_LAYER on kv0 alone). The adapter is still loaded and
+    // zeroed, so the gates stay inert on any path that reads them.
+    let loop_on = loop_enabled()
+    let loop_txt0 = if loop_on { "on" } else { "off" }
+    std.sys.Stdio.write_out("  loop: ${loop_txt0}\n")?
     let p = pack.open(path)?
     // The descriptor is linear: every `?` inside this block is an exit path, so each one has to close it.
     // One wrapping `catch` does that for all of them at once.
@@ -1251,6 +1264,7 @@ pub fn serve4(port: i32)
         let lctx = loop_dev(true)?
         let gk = golden_open("tools/loop_ckpt")?
         let w = loop_run_load(gk, lctx, 1.0f32)?
+        let w = if loop_on { w } else { run_zeroed(move w, lctx)? }
         // Eight buffer sets once, at startup, because none of them change: r0..r3 are the four lanes of a
         // step and r0..r7 are the eight positions of a chunk.
         let r0 = res_new()?
@@ -1382,7 +1396,7 @@ pub fn serve4(port: i32)
                     // A peer that connected and left, or one that stalled past HEAD_MS. Nothing to answer.
                     net.close(got) catch { _ => () }
                 } else {
-                    match decide4(raw.view_of(), busy, last_step_ns, maybe_tok) {
+                    match decide4(raw.view_of(), busy, last_step_ns, maybe_tok, loop_on) {
                         .Reply { status, body } => {
                             // Refusals are logged, because a client that gets a 400 and the server that
                             // sent it should agree on which one it was; an admitted request already has its
@@ -1716,7 +1730,7 @@ priv fn text_value4(body: str) -> str {
 
 test "a request that names no prompt is a 400, not a hang" {
     let raw = completions_request("{\"max_tokens\":4}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { status, .. } => assert status == "400 Bad Request",
         .Admit { .. } => assert false,
     }
@@ -1744,7 +1758,7 @@ test "a tokens request is admitted, not answered 404" {
     // arm that says no returns explicitly, so only the requests that should have worked were lost, and they
     // were lost silently to the 404 that ends this function.
     let raw = completions_request("{\"tokens\":[954,7963,323],\"max_tokens\":4}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { status, body } => {
             assert status == "200 OK"
             assert body == "an admitted request must not be a reply"
@@ -1764,14 +1778,14 @@ test "a body past the cap is refused before it is parsed" {
     // A Content-Length past the cap, on a body that was never going to arrive: refused by the number the
     // head declares, before a body byte is read.
     let raw = text_bytes("POST /v1/completions HTTP/1.1\r\nHost: t\r\nContent-Length: 16777217\r\n\r\n")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { status, .. } => assert status == "413 Content Too Large",
         .Admit { .. } => assert false,
     }
     // The same POST with a small body is parsed as normal and refused for its own reasons -- here, for
     // naming no prompt -- which is the check that the cap did not become a blanket refusal.
     let small = completions_request("{}")
-    match decide4(small.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(small.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { status, .. } => assert status == "400 Bad Request",
         .Admit { .. } => assert false,
     }
@@ -1783,19 +1797,19 @@ test "the chat route answers, and without a tokenizer it says so" {
     let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Length: "
     let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":4}"
     let raw = text_bytes(std.text.concat(head, "${std.text.len(body)}\r\n\r\n${body}"))
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { status, .. } => assert status == "501 Not Implemented",
         .Admit { .. } => assert false,
     }
     // No messages named at all.
     let bare = text_bytes(std.text.concat(head, "2\r\n\r\n{}"))
-    match decide4(bare.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(bare.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { status, .. } => assert status == "400 Bad Request",
         .Admit { .. } => assert false,
     }
     // A full server refuses before it reads a word of the messages, as the plain route does.
     let full = text_bytes(std.text.concat(head, "${std.text.len(body)}\r\n\r\n${body}"))
-    match decide4(full.view_of(), 4u64, 0u64, Option.None) {
+    match decide4(full.view_of(), 4u64, 0u64, Option.None, true) {
         .Reply { status, .. } => assert status == "503 Service Unavailable",
         .Admit { .. } => assert false,
     }
@@ -1859,7 +1873,7 @@ test "a stop is found at its earliest place, or not at all" {
 
 test "stop arrives decoded, as a string or an array, and a bad one is refused" {
     let one = completions_request("{\"tokens\":[1,2],\"max_tokens\":4,\"stop\":\"User:\"}")
-    match decide4(one.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(one.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { status, .. } => {
             assert status == "200 OK"
             assert status == "a request naming a stop must be admitted"
@@ -1872,7 +1886,7 @@ test "stop arrives decoded, as a string or an array, and a bad one is refused" {
         },
     }
     let arr = completions_request("{\"tokens\":[1,2],\"max_tokens\":4,\"stop\":[\"User:\",\"\\n\\n\"]}")
-    match decide4(arr.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(arr.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { .. } => assert false,
         .Admit { stops, .. } => {
             assert stops.len() == 2u64
@@ -1881,7 +1895,7 @@ test "stop arrives decoded, as a string or an array, and a bad one is refused" {
         },
     }
     let ids = completions_request("{\"tokens\":[1,2],\"max_tokens\":4,\"stop_token_ids\":[151643,13]}")
-    match decide4(ids.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(ids.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { .. } => assert false,
         .Admit { stops, stop_ids, .. } => {
             assert stops.len() == 0u64
@@ -1890,12 +1904,12 @@ test "stop arrives decoded, as a string or an array, and a bad one is refused" {
         },
     }
     let bad = completions_request("{\"tokens\":[1,2],\"max_tokens\":4,\"stop\":42}")
-    match decide4(bad.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(bad.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { status, .. } => assert status == "400 Bad Request",
         .Admit { .. } => assert false,
     }
     let broken = completions_request("{\"tokens\":[1,2],\"max_tokens\":4,\"stop\":[\"a\",\"\\x\"]}")
-    match decide4(broken.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(broken.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { status, .. } => assert status == "400 Bad Request",
         .Admit { .. } => assert false,
     }
@@ -1913,7 +1927,7 @@ test "stop arrives decoded, as a string or an array, and a bad one is refused" {
 
 test "presence and frequency penalties reach the lane, clamped to the range the API defines" {
     let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"presence_penalty\":0.5,\"frequency_penalty\":-1.5}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { status, .. } => {
             assert status == "200 OK"
             assert status == "a request naming penalties must be admitted"
@@ -1925,7 +1939,7 @@ test "presence and frequency penalties reach the lane, clamped to the range the 
     }
     // Absent: no penalty, which costs nothing at draw time.
     let plain = completions_request("{\"tokens\":[1,2],\"max_tokens\":2}")
-    match decide4(plain.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(plain.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { .. } => assert false,
         .Admit { presence, frequency, .. } => {
             assert presence == 0.0f32
@@ -1934,7 +1948,7 @@ test "presence and frequency penalties reach the lane, clamped to the range the 
     }
     // Outside the range: clamped to its end, not refused and not passed through.
     let wide = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"presence_penalty\":10}")
-    match decide4(wide.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(wide.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { .. } => assert false,
         .Admit { presence, .. } => assert presence == 2.0f32,
     }
@@ -1943,7 +1957,7 @@ test "presence and frequency penalties reach the lane, clamped to the range the 
 test "top_p and top_k reach the lane, and an absurd top_p is read as no truncation" {
     // What a chat client sends when it wants nucleus sampling, and the numbers it must arrive as.
     let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"temperature\":0.7,\"top_p\":0.9,\"top_k\":40}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { status, .. } => {
             assert status == "200 OK"
             assert status == "a request that names top_p and top_k must be admitted"
@@ -1955,7 +1969,7 @@ test "top_p and top_k reach the lane, and an absurd top_p is read as no truncati
     }
     // Absent: the untruncated draw, which is what every measurement in this repository ran at.
     let plain = completions_request("{\"tokens\":[1,2],\"max_tokens\":2}")
-    match decide4(plain.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(plain.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { .. } => assert false,
         .Admit { top_k, top_p, .. } => {
             assert top_k == 0u64
@@ -1964,7 +1978,7 @@ test "top_p and top_k reach the lane, and an absurd top_p is read as no truncati
     }
     // A client that sends a percentage, and one that sends zero: both mean no truncation, not an empty set.
     let wide = completions_request("{\"tokens\":[1,2],\"top_p\":100}")
-    match decide4(wide.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(wide.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { .. } => assert false,
         .Admit { top_p, .. } => assert top_p == 1.0f32,
     }
@@ -1972,7 +1986,7 @@ test "top_p and top_k reach the lane, and an absurd top_p is read as no truncati
 
 test "the stream flag reaches the lane the request is admitted to" {
     let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"stream\":true}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { status, .. } => {
             assert status == "200 OK"
             assert status == "a stream request must be admitted"
@@ -1983,7 +1997,7 @@ test "the stream flag reaches the lane the request is admitted to" {
 
 test "the spec flag reaches the lane the request is admitted to" {
     let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"spec\":true}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { status, .. } => {
             assert status == "200 OK"
             assert status == "a spec request must be admitted"
@@ -1996,7 +2010,7 @@ test "a max_tokens property inside tools does not shadow the request's max_token
     // The bug that capped chat replies at 16: OpenClaw serializes its tools array, which includes
     // web_search.max_tokens, before the top-level max_tokens. A whole-body key scan read the schema.
     let raw = completions_request("{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"parameters\":{\"type\":\"object\",\"properties\":{\"max_tokens\":{\"type\":\"number\"}}}}}],\"tokens\":[1,2],\"max_tokens\":24}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true) {
         .Admit { want, .. } => assert want == 24u64,
         .Reply { status, .. } => {
             assert status == "200 OK"
@@ -2005,7 +2019,7 @@ test "a max_tokens property inside tools does not shadow the request's max_token
     }
     // max_completion_tokens is accepted as the alias some clients send.
     let alias = completions_request("{\"tokens\":[1,2],\"max_completion_tokens\":32}")
-    match decide4(alias.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(alias.view_of(), 0u64, 0u64, Option.None, true) {
         .Admit { want, .. } => assert want == 32u64,
         .Reply { .. } => assert false,
     }
@@ -2013,7 +2027,7 @@ test "a max_tokens property inside tools does not shadow the request's max_token
 
 test "a full server refuses a well-formed request before it parses one" {
     let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2}")
-    match decide4(raw.view_of(), LANES4, 0u64, Option.None) {
+    match decide4(raw.view_of(), LANES4, 0u64, Option.None, true) {
         .Reply { status, .. } => assert status == "503 Service Unavailable",
         .Admit { .. } => assert false,
     }
@@ -2023,7 +2037,7 @@ test "a request that names both prompts is a 400, and it is refused before the t
     // No tokenizer is passed, so a 400 here also shows the both-prompts refusal comes first: the answer
     // must not depend on whether this server happens to have an encoder.
     let raw = completions_request("{\"tokens\":[1,2],\"text\":\"hi\"}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { status, .. } => assert status == "400 Bad Request",
         .Admit { .. } => assert false,
     }
@@ -2031,7 +2045,7 @@ test "a request that names both prompts is a 400, and it is refused before the t
 
 test "text without a tokenizer is a 501 that names the token path, not a crash" {
     let raw = completions_request("{\"text\":\"hi\"}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None) {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true) {
         .Reply { status, .. } => assert status == "501 Not Implemented",
         .Admit { .. } => assert false,
     }
