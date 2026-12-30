@@ -58,7 +58,7 @@ test "prefix pool: the mechanics without the model" {
         // The copy: lane 1 takes the pool, and every layer's cells and scales agree with lane 0's
         // bitwise over the positions the entry covers. Words are compared as bits: an fp4 cell is
         // arbitrary bytes, so a float comparison could read a NaN and report agreement.
-        prefix_take(filled, mut c0, mut c1, 1u64)?
+        prefix_take(mut filled, mut c0, mut c1, 1u64)?
         let bad: u64 = 0u64
         for l in 0..N_LAYER {
             let da = c0.lanes[0u64].layers[l]
@@ -219,7 +219,7 @@ test "prefix pool: a reused prefix prefill is bit-identical, rings wrapping at t
             at = at + PREFILL_K
         }
         let filled = prefix_fill(move pool, mut s0, mut s1, 0u64, toks.view_of(), cut) catch { failure => { p.close()?; fail failure } }
-        prefix_take(filled, mut t0, mut t1, 0u64) catch { failure => { p.close()?; fail failure } }
+        prefix_take(mut filled, mut t0, mut t1, 0u64) catch { failure => { p.close()?; fail failure } }
         let got_b: Vec<f32> = Vec.with_capacity(0u64)
         while at < plen {
             let eight: Vec<u32> = Vec.with_capacity(PREFILL_K)

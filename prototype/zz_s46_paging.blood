@@ -24,6 +24,10 @@
 ///   5. engine (needs BLOOD_PACK): the full looped forward (300 tokens, so positions 0..299 and
 ///      blocks 0..1 of every paged global layer) on a paged one-lane cache at cap 700
 ///      bit-identical in logits to the same forward unpaged.
+///   6. fix2: a wide chunk (pos0 = 65280, rows = 2048) crossing the block-256 edge grows the
+///      buffer inside the put and the h32 attend launches with the current cap; and a prefix
+///      capture whose src lane billed fewer blocks than n ensures BOTH sides before the copy
+///      (the s49 served crash: SizeMismatch 8388608/4194304 at the PREFIX_CAP capture).
 ///
 /// Commands (GPU window; run in the worktree's prototype dir; the flag itself is exercised through
 /// the constructors' `paged` argument, so no env is needed for the gate -- but the served A/B sets it):
@@ -374,5 +378,88 @@ test "s46 arm 5 (BLOOD_PACK): the looped forward on a paged cache is bit-identic
         kv_free(ukv0)
         kv_free(ukv1)
         p.close()?
+    }
+}
+
+/// Arm 6 (vibe/kv-paging-fix2): the wide-chunk grow across a block-table edge, and the prefix
+/// capture whose source lane has fewer billed blocks than the capture length.
+///
+/// 6a: pos0 = 65280 with rows = 2048 crosses the block-256 edge (position 65536): the wide put
+/// grows the physical buffer 256 -> 512 blocks in the put itself, and the h32 attend that follows
+/// launches with the CURRENT cap -- asserted cap >= ceil((pos0+rows-1)/KV_PAGE) blocks and
+/// cells.bytes >= cap * 256, so the shim size check (cap*256 <= cells.bytes) holds.
+/// 6b: prefix_fill of n = 600 positions into a pool from a src lane that billed only its initial
+/// block (pre-fix this died SizeMismatch in prefix_copy: the src was never ensured, so res_copy read
+/// 600 positions out of a 1-block buffer -- the served s49 crash at the PREFIX_CAP capture, where
+/// kv1 under BLOOD_LOOP=off is never written by prefill). Post-fix both sides are ensured to n-1
+/// before the copy and both block tables bill ceil(n/KV_PAGE).
+test "s46 arm 6: wide-chunk grow across a 256-block edge, and prefix capture past the src billed blocks" {
+    provide { std.sys.Host, cuda.Sys, cuda.Live } {
+        // ---- 6a: the wide chunk crossing the block-256 edge (position 65536) ----
+        let cap = 131072u64 // 512 blocks: the geometric grow 256 -> 512 lands exactly on maxb
+        let c = kv_new_ranged_split_fp4(1u64, cap, 64u64, 128u64, 16u64, 3u64, 4u64, false, true)?
+        assert c.paged
+        let l = 3u64 // the only present layer: a global one
+        assert c.lanes[0u64].layers[l].paged && c.lanes[0u64].layers[l].ctx == cap
+        // bill blocks 0..254 (positions 0..65279) first: physical capacity grows to 256 blocks
+        kv_page_ensure(mut c, 0u64, l, 65279u64)?
+        assert c.lanes[0u64].pages[l].blocks == 65279u64 / KV_PAGE + 1u64
+        assert c.lanes[0u64].layers[l].cap == 256u64 * KV_PAGE
+        // the wide chunk at pos0 = 65280: pos0 + 2048 = 67328 crosses position 65536 (block 256)
+        let pos0 = 65280u64
+        let rows = 2048u64
+        assert pos0 + rows > 256u64 * KV_PAGE && pos0 < 256u64 * KV_PAGE
+        let kvbuf = cuda.Gpu.alloc(rows * 2u64 * KV_ROWS * 4u64)?
+        cuda.Gpu.upload(kvbuf, blood_inference.pattern(rows * 2u64 * KV_ROWS, 9u64).view_of())?
+        let q = cuda.Gpu.alloc(rows * Q_ROWS * 4u64)?
+        cuda.Gpu.upload(q, blood_inference.pattern(rows * Q_ROWS, 11u64).view_of())?
+        let attn = cuda.Gpu.alloc(rows * Q_ROWS * 4u64)?
+        kv_put_dev64(mut c, 0u64, l, pos0, rows, kvbuf)?
+        // the grow happened inside the put: 264 blocks billed, physical cap 512 blocks
+        let need = (pos0 + rows - 1u64) / KV_PAGE + 1u64
+        assert c.lanes[0u64].pages[l].blocks == need
+        let lay = c.lanes[0u64].layers[l]
+        assert lay.cap >= need * KV_PAGE // the shim received cap >= the grown size
+        assert lay.cells.bytes >= lay.cap * 256u64 // and the buffer the cap names (fp4: 256 B a position)
+        assert lay.cap == 512u64 * KV_PAGE
+        // the h32 attend over the same span launches with the current cap and does not refuse
+        kv_attend_dev64(mut c, 0u64, l, q, attn, pos0, false, rows)?
+        let lay2 = c.lanes[0u64].layers[l]
+        assert lay2.cap == lay.cap && lay2.cells.bytes == lay.cells.bytes
+        std.sys.Stdio.write_out("  s46 arm 6a: wide chunk pos0=${pos0} rows=${rows} crossed the block-256 edge: blocks=${need} cap=${lay.cap} cells=${lay.cells.bytes}, put+h32 attend accepted\\n") catch { _ => () }
+        let _ = cuda.Gpu.release(kvbuf) catch { _ => () }
+        let _ = cuda.Gpu.release(q) catch { _ => () }
+        let _ = cuda.Gpu.release(attn) catch { _ => () }
+        kv_free(c)
+
+        // ---- 6b: prefix capture past the src lane billed blocks ----
+        let (kv0, kv1) = kv_new_lanes_fp4(1u64, 4096u64, false, true)?
+        assert kv0.paged && kv1.paged
+        // no writes at all: every paged layer sits on its initial one billed block
+        assert kv0.lanes[0u64].pages[3u64].blocks == 1u64
+        assert kv1.lanes[0u64].pages[19u64].blocks == 1u64
+        let n = 600u64
+        let prompt: Vec<u32> = Vec.with_capacity(n)
+        for i in 0..n {
+            prompt.push((17u64 + i * 7919u64 % 200000u64).to_u32())
+        }
+        let pool = prefix_pool_new(false, true)?
+        let filled = prefix_fill(move pool, mut kv0, mut kv1, 0u64, prompt.view_of(), n)?
+        assert filled.len == n
+        let want = n / KV_PAGE + 1u64 // 600 -> 3 blocks
+        // both sides were ensured to n-1 before the copy: the src lane, the dst pool lane
+        assert kv0.lanes[0u64].pages[3u64].blocks == want
+        assert kv1.lanes[0u64].pages[19u64].blocks == want
+        assert filled.cache0.lanes[0u64].pages[3u64].blocks == want
+        assert filled.cache1.lanes[0u64].pages[19u64].blocks == want
+        let sk = kv0.lanes[0u64].layers[3u64]
+        assert sk.cap >= want * KV_PAGE && sk.cells.bytes >= sk.cap * 256u64
+        let pk = filled.cache0.lanes[0u64].layers[3u64]
+        assert pk.cap >= want * KV_PAGE && pk.cells.bytes >= pk.cap * 256u64
+        std.sys.Stdio.write_out("  s46 arm 6b: prefix capture n=${n} past the src billed blocks: src blocks=${kv0.lanes[0u64].pages[3u64].blocks} cap=${sk.cap}, pool blocks=${filled.cache0.lanes[0u64].pages[3u64].blocks} cap=${pk.cap}, copy accepted\\n") catch { _ => () }
+        kv_free(kv0)
+        kv_free(kv1)
+        kv_free(filled.cache0)
+        kv_free(filled.cache1)
     }
 }

@@ -102,3 +102,32 @@ BLOOD_PACK=$HOME/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
 # served VRAM A/B at 262144: start the server from this worktree with BLOOD_KV_PAGED=1 vs unset
 # and read the startup 'kv paged: per lane ...' / 'kv bytes:' lines.
 ```
+
+## Fix round 2 (vibe/kv-paging-fix2, after window_s49)
+
+- Served crash `blood failure: SizeMismatch { expected: 8388608, actual: 4194304 }` (s49 serve_B_on.log,
+  right after `lane 0: 58415 tokens in`): the crash is the **prefix-pool capture at `PREFIX_CAP`**
+  (`taken == PREFIX_CAP` mid-prefill, n = 32768), in the `res_copy` inside `prefix_copy`. `prefix_copy`
+  ensured only the **destination** lane blocks to `n-1`; the **source** lane blocks were assumed
+  to already cover the span. Under `BLOOD_LOOP=off` prefill writes only kv0 (pass 0 runs to
+  N_LAYER on kv0 alone), so the core-only kv1 layers sat at the pre-reset high-water (64 blocks,
+  4194304 B) with only 11 blocks billed, and the copy of `take = 32768` positions (8388608 B)
+  read past the src buffer -> the host size check refused. `prefix_copy` now takes the src `mut`
+  and ensures **both** sides to `n-1` before the copy (no-op when not paged, and a no-op on the
+  src in the common case where its billed blocks already reach `n`), re-reading both layers after,
+  so the launched `res_copy` always gets buffers that cover `take` positions. Callers
+  (`prefix_take`, `prefix_fill`, `prefix_set_take`, `prefix_set_fill`) pass the src `mut` through.
+- Audit of every `kv_page_grow`/`kv_page_grow_phys` caller and every place the physical cap or
+  base pointer is cached across a grow: all put wrappers (`kv_write`, `kv_put_dev`, `kv_put_dev4*`,
+  `kv_put_dev8`, `kv_put_dev64`, `kv_put_dev4_tab`) already ensure-then-re-read; the scheduler
+  (`kv_page_step_lanes4` in `batch_step_duty`/`duty8`) ensures the real cache to each lane
+  `pos + CHUNK64` and levels before any `kv_view4` is made (views refuse growth); the read-only
+  attend/snap wrappers are always preceded by the put that ensures their span. `kv_attend_dev64`
+  (the h32 prefill attend) now also ensures `pos0 + rows - 1` itself before re-reading the layer,
+  so the wide-CHUNK_WIDE batch launch always has blocks through `pos0+rows-1` allocated and gets
+  the current `cap`, independent of caller ordering.
+- Gate: `zz_s46_paging.blood` arm 6 -- 6a grows across the block-256 edge with a wide chunk
+  (pos0 = 65280, rows = 2048, crossing position 65536) and asserts the shim received
+  `cap >= ceil((pos0+rows-1)/KV_PAGE) * KV_PAGE` with `cells.bytes >= cap * 256`; 6b captures
+  n = 600 positions from a src lane holding only its initial block and asserts both block tables
+  bill `ceil(n/KV_PAGE)` (pre-fix this arm dies with the same SizeMismatch).
