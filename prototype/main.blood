@@ -164,6 +164,18 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fa
         return
     }
 
+    // Sixteen lanes (WORKPLAN 4.2): the same binary and the same listener, but sixteen requests in
+    // flight, with the step split into TWO eight-lane halves (one w8a16 weight read per half per
+    // step) when BLOOD_SERVE16=on and all sixteen lanes are live. A separate variable rather than
+    // a flag on the eight-lane one, so the shipped servers stay explicit choices
+    // (docs/serve16-design.md). At the full 262144 context run with BLOOD_KV_PAGED=1.
+    if std.sys.Env.var("BLOOD_SERVE16_PORT") is .Some(serve16_text) {
+        provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live, net.Sys } {
+            glimmer.serve16(parse_port(serve16_text))?
+        }
+        return
+    }
+
     let path = "LFM3-Omni-2B-Q8_0.gguf"
     std.sys.Stdio.write_out("Reading GGUF file: ${path}\n")?
 
