@@ -519,6 +519,15 @@ pub fn kv_new_eight_lane_fp4(cap_global: u64, i16_window: bool = false, paged: b
     kv_new_lanes_fp4(8u64, cap_global, i16_window, paged)?
 }
 
+/// The sixteen-lane serving pair (serve16, BLOOD_SERVE16=on, WORKPLAN 4.2): `kv_new_lanes_fp4`
+/// with 16 lanes. Unpaged at the full 262144 context the pair is ~21.4 GB, which does not fit
+/// beside the weights on a 32.6 GB card, so the 262144 serve runs with paged=true
+/// (BLOOD_KV_PAGED=on, PR #88): each lane's global-layer blocks are allocated on first touch.
+pub fn kv_new_sixteen_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false) -> (KvCache, KvCache)
+    needs { cuda.Gpu } fails { cuda.Error, KvError } {
+    kv_new_lanes_fp4(16u64, cap_global, i16_window, paged)?
+}
+
 /// A four-lane view of a wider cache: lanes 0..3 of the view are the cache's lanes `m0..m3`, so the
 /// stock four-lane path -- whose `kv_put_dev4` / `kv_attend_dev4` address the cache's lanes 0..3 --
 /// writes and reads exactly the rows the view names, each with its own per-lane scratch. serve8's
@@ -544,6 +553,62 @@ pub fn kv_view4(c: KvCache, m0: u64, m1: u64, m2: u64, m3: u64) -> KvCache fails
     lanes.push(c.lanes[m1].clone())
     lanes.push(c.lanes[m2].clone())
     lanes.push(c.lanes[m3].clone())
+    KvCache { lanes: lanes, group: c.group, part64: c.part64, paged: c.paged, view: true }
+}
+
+/// An eight-lane view of a wider cache: lanes 0..7 of the view are the cache's lanes `m0..m7`, so
+/// the eight-lane step -- whose `kv_put_dev4_at`/`kv_attend_dev4_at` address the cache's lanes
+/// 0..3 and 4..7 -- writes and reads exactly the rows the view names. serve16 (BLOOD_SERVE16=on)
+/// runs the second half of a sixteen-lane batch (slots 8..15) through
+/// `kv_view8(c, 8, 9, 10, 11, 12, 13, 14, 15)`, which is what makes that half's
+/// `forward_looped_res_l8` land on KV lanes 8..15 instead of 0..7. Like `kv_view4`, the view clones
+/// the lane handles, not the cells: no bytes move, page growth is refused through a view (the real
+/// cache is grown first, as `batch_step_duty16` does), and the view is a transient argument, never
+/// handed to `kv_free`.
+pub fn kv_view8(
+    c: KvCache,
+    m0: u64,
+    m1: u64,
+    m2: u64,
+    m3: u64,
+    m4: u64,
+    m5: u64,
+    m6: u64,
+    m7: u64,
+) -> KvCache fails { KvError } {
+    if m0 >= c.lanes.len() {
+        fail KvError.BadLane { lane: m0 }
+    }
+    if m1 >= c.lanes.len() {
+        fail KvError.BadLane { lane: m1 }
+    }
+    if m2 >= c.lanes.len() {
+        fail KvError.BadLane { lane: m2 }
+    }
+    if m3 >= c.lanes.len() {
+        fail KvError.BadLane { lane: m3 }
+    }
+    if m4 >= c.lanes.len() {
+        fail KvError.BadLane { lane: m4 }
+    }
+    if m5 >= c.lanes.len() {
+        fail KvError.BadLane { lane: m5 }
+    }
+    if m6 >= c.lanes.len() {
+        fail KvError.BadLane { lane: m6 }
+    }
+    if m7 >= c.lanes.len() {
+        fail KvError.BadLane { lane: m7 }
+    }
+    let lanes: Vec<KvLane> = Vec.with_capacity(8u64)
+    lanes.push(c.lanes[m0].clone())
+    lanes.push(c.lanes[m1].clone())
+    lanes.push(c.lanes[m2].clone())
+    lanes.push(c.lanes[m3].clone())
+    lanes.push(c.lanes[m4].clone())
+    lanes.push(c.lanes[m5].clone())
+    lanes.push(c.lanes[m6].clone())
+    lanes.push(c.lanes[m7].clone())
     KvCache { lanes: lanes, group: c.group, part64: c.part64, paged: c.paged, view: true }
 }
 

@@ -1239,6 +1239,17 @@ priv fn finish_lane(
 ///
 /// The listener is loopback-only; exposing a 19 GB model to the network is a decision for whoever runs it,
 /// not a default this code should take.
+/// A fresh per-lane activation set with norms and gates loaded -- what the server builds one of
+/// per lane at startup. Factored out so the serve16-only lanes 8..15 build theirs through one call
+/// each (the `mut` convention needs a named binding at the call site).
+priv fn serve_lane_res(p: pack.Pack, g: pack.Section, w: RunW) -> Res
+    needs { std.sys.Fs, cuda.Gpu }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, LoadError } {
+    let r = res_new()?
+    let r = res_load_norms(mut r, p, g)?
+    res_load_gates(mut r, w)?
+}
+
 pub fn serve4(port: i32)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock, net.Sys }
     fails { std.sys.IoError, std.Malformed, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError, net.Error } {
@@ -1260,6 +1271,26 @@ pub fn serve8(port: i32)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock, net.Sys }
     fails { std.sys.IoError, std.Malformed, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError, net.Error } {
     serve_lanes(port, LANES8)?
+}
+
+/// Sixteen requests in flight through two eight-lane decode steps (serve16, WORKPLAN 4.2). Same
+/// binary, same routes, same queueing -- the width is 16 instead of 8, the KV pair holds 16 lanes,
+/// and when BLOOD_SERVE16=on and all sixteen lanes are live the step is TWO
+/// `forward_looped_res_l8` halves (slots 0..7 on the cache's lanes 0..7, slots 8..15 through
+/// `kv_view8` on lanes 8..15), i.e. two `gemm_nvfp4_w8a16` weight reads per step for sixteen
+/// requests. Otherwise a full eight-lane half still takes one l8 step when the flag is on, and
+/// every quarter with a live lane takes the stock four-lane step on its own KV rows -- so with
+/// BLOOD_SERVE16 unset this server answers byte-identically to the per-lane four-lane path, and
+/// this entry is only reached through BLOOD_SERVE16_PORT. Context cap: BLOOD_SERVE16_CTX
+/// (default 262144); unpaged, 262144 x 16 lanes is ~21.4 GB of KV and does not fit beside the
+/// weights on a 32.6 GB card, so the full-context serve runs with BLOOD_KV_PAGED=1 (PR #88:
+/// -5.0 GB at 262144 for 8 lanes; paged lanes allocate on demand). BLOOD_SERVE16_ELEM8=on
+/// switches each half's elementwise sites to the single `*_8` launches (bit-identical, fewer
+/// launches; default off). See docs/serve16-design.md.
+pub fn serve16(port: i32)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock, net.Sys }
+    fails { std.sys.IoError, std.Malformed, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError, net.Error } {
+    serve_lanes(port, LANES16)?
 }
 
 /// The serving loop at width `lanes` (4 for `serve4`, 8 for `serve8`): one admitted request per
@@ -1288,9 +1319,11 @@ fn serve_lanes(port: i32, lanes: u64)
         std.sys.Stdio.write_out("  uploaded ${n} four-bit tensors\n")?
         // The serving KV pair at width `lanes`: a full-width stream and one that holds only the core's
         // layers, split by the group sizes measured for each layer kind. serve8 (lanes = 8) takes its
-        // context cap from BLOOD_SERVE8_CTX, default KV_CONTEXT -- 262144 x 8 lanes is ~10.7 GB of KV
-        // and only fits a card with nothing else resident (docs/serve8-design.md's memory math).
-        let cap = if lanes == LANES8 { serve8_ctx() } else { serve4_ctx() }
+        // context cap from BLOOD_SERVE8_CTX / BLOOD_SERVE16_CTX, default KV_CONTEXT -- 262144 x 8
+        // lanes is ~10.7 GB of KV and only fits a card with nothing else resident
+        // (docs/serve8-design.md's memory math); 262144 x 16 lanes is ~21.4 GB unpaged, so the
+        // sixteen-lane serve at full context runs with BLOOD_KV_PAGED=1 (docs/serve16-design.md).
+        let cap = if lanes == LANES16 { serve16_ctx() } else if lanes == LANES8 { serve8_ctx() } else { serve4_ctx() }
         // vibe/attn-prec (BLOOD_KV_I16, default off): int16 windowed rings for the serving pair.
         // vibe/kv-paging (WORKPLAN 3.1, BLOOD_KV_PAGED=on, default off): the serving pair's global
         // layers are paged block tables -- blocks of KV_PAGE=256 positions allocated on first
@@ -1358,6 +1391,50 @@ fn serve_lanes(port: i32, lanes: u64)
         let r7 = res_new()?
         let r7 = res_load_norms(mut r7, p, g)?
         let r7 = res_load_gates(mut r7, w)?
+        // Lanes 8..15's buffer sets exist only at width 16 (serve16): allocating them for the
+        // four- and eight-lane servers would change their resident set for nothing, so they are
+        // held as Options and unwrapped only on the `lanes == LANES16` step path below. At width
+        // 16 they are the sixteen lanes of a step (and lanes 8..15's chunk scratch is r0..r7's).
+        let r8o: Option<Res> = if lanes == LANES16 {
+            Option.Some(serve_lane_res(p, g, w)?)
+        } else {
+            Option.None
+        }
+        let r9o: Option<Res> = if lanes == LANES16 {
+            Option.Some(serve_lane_res(p, g, w)?)
+        } else {
+            Option.None
+        }
+        let r10o: Option<Res> = if lanes == LANES16 {
+            Option.Some(serve_lane_res(p, g, w)?)
+        } else {
+            Option.None
+        }
+        let r11o: Option<Res> = if lanes == LANES16 {
+            Option.Some(serve_lane_res(p, g, w)?)
+        } else {
+            Option.None
+        }
+        let r12o: Option<Res> = if lanes == LANES16 {
+            Option.Some(serve_lane_res(p, g, w)?)
+        } else {
+            Option.None
+        }
+        let r13o: Option<Res> = if lanes == LANES16 {
+            Option.Some(serve_lane_res(p, g, w)?)
+        } else {
+            Option.None
+        }
+        let r14o: Option<Res> = if lanes == LANES16 {
+            Option.Some(serve_lane_res(p, g, w)?)
+        } else {
+            Option.None
+        }
+        let r15o: Option<Res> = if lanes == LANES16 {
+            Option.Some(serve_lane_res(p, g, w)?)
+        } else {
+            Option.None
+        }
 
         // The tokenizer, once, here, and not on a request: `tokens_load` re-opens this same pack, reads the
         // 9.9 MB of `tokenizer/vocab.json` and `tokenizer/merges.txt`, and builds the hash of 439802 merges.
@@ -1379,11 +1456,16 @@ fn serve_lanes(port: i32, lanes: u64)
         }
 
         let l = net.listen(port, true, 8)?
-        let lane_word = if lanes == LANES8 { "eight" } else { "four" }
+        let lane_word = if lanes == LANES16 { "sixteen" } else if lanes == LANES8 { "eight" } else { "four" }
         std.sys.Stdio.write_out("  serving ${lane_word} lanes on 0.0.0.0:${port}\n")?
         if lanes == LANES8 {
             let on8 = if serve8_on() { "on" } else { "OFF (steps fall back to the four-lane path)" }
             std.sys.Stdio.write_out("  serve8: BLOOD_SERVE8=${on8}, ctx cap ${cap} (BLOOD_SERVE8_CTX)\n")?
+        }
+        if lanes == LANES16 {
+            let on16 = if serve16_on() { "on" } else { "OFF (steps fall back to the per-quarter four-lane path)" }
+            let paged_txt = if kv_paged_on() { "on (KV blocks allocated on demand)" } else { "OFF" }
+            std.sys.Stdio.write_out("  serve16: BLOOD_SERVE16=${on16}, ctx cap ${cap} (BLOOD_SERVE16_CTX), BLOOD_KV_PAGED=${paged_txt}\n")?
         }
         if prefill_timing_on() {
             std.sys.Stdio.write_out("  prefill timing: BLOOD_PREFILL_TIMING=on -- one summary line per lane at retirement\n") catch { _ => () }
@@ -1590,7 +1672,25 @@ fn serve_lanes(port: i32, lanes: u64)
                         spec_on = true
                     }
                 }
-                let stepped = if lanes == LANES8 {
+                let stepped = if lanes == LANES16 {
+                    // serve16's iteration: one chunk at the same duty over sixteen slots, then
+                    // the step -- TWO eight-lane `forward_looped_res_l8` halves (two w8a16 weight
+                    // reads per step for sixteen requests) when BLOOD_SERVE16=on and all sixteen
+                    // lanes are live, else a full half's l8 step / the stock four-lane step per
+                    // quarter that holds a lane, on that quarter's own KV rows.
+                    let r8 = if r8o is .Some(v) { v } else { r0 }
+                    let r9 = if r9o is .Some(v) { v } else { r0 }
+                    let r10 = if r10o is .Some(v) { v } else { r0 }
+                    let r11 = if r11o is .Some(v) { v } else { r0 }
+                    let r12 = if r12o is .Some(v) { v } else { r0 }
+                    let r13 = if r13o is .Some(v) { v } else { r0 }
+                    let r14 = if r14o is .Some(v) { v } else { r0 }
+                    let r15 = if r15o is .Some(v) { v } else { r0 }
+                    batch_step_duty16(dev, p, g, mut kv0, mut kv1, w, lctx, duty, pick, pace,
+                        mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
+                        mut r8, mut r9, mut r10, mut r11, mut r12, mut r13, mut r14, mut r15,
+                        move slots, spec_on, spec_k4)?
+                } else if lanes == LANES8 {
                     // serve8's iteration: one chunk at the same duty, then ONE eight-lane step --
                     // `forward_looped_res_l8` through the w8a16 kernel when BLOOD_SERVE8=on and all
                     // eight lanes are live, else the stock four-lane step over just the live lanes
