@@ -388,12 +388,13 @@ pub fn serve16_elem8_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_SERVE16_ELEM8"))
 }
 
-/// The width of the chunk `left` prompt positions take: a wide chunk of up to CHUNK_WIDE when more
-/// than 64 remain, 64 when at least 64 do, else the eight-position path. Pure, so the CPU gate can
-/// assert the chunk count a prompt implies; the pick gate only calls it with `left >= PREFILL_K`.
-pub fn chunk_width(left: u64) -> u64 {
-    if left > CHUNK_WIDE {
-        CHUNK_WIDE
+/// The width of the chunk `left` prompt positions take: a wide chunk of up to `wide` (the runtime
+/// BLOOD_PREFILL_CHUNK cap, default CHUNK_WIDE) when more than 64 remain, 64 when at least 64 do,
+/// else the eight-position path. Pure, so the CPU gate can assert the chunk count a prompt implies;
+/// the pick gate only calls it with `left >= PREFILL_K`.
+pub fn chunk_width(left: u64, wide: u64 = CHUNK_WIDE) -> u64 {
+    if left > wide {
+        wide
     } else if left > CHUNK64 {
         left
     } else if left >= CHUNK64 {

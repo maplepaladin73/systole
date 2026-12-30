@@ -183,11 +183,11 @@ pub fn serve(port: i32)
         let n = dev_load_all(mut dev, p, g)?
         std.sys.Stdio.write_out("  uploaded ${n} four-bit tensors\n")?
         // vibe/attn-prec (BLOOD_KV_I16, default off): int16 windowed rings.
-        let kv = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, 0u64, N_LAYER, kv_i16_on(), kv_paged_on(), kv_fp8_on())?
+        let kv = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, 0u64, N_LAYER, kv_i16_on(), kv_paged_on(), kv_fp8_on(), prefill_chunk_wide())?
         // The second cache serves only the core pass — layers CORE_START..CORE_END — so it allocates
         // those and no others. With NVFP4 on the 13 global layers (P2) at four lanes two full caches
         // would be 8189116416 B of KV; a full cache plus a core-only one is 5354422272 B.
-        let kv1 = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, CORE_START, CORE_END, kv_i16_on(), kv_paged_on(), kv_fp8_on())?
+        let kv1 = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, CORE_START, CORE_END, kv_i16_on(), kv_paged_on(), kv_fp8_on(), prefill_chunk_wide())?
         let full_bytes = kv_bytes(kv)
         let core_bytes = kv_bytes(kv1)
         std.sys.Stdio.write_out("  kv bytes: full ${full_bytes}, core only ${core_bytes}\n")?
