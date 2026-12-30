@@ -333,6 +333,13 @@ pub extern service Sys {
                           rows: i64, fp4: i64) -> i32 = "bi_kv_put_b64";
     priv fn bi_kv_snap_b64(cells: i64, scales: i64, snap_cells: i64, snap_scales: i64,
                            pos0: i64, cap: i64, rows: i64) -> i32 = "bi_kv_snap_b64";
+    /// BLOOD_PREFILL_GRAPH (WORKPLAN-R2 C2): the _pos twins of the wide-chunk KV kernels --
+    /// the per-chunk position rides in the device table (tab[0] = npos) instead of an
+    /// argument, so a captured prefill-chunk graph can replay the launch.
+    priv fn bi_kv_put_b64_pos(cells: i64, scales: i64, kv: i64, tab: i64, cap: i64,
+                               rows: i64, fp4: i64) -> i32 = "bi_kv_put_b64_pos";
+    priv fn bi_kv_snap_b64_pos(cells: i64, scales: i64, snap_cells: i64, snap_scales: i64,
+                              tab: i64, cap: i64, rows: i64) -> i32 = "bi_kv_snap_b64_pos";
     priv fn bi_kv_attn_combine_p64b(part: i64, out: i64, groups: i64, npos: i64) -> i32 = "bi_kv_attn_combine_p64b";
     priv fn bi_copy_flat64(dst: i64, doff: i64, src: i64, soff: i64, n: i64) -> i32 = "bi_copy_flat64";
     priv fn bi_loop_mixer_64(r: i64, m: i64, norm: i64, mix_a: i64, mix_b: i64,
@@ -608,6 +615,17 @@ pub extern service Sys {
                                  part: i64, npos: i64, nbatch: i64, cap: i64,
                                  groups: i64, windowed: i64, snap_cells: i64,
                                  snap_scales: i64, fp4: i64) -> i32 = "bi_kv_attn_batch_h32"
+    /// BLOOD_PREFILL_GRAPH: the _pos twin of bi_kv_attn_batch_h32 -- npos and the group count
+    /// are read by the kernels from the device table (tab[0], tab[1 + layer]) and grid.y is
+    /// the baked `groups_max`, so the partial+combine pair is replayable by a captured graph.
+    priv fn bi_kv_attn_batch_h32_pos(cells: i64, scales: i64, q: i64, out: i64,
+                                      part: i64, tab: i64, layer: i64, nbatch: i64, cap: i64,
+                                      groups_max: i64, windowed: i64, snap_cells: i64,
+                                      snap_scales: i64, fp4: i64) -> i32 = "bi_kv_attn_batch_h32_pos";
+    /// BLOOD_PREFILL_GRAPH: one async H2D write of the per-chunk device table (n u64s:
+    /// tab[0] = npos, tab[1 + l] = layer l's H32 group count), called eagerly before the
+    /// captured region because a host memcpy cannot be captured.
+    priv fn bi_prefill_tab_put(tab: i64, @ptr src: [u64], n: i64) -> i32 = "bi_prefill_tab_put";
     /// vibe/h32-prec BLOOD_ATTN_H32_F32 (default off): runtime override of the H32 prefill
     /// kernel selection the env var sets at the first launch -- 1 selects the split-f16 Q/P
     /// kernel kv_attn_partial_h32_f32, 0 the shipped kv_attn_partial_h32.
