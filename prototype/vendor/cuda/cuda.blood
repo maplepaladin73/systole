@@ -515,6 +515,12 @@ pub service Gpu {
     /// per layer: `on` selects kv_attn_partial_h32_f32 only for windowed layers (whose
     /// `windowed` argument is set); global layers keep the shipped kernel.
     fn kv_set_h32_f32_win(on: bool) fails { Error }
+    /// WORKPLAN-R2 item B3 BLOOD_ATTN_PREFILL_F32 (default off): runtime override of the H32
+    /// prefill kernel selection the env var sets at the first `kv_attn_batch_h32` launch:
+    /// `on` selects kv_attn_partial_h32_f32 for EVERY layer, windowed and global alike (the
+    /// prefill chunk attention in f32 on all layers); global layers are the extension over
+    /// `kv_set_h32_f32_win`.
+    fn kv_set_prefill_f32(on: bool) fails { Error }
     /// 8.76: the multi-stage cp.async twin of `kv_attn_batch_m_wrap`: `depth` selects 2, 4 or
     /// 8 shared-memory tile stages (a stage 4,224 B; Q 65,536 B fixed), the shipped single-stage
     /// kernel being depth 1.  Same partials, same fold, bit-identical arithmetic.
@@ -3360,6 +3366,16 @@ fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffe
     fn kv_set_h32_f32_win(on: bool) fails { Error } {
         let v = if on { 1i64 } else { 0i64 }
         let rc = Sys.bi_kv_set_h32_f32_win(v)
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// WORKPLAN-R2 item B3 BLOOD_ATTN_PREFILL_F32 (default off): `on` selects
+    /// kv_attn_partial_h32_f32 for the next `kv_attn_batch_h32` calls on EVERY layer,
+    /// windowed and global alike; off leaves the env-derived selection as it was.  The env
+    /// var sets the initial value.
+    fn kv_set_prefill_f32(on: bool) fails { Error } {
+        let v = if on { 1i64 } else { 0i64 }
+        let rc = Sys.bi_kv_set_prefill_f32(v)
         fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
 
