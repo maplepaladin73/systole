@@ -335,6 +335,26 @@ priv fn push_token(t: Tok, id: u32, mut raw: Vec<u8>) fails { std.Malformed } {
     }
 }
 
+/// Appends the raw bytes token `id` stands for to `out`: the byte-level alphabet's stand-ins mapped
+/// back to bytes, with no UTF-8 decode. Tokens at or past `FIRST_CONTROL` append nothing, and a code
+/// point with no byte stand-in is skipped rather than failing, because the FSMM mask reads every
+/// token in the vocabulary and one unmappable entry must not abort a draw.
+pub fn Tok.raw_push(t: Tok, id: u32, mut raw: Vec<u8>) {
+    if id >= FIRST_CONTROL { return }
+    let idx = id.to_u64()
+    if idx + 1u64 >= t.starts.len() { return }
+    let at = t.starts[idx]
+    let stop = t.starts[idx + 1u64]
+    while at < stop {
+        let cp = std.text.scalar_at(t.blob, at)
+        let step = std.text.scalar_len(std.text.byte(t.blob, at))
+        if cp_byte(cp) is .Some(byte) {
+            raw.push(byte)
+        }
+        at = at + step
+    }
+}
+
 /// The text of `ids`, with the control tokens left out, which is what a server prints.
 pub fn Tok.decode(t: Tok, ids: [u32]) -> str fails { std.Malformed } {
     let raw: Vec<u8> = Vec.with_capacity(ids.len() * 4u64)
