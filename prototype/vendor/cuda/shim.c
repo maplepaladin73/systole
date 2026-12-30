@@ -265,8 +265,21 @@ int32_t bi_last_error(void) {
 // through the driver instead of filling the card. bi_shutdown still releases every parked block.
 static int g_alloc_cache = -1;
 #define BI_CACHE_MAX 64
-// 512 MiB of parked blocks at most: small enough to leave headroom beside comfy + pack + KV.
-#define BI_CACHE_MAX_BYTES ((int64_t) 512 * 1024 * 1024)
+// 512 MiB of parked blocks at most by default: small enough to leave headroom beside comfy +
+// pack + KV. The budget is env-tunable (BI_CACHE_MAX_BYTES, bytes) so a co-resident workload can
+// shrink it (e.g. 128 MiB) instead of OOM-ing.
+#define BI_CACHE_MAX_BYTES_DEFAULT ((int64_t) 512 * 1024 * 1024)
+static int64_t g_cache_budget = -1;
+static int64_t cache_budget(void) {
+    if (g_cache_budget < 0) {
+        const char * e = getenv("BI_CACHE_MAX_BYTES");
+        g_cache_budget = (e != 0) ? strtoll(e, 0, 10) : BI_CACHE_MAX_BYTES_DEFAULT;
+        if (g_cache_budget <= 0) {
+            g_cache_budget = BI_CACHE_MAX_BYTES_DEFAULT;
+        }
+    }
+    return g_cache_budget;
+}
 static struct { int64_t address; int64_t bytes; } g_cache[BI_CACHE_MAX];
 static int32_t g_cache_n = 0;
 static int64_t g_cache_bytes = 0;
@@ -300,14 +313,15 @@ static void cache_evict_oldest(void) {
 // both the count and the byte budget hold. Returns 0 when parked, 1 when the caller must free the
 // block itself (it alone exceeds the byte budget).
 static int cache_park(int64_t address, int64_t bytes) {
-    if (bytes > BI_CACHE_MAX_BYTES) {
+    const int64_t budget = cache_budget();
+    if (bytes > budget) {
         return 1;
     }
     while (g_cache_n > 0 &&
-           (g_cache_n >= BI_CACHE_MAX || g_cache_bytes + bytes > BI_CACHE_MAX_BYTES)) {
+           (g_cache_n >= BI_CACHE_MAX || g_cache_bytes + bytes > budget)) {
         cache_evict_oldest();
     }
-    if (g_cache_n >= BI_CACHE_MAX || g_cache_bytes + bytes > BI_CACHE_MAX_BYTES) {
+    if (g_cache_n >= BI_CACHE_MAX || g_cache_bytes + bytes > budget) {
         return 1;
     }
     g_cache[g_cache_n].address = address;
@@ -323,9 +337,9 @@ int64_t bi_alloc_cache_parked_bytes(void) {
     return g_cache_bytes;
 }
 
-// The parked-byte ceiling bi_free evicts against (BI_CACHE_MAX_BYTES, 512 MiB).
+// The parked-byte ceiling bi_free evicts against (BI_CACHE_MAX_BYTES env, default 512 MiB).
 int64_t bi_alloc_cache_budget(void) {
-    return BI_CACHE_MAX_BYTES;
+    return cache_budget();
 }
 
 // Blocks currently parked on the free-list.
