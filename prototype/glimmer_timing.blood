@@ -268,6 +268,7 @@ pub fn serve8_ctx() -> u64 needs { std.sys.Env } {
         .Some(text) => env_u64_dec(text) ?? KV_CONTEXT,
         .None => KV_CONTEXT,
     }
+}
 
 /// BLOOD_SERVE4_CTX: the KV context cap the four-lane serve allocates its lanes at, default
 /// KV_CONTEXT (262144). Mirrors BLOOD_SERVE8_CTX; needed with BLOOD_KV_F16=1, whose global-layer
