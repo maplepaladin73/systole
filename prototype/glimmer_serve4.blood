@@ -84,6 +84,10 @@ pub enum Decision {
         temperature: f32,
         seed: u64,
         stream: bool,
+        /// The request asked for a usage chunk at the end of a stream (`stream_options.include_usage`):
+        /// clients that require token counts on streamed replies read them from a final frame, not from
+        /// the finish frame. Ignored on the whole-body path, which always carries usage.
+        include_usage: bool
         top_k: u64,
         top_p: f32,
         /// Stop strings, decoded: the reply's text is cut where the earliest occurs. Empty when the
@@ -954,6 +958,7 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool, ctx: u64, fsm_on: 
         }
     }
     let stream = json_true4(body, text_bytes("stream").view_of())
+    let include_usage = stream_include_usage4(body)
     let temperature = json_f64(body, text_bytes("temperature").view_of()) ?? 0.0f64
     let seed = json_u64(body, text_bytes("seed").view_of()) ?? 1u64
     // Truncation is opt-in: a request that names neither is sampled exactly as it was before the knobs
@@ -1004,6 +1009,7 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool, ctx: u64, fsm_on: 
             temperature: temperature.to_f32(),
             seed: seed,
             stream: stream,
+            include_usage: include_usage,
             top_k: top_k,
             top_p: top_p,
             stops: Vec.with_capacity(0u64),
@@ -1021,6 +1027,7 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool, ctx: u64, fsm_on: 
             temperature: temperature.to_f32(),
             seed: seed,
             stream: stream,
+            include_usage: include_usage,
             top_k: top_k,
             top_p: top_p,
             stops: strings,
@@ -1042,6 +1049,43 @@ priv fn json_true4(body: [u8], key: [u8]) -> bool {
     if at >= body.len() { return false }
     // `true` and `1`; the walk is top-level, so a tool schema's property cannot arm a mode.
     body[at] == 116u8 || body[at] == 49u8
+}
+
+/// Whether the request's `stream_options` object asks for a usage chunk at the end of a stream.
+/// `stream_options` is a nested object, so the top-level walk cannot see its fields: locate the
+/// object first, then walk only its own depth for `include_usage`. A missing object, a missing key,
+/// or a value that is not `true`/`1` is the same as not asking.
+priv fn stream_include_usage4(body: [u8]) -> bool {
+    let .Some(at) = value_at4(body, text_bytes("stream_options").view_of()) else { return false }
+    if at >= body.len() || body[at] != 123u8 { return false }
+    let depth = 0u64
+    let i = at
+    while i < body.len() {
+        let c = body[i]
+        if c == 34u8 {
+            let .Some(span) = string_span4(body, i) else { return false }
+            let (start, stop) = span
+            let after = stop + 1u64
+            if depth == 1u64 && bytes_equal4(body, start, stop, text_bytes("include_usage").view_of()) {
+                let colon = skip_ws4(body, after)
+                if colon < body.len() && body[colon] == 58u8 {
+                    let v = skip_ws4(body, colon + 1u64)
+                    return v < body.len() && (body[v] == 116u8 || body[v] == 49u8)
+                }
+                return false
+            }
+            i = after
+        } else {
+            if c == 123u8 || c == 91u8 {
+                depth = depth + 1u64
+            } else if c == 125u8 || c == 93u8 {
+                if depth > 0u64 { depth = depth - 1u64 }
+                if depth == 0u64 { return false }
+            }
+            i = i + 1u64
+        }
+    }
+    false
 }
 
 /// How much of `b` decodes to whole characters. A frame that ends mid-character makes a client render a
@@ -1511,6 +1555,7 @@ fn serve_lanes(port: i32, lanes: u64)
         // could detokenise, `sent` is how many bytes of the lane's text have already gone out. A lane that
         // is not streaming touches neither, so the whole-body path is the one it was.
         let streaming: Vec<bool> = Vec.with_capacity(lanes)
+        let include_usage4: Vec<bool> = Vec.with_capacity(lanes)
         let sent: Vec<u64> = Vec.with_capacity(lanes)
         let sent_reason: Vec<u64> = Vec.with_capacity(lanes)
         // Stop state, one entry a lane: the strings and ids the request armed it with, whether one has
@@ -1536,6 +1581,7 @@ fn serve_lanes(port: i32, lanes: u64)
             started.push(0u64)
             decode_at.push(0u64)
             streaming.push(false)
+            include_usage4.push(false)
             sent.push(0u64)
             sent_reason.push(0u64)
             stops4.push(Vec.with_capacity(0u64))
@@ -1612,7 +1658,7 @@ fn serve_lanes(port: i32, lanes: u64)
                             net.write_all(got, out.view_of()) catch { _ => () }
                             net.close(got) catch { _ => () }
                         },
-                        .Admit { prompt, want, temperature, seed, stream, top_k, top_p, stops, stop_ids, chat, presence, frequency, spec, spec_k, fsm } => {
+                        .Admit { prompt, want, temperature, seed, stream, include_usage, top_k, top_p, stops, stop_ids, chat, presence, frequency, spec, spec_k, fsm } => {
                             let at = free_lane(slots.view_of())
                             slots[at] = slot_open_p(prompt.view_of(), want, temperature, seed, top_k, top_p, presence, frequency)
                             slots[at].spec = spec
@@ -1659,6 +1705,7 @@ fn serve_lanes(port: i32, lanes: u64)
                             // A stream the pack cannot detokenise would be frames of token ids, which
                             // no client can render, so that request is answered whole instead.
                             streaming[at] = stream && maybe_tok is .Some(_)
+                            include_usage4[at] = include_usage
                             sent[at] = 0u64
                             sent_reason[at] = 0u64
                             if streaming[at] {
@@ -1865,6 +1912,7 @@ fn serve_lanes(port: i32, lanes: u64)
                             started[i] = 0u64
                             decode_at[i] = 0u64
                             streaming[i] = false
+                            include_usage4[i] = false
                             sent[i] = 0u64
                             sent_reason[i] = 0u64
                             stopped4[i] = false
@@ -1910,6 +1958,12 @@ fn serve_lanes(port: i32, lanes: u64)
                             let shown: [u32] = slots[i].out.view_of()[0u64..held - minus]
                             if streaming[i] {
                                 let c = net.Conn { fd: fds[i] }
+                                if include_usage4[i] {
+                                    // The usage frame clients that require token counts read: an empty
+                                    // choices array carrying only usage, before the finish frame.
+                                    let usage = text_bytes("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":${slots[i].prompt.len()},\"completion_tokens\":${shown.len()},\"total_tokens\":${slots[i].prompt.len() + shown.len()}}}\n\n")
+                                    net.write_all(c, usage.view_of()) catch { _ => () }
+                                }
                                 if chat4[i] {
                                     let parsed = chat_parse4(shown, maybe_tok, false)
                                     if parsed.tool_calls.len() > 0u64 {
@@ -1954,6 +2008,7 @@ fn serve_lanes(port: i32, lanes: u64)
                             started[i] = 0u64
                             decode_at[i] = 0u64
                             streaming[i] = false
+                            include_usage4[i] = false
                             sent[i] = 0u64
                             sent_reason[i] = 0u64
                             stopped4[i] = false
@@ -2381,6 +2436,16 @@ test "a body asks for frames only when it says stream is true" {
     assert json_true4(spaced.view_of(), key.view_of())
     assert json_true4(off.view_of(), key.view_of()) == false
     assert json_true4(nested.view_of(), key.view_of()) == false
+}
+
+test "stream_options.include_usage is read from the nested object only" {
+    assert stream_include_usage4(text_bytes("{\"stream\":true,\"stream_options\":{\"include_usage\":true}}").view_of())
+    assert stream_include_usage4(text_bytes("{\"stream_options\":{\"include_usage\":1}}").view_of())
+    assert stream_include_usage4(text_bytes("{\"stream_options\":{\"include_usage\":false}}").view_of()) == false
+    assert stream_include_usage4(text_bytes("{\"stream_options\":{\"other\":true}}").view_of()) == false
+    assert stream_include_usage4(text_bytes("{\"stream\":true}").view_of()) == false
+    // A prompt that mentions the key is not the request asking for it.
+    assert stream_include_usage4(text_bytes("{\"messages\":[{\"role\":\"user\",\"content\":\"include_usage\"}],\"stream\":true}").view_of()) == false
 }
 
 test "a delta never splits a character, so a client never renders a replacement glyph" {
