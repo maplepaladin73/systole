@@ -219,6 +219,22 @@ Multi-lane: per-lane draft state; spec on all 4 lanes concurrently; gate aggrega
   keying must include image content; the drafter (D2) must be safe when a lane has image rows
   (draft only across generated text); limits and error paths for image decode join D5.
 
+### D7 — GPU-trace-driven structural levers (cuda-xray)
+- Evidence: `docs/DECODE-BREAKDOWN.md` section 10 (CUDA X-Ray 0.6.2 on an Nsight Systems decode
+  trace, 2026-12-31): 91% idle in the scoped window, 38,553 eager launches (0 graph launches,
+  zero PDL overlap), 1,114 host syncs, top-3 `gemm_nvfp4_*` share 80.2%; tier TIER 0
+  (LAUNCH / FUSION / PDL); norm kernels 8/4 CTAs on 170 SMs (SM_UNDERFILL).
+- D7a PDL overlap between dependent layer kernels (`griddepcontrol.launch_dependents` / `wait`,
+  Blackwell sm_120) — cuda-xray's primary TIER 0 recommendation; flag-off first, trace + probe A/B.
+- D7b fuse elementwise/norm into the adjacent GEMM epilogue (norm+silu are 3.5k launches each;
+  "megakernel fusion" in the action card).
+- D7c extract the NVRTC kernel source strings from `vendor/cuda/shim.c` to `.cu` so
+  `cuda-xray analyze` / `check` / `dossier` can read registers/spills/SASS per kernel.
+- D7d multi-toggle screening (`cuda-xray ablate plan/run`) and served A/B (`llmprobe`) once two
+  endpoints or a candidate build exist.
+- Credit: CUDA X-Ray (aktor-lab/cuda-xray, MIT; Lasse and Niklas Lenz; workflow adapted from
+  Metal X-Ray by Jason Titus) — row in `docs/CREDITS.md`.
+
 ## 5. Sequenced queue (one idea per branch/PR)
 1. this document + `docs/CREDITS.md` (provenance policy).
 2. **D0** verify-step breakdown (study + one GPU window) → `docs/DECODE-BREAKDOWN.md`;
@@ -232,6 +248,9 @@ Multi-lane: per-lane draft state; spec on all 4 lanes concurrently; gate aggrega
    propose) toward 200.
 8. Parallel: **D4a/b** prompt-cache tests + counters; **D5** error audit; **D3** f32 prefill
    attention cost study; **D6 S0** geometry gate.
+9. **D7** GPU-trace structural levers from CUDA X-Ray (`docs/DECODE-BREAKDOWN.md` section 10):
+   D7a PDL overlap, D7b norm/elementwise epilogue fusion, D7c NVRTC kernel extraction for SASS
+   analysis.
 
 ## 6. Sources and credit
 
