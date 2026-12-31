@@ -21,8 +21,10 @@ n-gram's good case, not general prose (1.1-2.4 on the live baseline).
 
 A speculative decode cycle is **verify chunk 31-33 ms + plain step 16.8-17.9 ms + host
 draft/accept 2-3 ms ≈ 50-53 ms**, emitting 1 + acceptance tokens. The verify chunk is 74%
-weight GEMM (24.0 ms), and the plain step after it is a **second weight pass per cycle**.
-Host-side logits work is 2-3 ms — it is not the problem.
+weight GEMM (24.0 ms), and the plain step after it is a **second weight pass per cycle** (it
+also emits the correction token and produces the next draft's logits — folding it is
+break-even at low acceptance and a structural enabler for DFlash-2, §4). Host-side logits
+work is 2-3 ms — it is not the problem.
 
 ## 2. Cases measured
 
@@ -78,7 +80,10 @@ cost is dominated by the per-weight-pass fixed cost, not by row count.
 
 ## 4. Cycle arithmetic and the 200 budget
 
-`tok/s ≈ 1000 × (1 + acceptance) / (verify + step + host)`:
+`tok/s ≈ 1000 × (a + 1) / (verify + step + host)`, where `a` = the lane's `acceptance`
+(`spec_toks/spec_runs`: tokens the verify chunk itself emits, including the always-accepted
+`draft[0]` = argmax of the stored logits) and the `+1` is the correction token the following
+plain step emits (argmax of the verify's last row):
 
 | case | modeled cycle | modeled tok/s | served |
 |---|---|---|---|
@@ -87,12 +92,30 @@ cost is dominated by the per-weight-pass fixed cost, not by row count.
 | spec_natural_1k | 31.14 + 17.21 + 2.5 = 50.9 ms | 93.8 | 91.4 |
 
 The old "47.6 ms verify-step" anchor is verify 31.3 + step 16.8. It is 2.7-2.8× a plain token
-budget at 200 tok/s (5.0 ms/token). With the current loop, 200 tok/s would need **≈10 tokens per
-cycle** (acceptance ≈9 on a W=16 block) — no drafter does that. Remove the per-cycle plain step
-and the window is verify + host ≈ 34 ms, needing 6.8 tokens/window (acceptance 5.8) — still above
-today's n-gram (1.5-3.8) and at the edge of DFlash-2-class drafting (basalt: 5.75 tok/window,
-15.4 ms window, SPEC-DRAFT-STUDY §3). With verify at 25 ms and 5 tokens/window (acceptance 4.0)
-the budget is exactly 200 tok/s:
+budget at 200 tok/s (5.0 ms/token). With the current loop 200 tok/s needs **≈10 tokens per
+cycle** (a ≈ 9 on a W=16 block) — no drafter does that.
+
+### What the plain step buys, and what folding it costs
+
+The step is not dead weight: it (i) emits the correction token and (ii) runs that token through
+the target for the logits the next draft starts from. Folding the correction into row 0 of the
+next verify ("block = [correction, drafts…]", the standard chain-speculation layout) removes the
+second weight pass, but the verify then emits `1 + m'` tokens (the folded correction, accepted by
+construction, plus n-gram matches anchored one token earlier) instead of `a + 1 = 2 + m` over
+verify+step, where `m = a − 1` is today's n-gram match count. Break-even with `m' ≈ m`:
+
+`(1 + m) / (verify + host) = (2 + m) / (verify + step + host)` → `m ≈ (verify + host)/step − 1
+≈ 0.95`.
+
+- Low-match periodic cases (m = 0.5-1.2): folded is neutral (±5%) — m=0.91 → 56 vs 57 tok/s
+  @568; m=1.20 → 62 vs 61 @16k.
+- High-match outputs (m = 2.8, natural_1k): folded 3.77 tokens / 33.6 ms → 112 vs 91 tok/s
+  (+22%) — provided `m'` holds (the n-gram drafter loses one anchor token in the folded
+  layout; measure it).
+- Weight passes per window halve (2 → 1). The fold is the structural change that lets a model
+  drafter (DFlash-2) replace the target step, not a standalone 2× for the n-gram drafter.
+
+### Budget for 200 tok/s
 
 | tokens per window | window ceiling for 200 tok/s |
 |---|---|
@@ -101,9 +124,14 @@ the budget is exactly 200 tok/s:
 | 6 | 30.0 ms |
 | 6.8 | 34.0 ms |
 
-So the concrete envelope is **window ≤ 25 ms and ≥ 5 tokens per window**: a drafter at
-acceptance ≥ 4 (D2 DFlash-2) plus a verify that is cheaper than today's eager step (25 vs
-31-33 ms; basalt already does 15.4 ms on this pack). Today: 50-53 ms window, 2.9-3.2 tokens.
+- Current structure (tokens/cycle = a+1, window ≈50 ms): need 10 tokens/cycle — out of reach.
+- Block structure (tokens/window = 1+m'): 5 tokens / 25 ms needs m' ≈ 4 (DFlash-2-class
+  acceptance; today's n-gram m = 0.5-1.2, repetitive-answer 2.8). DFlash-2-class 5.75
+  tok/window (basalt, SPEC-DRAFT-STUDY §3) at 25 ms verify → 230 tok/s; at today's 33.4 ms
+  verify+host → 172 tok/s.
+- So the concrete envelope is **window ≤ 25 ms and ≥ 5 tokens per window**: a drafter at
+  acceptance ≈ 4 (D2 DFlash-2) plus a verify that is cheaper than today's eager step (25 vs
+  31-33 ms; basalt already does 15.4 ms on this pack). Today: 50-53 ms window, 2.9-3.2 tokens.
 
 ### What the numbers say about the DECODE-200 §3 hypotheses
 
@@ -125,7 +153,7 @@ acceptance ≥ 4 (D2 DFlash-2) plus a verify that is cheaper than today's eager 
 
 | # | lever | cost today | candidate | expected | gate |
 |---|---|---|---|---|---|
-| 1 | plain step after every verify | 16.8-17.9 ms/cycle | fold the correction token into the next verify as row 0 (correction is already `argmax(got[keep])`); or DFlash-2 block drafting that reads target hidden state directly | cycle 50→34 ms: 57→86 @568, 61→91 @16k, 91→142 natural_1k; with DFlash 5.75/window → ~170 | greedy lossless vs eager (g1), zz parity, served A/B |
+| 1 | plain step after every verify | 16.8-17.9 ms/cycle; emits the correction token and the next draft's logits | fold the correction into row 0 of the next verify (one pass; tokens/window = 1+m'); or DFlash-2 block proposal from the verify's hidden states (draft forward, no target step) | folded n-gram: neutral at m≈0.95, +22% at m=2.8; DFlash-class 5.75/window at 25 ms verify → 230 | measure m' in the folded layout; greedy lossless (g1), zz parity, served A/B |
 | 2 | verify GEMM | 24.0 ms vs 17.3-17.9 whole step | 16-row tile / tuned p64 at rows=16 / sm_120 gemm study (D1d) | 4-6 ms | token-identical, verify-time A/B |
 | 3 | verify head | 2.0 ms | one 16-row cap + one D2H instead of 16× (copy, cap, download) | 1.0-1.3 ms | parity on logits rows, D2H bytes |
 | 4 | verify elem | 3.3 ms | fuse/overlap the 7-per-layer elem launches | 1.5-2.0 ms | token-identical |
@@ -138,10 +166,12 @@ with margin on the drafter side even if the verify only reaches ~27 ms.
 
 ## 6. Next
 
-- **D1a candidate, ahead of the DFlash rebase**: fold the correction token into the next verify
-  (no per-cycle plain step). Biggest single lever, CPU/GPU gate first, then served A/B. It is
-  the standard speculative-decoding structure (tokens = [correction, draft…]; Leviathan
-  arXiv:2211.17192, Chen arXiv:2302.01318) and does not require the drafter to change.
+- **Fold prototype (n-gram, as the DFlash-2 window's shape)**: after a verify, start the next
+  block at the correction token instead of running a plain step. Small change, one weight pass
+  per window; measure m' (n-gram match rate anchored one token earlier) — neutral at low m, a
+  gain at high m for the n-gram, and the prerequisite for D2's block proposal. Greedy gates
+  (g1) first, then served A/B. Standard chain speculation: tokens = [correction, draft…]
+  (Leviathan arXiv:2211.17192; Chen arXiv:2302.01318).
 - **D1d study**: why the 16-row GEMM costs 24.0 ms vs the step's ~17 ms; 8-row→16-row slope
   (21→32.5 ms) says fixed pass cost dominates.
 - **D2**: rebase `vibe/r2-draft` (DFlash-2 scaffold, closed as D2 prep) on current main; the
