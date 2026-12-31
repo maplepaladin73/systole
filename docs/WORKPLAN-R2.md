@@ -130,3 +130,21 @@ MiB free, never kill comfy pid 1064000, restore systole-muse after; sub-agents m
   C1 gemm-tile (#97): PARKED NEGATIVE, PR closed — armed tile configs fail nvrtc/crash served; study conclusion: stock gemm at mma.sync issue ceiling, only wgmma reassociation (future C1b) can beat it.
   C2 prefill-graph (#98): PARKED NEGATIVE, PR closed — served flat (prefill 4948->5055 @65k within noise), spec@2158 44.5->41.4, +1.1GB VRAM, gates red.
   s60 running: kv-fp8 arm-6 long-timeout re-gate (PR #95) + chunk-width prod decision @262k (CHUNK unset vs 1024, PR #96 branch).
+
+- 2026-12-30 16:55 — window_s63: chunk-env@4082b5d gates green (6/6 unset, 6/6 @1024, 4096 g2 timeout-only). PR #96 conflicted with #95 on merge -> rebase agent (r2-chunk-rebase) resolving kv-fp8 + chunk-width coexistence.
+- s62 draft (PR #99 @50c225b): served DRAFT segfaulted on first spec request (bounds_check glimmer_dflash.blood:597), flag-off g1 broken by blas ripple. Fix agent pushed 9ea74bb (byte-identical flag-off signatures restored, bounds asserts, losslessness asserts) — window s64 re-testing.
+
+## Round-2 FINAL SUMMARY 2026-12-30 18:50
+
+MERGED (gate-tested in GPU windows, all opt-in default-off, prod env unchanged):
+- #92 BLOOD_ATTN_PREFILL_F32 (s56): full-fp32 prefill attention restores short-ctx spec acceptance to 6.76 (WIN-only drops to 4.02) at -13% prefill @65k and worse @2158 -> not enabled in prod.
+- #95 BLOOD_KV_FP8 (s57/s60/s65): fp8 e4m3 paged KV; @65k +67% spec @458 (91.8->153.1, acc 4.02->7.53) but @2158 -25% and eval 21/24; @262k saves 3.9GB VRAM, acceptance unchanged -> opt-in only.
+- #96 BLOOD_PREFILL_CHUNK (s58/s61/s63/s65): chunk 1024 gives +14% prefill @4k/+5% @16k and spec@2158 57.0 (acc 2.32) at 65k, +36% spec @458 at 262k, but -25% @2158 and -21% @1k at 262k -> prod stays 2048; 4096 crash fixed (rows_max FFI), parked slow (per-row fallback).
+
+PARKED with measured negatives: #93 SPEC_PMIN (acc collapses to 1.0 — threshold reads target logits, not draft probs), #97 gemm tile (stock at mma.sync ceiling; wgmma=C1b future), #98 prefill CUDA graphs (flat served, +1.1GB), vibe/step-opt (parity broken even flag-off), W=16 vs W=8 (W16 +9% @458, W8 +11% @2158 — prod W16 kept), #99 DFlash draft (see below).
+
+R2-D outcome: DFlash-2 draft from the pack is loadable and the integration is proven LOSSLESS (r2d gates 7/7 off+on, s70), but host-side propose is 0.5 tok/s acc 1.0 (fallback tap) — closed unmerged; step-3 card kernels + true hidden taps (study PR #94) is the path to the estimated 85-160 tok/s single-stream decode.
+
+Production: systole-muse on :8011 at main 9626d0f, idle-verified no-regression (prefill 3451/5324/4818, decode 50.6/48.3/48.2, spec 94.2 @458 / 55.8 @2158, agg4 166.9, eval 23/24, VRAM 23.2GB co-resident with comfy). Basalt reference unchanged: prefill ~12.2k tps, decode 257-392 tok/s.
+
+Did Blood deliver? YES vs session start (prefill @65k 2511->5031 tps, spec decode @458 ~49->142 tok/s, long-ctx +27%, 4->16 lanes, prefix pool 2.97x, -5GB @262k); still behind basalt absolutely, root-caused (f16 prefill-KV numerics + no card draft model + mma.sync-bound GEMM).
