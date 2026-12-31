@@ -541,6 +541,38 @@ pub fn spec_always_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_SPEC_ALWAYS"))
 }
 
+/// BLOOD_SPEC_GATE=<u64>: the most lanes in Decode (with tokens still wanted) for which a
+/// speculative verify may be scheduled. 0 (default) is off = the shipped schedule.
+///
+/// The shared step is one weight pass for every decoding lane, while a verify is its own weight
+/// pass for one lane. With acceptance `a` tokens a verify, verify cost `V` and step cost `S`, an
+/// aggregate of `n` always-decoding lanes gains from speculating only when `a > n * V / S`: for
+/// the stock 8-position verify (V = 21.5 ms, S = 17.4 ms) that is ~1.25 at one lane, ~2.5 at
+/// two, ~3.7 at three and ~4.9 at four. The n-gram drafter's acceptance (1.5-3.8) is above the
+/// single-lane line and below the four-lane one, so a lone decoding lane speculates and a busy
+/// batch falls back to the step (the verify pick is skipped; the step emits the same tokens).
+/// Pure parse so the CPU gate asserts it.
+pub fn spec_gate_parse(v: Option<str>) -> u64 {
+    let n = match v {
+        .Some(text) => env_u64_dec(text) ?? 0u64,
+        .None => 0u64,
+    }
+    if n > 16u64 { 16u64 } else { n }
+}
+
+/// BLOOD_SPEC_GATE: the decoding-lane ceiling for verify scheduling (see `spec_gate_parse`).
+pub fn spec_gate_env() -> u64 needs { std.sys.Env } {
+    spec_gate_parse(std.sys.Env.var("BLOOD_SPEC_GATE"))
+}
+
+/// The pure gate: verify scheduling is allowed when the knob is off (`gate == 0`) or the number
+/// of lanes currently decoding (`decoding`) is at most `gate`. The schedule computes `decoding`
+/// as the count of lanes in Decode with tokens still wanted -- the lanes that share the step the
+/// verify would delay.
+pub fn spec_gate_allows(gate: u64, decoding: u64) -> bool {
+    gate == 0u64 || decoding <= gate
+}
+
 /// BLOOD_FSMM_JSON=on/1/true/yes (WORKPLAN 2026-12-30 item 4.3): structured-output FSMM. A request
 /// carrying `tools` or a json `response_format` arms a per-lane JSON FSM (glimmer_fsm.blood) and the
 /// sampler masks tokens that cannot extend the JSON value being generated, so tool-call arguments

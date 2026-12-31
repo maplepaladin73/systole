@@ -128,6 +128,12 @@ Secondary targets (same program):
   m=1/GEMV path or wider MMA reduce 17 ms of weight traffic? Study first.
 - **D1e 8-lane W4A16 PRs #69/#74**: triage — keep if they improve per-lane step or the 8-lane
   aggregate; otherwise close with evidence.
+- **D1f multi-lane speculation gate** (done, PR #108): `BLOOD_SPEC_GATE=<u64>` — a verify is
+  scheduled only while at most that many lanes are decoding (0 = off, shipped). Measured in
+  `docs/DECODE-BREAKDOWN.md` §9: W=8 lone lane unchanged (72 tok/s), 4-lane periodic spec
+  85.6 -> 97.5 tok/s (eager 98), 2-lane natural +42% at gate 2 (98.8 vs 66.0 eager). Deployed
+  `BLOOD_SPEC_GATE=2`. Follow-up: adaptive gate on recent acceptance (a > n·V/S) instead of
+  lane count alone.
 - Gates: token-identical greedy vs eager; verify-step time; served A/B (spec on/off, 4-lane
   aggregate). D1 alone cannot reach 200 — it is the multiplier on D2.
 

@@ -125,6 +125,34 @@ test "s34 the chunk gate: a verify is duty-gated unless BLOOD_SPEC_ALWAYS, and a
     assert chunk_gate(false, false, true, true)
 }
 
+test "s49 the spec gate: speculation only while at most N lanes decode (0 = off = shipped)" {
+    // off by default and for junk: parse to 0, and 0 allows every decoding count
+    assert spec_gate_parse(Option.None) == 0u64
+    assert spec_gate_parse(Option.Some("")) == 0u64
+    assert spec_gate_parse(Option.Some("abc")) == 0u64
+    assert spec_gate_parse(Option.Some("0")) == 0u64
+    assert spec_gate_parse(Option.Some("1")) == 1u64
+    assert spec_gate_parse(Option.Some("2")) == 2u64
+    assert spec_gate_parse(Option.Some("4")) == 4u64
+    assert spec_gate_parse(Option.Some("99")) == 16u64
+    assert spec_gate_allows(0u64, 0u64)
+    assert spec_gate_allows(0u64, 1u64)
+    assert spec_gate_allows(0u64, 4u64)
+    assert spec_gate_allows(0u64, 16u64)
+    // gate 1: a lone decoding lane speculates, two or more fall back to the step
+    assert spec_gate_allows(1u64, 1u64)
+    assert !spec_gate_allows(1u64, 2u64)
+    assert !spec_gate_allows(1u64, 4u64)
+    // gate 2 allows pairs, blocks triples; gate 4 allows the four-lane schedule's full load
+    assert spec_gate_allows(2u64, 2u64)
+    assert !spec_gate_allows(2u64, 3u64)
+    assert spec_gate_allows(4u64, 4u64)
+    // the env reader mirrors the parse
+    provide { std.sys.Host } {
+        assert spec_gate_env() == spec_gate_parse(std.sys.Env.var("BLOOD_SPEC_GATE"))
+    }
+}
+
 test "s34 the spec line carries the lane's verify count and acceptance" {
     let line = spec_line(2u64, 4u64, 14u64)
     assert std.bytes.eq(text_bytes(line).view_of()[0u64..24u64], text_bytes("  lane 2 spec: verifies=").view_of())
