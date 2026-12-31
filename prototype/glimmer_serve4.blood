@@ -759,7 +759,7 @@ priv fn schedule4() -> Sched needs { std.sys.Env } {
 /// `tok` is the tokenizer loaded at startup, or `None` when the pack carried no tokenizer sections: it is
 /// a parameter rather than a global so that the whole decision stays a pure function of the request bytes
 /// and can be tested without a pack, a card or a socket.
-pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_on: bool, today: str, max_lanes: u64 = LANES4, ctx: u64 = KV_CONTEXT, fsm_on: bool = false) -> Decision {
+pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_on: bool, today: str, max_lanes: u64 = LANES4, ctx: u64 = KV_CONTEXT, fsm_on: bool = false, stats: str = "") -> Decision {
     let .Some(h) = parse_head(raw) else {
         return Decision.Reply { status: "400 Bad Request", body: "{\"error\":\"incomplete request head\"}" }
     }
@@ -790,6 +790,12 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_o
         std.text.push(mut s, "${freed}")
         std.text.push(mut s, ",\"last_step_ms\":")
         std.text.push(mut s, "${last_ms}")
+        if stats.len() > 0u64 {
+            // D4b: the prefix pool's counters ride /health as `"prefix":{...}`; empty stats (tests,
+            // and any caller that does not pass them) keep the historical body byte-identical.
+            std.text.push(mut s, ",\"prefix\":")
+            std.text.push(mut s, "${stats}")
+        }
         std.text.push(mut s, "}")
         return Decision.Reply { status: "200 OK", body: s }
     }
@@ -1642,7 +1648,7 @@ fn serve_lanes(port: i32, lanes: u64)
                     // A peer that connected and left, or one that stalled past HEAD_MS. Nothing to answer.
                     net.close(got) catch { _ => () }
                 } else {
-                    match decide4(raw.view_of(), busy, last_step_ns, maybe_tok, loop_on, today, lanes, cap, fsm_on) {
+                    match decide4(raw.view_of(), busy, last_step_ns, maybe_tok, loop_on, today, lanes, cap, fsm_on, prefix_set_stats_json(pool)) {
                         .Reply { status, body } => {
                             // Refusals are logged, because a client that gets a 400 and the server that
                             // sent it should agree on which one it was; an admitted request already has its
