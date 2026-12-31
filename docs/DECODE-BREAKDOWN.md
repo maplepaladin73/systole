@@ -1,0 +1,162 @@
+# DECODE-BREAKDOWN — where a speculative decode cycle goes (2026-12-31)
+
+D0 of `docs/DECODE-200.md`. One GPU window, single lane, sequential requests, prod flag set
+(`deploy/env.production`) plus `BLOOD_PREFILL_TIMING=on BLOOD_HOST_TIMING=1`; main @ `4968a08`
+(includes #103, #104). The production seat was stopped for the window and restored after
+(`/health` `lanes_free:4`). Probe: `prototype/tools/decode_probe.py` (drives one case at a time
+and delimits the server-log lines each request emits).
+
+Read the numbers as ±5%: the timing flags add a sync pair around every timed region (the `sync=`
+field in `prefill-timing` is that instrumentation, not model cost), and served tok/s with the
+flags matched the live baseline within a few percent (57.2 / 46.9 / 61.0 this window vs
+56.1 / 48.3 / 53.5 live on the same prompt class). Single-lane only — no 4-lane interleaving;
+re-measure with concurrent spec lanes before trusting the absolute verify cost.
+
+Prompt classes: **periodic** = the bench's "The quick brown fox…" filler; **natural** = a
+two-sentence prose paragraph, answer "Reply with exactly: OK". Acceptance is content-dependent:
+the "natural" cases here have repetitive answers and sit at 3.0-3.8 accepted/verify, the
+n-gram's good case, not general prose (1.1-2.4 on the live baseline).
+
+## 1. One-line answer
+
+A speculative decode cycle is **verify chunk 31-33 ms + plain step 16.8-17.9 ms + host
+draft/accept 2-3 ms ≈ 50-53 ms**, emitting 1 + acceptance tokens. The verify chunk is 74%
+weight GEMM (24.0 ms), and the plain step after it is a **second weight pass per cycle**.
+Host-side logits work is 2-3 ms — it is not the problem.
+
+## 2. Cases measured
+
+`verifies` / `accepted` / `steps` are the lane's retirement counters (`spec_line`,
+`prefill-timing`). `verify chunk` is the median of the per-chunk host lines at `w=16`; `step` is
+`step_ns/step_n`. `steps (skipped)` counts the plain decode steps and the `skipped` counter.
+
+| case | prompt tok | gen | verifies | accepted / verify | steps (skipped) | verify chunk | plain step | served tok/s |
+|---|---|---|---|---|---|---|---|---|
+| eager_1k | 1072 | 64 | — | — | 64 (0) | — | 17.28 ms | 50.7 |
+| spec_458 | 568 | 64 | 22 | 1.91 | 22 (1) | 31.36 ms | 16.77 ms | 57.2 |
+| spec_2158 | 2079 | 64 | 25 | 1.52 | 33 (3) | 32.37 ms | 17.64 ms | 46.9 |
+| spec_16k | 14725 | 32 | 10 | 2.20 | 10 (8) | 32.67 ms | 17.74 ms | 61.0 |
+| eager_16k | 14725 | 16 | — | — | 16 (7) | — | 17.86 ms | 52.8 |
+| spec_natural_1k | 902 | 64 | 13 | 3.77 | 15 (0) | 31.14 ms | 17.21 ms | 91.4 |
+| spec_natural_2158 | 1720 | 32 | 8 | 3.00 | 8 (1) | 32.07 ms | 17.46 ms | 78.3 |
+
+Eager throughput in this window (50.7 @1k, 52.8 @16k) matches the live baseline (50.5 / 48.5):
+the instrumentation is not moving the served number much. The verify chunk is nearly
+context-independent (31.4 → 32.7 ms from 568 to 14725 tokens; the growth is attention, §3).
+
+## 3. The verify chunk, phase by phase
+
+GPU phase times from the `prefill-timing` line. The 14725-token column is exact
+(`spec_16k` minus the `eager_16k` prompt-only run, same prompt, ÷ 10 verifies). The 568 column
+subtracts a prompt-only baseline inferred from `eager_1k` (prompt gemm/attn/elem scale with
+rows; 1072→568 rows), so it is marked ≈.
+
+| phase | 568 ctx (≈) | 14725 ctx | launches / verify | what it is |
+|---|---|---|---|---|
+| gemm | 24.2 ms | **24.00 ms** | 260 (5/layer) | the weight pass of the chunk-64 kernel set at rows=16 |
+| elem | 3.25 ms | 3.28 ms | 366 (7/layer) | norms, qk/rope, gate, add, silu, copies, mixing |
+| attn | 1.34 ms | 2.70 ms | 52 (1/layer) | one batched launch per layer; the 13 global layers grow with ctx |
+| head | 2.03 ms | 2.01 ms | 1 launch + 16× (copy, softcap, D2H) | `head_all` over all 16 rows |
+| kv | 0.36 ms | 0.42 ms | 52 (1/layer) | ring snapshot + batched put |
+| **sum** | **31.2 ms** | **32.4 ms** | — | matches the host chunk line (31.1-32.9 ms) to ~1% |
+
+Contrast the plain step: **17.3-17.9 ms takes the whole step** (its weight pass, attention,
+norms and head inside one timed region). So the verify chunk is 1.8× an eager step:
+
+- GEMM: 24.0 ms at 16 rows vs the step's whole 17.3-17.9 ms → **+6.7 ms**.
+- separate chunk-path kernels: elem 3.3 + attn 1.3-2.7 + head 2.0 + kv 0.4 → **+7.4 ms**
+  (the step does the same per-layer work inside its fused region).
+
+Host side of a verify (per-chunk `host chunk` line): enqueue `stages` **3.7 ms** (gemm 0.79,
+elem 0.50, head 2.02 — the head's 16 synchronous row downloads), whole chunk host wall 31.1-32.9
+ms; the rest is the GPU work above draining. Between cycles the host spends ~2-3 ms on
+`spec_draft`/`spec_accept`/row copies and step scheduling, not 28 ms.
+
+One more data point: an **8-row tail chunk** (the prompt tail in `spec_2158`, `other=63.1 ms/3`)
+costs ≈21 ms per chunk — rows 8→16 only adds ≈11 ms on top of a ~17 ms weight-pass floor. Verify
+cost is dominated by the per-weight-pass fixed cost, not by row count.
+
+## 4. Cycle arithmetic and the 200 budget
+
+`tok/s ≈ 1000 × (1 + acceptance) / (verify + step + host)`:
+
+| case | modeled cycle | modeled tok/s | served |
+|---|---|---|---|
+| spec_458 | 31.36 + 16.77 + 2.5 = 50.6 ms | 57.5 | 57.2 |
+| spec_16k | 32.67 + 17.74 + 2.2 = 52.6 ms | 60.8 | 61.0 |
+| spec_natural_1k | 31.14 + 17.21 + 2.5 = 50.9 ms | 93.8 | 91.4 |
+
+The old "47.6 ms verify-step" anchor is verify 31.3 + step 16.8. It is 2.7-2.8× a plain token
+budget at 200 tok/s (5.0 ms/token). With the current loop, 200 tok/s would need **≈10 tokens per
+cycle** (acceptance ≈9 on a W=16 block) — no drafter does that. Remove the per-cycle plain step
+and the window is verify + host ≈ 34 ms, needing 6.8 tokens/window (acceptance 5.8) — still above
+today's n-gram (1.5-3.8) and at the edge of DFlash-2-class drafting (basalt: 5.75 tok/window,
+15.4 ms window, SPEC-DRAFT-STUDY §3). With verify at 25 ms and 5 tokens/window (acceptance 4.0)
+the budget is exactly 200 tok/s:
+
+| tokens per window | window ceiling for 200 tok/s |
+|---|---|
+| 4 | 20.0 ms |
+| 5 | 25.0 ms |
+| 6 | 30.0 ms |
+| 6.8 | 34.0 ms |
+
+So the concrete envelope is **window ≤ 25 ms and ≥ 5 tokens per window**: a drafter at
+acceptance ≥ 4 (D2 DFlash-2) plus a verify that is cheaper than today's eager step (25 vs
+31-33 ms; basalt already does 15.4 ms on this pack). Today: 50-53 ms window, 2.9-3.2 tokens.
+
+### What the numbers say about the DECODE-200 §3 hypotheses
+
+- **Host per-row logits pick/accept** (16 × 202048 floats): 2-3 ms/cycle, not the missing
+  28 ms. The D2H is inside the head's 2.0 ms. GPU argmax (D1a) is worth ~2 ms here, not a
+  launch-2x lever — keep it for cleanliness/overlap, rank it below the kernel work.
+- **Padding W=16 into the 64-row chunk shape**: gemm 24.0 ms vs a whole eager step at
+  17.3-17.9 ms is real (+6.7 ms) but is one of several items, not the whole gap. A 16-row tile
+  / tuned p64 kernel is a candidate (D1d); the 8-row tail-chunk datum shows the fixed
+  weight-pass floor is ~17 ms, so ≤18 ms of GEMM looks reachable in principle.
+- **Ring snapshot/restore**: kv is 0.4 ms/verify — not a lever.
+- **16-row attention not batched**: it is batched (52 launches = 1/layer/verify); 1.3-2.7 ms.
+- **Head not batched**: 2.0 ms is 16 iterations of copy_flat64 + res_softcap + download_at
+  (`glimmer_prefill64.blood` head_all path). One 16-row cap kernel + one D2H would cut ~1-1.3 ms.
+- **Per-token host gap in eager**: served ≈19.7 ms vs step 17.3 ms → 2.4 ms/token outside the
+  step (token build, head download, sampling). Only matters if the plain step stays.
+
+## 5. Ms to kill (ranked)
+
+| # | lever | cost today | candidate | expected | gate |
+|---|---|---|---|---|---|
+| 1 | plain step after every verify | 16.8-17.9 ms/cycle | fold the correction token into the next verify as row 0 (correction is already `argmax(got[keep])`); or DFlash-2 block drafting that reads target hidden state directly | cycle 50→34 ms: 57→86 @568, 61→91 @16k, 91→142 natural_1k; with DFlash 5.75/window → ~170 | greedy lossless vs eager (g1), zz parity, served A/B |
+| 2 | verify GEMM | 24.0 ms vs 17.3-17.9 whole step | 16-row tile / tuned p64 at rows=16 / sm_120 gemm study (D1d) | 4-6 ms | token-identical, verify-time A/B |
+| 3 | verify head | 2.0 ms | one 16-row cap + one D2H instead of 16× (copy, cap, download) | 1.0-1.3 ms | parity on logits rows, D2H bytes |
+| 4 | verify elem | 3.3 ms | fuse/overlap the 7-per-layer elem launches | 1.5-2.0 ms | token-identical |
+| 5 | verify attn @16k | 2.7 ms (1.3 @1k) | global-layer 16-row attention path | ~1 ms (measure) | parity |
+| 6 | host per cycle + eager per-token gap | 2-3 ms / 2.4 ms | argmax-on-GPU / step-fuse (`vibe/step-opt`, D1a), cheaper row copies | 1-2 ms | parity |
+
+Items 2-6 at their expected values put the verify chunk at ~24-26 ms and host ~1-2 ms; with
+DFlash-2-class acceptance (5.75/window) that is 220-230 tok/s, i.e. the 200 envelope is reached
+with margin on the drafter side even if the verify only reaches ~27 ms.
+
+## 6. Next
+
+- **D1a candidate, ahead of the DFlash rebase**: fold the correction token into the next verify
+  (no per-cycle plain step). Biggest single lever, CPU/GPU gate first, then served A/B. It is
+  the standard speculative-decoding structure (tokens = [correction, draft…]; Leviathan
+  arXiv:2211.17192, Chen arXiv:2302.01318) and does not require the drafter to change.
+- **D1d study**: why the 16-row GEMM costs 24.0 ms vs the step's ~17 ms; 8-row→16-row slope
+  (21→32.5 ms) says fixed pass cost dominates.
+- **D2**: rebase `vibe/r2-draft` (DFlash-2 scaffold, closed as D2 prep) on current main; the
+  acceptance lever from 1.5-3.8 to ~5.75 tokens/window.
+- Next window: re-run `decode_probe.py` **with 4 concurrent spec lanes** (interleaving may
+  change verify cost), plus a W=4/8/16 sweep, and repeat the live baseline at window end.
+- Prompt cache: every case printed `prefix pool: captured N tokens`; hit behaviour and the
+  spec × pool interaction are D4, not measured here.
+
+## 7. Provenance
+
+Measurements produced in this window on main @ `4968a08`; instrumentation is
+`glimmer_timing.blood` (s29 host timing, s34 spec counters) and the per-chunk host line in
+`glimmer_prefill64.blood`. Anchors compared: `docs/DECODE-200.md` §3 and
+`docs/SPEC-DRAFT-STUDY.md` §3 (basalt 5.75 tok/window, 15.4 ms window). DFlash / DFlash-2 —
+arXiv:2602.06036 and the in-pack assistant (see `docs/CREDITS.md`); correction-token folding is
+the standard chain-speculation structure (Leviathan et al. 2023; Chen et al. 2023). This doc
+claims no new external technique; the numbers are ours (run log kept in the dev notes).
