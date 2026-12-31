@@ -56,6 +56,7 @@ produced it.
 | FlashAttention | Dao, Fu, Ermon, Rudra, Ré, *FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness*, 2022 — arXiv:2205.14135 | IO-aware tiling of attention | H32 attention design; `bi_kv_attn_batch_h32` |
 | PTX MMA / tcgen05 / wgmma | NVIDIA PTX ISA — docs.nvidia.com/cuda/parallel-thread-execution/ | what sm_120 exposes for wider MMA | D1d study (C1 closed at mma.sync issue ceiling; #97) |
 | Profiling method | NVIDIA Nsight Systems (developer.nvidia.com/nsight-systems), Nsight Compute (developer.nvidia.com/nsight-compute) | per-kernel verify-step breakdown | D0 |
+| CUDA X-Ray | aktor-lab/cuda-xray (MIT) — github.com/aktor-lab/cuda-xray; Lasse (`@lasse_ai`, Maxrio9) and Niklas Lenz (`@niklaslenz_ai`, Nipale-ai); workflow adapted from Metal X-Ray by Jason Titus | nsys trace ingestion, hierarchical Amdahl ranking (`inspect`/`next`), structural-lever and SM-fill analysis, `ablate` screening | D7, `docs/DECODE-BREAKDOWN.md` section 10 |
 | NVFP4 weights / W4A16 GEMV | NVIDIA TensorRT-LLM NVFP4 / FP4 quantization documentation; our `bi_gemv_nvfp4*`, `bi_gemm_nvfp4*` | pack format, tensor-core GEMM | s33 tensor-core GEMM, 8-lane W4A16 (#69/#74) |
 
 ## Inputs and robustness

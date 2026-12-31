@@ -304,3 +304,56 @@ lane's recent acceptance (a > n·V/S adaptive) rather than lane count alone; DFl
 
 Logs: window gate_window_20261231_111711.log / gate_window_20261231_112025.log and the
 per-config reports (private run logs, not in the repository).
+
+## 10. CUDA X-Ray decode trace (2026-12-31, D7)
+
+**Method.** One deliberate GPU window captured an Nsight Systems CUDA trace of the dev server
+(production flags: W=8, spec K=8 GATE=2, prefix pool 4) serving three probe requests: one
+`spec:true` single-lane request (prompt 458, 48 tokens), one eager single-lane request (prompt
+1024, 32 tokens) and a 4-lane concurrent eager burst (prompt 1024, 16 tokens each). Capture:
+`nsys profile --trace=cuda --sample=none --cpuctxsw=none --stats=false -o trace -- bash driver.sh`
+then `nsys export --type sqlite`. Analysis with CUDA X-Ray 0.6.2 (aktor-lab/cuda-xray, MIT;
+Lasse and Niklas Lenz; workflow adapted from Metal X-Ray by Jason Titus):
+`cuda-xray inspect trace.sqlite --decode-only --chip rtx_5090 --json`.
+
+**Window.** `decode_only:active_burst_window`, 3.0 s, 38,553 kernels, all eager (0 graph
+launches), one stream, 1,114 host sync calls (17.2 ms).
+
+| kernel | calls | avg us | share of kernel time | grid x block | regs | smem |
+|---|---|---|---|---|---|---|
+| gemm_nvfp4_tma | 4,437 | 62.2 | 38.0% | 312 x 1024 | 56 | 43.5 KB |
+| gemm_nvfp4_w4a16 | 4,437 | 48.4 | 29.6% | 312 x 128 | 59 | 42.0 KB |
+| gemm_nvfp4_a4 | 396 | 231.5 | 12.6% | 1404 x 256 | 118 | 55.3 KB |
+| kv_attn_partial_l4 | 884 | 22.8 | 2.8% | 4x32x2 x 512 | 40 | 32.8 KB |
+| res_norm8 | 3,536 | 4.9 | 2.4% | 8 x 1024 | 30 | 144 B |
+| res_norm4 | 3,536 | 4.6 | 2.3% | 4 x 1024 | 30 | 144 B |
+
+Top-3 kernel share 80.2% (max 5.04x kernel ceiling); GPU busy 9.0% of the scoped window, 91.0%
+idle (14.3% busy inside the active bursts). `res_norm8`/`res_norm4` launch 8/4 CTAs on 170 SMs
+(SM_UNDERFILL, 2.4% each); `kv_attn_partial_l4` runs 64 CTAs (37.6% fill).
+
+**Reading.** The tier is TIER 0 (LAUNCH / FUSION / PDL): no kernel dominates the wall because the
+gaps do -- 91% idle with 38.5k launches and 1.1k host syncs in a 3 s window. That agrees with the
+D0 instrumented split (sections 1-7: verify 21.5 ms and plain step ~17 ms are little but kernels;
+the host-side launch/sync path is the gap) and with the W sweep (section 8). CUDA X-Ray's action
+card is `STOP_SWEEPING_KNOBS`, `MEGA_FUSION_CANDIDATE` (repeated layer blocks, zero PDL overlap)
+and recommends `ablate plan --toggles
+gemm_nvfp4_tma,gemm_nvfp4_w4a16,gemm_nvfp4_a4,split_kv_sm_fill,megakernel_pdl_fusion --design pb`.
+Its phase classifier is a heuristic that does not know our kernel names: Host-Gap 95.4% (time
+outside kernels), MoE-Linear 3.7% (whatever matches `gemm_*`), Other 0.5%, Attention 0.4%;
+read it together with the kernel table. `drafter_audit` detected no drafter (our draft and verify
+run inside the same kernels, no marker kernel names); `analyze-trace` matched no source because
+the kernels are NVRTC source strings in `prototype/vendor/cuda/shim.c`, not `.cu` files.
+
+**Next (D7).**
+- D7a PDL overlap: Blackwell `griddepcontrol.launch_dependents` / `wait` between dependent
+  gemm -> norm -> gemm launches of a layer (the upstream TIER 0 recommendation); A/B on the same
+  trace + probe.
+- D7b elementwise/norm fusion into a GEMM epilogue ("megakernel fusion" candidate): res_norm8/4
+  plus the elem kernels are ~4.8% of kernel time but 3.5k launches each, and the host gaps are
+  the larger cost.
+- D7c extract the NVRTC kernel source strings from `shim.c` to `.cu` for `cuda-xray analyze` /
+  `check` (registers, spills, SASS) and `dossier`.
+- D7d `cuda-xray ablate` multi-toggle screening and `llmprobe` served A/B for later candidates.
+
+Logs: private window logs (not in the repository).
