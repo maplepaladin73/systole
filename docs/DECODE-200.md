@@ -98,6 +98,10 @@ Secondary targets (same program):
 ## 4. Workstreams
 
 ### D0 — measure and instrument (first; no sub-agent GPU)
+- **Done 2026-12-31**: `docs/DECODE-BREAKDOWN.md` + `prototype/tools/decode_probe.py`. One
+  speculative cycle = verify chunk 31-33 ms + plain step 16.8-17.9 ms + host 2-3 ms; the verify
+  chunk is 24.0 ms GEMM (vs 17.3-17.9 ms whole eager step), 3.3 elem, 2.0 head, 1.3-2.7 attn,
+  0.4 kv; host per-row logits work is not the missing cost. Ranked levers in §5 there.
 - Make the decode bench repeatable and explicit about prompt class (periodic vs natural
   prose), context, spec on/off, tokens-per-verify and tok/s; record both. The existing
   `bench_speeds3.py`, `bench_speeds3_spec.py`, `bench_agg.py` are the starting point.
