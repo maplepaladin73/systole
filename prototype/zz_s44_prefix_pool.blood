@@ -594,3 +594,27 @@ test "prefix pool set N=4: four cached prompts, each reuse bit-identical to from
         p.close()?
     }
 }
+
+test "D4b prefix pool counters: stats JSON bytes and the /health fragment" {
+    // The counters render as one exact JSON object (fresh pool, then a live one).
+    assert prefix_stats_json(0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == "{\"lookups\":0,\"hits\":0,\"reused_tokens\":0,\"captures\":0,\"refused\":0,\"evictions\":0}"
+    assert prefix_stats_json(2u64, 1u64, 512u64, 1u64, 0u64, 0u64) == "{\"lookups\":2,\"hits\":1,\"reused_tokens\":512,\"captures\":1,\"refused\":0,\"evictions\":0}"
+    // /health stays the historical shape when the caller passes no stats ...
+    let raw = text_bytes("GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "") {
+        .Reply { status, body } => {
+            assert status == "200 OK"
+            assert body == "{\"ok\":true,\"engine\":\"blood\",\"loop\":\"on\",\"tokenizer\":\"missing\",\"lanes_busy\":0,\"lanes_free\":4,\"last_step_ms\":0.0}"
+        },
+        .Admit { .. } => assert false,
+    }
+    // ... and carries the pool counters under "prefix" when the server passes them (D4b).
+    let stats = prefix_stats_json(3u64, 2u64, 1024u64, 1u64, 0u64, 0u64)
+    match decide4(raw.view_of(), 1u64, 0u64, Option.None, true, "", 4u64, 262144u64, false, stats) {
+        .Reply { status, body } => {
+            assert status == "200 OK"
+            assert body == "{\"ok\":true,\"engine\":\"blood\",\"loop\":\"on\",\"tokenizer\":\"missing\",\"lanes_busy\":1,\"lanes_free\":3,\"last_step_ms\":0.0,\"prefix\":{\"lookups\":3,\"hits\":2,\"reused_tokens\":1024,\"captures\":1,\"refused\":0,\"evictions\":0}}"
+        },
+        .Admit { .. } => assert false,
+    }
+}

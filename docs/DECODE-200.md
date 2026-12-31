@@ -184,8 +184,12 @@ Multi-lane: per-lane draft state; spec on all 4 lanes concurrently; gate aggrega
 - D4a tests: pool hit/miss, LRU eviction, same-prefix-different-continuation, pool × spec
   (snapshot/restore must not leak a verify's unaccepted KV into a cached entry), 4-lane
   concurrent pool users, pool ≈ eviction while a request is streaming.
-- D4b observability: hit/miss/lookups counters in `/health` or the lane log; bench
-  (`bench_prefix_pool.py` exists); document expected hit rate and saved prefill.
+- D4b observability (done, PR #109): counters on `PrefixPoolSet` (`lookups`, `hits` at/above
+  `PREFIX_MIN`, `reused_tokens`, `captures`, `refused`, `evictions`), rendered by
+  `prefix_stats_json` and embedded in `/health` under `"prefix":{...}` (empty when a caller
+  passes no stats, so the historical body is byte-identical). CPU gate in `zz_s44_prefix_pool`
+  ("D4b prefix pool counters"); live seat smoke in the PR. Bench (`bench_prefix_pool.py`
+  exists); document expected hit rate and saved prefill.
 - D4c only if measurements justify: radix tree over multiple shared prefixes (SGLang
   RadixAttention reference). Gates: hit ratio unchanged/better, no acceptance or losslessness
   regression, no stale KV reuse across models/params.

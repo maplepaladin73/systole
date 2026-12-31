@@ -246,6 +246,17 @@ pub struct PrefixPoolSet {
     pub budget: u64
     /// How many slots the budget funds: min(cap, budget / entry_bytes).
     pub funded: u64
+    /// D4b observability: counters over the pool's whole life. `lookups` counts every
+    /// `prefix_set_match`; `hits` counts matches at or above `PREFIX_MIN` (the cuts the server
+    /// actually takes); `reused_tokens` sums the matched lengths of those hits; `captures`
+    /// counts stored entries; `refused` counts `prefix_set_fill` refusals (-1); `evictions`
+    /// counts captures that overwrote an entry already holding tokens.
+    pub lookups: u64,
+    pub hits: u64,
+    pub reused_tokens: u64,
+    pub captures: u64,
+    pub refused: u64,
+    pub evictions: u64,
 }
 
 /// Device bytes one entry holds: the full-range cache plus the core-range cache, both one lane at
@@ -296,6 +307,12 @@ pub fn prefix_set_new(cap: u64, budget: u64, i16_window: bool = false, paged: bo
         entry_bytes: eb,
         budget: budget,
         funded: f,
+        lookups: 0u64,
+        hits: 0u64,
+        reused_tokens: 0u64,
+        captures: 0u64,
+        refused: 0u64,
+        evictions: 0u64,
     }
 }
 
@@ -314,6 +331,7 @@ pub fn prefix_set_free(set: PrefixPoolSet) -> () needs { cuda.Gpu } {
 /// The chosen slot is remembered in `hit` for `prefix_set_take`, and its LRU stamp is moved
 /// forward -- a reuse is a use. 0 when no entry matches.
 pub fn prefix_set_match(mut set: PrefixPoolSet, prompt: [u32]) -> u64 {
+    set.lookups = set.lookups + 1u64
     let best = set.cap
     let best_len = 0u64
     for j in 0..set.cap {
@@ -335,6 +353,10 @@ pub fn prefix_set_match(mut set: PrefixPoolSet, prompt: [u32]) -> u64 {
         set.clock = set.clock + 1u64
         set.entries[best].stamp = set.clock
         set.hit = best
+        if best_len >= PREFIX_MIN {
+            set.hits = set.hits + 1u64
+            set.reused_tokens = set.reused_tokens + best_len
+        }
     } else {
         set.hit = set.cap
     }
@@ -366,6 +388,7 @@ pub fn prefix_set_take(mut set: PrefixPoolSet, mut kv0: KvCache, mut kv1: KvCach
 pub fn prefix_set_fill(mut set: PrefixPoolSet, mut kv0: KvCache, mut kv1: KvCache, lane: u64, prompt: [u32], n: u64) -> i64
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     if n == 0u64 || n > PREFIX_CAP || n > prompt.len() {
+        set.refused = set.refused + 1u64
         return -1i64
     }
     let h = prefix_hash(prompt[0u64..n])
@@ -396,12 +419,17 @@ pub fn prefix_set_fill(mut set: PrefixPoolSet, mut kv0: KvCache, mut kv1: KvCach
         }
     }
     if target == set.cap {
+        set.refused = set.refused + 1u64
         return -1i64
     }
     if !set.entries[target].alloc {
         // Funding this slot would push the pool past its budget, so the capture is refused rather
         // than the budget exceeded.
+        set.refused = set.refused + 1u64
         return -1i64
+    }
+    if set.entries[target].pool.len > 0u64 {
+        set.evictions = set.evictions + 1u64
     }
     prefix_copy(mut set.entries[target].pool.cache0, mut kv0, 0u64, lane, n)?
     prefix_copy(mut set.entries[target].pool.cache1, mut kv1, 0u64, lane, n)?
@@ -414,7 +442,19 @@ pub fn prefix_set_fill(mut set: PrefixPoolSet, mut kv0: KvCache, mut kv1: KvCach
     set.entries[target].pool.len = n
     set.clock = set.clock + 1u64
     set.entries[target].stamp = set.clock
+    set.captures = set.captures + 1u64
     n.to_i64()
+}
+
+/// D4b observability: the six pool counters as one JSON object (the fragment `/health` embeds
+/// under `"prefix"`). Pure, so the CPU gate asserts the exact bytes.
+pub fn prefix_stats_json(lookups: u64, hits: u64, reused_tokens: u64, captures: u64, refused: u64, evictions: u64) -> str {
+    "{\"lookups\":${lookups},\"hits\":${hits},\"reused_tokens\":${reused_tokens},\"captures\":${captures},\"refused\":${refused},\"evictions\":${evictions}}"
+}
+
+/// The counters of a live pool set, ready for `decide4`'s `stats` argument.
+pub fn prefix_set_stats_json(set: PrefixPoolSet) -> str {
+    prefix_stats_json(set.lookups, set.hits, set.reused_tokens, set.captures, set.refused, set.evictions)
 }
 
 /// A decimal env var, `None` when absent, empty or not a number.
