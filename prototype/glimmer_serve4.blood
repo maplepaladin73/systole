@@ -759,7 +759,7 @@ priv fn schedule4() -> Sched needs { std.sys.Env } {
 /// `tok` is the tokenizer loaded at startup, or `None` when the pack carried no tokenizer sections: it is
 /// a parameter rather than a global so that the whole decision stays a pure function of the request bytes
 /// and can be tested without a pack, a card or a socket.
-pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_on: bool, today: str, max_lanes: u64 = LANES4, ctx: u64 = KV_CONTEXT, fsm_on: bool = false, stats: str = "") -> Decision {
+pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_on: bool, today: str, max_lanes: u64 = LANES4, ctx: u64 = KV_CONTEXT, fsm_on: bool = false, stats: str = "", spec_default: bool = false) -> Decision {
     let .Some(h) = parse_head(raw) else {
         return Decision.Reply { status: "400 Bad Request", body: "{\"error\":\"incomplete request head\"}" }
     }
@@ -844,7 +844,7 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_o
                 if prompt.len() == 0u64 {
                     return Decision.Reply { status: "400 Bad Request", body: "{\"error\":\"tokens is empty\"}" }
                 }
-                admit4(body, move prompt, false, ctx, fsm_on)
+                admit4(body, move prompt, false, ctx, fsm_on, spec_default)
             },
             .NotString => {
                 // The key is there and its value is a number, an array, null: the client meant a prompt and
@@ -891,7 +891,7 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_o
                         body: "{\"error\":\"text encodes to zero tokens: send at least one character, a single space is one id\"}",
                     }
                 }
-                admit4(body, move prompt, false, ctx, fsm_on)
+                admit4(body, move prompt, false, ctx, fsm_on, spec_default)
             },
         }
     }
@@ -929,7 +929,7 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_o
                         body: "{\"error\":\"the messages render to zero tokens\"}",
                     }
                 }
-                admit4(body, move tokens, true, ctx, fsm_on)
+                admit4(body, move tokens, true, ctx, fsm_on, spec_default)
             },
         }
     }
@@ -954,7 +954,7 @@ priv fn clamp_penalty4(x: f64) -> f32 {
     }
 }
 
-priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool, ctx: u64, fsm_on: bool) -> Decision {
+priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool, ctx: u64, fsm_on: bool, spec_default: bool = false) -> Decision {
     let want = json_u64(body, text_bytes("max_tokens").view_of())
         ?? (json_u64(body, text_bytes("max_completion_tokens").view_of()) ?? 16u64)
     if prompt.len() + want > ctx {
@@ -985,7 +985,10 @@ priv fn admit4(body: [u8], move prompt: Vec<u32>, chat: bool, ctx: u64, fsm_on: 
     // admitted with FSM_MODE_NONE and the sampling path is byte-identical to before the feature.
     // A constrained lane never speculates: the verify path emits drafted tokens without the mask.
     let fsm = if fsm_on { chat_fsm_mode4(body) } else { FSM_MODE_NONE }
-    let spec = json_true4(body, text_bytes("spec").view_of()) && fsm == FSM_MODE_NONE
+    // spec: an explicit `"spec": true/false` wins; absent, BLOOD_SPEC_DEFAULT opts a greedy request
+    // (temperature <= 0) in and leaves a sampling request stock.
+    let spec_greedy_default = spec_default && temperature <= 0.0f64
+    let spec = (json_bool4(body, text_bytes("spec").view_of()) ?? spec_greedy_default) && fsm == FSM_MODE_NONE
     // s34: a request may also name its own draft cap; absent or 0 leaves the schedule's BLOOD_SPEC_K.
     let spec_k = json_u64(body, text_bytes("spec_k").view_of()) ?? 0u64
     let no_ids: Vec<u32> = Vec.with_capacity(0u64)
@@ -1055,6 +1058,18 @@ priv fn json_true4(body: [u8], key: [u8]) -> bool {
     if at >= body.len() { return false }
     // `true` and `1`; the walk is top-level, so a tool schema's property cannot arm a mode.
     body[at] == 116u8 || body[at] == 49u8
+}
+
+/// The request's boolean for `key`: `Some(true)` for `true`/`1`, `Some(false)` for `false`/`0`,
+/// `None` when the key is absent or holds another value (so a default can be distinguished from an
+/// explicit off).
+priv fn json_bool4(body: [u8], key: [u8]) -> Option<bool> {
+    let .Some(at) = value_at4(body, key) else { return Option.None }
+    if at >= body.len() { return Option.None }
+    let c = body[at]
+    if c == 116u8 || c == 49u8 { return Option.Some(true) }
+    if c == 102u8 || c == 48u8 { return Option.Some(false) }
+    Option.None
 }
 
 /// Whether the request's `stream_options` object asks for a usage chunk at the end of a stream.
@@ -1611,7 +1626,8 @@ fn serve_lanes(port: i32, lanes: u64)
         let sf4 = if spec_feed_on() { "on" } else { "off" }
         let sg4 = spec_gate_env()
         let so4 = if spec_fold_on() { "on" } else { "off" }
-        std.sys.Stdio.write_out("  spec: BLOOD_SPEC_K=${spec_k4} BLOOD_SPEC_W=${spec_w4} BLOOD_SPEC_ALWAYS=${sa4} BLOOD_SPEC_FEED=${sf4} BLOOD_SPEC_GATE=${sg4} BLOOD_SPEC_FOLD=${so4} (a request spec:true opts its lane in)\n") catch { _ => () }
+        let sd4 = if spec_default_on() { "on" } else { "off" }
+        std.sys.Stdio.write_out("  spec: BLOOD_SPEC_K=${spec_k4} BLOOD_SPEC_W=${spec_w4} BLOOD_SPEC_ALWAYS=${sa4} BLOOD_SPEC_FEED=${sf4} BLOOD_SPEC_GATE=${sg4} BLOOD_SPEC_FOLD=${so4} BLOOD_SPEC_DEFAULT=${sd4} (a request spec:true opts its lane in)\n") catch { _ => () }
         let pick = sched.pick
         let base_duty = sched.duty
         let target_ms = sched.target_ms
@@ -1649,7 +1665,7 @@ fn serve_lanes(port: i32, lanes: u64)
                     // A peer that connected and left, or one that stalled past HEAD_MS. Nothing to answer.
                     net.close(got) catch { _ => () }
                 } else {
-                    match decide4(raw.view_of(), busy, last_step_ns, maybe_tok, loop_on, today, lanes, cap, fsm_on, prefix_set_stats_json(pool)) {
+                    match decide4(raw.view_of(), busy, last_step_ns, maybe_tok, loop_on, today, lanes, cap, fsm_on, prefix_set_stats_json(pool), spec_default_on()) {
                         .Reply { status, body } => {
                             // Refusals are logged, because a client that gets a 400 and the server that
                             // sent it should agree on which one it was; an admitted request already has its
@@ -2342,6 +2358,44 @@ test "the spec flag reaches the lane the request is admitted to" {
             assert status == "a spec request must be admitted"
         }
         .Admit { spec, .. } => assert spec,
+    }
+}
+
+test "the spec default opts a greedy request in, an explicit spec:false keeps it out, sampling stays stock" {
+    // BLOOD_SPEC_DEFAULT on (spec_default = true): no "spec" field, greedy (temperature absent -> 0)
+    let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2}")
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "", LANES4, KV_CONTEXT, false, "", true) {
+        .Admit { spec, .. } => assert spec,
+        .Reply { status, .. } => assert status == "a greedy request must be admitted",
+    }
+    // explicit false wins over the default
+    let off = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"spec\":false}")
+    match decide4(off.view_of(), 0u64, 0u64, Option.None, true, "", LANES4, KV_CONTEXT, false, "", true) {
+        .Admit { spec, .. } => assert !spec,
+        .Reply { status, .. } => assert status == "a spec:false request must be admitted",
+    }
+    // a sampling request stays stock under the default
+    let hot = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"temperature\":0.7}")
+    match decide4(hot.view_of(), 0u64, 0u64, Option.None, true, "", LANES4, KV_CONTEXT, false, "", true) {
+        .Admit { spec, .. } => assert !spec,
+        .Reply { status, .. } => assert status == "a sampling request must be admitted",
+    }
+    // explicit true still opts a sampling request in
+    let warm = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"temperature\":0.7,\"spec\":true}")
+    match decide4(warm.view_of(), 0u64, 0u64, Option.None, true, "", LANES4, KV_CONTEXT, false, "", true) {
+        .Admit { spec, .. } => assert spec,
+        .Reply { status, .. } => assert status == "an explicit spec request must be admitted",
+    }
+    // default off: absent spec stays out, explicit true still opts in
+    let plain = completions_request("{\"tokens\":[1,2],\"max_tokens\":2}")
+    match decide4(plain.view_of(), 0u64, 0u64, Option.None, true, "") {
+        .Admit { spec, .. } => assert !spec,
+        .Reply { status, .. } => assert status == "a plain request must be admitted",
+    }
+    let asked = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"spec\":true}")
+    match decide4(asked.view_of(), 0u64, 0u64, Option.None, true, "") {
+        .Admit { spec, .. } => assert spec,
+        .Reply { status, .. } => assert status == "a spec request must be admitted",
     }
 }
 

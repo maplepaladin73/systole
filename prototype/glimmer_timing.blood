@@ -574,6 +574,14 @@ pub fn spec_fold_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_SPEC_FOLD"))
 }
 
+/// BLOOD_SPEC_DEFAULT=on: a greedy request (`temperature <= 0`) that names no `spec` field gets the
+/// speculative path (`spec = true`) without asking for it; an explicit `"spec": false` still turns
+/// it off and an explicit `"spec": true` still opts a sampling request in. Default off: only
+/// `"spec": true` opts a lane in, the shipped behaviour.
+pub fn spec_default_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_SPEC_DEFAULT"))
+}
+
 /// BLOOD_VERIFY_W8A16=on: the eight-position batch (`layer_res8`, which the verify chunk and the
 /// prompt's eight-position chunks run, and `forward_prefill`'s head) reads weights through the
 /// eight-lane tensor-core kernel `gemm_nvfp4_w8a16` instead of the TMA hi/lo kernel. Both take the
