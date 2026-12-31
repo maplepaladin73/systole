@@ -125,7 +125,11 @@ Secondary targets (same program):
 - **D1d weight pass**: follow-up of C1 (#97 closed: armed gemm tile configs fail / hit the
   mma.sync issue ceiling). Question for a study, not a PR: what does sm_120 expose for wider
   MMA (mma.sync shapes vs tcgen05/wgmma availability in the PTX ISA), and can a fused
-  m=1/GEMV path or wider MMA reduce 17 ms of weight traffic? Study first.
+  m=1/GEMV path or wider MMA reduce 17 ms of weight traffic? **Study done**:
+  `docs/W8-WEIGHT-PASS-STUDY.md` (PR #114) — the W=8 weight pass moves 14.91 GB in ~16.2 ms
+  (~920 GB/s, 51% of peak); TMA has no split-K (~29% wave loss), its MMA issue is 4×
+  inflated by the 8-live-row hi/lo split, 1 block/SM; `sm_120a` has block-scaled
+  `mxf4nvf4 m16n8k64` (the a4 path) but no unscaled e2m1 m16n8k64, no wgmma, no tcgen05.
 - **D1e 8-lane W4A16 PRs #69/#74**: triage — keep if they improve per-lane step or the 8-lane
   aggregate; otherwise close with evidence.
 - **D1f multi-lane speculation gate** (done, PR #108): `BLOOD_SPEC_GATE=<u64>` — a verify is
@@ -147,6 +151,14 @@ Secondary targets (same program):
   (PR #113); sampling lanes keep the stock layout.
 - Gates: token-identical greedy vs eager; verify-step time; served A/B (spec on/off, 4-lane
   aggregate). D1 alone cannot reach 200 — it is the multiplier on D2.
+- **D1h eight-position verify weight pass** (study PR #114; flag in review, PR #115):
+  `BLOOD_VERIFY_W8A16=on` routes `dev_matvec_into8` (the five projections of `layer_res8`,
+  i.e. the verify chunk and the eight-position prompt tails, plus `forward_prefill`'s head)
+  to the already-built eight-lane `gemm_nvfp4_w8a16` kernel (same eight x/y pointers, all
+  eight token columns live, own split-K; 1.09–1.26 TB/s per shape measured) instead of the
+  TMA hi/lo pass (~920 GB/s). Predicted verify chunk 21.5 → ~17.5 ms; A/B pending (GPU
+  window deferred while the seat was busy with live traffic). If it wins: fold-on natural-1k
+  decode ≈ 235 tok/s. Next: TMA split-K on the hi/lo path (~2–3 ms, study §6 #2).
 
 ### D2 — draft-model speculative decoding (DFlash-2 in the pack; the acceptance lever)
 Follow `docs/SPEC-DRAFT-STUDY.md` §5 (merged #94). DFlash-2 is already in the pack: 125
@@ -174,6 +186,21 @@ construction); basalt serves it as `--spec 16`.
 
 Milestones: M2a DFlash chain at today's verify cost → 85-125 tok/s @1-4k; M2b tree + p-min +
 batched propose; M3 D1 + D2 → **≥ 200 tok/s @1-4k**.
+
+Status (2026-12-31, draft PR #111): **D2-1** scaffold landed on `d2/dflash-rebase` —
+`prototype/glimmer_dflash.blood` (125-group pack table, `BLOOD_SPEC_DRAFT` flag, per-lane
+`DflashRing`, a host-reference `dflash_propose` with host attention/conv/selector),
+`BLOOD_SPEC_DRAFT` wired into the three verify arms, gates g1 (flag-off token identity) and
+g2 (flag-on lossless) pass; the host propose is ~3.8 s/verify and accepts only `draft[0]` on a
+synthetic prompt. **D2 GPU-port brief**: `docs/D2-GPU-DRAFT.md` (on #111) — oracle semantics
+from the reference drafter (taps after layers 1/13/25/37/49 final visit → 5 NVFP4 fc GEMMs →
+plain-weight `hidden_norm` → commit into five fp16 rings after every target forward; ring
+[5][2112][8][128], 43.25 MB/lane; rejected rows not rolled back), the five scaffold gaps, an
+eight-kernel inventory reusing `p64`/`res_norm64`/`elem_*`/`embd_dequant`, a ~4.5–5.5 ms per
+propose budget (~2.42 GB read) and a staged plan: (1) tap-capture plumbing in the three
+forward schedules, (2) ring commit, (3) drafter block kernels, (4) selector + head scoring,
+(5) verify wiring + served A/B. 200 tok/s at fold-on W=8 (window ~20 ms with D1h) needs
+a ≥ 6/8 tokens per window.
 Multi-lane: per-lane draft state; spec on all 4 lanes concurrently; gate aggregate ≥ 2x 169.2;
 8/16-lane opt-in unchanged; `BLOOD_PREFIX_POOL` unaffected (D4a covers the interaction).
 
