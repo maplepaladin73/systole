@@ -688,6 +688,9 @@ pub service Gpu {
     /// A device-to-device copy on the kernel stream: the snapshots the entry and the
     /// mixers read, taken without a host round trip.
     fn copy(dst: Buffer, src: Buffer, bytes: u64) fails { Error }
+    /// A sub-range device-to-device copy on the kernel stream: `dst[dst_byte..] = src[src_byte..]`
+    /// for `bytes` bytes. The tap scratch is one buffer with five tap-major slices.
+    fn copy_at(dst: Buffer, dst_byte: u64, src: Buffer, src_byte: u64, bytes: u64) fails { Error }
     /// Whether the architecture the kernel was compiled for matches the device it is running on.
     fn arch_targets_device() -> bool fails { Error }
     /// Blocks until the device queue is drained.
@@ -4304,6 +4307,19 @@ fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffe
 
     fn copy(dst: Buffer, src: Buffer, bytes: u64) fails { Error } {
         let rc = Sys.bi_copy(dst.handle.to_i64(), src.handle.to_i64(), bytes.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+    /// A sub-range device-to-device copy on the kernel stream: `dst[dst_byte..] = src[src_byte..]`
+    /// for `bytes` bytes. Bounds are checked against both handles here and in the shim.
+    fn copy_at(dst: Buffer, dst_byte: u64, src: Buffer, src_byte: u64, bytes: u64) fails { Error } {
+        if dst_byte + bytes > dst.bytes || src_byte + bytes > src.bytes {
+            fail Error.SizeMismatch { expected: bytes, actual: dst.bytes }
+        }
+        let rc = Sys.bi_copy_at(dst.handle.to_i64(), dst_byte.to_i64(), src.handle.to_i64(),
+            src_byte.to_i64(), bytes.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }

@@ -134,6 +134,10 @@ pub extern service Sys {
     /// A device-to-device copy, ordered on the kernel stream.
     priv fn bi_copy(dst: i64, src: i64, bytes: i64) -> i32 = "bi_copy"
 
+    /// A sub-range device-to-device copy, ordered on the kernel stream: same as `bi_copy` with
+    /// byte offsets into each buffer (the DFlash tap slots are five slices of one buffer).
+    priv fn bi_copy_at(dst: i64, dst_byte: i64, src: i64, src_byte: i64, bytes: i64) -> i32 = "bi_copy_at"
+
     /// The four lanes' KV writes as one launch (8.52).
     priv fn bi_kv_put_l4(cells0: i64, cells1: i64, cells2: i64, cells3: i64,
                          scales0: i64, scales1: i64, scales2: i64, scales3: i64,

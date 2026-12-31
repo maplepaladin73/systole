@@ -14186,6 +14186,35 @@ int32_t bi_copy(int64_t dst, int64_t src, int64_t bytes) {
     return (int32_t) rc;
 }
 
+// Sub-range device-to-device copy on the kernel stream: same semantics as `bi_copy`, with
+// byte offsets into each buffer (the DFlash tap slots are one buffer, five tap-major slices).
+int32_t bi_copy_at(int64_t dst, int64_t dst_byte, int64_t src, int64_t src_byte,
+                   int64_t bytes) {
+    bi_slot * s_dst = resolve(dst);
+    bi_slot * s_src = resolve(src);
+    if (s_dst == 0 || s_src == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (bytes < 0 || dst_byte < 0 || src_byte < 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if ((bi_size_t) s_dst->bytes < (bi_size_t) (dst_byte + bytes) ||
+        (bi_size_t) s_src->bytes < (bi_size_t) (src_byte + bytes)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (bytes == 0) {
+        return 0;
+    }
+    bi_stream s = stream();
+    if (s == 0) {
+        return BI_ERR_NO_STREAM;
+    }
+    int rc = cudaMemcpyAsync((void *) (intptr_t) (s_dst->address + dst_byte),
+                            (const void *) (intptr_t) (s_src->address + src_byte),
+                            (bi_size_t) bytes, BI_MEMCPY_D2D, s);
+    return (int32_t) rc;
+}
+
 
 // Four lanes through one pass: `x` is `cols * 4` floats interleaved by lane, `y` is `rows * 4`.
 int32_t bi_gemv_nvfp4_l4(int64_t dst, int64_t codes, int64_t scales, int64_t x, int64_t rows,
