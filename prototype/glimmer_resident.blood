@@ -2635,12 +2635,20 @@ fn dev_matvec_into8(
     y5: cuda.Buffer,
     y6: cuda.Buffer,
     y7: cuda.Buffer,
-) -> () needs { cuda.Gpu } fails { cuda.Error } {
+) -> () needs { cuda.Gpu, std.sys.Env } fails { cuda.Error } {
     let .Some(i) = dev_index(dev, offset) else {
         fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
     }
-    cuda.Gpu.gemm_nvfp4_tma(y0, y1, y2, y3, y4, y5, y6, y7, dev.codes[i], dev.scales[i],
-        x0, x1, x2, x3, x4, x5, x6, x7, rows, k, ts, 16u64, 8u64)?
+    // BLOOD_VERIFY_W8A16: the same eight activations and eight outputs, through the eight-lane
+    // w8a16 kernel (weights as A, all eight token columns live, its own split-K) instead of the
+    // TMA hi/lo pass. Flag off is the shipped TMA call, byte-identical.
+    if verify_w8a16_on() {
+        cuda.Gpu.gemm_nvfp4_w8a16(y0, y1, y2, y3, y4, y5, y6, y7, dev.codes[i], dev.scales[i],
+            x0, x1, x2, x3, x4, x5, x6, x7, rows, k, ts, 0u64)?
+    } else {
+        cuda.Gpu.gemm_nvfp4_tma(y0, y1, y2, y3, y4, y5, y6, y7, dev.codes[i], dev.scales[i],
+            x0, x1, x2, x3, x4, x5, x6, x7, rows, k, ts, 16u64, 8u64)?
+    }
 }
 
 /// One layer at eight consecutive positions, `pos0` to `pos0 + 7`, start to finish on the card.
@@ -2669,7 +2677,7 @@ pub fn layer_res8(
     step: u64,
     lora: bool,
     depth: u64 = 0u64,
-) -> () needs { cuda.Gpu, libm.Math } fails { cuda.Error, KvError } {
+) -> () needs { cuda.Gpu, libm.Math, std.sys.Env } fails { cuda.Error, KvError } {
     let nb = l * 4u64 * EMBED
     let q_scale = Q_SCALE / (HEAD_DIM.to_f32()).sqrt()
     let rope = is_window(l)

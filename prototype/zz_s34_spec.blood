@@ -177,6 +177,14 @@ test "s34 the fold skip: only after a verify, with ALWAYS and every decoding lan
     }
 }
 
+test "s35 the verify w8a16 flag reads the environment (BLOOD_VERIFY_W8A16)" {
+    // the env reader mirrors the parse; default off keeps the TMA path
+    provide { std.sys.Host } {
+        assert verify_w8a16_on() == env_on(std.sys.Env.var("BLOOD_VERIFY_W8A16"))
+    }
+    assert !env_on(Option.None)
+}
+
 test "s34 the spec line carries the lane's verify count and acceptance" {
     let line = spec_line(2u64, 4u64, 14u64)
     assert std.bytes.eq(text_bytes(line).view_of()[0u64..24u64], text_bytes("  lane 2 spec: verifies=").view_of())

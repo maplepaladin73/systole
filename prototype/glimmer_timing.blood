@@ -574,6 +574,17 @@ pub fn spec_fold_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_SPEC_FOLD"))
 }
 
+/// BLOOD_VERIFY_W8A16=on: the eight-position batch (`layer_res8`, which the verify chunk and the
+/// prompt's eight-position chunks run, and `forward_prefill`'s head) reads weights through the
+/// eight-lane tensor-core kernel `gemm_nvfp4_w8a16` instead of the TMA hi/lo kernel. Both take the
+/// same eight activation and output pointers; the w8a16 kernel keeps all eight token columns live
+/// and does its own split-K, so one weight read per projection serves all eight positions at
+/// 1.09-1.26 TB/s per shape (docs/W8-WEIGHT-PASS-STUDY.md §6 #1) instead of ~0.92 TB/s for the
+/// TMA pass. Default off: the TMA path is the shipped, byte-identical one.
+pub fn verify_w8a16_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_VERIFY_W8A16"))
+}
+
 /// BLOOD_SPEC_GATE=<u64>: the most lanes in Decode (with tokens still wanted) for which a
 /// speculative verify may be scheduled. 0 (default) is off = the shipped schedule.
 ///
