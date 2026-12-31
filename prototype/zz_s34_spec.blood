@@ -177,6 +177,12 @@ test "s34 the fold skip: only after a verify, with ALWAYS and every decoding lan
     }
 }
 
+test "s34 the spec default flag reads the environment (BLOOD_SPEC_DEFAULT)" {
+    provide { std.sys.Host } {
+        assert spec_default_on() == env_on(std.sys.Env.var("BLOOD_SPEC_DEFAULT"))
+    }
+}
+
 test "s35 the verify w8a16 flag reads the environment (BLOOD_VERIFY_W8A16)" {
     // the env reader mirrors the parse; default off keeps the TMA path
     provide { std.sys.Host } {
