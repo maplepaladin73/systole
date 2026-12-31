@@ -357,3 +357,36 @@ the kernels are NVRTC source strings in `prototype/vendor/cuda/shim.c`, not `.cu
 - D7d `cuda-xray ablate` multi-toggle screening and `llmprobe` served A/B for later candidates.
 
 Logs: private window logs (not in the repository).
+
+## 11. Two-phase speculation fold (D1g) — `BLOOD_SPEC_FOLD=on`
+
+The stock speculation cycle is verify (8-row chunk, ~21.5 ms) + plain step (~17 ms) + host
+(~2.5 ms) and emits `a + 1` tokens (a = accepted draft tokens including `draft[0]`). The fold
+skips the step whenever a verify just ran and the next iteration will verify again
+(`BLOOD_SPEC_ALWAYS` on, every decoding lane verify-ready, multi-lane gate allows): the
+correction token the step would have emitted is `draft[0]` of the next verify (the stored
+logits row still holds it), so the cycle becomes verify + host (~24 ms) emitting `a` tokens.
+Fold pays when `a > (V + H) / S`, about 1.4, so the gate folds a lane only once its measured
+`spec_toks / spec_runs` is at least 2 (`spec_fold_pays`); a lane with no verify yet runs the
+stock step first and measures.
+
+Served A/B, prod spec flags (K=8 W=8 ALWAYS=1 FEED=1 GATE=2), same binary, 64-token replies,
+timed dev server at the serving seat with a cold prefix pool:
+
+| arm | FOLD=0 | FOLD=on (adaptive) |
+| --- | --- | --- |
+| single spec, filler 458 (a = 1.48) | 52.3 tok/s wall (60.8 decode) | 52.3 (61.0) — gate declines |
+| single spec, natural 1k (a = 5.3 / 4.7) | 95.2 wall (153.4 decode) | 103.1 wall (181.2 decode) |
+| single eager | 41.7 wall (50.4 decode) | 41.9 (50.8) |
+| 2-lane natural spec, aggregate | 113.8 tok/s | 125.3 tok/s |
+| 2-lane natural eager, aggregate | 70.8 | 70.2 |
+| 4-lane filler spec, aggregate (gate 2 = no verify at 4 lanes) | 98.1 | 96.1 (noise) |
+
+Parity: single-lane and 2-lane greedy outputs are token-identical to eager and across fold
+off/on; 4-lane outputs differ run-to-run even eager-only (known batch near-tie drift, not the
+fold). Decode-only figures are the server's own lane line (tokens / lane time net of prefill);
+wall includes the cold prompt prefill. The CPU gate in `zz_s34_spec.blood` pins the pure
+truth table and the acceptance-gate boundary (`spec_fold_pays(25,37)=false`,
+`spec_fold_pays(10,20)=true`).
+
+Logs: private window logs (not in the repository).

@@ -415,6 +415,29 @@ pub fn step_skipped(skip_on: bool, idle_after: bool, chunked: bool, tail_pending
     skip_on && idle_after && chunked && !tail_pending
 }
 
+/// Whether the interleaved step is skipped under BLOOD_SPEC_FOLD (the two-phase speculation
+/// fold): the fold flag is on, this iteration actually ran a speculative verify
+/// (`chunked && pick_verify`), BLOOD_SPEC_ALWAYS is on (so the next iteration picks the verify
+/// again without a duty wait), no short prompt tail is pending, and every lane still decoding
+/// after the verify is verify-ready with the multi-lane gate allowing a verify at the new
+/// decoding count (`fold_ready`: computed by the schedule after the verify). Pure, so the CPU
+/// gate asserts the truth table.
+pub fn spec_fold_skips(fold_on: bool, chunked: bool, pick_verify: bool, spec_always: bool,
+    fold_ready: bool, tail_pending: bool) -> bool {
+    fold_on && chunked && pick_verify && spec_always && fold_ready && !tail_pending
+}
+
+/// Whether a lane's measured speculation pays for the fold: its mean accepted tokens per verify
+/// (`spec_toks / spec_runs`, the lane's take including draft[0]) must be at least 2. The fold
+/// trades the plain step's +1 token for a second verify-only window, so it pays only when
+/// `a > (V + H) / S` -- about 1.4 with the 8-position verify (V = 21.5 ms, S = 17.4 ms, host
+/// H = 2.5 ms) -- and the gate keeps a margin. A lane with no verify yet has no evidence, so it
+/// does not fold: the first window runs the stock step and measures acceptance. Pure, so the CPU
+/// gate asserts the boundary.
+pub fn spec_fold_pays(spec_runs: u64, spec_toks: u64) -> bool {
+    spec_runs > 0u64 && spec_toks >= 2u64 * spec_runs
+}
+
 /// Whether the LM head runs on this chunk under BLOOD_HEAD_LAST: always by default; with the flag,
 /// only on the chunk that finishes the prompt, because every earlier chunk's last-row logits are
 /// overwritten by the step that follows (and a tail finished in steps gets its logits from the
@@ -539,6 +562,16 @@ pub fn spec_feed_on() -> bool needs { std.sys.Env } {
 /// duty-gated exactly as shipped.
 pub fn spec_always_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_SPEC_ALWAYS"))
+}
+
+/// BLOOD_SPEC_FOLD=on: the two-phase speculation fold. When an iteration ran a speculative verify
+/// and the next iteration can verify a lane again (BLOOD_SPEC_ALWAYS on and every lane still
+/// decoding is verify-ready), the interleaved step is skipped; the correction token that step
+/// would have emitted is `draft[0]` of the next verify, taken from the lane's stored logits row
+/// as usual, so no token is lost and the target's weight pass happens once per window instead of
+/// twice (verify + step). Default off: the stock step runs, byte-identical.
+pub fn spec_fold_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_SPEC_FOLD"))
 }
 
 /// BLOOD_SPEC_GATE=<u64>: the most lanes in Decode (with tokens still wanted) for which a
