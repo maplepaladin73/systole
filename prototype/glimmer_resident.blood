@@ -359,6 +359,7 @@ pub fn forward_looped_res(
     mut core_out: Vec<f32>,
     mut phases: Vec<f32>,
     lane: u64 = 0u64,
+    taps: DraftTaps = draft_taps_empty(),
 ) -> Vec<f32>
     needs { std.sys.Fs, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -393,6 +394,10 @@ pub fn forward_looped_res(
                 cuda.Gpu.download_at(mut anchor.view_of_mut(), 0u64, r.resid, 0u64, EMBED)?
             }
             layer_res(mut r, dev, l, pos, mut kv0, lane, w, 0u64, false, seen)?
+            // D2 stage 1: final-visit taps for layers 1 and 13 (pass 0 only), one row per token.
+            if taps.live && (l == 1u64 || l == 13u64) {
+                draft_taps_capture_row(taps, draft_tap_slot(l), t, r.resid)?
+            }
         }
         if looping {
         cuda.Gpu.download_at(mut mprev.view_of_mut(), 0u64, r.resid, 0u64, EMBED)?
@@ -423,6 +428,10 @@ pub fn forward_looped_res(
                 }
             }
             layer_res(mut r, dev, l, pos, mut kv1, lane, w, i, true, seen)?
+            // D2 stage 1: layer 25's final visit is in the core loop (its pass-0 visit is not final).
+            if taps.live && l == 25u64 {
+                draft_taps_capture_row(taps, draft_tap_slot(l), t, r.resid)?
+            }
             // The core stream, for the one comparison that can say which step of the loop diverged. Off
             // unless asked for, because reading the residual back is a wait.
             if record && t + 1u64 == tokens.len() {
@@ -443,6 +452,10 @@ pub fn forward_looped_res(
         // the coda: the layers after the core, once, on the stream pass 1 produced
         for l in CORE_END..N_LAYER {
             layer_res(mut r, dev, l, pos, mut kv0, lane, w, 0u64, false, seen)?
+            // D2 stage 1: final-visit taps for layers 37 and 49 (coda only).
+            if taps.live && (l == 37u64 || l == 49u64) {
+                draft_taps_capture_row(taps, draft_tap_slot(l), t, r.resid)?
+            }
         }
         if record {
             cuda.Gpu.sync()?
@@ -1675,6 +1688,7 @@ pub fn forward_looped_res4(
     sm: StepMode,
     mut core_out: Vec<f32>,
     mut phases: Vec<f32>,
+    taps: DraftTaps = draft_taps_empty(),
 ) -> Logits4
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -1767,6 +1781,11 @@ pub fn forward_looped_res4(
             }
             layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, mut kv0, kv0, kv0,
                 kv0, w, 0u64, false, sm.tab)?
+            // D2 stage 1: final-visit taps for layers 1 and 13 (pass 0 only).
+            if taps.live && (l == 1u64 || l == 13u64) {
+                draft_taps_capture4(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid,
+                    r3.resid)?
+            }
         }
         if looping {
         if lctx.card {
@@ -1849,6 +1868,11 @@ pub fn forward_looped_res4(
             }
             layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, mut kv1, kv1, kv1,
                 kv1, w, i, true, sm.tab)?
+            // D2 stage 1: layer 25's final visit is in the core loop (its pass-0 visit is not final).
+            if taps.live && l == 25u64 {
+                draft_taps_capture4(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid,
+                    r3.resid)?
+            }
             // lane 0's core stream, for the one comparison that can say which step of the loop diverged
             if record && t + 1u64 == n {
                 let step = blood_inference.zeros(EMBED)
@@ -1868,6 +1892,11 @@ pub fn forward_looped_res4(
         for l in CORE_END..N_LAYER {
             layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, mut kv0, kv0, kv0,
                 kv0, w, 0u64, false, sm.tab)?
+            // D2 stage 1: final-visit taps for layers 37 and 49 (coda only).
+            if taps.live && (l == 37u64 || l == 49u64) {
+                draft_taps_capture4(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid,
+                    r3.resid)?
+            }
         }
         if record && !capturing {
             cuda.Gpu.sync()?
@@ -2950,6 +2979,7 @@ pub fn forward_prefill(
     mut phases: Vec<f32>,
     lane: u64 = 0u64,
     head_run: bool = true,
+    taps: DraftTaps = draft_taps_empty(),
 ) -> Vec<f32>
     needs { std.sys.Fs, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -3064,6 +3094,11 @@ pub fn forward_prefill(
         }
         layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
             dev, l, at, mut kv0, lane, w, 0u64, false, attn_depth)?
+        // D2 stage 1: final-visit taps for layers 1 and 13 (pass 0 only).
+        if taps.live && (l == 1u64 || l == 13u64) {
+            draft_taps_capture8(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid, r3.resid,
+                r4.resid, r5.resid, r6.resid, r7.resid)?
+        }
     }
     if looping {
     if lctx.card {
@@ -3195,6 +3230,11 @@ pub fn forward_prefill(
         }
         layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
             dev, l, at, mut kv1, lane, w, i, true, attn_depth)?
+        // D2 stage 1: layer 25's final visit is in the core loop (its pass-0 visit is not final).
+        if taps.live && l == 25u64 {
+            draft_taps_capture8(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid, r3.resid,
+                r4.resid, r5.resid, r6.resid, r7.resid)?
+        }
     }
     if record {
         cuda.Gpu.sync()?
@@ -3206,6 +3246,11 @@ pub fn forward_prefill(
     for l in CORE_END..N_LAYER {
         layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
             dev, l, at, mut kv0, lane, w, 0u64, false, attn_depth)?
+        // D2 stage 1: final-visit taps for layers 37 and 49 (coda only).
+        if taps.live && (l == 37u64 || l == 49u64) {
+            draft_taps_capture8(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid, r3.resid,
+                r4.resid, r5.resid, r6.resid, r7.resid)?
+        }
     }
     if record {
         cuda.Gpu.sync()?
@@ -3654,6 +3699,7 @@ pub fn forward_looped_res_l8(
     mut core_out: Vec<f32>,
     mut phases: Vec<f32>,
     elem8: bool = false,
+    taps: DraftTaps = draft_taps_empty(),
 ) -> LogitsL8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -3788,6 +3834,11 @@ pub fn forward_looped_res_l8(
             }
             layer_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev, l,
                 pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, mut kv0, w, 0u64, false, elem8)?
+            // D2 stage 1: final-visit taps for layers 1 and 13 (pass 0 only).
+            if taps.live && (l == 1u64 || l == 13u64) {
+                draft_taps_capture8(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid,
+                    r3.resid, r4.resid, r5.resid, r6.resid, r7.resid)?
+            }
         }
         if looping {
         if lctx.card {
@@ -3933,6 +3984,11 @@ pub fn forward_looped_res_l8(
             }
             layer_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev, l,
                 pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, mut kv1, w, i, true, elem8)?
+            // D2 stage 1: layer 25's final visit is in the core loop (its pass-0 visit is not final).
+            if taps.live && l == 25u64 {
+                draft_taps_capture8(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid,
+                    r3.resid, r4.resid, r5.resid, r6.resid, r7.resid)?
+            }
             // lane 0's core stream, for the one comparison that can say which step of the loop diverged
             if record && t + 1u64 == n {
                 let step = blood_inference.zeros(EMBED)
@@ -3952,6 +4008,11 @@ pub fn forward_looped_res_l8(
         for l in CORE_END..N_LAYER {
             layer_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev, l,
                 pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, mut kv0, w, 0u64, false, elem8)?
+            // D2 stage 1: final-visit taps for layers 37 and 49 (coda only).
+            if taps.live && (l == 37u64 || l == 49u64) {
+                draft_taps_capture8(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid,
+                    r3.resid, r4.resid, r5.resid, r6.resid, r7.resid)?
+            }
         }
         if record {
             cuda.Gpu.sync()?

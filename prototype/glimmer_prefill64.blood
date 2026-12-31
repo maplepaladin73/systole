@@ -731,6 +731,7 @@ pub fn forward_prefill64(
     embd_gpu: bool = false,
     rope_async: bool = false,
     wide: u64 = CHUNK_WIDE,
+    taps: DraftTaps = draft_taps_empty(),
 ) -> Vec<f32>
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -807,6 +808,11 @@ pub fn forward_prefill64(
             }
         }
         layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async, wide)?
+        // D2 stage 1: final-visit taps for layers 1 and 13 (pass 0 only). Layer 25 is final in
+        // the core loop and 37/49 in the coda, so no tap fires for them here.
+        if taps.live && (l == 1u64 || l == 13u64) {
+            draft_taps_capture_rows(taps, draft_tap_slot(l), rows, r.resid)?
+        }
     }
     if looping {
     if lctx.card {
@@ -880,6 +886,10 @@ pub fn forward_prefill64(
             }
         }
         layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, mut t, a4w, fuse, rope_async, wide)?
+        // D2 stage 1: layer 25's final visit is in the core loop (its pass-0 visit is not final).
+        if taps.live && l == 25u64 {
+            draft_taps_capture_rows(taps, draft_tap_slot(l), rows, r.resid)?
+        }
     }
     if record {
         cuda.Gpu.sync()?
@@ -890,6 +900,10 @@ pub fn forward_prefill64(
     // the coda: the layers after the core, once, on the stream pass 1 produced
     for l in CORE_END..N_LAYER {
         layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async, wide)?
+        // D2 stage 1: final-visit taps for layers 37 and 49 (coda only).
+        if taps.live && (l == 37u64 || l == 49u64) {
+            draft_taps_capture_rows(taps, draft_tap_slot(l), rows, r.resid)?
+        }
     }
     if record {
         cuda.Gpu.sync()?

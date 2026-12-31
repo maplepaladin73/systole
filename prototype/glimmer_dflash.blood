@@ -693,6 +693,137 @@ pub fn dflash_ring_new() -> DflashRing {
 }
 
 // ------------------------------------------------------------------------------------------------
+// Stage 1 tap scratch (D2 brief §3): the five residual taps captured by the target forward
+// schedules, after target layers DFLASH_TAPS = {1, 13, 25, 37, 49} on each layer's final visit.
+// One device buffer, `[5][cap][EMBED]` f32, tap-major: tap `j`'s rows start at byte
+// `j * cap * EMBED * 4` and are `[cap][EMBED]` f32, the layout every fc GEMM wants. `live`
+// comes from `spec_draft_on()` at the schedule or test; the empty value allocates nothing and
+// every capture is behind `if taps.live` so the flag-off path is a predictable branch only.
+// ------------------------------------------------------------------------------------------------
+
+/// The default tap scratch cap the schedules allocate: 64 rows a tap, the chunk-64 verify width
+/// (the 8-position chunk, the 4-lane step and the 8-lane step all fit under it). A wider prompt
+/// chunk (> 64 rows) does not fit and its captures are skipped by the hooks' cap check.
+pub const DFLASH_TAPS_CAP: u64 = 64u64
+
+/// One environment: the tap scratch for the five tap layers.
+pub struct DraftTaps {
+    pub live: bool,
+    /// Rows a tap bit holds: `[cap][EMBED]` f32 a tap. Zero when `live` is false.
+    pub cap: u64,
+    /// `[5][cap][EMBED]` f32, tap-major. Empty handle when `live` is false.
+    pub buf: cuda.Buffer,
+}
+
+/// The inert value: no allocation, no device handle. This is the default of every forward's
+/// taps parameter, so a call site that does not speculate pays nothing.
+pub fn draft_taps_empty() -> DraftTaps {
+    DraftTaps {
+        live: false,
+        cap: 0u64,
+        buf: cuda.Buffer { handle: 0u64, bytes: 0u64 },
+    }
+}
+
+/// Bytes of one tap slot: `[cap][EMBED]` f32.
+pub fn draft_taps_slot_bytes(cap: u64) -> u64 {
+    cap * EMBED * 4u64
+}
+
+/// Bytes of the whole scratch: `[5][cap][EMBED]` f32.
+pub fn draft_taps_bytes(cap: u64) -> u64 {
+    DFLASH_BLOCKS * draft_taps_slot_bytes(cap)
+}
+
+/// Byte offset of tap `j`'s slot inside `DraftTaps.buf` (tap-major).
+pub fn draft_taps_off(j: u64, cap: u64) -> u64 {
+    j * draft_taps_slot_bytes(cap)
+}
+
+/// Allocate the scratch for `cap` rows a tap and mark it live. The caller decides `live` from
+/// `spec_draft_on()`; the constructor itself reads no environment, so a CPU-only gate can build
+/// one and a flag-off schedule never calls it.
+pub fn draft_taps_new(cap: u64) -> DraftTaps needs { cuda.Gpu } fails { cuda.Error } {
+    DraftTaps {
+        live: true,
+        cap: cap,
+        buf: cuda.Gpu.alloc(draft_taps_bytes(cap))?,
+    }
+}
+
+/// The flag-gated constructor: allocates only when `on` (the schedule's `spec_draft_on()`).
+pub fn draft_taps_for(on: bool, cap: u64) -> DraftTaps needs { cuda.Gpu } fails { cuda.Error } {
+    if on {
+        draft_taps_new(cap)?
+    } else {
+        draft_taps_empty()
+    }
+}
+
+/// Tap slot for target layer `l`: 0..4 for the five tap layers, DFLASH_BLOCKS otherwise.
+pub fn draft_tap_slot(l: u64) -> u64 {
+    let n = DFLASH_TAPS.len()
+    for j in 0..n {
+        if DFLASH_TAPS[j] == l {
+            return j
+        }
+    }
+    n
+}
+
+/// Copy `rows` contiguous residual rows of `EMBED` f32 from `src` into tap `j` (rows 0..rows-1).
+/// One stream-ordered D2D copy, no host sync. Guarded by `taps.live`; the cap check keeps a
+/// wider chunk from overflowing the slot.
+pub fn draft_taps_capture_rows(taps: DraftTaps, j: u64, rows: u64, src: cuda.Buffer)
+    needs { cuda.Gpu } fails { cuda.Error } {
+    if taps.live && j < DFLASH_BLOCKS && rows > 0u64 && rows <= taps.cap {
+        cuda.Gpu.copy_at(taps.buf, draft_taps_off(j, taps.cap), src, 0u64,
+            rows * EMBED * 4u64)?
+    }
+}
+
+/// Copy one residual row into row `row` of tap `j` (the per-token single-lane path).
+pub fn draft_taps_capture_row(taps: DraftTaps, j: u64, row: u64, src: cuda.Buffer)
+    needs { cuda.Gpu } fails { cuda.Error } {
+    if taps.live && j < DFLASH_BLOCKS && row < taps.cap {
+        cuda.Gpu.copy_at(taps.buf, draft_taps_off(j, taps.cap) + row * EMBED * 4u64, src, 0u64,
+            EMBED * 4u64)?
+    }
+}
+
+/// Four lane residuals (one row each) into tap `j`, rows 0..3 (the four-lane step).
+pub fn draft_taps_capture4(taps: DraftTaps, j: u64, s0: cuda.Buffer, s1: cuda.Buffer,
+    s2: cuda.Buffer, s3: cuda.Buffer) needs { cuda.Gpu } fails { cuda.Error } {
+    if taps.live && j < DFLASH_BLOCKS && taps.cap >= 4u64 {
+        let off = draft_taps_off(j, taps.cap)
+        let rb = EMBED * 4u64
+        cuda.Gpu.copy_at(taps.buf, off, s0, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + rb, s1, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + 2u64 * rb, s2, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + 3u64 * rb, s3, 0u64, rb)?
+    }
+}
+
+/// Eight position/lane residuals (one row each) into tap `j`, rows 0..7 (the 8-position prefill
+/// and the eight-lane step).
+pub fn draft_taps_capture8(taps: DraftTaps, j: u64, s0: cuda.Buffer, s1: cuda.Buffer,
+    s2: cuda.Buffer, s3: cuda.Buffer, s4: cuda.Buffer, s5: cuda.Buffer, s6: cuda.Buffer,
+    s7: cuda.Buffer) needs { cuda.Gpu } fails { cuda.Error } {
+    if taps.live && j < DFLASH_BLOCKS && taps.cap >= 8u64 {
+        let off = draft_taps_off(j, taps.cap)
+        let rb = EMBED * 4u64
+        cuda.Gpu.copy_at(taps.buf, off, s0, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + rb, s1, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + 2u64 * rb, s2, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + 3u64 * rb, s3, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + 4u64 * rb, s4, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + 5u64 * rb, s5, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + 6u64 * rb, s6, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + 7u64 * rb, s7, 0u64, rb)?
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
 // Host math: RMS norm, the two-tap grouped dynamic conv, the windowed non-causal attention,
 // top-k and the selector walk.
 // ------------------------------------------------------------------------------------------------
