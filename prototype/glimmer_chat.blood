@@ -1401,7 +1401,7 @@ test "chat renderer frames system, user and the generation prompt" {
             std.sys.Stdio.write_out("  SKIP: no pack at ${path}\n")?
             return
         }
-        let body = text_bytes("{\"messages\":[{\"role\":\"system\",\"content\":\"You are Emily.\"},{\"role\":\"user\",\"content\":\"What is 2+2?\"}],\"max_tokens\":8}")
+        let body = text_bytes("{\"messages\":[{\"role\":\"system\",\"content\":\"You are a helpful assistant.\"},{\"role\":\"user\",\"content\":\"What is 2+2?\"}],\"max_tokens\":8}")
         match chat_render4(body.view_of(), Option.Some(t.clone()), "") {
             .Got { tokens } => {
                 assert tokens[0u64] == ID_BOS
@@ -1518,7 +1518,7 @@ test "chat renderer carries reasoning, a previous tool call and a tool result" {
             std.sys.Stdio.write_out("  SKIP: no pack at ${path}\n")?
             return
         }
-        let body = text_bytes("{\"messages\":[{\"role\":\"system\",\"content\":\"You are Emily.\"},{\"role\":\"user\",\"content\":\"search cats\"},{\"role\":\"assistant\",\"reasoning_content\":\"need a search\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"cats\\\",\\\"max_tokens\\\":5}\"}}]},{\"role\":\"tool\",\"name\":\"web_search\",\"tool_call_id\":\"call_1\",\"content\":\"cats are pets\"},{\"role\":\"user\",\"content\":\"summarize\"}],\"max_tokens\":32}")
+        let body = text_bytes("{\"messages\":[{\"role\":\"system\",\"content\":\"You are a helpful assistant.\"},{\"role\":\"user\",\"content\":\"search cats\"},{\"role\":\"assistant\",\"reasoning_content\":\"need a search\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"cats\\\",\\\"max_tokens\\\":5}\"}}]},{\"role\":\"tool\",\"name\":\"web_search\",\"tool_call_id\":\"call_1\",\"content\":\"cats are pets\"},{\"role\":\"user\",\"content\":\"summarize\"}],\"max_tokens\":32}")
         match chat_render4(body.view_of(), Option.Some(t.clone()), "") {
             .Got { tokens } => {
                 let all = t.decode_all(tokens) catch { _ => "" }
