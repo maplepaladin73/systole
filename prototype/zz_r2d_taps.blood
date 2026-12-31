@@ -302,16 +302,13 @@ test "r2d tap g1 (GPU): DraftTaps.empty() is inert — prefill64, prefill and re
         let t1: [u32; 1] = [323u32]
         let t2: [u32; 1] = [373u32]
         let t3: [u32; 1] = [954u32]
-        let a0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch {
+        // forward_looped_res4 is the four-lane step: the pair is kv_new_four_lane's (lanes 4,
+        // kv0 0..N_LAYER, kv1 CORE_START..CORE_END, wave-derived groups), as zz_graph_step's
+        // GPU step builds it. A one-lane cache fails the step's lane-1..3 layer lookups.
+        let (a0, a1) = kv_new_four_lane(64u64) catch {
             failure => { p.close()?; fail failure }
         }
-        let a1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch {
-            failure => { p.close()?; fail failure }
-        }
-        let b0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch {
-            failure => { p.close()?; fail failure }
-        }
-        let b1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch {
+        let (b0, b1) = kv_new_four_lane(64u64) catch {
             failure => { p.close()?; fail failure }
         }
         let _ = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
@@ -330,6 +327,11 @@ test "r2d tap g1 (GPU): DraftTaps.empty() is inert — prefill64, prefill and re
         assert r2t_mismatch(qa.l1.view_of(), qb.l1.view_of(), 0u64, 0u64, VOCAB_ROWS) == 0u64
         assert r2t_mismatch(qa.l2.view_of(), qb.l2.view_of(), 0u64, 0u64, VOCAB_ROWS) == 0u64
         assert r2t_mismatch(qa.l3.view_of(), qb.l3.view_of(), 0u64, 0u64, VOCAB_ROWS) == 0u64
+        // give the caches' shim handles back before the next pair allocates (registry cap 4096)
+        kv_free(a0)
+        kv_free(a1)
+        kv_free(b0)
+        kv_free(b1)
 
         // --- forward_prefill (8 positions), default vs explicit empty
         let toks8: Vec<u32> = Vec.with_capacity(8u64)
@@ -359,6 +361,10 @@ test "r2d tap g1 (GPU): DraftTaps.empty() is inert — prefill64, prefill and re
         let npb = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
         assert npa == npb
         assert r2t_mismatch(pa.view_of(), pb.view_of(), 0u64, 0u64, PREFILL_K * VOCAB_ROWS) == 0u64
+        kv_free(c0)
+        kv_free(c1)
+        kv_free(d0)
+        kv_free(d1)
 
         // --- forward_prefill64 (16 rows), default vs explicit empty (wide = CHUNK_WIDE both)
         let toks16: Vec<u32> = Vec.with_capacity(16u64)
@@ -390,6 +396,10 @@ test "r2d tap g1 (GPU): DraftTaps.empty() is inert — prefill64, prefill and re
         let ngb = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
         assert nga == ngb
         assert r2t_mismatch(ga.view_of(), gb.view_of(), 0u64, 0u64, 16u64 * VOCAB_ROWS) == 0u64
+        kv_free(e0)
+        kv_free(e1)
+        kv_free(f0)
+        kv_free(f1)
 
         std.sys.Stdio.write_out("  PASS: empty taps inert — res4/prefill/prefill64 bitwise equal, launches ${nqa}/${nqb} ${npa}/${npb} ${nga}/${ngb}\n") catch { _ => () }
         p.close()?
@@ -468,8 +478,13 @@ test "r2d tap g2 (GPU): live taps capture all five layers — finite, non-zero, 
             }
         }
 
+        kv_free(a0)
+        kv_free(a1)
+
         // causal prefix: the same first token alone (rows=1, fresh cache and scratch) equals row 0
-        // of the rows=8 run at every tap layer
+        // of the rows=8 run at every tap layer. Before the rows=1 forward, snapshot rows 1..7 of
+        // each slot (freshly allocated memory is not promised zero); after it they must be
+        // byte-identical, proving the rows=1 capture writes only row 0.
         let toks1: Vec<u32> = Vec.with_capacity(1u64)
         toks1.push(toks8[0u64])
         let taps1 = draft_taps_new(8u64) catch { failure => { p.close()?; fail failure } }
@@ -479,6 +494,13 @@ test "r2d tap g2 (GPU): live taps capture all five layers — finite, non-zero, 
         let b1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch {
             failure => { p.close()?; fail failure }
         }
+        let pre: Vec<f32> = blood_inference.zeros(5u64 * 7u64 * EMBED)
+        for j in 0..5u64 {
+            cuda.Gpu.download_at(mut pre, j * 7u64 * EMBED, taps1.buf,
+                (draft_taps_off(j, 8u64) + EMBED * 4u64) / 4u64, 7u64 * EMBED) catch {
+                failure => { p.close()?; fail failure }
+            }
+        }
         let ph1: Vec<f32> = Vec.with_capacity(0u64)
         let _ = forward_prefill64(mut r64b, mut b0, mut b1, dev, p, g, toks1.view_of(), 0u64,
             w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut ph1, mut phase_time_off(),
@@ -486,29 +508,25 @@ test "r2d tap g2 (GPU): live taps capture all five layers — finite, non-zero, 
             failure => { p.close()?; fail failure }
         }
         let host1: Vec<f32> = blood_inference.zeros(EMBED)
+        let post: Vec<f32> = blood_inference.zeros(7u64 * EMBED)
         let total_bad = 0u64
+        let untouched_bad = 0u64
         for j in 0..5u64 {
             cuda.Gpu.download_at(mut host1, 0u64, taps1.buf, draft_taps_off(j, 8u64) / 4u64,
                 EMBED) catch { failure => { p.close()?; fail failure } }
             total_bad = total_bad + r2t_mismatch(host1.view_of(), row0.view_of(),
-                j * EMBED, 0u64, EMBED)
-            // shape of the rows=1 scratch: row 0 holds the token, rows 1..7 are untouched zeros
-            for rr in 1..8u64 {
-                let z = 0u64
-                let row_host: Vec<f32> = blood_inference.zeros(EMBED)
-                cuda.Gpu.download_at(mut row_host, 0u64, taps1.buf,
-                    (draft_taps_off(j, 8u64) + rr * EMBED * 4u64) / 4u64, EMBED) catch {
-            failure => { p.close()?; fail failure }
-        }
-                for i in 0..EMBED {
-                    if row_host[i] != 0.0f32 {
-                        z = z + 1u64
-                    }
-                }
-                assert z == 0u64
+                0u64, j * EMBED, EMBED)
+            cuda.Gpu.download_at(mut post, 0u64, taps1.buf,
+                (draft_taps_off(j, 8u64) + EMBED * 4u64) / 4u64, 7u64 * EMBED) catch {
+                failure => { p.close()?; fail failure }
             }
+            untouched_bad = untouched_bad + r2t_mismatch(post.view_of(), pre.view_of(),
+                0u64, j * 7u64 * EMBED, 7u64 * EMBED)
         }
         assert total_bad == 0u64
+        assert untouched_bad == 0u64
+        kv_free(b0)
+        kv_free(b1)
         std.sys.Stdio.write_out("  PASS: live taps finite/non-zero on 5x8 rows; rows=1 equals row 0 of rows=8 at all five layers\n") catch { _ => () }
         p.close()?
     }
