@@ -1,11 +1,14 @@
 # systole
 
-A single-architecture, single-GPU inference engine for one model: the looped
+A single-architecture, single-GPU inference engine for one model: the base
 [Muse Glimmer 1.5](docs/MUSE-GLIMMER.md) 30B in its NVFP4 basalt container,
 served from an RTX 5090 (sm_120) over loopback HTTP. The engine is written in
 [Blood](https://blood-lang.org/) with a narrow CUDA C shim for the kernels;
-`docs/LOOP_SPEC.md` is the loop adapter, exactly, and `PERFORMANCE.md` is the
-measured record of everything the engine does and why.
+`PERFORMANCE.md` is the measured record of everything the engine does and why.
+
+The layer-loop adapter (a LoRA-style pass applied twice per token;
+`docs/LOOP_SPEC.md` is its exact spec) is **retired**: it brought no quality
+gain (2026-12-30), and the seat serves the base model with the loop off.
 
 **Four lanes at 262144 positions, 42.62 ms a decode step (93.85 tokens/s
 aggregate) at v0.1.** The goal start was 85.58 ms / 46.74 tok/s; the delta is
@@ -55,7 +58,7 @@ Everything else -- endpoints, flags, tuning, the operating points -- is
 - `fourlane-s4-forward-evidence/` -- the measured record: every probe,
   bench, sweep and log that PERFORMANCE.md cites. Historical by design;
   nothing here is generated, it is kept.
-- `docs/` -- the model, the loop adapter, the pack format, the operating
+- `docs/` -- the model, the pack format, the operating manual, the retired loop spec,
   manual, the design study and the pre-0.1 handoffs.
 - Root -- `README.md` (this file), `ROADMAP.md` (the continuous-development
   plan), `PERFORMANCE.md` (the lab notebook, sections 1-8.61),

@@ -1,4 +1,11 @@
-# OPERATING.md — running the four-lane Glummer server
+# OPERATING.md — running the four-lane Muse Glimmer server
+
+> **Status note (2026-12-30).** Most of this manual describes the v0.1 single-prompt server and predates
+> the chat renderer. Production now runs four lanes on :8011 as the `systole-muse` user unit with the
+> base Muse Glimmer 1.5 30B Unbound NVFP4 pack (`BLOOD_LOOP=off`), built from `deploy/env.production`.
+> The chat route renders `messages` with the pack's Muse template (`glimmer_chat.blood`: tools, reasoning
+> effort, date, response_format, media placeholders) and parses tool calls; `/v1/models` reports
+> `glummer`. The measured record is `PERFORMANCE.md`.
 
 Everything here is how the shipped server is actually started, addressed and tuned. Numbers are measured and
 cross-referenced to `PERFORMANCE.md`, which is the record; this file is the manual.
