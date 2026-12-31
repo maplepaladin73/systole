@@ -38,7 +38,7 @@ That one holds only `research/blood-inference-engine` (31 files, with the histor
 has for that folder), produced with `git subtree split -P research/blood-inference-engine`. Nothing
 about this project is public: an anonymous request for the repo returns 404.
 
-It stays private until the owner says otherwise. To publish, the only step is flipping visibility:
+It was private at writing; the only step to publish is flipping visibility:
 `gh repo edit maplepaladin73/systole --visibility public`.
 
 **the host has no GitHub credentials**, so pushes go out from the Mac, where `gh` is logged in as
@@ -84,8 +84,8 @@ spec-16, vision and grammar. The old framing against Atlas' ~30-35 tok/s ceiling
 wrong engine to beat. `ROADMAP.md` carries the gap list and the phases; this file carries the history and
 the traps.
 
-Owner: the owner (Gateway owner). Budget-conscious: no new paid services
-without his OK. No optional extras; he wants measurable results.
+Owner: the gateway owner. Budget-conscious: no new paid services
+without the owner's OK. No optional extras; the owner wants measurable results.
 
 ---
 
@@ -438,7 +438,7 @@ These are cheap now and expensive later. Step 3 deliberately did **not** solve t
 
 ### Step 4a — LFM3 forward pass with device matvecs — DONE 2026-12-25
 
-the owner's gate-1 decision: step 4 starts with the LFM3 GPU port (the CPU engine is the
+The owner's gate-1 decision: step 4 starts with the LFM3 GPU port (the CPU engine is the
 oracle) and must stay inside the ~3.2 GB of free VRAM without disturbing the 28.5 GB
 another workload holds.
 
@@ -500,7 +500,7 @@ scale error in `gpu_matvec` fails the parity test.
 
 ### Step 4b — Q8_0 resident + NVRTC kernels (in progress 2026-12-25)
 
-the owner's instruction: keep going on the GPU, and ComfyUI may be paused to free VRAM.
+The owner's instruction: keep going on the GPU, and ComfyUI may be paused to free VRAM.
 
 **What actually holds the card** (measured, not assumed): total 32 GB, free 2.75 GB.
 `basalt --serve` with Amuse-Glumme-30B-NVFP4 holds 26,264 MiB and is **not ours to
@@ -1051,7 +1051,7 @@ which sm_120 does not expose. Getting there needs either a different numeric for
 
 ### The target, as decided (2026-12-25)
 
-the owner's call, on the evidence above: **accept 41-52 tok/s on the 5090.** Basalt-parity
+The owner's call, on the evidence above: **accept 41-52 tok/s on the 5090.** Basalt-parity
 throughput is dropped as a target for this GPU and moves to the Sparks. What is left to win
 here, in order:
 
