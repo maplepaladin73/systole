@@ -146,8 +146,9 @@ with margin on the drafter side even if the verify only reaches ~27 ms.
   (21→32.5 ms) says fixed pass cost dominates.
 - **D2**: rebase `vibe/r2-draft` (DFlash-2 scaffold, closed as D2 prep) on current main; the
   acceptance lever from 1.5-3.8 to ~5.75 tokens/window.
-- Next window: re-run `decode_probe.py` **with 4 concurrent spec lanes** (interleaving may
-  change verify cost), plus a W=4/8/16 sweep, and repeat the live baseline at window end.
+- ~~Next window: re-run `decode_probe.py` with 4 concurrent spec lanes, plus a W=4/8/16 sweep~~
+  — done 2026-12-31 10:56 EST; see §8 (W=8 wins single-lane; 4-lane speculation loses to eager
+  until acceptance exceeds ~5).
 - Prompt cache: every case printed `prefix pool: captured N tokens`; hit behaviour and the
   spec × pool interaction are D4, not measured here.
 
@@ -160,3 +161,58 @@ Measurements produced in this window on main @ `4968a08`; instrumentation is
 arXiv:2602.06036 and the in-pack assistant (see `docs/CREDITS.md`); correction-token folding is
 the standard chain-speculation structure (Leviathan et al. 2023; Chen et al. 2023). This doc
 claims no new external technique; the numbers are ours (run log kept in the dev notes).
+
+## 8. Follow-up window 2026-12-31 10:56 EST: verify width W=8 vs W=16
+
+Same code (main), prod flags plus the timing flags; two dev-server starts in one window (seat
+stopped, restored 10:57:33, health `lanes_free:4`). New probe `spec_sweep.py` (dev scripts,
+not in the repo): five sequential cases (prompt 568 / 2079 / 13250 filler, 902 natural), then
+4 concurrent eager lanes and 4 concurrent spec lanes at prompt 1073, gen 64 each.
+
+| case | W=8 decode tok/s | W=16 decode tok/s | acceptance W=8 / W=16 |
+|---|---|---|---|
+| eager_1k | 50.6 | 50.7 | — |
+| spec_458 | **72.0** | 57.1 | 1.91 / 1.91 |
+| spec_2158 | **57.1** | 46.8 | 1.52 / 1.52 |
+| spec_natural_1k | **93.6** | 91.4 | 2.88 / 3.77 |
+| spec_16k (prompt 13250) | **57.7** | 47.7 | 1.50 / 1.50 |
+
+Decode tok/s is the server's per-lane figure (`out_len / decode_ns`; prompt prefill excluded).
+Client wall including prefill is longer (spec_458 1.06 s at W=8 vs 1.29 s at W=16). One
+sample per cell; differences of 21-26% are far outside the observed ±5% instrumentation noise.
+
+**Mechanism.** `vw <= PREFILL_K (8)` routes the verify to the 8-position `forward_prefill`
+path (`gemm_nvfp4_tma`, 8-row tile) at **21.5 ms/verify** (spec_458 lane `other=473.3ms/22`);
+`vw > 8` routes it to the chunk-64 `gemm_nvfp4_p64` set at **~31.4 ms** (D0 §3). The step is
+16.8 ms in both. Acceptance is identical on the periodic prompts because the n-gram accepted
+prefix is mostly ≤ 8; on the natural case W=16 accepts 0.9 more tokens per verify but the
+31.4 ms verify eats the gain. Net: **W=8 wins 21-26% on periodic prompts and ties/wins on
+natural** — a config change on the stock 8-row path, no new code.
+
+**4 concurrent lanes** (each prompt 1073, distinct first token; wall includes 4× prefill):
+
+| config | conc4 eager | conc4 spec |
+|---|---|---|
+| W=8 | 98.1 tok/s | 85.5 tok/s |
+| W=16 | 97.4 tok/s | 77.0 tok/s |
+
+Speculation *loses* in 4-lane aggregate (13-21% below eager). A lane's verify chunk is its own
+weight pass (not shared across lanes); the 4-lane step is one pass for all four lanes. With
+acceptance `a`, verify cost `V = 21.5 ms` and step `S = 17.4 ms`, aggregate spec beats eager
+only when `a > 4·V/S ≈ 4.9`; the n-gram's 1.5-3.8 is below that (single-lane break-even is
+`a > V/S ≈ 1.25`, which is why W=8 wins single-lane). The natural repetitive case
+(a = 2.9-3.8) is near the multi-lane break-even.
+
+**Consequences.**
+
+1. `deploy/env.production`: `BLOOD_SPEC_K=8 BLOOD_SPEC_W=8` (was 16/16) — single-lane +21-26%
+   with the same drafter and no code change; deploy is a deliberate seat restart.
+2. Single-lane envelope at W=8: window = verify 21.5 + step 16.8 + host 2.5 ≈ 41 ms at
+   a+1 ≈ 2.9 tokens → ~71 tok/s. The verify is now already inside the 25 ms budget; the
+   remaining single-lane levers are the fold/DFlash drafter (needs ≥ 5 tokens/window), the
+   8-row GEMM (21.5 ms whole verify), head batching, and elem fusion.
+3. Multi-lane: with 4 concurrent speculating lanes one needs DFlash-2-class acceptance (≥ 5)
+   or a cross-lane batched verify; a scheduler that only lets a lone busy lane speculate
+   (`BLOOD_SPEC_ALWAYS` currently turns it on for every `spec:true` request) is candidate D1e.
+4. W=4 is not worth a run: `vw ≤ 8` takes the same 8-row `tma` path but offers fewer draft
+   slots; W=12/16 cost the p64 kernel (31.4 ms) for at most 8 extra rows.
