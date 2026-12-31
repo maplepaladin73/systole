@@ -134,6 +134,16 @@ Secondary targets (same program):
   85.6 -> 97.5 tok/s (eager 98), 2-lane natural +42% at gate 2 (98.8 vs 66.0 eager). Deployed
   `BLOOD_SPEC_GATE=2`. Follow-up: adaptive gate on recent acceptance (a > n·V/S) instead of
   lane count alone.
+- **D1g two-phase speculation fold** (done, PR #112): `BLOOD_SPEC_FOLD=on` — after a verify,
+  when the next iteration can verify a lane again (`BLOOD_SPEC_ALWAYS` on, every decoding lane
+  verify-ready, gate allows, and the lane's measured `spec_toks/spec_runs` >= 2), the plain
+  step is skipped and the correction token becomes `draft[0]` of the next verify: one target
+  weight pass per window instead of two. Measured in `docs/DECODE-BREAKDOWN.md` §11: single
+  natural-1k decode 153.4 -> 181.2 tok/s (wall 95.2 -> 103.1), 2-lane natural aggregate
+  113.8 -> 125.3, filler-458 (a = 1.48) unchanged (the adaptive gate declines to fold),
+  outputs token-identical. Re-enable by default only after DFlash lifts acceptance: the fold
+  is the multiplier on D2 (5.75 tok/window at W=16: verify+host ~34 ms -> ~170 tok/s; W=8
+  window ~24 ms is the 200 tok/s envelope).
 - Gates: token-identical greedy vs eager; verify-step time; served A/B (spec on/off, 4-lane
   aggregate). D1 alone cannot reach 200 — it is the multiplier on D2.
 

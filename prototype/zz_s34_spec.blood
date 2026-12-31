@@ -153,6 +153,30 @@ test "s49 the spec gate: speculation only while at most N lanes decode (0 = off 
     }
 }
 
+test "s34 the fold skip: only after a verify, with ALWAYS and every decoding lane verify-ready (BLOOD_SPEC_FOLD)" {
+    // any missing condition stays on the stock step
+    assert !spec_fold_skips(false, true, true, true, true, false)
+    assert !spec_fold_skips(true, false, true, true, true, false)
+    assert !spec_fold_skips(true, true, false, true, true, false)
+    assert !spec_fold_skips(true, true, true, false, true, false)
+    assert !spec_fold_skips(true, true, true, true, false, false)
+    assert !spec_fold_skips(true, true, true, true, true, true)
+    // a verify just ran, ALWAYS is on, every decoding lane is verify-ready, no short tail: fold
+    assert spec_fold_skips(true, true, true, true, true, false)
+    // the per-lane acceptance gate: no verify yet, the shipped a=1 window and the 458 a=1.48
+    // pattern stay on the step; a=2 -- the margin over the ~1.4 break-even -- folds
+    assert !spec_fold_pays(0u64, 0u64)
+    assert !spec_fold_pays(25u64, 37u64)
+    assert !spec_fold_pays(10u64, 19u64)
+    assert spec_fold_pays(10u64, 20u64)
+    assert spec_fold_pays(10u64, 53u64)
+    assert spec_fold_pays(1u64, 2u64)
+    // the env reader mirrors the parse
+    provide { std.sys.Host } {
+        assert spec_fold_on() == env_on(std.sys.Env.var("BLOOD_SPEC_FOLD"))
+    }
+}
+
 test "s34 the spec line carries the lane's verify count and acceptance" {
     let line = spec_line(2u64, 4u64, 14u64)
     assert std.bytes.eq(text_bytes(line).view_of()[0u64..24u64], text_bytes("  lane 2 spec: verifies=").view_of())

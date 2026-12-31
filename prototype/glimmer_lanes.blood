@@ -938,7 +938,33 @@ pub fn batch_step_duty(
     // idempotent.
     let idle_after = !any_decoding(slots.view_of())
     let tail_pending = short_tail_pending(slots.view_of())
-    let skip = step_skipped(skip_on, idle_after, chunked, tail_pending)
+    // BLOOD_SPEC_FOLD (two-phase speculation): when this iteration ran a speculative verify and
+    // every lane still decoding after it can be verified again next iteration (the multi-lane
+    // gate allows a verify at the new decoding count, each lane has room for at least two more
+    // tokens and a stored logits row), the step is skipped. The correction token it would have
+    // emitted is draft[0] of the next verify -- the lane's stored logits row still holds it, and
+    // the verify feeds draft[0] at the lane's position as usual -- so no token is lost and the
+    // target's weight pass happens once per window instead of twice. BLOOD_SPEC_ALWAYS is part
+    // of the rule because only it makes the next iteration pick the verify without a duty wait.
+    // Read here, after the chunk, because the verify changed the decoding count.
+    let fold_on = spec_fold_on()
+    let decoding_after = 0u64
+    let fold_every = true
+    for i in 0..4u64 {
+        if slots[i].state is .Decode && slots[i].out.len() < slots[i].want {
+            decoding_after = decoding_after + 1u64
+            if slots[i].want - slots[i].out.len() < 2u64 || slots[i].counts.len() != 0u64
+                || !slots[i].spec || slots[i].logits.len() != VOCAB_ROWS
+                || !spec_fold_pays(pace.timing[i].spec_runs, pace.timing[i].spec_toks) {
+                fold_every = false
+            }
+        }
+    }
+    let fold_ready = fold_every && decoding_after > 0u64
+        && spec_gate_allows(spec_gate, decoding_after)
+    let fold_skip = spec_fold_skips(fold_on, chunked, pick_verify, spec_always, fold_ready,
+        tail_pending)
+    let skip = step_skipped(skip_on, idle_after, chunked, tail_pending) || fold_skip
     if skip {
         for i in 0..4u64 {
             if slots[i].state is .Prefill || slots[i].state is .Decode {
