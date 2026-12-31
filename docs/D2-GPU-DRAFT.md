@@ -603,3 +603,25 @@ needs its GPU gate.
     `draft[0]` = their own draw and `spec_accept_s` remains lossless, but extra block drafts are
     greedy proposals. If sample acceptance parity is required, add the `CandidateDraw` path
     (per-lane seed/temperature) in Stage 6.
+13. **Loop off is the production setting (settled in Stage 1).** `loop_enabled()` is false in
+    production, so each forward's pass-0 loop runs `l = 0 .. N_LAYER` (52) and the
+    `if looping { ... }` core/coda blocks never execute. The pass-0 hook predicate
+    `draft_tap_pass0(l, looping)` (`glimmer_dflash.blood`) returns true for `l == 1 || l == 13`
+    always, and for `l == 25 || l == 37 || l == 49` when `!looping`; the core (`l == 25`) and
+    coda (`l == 37 || l == 49`) hooks stay inside `if looping`. All five forwards
+    (`forward_prefill64`, `forward_prefill`, `forward_looped_res4`, `forward_looped_res`,
+    `forward_looped_res_l8`) use the predicate, with `taps.live` the outermost guard. Settled:
+    with the loop off every tap layer's final visit is in pass 0 and captures there; with it on
+    the split is pass 0 (1, 13) / core (25) / coda (37, 49). The `zz_r2d_taps` CPU arm 4 pins
+    the predicate and the source counts.
+14. **Wide prompt chunks exceed `DFLASH_TAPS_CAP`.** Production `BLOOD_PREFILL_CHUNK` defaults
+    to 2048 (`CHUNK_WIDE`), so `forward_prefill64` receives up to 2048 rows; with
+    `DFLASH_TAPS_CAP = 64` the hooks' `rows <= cap` guard skips any chunk wider than 64 rows
+    (the 8-position tail, ≤64-row verifies and the 4/8-lane steps still capture). Stage 2 must
+    either (a) raise the cap to the chunk width — 5 × 2048 × 6656 × 4 = 272,629,760 B (260 MiB;
+    1,090,519,040 B at 8192) — or (b) add a suffix capture of the last `min(rows, window)` rows
+    (window 2048). The VRAM tension at 4 lanes: drafter weights 1.87 GB + rings 173 MB +
+    selector 210 MB + taps 272 MB ≈ 2.5 GB against ~2.1 GB free at 4 lanes; the CPU budget arm
+    (`zz_r2d_draft.blood` arm 3, which charges main + dflash weights + KV + `DFLASH_SCRATCH_BYTES`
+    + co-resident and not yet rings/selector/taps) prints 9.77 GB headroom on the 32 GiB card.
+    Pick the cap or the suffix capture in Stage 2 and re-run that arm with the choice charged.

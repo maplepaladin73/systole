@@ -15,6 +15,9 @@
 ///   cpu 3: source structure — hooks only behind `taps.live`, final-visit layer sets counted
 ///          per forward, all capture copies in the guarded helpers, one lazy allocation per
 ///          schedule, serve untouched, shim copy is stream-ordered cudaMemcpyAsync.
+///   cpu 4: the pass-0 predicate — with the loop on only 1 and 13 are final in pass 0 (25 is
+///          core, 37/49 coda); with the loop off (production BLOOD_LOOP=off) pass 0 runs the
+///          whole model, so 25/37/49 are final there too.
 /// GPU arms (never run in a CPU window; pack + GPU required):
 ///   g1: DraftTaps.empty() is inert — prefill64, prefill and res4 logits bitwise equal to the
 ///       default call and launch counts equal.
@@ -164,12 +167,16 @@ test "r2d tap cpu 3 (CPU): hooks are behind taps.live and final-visit only; capt
 
         // final-visit hooks: pass 0 (1, 13), core (25), coda (37, 49); prefill64 has one forward,
         // glimmer_resident.blood has four (prefill, res4, res, l8) -> 5 forwards total
-        assert r2t_count(pre, "if taps.live && (l == 1u64 || l == 13u64)") == 1u64
+        assert r2t_count(pre, "if taps.live && draft_tap_pass0(l, looping)") == 1u64
         assert r2t_count(pre, "if taps.live && l == 25u64") == 1u64
         assert r2t_count(pre, "if taps.live && (l == 37u64 || l == 49u64)") == 1u64
-        assert r2t_count(res, "if taps.live && (l == 1u64 || l == 13u64)") == 4u64
+        assert r2t_count(res, "if taps.live && draft_tap_pass0(l, looping)") == 4u64
         assert r2t_count(res, "if taps.live && l == 25u64") == 4u64
         assert r2t_count(res, "if taps.live && (l == 37u64 || l == 49u64)") == 4u64
+        // all five forwards call the shared pass-0 predicate (1 in prefill64, 4 in resident)
+        assert r2t_count(dflash, "pub fn draft_tap_pass0(l: u64, looping: bool) -> bool") == 1u64
+        assert r2t_count(pre, "draft_tap_pass0(l, looping)") == 1u64
+        assert r2t_count(res, "draft_tap_pass0(l, looping)") == 4u64
         assert r2t_count(pre, "if taps.live &&") == 3u64
         assert r2t_count(res, "if taps.live &&") == 12u64
         assert r2t_count(pre, "draft_taps_capture_rows(") == 3u64
@@ -199,6 +206,48 @@ test "r2d tap cpu 3 (CPU): hooks are behind taps.live and final-visit only; capt
         assert r2t_count(cuda, "fn copy_at(dst: Buffer, dst_byte: u64, src: Buffer, src_byte: u64, bytes: u64) fails { Error }") == 2u64
         assert pkg.contains("\"bi_copy_at\",")
         std.sys.Stdio.write_out("  PASS: taps guarded, final-visit counted, 3 lazy schedule allocations, 27 threaded calls\n") catch { _ => () }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// cpu 4: the pass-0 predicate, loop-on vs loop-off (production)
+// ------------------------------------------------------------------------------------------------
+
+test "r2d tap cpu 4 (CPU): pass-0 predicate — loop on captures 1/13; loop off adds 25/37/49 in pass 0" {
+    provide { std.sys.Host } {
+        // loop on: 1 and 13 are final in pass 0; 25 is core, 37/49 are coda (not pass 0)
+        assert draft_tap_pass0(1u64, true)
+        assert draft_tap_pass0(13u64, true)
+        assert !draft_tap_pass0(25u64, true)
+        assert !draft_tap_pass0(37u64, true)
+        assert !draft_tap_pass0(49u64, true)
+        assert !draft_tap_pass0(0u64, true)
+        assert !draft_tap_pass0(2u64, true)
+        assert !draft_tap_pass0(26u64, true)
+        assert !draft_tap_pass0(50u64, true)
+        // loop off (production BLOOD_LOOP=off): pass 0 runs 0..N_LAYER, so all five tap layers
+        // are final there; every non-tap layer is false in both modes
+        for l in 0..N_LAYER {
+            let want = l == 1u64 || l == 13u64 || l == 25u64 || l == 37u64 || l == 49u64
+            assert draft_tap_pass0(l, false) == want
+            assert draft_tap_pass0(l, true) == (l == 1u64 || l == 13u64)
+        }
+        // the core (l == 25) and coda (l == 37 || l == 49) predicates name exactly taps 2 and 3/4
+        for l in 0..N_LAYER {
+            assert (l == 25u64) == (l == DFLASH_TAPS[2])
+            assert (l == 37u64 || l == 49u64) == (l == DFLASH_TAPS[3] || l == DFLASH_TAPS[4])
+        }
+        // every tap layer is captured by exactly one final-visit hook in each loop mode:
+        // loop off -> all five in pass 0; loop on -> 1/13 pass 0, 25 core, 37/49 coda
+        for j in 0..5u64 {
+            assert draft_tap_pass0(DFLASH_TAPS[j], false)
+            let core = DFLASH_TAPS[j] == 25u64
+            let coda = DFLASH_TAPS[j] == 37u64 || DFLASH_TAPS[j] == 49u64
+            let pass0 = DFLASH_TAPS[j] == 1u64 || DFLASH_TAPS[j] == 13u64
+            assert pass0 || core || coda
+            assert !(pass0 && core) && !(pass0 && coda) && !(core && coda)
+        }
+        std.sys.Stdio.write_out("  PASS: pass-0 predicate — loop on {1,13}, loop off {1,13,25,37,49}\n") catch { _ => () }
     }
 }
 
@@ -351,6 +400,9 @@ test "r2d tap g1 (GPU): DraftTaps.empty() is inert — prefill64, prefill and re
 // g2: live taps — finite, non-zero, shape, causal prefix
 // ------------------------------------------------------------------------------------------------
 
+// Runs in either loop mode: with BLOOD_LOOP off all five taps fire in pass 0 (the predicate
+// draft_tap_pass0), with it on they fire in pass 0 / core / coda; the causal-prefix property is
+// the same in both.
 test "r2d tap g2 (GPU): live taps capture all five layers — finite, non-zero, cap-shape, and rows=1 equals row 0 of rows=8 bitwise" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
@@ -466,8 +518,14 @@ test "r2d tap g2 (GPU): live taps capture all five layers — finite, non-zero, 
 // g3: layer 25 is the core (final) visit, not pass 0
 // ------------------------------------------------------------------------------------------------
 
+// Only meaningful with the loop on: with BLOOD_LOOP=off (production) layer 25's only and final
+// visit is in pass 0, so its tap equals the pass-0 replay; the arm skips rather than fails there.
 test "r2d tap g3 (GPU): layer-25 tap is the core visit — differs from the pass-0 replay; layer-13 tap equals it bitwise" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        if !loop_enabled() {
+            std.sys.Stdio.write_out("  SKIP: BLOOD_LOOP=off -- g3 asserts the looped core visit of layer 25; rerun with BLOOD_LOOP=on\n") catch { _ => () }
+            return
+        }
         let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
         let p = pack.open(path)?
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }

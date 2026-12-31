@@ -808,9 +808,10 @@ pub fn forward_prefill64(
             }
         }
         layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async, wide)?
-        // D2 stage 1: final-visit taps for layers 1 and 13 (pass 0 only). Layer 25 is final in
-        // the core loop and 37/49 in the coda, so no tap fires for them here.
-        if taps.live && (l == 1u64 || l == 13u64) {
+        // D2 stage 1: final-visit taps in pass 0: layers 1 and 13 always; 25, 37 and 49 too
+        // when the loop is off (pass 0 runs the whole model). With the loop on, 25 is final in
+        // the core loop and 37/49 in the coda, captured by the hooks below instead.
+        if taps.live && draft_tap_pass0(l, looping) {
             draft_taps_capture_rows(taps, draft_tap_slot(l), rows, r.resid)?
         }
     }
