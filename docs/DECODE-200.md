@@ -143,7 +143,8 @@ Secondary targets (same program):
   113.8 -> 125.3, filler-458 (a = 1.48) unchanged (the adaptive gate declines to fold),
   outputs token-identical. Re-enable by default only after DFlash lifts acceptance: the fold
   is the multiplier on D2 (5.75 tok/window at W=16: verify+host ~34 ms -> ~170 tok/s; W=8
-  window ~24 ms is the 200 tok/s envelope).
+  window ~24 ms is the 200 tok/s envelope). Deployed `BLOOD_SPEC_FOLD=on` for greedy lanes
+  (PR #113); sampling lanes keep the stock layout.
 - Gates: token-identical greedy vs eager; verify-step time; served A/B (spec on/off, 4-lane
   aggregate). D1 alone cannot reach 200 — it is the multiplier on D2.
 

@@ -953,8 +953,12 @@ pub fn batch_step_duty(
     for i in 0..4u64 {
         if slots[i].state is .Decode && slots[i].out.len() < slots[i].want {
             decoding_after = decoding_after + 1u64
+            // Greedy lanes only: the fold's parity has been measured end-to-end on greedy
+            // requests (temperature <= 0), and a sampling lane keeps the stock verify+step
+            // layout it shipped with.
             if slots[i].want - slots[i].out.len() < 2u64 || slots[i].counts.len() != 0u64
                 || !slots[i].spec || slots[i].logits.len() != VOCAB_ROWS
+                || slots[i].temperature > 0.0f32
                 || !spec_fold_pays(pace.timing[i].spec_runs, pace.timing[i].spec_toks) {
                 fold_every = false
             }
