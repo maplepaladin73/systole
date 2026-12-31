@@ -243,6 +243,64 @@ only when `a > 4·V/S ≈ 4.9`; the n-gram's 1.5-3.8 is below that (single-lane 
    8-row GEMM (21.5 ms whole verify), head batching, and elem fusion.
 3. Multi-lane: with 4 concurrent speculating lanes one needs DFlash-2-class acceptance (≥ 5)
    or a cross-lane batched verify; a scheduler that only lets a lone busy lane speculate
-   (`BLOOD_SPEC_ALWAYS` currently turns it on for every `spec:true` request) is candidate D1e.
+   (`BLOOD_SPEC_ALWAYS` currently turns it on for every `spec:true` request) is candidate D1f
+   (measured in §9 below, deployed as `BLOOD_SPEC_GATE=2`).
 4. W=4 is not worth a run: `vw ≤ 8` takes the same 8-row `tma` path but offers fewer draft
    slots; W=12/16 cost the p64 kernel (31.4 ms) for at most 8 extra rows.
+
+## 9. Multi-lane speculation gate (D1f) — measured, deployed as BLOOD_SPEC_GATE=2
+
+§8 left a scheduler problem: with `BLOOD_SPEC_ALWAYS=1` every `spec:true` request speculates,
+but a verify is a weight pass for one lane while the step is one pass shared by all decoding
+lanes. With `n` decoding lanes and acceptance `a` tokens/verify, aggregate speculation beats
+eager only when `a > n·V/S`; for W=8, `V = 21.5 ms` (8-row tma verify) and `S = 17.4 ms`
+(step): ~1.25 at one lane, ~2.5 at two, ~3.7 at three, ~4.9 at four.
+
+**Change.** `BLOOD_SPEC_GATE=<u64>` (default 0 = off, the shipped schedule): a verify pick is
+skipped when the number of lanes in Decode with tokens still wanted exceeds the gate. When
+skipped, the ordinary four-lane step runs and emits the same greedy token (the spec lane's
+correction token); the lane keeps its `spec` flag and resumes verifying once the decoding count
+falls. Pure helper `spec_gate_allows(gate, decoding)` in `glimmer_timing.blood`, asserted by
+the CPU gate `zz_s34_spec` (test "s49 the spec gate").
+
+**Window** (2026-12-31 ~11:17 and ~11:20 EST, `feat/spec-gate` atop main `fa618c3`; same
+production flags with K=8 W=8 FEED=1 ALWAYS=1 plus timing flags; one dev server start per gate
+value, seat restored after each window). Decode tok/s aggregate = completion tokens / wall
+(prefill included); periodic prompts are the 1k filler (acceptance 2.0-3.0), natural is the
+repetitive 905-token prompt (acceptance 4.4-5.0).
+
+| case | gate 0 (off) | gate 1 | gate 2 | eager |
+|---|---|---|---|---|
+| single lane, periodic (458) | 72.1-72.0 | 71.9 | 71.8-71.4 | 50.6-50.7 |
+| 2 lanes, periodic (1k) | 69.7 / 68.0 | 67.6 | 69.5 / 67.6 | 67.4 / 67.6 |
+| 2 lanes, natural (905) | 95.5 / 96.6 | 69.7 | 98.8 / 95.6 | 67.1 / 66.0 |
+| 4 lanes, periodic (1k) | 85.8 / 85.6 | 97.9 | 97.5 / 97.3 | 98.7 / 97.6 |
+
+(gate 0/1/2 columns: first value window 11:17, second value window 11:20 where a cell was
+re-run; single-lane acceptance 1.91, 22 verifies in all configs.)
+
+**Reading.**
+- Single lane: unchanged (72 tok/s; gate 1/2 both allow the lone lane).
+- 4 lanes: gate 1 and gate 2 restore eager speed (85.6 -> 97.5, +14%), the verify pick is
+  skipped (lane counters verify=0, except a few verifies in the moment before the other lanes
+  start decoding, e.g. lane 3 verifies=3 acc 1.0 at gate 2).
+- 2 lanes, periodic: pair speculation is neutral (67.6 vs eager 66-67.6) at gate 2; gate 1
+  blocks it and lands on eager.
+- 2 lanes, natural: pair speculation wins +42% (98.8 vs 66.0 eager; acceptance 4.4-5.0 is
+  above the two-lane break-even 2.5); gate 1 kills that win (69.7). This is why the deployed
+  value is **2**, not 1: a pair of high-acceptance lanes speculates, 3-4 lanes fall back to
+  the shared step.
+- Parity: single-lane and 2-lane greedy completions are byte-identical across gate 1/2 and
+  gate 0; 4-lane completions differ across window runs at near-ties even with eager-only
+  requests (batch composition / lane assignment changes float summation order; seen on the
+  live seat too when the four prompts differ). This is independent of the gate and is noted
+  as a follow-up (deterministic batch math), not a gate regression.
+
+**Deployed.** `deploy/env.production`: `BLOOD_SPEC_GATE=2` added next to K=8/W=8. Effect on
+the live seat: a lone request keeps the 72 tok/s W=8 verify; a busy batch no longer slows down
+when requests carry `spec:true` (4-lane periodic 85.6 -> 97.5). Next candidates: gate by the
+lane's recent acceptance (a > n·V/S adaptive) rather than lane count alone; DFlash acceptance
+(~5.75 tokens/window) would lift 4-lane speculation above the break-even line (a > 4.9).
+
+Logs: window gate_window_20261231_111711.log / gate_window_20261231_112025.log and the
+per-config reports (private run logs, not in the repository).

@@ -578,6 +578,9 @@ pub fn batch_step_duty(
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
+    // s49: the multi-lane gate (BLOOD_SPEC_GATE): a verify is its own weight pass for one lane,
+    // so it is only scheduled while at most `spec_gate` lanes are decoding; 0 = off (shipped).
+    let spec_gate = spec_gate_env()
     // R2-A3: the runtime prefill chunk width (BLOOD_PREFILL_CHUNK, default CHUNK_WIDE), read once
     // an iteration like the others; the chunk branch below sizes its chunk with `chunk_w`.
     let chunk_w = prefill_chunk_wide()
@@ -628,7 +631,13 @@ pub fn batch_step_duty(
     // the draw a draft would have to reproduce changes underneath it. Temperature is not a bar
     // (8.58): the seeded draw is a function of the row and the position, so the draft and the
     // acceptance walk can reproduce it exactly, which is what makes speculation lossless.
-    if spec && pick_at == 4u64 {
+    let decoding_n = 0u64
+    for i in 0..4u64 {
+        if slots[i].state is .Decode && slots[i].out.len() < slots[i].want {
+            decoding_n = decoding_n + 1u64
+        }
+    }
+    if spec && pick_at == 4u64 && spec_gate_allows(spec_gate, decoding_n) {
         for i in 0..4u64 {
             if slots[i].state is .Decode && slots[i].want - slots[i].out.len() >= 2u64
                 && slots[i].counts.len() == 0u64
@@ -1207,6 +1216,9 @@ pub fn batch_step_duty8(
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
+    // s49: the multi-lane gate (BLOOD_SPEC_GATE): a verify is its own weight pass for one lane,
+    // so it is only scheduled while at most `spec_gate` lanes are decoding; 0 = off (shipped).
+    let spec_gate = spec_gate_env()
     // R2-A3: the runtime prefill chunk width, read once an iteration like the others.
     let chunk_w = prefill_chunk_wide()
     for i in 0..LANES8 {
@@ -1244,7 +1256,13 @@ pub fn batch_step_duty8(
     }
 
     // Speculative verify chunks (8.37), same eligibility, over eight slots.
-    if spec && pick_at == LANES8 {
+    let decoding_n = 0u64
+    for i in 0..LANES8 {
+        if slots[i].state is .Decode && slots[i].out.len() < slots[i].want {
+            decoding_n = decoding_n + 1u64
+        }
+    }
+    if spec && pick_at == LANES8 && spec_gate_allows(spec_gate, decoding_n) {
         for i in 0..LANES8 {
             if slots[i].state is .Decode && slots[i].want - slots[i].out.len() >= 2u64
                 && slots[i].counts.len() == 0u64
@@ -1670,6 +1688,9 @@ pub fn batch_step_duty16(
     let spec_w = spec_w_env()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
+    // s49: the multi-lane gate (BLOOD_SPEC_GATE): a verify is its own weight pass for one lane,
+    // so it is only scheduled while at most `spec_gate` lanes are decoding; 0 = off (shipped).
+    let spec_gate = spec_gate_env()
     // R2-A3: the runtime prefill chunk width, read once an iteration like the others.
     let chunk_w = prefill_chunk_wide()
     for i in 0..LANES16 {
@@ -1707,7 +1728,13 @@ pub fn batch_step_duty16(
     }
 
     // Speculative verify chunks (8.37), same eligibility, over eight slots.
-    if spec && pick_at == LANES16 {
+    let decoding_n = 0u64
+    for i in 0..LANES16 {
+        if slots[i].state is .Decode && slots[i].out.len() < slots[i].want {
+            decoding_n = decoding_n + 1u64
+        }
+    }
+    if spec && pick_at == LANES16 && spec_gate_allows(spec_gate, decoding_n) {
         for i in 0..LANES16 {
             if slots[i].state is .Decode && slots[i].want - slots[i].out.len() >= 2u64
                 && slots[i].counts.len() == 0u64
