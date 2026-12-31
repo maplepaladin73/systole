@@ -6,9 +6,11 @@ basalt's, and only the order changes.
 
 ## What the source is
 
-`Amuse-Glummer-30B-v1-NVFP4.basalt` (our fine-tune of `Muse-Glimmer-1.5-30B-NVFP4`, itself the
-`MIXED_PRECISION` export from NVIDIA Model Optimizer of Meta's quantisation-aware trained weights).
-Verified by reading it with `prototype/tools/pack_ref.py`, our own reader:
+`Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt` — Meta's `MIXED_PRECISION` export from NVIDIA Model
+Optimizer of the quantisation-aware trained weights, with the DFlash 2 drafter and the vision tower
+stored in the same file (`v.*`). The earlier fine-tune (`Amuse-Glummer-30B-v1-NVFP4.basalt`) and the
+layer-loop adapter are retired: the loop brought no quality gain (2026-12-30), and the engine runs the
+base Glimmer. Verified by reading it with `prototype/tools/pack_ref.py`, our own reader:
 
 - Container: 64 KiB header (`BASALTMF`, v2) then 128-byte section entries; 7 sections, 19.31 GB.
   `meta` is 9.7 MB of JSON; `gguf` is 19,275 MB of tensor bytes; `tokenizer/*` carries vocab, merges,

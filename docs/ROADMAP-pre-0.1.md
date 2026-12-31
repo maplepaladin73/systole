@@ -1,5 +1,11 @@
 # systole — roadmap
 
+> **Status note (2026-12-30).** This is the original pre-0.1 plan, kept as history. Two items are
+> retired: the loop adapter (item 10, C6) — a layer-loop pass brought no quality gain, so the engine
+> runs the base Muse Glimmer 1.5 30B Unbound NVFP4 with the loop off — and the fine-tuned pack
+> (`Amuse-Glummer-30B-v1-NVFP4.basalt`) it was written against. The open capability from this list
+> is vision (item 8, C5): see `docs/VISION-STUDY.md`.
+
 ## The aim
 
 **Replace `basalt` with systole, serving our own fine-tuned model, on our own GPU.** Then run the same
@@ -77,8 +83,9 @@ are about being *this* engine on *this* model.
    and 10% acceptance come from.
 8. **Vision**: the projector in the pack, plus the encoder.
 9. **Grammar-constrained sampling.**
-10. **The loop adapter**: a LoRA-style safetensors adapter applied twice per token. Not in the pack;
-    it is a separate file.
+10. **The loop adapter** *(retired 2026-12-30)*: a LoRA-style safetensors adapter applied twice per
+    token. Not in the pack; it is a separate file. It ran, and brought no quality gain — the engine
+    serves the base Glimmer with the loop off.
 
 ## Phase A — finish the seed's plumbing (2B, Q8_0)
 
@@ -200,7 +207,7 @@ and the four-lane path is correctness-only.
   one lane on the 30B.
 - **C3 Speculative decoding with the pack's drafter.** *Accept when* acceptance rate and net tok/s are
   within 10% of basalt's on the same prompt.
-- **C4 Grammar-constrained sampling**, **C5 vision**, **C6 the loop adapter**.
+- **C4 Grammar-constrained sampling**, **C5 vision**, **C6 the loop adapter (retired)**.
 - **C7 The number that matters.** The bar is 84-110 tok/s on the 30B; the 2B does 156 today. Beating
   basalt on the 30B is the point of the project, and the way there is the launch overhead: 142 launches
   and 142 blocking downloads per token are what hold the card at 33% duty cycle. Fusing the projections
