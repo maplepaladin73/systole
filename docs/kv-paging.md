@@ -94,10 +94,10 @@ full-cap KV. (Exact numbers print in the gate log.)
 ## Gate commands (GPU window)
 
 ```
-cd /home/robert/kpwt/prototype
-export PATH=/home/robert/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+cd $HOME/kpwt/prototype
+export PATH=$HOME/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
 blood test zz_s46_paging.blood --release --show-output            # arms 1-4
-BLOOD_PACK=/home/robert/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
+BLOOD_PACK=$HOME/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
   blood test zz_s46_paging.blood --release --show-output -k 'arm 5' # engine arm
 # served VRAM A/B at 262144: start the server from this worktree with BLOOD_KV_PAGED=1 vs unset
 # and read the startup 'kv paged: per lane ...' / 'kv bytes:' lines.

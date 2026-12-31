@@ -31,9 +31,9 @@
 ///
 /// Commands (GPU window; run in the worktree's prototype dir; the flag itself is exercised through
 /// the constructors' `paged` argument, so no env is needed for the gate -- but the served A/B sets it):
-///   cd /home/robert/kpwt/prototype; export PATH=/home/robert/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
+///   cd $HOME/kpwt/prototype; export PATH=$HOME/.blood/bin:$PATH LIBRARY_PATH=/tmp:$LIBRARY_PATH
 ///   blood test zz_s46_paging.blood --release --show-output                       # arms 1-4 (arms need no pack)
-///   BLOOD_PACK=/home/robert/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
+///   BLOOD_PACK=$HOME/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
 ///     blood test zz_s46_paging.blood --release --show-output -k 'arm 5'          # engine arm
 ///   # served A/B (VRAM per lane at 262144, flag on vs off), server from this worktree's build:
 ///   BLOOD_KV_PAGED=1 BLOOD_PACK=<pack> BLOOD_SERVE4_PORT=8011 <server binary>     # startup prints 'kv paged: per lane ...'

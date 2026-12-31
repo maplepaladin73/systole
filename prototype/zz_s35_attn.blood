@@ -41,7 +41,7 @@
 ///        g2 int8 run without the flag (two processes -- the shim reads the env once at init).
 ///
 /// GPU window commands (never run in a CPU window; the GPU is busy):
-///   cd prototype && BLOOD_PACK=/home/robert/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
+///   cd prototype && BLOOD_PACK=$HOME/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
 ///     blood test zz_s35_attn.blood --release --show-output -k "s35"
 ///   BLOOD_KV_I16=1 ... -k "s35 g2"        (i16 arms; also exercises the fmt-2 put/attend paths)
 ///   BLOOD_ATTN_F32=1 ... -k "s35 g3"     (accurate-exp arm; compare against the same run off)

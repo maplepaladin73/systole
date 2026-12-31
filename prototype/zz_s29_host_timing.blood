@@ -26,7 +26,7 @@
 /// a stock run, so the stock path is byte-identical.
 ///
 /// Command (GPU window, BLOOD_PACK set):
-///   BLOOD_HOST_TIMING=1 BI_LAUNCH_TIME=1 BLOOD_PACK=/home/robert/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
+///   BLOOD_HOST_TIMING=1 BI_LAUNCH_TIME=1 BLOOD_PACK=$HOME/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
 ///     blood test zz_s29_host_timing.blood --release --show-output
 namespace glimmer
 

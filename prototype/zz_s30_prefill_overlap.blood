@@ -33,7 +33,7 @@
 /// with the flags on shows the saved ms/chunk directly against the stock lines.
 ///
 /// Command (GPU window, BLOOD_PACK set; flags may also be set here to exercise arm D):
-///   BLOOD_HOST_TIMING=1 BI_LAUNCH_TIME=1 BLOOD_PACK=/home/robert/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
+///   BLOOD_HOST_TIMING=1 BI_LAUNCH_TIME=1 BLOOD_PACK=$HOME/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
 ///     blood test zz_s30_prefill_overlap.blood --release --show-output
 namespace glimmer
 

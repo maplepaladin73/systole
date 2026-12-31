@@ -1,38 +1,23 @@
-# systole-muse.service -- systemd USER unit: systole (blood) four-lane serve4 serving
-# Muse Glimmer 1.5 on robert2's RTX 5090 at 192.168.68.50:8011 (the server binds
-# 0.0.0.0:8011; 192.168.68.50 is enp6s0 on this host).
+# systole-muse.service -- systemd USER unit: systole (Blood) four-lane serve4 serving
+# Muse Glimmer 1.5 on an RTX 5090 (:8011, loopback or LAN).
 #
-# Mirrors the existing ~/.config/systemd/user/basalt-muse.service pattern (same
-# Type / WorkingDirectory / ExecStart / Restart / [Install] shape) but runs the blood
-# toolchain instead of the basalt binary, and sources its environment from
-# deploy/env.production in this repository via EnvironmentFile=.
+# `%h` is systemd's specifier for the user's home directory, so this file carries no
+# host-specific paths. The toolchain path and the model pack are set in the
+# [Service] Environment= lines below (they need the home directory, which an
+# EnvironmentFile cannot expand); the rest of the environment comes from
+# deploy/env.production via EnvironmentFile=.
 #
 # Install (full procedure in deploy/RUNBOOK.md):
-#   install -m 644 /home/robert/prodwt/deploy/systole-muse.service ~/.config/systemd/user/systole-muse.service
+#   install -m 644 deploy/systole-muse.service ~/.config/systemd/user/systole-muse.service
 #   systemctl --user daemon-reload
 #
-# WorkingDirectory is the DEDICATED WORKTREE /home/robert/prodwt (branch vibe/prod-unit,
-# pinned at origin/main 622d017), NOT /home/robert/systole/prototype: the main checkout is a
-# moving branch (vibe/step-opt @ 4b46af8 at writing time) and the unit must run the exact
-# reviewed commit. Pointing the unit at the main checkout instead is a one-line edit here
-# (plus the EnvironmentFile= path below). Do not `git worktree prune` prodwt while this
-# unit is installed.
+# WorkingDirectory is the dedicated deployment worktree ~/prodwt2, not the main
+# checkout: the unit must run the exact reviewed commit. Point it at another
+# worktree by editing the WorkingDirectory= line. Do not `git worktree prune` that
+# worktree while this unit is installed.
 #
-# Memory note (RTX 5090, 32.6 GB): pack ~19.3 GB on the card + 262144 ctx x 4 lanes KV pair
-# ~5.4 GB (5.35 GB per docs/serve8-design.md's memory math) + ~0.7 GB scratch => ~25.4 GB
-# resident for systole, plus comfy (pid 1064000) co-resident ~1.3 GB => ~26.7 GB total,
-# ~5.9 GB headroom. If comfy grows past ~11 GB, set BLOOD_SERVE4_CTX=131072 in
-# deploy/env.production (KV pair halves to ~2.7 GB) and restart this unit -- see
-# deploy/RUNBOOK.md section 6.
-
-#
-# NOTE on ExecStart resolution: at runtime systemd (>=250; robert2 runs 259) resolves a
-# non-absolute ExecStart command against the $PATH supplied by the unit itself via
-# EnvironmentFile= (our env.production puts /home/robert/.blood/bin first), so
-# `blood` resolves to /home/robert/.blood/bin/blood. `systemd-analyze verify` always
-# uses the fixed compile-time default path and will warn "Command blood is not executable"
-# for this unit -- that warning is expected and harmless; do not "fix" it by changing
-# ExecStart.
+# The ExecStart command is absolute (%h/.blood/bin/blood), so the unit does not depend
+# on the environment file's PATH to find the toolchain.
 
 [Unit]
 Description=Systole server - Muse Glimmer 1.5 four-lane serve4 on RTX 5090 (:8011)
@@ -40,9 +25,11 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/robert/prodwt/prototype
-EnvironmentFile=/home/robert/prodwt/deploy/env.production
-ExecStart=blood run blood_inference.main --release
+WorkingDirectory=%h/prodwt2/prototype
+Environment=PATH=%h/.blood/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
+Environment=BLOOD_PACK=%h/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt
+EnvironmentFile=%h/prodwt2/deploy/env.production
+ExecStart=%h/.blood/bin/blood run blood_inference.main --release
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=60

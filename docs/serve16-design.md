@@ -74,8 +74,8 @@ off), plus `BLOOD_KV_PAGED=1` for the 262144 serve, `BLOOD_PACK`.
 ## 5. GPU window (main session only; never run by a worker)
 
 ```sh
-cd /home/robert/s16wt/prototype
-export PATH=/home/robert/.blood/bin:$PATH LIBRARY_PATH=/tmp:
+cd $HOME/s16wt/prototype
+export PATH=$HOME/.blood/bin:$PATH LIBRARY_PATH=/tmp:
 blood check                                    # ok: check
 # gate, flag on, full-context parity + VRAM with paged KV:
 BLOOD_SERVE16=1 BLOOD_KV_PAGED=1 BLOOD_PACK=<pack> BLOOD_S48_CTX=262144 \
@@ -88,7 +88,7 @@ env BLOOD_PACK=<pack> BLOOD_SERVE16=1 BLOOD_SERVE16_PORT=8011 BLOOD_SERVE16_CTX=
   BLOOD_KV_PAGED=1 BLOOD_GLIMMER_DEVICE=1 $BASEFLAGS nohup blood run blood_inference.main --release &
 curl -s -m 3 http://127.0.0.1:8011/health          # lanes_free:16
 nvidia-smi --query-gpu=memory.used --format=csv,noheader   # VRAM at 262144 paged + 16 lanes
-python3 /home/robert/bench_agg16.py                 # 16 concurrent 64-token requests, agg tok/s
-python3 /home/robert/quick_eval.py http://127.0.0.1:8011/v1 glummer quick16.jsonl 24 16 3072 20261225
+python3 $HOME/bench_agg16.py                 # 16 concurrent 64-token requests, agg tok/s
+python3 $HOME/quick_eval.py http://127.0.0.1:8011/v1 glummer quick16.jsonl 24 16 3072 20261225
 # compare: serve8 agg 224.6 tok/s, serve4 agg 169.4 tok/s (s43)
 ```

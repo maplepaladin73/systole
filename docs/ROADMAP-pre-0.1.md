@@ -147,7 +147,7 @@ Acceptance criteria are the point; each item is done when its test passes.
 
 ## The arithmetic of the finish line: 4 lanes of 262144 positions
 
-Rob's target is Glummer looped, serving four lanes of 262144 positions on this one card. That number decides
+The owner's target is Glummer looped, serving four lanes of 262144 positions on this one card. That number decides
 the design, so it is worth writing down before the code exists, in bytes:
 
 | what | per position, per layer | 4 lanes x 262144 |
@@ -215,7 +215,7 @@ and the four-lane path is correctness-only.
 - **D2 MoE routing and expert streaming**, for the model after this one: the target here is dense, so
   nothing in Phase B or C needs a router. Then tier the expert weights across VRAM → system RAM → SSD
   and stream only the routed experts per token, which is the technique Christopher Owen's experiments
-  describe (referenced in the DGX Spark forum's DeepSeek-V4.1-Flash thread). **Rob has the reference; do
+  describe (referenced in the DGX Spark forum's DeepSeek-V4.1-Flash thread). **The owner has the reference; do
   not build this from a forum summary.** *Accept when* a model whose experts exceed one card's VRAM
   generates at a rate worth serving.
 - **D3 Split one model across both machines** (layer split first, expert split second) and measure the
@@ -231,7 +231,7 @@ hardcoded ids is a seed, not a release.
 
 - **2026-12-25 — name: systole.** Phases are diastole (prefill) and systole (decode). Repo renamed from
   `blood-inference-engine`.
-- **2026-12-25 — maintenance window, `basalt` stopped on Rob's word.** 26.3 GB freed, 29.3 GB free,
+- **2026-12-25 — maintenance window, `basalt` stopped on the owner's word.** 26.3 GB freed, 29.3 GB free,
   ComfyUI's models unloaded. Restart with `~/maintenance/restart-basalt.sh` on the host; the
   transient unit's definition is saved beside it. **`basalt` is down until that script runs**, and B3
   needs it up again to capture the reference fixture.

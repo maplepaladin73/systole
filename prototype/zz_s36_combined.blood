@@ -46,7 +46,7 @@
 ///             twin's answers (the lossless-verify machinery g1 needs at a wrapping ctx).
 ///
 /// GPU window commands (never run in a CPU window; the GPU is busy):
-///   cd prototype && BLOOD_PACK=/home/robert/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
+///   cd prototype && BLOOD_PACK=$HOME/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt \
 ///     BLOOD_SPEC_K=16 BLOOD_SPEC_W=16 BLOOD_SPEC_ALWAYS=1 BLOOD_SPEC_FEED=1 BLOOD_KV_I16=1 \
 ///     blood test zz_s36_combined.blood --release --show-output -k "s36"
 ///   (same without BLOOD_KV_I16 for the int8 arm of g1 -- g1 must pass in BOTH envs; g3 and g4

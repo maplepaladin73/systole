@@ -5,7 +5,7 @@ phases are diastole (the prompt pass, which fills the cache) and systole (decode
 `research/blood-inference-engine` and only gets renamed at publication. The plan lives in
 `ROADMAP.md` beside this file; read that first if you want the forward view rather than the history.
 
-Written 2026-12-25 by Emily (main agent) for a cloud model taking over.
+Written 2026-12-25 by the main agent for a cloud model taking over.
 Read this top to bottom before touching anything. It is self-contained.
 
 **Update 2026-12-25 (the cloud model that took over):** step 2b is complete — the full
@@ -38,7 +38,7 @@ That one holds only `research/blood-inference-engine` (31 files, with the histor
 has for that folder), produced with `git subtree split -P research/blood-inference-engine`. Nothing
 about this project is public: an anonymous request for the repo returns 404.
 
-It stays private until Rob says otherwise. To publish, the only step is flipping visibility:
+It was private at writing; the only step to publish is flipping visibility:
 `gh repo edit maplepaladin73/systole --visibility public`.
 
 **the host has no GitHub credentials**, so pushes go out from the Mac, where `gh` is logged in as
@@ -63,7 +63,7 @@ bundle's head.
 unit, `gl-loop-serve.service`, running a 30B NVFP4 model, and it held 26.3 GB of the 32.6 GB card.
 Restart it with `~/maintenance/restart-basalt.sh` on the host, or re-create the unit with the
 `systemd-run` line in the comment at the top of that script; the captured unit file sits beside it. Do
-not leave the card in this state without telling Rob.
+not leave the card in this state without telling the owner.
 
 `/tmp/engine-push` is a clone of the bundle standing in for the Mac copy; it lives in `/tmp`, so
 re-create it from the bundle if it is gone. Do not add a remote to the workspace repo itself: its
@@ -84,8 +84,8 @@ spec-16, vision and grammar. The old framing against Atlas' ~30-35 tok/s ceiling
 wrong engine to beat. `ROADMAP.md` carries the gap list and the phases; this file carries the history and
 the traps.
 
-Owner: Rob (Gateway owner, Ottawa). Budget-conscious: no new paid services
-without his OK. No optional extras; he wants measurable results.
+Owner: the gateway owner. Budget-conscious: no new paid services
+without the owner's OK. No optional extras; the owner wants measurable results.
 
 ---
 
@@ -438,7 +438,7 @@ These are cheap now and expensive later. Step 3 deliberately did **not** solve t
 
 ### Step 4a — LFM3 forward pass with device matvecs — DONE 2026-12-25
 
-Rob's gate-1 decision: step 4 starts with the LFM3 GPU port (the CPU engine is the
+The owner's gate-1 decision: step 4 starts with the LFM3 GPU port (the CPU engine is the
 oracle) and must stay inside the ~3.2 GB of free VRAM without disturbing the 28.5 GB
 another workload holds.
 
@@ -500,7 +500,7 @@ scale error in `gpu_matvec` fails the parity test.
 
 ### Step 4b — Q8_0 resident + NVRTC kernels (in progress 2026-12-25)
 
-Rob's instruction: keep going on the GPU, and ComfyUI may be paused to free VRAM.
+The owner's instruction: keep going on the GPU, and ComfyUI may be paused to free VRAM.
 
 **What actually holds the card** (measured, not assumed): total 32 GB, free 2.75 GB.
 `basalt --serve` with Amuse-Glumme-30B-NVFP4 holds 26,264 MiB and is **not ours to
@@ -565,7 +565,7 @@ Atlas baseline on Spark pair: ~30-35 tok/s decode, ~1.0-1.5K prefill.
    toolchain (`blood toolchain use 0.0.21`) and re-verify after any update.
 2. **No CUDA bindings exist** — step 3 must be written. Scope it as a package,
    not a compiler change. If an FFI pattern (e.g. `c_sources` with nvcc) fails,
-   document the failure and report to Rob — don't try to bypass.
+   document the failure and report to the owner — don't try to bypass.
 3. **Hybrid LFM3** is not the MoE target — don't build the whole engine around
    its shortconv schedule. Treat it as plumbing test.
 4. **GPU kernels need CUDA C++** — Blood doesn't compile to PTX. Budget for
@@ -585,16 +585,16 @@ Atlas baseline on Spark pair: ~30-35 tok/s decode, ~1.0-1.5K prefill.
 
 ---
 
-## 9. Rules of engagement (from Rob's standing rules)
+## 9. Rules of engagement (from the owner's standing rules)
 
 - **Automatic/agent tasks never install new software** — write a proposal, let
-  Rob install. (No sudo here anyway.)
-- **Ask Rob first** for: email/WhatsApp/Discord/public posts, purchases,
+  the owner install. (No sudo here anyway.)
+- **Ask the owner first** for: email/WhatsApp/Discord/public posts, purchases,
   deleting, account changes, risky actions, edits to SOUL/AGENTS/USER/MEMORY.
 - **One model at a time on the Spark pair; manual start only.** Never start
-  `atlas-bree`, never restart the pair unprompted. If down, tell Rob.
-- Keep the chat family-safe (Emily is family-shared; adult-model work is
-  Marinara's).
+  `atlas-bree`, never restart the pair unprompted. If down, tell the owner.
+- Keep the chat family-safe (one chat is family-shared; adult-model work stays
+  in its own profile).
 - Prefer small, checked steps; report what is verified vs. what is assumed.
 - British/Canadian spelling in prose is fine; code comments in English.
 - Log outcomes: short bullets in `memory/YYYY-MM-DD.md` (workspace root).
@@ -656,7 +656,7 @@ plain-CUDA version is 4.5 passes) or speculative decoding at 2.6 accepted drafts
 pack `~/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt`, tests
 `BLOOD_TEST_TIMEOUT_MS=900000 BLOOD_GLIMMER_DEVICE=1 BLOOD_TEST_COHORT=0 BLOOD_NO_VERDICT_CACHE=1 blood test
 -k <substring> --show-output`. `basalt` is stopped and its restart script is `~/restart-basalt.sh`
--- do not restart it without asking Rob. The shim now prints NVRTC's own log on a kernel that will not
+-- do not restart it without asking the owner. The shim now prints NVRTC's own log on a kernel that will not
 compile, which is how a stray brace was found in one run rather than an hour.
 
 ## The loop adapter, read from the checkpoint rather than guessed
@@ -1051,7 +1051,7 @@ which sm_120 does not expose. Getting there needs either a different numeric for
 
 ### The target, as decided (2026-12-25)
 
-Rob's call, on the evidence above: **accept 41-52 tok/s on the 5090.** Basalt-parity
+The owner's call, on the evidence above: **accept 41-52 tok/s on the 5090.** Basalt-parity
 throughput is dropped as a target for this GPU and moves to the Sparks. What is left to win
 here, in order:
 
