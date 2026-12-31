@@ -389,4 +389,8 @@ wall includes the cold prompt prefill. The CPU gate in `zz_s34_spec.blood` pins 
 truth table and the acceptance-gate boundary (`spec_fold_pays(25,37)=false`,
 `spec_fold_pays(10,20)=true`).
 
+Deployed: `BLOOD_SPEC_FOLD=on` in `deploy/env.production` (PR #113). The fold is restricted to
+greedy lanes (`temperature <= 0`); sampling lanes and 3-4 decoding lanes (BLOOD_SPEC_GATE=2)
+keep the stock verify+step layout.
+
 Logs: private window logs (not in the repository).
