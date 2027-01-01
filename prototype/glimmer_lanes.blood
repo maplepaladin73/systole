@@ -1000,6 +1000,7 @@ pub fn batch_step_duty(
             tc.ht_on = ht_on
             tc.chunks = tc.chunks + 1u64
             tc.heads = tc.heads + 1u64
+            let hix = gpu_argmax_on() && !smp && vw <= PREFILL_K
             let got = if vw <= PREFILL_K {
                 // The stock eight-position path, timed whole on a scratch (its internals are the
                 // 8-position path's), folded into the lane's `other` bucket like the prompt tail.
@@ -1007,7 +1008,7 @@ pub fn batch_step_duty(
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                     mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, mut kv0, mut kv1, w, lctx,
-                    false, true, mut phases, chunk_at, true, taps)?
+                    false, true, mut phases, chunk_at, true, taps, hix)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
                 tc.other_n = tc.other_n + ts.other_n
@@ -1039,6 +1040,8 @@ pub fn batch_step_duty(
                 spec_accept_s(draft.view_of(), got.view_of(), VOCAB_ROWS,
                     slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
                     slots[chunk_at].seed, m)
+            } else if hix {
+                spec_accept_idx(draft.view_of(), got.view_of())
             } else {
                 spec_accept(draft.view_of(), got.view_of(), VOCAB_ROWS)
             }
@@ -1069,13 +1072,52 @@ pub fn batch_step_duty(
             // at the position it belongs to, exactly as a prompt chunk hands the last position's
             // logits to the step.
             let keep = take - 1u64
-            let row: Vec<f32> = Vec.with_capacity(VOCAB_ROWS)
-            for j in 0..VOCAB_ROWS {
-                row.push(got[keep * VOCAB_ROWS + j])
+            if hix {
+                // D1a: the keep row is still on card in r<keep>.logit. Cap it there with the same
+                // kernel the full-download path caps every row with, then pull that one row into
+                // the lane's stored logits buffer (the gate guarantees it is sized).
+                if keep == 0u64 {
+                    cuda.Gpu.res_softcap(r0.logit, r0.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r0.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 1u64 {
+                    cuda.Gpu.res_softcap(r1.logit, r1.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r1.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 2u64 {
+                    cuda.Gpu.res_softcap(r2.logit, r2.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r2.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 3u64 {
+                    cuda.Gpu.res_softcap(r3.logit, r3.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r3.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 4u64 {
+                    cuda.Gpu.res_softcap(r4.logit, r4.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r4.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 5u64 {
+                    cuda.Gpu.res_softcap(r5.logit, r5.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r5.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 6u64 {
+                    cuda.Gpu.res_softcap(r6.logit, r6.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r6.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 7u64 {
+                    cuda.Gpu.res_softcap(r7.logit, r7.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r7.logit,
+                        0u64, VOCAB_ROWS)?
+                }
+            } else {
+                let row: Vec<f32> = Vec.with_capacity(VOCAB_ROWS)
+                for j in 0..VOCAB_ROWS {
+                    row.push(got[keep * VOCAB_ROWS + j])
+                }
+                slots[chunk_at].logits = row
             }
             slots[chunk_at].park_tok = draft[take - 1u64]
             slots[chunk_at].park_pos = slots[chunk_at].pos + keep
-            slots[chunk_at].logits = row
             slots[chunk_at].pos = slots[chunk_at].pos + take
             pace.spec_runs = pace.spec_runs + 1u64
             pace.spec_toks = pace.spec_toks + take
@@ -1672,12 +1714,13 @@ pub fn batch_step_duty8(
             tc.on = timing_on
             tc.chunks = tc.chunks + 1u64
             tc.heads = tc.heads + 1u64
+            let hix = gpu_argmax_on() && !smp && vw <= PREFILL_K
             let got = if vw <= PREFILL_K {
                 let ts = phase_time_scratch(timing_on)
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                     mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, mut kv0, mut kv1, w, lctx,
-                    false, true, mut phases, chunk_at, true, taps)?
+                    false, true, mut phases, chunk_at, true, taps, hix)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
                 tc.other_n = tc.other_n + ts.other_n
@@ -1706,6 +1749,8 @@ pub fn batch_step_duty8(
                 spec_accept_s(draft.view_of(), got.view_of(), VOCAB_ROWS,
                     slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
                     slots[chunk_at].seed, m)
+            } else if hix {
+                spec_accept_idx(draft.view_of(), got.view_of())
             } else {
                 spec_accept(draft.view_of(), got.view_of(), VOCAB_ROWS)
             }
@@ -1734,13 +1779,52 @@ pub fn batch_step_duty8(
             // The lane's stored logits become the row of the last position it emitted, exactly as a
             // prompt chunk hands the last position's logits to the step (four-lane schedule's own arm).
             let keep = take - 1u64
-            let row: Vec<f32> = Vec.with_capacity(VOCAB_ROWS)
-            for j in 0..VOCAB_ROWS {
-                row.push(got[keep * VOCAB_ROWS + j])
+            if hix {
+                // D1a: the keep row is still on card in r<keep>.logit. Cap it there with the same
+                // kernel the full-download path caps every row with, then pull that one row into
+                // the lane's stored logits buffer (the gate guarantees it is sized).
+                if keep == 0u64 {
+                    cuda.Gpu.res_softcap(r0.logit, r0.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r0.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 1u64 {
+                    cuda.Gpu.res_softcap(r1.logit, r1.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r1.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 2u64 {
+                    cuda.Gpu.res_softcap(r2.logit, r2.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r2.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 3u64 {
+                    cuda.Gpu.res_softcap(r3.logit, r3.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r3.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 4u64 {
+                    cuda.Gpu.res_softcap(r4.logit, r4.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r4.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 5u64 {
+                    cuda.Gpu.res_softcap(r5.logit, r5.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r5.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 6u64 {
+                    cuda.Gpu.res_softcap(r6.logit, r6.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r6.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 7u64 {
+                    cuda.Gpu.res_softcap(r7.logit, r7.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r7.logit,
+                        0u64, VOCAB_ROWS)?
+                }
+            } else {
+                let row: Vec<f32> = Vec.with_capacity(VOCAB_ROWS)
+                for j in 0..VOCAB_ROWS {
+                    row.push(got[keep * VOCAB_ROWS + j])
+                }
+                slots[chunk_at].logits = row
             }
             slots[chunk_at].park_tok = draft[take - 1u64]
             slots[chunk_at].park_pos = slots[chunk_at].pos + keep
-            slots[chunk_at].logits = row
             slots[chunk_at].pos = slots[chunk_at].pos + take
             pace.spec_runs = pace.spec_runs + 1u64
             pace.spec_toks = pace.spec_toks + take
@@ -2217,12 +2301,13 @@ pub fn batch_step_duty16(
             tc.on = timing_on
             tc.chunks = tc.chunks + 1u64
             tc.heads = tc.heads + 1u64
+            let hix = gpu_argmax_on() && !smp && vw <= PREFILL_K
             let got = if vw <= PREFILL_K {
                 let ts = phase_time_scratch(timing_on)
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                     mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, mut kv0, mut kv1, w, lctx,
-                    false, true, mut phases, chunk_at, true, taps)?
+                    false, true, mut phases, chunk_at, true, taps, hix)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
                 tc.other_n = tc.other_n + ts.other_n
@@ -2251,6 +2336,8 @@ pub fn batch_step_duty16(
                 spec_accept_s(draft.view_of(), got.view_of(), VOCAB_ROWS,
                     slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
                     slots[chunk_at].seed, m)
+            } else if hix {
+                spec_accept_idx(draft.view_of(), got.view_of())
             } else {
                 spec_accept(draft.view_of(), got.view_of(), VOCAB_ROWS)
             }
@@ -2279,13 +2366,52 @@ pub fn batch_step_duty16(
             // The lane's stored logits become the row of the last position it emitted, exactly as a
             // prompt chunk hands the last position's logits to the step (four-lane schedule's own arm).
             let keep = take - 1u64
-            let row: Vec<f32> = Vec.with_capacity(VOCAB_ROWS)
-            for j in 0..VOCAB_ROWS {
-                row.push(got[keep * VOCAB_ROWS + j])
+            if hix {
+                // D1a: the keep row is still on card in r<keep>.logit. Cap it there with the same
+                // kernel the full-download path caps every row with, then pull that one row into
+                // the lane's stored logits buffer (the gate guarantees it is sized).
+                if keep == 0u64 {
+                    cuda.Gpu.res_softcap(r0.logit, r0.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r0.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 1u64 {
+                    cuda.Gpu.res_softcap(r1.logit, r1.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r1.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 2u64 {
+                    cuda.Gpu.res_softcap(r2.logit, r2.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r2.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 3u64 {
+                    cuda.Gpu.res_softcap(r3.logit, r3.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r3.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 4u64 {
+                    cuda.Gpu.res_softcap(r4.logit, r4.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r4.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 5u64 {
+                    cuda.Gpu.res_softcap(r5.logit, r5.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r5.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 6u64 {
+                    cuda.Gpu.res_softcap(r6.logit, r6.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r6.logit,
+                        0u64, VOCAB_ROWS)?
+                } else if keep == 7u64 {
+                    cuda.Gpu.res_softcap(r7.logit, r7.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut slots[chunk_at].logits.view_of_mut(), 0u64, r7.logit,
+                        0u64, VOCAB_ROWS)?
+                }
+            } else {
+                let row: Vec<f32> = Vec.with_capacity(VOCAB_ROWS)
+                for j in 0..VOCAB_ROWS {
+                    row.push(got[keep * VOCAB_ROWS + j])
+                }
+                slots[chunk_at].logits = row
             }
             slots[chunk_at].park_tok = draft[take - 1u64]
             slots[chunk_at].park_pos = slots[chunk_at].pos + keep
-            slots[chunk_at].logits = row
             slots[chunk_at].pos = slots[chunk_at].pos + take
             pace.spec_runs = pace.spec_runs + 1u64
             pace.spec_toks = pace.spec_toks + take

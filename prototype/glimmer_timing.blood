@@ -574,6 +574,14 @@ pub fn spec_fold_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_SPEC_FOLD"))
 }
 
+/// BLOOD_GPU_ARGMAX=on: a greedy verify takes the head's row argmax on card (`logit_argmax8`)
+/// and pulls back eight u32 indices plus the one stored row, instead of the full eight-row
+/// logits (a 6.5 MB zeroed, downloaded and host-scanned buffer every round). Default off: the
+/// stock full-download path is byte-identical.
+pub fn gpu_argmax_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_GPU_ARGMAX"))
+}
+
 /// BLOOD_SPEC_DEFAULT=on: a greedy request (`temperature <= 0`) that names no `spec` field gets the
 /// speculative path (`spec = true`) without asking for it; an explicit `"spec": false` still turns
 /// it off and an explicit `"spec": true` still opts a sampling request in. Default off: only

@@ -156,6 +156,7 @@ Package {
             "bi_res_lora_b2",
             "bi_res_lora_b",
             "bi_res_softcap",
+            "bi_logit_argmax8",
             "bi_gemv_nvfp4_k",
             "bi_gemv_nvfp4_probe",
             "bi_gemv_nvfp4_r",

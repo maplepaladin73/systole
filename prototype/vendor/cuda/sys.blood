@@ -461,6 +461,9 @@ pub extern service Sys {
 
     /// `dst[i] = cap * tanh(src[i] * mult / cap)`, the head's softcap.
     priv fn bi_res_softcap(dst: i64, src: i64, n: i64, mult_bits: i64, cap_bits: i64) -> i32 = "bi_res_softcap";
+    /// Greedy row argmax of eight logits buffers: out[j] = row j argmax index (u32, 8 entries).
+    priv fn bi_logit_argmax8(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64,
+                             n: i64, out: i64) -> i32 = "bi_logit_argmax8";
 
     /// Several activations against one read of the codes: `dst[r*k + j] = dequant(row r) * x[:, j] * ts`,
     /// with `x` column-major.
