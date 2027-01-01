@@ -183,6 +183,25 @@ pub service Gpu {
     /// the first row of K/V, so a 4/8-lane step can commit one row of a batched product per lane.
     fn dflash_ring_put(k: Buffer, v: Buffer, knorm: Buffer, kwoff: u64, rk: Buffer, rv: Buffer,
         layer: u64, cells: u64, krow: u64, pos0: u64, n: u64, eps: f32) fails { Error }
+    /// D2 stage 3a: the DFlash 2 block kernels ported from basalt (kernels/wgemm Format::Bf16, dyn_conv2,
+    /// attn_qk_prepare, gqa_window_attn). `w` is bf16 [N][K] u16, `x` f32 [n][K] rounded to bf16, `y` f32
+    /// [n][N] (N % 64 == 0, K % 16 == 0, n <= 64); split_k > 1 adds into a zeroed y.
+    fn dflash_bf16_gemm(w: Buffer, x: Buffer, y: Buffer, n_out: u64, k: u64, n: u64,
+        split_k: u64) fails { Error }
+    /// dyn_conv2_kernel: x/out [n][6656] f32, dyn [n][1664] f32, base [4][6656] f32; side 0/1 selects
+    /// base[side*2..] and dyn[t][side*832..]; tap 1 when t > segfirst[t] (segfirst: device i32 [n] handle,
+    /// 0 = one segment); mode 0 replaces out, 1 adds into it.
+    fn dflash_conv2(x: Buffer, dyn: Buffer, base: Buffer, out: Buffer, n: u64, segfirst: u64,
+        side: u64, mode: u64) fails { Error }
+    /// attn_qk_prepare_kernel<128>: q [n][4096], k/v [n][1024] f32; qout [n][4096] f32, k/v fp16 into the
+    /// layer's `cells` ring cells at (pos0 + t) % cells.
+    fn dflash_qk_prepare(q: Buffer, k: Buffer, v: Buffer, qnorm: Buffer, knorm: Buffer,
+        qout: Buffer, rk: Buffer, rv: Buffer, n: u64, pos0: u64, cells: u64, layer: u64,
+        eps: f32) fails { Error }
+    /// gqa_window_attn_segs<128> for one non-causal block: q [n][4096] f32, ring fp16 [5][cells][8][128],
+    /// out [n][4096] f32 (n <= 16); window [max(min_pos, pos0 - 2047), pos0 + n).
+    fn dflash_attn(q: Buffer, rk: Buffer, rv: Buffer, out: Buffer, layer: u64, cells: u64,
+        pos0: u64, min_pos: u64, n: u64) fails { Error }
     fn elem_add64(x: Buffer, y: Buffer, n: u64, rows: u64) fails { Error }
     fn elem_silu64(d: Buffer, g: Buffer, u: Buffer, n: u64, rows: u64) fails { Error }
     fn res_gate64(o: Buffer, s: Buffer, goff: u64, n: u64, qrows: u64, rows: u64) fails { Error }
@@ -1358,6 +1377,112 @@ pub layer Live: Gpu needs { Sys } {
             knorm.handle.to_i64(), kwoff.to_i64(), rk.handle.to_i64(), rv.handle.to_i64(),
             layer.to_i64(), cells.to_i64(), krow.to_i64(), pos0.to_i64(), n.to_i64(),
             eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn dflash_bf16_gemm(w: Buffer, x: Buffer, y: Buffer, n_out: u64, k: u64, n: u64,
+        split_k: u64) fails { Error } {
+        if n == 0u64 || n > 64u64 || split_k == 0u64 || split_k > 64u64 || n_out == 0u64 ||
+            n_out % 64u64 != 0u64 || k == 0u64 || k % 16u64 != 0u64 {
+            fail Error.SizeMismatch { expected: n_out, actual: n }
+        }
+        if w.bytes < n_out * k * 2u64 {
+            fail Error.SizeMismatch { expected: n_out * k * 2u64, actual: w.bytes }
+        }
+        if x.bytes < n * k * 4u64 {
+            fail Error.SizeMismatch { expected: n * k * 4u64, actual: x.bytes }
+        }
+        if y.bytes < n * n_out * 4u64 {
+            fail Error.SizeMismatch { expected: n * n_out * 4u64, actual: y.bytes }
+        }
+        let rc = Sys.bi_dflash_bf16_gemm(w.handle.to_i64(), x.handle.to_i64(),
+            y.handle.to_i64(), n_out.to_i64(), k.to_i64(), n.to_i64(), split_k.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn dflash_conv2(x: Buffer, dyn: Buffer, base: Buffer, out: Buffer, n: u64, segfirst: u64,
+        side: u64, mode: u64) fails { Error } {
+        if n == 0u64 || n > 64u64 || side >= 2u64 || mode >= 2u64 {
+            fail Error.SizeMismatch { expected: n, actual: 64u64 }
+        }
+        if x.bytes < n * 6656u64 * 4u64 || out.bytes < n * 6656u64 * 4u64 {
+            fail Error.SizeMismatch { expected: n * 6656u64 * 4u64, actual: x.bytes }
+        }
+        if dyn.bytes < n * 1664u64 * 4u64 {
+            fail Error.SizeMismatch { expected: n * 1664u64 * 4u64, actual: dyn.bytes }
+        }
+        if base.bytes < 4u64 * 6656u64 * 4u64 {
+            fail Error.SizeMismatch { expected: 4u64 * 6656u64 * 4u64, actual: base.bytes }
+        }
+        let rc = Sys.bi_dflash_conv2(x.handle.to_i64(), dyn.handle.to_i64(),
+            base.handle.to_i64(), out.handle.to_i64(), n.to_i64(), segfirst.to_i64(),
+            side.to_i64(), mode.to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn dflash_qk_prepare(q: Buffer, k: Buffer, v: Buffer, qnorm: Buffer, knorm: Buffer,
+        qout: Buffer, rk: Buffer, rv: Buffer, n: u64, pos0: u64, cells: u64, layer: u64,
+        eps: f32) fails { Error } {
+        if n == 0u64 || n > 64u64 || cells == 0u64 || layer >= 5u64 {
+            fail Error.SizeMismatch { expected: n, actual: 64u64 }
+        }
+        if q.bytes < n * 4096u64 * 4u64 || qout.bytes < n * 4096u64 * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4096u64 * 4u64, actual: q.bytes }
+        }
+        if k.bytes < n * 1024u64 * 4u64 || v.bytes < n * 1024u64 * 4u64 {
+            fail Error.SizeMismatch { expected: n * 1024u64 * 4u64, actual: k.bytes }
+        }
+        if qnorm.bytes < 128u64 * 4u64 || knorm.bytes < 128u64 * 4u64 {
+            fail Error.SizeMismatch { expected: 128u64 * 4u64, actual: qnorm.bytes }
+        }
+        if rk.bytes < 5u64 * cells * 1024u64 * 2u64 || rv.bytes < 5u64 * cells * 1024u64 * 2u64 {
+            fail Error.SizeMismatch { expected: 5u64 * cells * 1024u64 * 2u64, actual: rk.bytes }
+        }
+        let rc = Sys.bi_dflash_qk_prepare(q.handle.to_i64(), k.handle.to_i64(),
+            v.handle.to_i64(), qnorm.handle.to_i64(), knorm.handle.to_i64(), qout.handle.to_i64(),
+            rk.handle.to_i64(), rv.handle.to_i64(), n.to_i64(), pos0.to_i64(), cells.to_i64(),
+            layer.to_i64(), eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    fn dflash_attn(q: Buffer, rk: Buffer, rv: Buffer, out: Buffer, layer: u64, cells: u64,
+        pos0: u64, min_pos: u64, n: u64) fails { Error } {
+        if n == 0u64 || n > 16u64 || cells == 0u64 || layer >= 5u64 || min_pos > pos0 {
+            fail Error.SizeMismatch { expected: n, actual: 16u64 }
+        }
+        if q.bytes < n * 4096u64 * 4u64 || out.bytes < n * 4096u64 * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4096u64 * 4u64, actual: q.bytes }
+        }
+        if rk.bytes < 5u64 * cells * 1024u64 * 2u64 || rv.bytes < 5u64 * cells * 1024u64 * 2u64 {
+            fail Error.SizeMismatch { expected: 5u64 * cells * 1024u64 * 2u64, actual: rk.bytes }
+        }
+        let rc = Sys.bi_dflash_attn(q.handle.to_i64(), rk.handle.to_i64(), rv.handle.to_i64(),
+            out.handle.to_i64(), layer.to_i64(), cells.to_i64(), pos0.to_i64(),
+            min_pos.to_i64(), n.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }

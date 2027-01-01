@@ -1,0 +1,624 @@
+// zz_r2d_block.blood -- D2 stage 3a gates: the four DFlash 2 block kernels ported from basalt
+// (docs/D2-GPU-DRAFT.md sections 5 and 6). Each arm compiles its kernel in NVRTC and compares the
+// card output against the scaffold's host math in this same namespace.
+//
+// GPU arms (need a free card; no pack needed):
+//   r2d block g-bf16-gemm:  dflash_bf16_gemm (W [N][K] bf16 * x [n][K] f32 rounded to bf16, f32
+//                           y [n][N]): N 256 with n 1/16/split 3/64 split 2 and N 1664 n 16
+//   r2d block g-conv2:      dflash_conv2 two-tap dynamic conv: side 0/1, mode 0/1, n 16 one
+//                           segment and n 64 with 16-aligned and odd segment resets
+//   r2d block g-qk-prep:    dflash_qk_prepare: q RMS+rope, k RMS+rope into the fp16 ring cell,
+//                           v into the fp16 ring cell; n 16 at pos 2040 (wrap) and pos 0
+//   r2d block g-attn:       dflash_attn non-causal windowed GQA over 512 committed context rows
+//                           and the block's own rows; pos 0 and pos 2100 (cell wrap)
+
+namespace glimmer
+
+// ------------------------------------------------------------------------------------------------
+// helpers
+// ------------------------------------------------------------------------------------------------
+
+/// Round-to-nearest-even f32 -> fp16 bit pattern, matching the kernel's `cvt.rn.f16.f32`.
+priv fn r2b_f16_bits(x: f32) -> u32 {
+    let b = x.to_bits()
+    let s = (b >> 31u32) & 1u32
+    let e = (b >> 23u32) & 255u32
+    let m = b & 8388607u32
+    if e == 255u32 {
+        return (s << 15u32) | 31744u32 | (m >> 13u32)
+    }
+    if e == 0u32 {
+        return s << 15u32
+    }
+    let e2 = e.to_i64() - 127i64 + 15i64
+    if e2 >= 31i64 {
+        return (s << 15u32) | 31744u32
+    }
+    if e2 >= 1i64 {
+        let mm = m >> 13u32
+        let rem = m & 8191u32
+        let mm2 = mm
+        if rem > 4096u32 || (rem == 4096u32 && (mm & 1u32) == 1u32) {
+            mm2 = mm + 1u32
+        }
+        if mm2 >= 1024u32 {
+            let ex = e2 + 1i64
+            if ex >= 31i64 {
+                return (s << 15u32) | 31744u32
+            }
+            return (s << 15u32) | (ex.to_u32() << 10u32)
+        }
+        return (s << 15u32) | (e2.to_u32() << 10u32) | mm2
+    }
+    let sh = 126i64 - e.to_i64()
+    if sh > 40i64 {
+        return s << 15u32
+    }
+    let shu = sh.to_u32()
+    let full = 8388608u32 | m
+    let q = full >> shu
+    let rem = full & ((1u32 << shu) - 1u32)
+    let half = 1u32 << (shu - 1u32)
+    let q2 = q
+    if rem > half || (rem == half && (q & 1u32) == 1u32) {
+        q2 = q + 1u32
+    }
+    if q2 >= 1024u32 {
+        return (s << 15u32) | 1024u32
+    }
+    (s << 15u32) | q2
+}
+
+/// fp16 bit pattern -> f32 value (exact: every fp16 is an f32).
+priv fn r2b_f16_val(bits: u32) -> f32 {
+    let s = (bits >> 15u32) & 1u32
+    let e = (bits >> 10u32) & 31u32
+    let m = bits & 1023u32
+    if e == 0u32 {
+        if m == 0u32 {
+            return std.f32.from_bits(s << 31u32)
+        }
+        let mm = m
+        let sh = 0u32
+        while (mm & 512u32) == 0u32 {
+            mm = mm << 1u32
+            sh = sh + 1u32
+        }
+        let eb = 112u32 - sh
+        return std.f32.from_bits((s << 31u32) | (eb << 23u32) | ((mm & 511u32) << 14u32))
+    }
+    if e == 31u32 {
+        return std.f32.from_bits((s << 31u32) | 2139095040u32 | (m << 13u32))
+    }
+    std.f32.from_bits((s << 31u32) | ((e + 112u32) << 23u32) | (m << 13u32))
+}
+
+/// Round-to-nearest-even f32 -> bf16 value (the kernel's `df_bf16x2`: add 0x7FFF + lsb, cut).
+priv fn r2b_bf16_rn(x: f32) -> f32 {
+    let a = x.to_bits()
+    let r = a + 32767u32 + ((a >> 16u32) & 1u32)
+    std.f32.from_bits((r >> 16u32) << 16u32)
+}
+
+/// Pack two bf16-exact values as the u16 little-endian pair the kernel reads.
+priv fn r2b_pack2(lo: f32, hi: f32) -> f32 {
+    let l = lo.to_bits() >> 16u32
+    let h = hi.to_bits() >> 16u32
+    std.f32.from_bits((h << 16u32) | l)
+}
+
+/// Deterministic pseudo-random value in [-1, 1) for (seed, r, c).
+priv fn r2b_val(seed: u64, r: u64, c: u64) -> f32 {
+    let h = (c * 2654435761u64 + r * 40503u64 + seed * 7919u64) % 2001u64
+    (h.to_f32() - 1000.0f32) * 0.001f32
+}
+
+pub struct R2bStat {
+    pub s2: f32,
+    pub h2: f32,
+    pub wabs: f32,
+    pub total: u64,
+    pub exact: u64,
+}
+
+priv fn r2b_zero() -> R2bStat {
+    R2bStat { s2: 0.0f32, h2: 0.0f32, wabs: 0.0f32, total: 0u64, exact: 0u64 }
+}
+
+priv fn r2b_add(a: R2bStat, b: R2bStat) -> R2bStat {
+    R2bStat {
+        s2: a.s2 + b.s2,
+        h2: a.h2 + b.h2,
+        wabs: if a.wabs > b.wabs { a.wabs } else { b.wabs },
+        total: a.total + b.total,
+        exact: a.exact + b.exact,
+    }
+}
+
+priv fn r2b_acc(st: R2bStat, g: f32, h: f32) -> R2bStat {
+    let d = (g - h).abs()
+    R2bStat {
+        s2: st.s2 + d * d,
+        h2: st.h2 + h * h,
+        wabs: if d > st.wabs { d } else { st.wabs },
+        total: st.total + 1u64,
+        exact: st.exact,
+    }
+}
+
+priv fn r2b_marks(st: R2bStat, same: bool) -> R2bStat {
+    R2bStat {
+        s2: st.s2,
+        h2: st.h2,
+        wabs: st.wabs,
+        total: st.total,
+        exact: if same { st.exact + 1u64 } else { st.exact },
+    }
+}
+
+pub fn r2b_rel(st: R2bStat) -> f32 {
+    if st.h2 <= 0.0f32 { 0.0f32 } else { (st.s2 / st.h2).sqrt() }
+}
+
+// ------------------------------------------------------------------------------------------------
+// bf16 GEMM: y [n][N] = W [N][K] bf16 * bf16(x [n][K])
+// ------------------------------------------------------------------------------------------------
+
+priv fn r2b_bf16_case(n_out: u64, n: u64, ks: u64, seed: u64) -> R2bStat
+    needs { cuda.Gpu } fails { cuda.Error } {
+    let k = EMBED
+    let ww: Vec<f32> = Vec.with_capacity(n_out * k / 2u64)
+    for r in 0..n_out {
+        for c2 in 0..k / 2u64 {
+            let lo = r2b_bf16_rn(r2b_val(seed, r, 2u64 * c2) * 0.02f32)
+            let hi = r2b_bf16_rn(r2b_val(seed, r, 2u64 * c2 + 1u64) * 0.02f32)
+            ww.push(r2b_pack2(lo, hi))
+        }
+    }
+    let xh: Vec<f32> = Vec.with_capacity(n * k)
+    for t in 0..n {
+        for c in 0..k {
+            xh.push(r2b_val(seed + 1u64, t, c))
+        }
+    }
+    let wb = cuda.Gpu.alloc(n_out * k * 2u64)?
+    let xb = cuda.Gpu.alloc(n * k * 4u64)?
+    let yb = cuda.Gpu.alloc(n * n_out * 4u64)?
+    let yh = blood_inference.zeros(n * n_out)
+    cuda.Gpu.upload(wb, ww.view_of())?
+    cuda.Gpu.upload(xb, xh.view_of())?
+    cuda.Gpu.upload(yb, yh.view_of())?
+    cuda.Gpu.dflash_bf16_gemm(wb, xb, yb, n_out, k, n, ks)?
+    let got = blood_inference.zeros(n * n_out)
+    cuda.Gpu.download(yb, mut got.view_of_mut())?
+    // host reference: bf16 weights x bf16-rounded activations, f32 accumulation
+    let wf: Vec<f32> = Vec.with_capacity(n_out * k)
+    for r in 0..n_out {
+        for c in 0..k {
+            wf.push(r2b_bf16_rn(r2b_val(seed, r, c) * 0.02f32))
+        }
+    }
+    let xf: Vec<f32> = Vec.with_capacity(n * k)
+    for i in 0..n * k {
+        xf.push(r2b_bf16_rn(xh[i]))
+    }
+    let st = r2b_zero()
+    for t in 0..n {
+        for r in 0..n_out {
+            let acc = 0.0f32
+            for c in 0..k {
+                acc = acc + wf[r * k + c] * xf[t * k + c]
+            }
+            st = r2b_acc(st, got[t * n_out + r], acc)
+        }
+    }
+    let _ = cuda.Gpu.release(wb) catch { _ => () }
+    let _ = cuda.Gpu.release(xb) catch { _ => () }
+    let _ = cuda.Gpu.release(yb) catch { _ => () }
+    st
+}
+
+test "r2d block g-bf16-gemm (GPU): dflash_bf16_gemm vs the host bf16 product -- N 256 n 1/16/16 split 3/64 split 2, N 1664 n 16" {
+    provide { std.sys.Host, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let s1 = r2b_bf16_case(256u64, 1u64, 1u64, 11u64) catch { failure => fail failure }
+        assert r2b_rel(s1) < 5.0e-3
+        assert s1.wabs < 0.05f32
+        std.sys.Stdio.write_out("  r2d block g-bf16-gemm N256 n1 ks1: rel_rms ${r2b_rel(s1)} wabs ${s1.wabs}\n")?
+        let s2 = r2b_bf16_case(256u64, 16u64, 1u64, 12u64) catch { failure => fail failure }
+        assert r2b_rel(s2) < 5.0e-3
+        assert s2.wabs < 0.05f32
+        std.sys.Stdio.write_out("  r2d block g-bf16-gemm N256 n16 ks1: rel_rms ${r2b_rel(s2)} wabs ${s2.wabs}\n")?
+        let s3 = r2b_bf16_case(256u64, 16u64, 3u64, 13u64) catch { failure => fail failure }
+        assert r2b_rel(s3) < 5.0e-3
+        assert s3.wabs < 0.05f32
+        std.sys.Stdio.write_out("  r2d block g-bf16-gemm N256 n16 ks3: rel_rms ${r2b_rel(s3)} wabs ${s3.wabs}\n")?
+        let s4 = r2b_bf16_case(1664u64, 16u64, 1u64, 14u64) catch { failure => fail failure }
+        assert r2b_rel(s4) < 5.0e-3
+        assert s4.wabs < 0.05f32
+        std.sys.Stdio.write_out("  r2d block g-bf16-gemm N1664 n16 ks1: rel_rms ${r2b_rel(s4)} wabs ${s4.wabs}\n")?
+        let s5 = r2b_bf16_case(256u64, 64u64, 2u64, 15u64) catch { failure => fail failure }
+        assert r2b_rel(s5) < 5.0e-3
+        assert s5.wabs < 0.05f32
+        std.sys.Stdio.write_out("  r2d block g-bf16-gemm N256 n64 ks2: rel_rms ${r2b_rel(s5)} wabs ${s5.wabs}\n")?
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// two-tap grouped dynamic conv
+// ------------------------------------------------------------------------------------------------
+
+priv fn r2b_conv_ref(x: [f32], dyn: [f32], base: [f32], n: u64, segfirst: [u64], side: u64,
+    mode: u64, out0: [f32]) -> Vec<f32> {
+    let res: Vec<f32> = Vec.with_capacity(n * EMBED)
+    for t in 0..n {
+        let first = segfirst[t]
+        for c in 0..EMBED {
+            let g = c / DFLASH_CONV_GROUP
+            let o0 = side * DFLASH_CONV_TAPS * DFLASH_NUM_GROUPS + g
+            let acc0 = (base[side * DFLASH_CONV_TAPS * EMBED + c] + dyn[t * DFLASH_CONV_OUT + o0])
+                * x[t * EMBED + c]
+            let acc = if t > first {
+                let o1 = o0 + DFLASH_NUM_GROUPS
+                acc0 + (base[(side * DFLASH_CONV_TAPS + 1u64) * EMBED + c]
+                    + dyn[t * DFLASH_CONV_OUT + o1]) * x[(t - 1u64) * EMBED + c]
+            } else {
+                acc0
+            }
+            if mode == 1u64 {
+                res.push(acc + out0[t * EMBED + c])
+            } else {
+                res.push(acc)
+            }
+        }
+    }
+    res
+}
+
+priv fn r2b_conv_case(n: u64, side: u64, mode: u64, segs: u64, seed: u64) -> R2bStat
+    needs { cuda.Gpu } fails { cuda.Error } {
+    let xh: Vec<f32> = Vec.with_capacity(n * EMBED)
+    for t in 0..n {
+        for c in 0..EMBED {
+            xh.push(r2b_val(seed, t, c) * 1.5f32)
+        }
+    }
+    let dynh: Vec<f32> = Vec.with_capacity(n * DFLASH_CONV_OUT)
+    for t in 0..n {
+        for o in 0..DFLASH_CONV_OUT {
+            dynh.push(r2b_val(seed + 1u64, t, o) * 0.5f32)
+        }
+    }
+    let baseh: Vec<f32> = Vec.with_capacity(4u64 * EMBED)
+    for i in 0..4u64 * EMBED {
+        baseh.push(r2b_val(seed + 2u64, 0u64, i) * 0.8f32)
+    }
+    let out0: Vec<f32> = Vec.with_capacity(n * EMBED)
+    for t in 0..n {
+        for c in 0..EMBED {
+            out0.push(if mode == 1u64 { r2b_val(seed + 3u64, t, c) } else { 0.0f32 })
+        }
+    }
+    let sfh: Vec<u64> = Vec.with_capacity(n)
+    let sfw: Vec<f32> = Vec.with_capacity(n)
+    for t in 0..n {
+        let f = 0u64
+        if segs == 1u64 {
+            f = (t / DFLASH_BLOCK) * DFLASH_BLOCK
+        }
+        if segs == 2u64 {
+            if t >= 48u64 {
+                f = 48u64
+            } else if t >= 32u64 {
+                f = 32u64
+            } else {
+                f = 0u64
+            }
+        }
+        sfh.push(f)
+        sfw.push(std.f32.from_bits(f.to_u32()))
+    }
+    let xb = cuda.Gpu.alloc(n * EMBED * 4u64)?
+    let db = cuda.Gpu.alloc(n * DFLASH_CONV_OUT * 4u64)?
+    let bb = cuda.Gpu.alloc(4u64 * EMBED * 4u64)?
+    let ob = cuda.Gpu.alloc(n * EMBED * 4u64)?
+    cuda.Gpu.upload(xb, xh.view_of())?
+    cuda.Gpu.upload(db, dynh.view_of())?
+    cuda.Gpu.upload(bb, baseh.view_of())?
+    cuda.Gpu.upload(ob, out0.view_of())?
+    let sf_handle = if segs == 0u64 {
+        0u64
+    } else {
+        let sfb = cuda.Gpu.alloc(n * 4u64)?
+        cuda.Gpu.upload(sfb, sfw.view_of())?
+        sfb.handle
+    }
+    cuda.Gpu.dflash_conv2(xb, db, bb, ob, n, sf_handle, side, mode)?
+    let got = blood_inference.zeros(n * EMBED)
+    cuda.Gpu.download(ob, mut got.view_of_mut())?
+    let ref = r2b_conv_ref(xh.view_of(), dynh.view_of(), baseh.view_of(), n, sfh.view_of(),
+        side, mode, out0.view_of())
+    let st = r2b_zero()
+    for i in 0..n * EMBED {
+        st = r2b_acc(st, got[i], ref[i])
+    }
+    if segs == 0u64 {
+        let _ = cuda.Gpu.release(xb) catch { _ => () }
+        let _ = cuda.Gpu.release(db) catch { _ => () }
+        let _ = cuda.Gpu.release(bb) catch { _ => () }
+        let _ = cuda.Gpu.release(ob) catch { _ => () }
+    }
+    st
+}
+
+test "r2d block g-conv2 (GPU): dflash_conv2 vs the host two-tap conv -- side 0/1, mode 0/1, n 16 and n 64 with segment resets" {
+    provide { std.sys.Host, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let a = r2b_conv_case(16u64, 0u64, 0u64, 0u64, 21u64) catch { failure => fail failure }
+        assert r2b_rel(a) < 1.0e-3
+        assert a.wabs < 0.01f32
+        std.sys.Stdio.write_out("  r2d block g-conv2 n16 side0 mode0: rel_rms ${r2b_rel(a)} wabs ${a.wabs}\n")?
+        let b = r2b_conv_case(16u64, 1u64, 1u64, 0u64, 22u64) catch { failure => fail failure }
+        assert r2b_rel(b) < 1.0e-3
+        assert b.wabs < 0.01f32
+        std.sys.Stdio.write_out("  r2d block g-conv2 n16 side1 mode1: rel_rms ${r2b_rel(b)} wabs ${b.wabs}\n")?
+        let c = r2b_conv_case(64u64, 0u64, 0u64, 1u64, 23u64) catch { failure => fail failure }
+        assert r2b_rel(c) < 1.0e-3
+        assert c.wabs < 0.01f32
+        std.sys.Stdio.write_out("  r2d block g-conv2 n64 side0 blocks16: rel_rms ${r2b_rel(c)} wabs ${c.wabs}\n")?
+        let d = r2b_conv_case(64u64, 1u64, 0u64, 2u64, 24u64) catch { failure => fail failure }
+        assert r2b_rel(d) < 1.0e-3
+        assert d.wabs < 0.01f32
+        std.sys.Stdio.write_out("  r2d block g-conv2 n64 side1 odd-segs: rel_rms ${r2b_rel(d)} wabs ${d.wabs}\n")?
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// q/k prepare: RMS + rope + fp16 ring store
+// ------------------------------------------------------------------------------------------------
+
+priv fn r2b_qk_case(n: u64, pos0: u64, layer: u64, seed: u64) -> (R2bStat, R2bStat, R2bStat)
+    needs { cuda.Gpu, libm.Math } fails { cuda.Error } {
+    let eps = DFLASH_EPS
+    let cells = DFLASH_RING_CELLS
+    let qh: Vec<f32> = Vec.with_capacity(n * DFLASH_Q_DIM)
+    for t in 0..n {
+        for i in 0..DFLASH_Q_DIM {
+            qh.push(r2b_val(seed, t, i))
+        }
+    }
+    let kh: Vec<f32> = Vec.with_capacity(n * DFLASH_KV_DIM)
+    for t in 0..n {
+        for i in 0..DFLASH_KV_DIM {
+            kh.push(r2b_val(seed + 1u64, t, i))
+        }
+    }
+    let vh: Vec<f32> = Vec.with_capacity(n * DFLASH_KV_DIM)
+    for t in 0..n {
+        for i in 0..DFLASH_KV_DIM {
+            vh.push(r2b_val(seed + 2u64, t, i))
+        }
+    }
+    let qn: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+    let kn: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+    for i in 0..HEAD_DIM {
+        qn.push(1.0f32 + 0.5f32 * r2b_val(seed + 3u64, 0u64, i))
+        kn.push(1.0f32 + 0.5f32 * r2b_val(seed + 4u64, 0u64, i))
+    }
+    // host reference: rms then rope per head, the kernel's order
+    let qr = rms(qh.view_of(), qn.view_of(), eps)
+    let qref: Vec<f32> = Vec.with_capacity(n * DFLASH_Q_DIM)
+    for t in 0..n {
+        for h in 0..DFLASH_N_HEAD {
+            let hv: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+            for i in 0..HEAD_DIM {
+                hv.push(qr[(t * DFLASH_N_HEAD + h) * HEAD_DIM + i])
+            }
+            rope_head(mut hv, pos0 + t)
+            for i in 0..HEAD_DIM {
+                qref.push(hv[i])
+            }
+        }
+    }
+    let kr0 = rms(kh.view_of(), kn.view_of(), eps)
+    let kref: Vec<f32> = Vec.with_capacity(n * DFLASH_KV_DIM)
+    for t in 0..n {
+        for h in 0..DFLASH_N_HEAD_KV {
+            let hv: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+            for i in 0..HEAD_DIM {
+                hv.push(kr0[(t * DFLASH_N_HEAD_KV + h) * HEAD_DIM + i])
+            }
+            rope_head(mut hv, pos0 + t)
+            for i in 0..HEAD_DIM {
+                kref.push(hv[i])
+            }
+        }
+    }
+    let ring = dflash_ring_new()?
+    let qb = cuda.Gpu.alloc(n * DFLASH_Q_DIM * 4u64)?
+    let kb = cuda.Gpu.alloc(n * DFLASH_KV_DIM * 4u64)?
+    let vb = cuda.Gpu.alloc(n * DFLASH_KV_DIM * 4u64)?
+    let qnb = cuda.Gpu.alloc(HEAD_DIM * 4u64)?
+    let knb = cuda.Gpu.alloc(HEAD_DIM * 4u64)?
+    let qob = cuda.Gpu.alloc(n * DFLASH_Q_DIM * 4u64)?
+    cuda.Gpu.upload(qb, qh.view_of())?
+    cuda.Gpu.upload(kb, kh.view_of())?
+    cuda.Gpu.upload(vb, vh.view_of())?
+    cuda.Gpu.upload(qnb, qn.view_of())?
+    cuda.Gpu.upload(knb, kn.view_of())?
+    cuda.Gpu.dflash_qk_prepare(qb, kb, vb, qnb, knb, qob, ring.k, ring.v, n, pos0, cells, layer,
+        eps)?
+    let qgot = blood_inference.zeros(n * DFLASH_Q_DIM)
+    cuda.Gpu.download(qob, mut qgot.view_of_mut())?
+    let qst = r2b_zero()
+    for i in 0..n * DFLASH_Q_DIM {
+        qst = r2b_acc(qst, qgot[i], qref[i])
+    }
+    let kst = r2b_zero()
+    let vst = r2b_zero()
+    let ks = blood_inference.zeros(512u64)
+    let vs = blood_inference.zeros(512u64)
+    for t in 0..n {
+        let cell = (pos0 + t) % cells
+        let base = (layer * cells + cell) * 512u64
+        cuda.Gpu.download_at(mut ks, 0u64, ring.k, base, 512u64)?
+        cuda.Gpu.download_at(mut vs, 0u64, ring.v, base, 512u64)?
+        for idx in 0..1024u64 {
+            let wk = ks[idx >> 1u64]
+            let bk = wk.to_bits()
+            let gbk = if (idx & 1u64) == 0u64 { bk & 65535u32 } else { bk >> 16u32 }
+            let gkv = r2b_f16_val(gbk)
+            let hk = kref[t * DFLASH_KV_DIM + idx]
+            let hbk = r2b_f16_bits(hk)
+            kst = r2b_acc(kst, gkv, hk)
+            kst = r2b_marks(kst, gbk == hbk)
+            let wv = vs[idx >> 1u64]
+            let bv = wv.to_bits()
+            let gbv = if (idx & 1u64) == 0u64 { bv & 65535u32 } else { bv >> 16u32 }
+            let gvv = r2b_f16_val(gbv)
+            let hv = vh[t * DFLASH_KV_DIM + idx]
+            let hbv = r2b_f16_bits(hv)
+            vst = r2b_acc(vst, gvv, hv)
+            vst = r2b_marks(vst, gbv == hbv)
+        }
+    }
+    let _ = cuda.Gpu.release(qb) catch { _ => () }
+    let _ = cuda.Gpu.release(kb) catch { _ => () }
+    let _ = cuda.Gpu.release(vb) catch { _ => () }
+    let _ = cuda.Gpu.release(qnb) catch { _ => () }
+    let _ = cuda.Gpu.release(knb) catch { _ => () }
+    let _ = cuda.Gpu.release(qob) catch { _ => () }
+    dflash_ring_free(ring)
+    (qst, kst, vst)
+}
+
+test "r2d block g-qk-prep (GPU): dflash_qk_prepare vs host rms+rope and fp16 ring cells -- pos 2040 wrap layer 3, pos 0 layer 0" {
+    provide { std.sys.Host, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let (q1, k1, v1) = r2b_qk_case(16u64, 2040u64, 3u64, 31u64) catch { failure => fail failure }
+        assert r2b_rel(q1) < 1.0e-3
+        assert q1.wabs < 0.01f32
+        assert r2b_rel(k1) < 1.0e-3
+        assert v1.exact == v1.total
+        std.sys.Stdio.write_out("  r2d block g-qk-prep pos2040 layer3: q rel ${r2b_rel(q1)} wabs ${q1.wabs}; k rel ${r2b_rel(k1)} wabs ${k1.wabs} exact ${k1.exact}/${k1.total}; v exact ${v1.exact}/${v1.total}\n")?
+        let (q2, k2, v2) = r2b_qk_case(16u64, 0u64, 0u64, 32u64) catch { failure => fail failure }
+        assert r2b_rel(q2) < 1.0e-3
+        assert q2.wabs < 0.01f32
+        assert r2b_rel(k2) < 1.0e-3
+        assert v2.exact == v2.total
+        std.sys.Stdio.write_out("  r2d block g-qk-prep pos0 layer0: q rel ${r2b_rel(q2)} wabs ${q2.wabs}; k rel ${r2b_rel(k2)} wabs ${k2.wabs} exact ${k2.exact}/${k2.total}; v exact ${v2.exact}/${v2.total}\n")?
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// non-causal windowed GQA attention over the ring
+// ------------------------------------------------------------------------------------------------
+
+priv fn r2b_attn_case(pos0: u64, layer: u64, seed: u64) -> R2bStat
+    needs { cuda.Gpu, libm.Math } fails { cuda.Error } {
+    let eps = DFLASH_EPS
+    let cells = DFLASH_RING_CELLS
+    let rows = DFLASH_BLOCK
+    let ctx = 512u64
+    let from0 = pos0 - ctx
+    let ring = dflash_ring_new()?
+    let rk_h = blood_inference.zeros(cells * DFLASH_KV_DIM)
+    let rv_h = blood_inference.zeros(cells * DFLASH_KV_DIM)
+    let rpos = Vec.with_capacity(cells)
+    for _ in 0..cells {
+        rpos.push(DFLASH_EMPTY)
+    }
+    let qn: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+    let kn: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+    for i in 0..HEAD_DIM {
+        qn.push(1.0f32 + 0.4f32 * r2b_val(seed + 5u64, 0u64, i))
+        kn.push(1.0f32 + 0.4f32 * r2b_val(seed + 6u64, 0u64, i))
+    }
+    let ringw = cells * DFLASH_KV_DIM
+    let qnb = cuda.Gpu.alloc(HEAD_DIM * 4u64)?
+    let knb = cuda.Gpu.alloc(HEAD_DIM * 4u64)?
+    let kb = cuda.Gpu.alloc(rows * DFLASH_KV_DIM * 4u64)?
+    let vb = cuda.Gpu.alloc(rows * DFLASH_KV_DIM * 4u64)?
+    let qb = cuda.Gpu.alloc(rows * DFLASH_Q_DIM * 4u64)?
+    let qob = cuda.Gpu.alloc(rows * DFLASH_Q_DIM * 4u64)?
+    cuda.Gpu.upload(qnb, qn.view_of())?
+    cuda.Gpu.upload(knb, kn.view_of())?
+    let qz = blood_inference.zeros(rows * DFLASH_Q_DIM)
+    let kh: Vec<f32> = Vec.with_capacity(rows * DFLASH_KV_DIM)
+    let vh: Vec<f32> = Vec.with_capacity(rows * DFLASH_KV_DIM)
+    let qh: Vec<f32> = Vec.with_capacity(rows * DFLASH_Q_DIM)
+    let nb = ctx / rows
+    for bi in 0..(nb + 1u64) {
+        let p0 = if bi < nb { from0 + bi * rows } else { pos0 }
+        kh.clear()
+        vh.clear()
+        for t in 0..rows {
+            for i in 0..DFLASH_KV_DIM {
+                kh.push(r2b_val(seed + 1u64, p0 + t, i))
+                vh.push(r2b_val(seed + 2u64, p0 + t, i))
+            }
+        }
+        cuda.Gpu.upload(kb, kh.view_of())?
+        cuda.Gpu.upload(vb, vh.view_of())?
+        if bi == nb {
+            qh.clear()
+            for t in 0..rows {
+                for i in 0..DFLASH_Q_DIM {
+                    qh.push(r2b_val(seed, p0 + t, i))
+                }
+            }
+            cuda.Gpu.upload(qb, qh.view_of())?
+        } else {
+            cuda.Gpu.upload(qb, qz.view_of())?
+        }
+        cuda.Gpu.dflash_qk_prepare(qb, kb, vb, qnb, knb, qob, ring.k, ring.v, rows, p0, cells,
+            layer, eps)?
+        let kr0 = rms(kh.view_of(), kn.view_of(), eps)
+        for t in 0..rows {
+            let cell = (p0 + t) % cells
+            for h in 0..DFLASH_N_HEAD_KV {
+                let hv: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+                for i in 0..HEAD_DIM {
+                    hv.push(kr0[(t * DFLASH_N_HEAD_KV + h) * HEAD_DIM + i])
+                }
+                rope_head(mut hv, p0 + t)
+                for i in 0..HEAD_DIM {
+                    rk_h[cell * DFLASH_KV_DIM + h * HEAD_DIM + i] = hv[i]
+                    rv_h[cell * DFLASH_KV_DIM + h * HEAD_DIM + i] = vh[t * DFLASH_KV_DIM + h * HEAD_DIM + i]
+                }
+            }
+            rpos[cell] = p0 + t
+        }
+    }
+    let qp = blood_inference.zeros(rows * DFLASH_Q_DIM)
+    cuda.Gpu.download(qob, mut qp.view_of_mut())?
+    let outb = cuda.Gpu.alloc(rows * DFLASH_Q_DIM * 4u64)?
+    cuda.Gpu.dflash_attn(qob, ring.k, ring.v, outb, layer, cells, pos0, from0, rows)?
+    let got = blood_inference.zeros(rows * DFLASH_Q_DIM)
+    cuda.Gpu.download(outb, mut got.view_of_mut())?
+    let ref = dflash_attend(qp.view_of(), rows, rk_h.view_of(), rv_h.view_of(),
+        rpos[0..cells], cells, pos0)
+    let st = r2b_zero()
+    for i in 0..rows * DFLASH_Q_DIM {
+        st = r2b_acc(st, got[i], ref[i])
+    }
+    let _ = cuda.Gpu.release(qnb) catch { _ => () }
+    let _ = cuda.Gpu.release(knb) catch { _ => () }
+    let _ = cuda.Gpu.release(kb) catch { _ => () }
+    let _ = cuda.Gpu.release(vb) catch { _ => () }
+    let _ = cuda.Gpu.release(qb) catch { _ => () }
+    let _ = cuda.Gpu.release(qob) catch { _ => () }
+    let _ = cuda.Gpu.release(outb) catch { _ => () }
+    dflash_ring_free(ring)
+    st
+}
+
+test "r2d block g-attn (GPU): dflash_attn vs host dflash_attend over 512 context rows + 16 block rows -- pos 600 and pos 2100 (cell wrap)" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let a = r2b_attn_case(600u64, 2u64, 41u64) catch { failure => fail failure }
+        assert r2b_rel(a) < 5.0e-3
+        assert a.wabs < 0.05f32
+        std.sys.Stdio.write_out("  r2d block g-attn pos600 layer2: rel_rms ${r2b_rel(a)} wabs ${a.wabs}\n")?
+        let b = r2b_attn_case(2100u64, 4u64, 42u64) catch { failure => fail failure }
+        assert r2b_rel(b) < 5.0e-3
+        assert b.wabs < 0.05f32
+        std.sys.Stdio.write_out("  r2d block g-attn pos2100 layer4: rel_rms ${r2b_rel(b)} wabs ${b.wabs}\n")?
+    }
+}

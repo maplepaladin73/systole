@@ -4786,6 +4786,10 @@ static void * g_kernel_res_qk8 = 0;
 static void * g_kernel_res_norm64 = 0;
 static void * g_kernel_elem_add64 = 0;
 static void * g_kernel_dflash_ring_put = 0;
+static void * g_kernel_dflash_bf16_gemm = 0;
+static void * g_kernel_dflash_conv2 = 0;
+static void * g_kernel_dflash_qk_prepare = 0;
+static void * g_kernel_dflash_attn = 0;
 static void * g_kernel_elem_silu64 = 0;
 static void * g_kernel_res_gate64 = 0;
 static void * g_kernel_res_copy64 = 0;
@@ -11379,7 +11383,245 @@ static const char * BI_DFLASH_SRC =
     "  rk[base] = df_f16(y);\n"
     "  rv[base] = df_f16(V[kvrow * 1024 + h * 128 + d]);\n"
     "}\n"
-    "\n";
+    "\n"
+    "\n"
+    "// ---- D2 stage 3a: DFlash 2 block kernels, ported from basalt --------------------------------\n"
+    "//   dflash_bf16_gemm  <- kernels::wgemm Format::Bf16 (window_gemm.cu) with wg::pack's RNE bf16 rows\n"
+    "//   dflash_conv2      <- kernels::dyn_conv2_kernel (dense_ops_attn_prep.cuh:181), mode 0 / 1\n"
+    "//   dflash_qk_prepare <- kernels::attn_qk_prepare_kernel<128> (dense_ops_attn_prep.cuh:38), no segments\n"
+    "//   dflash_attn       <- kernels::gqa_window_attn_segs<128>: one non-causal block's window, lo = max(min_pos,\n"
+    "//                        pos0 - window + 1), hi = pos0 + T, cell p % cap, scale log2(e)/sqrt(128), fp16 ring\n"
+    "// drafter shape: H 6656, n_head 32, n_kv 8, hd 128, group 16, groups 416, ld_dyn 1664, window 2048.\n"
+    "\n"
+    "__device__ __forceinline__ float df_h2f(unsigned short h) {\n"
+    "  float f;\n"
+    "  asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h));\n"
+    "  return f;\n"
+    "}\n"
+    "\n"
+    "// wg::pack's bf16_bits(x) = __float2bfloat16_rn, two values packed\n"
+    "__device__ __forceinline__ unsigned df_bf16x2(float lo, float hi) {\n"
+    "  unsigned a = __float_as_uint(lo);\n"
+    "  unsigned b = __float_as_uint(hi);\n"
+    "  a += 0x7FFFu + ((a >> 16) & 1u);\n"
+    "  b += 0x7FFFu + ((b >> 16) & 1u);\n"
+    "  return (a >> 16) | ((b >> 16) << 16);\n"
+    "}\n"
+    "\n"
+    "// dense_ops_common.cuh's block_sum, every thread gets the total\n"
+    "__device__ __forceinline__ float df_block_sum(float v, float * red) {\n"
+    "  const int lane = (int) (threadIdx.x & 31), warp = (int) (threadIdx.x >> 5);\n"
+    "  const int nw = (int) (blockDim.x >> 5);\n"
+    "  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);\n"
+    "  __syncthreads();\n"
+    "  if (lane == 0) red[warp] = v;\n"
+    "  __syncthreads();\n"
+    "  float t = 0.0f;\n"
+    "  for (int i = 0; i < nw; ++i) t += red[i];\n"
+    "  return t;\n"
+    "}\n"
+    "\n"
+    "// y [n][N] f32 = W [N][K] bf16 * bf16(x [n][K]) (the wg::gemm Bf16 path: bf16 weights, bf16 rows, f32\n"
+    "// accumulate; K % 16 == 0, N % 64 == 0, n <= 64). grid (N/64, splitK) x 256 threads: 8 warps,\n"
+    "// warp w owns weight rows wblk*16 + {g4, g4+8} of the block's 64-row tile (wblk = w & 3) and the\n"
+    "// 32-token half thalf = w >> 2 (four 8-token m16n8k16 N tiles). A = W rows, B = x tokens.\n"
+    "// splitK > 1 slices K in 16-wide chunks and atomicAdds into y (the caller zeroes y first).\n"
+    "extern \"C\" __global__ __launch_bounds__(256) void dflash_bf16_gemm(\n"
+    "    const unsigned short * __restrict__ w, const float * __restrict__ x,\n"
+    "    float * __restrict__ y, long long N, long long K, long long n, long long splitK) {\n"
+    "  const int tid = (int) threadIdx.x;\n"
+    "  const int warp = tid >> 5;\n"
+    "  const int lane = tid & 31;\n"
+    "  const int g4 = lane >> 2;\n"
+    "  const int t4 = lane & 3;\n"
+    "  const int wblk = warp & 3;\n"
+    "  const int thalf = warp >> 2;\n"
+    "  const long long r0 = (long long) blockIdx.x * 64 + wblk * 16 + g4;\n"
+    "  const long long r1 = r0 + 8;\n"
+    "  const int nt = (int) ((n + 7) / 8);\n"
+    "  const int t0 = thalf * 4;\n"
+    "  float acc[4][4];\n"
+    "  #pragma unroll\n"
+    "  for (int i = 0; i < 4; ++i) {\n"
+    "    #pragma unroll\n"
+    "    for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;\n"
+    "  }\n"
+    "  const long long chunks = K / 16;\n"
+    "  const long long per = (chunks + splitK - 1) / splitK;\n"
+    "  const long long c0 = (long long) blockIdx.y * per;\n"
+    "  long long c1 = c0 + per;\n"
+    "  if (c1 > chunks) c1 = chunks;\n"
+    "  for (long long ck = c0; ck < c1; ++ck) {\n"
+    "    const long long k0 = ck * 16;\n"
+    "    unsigned a0 = 0, a1 = 0, a2 = 0, a3 = 0;\n"
+    "    if (r0 < N) {\n"
+    "      const unsigned short * wr0 = w + r0 * K + k0;\n"
+    "      a0 = *(const unsigned *) (wr0 + 2 * t4);\n"
+    "      a2 = *(const unsigned *) (wr0 + 8 + 2 * t4);\n"
+    "    }\n"
+    "    if (r1 < N) {\n"
+    "      const unsigned short * wr1 = w + r1 * K + k0;\n"
+    "      a1 = *(const unsigned *) (wr1 + 2 * t4);\n"
+    "      a3 = *(const unsigned *) (wr1 + 8 + 2 * t4);\n"
+    "    }\n"
+    "    #pragma unroll\n"
+    "    for (int tt = 0; tt < 4; ++tt) {\n"
+    "      const int tile = t0 + tt;\n"
+    "      if (tile >= nt) continue;\n"
+    "      const long long tok = (long long) tile * 8 + g4;\n"
+    "      unsigned b0 = 0, b1 = 0;\n"
+    "      if (tok < n) {\n"
+    "        const float * xr = x + tok * K + k0;\n"
+    "        b0 = df_bf16x2(xr[2 * t4], xr[2 * t4 + 1]);\n"
+    "        b1 = df_bf16x2(xr[8 + 2 * t4], xr[8 + 2 * t4 + 1]);\n"
+    "      }\n"
+    "      asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 \"\n"
+    "                   \"{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\"\n"
+    "                   : \"+f\"(acc[tt][0]), \"+f\"(acc[tt][1]), \"+f\"(acc[tt][2]), \"+f\"(acc[tt][3])\n"
+    "                   : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1));\n"
+    "    }\n"
+    "  }\n"
+    "  #pragma unroll\n"
+    "  for (int tt = 0; tt < 4; ++tt) {\n"
+    "    const int tile = t0 + tt;\n"
+    "    if (tile >= nt) continue;\n"
+    "    const long long tlo = (long long) tile * 8 + 2 * t4;\n"
+    "    const long long thi = tlo + 1;\n"
+    "    if (r0 < N) {\n"
+    "      if (tlo < n) { if (splitK == 1) y[tlo * N + r0] = acc[tt][0]; else atomicAdd(y + tlo * N + r0, acc[tt][0]); }\n"
+    "      if (thi < n) { if (splitK == 1) y[thi * N + r0] = acc[tt][1]; else atomicAdd(y + thi * N + r0, acc[tt][1]); }\n"
+    "    }\n"
+    "    if (r1 < N) {\n"
+    "      if (tlo < n) { if (splitK == 1) y[tlo * N + r1] = acc[tt][2]; else atomicAdd(y + tlo * N + r1, acc[tt][2]); }\n"
+    "      if (thi < n) { if (splitK == 1) y[thi * N + r1] = acc[tt][3]; else atomicAdd(y + thi * N + r1, acc[tt][3]); }\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "// dyn_conv2_kernel: the two-tap grouped dynamic conv of one side (base [2][6656] at base + side*2*6656,\n"
+    "// dyn row [1664] at dyn + t*1664 + side*832; group = c/16, groups = 416). Tap 1 reads row t-1 when\n"
+    "// t > seg_first(segs, t) (segfirst[t] on the device; null = one segment, first row 0).\n"
+    "// mode 0: out = acc; mode 1: out += acc. grid ceil(T*6656/256) x 256 threads.\n"
+    "extern \"C\" __global__ __launch_bounds__(256) void dflash_conv2(\n"
+    "    const float * __restrict__ x, const float * __restrict__ dyn,\n"
+    "    const float * __restrict__ base, float * __restrict__ out,\n"
+    "    const int * __restrict__ segfirst, long long T, long long side, long long mode) {\n"
+    "  const long long i = (long long) blockIdx.x * 256 + (long long) threadIdx.x;\n"
+    "  if (i >= T * 6656) return;\n"
+    "  const long long t = i / 6656, c = i % 6656;\n"
+    "  const float * dr = dyn + t * 1664 + side * 832;\n"
+    "  const float * bb = base + side * 2 * 6656;\n"
+    "  float acc = (bb[c] + dr[c >> 4]) * x[i];\n"
+    "  const long long first = segfirst ? (long long) segfirst[t] : 0;\n"
+    "  if (t > first) acc += (bb[6656 + c] + dr[416 + (c >> 4)]) * x[i - 6656];\n"
+    "  if (mode == 0) out[i] = acc;\n"
+    "  else out[i] += acc;\n"
+    "}\n"
+    "\n"
+    "// attn_qk_prepare_kernel<128, float, float, NoPrepSegs>: block (t, j), j < 32 a query head\n"
+    "// (q_full [(t*32+head)*128+d], q_norm, f32 q_out) else kv head j-32 (k [(t*8+head)*128+d], k_norm,\n"
+    "// f16 k/v into the layer's ring cell (pos0 + t) % cells, layout [5][cells][8][128] u16).\n"
+    "// Plain rotate-half rope: inv_freq = 500000^(-2i/128), angle = (pos0 + t)*inv_freq, sincosf.\n"
+    "// grid (n, 40) x 128 threads.\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void dflash_qk_prepare(\n"
+    "    const float * __restrict__ q_full, const float * __restrict__ k,\n"
+    "    const float * __restrict__ v, const float * __restrict__ q_norm,\n"
+    "    const float * __restrict__ k_norm, float eps, long long pos0,\n"
+    "    float * __restrict__ q_out, unsigned short * __restrict__ rk,\n"
+    "    unsigned short * __restrict__ rv, long long cells, long long layer) {\n"
+    "  __shared__ float red[4];\n"
+    "  __shared__ float xs[128];\n"
+    "  const long long t = (long long) blockIdx.x;\n"
+    "  const int j = (int) blockIdx.y, d = (int) threadIdx.x;\n"
+    "  const bool is_q = j < 32;\n"
+    "  const int head = is_q ? j : j - 32;\n"
+    "  const float x = is_q ? q_full[(t * 32 + head) * 128 + d] : k[(t * 8 + head) * 128 + d];\n"
+    "  const float inv = rsqrtf(df_block_sum(x * x, red) / 128.0f + eps);\n"
+    "  float y = x * inv * (is_q ? q_norm[d] : k_norm[d]);\n"
+    "  const int half = 64;\n"
+    "  xs[d] = y;\n"
+    "  __syncthreads();\n"
+    "  const int i = d < half ? d : d - half;\n"
+    "  const float inv_freq = powf(500000.0f, -2.0f * (float) i / 128.0f);\n"
+    "  const float ang = (float) (pos0 + t) * inv_freq;\n"
+    "  float sn, cs;\n"
+    "  sincosf(ang, &sn, &cs);\n"
+    "  y = d < half ? y * cs - xs[d + half] * sn : y * cs + xs[d - half] * sn;\n"
+    "  if (is_q) {\n"
+    "    q_out[(t * 32 + head) * 128 + d] = y;\n"
+    "    return;\n"
+    "  }\n"
+    "  const long long cell = (pos0 + t) % cells;\n"
+    "  const long long off = (((long long) layer * cells + cell) * 8 + head) * 128 + d;\n"
+    "  rk[off] = df_f16(y);\n"
+    "  rv[off] = df_f16(v[(t * 8 + head) * 128 + d]);\n"
+    "}\n"
+    "\n"
+    "// gqa_window_attn_segs<128> for one non-causal block: q [n][32][128] f32 (prepared), ring fp16\n"
+    "// [5][cells][8][128] for layer `layer`; grid (n, 8) x 128 threads: block = (row r, kv head hkv),\n"
+    "// warp = q head hkv*4 + warp of the GQA group, lane owns dims lane, lane+32, lane+64, lane+96.\n"
+    "// Row r (all rows share the block's window): hi = pos0 + n, lo = max(min_pos, pos0 - 2047), cell\n"
+    "// p % cells, score = log2(e)/sqrt(128) * (q . k), online f32 softmax (exp2f), out f32\n"
+    "// [n][32][128]. min_pos is the caller's clamp(from, 0, pos0).\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void dflash_attn(\n"
+    "    const float * __restrict__ q, const unsigned short * __restrict__ rk,\n"
+    "    const unsigned short * __restrict__ rv, float * __restrict__ out,\n"
+    "    long long layer, long long cells, long long pos0, long long min_pos, long long n) {\n"
+    "  const int r = (int) blockIdx.x;\n"
+    "  const int hkv = (int) blockIdx.y;\n"
+    "  const int warp = (int) (threadIdx.x >> 5);\n"
+    "  const int lane = (int) (threadIdx.x & 31);\n"
+    "  const int h = hkv * 4 + warp;\n"
+    "  const long long hi = pos0 + n;\n"
+    "  long long lo = pos0 - 2047;\n"
+    "  if (lo < min_pos) lo = min_pos;\n"
+    "  float * oh = out + ((long long) r * 32 + h) * 128;\n"
+    "  if (lo >= hi) {\n"
+    "    oh[lane] = 0.0f; oh[lane + 32] = 0.0f; oh[lane + 64] = 0.0f; oh[lane + 96] = 0.0f;\n"
+    "    return;\n"
+    "  }\n"
+    "  const float * qh = q + ((long long) r * 32 + h) * 128;\n"
+    "  const float scale = 1.4426950408889634f / 11.313708498984761f;\n"
+    "  const float q0 = qh[lane] * scale;\n"
+    "  const float q1 = qh[lane + 32] * scale;\n"
+    "  const float q2 = qh[lane + 64] * scale;\n"
+    "  const float q3 = qh[lane + 96] * scale;\n"
+    "  const unsigned short * kbase = rk + (long long) layer * cells * 1024;\n"
+    "  const unsigned short * vbase = rv + (long long) layer * cells * 1024;\n"
+    "  float m = -1.0e30f;\n"
+    "  float l = 0.0f;\n"
+    "  float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;\n"
+    "  for (long long p = lo; p < hi; ++p) {\n"
+    "    const long long cell = p % cells;\n"
+    "    const long long kb = (cell * 8 + hkv) * 128 + lane;\n"
+    "    float sc = q0 * df_h2f(kbase[kb]) + q1 * df_h2f(kbase[kb + 32]) + q2 * df_h2f(kbase[kb + 64])\n"
+    "               + q3 * df_h2f(kbase[kb + 96]);\n"
+    "    for (int off = 16; off > 0; off >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, off);\n"
+    "    if (sc > m) {\n"
+    "      float a = (lane == 0) ? exp2f(m - sc) : 0.0f;\n"
+    "      a = __shfl_sync(0xffffffffu, a, 0);\n"
+    "      l = l * a + 1.0f;\n"
+    "      o0 = o0 * a + df_h2f(vbase[kb]);\n"
+    "      o1 = o1 * a + df_h2f(vbase[kb + 32]);\n"
+    "      o2 = o2 * a + df_h2f(vbase[kb + 64]);\n"
+    "      o3 = o3 * a + df_h2f(vbase[kb + 96]);\n"
+    "      m = sc;\n"
+    "    } else {\n"
+    "      float w = (lane == 0) ? exp2f(sc - m) : 0.0f;\n"
+    "      w = __shfl_sync(0xffffffffu, w, 0);\n"
+    "      l += w;\n"
+    "      o0 += w * df_h2f(vbase[kb]);\n"
+    "      o1 += w * df_h2f(vbase[kb + 32]);\n"
+    "      o2 += w * df_h2f(vbase[kb + 64]);\n"
+    "      o3 += w * df_h2f(vbase[kb + 96]);\n"
+    "    }\n"
+    "  }\n"
+    "  const float inv = 1.0f / l;\n"
+    "  oh[lane] = o0 * inv;\n"
+    "  oh[lane + 32] = o1 * inv;\n"
+    "  oh[lane + 64] = o2 * inv;\n"
+    "  oh[lane + 96] = o3 * inv;\n"
+    "}\n"    "\n";
 
 static int32_t bi_kernels_init(void) {
     if (g_kernel_state != 0) {
@@ -11648,6 +11890,10 @@ static int32_t bi_kernels_init(void) {
     void * fn_gemv_nv4_r8 = 0;
     void * fn_embd = 0;
     void * fn_dflash_ring_put = 0;
+    void * fn_dflash_bf16_gemm = 0;
+    void * fn_dflash_conv2 = 0;
+    void * fn_dflash_qk_prepare = 0;
+    void * fn_dflash_attn = 0;
     if (cu_fn(&fn, mod, "dequant_q8_0") != 0 || cu_fn(&fn_gemv, mod, "gemv_q8_0") != 0
         || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0 || cu_fn(&fn_read, mod, "read_bench") != 0
         || cu_fn(&fn_kv_put, mod, "kv_put") != 0
@@ -11754,7 +12000,11 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_gemv_nv4_r4, mod, "gemv_nvfp4_r4") != 0
         || cu_fn(&fn_gemv_nv4_r8, mod, "gemv_nvfp4_r8") != 0
         || cu_fn(&fn_embd, mod, "embd_dequant_rows") != 0
-        || cu_fn(&fn_dflash_ring_put, mod, "dflash_ring_put") != 0) {
+        || cu_fn(&fn_dflash_ring_put, mod, "dflash_ring_put") != 0
+        || cu_fn(&fn_dflash_bf16_gemm, mod, "dflash_bf16_gemm") != 0
+        || cu_fn(&fn_dflash_conv2, mod, "dflash_conv2") != 0
+        || cu_fn(&fn_dflash_qk_prepare, mod, "dflash_qk_prepare") != 0
+        || cu_fn(&fn_dflash_attn, mod, "dflash_attn") != 0) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
         return g_kernel_state;
     }
@@ -11873,6 +12123,10 @@ static int32_t bi_kernels_init(void) {
     g_kernel_gemv_nv4_r8 = fn_gemv_nv4_r8;
     g_kernel_embd_dequant = fn_embd;
     g_kernel_dflash_ring_put = fn_dflash_ring_put;
+    g_kernel_dflash_bf16_gemm = fn_dflash_bf16_gemm;
+    g_kernel_dflash_conv2 = fn_dflash_conv2;
+    g_kernel_dflash_qk_prepare = fn_dflash_qk_prepare;
+    g_kernel_dflash_attn = fn_dflash_attn;
     g_kernel_state = 1;
     // vibe/attn-prec BLOOD_ATTN_F32 (default off): set the device global that switches
     // every attention kernel's softmax exp (KV_EXP / H32_EXP) from the fast intrinsic to
@@ -18165,6 +18419,179 @@ int32_t bi_dflash_ring_put(int64_t k, int64_t v, int64_t knorm, int64_t kwoff,
         return BI_ERR_NO_NVRTC;
     }
     int rc = launch(g_kernel_dflash_ring_put, (unsigned) n, 8, 1, 128, 1, 1, 0,
+                    (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+
+
+int32_t bi_dflash_bf16_gemm(int64_t w, int64_t x, int64_t y, int64_t n_out, int64_t k,
+                            int64_t n, int64_t split_k) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * sw = resolve(w);
+    bi_slot * sx = resolve(x);
+    bi_slot * sy = resolve(y);
+    if (sw == 0 || sx == 0 || sy == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (n <= 0 || n > 64 || split_k <= 0 || split_k > 64 || n_out <= 0 || (n_out % 64) != 0 ||
+        k <= 0 || (k % 16) != 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (sw->bytes < (bi_size_t) (n_out * k * 2) || sx->bytes < (bi_size_t) (n * k * 4) ||
+        sy->bytes < (bi_size_t) (n * n_out * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t w_addr = sw->address, x_addr = sx->address, y_addr = sy->address;
+    int64_t i_N = n_out, i_K = k, i_n = n, i_ks = split_k;
+    void * args[] = {&w_addr, &x_addr, &y_addr, &i_N, &i_K, &i_n, &i_ks};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int rc = launch(g_kernel_dflash_bf16_gemm, (unsigned) ((n_out + 63) / 64),
+                    (unsigned) split_k, 1, 256, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+int32_t bi_dflash_conv2(int64_t x, int64_t dyn, int64_t base, int64_t out, int64_t n,
+                        int64_t segfirst, int64_t side, int64_t mode) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * sx = resolve(x);
+    bi_slot * sd = resolve(dyn);
+    bi_slot * sb = resolve(base);
+    bi_slot * so = resolve(out);
+    if (sx == 0 || sd == 0 || sb == 0 || so == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    int64_t sf_addr = 0;
+    if (segfirst != 0) {
+        bi_slot * ss = resolve(segfirst);
+        if (ss == 0) {
+            return BI_ERR_UNKNOWN_HANDLE;
+        }
+        if (ss->bytes < (bi_size_t) (n * 4)) {
+            return BI_ERR_SIZE_MISMATCH;
+        }
+        sf_addr = ss->address;
+    }
+    if (n <= 0 || n > 64 || side < 0 || side >= 2 || mode < 0 || mode >= 2) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (sx->bytes < (bi_size_t) (n * 6656 * 4) || sd->bytes < (bi_size_t) (n * 1664 * 4) ||
+        sb->bytes < (bi_size_t) (4 * 6656 * 4) || so->bytes < (bi_size_t) (n * 6656 * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t x_addr = sx->address, d_addr = sd->address, b_addr = sb->address;
+    int64_t o_addr = so->address;
+    int64_t i_T = n, i_side = side, i_mode = mode;
+    void * args[] = {&x_addr, &d_addr, &b_addr, &o_addr, &sf_addr, &i_T, &i_side, &i_mode};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int rc = launch(g_kernel_dflash_conv2, (unsigned) ((n * 6656 + 255) / 256), 1, 1, 256, 1, 1, 0,
+                    (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+int32_t bi_dflash_qk_prepare(int64_t q, int64_t k, int64_t v, int64_t qnorm, int64_t knorm,
+                             int64_t qout, int64_t rk, int64_t rv, int64_t n, int64_t pos0,
+                             int64_t cells, int64_t layer, int64_t eps_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * sq = resolve(q);
+    bi_slot * sk = resolve(k);
+    bi_slot * sv = resolve(v);
+    bi_slot * sqn = resolve(qnorm);
+    bi_slot * skn = resolve(knorm);
+    bi_slot * sqo = resolve(qout);
+    bi_slot * srk = resolve(rk);
+    bi_slot * srv = resolve(rv);
+    if (sq == 0 || sk == 0 || sv == 0 || sqn == 0 || skn == 0 || sqo == 0 || srk == 0 ||
+        srv == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (n <= 0 || n > 64 || cells <= 0 || layer < 0 || layer >= 5) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (sq->bytes < (bi_size_t) (n * 4096 * 4) || sk->bytes < (bi_size_t) (n * 1024 * 4) ||
+        sv->bytes < (bi_size_t) (n * 1024 * 4) || sqn->bytes < (bi_size_t) (128 * 4) ||
+        skn->bytes < (bi_size_t) (128 * 4) || sqo->bytes < (bi_size_t) (n * 4096 * 4) ||
+        srk->bytes < (bi_size_t) (5 * cells * 1024 * 2) ||
+        srv->bytes < (bi_size_t) (5 * cells * 1024 * 2)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t q_addr = sq->address, k_addr = sk->address, v_addr = sv->address;
+    int64_t qn_addr = sqn->address, kn_addr = skn->address, qo_addr = sqo->address;
+    int64_t rk_addr = srk->address, rv_addr = srv->address;
+    int64_t i_pos0 = pos0, i_cells = cells, i_layer = layer;
+    float eps;
+    int64_t eb = eps_bits;
+    memcpy(&eps, &eb, sizeof(float));
+    void * args[] = {&q_addr, &k_addr, &v_addr, &qn_addr, &kn_addr, &eps, &i_pos0, &qo_addr,
+                     &rk_addr, &rv_addr, &i_cells, &i_layer};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int rc = launch(g_kernel_dflash_qk_prepare, (unsigned) n, 40, 1, 128, 1, 1, 0,
+                    (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+int32_t bi_dflash_attn(int64_t q, int64_t rk, int64_t rv, int64_t out, int64_t layer,
+                       int64_t cells, int64_t pos0, int64_t min_pos, int64_t n) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * sq = resolve(q);
+    bi_slot * srk = resolve(rk);
+    bi_slot * srv = resolve(rv);
+    bi_slot * so = resolve(out);
+    if (sq == 0 || srk == 0 || srv == 0 || so == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (n <= 0 || n > 16 || cells <= 0 || layer < 0 || layer >= 5 || min_pos < 0 ||
+        min_pos > pos0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (sq->bytes < (bi_size_t) (n * 4096 * 4) || so->bytes < (bi_size_t) (n * 4096 * 4) ||
+        srk->bytes < (bi_size_t) (5 * cells * 1024 * 2) ||
+        srv->bytes < (bi_size_t) (5 * cells * 1024 * 2)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t q_addr = sq->address, rk_addr = srk->address, rv_addr = srv->address;
+    int64_t o_addr = so->address;
+    int64_t i_layer = layer, i_cells = cells, i_pos0 = pos0, i_min = min_pos, i_n = n;
+    void * args[] = {&q_addr, &rk_addr, &rv_addr, &o_addr, &i_layer, &i_cells, &i_pos0,
+                     &i_min, &i_n};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int rc = launch(g_kernel_dflash_attn, (unsigned) n, 8, 1, 128, 1, 1, 0,
                     (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
