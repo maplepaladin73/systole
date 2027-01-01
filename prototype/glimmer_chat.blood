@@ -315,6 +315,12 @@ fn parse_content4(obj: [u8], mut msg: ChatMsg) -> bool {
                 } else if ty == "text" || ty == "input_text" || ty == "output_text" {
                     msg.parts.push(ChatPart { kind: 0u8, text: text })
                     msg.has_content = true
+                } else if ty == "thinking" {
+                    // A thinking chunk in content renders as a to=self message before the rest, as the
+                    // pack's Jinja template does; render_content4/push_content4 skip kind 3.
+                    let thought = str_field4(part, "thinking") ?? ""
+                    msg.parts.push(ChatPart { kind: 3u8, text: thought })
+                    msg.has_content = true
                 }
                 let after = skip_ws4(obj, close + 1u64)
                 if after >= obj.len() { return false }
@@ -724,7 +730,12 @@ fn render_tool_defs4(tools: ChatTools) -> str {
     s = std.text.concat(s, "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n")
     s = std.text.concat(s, "</atem:invoke>\n</atem:function_calls>\n\n")
     s = std.text.concat(s, "Tool Use Constraints:\n")
-    s = std.text.concat(s, "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.")
+    s = std.text.concat(s, "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n")
+    s = std.text.concat(s, "- Call a tool in a message addressed to that tool (to=<tool name>), never inside a to=commentary or to=user message, and never write the call as plain text.\n")
+    s = std.text.concat(s, "- Keep any user-visible note to a separate to=commentary message before the call. When tool results arrive, continue the turn: think in to=self if needed, then call the next tool or answer in to=user.\n")
+    s = std.text.concat(s, "- Pass each parameter as the schema types it: strings plain, numbers, booleans, lists and objects as JSON. Include every required parameter and no invented ones.\n")
+    s = std.text.concat(s, "- Never write a tool result yourself; wait for the tool message. If a tool reports an error, read it and fix the call or report the failure; do not repeat an unchanged failing call.\n")
+    s = std.text.concat(s, "- When a tool can do the step (read, search, run, edit), use it instead of telling the user to do it.")
     s
 }
 
@@ -838,14 +849,15 @@ fn push_atem4(mut out: Vec<u32>, t: Tok, name: str, args: str) {
 // The public renderer
 // ---------------------------------------------------------------------------
 
+/// The template's default reasoning effort is medium (32); a request may ask for low, medium, high
+/// or xhigh, and `none` maps to medium because the template has no off switch.
 fn reasoning_effort4(body: [u8]) -> str {
     let key = text_bytes("reasoning_effort")
-    let .Some(at) = value_at4(body, key.view_of()) else { return "xhigh" }
-    let .Some(s) = str_at4(body, at) else { return "xhigh" }
+    let .Some(at) = value_at4(body, key.view_of()) else { return "medium" }
+    let .Some(s) = str_at4(body, at) else { return "medium" }
     if s == "low" || s == "medium" || s == "high" || s == "xhigh" { return s }
-    // The Muse template has no `none`; keep the historical medium default there.
     if s == "none" { return "medium" }
-    "xhigh"
+    "medium"
 }
 
 fn effort_value4(effort: str) -> str {
@@ -855,15 +867,34 @@ fn effort_value4(effort: str) -> str {
     "32"
 }
 
+/// The name a tool message renders under when the request gave none, in the staged template's
+/// fallback order: the nearest call whose id matches, else the only call of the nearest assistant
+/// message that has exactly one, else the raw id (empty only when the template would refuse too).
 fn find_tool_name4(msgs: [ChatMsg], id: str) -> str {
-    if id == "" { return "" }
-    for i in 0..msgs.len() {
+    let single = ""
+    let found = ""
+    let matched = false
+    let i = msgs.len()
+    while i > 0u64 && !matched {
+        i = i - 1u64
         let m = msgs[i]
-        for j in 0..m.tool_calls.len() {
-            if m.tool_calls[j].id == id { return m.tool_calls[j].name.clone() }
+        if m.tool_calls.len() > 0u64 {
+            if m.tool_calls.len() == 1u64 && single == "" {
+                single = m.tool_calls[0u64].name.clone()
+            }
+            if id != "" {
+                for j in 0..m.tool_calls.len() {
+                    if m.tool_calls[j].id == id {
+                        found = m.tool_calls[j].name.clone()
+                        matched = true
+                    }
+                }
+            }
         }
     }
-    ""
+    if found != "" { return found }
+    if single != "" { return single }
+    id.clone()
 }
 
 /// Render the whole request body into the model's token sequence, or say why it cannot.
@@ -1028,6 +1059,15 @@ pub fn chat_render4(body: [u8], tok: Option<Tok>, today: str) -> ChatRender4 {
                 out.push(ID_MESSAGE)
                 push_text4(mut out, t, chat_esc4(msg.reasoning))
                 out.push(ID_EOM)
+            }
+            for k in 0..msg.parts.len() {
+                if msg.parts[k].kind == 3u8 && msg.parts[k].text != "" {
+                    out.push(ID_START)
+                    push_text4(mut out, t, "assistant to=self")
+                    out.push(ID_MESSAGE)
+                    push_text4(mut out, t, chat_esc4(msg.parts[k].text))
+                    out.push(ID_EOM)
+                }
             }
             if msg.tool_calls.len() > 0u64 {
                 if body_text != "" {
@@ -1533,10 +1573,78 @@ test "chat renderer carries reasoning, a previous tool call and a tool result" {
     }
 }
 
+test "a thinking content part renders as its own to=self message" {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let opened: Option<Tok> = try {
+            Option.Some(tokens_load(path)?)
+        } catch {
+            std.sys.IoError => Option.None,
+            _ => ?,
+        }
+        let .Some(t) = opened else {
+            std.sys.Stdio.write_out("  SKIP: no pack at ${path}\n")?
+            return
+        }
+        let body = text_bytes("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"plan it\"},{\"type\":\"text\",\"text\":\"The answer.\"}]}]}")
+        match chat_render4(body.view_of(), Option.Some(t.clone()), "") {
+            .Got { tokens } => {
+                let all = t.decode_all(tokens) catch { _ => "" }
+                assert all.contains("assistant to=self<|message|>plan it<|eom|>")
+                assert all.contains("assistant to=user<|message|>The answer.<|eot|>")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "the reasoning effort default is medium and follows the request" {
+    assert reasoning_effort4(text_bytes("{}").view_of()) == "medium"
+    assert reasoning_effort4(text_bytes("{\"reasoning_effort\":\"low\"}").view_of()) == "low"
+    assert reasoning_effort4(text_bytes("{\"reasoning_effort\":\"high\"}").view_of()) == "high"
+    assert reasoning_effort4(text_bytes("{\"reasoning_effort\":\"xhigh\"}").view_of()) == "xhigh"
+    assert reasoning_effort4(text_bytes("{\"reasoning_effort\":\"none\"}").view_of()) == "medium"
+    assert reasoning_effort4(text_bytes("{\"reasoning_effort\":\"bogus\"}").view_of()) == "medium"
+}
+
+test "the tool name lookup follows the template fallback order" {
+    let a = chat_empty_msg("assistant")
+    a.tool_calls.push(ChatCall { id: "c1", name: "bash", args: "{}" })
+    a.tool_calls.push(ChatCall { id: "c2", name: "read_file", args: "{}" })
+    let b = chat_empty_msg("assistant")
+    b.tool_calls.push(ChatCall { id: "c3", name: "search", args: "{}" })
+    let u = chat_empty_msg("user")
+    let msgs: Vec<ChatMsg> = Vec.with_capacity(3u64)
+    msgs.push(a.clone())
+    msgs.push(b.clone())
+    msgs.push(u.clone())
+    assert find_tool_name4(msgs.view_of(), "c1") == "bash"
+    assert find_tool_name4(msgs.view_of(), "c3") == "search"
+    // No id match: the nearest single-call assistant message names the result.
+    assert find_tool_name4(msgs.view_of(), "nope") == "search"
+    assert find_tool_name4(msgs.view_of(), "") == "search"
+    // A nearer duplicate id wins over an older call with the same id.
+    let d = chat_empty_msg("assistant")
+    d.tool_calls.push(ChatCall { id: "c1", name: "later", args: "{}" })
+    msgs.push(d.clone())
+    assert find_tool_name4(msgs.view_of(), "c1") == "later"
+    // With no single-call assistant message the raw id is the name; an empty id stays empty.
+    let only = chat_empty_msg("assistant")
+    only.tool_calls.push(ChatCall { id: "x1", name: "one", args: "{}" })
+    only.tool_calls.push(ChatCall { id: "x2", name: "two", args: "{}" })
+    let m2: Vec<ChatMsg> = Vec.with_capacity(1u64)
+    m2.push(only.clone())
+    assert find_tool_name4(m2.view_of(), "zzz") == "zzz"
+    assert find_tool_name4(m2.view_of(), "") == ""
+}
+
+
 /// Byte-for-byte parity with the reference engine (basalt) on the same pack: same prompt bytes in,
 /// same prompt bytes out. The fixture below is the reference render of the probe request, captured
 /// from the production basalt server on 2026-12-29 with the stock Glimmer pack, special tokens shown.
-/// If the template in the pack ever changes, re-capture rather than patching this string.
+/// The tool-use guidance and the medium default reasoning effort added on 2026-12-31 are intentional
+/// divergences from that capture, matching the staged template; if the template in the pack ever
+/// changes, re-capture rather than patching this string.
 test "render matches the reference engine byte for byte" {
     provide { std.sys.Host } {
         let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
@@ -1554,7 +1662,7 @@ test "render matches the reference engine byte for byte" {
         match chat_render4(body.view_of(), Option.Some(t.clone()), "2026-12-29") {
             .Got { tokens } => {
                 let all = t.decode_all(tokens) catch { _ => "" }
-                let want = "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-29.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$$FUNCTION_NAME\">\n<atem:parameter name=\"$$PARAMETER_NAME\">$$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"get_weather\", \"description\": \"Get current weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"], \"additionalProperties\": false}}\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\nto=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., get_weather)\", \"user\".<|eot|><|start|>user<|message|>Use the get_weather tool for Paris.<|eot|><|start|>assistant"
+                let want = "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-29.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$$FUNCTION_NAME\">\n<atem:parameter name=\"$$PARAMETER_NAME\">$$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"get_weather\", \"description\": \"Get current weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"], \"additionalProperties\": false}}\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\nto=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n- Call a tool in a message addressed to that tool (to=<tool name>), never inside a to=commentary or to=user message, and never write the call as plain text.\n- Keep any user-visible note to a separate to=commentary message before the call. When tool results arrive, continue the turn: think in to=self if needed, then call the next tool or answer in to=user.\n- Pass each parameter as the schema types it: strings plain, numbers, booleans, lists and objects as JSON. Include every required parameter and no invented ones.\n- Never write a tool result yourself; wait for the tool message. If a tool reports an error, read it and fix the call or report the failure; do not repeat an unchanged failing call.\n- When a tool can do the step (read, search, run, edit), use it instead of telling the user to do it.\n\nReasoning strength: 32.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., get_weather)\", \"user\".<|eot|><|start|>user<|message|>Use the get_weather tool for Paris.<|eot|><|start|>assistant"
                 if all != want {
                     std.sys.Stdio.write_out("  got ${all.len()} bytes, want ${want.len()} bytes\n")?
                     let n = if all.len() < want.len() { all.len() } else { want.len() }
