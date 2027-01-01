@@ -1967,6 +1967,9 @@ fn serve_lanes(port: i32, lanes: u64)
                             chat4[i] = false
                             stops4[i] = Vec.with_capacity(0u64)
                             stop_ids4[i] = Vec.with_capacity(0u64)
+                            // the lane's card drafter ring (flag on) is freed with the slot; a
+                            // no-op on the empty ring, so the flag-off path is unchanged
+                            dflash_ring_free(slots[i].dflash)
                             slots[i] = slot_retire()
                         }
                     }
@@ -2063,6 +2066,9 @@ fn serve_lanes(port: i32, lanes: u64)
                             chat4[i] = false
                             stops4[i] = Vec.with_capacity(0u64)
                             stop_ids4[i] = Vec.with_capacity(0u64)
+                            // the lane's card drafter ring (flag on) is freed with the slot; a
+                            // no-op on the empty ring, so the flag-off path is unchanged
+                            dflash_ring_free(slots[i].dflash)
                             slots[i] = slot_retire()
                         }
                     }
