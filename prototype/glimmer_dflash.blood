@@ -1912,6 +1912,11 @@ pub struct DflashCard {
     pub anchor: cuda.Buffer,
     pub ids: cuda.Buffer,
     pub conf: cuda.Buffer,
+    /// a4 scratch for `BLOOD_DFLASH_A4`: the quantized activation rows of the largest product
+    /// (`DFLASH_BLOCK` rows of FFN columns), their per-16 scales and per-row global scales.
+    pub a4_codes: cuda.Buffer,
+    pub a4_scales: cuda.Buffer,
+    pub a4_gs: cuda.Buffer,
 }
 
 /// The empty (flag-off) card set: no allocation beyond the struct.
@@ -1952,6 +1957,9 @@ pub fn dflash_card_empty() -> DflashCard {
         anchor: z,
         ids: z,
         conf: z,
+        a4_codes: z,
+        a4_scales: z,
+        a4_gs: z,
     }
 }
 
@@ -2050,6 +2058,9 @@ pub fn dflash_card_init(mut card: DflashCard, w: DflashW) -> ()
     card.anchor = cuda.Gpu.alloc(4u64)?
     card.ids = cuda.Gpu.alloc(n_walk * 4u64)?
     card.conf = cuda.Gpu.alloc(n_walk * 4u64)?
+    card.a4_codes = cuda.Gpu.alloc(DFLASH_BLOCK * (FFN / 2u64))?
+    card.a4_scales = cuda.Gpu.alloc(DFLASH_BLOCK * (FFN / 16u64))?
+    card.a4_gs = cuda.Gpu.alloc(DFLASH_BLOCK * 4u64)?
     card.live = true
 }
 
@@ -2089,8 +2100,20 @@ pub fn dflash_card_free(mut card: DflashCard) -> () needs { cuda.Gpu } {
         let _ = cuda.Gpu.release(card.anchor) catch { _ => () }
         let _ = cuda.Gpu.release(card.ids) catch { _ => () }
         let _ = cuda.Gpu.release(card.conf) catch { _ => () }
+        let _ = cuda.Gpu.release(card.a4_codes) catch { _ => () }
+        let _ = cuda.Gpu.release(card.a4_scales) catch { _ => () }
+        let _ = cuda.Gpu.release(card.a4_gs) catch { _ => () }
         card.live = false
     }
+}
+
+/// BLOOD_DFLASH_A4: the drafter block's projections and the head product through the a4 (W4A4)
+/// GEMMs the prompt chunks already use (`gemm_nvfp4_a4` over quantized activation rows) instead
+/// of the W4A16 `p64` product. The drafter only proposes -- the target's verify decides every
+/// emitted token -- and the prompt's own tap rows reach the ring through the same a4 GEMMs. Flag
+/// off is the shipped p64 path, byte-identical.
+pub fn dflash_a4_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_DFLASH_A4"))
 }
 
 /// One DFlash-2 block forward on the card over `card.x`'s 16 token rows at positions pos0..pos0+15
@@ -2103,7 +2126,7 @@ pub fn dflash_block_card(
     card: DflashCard,
     ring: DflashRing,
     pos0: u64,
-) -> () needs { cuda.Gpu } fails { cuda.Error } {
+) -> () needs { cuda.Gpu, std.sys.Env } fails { cuda.Error } {
     dflash_block_card_n(dev, w, card, ring, pos0, DFLASH_BLOCKS)?
 }
 
@@ -2115,11 +2138,12 @@ pub fn dflash_block_card_n(
     ring: DflashRing,
     pos0: u64,
     layers: u64,
-) -> () needs { cuda.Gpu } fails { cuda.Error } {
+) -> () needs { cuda.Gpu, std.sys.Env } fails { cuda.Error } {
     let rows = DFLASH_BLOCK
     let cells = ring.cells
     let min_pos = dflash_min_pos(ring.from, pos0)
     let eps = DFLASH_EPS
+    let a4 = dflash_a4_on()
     for l in 0..layers {
         // attention sublayer: conv prepare on the attention norm, pre-conv, q/k/v products
         cuda.Gpu.res_norm64(card.xn, card.x, card.norms, card_norm_attn_off(l), EMBED, rows, eps)?
@@ -2128,14 +2152,26 @@ pub fn dflash_block_card_n(
         let gq = dflash_group(df_blk(l, DF_ATTN_Q))
         let gk = dflash_group(df_blk(l, DF_ATTN_K))
         let gv = dflash_group(df_blk(l, DF_ATTN_V))
-        dev_product64(dev, gq.offset, gq.k, gq.rows, w.scale[df_blk(l, DF_ATTN_Q)], card.bh, card.bq, rows)?
-        dev_product64(dev, gk.offset, gk.k, gk.rows, w.scale[df_blk(l, DF_ATTN_K)], card.bh, card.bk, rows)?
-        dev_product64(dev, gv.offset, gv.k, gv.rows, w.scale[df_blk(l, DF_ATTN_V)], card.bh, card.bv, rows)?
+        if a4 {
+            cuda.Gpu.a4_quantize(card.bh, card.a4_codes, card.a4_scales, card.a4_gs, EMBED, rows)?
+            dev_gemm_a4_wide(dev, gq.offset, gq.k, gq.rows, w.scale[df_blk(l, DF_ATTN_Q)], card.bq, rows, card.a4_codes, card.a4_scales, card.a4_gs)?
+            dev_gemm_a4_wide(dev, gk.offset, gk.k, gk.rows, w.scale[df_blk(l, DF_ATTN_K)], card.bk, rows, card.a4_codes, card.a4_scales, card.a4_gs)?
+            dev_gemm_a4_wide(dev, gv.offset, gv.k, gv.rows, w.scale[df_blk(l, DF_ATTN_V)], card.bv, rows, card.a4_codes, card.a4_scales, card.a4_gs)?
+        } else {
+            dev_product64(dev, gq.offset, gq.k, gq.rows, w.scale[df_blk(l, DF_ATTN_Q)], card.bh, card.bq, rows)?
+            dev_product64(dev, gk.offset, gk.k, gk.rows, w.scale[df_blk(l, DF_ATTN_K)], card.bh, card.bk, rows)?
+            dev_product64(dev, gv.offset, gv.k, gv.rows, w.scale[df_blk(l, DF_ATTN_V)], card.bh, card.bv, rows)?
+        }
         cuda.Gpu.dflash_qk_prepare(card.bq, card.bk, card.bv, card.q_norm[l], card.k_norm[l],
             card.bqo, ring.k, ring.v, rows, pos0, cells, l, eps)?
         cuda.Gpu.dflash_attn(card.bqo, ring.k, ring.v, card.bao, l, cells, pos0, min_pos, rows)?
         let go = dflash_group(df_blk(l, DF_ATTN_O))
-        dev_product64(dev, go.offset, go.k, go.rows, w.scale[df_blk(l, DF_ATTN_O)], card.bao, card.tmp, rows)?
+        if a4 {
+            cuda.Gpu.a4_quantize(card.bao, card.a4_codes, card.a4_scales, card.a4_gs, go.k, rows)?
+            dev_gemm_a4_wide(dev, go.offset, go.k, go.rows, w.scale[df_blk(l, DF_ATTN_O)], card.tmp, rows, card.a4_codes, card.a4_scales, card.a4_gs)?
+        } else {
+            dev_product64(dev, go.offset, go.k, go.rows, w.scale[df_blk(l, DF_ATTN_O)], card.bao, card.tmp, rows)?
+        }
         cuda.Gpu.dflash_conv2(card.tmp, card.dyn, card.base_a[l], card.x, rows, 0u64, 1u64, 1u64)?
         // FFN sublayer: post-attention norm, conv prepare, pre-conv, gate/up, SwiGLU, down
         cuda.Gpu.res_norm64(card.xn, card.x, card.norms, card_norm_post_off(l), EMBED, rows, eps)?
@@ -2144,10 +2180,21 @@ pub fn dflash_block_card_n(
         let gg = dflash_group(df_blk(l, DF_FFN_GATE))
         let gu = dflash_group(df_blk(l, DF_FFN_UP))
         let gd = dflash_group(df_blk(l, DF_FFN_DOWN))
-        dev_product64(dev, gg.offset, gg.k, gg.rows, w.scale[df_blk(l, DF_FFN_GATE)], card.bh, card.gate, rows)?
-        dev_product64(dev, gu.offset, gu.k, gu.rows, w.scale[df_blk(l, DF_FFN_UP)], card.bh, card.up, rows)?
+        if a4 {
+            cuda.Gpu.a4_quantize(card.bh, card.a4_codes, card.a4_scales, card.a4_gs, EMBED, rows)?
+            dev_gemm_a4_wide(dev, gg.offset, gg.k, gg.rows, w.scale[df_blk(l, DF_FFN_GATE)], card.gate, rows, card.a4_codes, card.a4_scales, card.a4_gs)?
+            dev_gemm_a4_wide(dev, gu.offset, gu.k, gu.rows, w.scale[df_blk(l, DF_FFN_UP)], card.up, rows, card.a4_codes, card.a4_scales, card.a4_gs)?
+        } else {
+            dev_product64(dev, gg.offset, gg.k, gg.rows, w.scale[df_blk(l, DF_FFN_GATE)], card.bh, card.gate, rows)?
+            dev_product64(dev, gu.offset, gu.k, gu.rows, w.scale[df_blk(l, DF_FFN_UP)], card.bh, card.up, rows)?
+        }
         cuda.Gpu.elem_silu64(card.h, card.gate, card.up, FFN, rows)?
-        dev_product64(dev, gd.offset, gd.k, gd.rows, w.scale[df_blk(l, DF_FFN_DOWN)], card.h, card.tmp, rows)?
+        if a4 {
+            cuda.Gpu.a4_quantize(card.h, card.a4_codes, card.a4_scales, card.a4_gs, gd.k, rows)?
+            dev_gemm_a4_wide(dev, gd.offset, gd.k, gd.rows, w.scale[df_blk(l, DF_FFN_DOWN)], card.tmp, rows, card.a4_codes, card.a4_scales, card.a4_gs)?
+        } else {
+            dev_product64(dev, gd.offset, gd.k, gd.rows, w.scale[df_blk(l, DF_FFN_DOWN)], card.h, card.tmp, rows)?
+        }
         cuda.Gpu.dflash_conv2(card.tmp, card.dyn, card.base_f[l], card.x, rows, 0u64, 1u64, 1u64)?
     }
 }
@@ -2171,7 +2218,7 @@ pub fn dflash_propose_card(
     first: u32,
     max_k: u64,
 ) -> Vec<u32>
-    needs { std.sys.Fs, cuda.Gpu, libm.Math }
+    needs { std.sys.Fs, cuda.Gpu, libm.Math, std.sys.Env }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, LoadError } {
     if !w.live {
         fail LoadError.NoTokens
@@ -2196,8 +2243,14 @@ pub fn dflash_propose_card(
     // (row t's logits predict the token at pos0 + t; row 0 is the anchor itself).
     cuda.Gpu.res_norm64(card.hf, card.x, card.norms, card_norm_final_off(), EMBED, rows, DFLASH_EPS)?
     cuda.Gpu.copy_flat64(card.xh, 0u64, card.hf, EMBED, n_walk * EMBED)?
-    dev_product64(dev, global_offset(G_OUTPUT), EMBED, VOCAB_ROWS, global_scale(G_OUTPUT),
-        card.xh, card.logit, n_walk)?
+    if dflash_a4_on() {
+        cuda.Gpu.a4_quantize(card.xh, card.a4_codes, card.a4_scales, card.a4_gs, EMBED, n_walk)?
+        dev_gemm_a4_wide(dev, global_offset(G_OUTPUT), EMBED, VOCAB_ROWS, global_scale(G_OUTPUT),
+            card.logit, n_walk, card.a4_codes, card.a4_scales, card.a4_gs)?
+    } else {
+        dev_product64(dev, global_offset(G_OUTPUT), EMBED, VOCAB_ROWS, global_scale(G_OUTPUT),
+            card.xh, card.logit, n_walk)?
+    }
     cuda.Gpu.dflash_bf16_gemm(card.sel_h, card.xh, card.sel, DFLASH_SEL_RANK, EMBED, n_walk, DFLASH_SEL_SPLIT)?
     cuda.Gpu.dflash_row_logprobs(card.logit, n_walk, VOCAB, card.picks, DFLASH_SEL_TOPK,
         card.lp, card.lp_scratch, VOCAB_ROWS)?
