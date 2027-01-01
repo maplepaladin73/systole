@@ -438,19 +438,59 @@ pub fn dflash_raw_bytes() -> u64 {
     dflash_weights_bytes() - dflash_nvfp4_bytes()
 }
 
-/// Drafter ring cells: the window plus one block, so a rejected draft's rows are overwritten by
-/// the next block before it attends (the basalt `draft_ring_cells = window + batch_rows` rule).
-pub const DFLASH_RING_CELLS: u64 = DFLASH_WINDOW + DFLASH_BLOCK
+/// Drafter ring cells: the window plus one 64-row commit window, so a rejected draft's rows are
+/// overwritten by the next block before it attends (the basalt `draft_ring_cells = window +
+/// batch_rows` rule). Stage 2: 2048 + 64 = 2112 cells.
+pub const DFLASH_RING_ROWS: u64 = 64u64
+pub const DFLASH_RING_CELLS: u64 = DFLASH_WINDOW + DFLASH_RING_ROWS
 
-/// One ring cell per draft layer: fp32 k and v, `KV_DIM` each (this pass keeps the ring on the
-/// host, so the cell is 2 * KV_DIM * 4 bytes).
-pub fn dflash_ring_cell_bytes() -> u64 {
-    2u64 * DFLASH_KV_DIM * 4u64
+/// Cells a lane's ring holds (pure).
+pub fn dflash_ring_cells() -> u64 {
+    DFLASH_RING_CELLS
 }
 
-/// One lane's whole drafter ring, host bytes: k, v and the position tag per cell per layer.
+/// One layer's ring cell: fp16 k and v, `DFLASH_KV_DIM` values each (2 bytes a value).
+pub fn dflash_ring_cell_bytes() -> u64 {
+    2u64 * DFLASH_KV_DIM * 2u64
+}
+
+/// One layer's ring bytes: `cells * cell_bytes`.
+pub fn dflash_ring_layer_bytes() -> u64 {
+    DFLASH_RING_CELLS * dflash_ring_cell_bytes()
+}
+
+/// One lane's whole drafter ring, card bytes: five layers of fp16 k and v (43,253,760 B = 41.25
+/// MiB a lane; 173,015,040 B = 165 MiB for four lanes).
 pub fn dflash_ring_bytes() -> u64 {
-    DFLASH_BLOCKS * DFLASH_RING_CELLS * (dflash_ring_cell_bytes() + 8u64)
+    DFLASH_BLOCKS * dflash_ring_layer_bytes()
+}
+
+/// Element offset of (layer, cell, kv head, dim) in a ring's k or v buffer (u16 elements).
+pub fn dflash_ring_elem(l: u64, cell: u64, h: u64, d: u64) -> u64 {
+    (((l * DFLASH_RING_CELLS + cell) * DFLASH_N_HEAD_KV + h) * HEAD_DIM) + d
+}
+
+/// Byte offset of (layer, cell, kv head, dim) in a ring's k or v buffer.
+pub fn dflash_ring_byte_off(l: u64, cell: u64, h: u64, d: u64) -> u64 {
+    dflash_ring_elem(l, cell, h, d) * 2u64
+}
+
+/// The commit span update, pure (D2 brief section 1.2): `from`/`end` replace per-cell position
+/// tags. `pos == 0` (a prompt's first commit), a jump past `end` (a fresh sequence) or a rewind
+/// below `from` (a rejected draft's rewind) moves `from` to `pos`; otherwise the span grows only
+/// at its end. Returns the new `(from, end)`.
+pub fn dflash_note_commit(from: u64, end: u64, pos: u64, n: u64) -> (u64, u64) {
+    let f = from
+    if pos == 0u64 || pos > end || pos < from {
+        f = pos
+    }
+    (f, pos + n)
+}
+
+/// The attention floor for rows at `pos0`: `clamp(from, 0, pos0)` -- a u64 clamped below is a
+/// min. Cells at or below `min_pos` are masked: a cell's position is known by the span only.
+pub fn dflash_min_pos(from: u64, pos0: u64) -> u64 {
+    if from > pos0 { pos0 } else { from }
 }
 
 /// The engine's non-draft scratch beside the weights and KV (the ~0.7 GB the study books).
@@ -458,12 +498,28 @@ pub const DFLASH_SCRATCH_BYTES: u64 = 734_003_200u64
 /// Headroom the budget demands on top of everything resident (the study's ~4 GB).
 pub const DFLASH_HEADROOM_BYTES: u64 = 4u64 * 1024u64 * 1024u64 * 1024u64
 
-/// The budget check, pure: `card` minus the main group's resident bytes, the KV pair per lane, the
-/// dflash NVFP4 groups on the card, the scratch and the co-resident workload must leave at least
-/// DFLASH_HEADROOM_BYTES. The drafter rings are host memory and are not charged to the card.
-pub fn dflash_budget_ok(card: u64, main_nvfp4: u64, kv_pair_lane: u64, lanes: u64, comfy: u64) -> bool {
-    let resident = main_nvfp4 + dflash_nvfp4_bytes() + kv_pair_lane * lanes + DFLASH_SCRATCH_BYTES + comfy
+/// The card bytes the draft adds at `lanes` lanes and `taps_cap` tap rows: the dflash NVFP4
+/// groups, the per-lane fp16 rings and the `[5][taps_cap][EMBED]` tap scratch.
+pub fn dflash_draft_card_bytes(lanes: u64, taps_cap: u64) -> u64 {
+    dflash_nvfp4_bytes() + dflash_ring_bytes() * lanes + draft_taps_bytes(taps_cap)
+}
+
+/// The budget check, pure: `card` minus the main group's resident bytes, the KV pair per lane,
+/// the draft's card bytes (dflash NVFP4 groups + per-lane rings + tap scratch), the scratch and
+/// the co-resident workload must leave at least DFLASH_HEADROOM_BYTES.
+pub fn dflash_budget_ok(card: u64, main_nvfp4: u64, kv_pair_lane: u64, lanes: u64, comfy: u64,
+    taps_cap: u64) -> bool {
+    let resident = main_nvfp4 + dflash_draft_card_bytes(lanes, taps_cap)
+        + kv_pair_lane * lanes + DFLASH_SCRATCH_BYTES + comfy
     resident + DFLASH_HEADROOM_BYTES <= card
+}
+
+/// The headroom the budget check leaves (zero when the resident set exceeds the card).
+pub fn dflash_headroom(card: u64, main_nvfp4: u64, kv_pair_lane: u64, lanes: u64, comfy: u64,
+    taps_cap: u64) -> u64 {
+    let resident = main_nvfp4 + dflash_draft_card_bytes(lanes, taps_cap)
+        + kv_pair_lane * lanes + DFLASH_SCRATCH_BYTES + comfy
+    if resident >= card { 0u64 } else { card - resident }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -495,6 +551,12 @@ pub struct DflashW {
     /// `selector.pred` / `selector.succ` as `[VOCAB][SEL_RANK]` row-major.
     pub sel_pred: Vec<f32>,
     pub sel_succ: Vec<f32>,
+    /// The plain norm weights the commit path needs on the card, one buffer:
+    /// `[hidden_norm (EMBED) | k_norm 0..4 (DFLASH_BLOCKS * HEAD_DIM)]` f32 (already `1 + w`).
+    /// Zero handle until `dflash_norms_card` uploads it lazily under the flag; flag off never
+    /// allocates it.
+    pub card_norms: cuda.Buffer,
+    pub norms_card: bool,
 }
 
 /// The empty (flag-off) weight set: no allocation beyond the struct.
@@ -513,6 +575,8 @@ pub fn dflash_w_empty() -> DflashW {
         sel_hidden: Vec.with_capacity(0u64),
         sel_pred: Vec.with_capacity(0u64),
         sel_succ: Vec.with_capacity(0u64),
+        card_norms: cuda.Buffer { handle: 0u64, bytes: 0u64 },
+        norms_card: false,
     }
 }
 
@@ -649,13 +713,40 @@ pub fn conv_b_off(which: u64, b: u64) -> u64 {
     (which * DFLASH_BLOCKS + b) * 2u64 * DFLASH_CONV_TAPS * EMBED
 }
 
+/// Offset inside `DflashW.card_norms` of block `l`'s `k_norm` (`hidden_norm` sits at 0).
+pub fn card_knorm_off(l: u64) -> u64 {
+    EMBED + l * HEAD_DIM
+}
+
+/// Upload the plain norm weights the commit path needs into one card buffer (lazily, once):
+/// `[hidden_norm (EMBED) | k_norm 0..4 (DFLASH_BLOCKS * HEAD_DIM)]` f32. `res_norm64` and
+/// `dflash_ring_put` multiply by these values directly (no `+1` in the kernels), matching the
+/// host `rms` oracle, which is why they are the already-centred `1 + w` host vectors.
+pub fn dflash_norms_card(mut w: DflashW) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    if w.norms_card {
+        return
+    }
+    let n = EMBED + DFLASH_BLOCKS * HEAD_DIM
+    let h: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..EMBED { h.push(w.hidden_norm[i]) }
+    for i in 0..DFLASH_BLOCKS * HEAD_DIM { h.push(w.k_norm[i]) }
+    let buf = cuda.Gpu.alloc(n * 4u64)?
+    cuda.Gpu.upload(buf, h.view_of())?
+    w.card_norms = buf
+    w.norms_card = true
+}
+
 // ------------------------------------------------------------------------------------------------
-// The per-lane drafter KV ring (host, this pass): `window + block` cells a layer, fp32 k/v.
+// The per-lane drafter KV ring. The card ring (stage 2) is `window + 64` cells a layer of fp16
+// k/v, allocated lazily on a lane's first commit under the flag and freed with the lane. The
+// host f32 ring below is the CPU/oracle for `dflash_propose`, kept usable for parity.
 // ------------------------------------------------------------------------------------------------
 
 pub const DFLASH_EMPTY: u64 = 18446744073709551615u64
 
-pub struct DflashRing {
+/// The host reference ring (`dflash_propose`'s CPU and parity path): fp32 k/v and a position
+/// tag per cell. Not allocated under the flag except in the gates.
+pub struct DflashHostRing {
     pub live: bool,
     pub cells: u64,
     /// `[DFLASH_BLOCKS][cells][DFLASH_KV_DIM]`.
@@ -665,9 +756,8 @@ pub struct DflashRing {
     pub pos: Vec<u64>,
 }
 
-/// The empty (flag-off) ring: no allocation.
-pub fn dflash_ring_empty() -> DflashRing {
-    DflashRing {
+pub fn dflash_host_ring_empty() -> DflashHostRing {
+    DflashHostRing {
         live: false,
         cells: 0u64,
         k: Vec.with_capacity(0u64),
@@ -676,7 +766,7 @@ pub fn dflash_ring_empty() -> DflashRing {
     }
 }
 
-pub fn dflash_ring_new() -> DflashRing {
+pub fn dflash_host_ring_new() -> DflashHostRing {
     let cells = DFLASH_RING_CELLS
     let n = DFLASH_BLOCKS * cells * DFLASH_KV_DIM
     let k: Vec<f32> = Vec.with_capacity(n)
@@ -689,7 +779,41 @@ pub fn dflash_ring_new() -> DflashRing {
     for _ in 0..DFLASH_BLOCKS * cells {
         pos.push(DFLASH_EMPTY)
     }
-    DflashRing { live: true, cells: cells, k: k, v: v, pos: pos }
+    DflashHostRing { live: true, cells: cells, k: k, v: v, pos: pos }
+}
+
+/// One lane's card ring: five layers of fp16 k and v, `[5][cells][8][128]` u16 each, and the
+/// committed span `[from, end)` that replaces per-cell position tags (section 1.2). `live` is
+/// false and the handles zero until the first commit under the flag.
+pub struct DflashRing {
+    pub live: bool,
+    pub cells: u64,
+    pub from: u64,
+    pub end: u64,
+    pub k: cuda.Buffer,
+    pub v: cuda.Buffer,
+}
+
+/// The empty (flag-off) card ring: no allocation, zero handles.
+pub fn dflash_ring_empty() -> DflashRing {
+    let z = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+    DflashRing { live: false, cells: 0u64, from: 0u64, end: 0u64, k: z, v: z }
+}
+
+/// Allocate one lane's card ring (lazy, first commit under the flag).
+pub fn dflash_ring_new() -> DflashRing needs { cuda.Gpu } fails { cuda.Error } {
+    let bytes = DFLASH_BLOCKS * DFLASH_RING_CELLS * DFLASH_KV_DIM * 2u64
+    let k = cuda.Gpu.alloc(bytes)?
+    let v = cuda.Gpu.alloc(bytes)?
+    DflashRing { live: true, cells: DFLASH_RING_CELLS, from: 0u64, end: 0u64, k: k, v: v }
+}
+
+/// Free one lane's card ring; a no-op on the empty ring.
+pub fn dflash_ring_free(ring: DflashRing) -> () needs { cuda.Gpu } {
+    if ring.live {
+        let _ = cuda.Gpu.release(ring.k) catch { _ => () }
+        let _ = cuda.Gpu.release(ring.v) catch { _ => () }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -703,7 +827,9 @@ pub fn dflash_ring_new() -> DflashRing {
 
 /// The default tap scratch cap the schedules allocate: 64 rows a tap, the chunk-64 verify width
 /// (the 8-position chunk, the 4-lane step and the 8-lane step all fit under it). A wider prompt
-/// chunk (> 64 rows) does not fit and its captures are skipped by the hooks' cap check.
+/// chunk captures only its last `min(rows, cap)` rows (suffix capture, `draft_taps_capture_rows`
+/// with a source row offset): see `docs/D2-GPU-DRAFT.md` section 7 for why the cap is 64 (the
+/// 2048-row alternative is 272,629,760 B and does not fit the measured free VRAM at 4 lanes).
 pub const DFLASH_TAPS_CAP: u64 = 64u64
 
 /// One environment: the tap scratch for the five tap layers.
@@ -784,15 +910,25 @@ pub fn draft_tap_pass0(l: u64, looping: bool) -> bool {
     }
 }
 
-/// Copy `rows` contiguous residual rows of `EMBED` f32 from `src` into tap `j` (rows 0..rows-1).
-/// One stream-ordered D2D copy, no host sync. Guarded by `taps.live`; the cap check keeps a
-/// wider chunk from overflowing the slot.
+/// Copy the last `min(rows, cap)` of `rows` contiguous residual rows of `EMBED` f32 from `src`
+/// into tap `j` (at tap rows 0..take-1). Suffix capture: the source starts at row
+/// `rows - take` (byte `(rows - take) * EMBED * 4`), so a chunk wider than the cap keeps the
+/// newest positions -- exactly the window a following propose reads. One stream-ordered D2D
+/// copy, no host sync. Guarded by `taps.live`; `rows <= cap` is the plain copy of rows 0..rows.
 pub fn draft_taps_capture_rows(taps: DraftTaps, j: u64, rows: u64, src: cuda.Buffer)
     needs { cuda.Gpu } fails { cuda.Error } {
-    if taps.live && j < DFLASH_BLOCKS && rows > 0u64 && rows <= taps.cap {
-        cuda.Gpu.copy_at(taps.buf, draft_taps_off(j, taps.cap), src, 0u64,
-            rows * EMBED * 4u64)?
+    if taps.live && j < DFLASH_BLOCKS && rows > 0u64 && taps.cap > 0u64 {
+        let take = if rows < taps.cap { rows } else { taps.cap }
+        let src_byte = (rows - take) * EMBED * 4u64
+        cuda.Gpu.copy_at(taps.buf, draft_taps_off(j, taps.cap), src, src_byte,
+            take * EMBED * 4u64)?
     }
+}
+
+/// Rows of a chunk of `rows` the taps keep: `min(rows, cap)` (what `draft_taps_capture_rows`
+/// copies, and what the commit must therefore use, at `pos0 + rows - take`).
+pub fn draft_taps_take(taps: DraftTaps, rows: u64) -> u64 {
+    if rows < taps.cap { rows } else { taps.cap }
 }
 
 /// Copy one residual row into row `row` of tap `j` (the per-token single-lane path).
@@ -1118,6 +1254,185 @@ priv fn rope_head(mut v: Vec<f32>, pos: u64) -> () needs { libm.Math } {
     rope_rotate_tab(mut v.view_of_mut(), tab.cos.view_of(), tab.sin.view_of())
 }
 
+// ------------------------------------------------------------------------------------------------
+// Stage 2 commit path (D2 brief sections 1.2 and 4.2): five tap rows -> hidden feature -> per
+// layer k/v into the card ring. `dflash_commit` is the GPU path (reuses res_norm64, the p64
+// GEMMs and the dflash_ring_put kernel); `dflash_commit_host` is the f32 oracle the gate
+// compares the downloaded fp16 ring bits against.
+// ------------------------------------------------------------------------------------------------
+
+/// `y[r][o] = sum_i W[o][i] * x[r][i]` for an NVFP4 group `(offset, k, rows, ts)` and `x`
+/// `[n][k]` f32: one `pack.dequant` + one BLAS sgemm per 128-row block of W. Result `[rows][n]`
+/// (row-major, token fastest) so every caller reads `out[o * n + r]`.
+priv fn dflash_host_product(p: pack.Pack, g: pack.Section, offset: u64, k: u64, rows: u64,
+    ts: f32, xs: [f32], n: u64) -> Vec<f32>
+    needs { std.sys.Fs, blas.Blas }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error } {
+    assert xs.len() == n * k
+    let out = blood_inference.zeros(rows * n)
+    let g_blocks = k / pack.GROUP / pack.TILE_GROUPS
+    let codes_bytes = rows * (k / 2u64)
+    // x transposed: xt[c][t] = xs[t][c], so W [nb][k] x xt [k][n] is [nb][n].
+    let xt = blood_inference.zeros(k * n)
+    for t in 0..n {
+        for c in 0..k {
+            xt[c * n + t] = xs[t * k + c]
+        }
+    }
+    let r0: u64 = 0u64
+    while r0 < rows {
+        let nb = if rows - r0 < 128u64 { rows - r0 } else { 128u64 }
+        let codes = p.read_part(g, offset + r0 * (k / 2u64), nb * (k / 2u64))?
+        let block_at = offset + codes_bytes + r0 / 128u64 * (g_blocks * pack.TILE_BYTES)
+        let tiled = p.read_part(g, block_at, g_blocks * pack.TILE_BYTES)?
+        let scales = pack.untile(tiled, 128u64, k / pack.GROUP)?
+        let w = pack.dequant(codes, scales, k, nb, ts)?
+        let y = blood_inference.zeros(nb * n)
+        blas.Blas.sgemm(.NoTrans, .NoTrans, nb, n, k, 1.0f32, w.view_of(), k, xt.view_of(), n,
+            0.0f32, mut y.view_of_mut(), n)?
+        for rr in 0..nb {
+            for t in 0..n {
+                out[(r0 + rr) * n + t] = y[rr * n + t]
+            }
+        }
+        r0 = r0 + nb
+    }
+    out
+}
+
+/// The f32 host oracle for one commit (`docs/D2-GPU-DRAFT.md` section 1.2): taps `[5][cap][EMBED]`
+/// f32 at rows `row0..row0+n-1`, one hidden feature a row:
+/// `c = rms(sum_j Wfc_j x_j, hidden_norm)`, then per layer `K = Wk_l c`, `V = Wv_l c`, then per
+/// kv head `k = rope(rms(K_h, k_norm_l), pos0 + r)` (`NeoX`, base 500000) and raw `V`.
+/// Returns `(k, v)` as `[5][n][8][128]` f32 (the values the ring stores as f16).
+pub fn dflash_commit_host(p: pack.Pack, g: pack.Section, w: DflashW, taps: [f32], cap: u64,
+    row0: u64, n: u64, pos0: u64) -> (Vec<f32>, Vec<f32>)
+    needs { std.sys.Fs, blas.Blas, libm.Math }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error } {
+    assert w.live
+    assert n > 0u64 && row0 + n <= cap
+    let d = blood_inference.zeros(n * EMBED)
+    for j in 0..DFLASH_BLOCKS {
+        let xj = blood_inference.zeros(n * EMBED)
+        for r in 0..n {
+            for i in 0..EMBED {
+                xj[r * EMBED + i] = taps[(j * cap + row0 + r) * EMBED + i]
+            }
+        }
+        let gi = df_fc_w(j)
+        let gf = dflash_group(gi)
+        let tj = dflash_host_product(p, g, gf.offset, gf.k, gf.rows, w.scale[gi], xj.view_of(), n)?
+        for i in 0..EMBED {
+            for r in 0..n {
+                d[r * EMBED + i] = d[r * EMBED + i] + tj[i * n + r]
+            }
+        }
+    }
+    let c = rms(d.view_of(), w.hidden_norm.view_of(), DFLASH_EPS)
+    let kout = blood_inference.zeros(DFLASH_BLOCKS * n * DFLASH_KV_DIM)
+    let vout = blood_inference.zeros(DFLASH_BLOCKS * n * DFLASH_KV_DIM)
+    for l in 0..DFLASH_BLOCKS {
+        let gk = dflash_group(df_blk(l, DF_ATTN_K))
+        let gv = dflash_group(df_blk(l, DF_ATTN_V))
+        let kh = dflash_host_product(p, g, gk.offset, gk.k, gk.rows, w.scale[df_blk(l, DF_ATTN_K)],
+            c.view_of(), n)?
+        let vh = dflash_host_product(p, g, gv.offset, gv.k, gv.rows, w.scale[df_blk(l, DF_ATTN_V)],
+            c.view_of(), n)?
+        for r in 0..n {
+            let pos = pos0 + r
+            for h in 0..DFLASH_N_HEAD_KV {
+                let head: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+                for i in 0..HEAD_DIM {
+                    head.push(kh[(h * HEAD_DIM + i) * n + r])
+                }
+                let kn = w.k_norm[l * HEAD_DIM..(l + 1u64) * HEAD_DIM]
+                let nrm = rms(head.view_of(), kn, DFLASH_EPS)
+                rope_head(mut nrm, pos)
+                let cov: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+                for i in 0..HEAD_DIM {
+                    cov.push(vh[(h * HEAD_DIM + i) * n + r])
+                }
+                let ob = ((l * n + r) * DFLASH_N_HEAD_KV + h) * HEAD_DIM
+                for i in 0..HEAD_DIM {
+                    kout[ob + i] = nrm[i]
+                    vout[ob + i] = cov[i]
+                }
+            }
+        }
+    }
+    (kout, vout)
+}
+
+/// The card commit path: `n` rows (<= 64) of `taps` from tap row `row0`, at positions
+/// `pos0..pos0+n-1`, into `ring` (allocated by the caller on first use). Reuses `res_norm64`
+/// for the hidden feature (plain `hidden_norm` in `card_norms`, no `+1` in the kernel), the p64
+/// GEMMs for the five fc and 5x2 k/v products, and the new `dflash_ring_put` kernel for
+/// k_norm + NeoX RoPE + fp16 ring stores. `mut w` uploads `card_norms` lazily; `mut ring`
+/// updates the `(from, end)` commit span via `dflash_note_commit`.
+/// Scratch: `r.m` (tap rows), `r.o`/`r.post` (fc sum), `r.normed` (c), `r.attn`/`r.q` (K/V).
+pub fn dflash_commit(
+    dev: Dev,
+    mut w: DflashW,
+    mut ring: DflashRing,
+    r: Res64,
+    taps: DraftTaps,
+    row0: u64,
+    pos0: u64,
+    n: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    if !w.live || !ring.live || !taps.live || n == 0u64 || n > 64u64
+        || row0 + n > taps.cap || ring.cells != DFLASH_RING_CELLS {
+        fail cuda.Error.SizeMismatch { expected: taps.cap, actual: row0 + n }
+    }
+    dflash_norms_card(mut w)?
+    let m = n
+    for j in 0..DFLASH_BLOCKS {
+        let gi = df_fc_w(j)
+        let gf = dflash_group(gi)
+        let src_elem = (j * taps.cap + row0) * EMBED
+        cuda.Gpu.copy_flat64(r.m, 0u64, taps.buf, src_elem, m * EMBED)?
+        if j == 0u64 {
+            dev_product64(dev, gf.offset, gf.k, gf.rows, w.scale[gi], r.m, r.o, m)?
+        } else {
+            dev_product64(dev, gf.offset, gf.k, gf.rows, w.scale[gi], r.m, r.post, m)?
+            cuda.Gpu.elem_add64(r.o, r.post, EMBED, m)?
+        }
+    }
+    cuda.Gpu.res_norm64(r.normed, r.o, w.card_norms, 0u64, EMBED, m, DFLASH_EPS)?
+    for l in 0..DFLASH_BLOCKS {
+        let gk = dflash_group(df_blk(l, DF_ATTN_K))
+        let gv = dflash_group(df_blk(l, DF_ATTN_V))
+        dev_product64(dev, gk.offset, gk.k, gk.rows, w.scale[df_blk(l, DF_ATTN_K)],
+            r.normed, r.attn, m)?
+        dev_product64(dev, gv.offset, gv.k, gv.rows, w.scale[df_blk(l, DF_ATTN_V)],
+            r.normed, r.q, m)?
+        cuda.Gpu.dflash_ring_put(r.attn, r.q, w.card_norms, card_knorm_off(l), ring.k, ring.v,
+            l, ring.cells, 0u64, pos0, m, DFLASH_EPS)?
+    }
+    let (f, e) = dflash_note_commit(ring.from, ring.end, pos0, n)
+    ring.from = f
+    ring.end = e
+}
+
+/// Lazy ring allocation + `dflash_commit`: the lane's first commit under the flag allocates the
+/// card ring, later commits reuse it. A schedule calls this at the chunk/step/verify commit
+/// points behind `if dflash_on`; flag off, nothing here runs.
+pub fn dflash_commit_lane(
+    dev: Dev,
+    mut w: DflashW,
+    mut ring: DflashRing,
+    r: Res64,
+    taps: DraftTaps,
+    row0: u64,
+    pos0: u64,
+    n: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    if !ring.live {
+        ring = dflash_ring_new()?
+    }
+    dflash_commit(dev, mut w, mut ring, r, taps, row0, pos0, n)?
+}
+
 /// One draft block forward + head + selector walk. Returns the draft: `draft[0] = first` (the
 /// lane's own stored-logits token — acceptance stays lossless whatever the block proposes), then
 /// one walked token per block row, up to `max_k` total.
@@ -1132,7 +1447,7 @@ pub fn dflash_propose(
     p: pack.Pack,
     g: pack.Section,
     w: DflashW,
-    mut ring: DflashRing,
+    mut ring: DflashHostRing,
     r: Res64,
     anchor: u32,
     pos0: u64,
@@ -1145,8 +1460,8 @@ pub fn dflash_propose(
         fail LoadError.NoTokens
     }
     if !ring.live {
-        // First verify on this lane under the flag: build the ring (window + block cells).
-        ring = dflash_ring_new()
+        // First verify on this lane under the flag: build the host reference ring.
+        ring = dflash_host_ring_new()
     }
     let rows = DFLASH_BLOCK
     let cells = ring.cells
