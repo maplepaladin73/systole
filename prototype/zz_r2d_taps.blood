@@ -152,10 +152,12 @@ test "r2d tap cpu 3 (CPU): hooks are behind taps.live and final-visit only; capt
         let cuda = std.sys.Fs.read_text("vendor/cuda/cuda.blood")?
         let pkg = std.sys.Fs.read_text("vendor/cuda/package.blood")?
 
-        // the empty value is literal: no alloc, no env read; one alloc in the whole file, in
-        // draft_taps_new only
+        // the empty value is literal: no alloc, no env read. D2 stage 2 adds three allocs in
+        // glimmer_dflash.blood beside draft_taps_new's one: the card ring's k and v
+        // (dflash_ring_new, 5*2112*1024*2 bytes each) and the lazily uploaded card norms
+        // (dflash_norms_card, `hidden_norm` + five `k_norm`s); none is reachable with the flag off
         assert dflash.contains("pub fn draft_taps_empty() -> DraftTaps {")
-        assert r2t_count(dflash, "cuda.Gpu.alloc(") == 1u64
+        assert r2t_count(dflash, "cuda.Gpu.alloc(") == 4u64
         assert r2t_count(dflash, "buf: cuda.Gpu.alloc(draft_taps_bytes(cap))?,") == 1u64
         assert r2t_count(dflash, "buf: cuda.Buffer { handle: 0u64, bytes: 0u64 },") == 1u64
         // every capture helper is guarded by taps.live; 14 copy_at calls = 1 rows + 1 row + 4 + 8

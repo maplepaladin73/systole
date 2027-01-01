@@ -1,0 +1,649 @@
+// zz_r2d_ring.blood -- D2 stage 2 gates: the card-resident drafter ring and the commit path
+// (docs/D2-GPU-DRAFT.md sections 1.2, 4.2 and 7).
+//
+// CPU arms (run anywhere):
+//   r2d ring cpu 1: dflash_note_commit truth table -- pos 0, jump past end, rewind, advance, wrap
+//   r2d ring cpu 2: ring cell arithmetic -- 2112 cells, layer/cell/head/dim offsets, fp16 sizes
+//   r2d ring cpu 3: the budget -- 4 lanes with rings + cap-64 taps, headroom, the cap-2048
+//                   alternative, and the 16-lane failure
+//   r2d ring cpu 4: source-level flag-off assertion -- commit path only behind the flag, the ring
+//                   allocated only from dflash_commit_lane, suffix capture in draft_taps_capture_rows
+//
+// GPU arms (need the pack on a free card; run under a win_ring.sh window):
+//   r2d ring g-ring: 16-row chunk at pos 0, 64-row chunk at 64, step row at 128, wrap chunk at
+//                    2032 (+ a real wrap chunk at 2096, a jump and a rewind), ring k/v fp16 bits
+//                    downloaded vs the host reference `dflash_commit_host`; state from/end checked
+//   r2d ring g-attn-context: a real 16-row prompt chunk's captured taps -> commit -> ring vs oracle
+//   r2d ring g-budget: four card rings allocate, live free bytes printed, the 4-lane budget passes
+
+namespace glimmer
+
+// ------------------------------------------------------------------------------------------------
+// helpers
+// ------------------------------------------------------------------------------------------------
+
+priv fn r2r_count(hay: str, needle: str) -> u64 {
+    let parts = hay.split(needle)
+    parts.len() - 1u64
+}
+
+/// Round-to-nearest-even f32 -> fp16 bit pattern (sign 1, exp 5, man 10), matching the kernel's
+/// `cvt.rn.f16.f32`.
+priv fn r2r_f16_bits(x: f32) -> u32 {
+    let b = x.to_bits()
+    let s = (b >> 31u32) & 1u32
+    let e = (b >> 23u32) & 255u32
+    let m = b & 8388607u32
+    if e == 255u32 {
+        return (s << 15u32) | 31744u32 | (m >> 13u32)
+    }
+    if e == 0u32 {
+        return s << 15u32
+    }
+    let e2 = e.to_i64() - 127i64 + 15i64
+    if e2 >= 31i64 {
+        return (s << 15u32) | 31744u32
+    }
+    if e2 >= 1i64 {
+        let mm = m >> 13u32
+        let rem = m & 8191u32
+        let mm2 = mm
+        if rem > 4096u32 || (rem == 4096u32 && (mm & 1u32) == 1u32) {
+            mm2 = mm + 1u32
+        }
+        if mm2 >= 1024u32 {
+            let ex = e2 + 1i64
+            if ex >= 31i64 {
+                return (s << 15u32) | 31744u32
+            }
+            return (s << 15u32) | (ex.to_u32() << 10u32)
+        }
+        return (s << 15u32) | (e2.to_u32() << 10u32) | mm2
+    }
+    // fp16 subnormal / underflow
+    let sh = 126i64 - e.to_i64()
+    if sh > 40i64 {
+        return s << 15u32
+    }
+    let shu = sh.to_u32()
+    let full = 8388608u32 | m
+    let q = full >> shu
+    let rem = full & ((1u32 << shu) - 1u32)
+    let half = 1u32 << (shu - 1u32)
+    let q2 = q
+    if rem > half || (rem == half && (q & 1u32) == 1u32) {
+        q2 = q + 1u32
+    }
+    if q2 >= 1024u32 {
+        return (s << 15u32) | 1024u32
+    }
+    (s << 15u32) | q2
+}
+
+/// fp16 bit pattern -> f32 value (exact: every fp16 is an f32).
+priv fn r2r_f16_val(bits: u32) -> f32 {
+    let s = (bits >> 15u32) & 1u32
+    let e = (bits >> 10u32) & 31u32
+    let m = bits & 1023u32
+    if e == 0u32 {
+        if m == 0u32 {
+            return std.f32.from_bits(s << 31u32)
+        }
+        let mm = m
+        let sh = 0u32
+        while (mm & 512u32) == 0u32 {
+            mm = mm << 1u32
+            sh = sh + 1u32
+        }
+        let eb = 112u32 - sh
+        return std.f32.from_bits((s << 31u32) | (eb << 23u32) | ((mm & 511u32) << 14u32))
+    }
+    if e == 31u32 {
+        return std.f32.from_bits((s << 31u32) | 2139095040u32 | (m << 13u32))
+    }
+    std.f32.from_bits((s << 31u32) | ((e + 112u32) << 23u32) | (m << 13u32))
+}
+
+/// Deterministic synthetic tap value in [-2, 2) for (tap j, row r, embed i).
+priv fn r2r_tap(j: u64, r: u64, i: u64) -> f32 {
+    let h = (i * 2654435761u64 + r * 40503u64 + j * 17u64) % 1000u64
+    (h.to_f32() - 500.0f32) * 0.004f32
+}
+
+/// Accumulated comparison statistics for one direction (k or v) of the ring cells.
+pub struct R2rStat {
+    pub exact: u64,
+    pub total: u64,
+    pub wabs: f32,
+    pub s2: f32,
+    pub h2: f32,
+}
+
+priv fn r2r_zero_stat() -> R2rStat {
+    R2rStat { exact: 0u64, total: 0u64, wabs: 0.0f32, s2: 0.0f32, h2: 0.0f32 }
+}
+
+priv fn r2r_add_stat(a: R2rStat, b: R2rStat) -> R2rStat {
+    R2rStat {
+        exact: a.exact + b.exact,
+        total: a.total + b.total,
+        wabs: if a.wabs > b.wabs { a.wabs } else { b.wabs },
+        s2: a.s2 + b.s2,
+        h2: a.h2 + b.h2,
+    }
+}
+
+/// Root-mean-square relative error: ||gpu - oracle||_2 / ||oracle||_2 over the compared values.
+/// This is the scale that fits the commit path: the p64 GEMMs round their f32 activations to
+/// f16 (and the ring store rounds to fp16), so single values near zero have a large per-element
+/// relative error while the error norm stays ~1e-3 of the signal norm.
+pub fn r2r_rel_rms(st: R2rStat) -> f32 {
+    if st.h2 <= 0.0f32 {
+        0.0f32
+    } else {
+        (st.s2 / st.h2).sqrt()
+    }
+}
+
+/// Compare one downloaded ring cell (512 f32 words = 1024 fp16 values of k or v) against row
+/// `rr` of the host oracle's `[5][n][8][128]` k (`which` 0) or v (`which` 1) for layer `l`.
+priv fn r2r_cmp_cell(ks: [f32], vs: [f32], ok: [f32], ov: [f32], l: u64, rr: u64, n: u64,
+    which: u64) -> R2rStat {
+    let st = r2r_zero_stat()
+    let base = (l * n + rr) * DFLASH_KV_DIM
+    for h in 0..DFLASH_N_HEAD_KV {
+        for d in 0..HEAD_DIM {
+            let idx = h * HEAD_DIM + d
+            let word = if which == 0u64 { ks[idx >> 1u64] } else { vs[idx >> 1u64] }
+            let b = word.to_bits()
+            let gb = if (idx & 1u64) == 0u64 { b & 65535u32 } else { b >> 16u32 }
+            let gv = r2r_f16_val(gb)
+            let hv = if which == 0u64 { ok[base + idx] } else { ov[base + idx] }
+            let hb = r2r_f16_bits(hv)
+            if gb == hb {
+                st.exact = st.exact + 1u64
+            }
+            let df = (gv - hv).abs()
+            if df > st.wabs {
+                st.wabs = df
+            }
+            st.s2 = st.s2 + df * df
+            st.h2 = st.h2 + hv * hv
+            st.total = st.total + 1u64
+        }
+    }
+    st
+}
+
+/// Download the ring cells for rows `pos0..pos0+n-1` (all five layers, k and v) and compare each
+/// against the oracle rows. Returns `(k stats, v stats)`.
+priv fn r2r_check_rows(ring: DflashRing, ok: [f32], ov: [f32], pos0: u64, n: u64)
+    -> (R2rStat, R2rStat) needs { cuda.Gpu } fails { cuda.Error } {
+    let kst = r2r_zero_stat()
+    let vst = r2r_zero_stat()
+    let ks = blood_inference.zeros(512u64)
+    let vs = blood_inference.zeros(512u64)
+    for rr in 0..n {
+        let cell = (pos0 + rr) % ring.cells
+        for l in 0..DFLASH_BLOCKS {
+            // 1024 fp16 values a layer-cell = 512 f32 words = 2048 bytes
+            let base = (l * ring.cells + cell) * 512u64
+            cuda.Gpu.download_at(mut ks, 0u64, ring.k, base, 512u64)?
+            cuda.Gpu.download_at(mut vs, 0u64, ring.v, base, 512u64)?
+            let kc = r2r_cmp_cell(ks.view_of(), vs.view_of(), ok, ov, l, rr, n, 0u64)
+            let vc = r2r_cmp_cell(ks.view_of(), vs.view_of(), ok, ov, l, rr, n, 1u64)
+            kst = r2r_add_stat(kst, kc)
+            vst = r2r_add_stat(vst, vc)
+        }
+    }
+    (kst, vst)
+}
+
+// ------------------------------------------------------------------------------------------------
+// CPU 1: the pure note_commit truth table and the attention floor clamp
+// ------------------------------------------------------------------------------------------------
+
+test "r2d ring cpu 1 (CPU): dflash_note_commit truth table -- pos 0, jump past end, rewind, advance, wrap; dflash_min_pos clamp" {
+    provide { std.sys.Host } {
+        // pos 0 (a prompt's first commit) always moves from to 0
+        let (f, e) = dflash_note_commit(0u64, 0u64, 0u64, 16u64)
+        assert f == 0u64 && e == 16u64
+        let (f, e) = dflash_note_commit(500u64, 900u64, 0u64, 64u64)
+        assert f == 0u64 && e == 64u64
+        // normal advance: pos == end grows end only
+        let (f, e) = dflash_note_commit(0u64, 16u64, 16u64, 64u64)
+        assert f == 0u64 && e == 80u64
+        let (f, e) = dflash_note_commit(0u64, 80u64, 80u64, 1u64)
+        assert f == 0u64 && e == 81u64
+        // pos inside [from, end] rewrites in place: from stays, end grows to pos+n
+        let (f, e) = dflash_note_commit(100u64, 108u64, 104u64, 8u64)
+        assert f == 100u64 && e == 112u64
+        let (f, e) = dflash_note_commit(64u64, 128u64, 128u64, 1u64)
+        assert f == 64u64 && e == 129u64
+        // a jump past the end (a fresh sequence after a gap) moves from to pos
+        let (f, e) = dflash_note_commit(0u64, 16u64, 64u64, 64u64)
+        assert f == 64u64 && e == 128u64
+        let (f, e) = dflash_note_commit(64u64, 129u64, 2032u64, 64u64)
+        assert f == 2032u64 && e == 2096u64
+        // wrap: the arithmetic wraps cells, the span keeps counting past the ring cells
+        let (f, e) = dflash_note_commit(2032u64, 2096u64, 2096u64, 64u64)
+        assert f == 2032u64 && e == 2160u64
+        assert e > DFLASH_RING_CELLS
+        // rewind below from moves from to pos
+        let (f, e) = dflash_note_commit(2032u64, 2160u64, 100u64, 16u64)
+        assert f == 100u64 && e == 116u64
+        let (f, e) = dflash_note_commit(100u64, 116u64, 96u64, 4u64)
+        assert f == 96u64 && e == 100u64
+        // the attention floor clamp: clamp(from, 0, pos0)
+        assert dflash_min_pos(0u64, 0u64) == 0u64
+        assert dflash_min_pos(0u64, 100u64) == 0u64
+        assert dflash_min_pos(50u64, 20u64) == 20u64
+        assert dflash_min_pos(50u64, 100u64) == 50u64
+        assert dflash_min_pos(2112u64, 5000u64) == 2112u64
+        assert dflash_min_pos(5000u64, 2048u64) == 2048u64
+        assert dflash_min_pos(1u64, 0u64) == 0u64
+        // pos == 0 with any from moves from to 0 (prompt start beats everything)
+        let (f, e) = dflash_note_commit(96u64, 100u64, 0u64, 8u64)
+        assert f == 0u64 && e == 8u64
+        std.sys.Stdio.write_out("  PASS: note_commit 12 cases + min_pos 7 clamps\n") catch { _ => () }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// CPU 2: ring cells, offsets and fp16 slot sizes
+// ------------------------------------------------------------------------------------------------
+
+test "r2d ring cpu 2 (CPU): ring cell arithmetic and wrap -- cells 2112 (window + 64), fp16 k/v sizes, layer/cell/head/dim offsets" {
+    provide { std.sys.Host } {
+        let cells = dflash_ring_cells()
+        assert cells == DFLASH_RING_CELLS
+        assert cells == 2112u64
+        assert cells == DFLASH_WINDOW + DFLASH_RING_ROWS
+        assert DFLASH_WINDOW == 2048u64 && DFLASH_RING_ROWS == 64u64
+        // one cell: 8 kv heads x 128 dims x 2 bytes, k and v
+        assert dflash_ring_cell_bytes() == 4096u64
+        assert dflash_ring_layer_bytes() == cells * 4096u64
+        assert dflash_ring_layer_bytes() == 8_650_752u64
+        assert dflash_ring_bytes() == 5u64 * dflash_ring_layer_bytes()
+        assert dflash_ring_bytes() == 43_253_760u64
+        assert dflash_ring_bytes() == 5u64 * cells * DFLASH_KV_DIM * 2u64 * 2u64
+        // one k (or v) buffer: half the lane's ring bytes
+        let buf_bytes = DFLASH_BLOCKS * cells * DFLASH_KV_DIM * 2u64
+        assert buf_bytes * 2u64 == dflash_ring_bytes()
+        assert buf_bytes == 21_626_880u64
+        // element/byte offsets: layer-major, cell, head, dim
+        assert dflash_ring_elem(0u64, 0u64, 0u64, 0u64) == 0u64
+        assert dflash_ring_elem(0u64, 0u64, 1u64, 0u64) == 128u64
+        assert dflash_ring_elem(0u64, 1u64, 0u64, 0u64) == 1024u64
+        assert dflash_ring_elem(1u64, 0u64, 0u64, 0u64) == cells * 1024u64
+        assert dflash_ring_elem(4u64, cells - 1u64, 7u64, 127u64) == DFLASH_BLOCKS * cells * 1024u64 - 1u64
+        assert dflash_ring_byte_off(4u64, cells - 1u64, 7u64, 127u64) == buf_bytes - 2u64
+        assert dflash_ring_elem(2u64, 100u64, 3u64, 5u64) * 2u64 == dflash_ring_byte_off(2u64, 100u64, 3u64, 5u64)
+        // wrap: every pos maps into a cell that fits, and a 64-row block starting anywhere fits
+        for pos0 in [0u64, 1u64, 2047u64, 2048u64, 2063u64, 2064u64, 2111u64, 2112u64, 2113u64,
+            4200u64, 58415u64, 262144u64] {
+            let cell = pos0 % cells
+            assert cell < cells
+            assert dflash_ring_elem(4u64, cell, 7u64, 127u64) < DFLASH_BLOCKS * cells * 1024u64
+            for rr in 0..DFLASH_RING_ROWS {
+                let c2 = (pos0 + rr) % cells
+                assert c2 < cells
+                assert dflash_ring_elem(4u64, c2, 7u64, 127u64) < DFLASH_BLOCKS * cells * 1024u64
+            }
+        }
+        // the wrap boundary is exactly at 2112
+        assert 2031u64 % cells == 2031u64
+        assert 2032u64 % cells == 2032u64
+        assert 2111u64 % cells == 2111u64
+        assert 2112u64 % cells == 0u64
+        assert 2112u64 + 47u64 == 2159u64
+        assert 2096u64 + 63u64 == 2159u64
+        // the core: note_commit span values the GPU gate will see for its cases
+        let (f, e) = dflash_note_commit(0u64, 0u64, 0u64, 16u64)
+        assert f == 0u64 && e == 16u64
+        let (f, e) = dflash_note_commit(f, e, 64u64, 64u64)
+        assert f == 64u64 && e == 128u64
+        let (f, e) = dflash_note_commit(f, e, 128u64, 1u64)
+        assert f == 64u64 && e == 129u64
+        let (f, e) = dflash_note_commit(f, e, 2032u64, 64u64)
+        assert f == 2032u64 && e == 2096u64
+        let (f, e) = dflash_note_commit(f, e, 2096u64, 64u64)
+        assert f == 2032u64 && e == 2160u64
+        // taps scratch: [5][cap][EMBED] f32, cap 64 suffix capture default
+        assert DFLASH_TAPS_CAP == 64u64
+        assert draft_taps_bytes(DFLASH_TAPS_CAP) == 8_519_680u64
+        assert draft_taps_bytes(DFLASH_TAPS_CAP) == 5u64 * 64u64 * EMBED * 4u64
+        assert draft_taps_take(DraftTaps { live: false, cap: 64u64,
+            buf: cuda.Buffer { handle: 0u64, bytes: 0u64 } }, 16u64) == 16u64
+        std.sys.Stdio.write_out("  PASS: cells 2112, layer 8650752 B, lane 43253760 B, k/v buffer 21626880 B, wrap at 2112\n") catch { _ => () }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// CPU 3: the budget with rings and the tap cap
+// ------------------------------------------------------------------------------------------------
+
+test "r2d ring cpu 3 (CPU): budget -- 4 lanes + five rings + cap-64 taps >= 4 GiB headroom; cap-2048 alternative; 16 lanes fails" {
+    provide { std.sys.Host } {
+        let card: u64 = 32u64 * 1024u64 * 1024u64 * 1024u64
+        let main: u64 = 15_668_011_008u64
+        let kv_lane: u64 = 1_338_605_568u64
+        let comfy: u64 = 1_395_864_372u64
+        assert dflash_budget_ok(card, main, kv_lane, 4u64, comfy, DFLASH_TAPS_CAP)
+        let h4 = dflash_headroom(card, main, kv_lane, 4u64, comfy, DFLASH_TAPS_CAP)
+        assert h4 == 9_588_206_796u64
+        assert h4 >= DFLASH_HEADROOM_BYTES
+        // itemised: main + 4 KV + scratch + comfy + dflash nvfp4 groups + 4 rings + taps
+        let rings4 = dflash_ring_bytes() * 4u64
+        let taps = draft_taps_bytes(DFLASH_TAPS_CAP)
+        assert rings4 == 173_015_040u64
+        assert taps == 8_519_680u64
+        assert dflash_draft_card_bytes(4u64, DFLASH_TAPS_CAP) == 1_437_696_000u64 + rings4 + taps
+        let resident = main + kv_lane * 4u64 + DFLASH_SCRATCH_BYTES + comfy
+            + dflash_draft_card_bytes(4u64, DFLASH_TAPS_CAP)
+        assert resident == card - h4
+        // the full-width cap-2048 alternative: costs 272,629,760 B (vs 8,519,680 B suffix capture)
+        assert draft_taps_bytes(2048u64) == 272_629_760u64
+        let h2048 = dflash_headroom(card, main, kv_lane, 4u64, comfy, 2048u64)
+        assert h2048 == 9_324_096_716u64
+        assert h2048 >= DFLASH_HEADROOM_BYTES
+        assert h4 - h2048 == 264_110_080u64
+        assert draft_taps_bytes(2048u64) - taps == 264_110_080u64
+        // 16 lanes: the rule already fails before D2 (main + 16 KV + nvfp4 + scratch + comfy)
+        assert !dflash_budget_ok(card, main, kv_lane, 16u64, comfy, 0u64)
+        assert dflash_headroom(card, main, kv_lane, 16u64, comfy, DFLASH_TAPS_CAP) == 0u64
+        assert dflash_ring_bytes() * 16u64 == 692_060_160u64
+        // the check bites
+        assert !dflash_budget_ok(card, main + 10u64 * 1024u64 * 1024u64 * 1024u64, kv_lane, 4u64, comfy, DFLASH_TAPS_CAP)
+        std.sys.Stdio.write_out("  r2d ring budget: rings/lane ${dflash_ring_bytes()} B x4=${rings4} B, taps(cap 64) ${taps} B, resident ${resident} B of ${card} B, headroom ${h4} B (>= 4 GiB); alt cap 2048 ${draft_taps_bytes(2048u64)} B headroom ${h2048} B\n") catch { _ => () }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// CPU 4: source-level flag-off assertion
+// ------------------------------------------------------------------------------------------------
+
+test "r2d ring cpu 4 (CPU): flag-off source -- commit path only behind the flag, ring allocated only in dflash_commit_lane, suffix capture in the tap hook" {
+    provide { std.sys.Host } {
+        let dflash = std.sys.Fs.read_text("glimmer_dflash.blood")?
+        let lanes = std.sys.Fs.read_text("glimmer_lanes.blood")?
+        let serve = std.sys.Fs.read_text("glimmer_serve4.blood")?
+        // one commit path: dflash_commit (GPU), dflash_commit_lane (lazy ring), the oracle
+        assert r2r_count(dflash, "pub fn dflash_commit(") == 1u64
+        assert r2r_count(dflash, "pub fn dflash_commit_lane(") == 1u64
+        assert r2r_count(dflash, "pub fn dflash_commit_host(") == 1u64
+        assert r2r_count(dflash, "priv fn dflash_host_product(") == 1u64
+        // the ring is allocated only by dflash_commit_lane, from the lazy branch
+        assert r2r_count(dflash, "dflash_ring_new()") == 2u64      // def + call in commit_lane
+        // two lazy branches: the stage-1 host ring in dflash_propose, the card ring in commit_lane
+        assert r2r_count(dflash, "if !ring.live {") == 2u64
+        assert dflash.contains("if !ring.live {\n        ring = dflash_ring_new()?\n    }")
+        // the new kernel is launched only from dflash_commit
+        assert r2r_count(dflash, "cuda.Gpu.dflash_ring_put(") == 1u64
+        assert r2r_count(dflash, "cuda.Gpu.res_norm64(") == 1u64
+        // the schedule never calls dflash_commit/dflash_ring_new/dflash_ring_put directly:
+        // only the two gated helpers (chunk + step), which live behind `if dflash_on`
+        assert r2r_count(lanes, "dflash_commit(") == 0u64
+        assert r2r_count(lanes, "dflash_ring_new(") == 0u64
+        assert r2r_count(lanes, "dflash_ring_put(") == 0u64
+        assert r2r_count(lanes, "priv fn dflash_chunk_commit(") == 1u64
+        assert r2r_count(lanes, "priv fn dflash_step_commit(") == 1u64
+        assert r2r_count(lanes, "dflash_chunk_commit(dev, mut pace, mut slots, chunk_at") == 9u64
+        assert r2r_count(lanes, "dflash_step_commit(dev, mut pace, mut slots") == 12u64
+        assert r2r_count(lanes, "if dflash_on {") == 21u64
+        assert r2r_count(lanes, "if dflash_on && width <= CHUNK64") == 3u64
+        // the lane ring is freed at both retirement sites in serve4 (a no-op on the empty ring)
+        assert r2r_count(serve, "dflash_ring_free(slots[i].dflash)") == 2u64
+        // suffix capture: draft_taps_capture_rows takes the tail min(rows, cap) rows with a source
+        // byte offset (the wide-chunk decision, docs/D2-GPU-DRAFT.md section 7)
+        assert r2r_count(dflash, "pub fn draft_taps_take(taps: DraftTaps, rows: u64)") == 1u64
+        assert r2r_count(dflash, "let take = if rows < taps.cap { rows } else { taps.cap }") == 1u64
+        assert r2r_count(dflash, "let src_byte = (rows - take) * EMBED * 4u64") == 1u64
+        assert r2r_count(dflash, "take * EMBED * 4u64)?") == 1u64
+        std.sys.Stdio.write_out("  PASS: commit path guarded, ring only in commit_lane, suffix capture in draft_taps_capture_rows, ring freed at both serve4 retires\n") catch { _ => () }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// g-ring: the commit path against the host oracle, all state transitions
+// ------------------------------------------------------------------------------------------------
+
+test "r2d ring g-ring (GPU): dflash_commit ring k/v fp16 vs host oracle -- 16 rows at 0, 64 at 64, step row at 128, wrap chunk at 2032, from/end" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glimmer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let nd = dev_load_dflash(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        assert nd == 40u64      // the 40 NVFP4 groups (5 fc + 5 x 7 block); the bf16/f32 groups stay host
+        let dw = dflash_host_load(p, g) catch { failure => { p.close()?; fail failure } }
+        assert dw.live
+        let cap = DFLASH_TAPS_CAP
+        let taps = draft_taps_new(cap) catch { failure => { p.close()?; fail failure } }
+        let r = res64_new() catch { failure => { p.close()?; fail failure } }
+        let ring = dflash_ring_new() catch { failure => { p.close()?; fail failure } }
+        assert ring.live && ring.cells == DFLASH_RING_CELLS && ring.from == 0u64 && ring.end == 0u64
+        assert ring.k.bytes == DFLASH_BLOCKS * DFLASH_RING_CELLS * DFLASH_KV_DIM * 2u64
+        assert ring.v.bytes == ring.k.bytes
+
+        // host taps [5][cap][EMBED], the same values uploaded to the card
+        let tapsh: Vec<f32> = blood_inference.zeros(5u64 * cap * EMBED)
+        for j in 0..5u64 {
+            for rw in 0..cap {
+                for i in 0..EMBED {
+                    tapsh[(j * cap + rw) * EMBED + i] = r2r_tap(j, rw, i)
+                }
+            }
+        }
+        cuda.Gpu.upload(taps.buf, tapsh.view_of()) catch { failure => { p.close()?; fail failure } }
+
+        let ktot = r2r_zero_stat()
+        let vtot = r2r_zero_stat()
+        // 1) 16-row chunk at pos 0
+        let (ok, ov) = dflash_commit_host(p, g, dw, tapsh.view_of(), cap, 0u64, 16u64, 0u64) catch { failure => { p.close()?; fail failure } }
+        dflash_commit(dev, mut dw, mut ring, r, taps, 0u64, 0u64, 16u64) catch {
+            failure => { p.close()?; fail failure }
+        }
+        assert ring.from == 0u64 && ring.end == 16u64
+        let (ks, vs) = r2r_check_rows(ring, ok.view_of(), ov.view_of(), 0u64, 16u64) catch {
+            failure => { p.close()?; fail failure }
+        }
+        ktot = r2r_add_stat(ktot, ks)
+        vtot = r2r_add_stat(vtot, vs)
+        // 2) 64-row chunk at pos 64 (a gap: pos > end moves from)
+        let (ok, ov) = dflash_commit_host(p, g, dw, tapsh.view_of(), cap, 0u64, 64u64, 64u64) catch { failure => { p.close()?; fail failure } }
+        dflash_commit(dev, mut dw, mut ring, r, taps, 0u64, 64u64, 64u64) catch {
+            failure => { p.close()?; fail failure }
+        }
+        assert ring.from == 64u64 && ring.end == 128u64
+        let (ks, vs) = r2r_check_rows(ring, ok.view_of(), ov.view_of(), 64u64, 64u64) catch {
+            failure => { p.close()?; fail failure }
+        }
+        ktot = r2r_add_stat(ktot, ks)
+        vtot = r2r_add_stat(vtot, vs)
+        // 3) step row at pos 128 (pos == end: from stays)
+        let (ok, ov) = dflash_commit_host(p, g, dw, tapsh.view_of(), cap, 0u64, 1u64, 128u64) catch { failure => { p.close()?; fail failure } }
+        dflash_commit(dev, mut dw, mut ring, r, taps, 0u64, 128u64, 1u64) catch {
+            failure => { p.close()?; fail failure }
+        }
+        assert ring.from == 64u64 && ring.end == 129u64
+        let (ks, vs) = r2r_check_rows(ring, ok.view_of(), ov.view_of(), 128u64, 1u64) catch {
+            failure => { p.close()?; fail failure }
+        }
+        ktot = r2r_add_stat(ktot, ks)
+        vtot = r2r_add_stat(vtot, vs)
+        // 4) 64-row chunk at pos 2032 (last cells before the wrap boundary; a gap moves from)
+        let (ok, ov) = dflash_commit_host(p, g, dw, tapsh.view_of(), cap, 0u64, 64u64, 2032u64) catch { failure => { p.close()?; fail failure } }
+        dflash_commit(dev, mut dw, mut ring, r, taps, 0u64, 2032u64, 64u64) catch {
+            failure => { p.close()?; fail failure }
+        }
+        assert ring.from == 2032u64 && ring.end == 2096u64
+        let (ks, vs) = r2r_check_rows(ring, ok.view_of(), ov.view_of(), 2032u64, 64u64) catch {
+            failure => { p.close()?; fail failure }
+        }
+        ktot = r2r_add_stat(ktot, ks)
+        vtot = r2r_add_stat(vtot, vs)
+        // 5) a real wrap chunk at pos 2096: 64 rows land in cells 2096..2111 and 0..47
+        let (ok, ov) = dflash_commit_host(p, g, dw, tapsh.view_of(), cap, 0u64, 64u64, 2096u64) catch { failure => { p.close()?; fail failure } }
+        dflash_commit(dev, mut dw, mut ring, r, taps, 0u64, 2096u64, 64u64) catch {
+            failure => { p.close()?; fail failure }
+        }
+        assert ring.from == 2032u64 && ring.end == 2160u64
+        assert ring.end > DFLASH_RING_CELLS
+        let (ks, vs) = r2r_check_rows(ring, ok.view_of(), ov.view_of(), 2096u64, 64u64) catch {
+            failure => { p.close()?; fail failure }
+        }
+        ktot = r2r_add_stat(ktot, ks)
+        vtot = r2r_add_stat(vtot, vs)
+        // 6) a jump past end (fresh sequence) moves from
+        let (f2, e2) = dflash_note_commit(ring.from, ring.end, 4096u64, 16u64)
+        assert f2 == 4096u64 && e2 == 4112u64
+        dflash_commit(dev, mut dw, mut ring, r, taps, 0u64, 4096u64, 16u64) catch {
+            failure => { p.close()?; fail failure }
+        }
+        assert ring.from == 4096u64 && ring.end == 4112u64
+        // 7) a rewind below from moves from to the new start
+        let (f3, e3) = dflash_note_commit(ring.from, ring.end, 100u64, 16u64)
+        assert f3 == 100u64 && e3 == 116u64
+        dflash_commit(dev, mut dw, mut ring, r, taps, 0u64, 100u64, 16u64) catch {
+            failure => { p.close()?; fail failure }
+        }
+        assert ring.from == 100u64 && ring.end == 116u64
+
+        // Tolerance (stated): the p64 GEMMs round their f32 activations to f16 and the ring store
+        // rounds to fp16, so the GPU ring differs from the f32 host oracle by rounding only:
+        // relative (L2) error <= 1% of the oracle norm and max abs diff <= 0.05 per k and v.
+        // (A wrong head/dim/sign/rope would show as a ~0.5+ relative error; bit-exactness is
+        // reported but not asserted -- rounding moves many bits.)
+        let rows_tot = 16u64 + 64u64 + 1u64 + 64u64 + 64u64
+        assert ktot.total == DFLASH_BLOCKS * DFLASH_KV_DIM * rows_tot
+        assert vtot.total == ktot.total
+        let rk = r2r_rel_rms(ktot)
+        let rv = r2r_rel_rms(vtot)
+        assert rk <= 0.01f32 && rv <= 0.01f32
+        assert ktot.wabs <= 0.05f32 && vtot.wabs <= 0.05f32
+        let pk = ktot.exact * 100u64 / ktot.total
+        let pv = vtot.exact * 100u64 / vtot.total
+        assert ring.live
+        dflash_ring_free(ring)
+        std.sys.Stdio.write_out("  PASS: ring k/v fp16 vs oracle (${rows_tot} rows x 5 layers): k rel_rms ${rk} worst abs ${ktot.wabs} (${pk}% bits exact); v rel_rms ${rv} worst abs ${vtot.wabs} (${pv}% bits exact); from/end 0->16, 64->128, 64->129, 2032->2096, 2032->2160, 4096->4112, 100->116\n") catch { _ => () }
+        p.close()?
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// g-attn-context: real prompt-chunk taps -> context feature -> ring vs the host oracle
+// ------------------------------------------------------------------------------------------------
+
+test "r2d ring g-attn-context (GPU): a real 16-row chunk's captured taps commit to the card ring and match the host reference" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glimmer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let nd = dev_load_dflash(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        assert nd == 40u64      // the 40 NVFP4 groups (5 fc + 5 x 7 block); the bf16/f32 groups stay host
+        let dw = dflash_host_load(p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
+        let cap = DFLASH_TAPS_CAP
+        let taps = draft_taps_new(cap) catch { failure => { p.close()?; fail failure } }
+        let ring = dflash_ring_new() catch { failure => { p.close()?; fail failure } }
+
+        let toks: Vec<u32> = Vec.with_capacity(16u64)
+        for i in 0..16u64 {
+            toks.push((271u64 + i * 37u64).to_u32())
+        }
+        let a0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch {
+            failure => { p.close()?; fail failure }
+        }
+        let a1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch {
+            failure => { p.close()?; fail failure }
+        }
+        let ph: Vec<f32> = Vec.with_capacity(0u64)
+        let _ = forward_prefill64(mut r64, mut a0, mut a1, dev, p, g, toks.view_of(), 0u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut ph, mut phase_time_off(),
+            0u64, false, true, false, false, false, false, CHUNK_WIDE, taps) catch {
+            failure => { p.close()?; fail failure }
+        }
+
+        // the captured taps (rows 0..15 of each tap) make the host array for the oracle
+        let tapsh: Vec<f32> = blood_inference.zeros(5u64 * cap * EMBED)
+        let row: Vec<f32> = blood_inference.zeros(16u64 * EMBED)
+        for j in 0..5u64 {
+            cuda.Gpu.download_at(mut row, 0u64, taps.buf, draft_taps_off(j, cap) / 4u64,
+                16u64 * EMBED) catch { failure => { p.close()?; fail failure } }
+            for i in 0..16u64 * EMBED {
+                tapsh[(j * cap) * EMBED + i] = row[i]
+            }
+        }
+        let (ok, ov) = dflash_commit_host(p, g, dw, tapsh.view_of(), cap, 0u64, 16u64, 0u64) catch { failure => { p.close()?; fail failure } }
+        dflash_commit(dev, mut dw, mut ring, r64, taps, 0u64, 0u64, 16u64) catch {
+            failure => { p.close()?; fail failure }
+        }
+        assert ring.from == 0u64 && ring.end == 16u64
+        let (kst, vst) = r2r_check_rows(ring, ok.view_of(), ov.view_of(), 0u64, 16u64) catch {
+            failure => { p.close()?; fail failure }
+        }
+        assert kst.total == DFLASH_BLOCKS * DFLASH_KV_DIM * 16u64
+        assert vst.total == kst.total
+        let rk = r2r_rel_rms(kst)
+        let rv = r2r_rel_rms(vst)
+        assert rk <= 0.01f32 && rv <= 0.01f32
+        assert kst.wabs <= 0.05f32 && vst.wabs <= 0.05f32
+        let pk = kst.exact * 100u64 / kst.total
+        let pv = vst.exact * 100u64 / vst.total
+        dflash_ring_free(ring)
+        kv_free(a0)
+        kv_free(a1)
+        std.sys.Stdio.write_out("  PASS: real 16-row chunk taps -> commit: k rel_rms ${rk} worst abs ${kst.wabs} (${pk}% bits exact); v rel_rms ${rv} worst abs ${vst.wabs} (${pv}% bits exact), from/end 0->16\n") catch { _ => () }
+        p.close()?
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// g-budget: the card rings allocate, and the 4-lane budget prints its headroom
+// ------------------------------------------------------------------------------------------------
+
+test "r2d ring g-budget (GPU): four card rings allocate (165 MiB), live free memory prints, the 4-lane budget with rings + cap-64 taps holds >= 4 GiB" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let info = cuda.Gpu.info() catch { failure => fail failure }
+        let card = info.total_bytes
+        let free0 = info.free_bytes
+        // allocate four lanes' rings, as dflash_commit_lane does on the first commit
+        let r0 = dflash_ring_new() catch { failure => fail failure }
+        let r1 = dflash_ring_new() catch { failure => fail failure }
+        let r2 = dflash_ring_new() catch { failure => fail failure }
+        let r3 = dflash_ring_new() catch { failure => fail failure }
+        assert r0.live && r0.cells == 2112u64 && r0.from == 0u64 && r0.end == 0u64
+        assert r1.live && r1.cells == 2112u64 && r1.from == 0u64 && r1.end == 0u64
+        assert r2.live && r2.cells == 2112u64 && r2.from == 0u64 && r2.end == 0u64
+        assert r3.live && r3.cells == 2112u64 && r3.from == 0u64 && r3.end == 0u64
+        assert r0.k.bytes == 21_626_880u64 && r0.v.bytes == 21_626_880u64
+        assert r3.k.bytes == 21_626_880u64 && r3.v.bytes == 21_626_880u64
+        let info1 = cuda.Gpu.info() catch { failure => fail failure }
+        // measured live delta (the shim's registry allocations may round a little)
+        assert info1.free_bytes + 1024u64 * 1024u64 < free0
+        assert free0 - info1.free_bytes >= 4u64 * dflash_ring_bytes() - 1024u64 * 1024u64
+        dflash_ring_free(r0)
+        dflash_ring_free(r1)
+        dflash_ring_free(r2)
+        dflash_ring_free(r3)
+        // the budget arithmetic on the card's own reported total
+        let main: u64 = 15_668_011_008u64
+        let kv_lane: u64 = 1_338_605_568u64
+        let comfy: u64 = 1_395_864_372u64
+        assert card >= 30u64 * 1024u64 * 1024u64 * 1024u64
+        assert dflash_budget_ok(card, main, kv_lane, 4u64, comfy, DFLASH_TAPS_CAP)
+        let h = dflash_headroom(card, main, kv_lane, 4u64, comfy, DFLASH_TAPS_CAP)
+        assert h >= DFLASH_HEADROOM_BYTES
+        assert !dflash_budget_ok(card, main, kv_lane, 16u64, comfy, DFLASH_TAPS_CAP)
+        std.sys.Stdio.write_out("  r2d ring g-budget: card ${card} B (${info.name}), free before ${free0} B, free after 4 rings ${info1.free_bytes} B, ring/lane ${dflash_ring_bytes()} B x4=${dflash_ring_bytes() * 4u64} B, taps ${draft_taps_bytes(DFLASH_TAPS_CAP)} B, headroom ${h} B (>= 4 GiB)\n") catch { _ => () }
+    }
+}

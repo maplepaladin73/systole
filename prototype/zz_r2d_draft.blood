@@ -176,8 +176,12 @@ test "r2d arm 2 (CPU, pack): the dflash group table and geometry match the pack'
         assert dflash_weights_bytes() == 1_870_207_648u64
         assert dflash_nvfp4_bytes() == 1_437_696_000u64
         assert dflash_raw_bytes() == 432_511_648u64
-        assert DFLASH_RING_CELLS == 2064u64
-        assert dflash_ring_bytes() == 84_624_000u64
+        // D2 stage 2: the card ring is fp16 k/v, window + 64 cells a layer
+        assert DFLASH_RING_CELLS == 2112u64
+        assert dflash_ring_cells() == 2112u64
+        assert dflash_ring_bytes() == 43_253_760u64
+        assert dflash_ring_bytes() * 4u64 == 173_015_040u64
+        assert draft_taps_bytes(DFLASH_TAPS_CAP) == 8_519_680u64
         std.sys.Stdio.write_out("  PASS: 125 dflash groups match meta; weights ${dflash_weights_bytes()} B (nvfp4 ${dflash_nvfp4_bytes()} B, raw ${dflash_raw_bytes()} B)\n")?
     }
 }
@@ -214,20 +218,42 @@ test "r2d arm 3 (CPU): the budget -- main group + dflash groups + KV + scratch +
 
     let card: u64 = 32u64 * 1024u64 * 1024u64 * 1024u64      // 32 GiB, the 5090's card
     let comfy: u64 = 1_395_864_372u64                          // ~1.3 GiB co-resident
-    assert dflash_budget_ok(card, main, kv_lane, 4u64, comfy)
-    // the same budget with the flag off must also hold (it is main's own budget) and the
-    // dflash delta is what the flag adds on the card:
+    assert dflash_budget_ok(card, main, kv_lane, 4u64, comfy, DFLASH_TAPS_CAP)
+    // D2 stage 2: the delta the flag adds on the card, itemised: dflash NVFP4 groups, the four
+    // lanes' fp16 rings and the tap scratch at the shipped cap (suffix capture, cap 64).
     let off = main + kv_lane * 4u64 + DFLASH_SCRATCH_BYTES + comfy
-    let on = off + dflash_nvfp4_bytes()
+    let rings4 = dflash_ring_bytes() * 4u64
+    let taps64 = draft_taps_bytes(DFLASH_TAPS_CAP)
+    assert rings4 == 173_015_040u64
+    assert taps64 == 8_519_680u64
+    assert dflash_draft_card_bytes(4u64, DFLASH_TAPS_CAP)
+        == dflash_nvfp4_bytes() + rings4 + taps64
+    let on = off + dflash_draft_card_bytes(4u64, DFLASH_TAPS_CAP)
     assert on + DFLASH_HEADROOM_BYTES <= card
-    let headroom = card - on
+    let headroom = dflash_headroom(card, main, kv_lane, 4u64, comfy, DFLASH_TAPS_CAP)
+    assert headroom == card - on
     assert headroom >= DFLASH_HEADROOM_BYTES
+    assert headroom == 9_588_206_796u64
+    // the 2048-row tap alternative (what a full-context prompt chunk would need): it still
+    // passes the 4 GiB rule at 4 lanes (headroom 9,324,096,716 B) but costs 272,629,760 B --
+    // 261,241,600 B more than suffix capture, which the measured ~2.1 GB free at 4 lanes does
+    // not have (docs/D2-GPU-DRAFT.md section 7).
+    assert draft_taps_bytes(2048u64) == 272_629_760u64
+    let headroom2048 = dflash_headroom(card, main, kv_lane, 4u64, comfy, 2048u64)
+    assert headroom2048 == 9_324_096_716u64
+    assert headroom2048 >= DFLASH_HEADROOM_BYTES
+    assert headroom - headroom2048 == 264_110_080u64
+    // 16 lanes: the rule already fails on the 16 KV pairs at the full context before D2 (main +
+    // 16 KV + dflash nvfp4 + scratch + comfy = 40,653,263,668 B > the 32 GiB card), and the
+    // rings (+692,060,160 B) and taps (+8,519,680 B) only widen the gap: the 4 GiB rule does
+    // not hold at 16 lanes on this card at this context regardless of the draft.
+    assert !dflash_budget_ok(card, main, kv_lane, 16u64, comfy, 0u64)
+    assert dflash_headroom(card, main, kv_lane, 16u64, comfy, DFLASH_TAPS_CAP) == 0u64
+    assert dflash_ring_bytes() * 16u64 == 692_060_160u64
     // sanity: the check bites -- 10 GiB more resident must fail it
-    assert !dflash_budget_ok(card, main + 10u64 * 1024u64 * 1024u64 * 1024u64, kv_lane, 4u64, comfy)
-    // the drafter rings are host memory: 4 lanes of rings + 16 lanes of rings, for the record
-    assert dflash_ring_bytes() * 4u64 == 338_496_000u64
-    assert dflash_ring_bytes() * 16u64 == 1_353_984_000u64
-    std.sys.Stdio.write_out("  r2d budget: main ${main} B, kv/lane ${kv_lane} B x4, dflash on card ${dflash_nvfp4_bytes()} B, headroom ${headroom} B (>= 4 GiB)\n") catch { _ => () }
+    assert !dflash_budget_ok(card, main + 10u64 * 1024u64 * 1024u64 * 1024u64, kv_lane, 4u64, comfy, DFLASH_TAPS_CAP)
+    std.sys.Stdio.write_out("  r2d budget: main ${main} B, kv/lane ${kv_lane} B x4, dflash on card ${dflash_nvfp4_bytes()} B, rings/lane ${dflash_ring_bytes()} B x4=${rings4}, taps ${taps64}, headroom ${headroom} B (>= 4 GiB)\n") catch { _ => () }
+    std.sys.Stdio.write_out("  r2d budget alt: cap 2048 taps ${draft_taps_bytes(2048u64)} B, headroom ${headroom2048} B; 16 lanes: rule fails before D2, +${rings4 * 4u64 + taps64} B from D2\n") catch { _ => () }
     }
 }
 
@@ -260,22 +286,33 @@ test "r2d arm 4 (CPU): flag-off, the schedule is origin/main's call graph — no
         // the draft path is reachable only through the flag: three verify arms, three guards,
         // and the guard is the first thing each arm evaluates
         assert r2d_count(lanes, "let dflash_on = spec_draft_on()") == 3u64
-        assert r2d_count(lanes, "if dflash_on {") == 3u64
+        // D2 stage 2 added the commit guards: 3 prompt-chunk, 3 verify, 12 step (duty 1, duty8 3,
+        // duty16 8) on top of the 3 stage-1 verify guards = 21 `if dflash_on {` blocks.
+        assert r2d_count(lanes, "if dflash_on {") == 21u64
+        assert r2d_count(lanes, "if dflash_on && width <= CHUNK64") == 3u64
+        assert r2d_count(lanes, "dflash_chunk_commit(dev, mut pace, mut slots, chunk_at") == 9u64
+        assert r2d_count(lanes, "dflash_step_commit(dev, mut pace, mut slots") == 12u64
+        // no ring allocation in the schedule itself: `dflash_commit_lane` in glimmer_dflash.blood
+        // allocates lazily, and only from those guards
+        assert r2d_count(lanes, "dflash_ring_new(") == 0u64
+        assert r2d_count(lanes, "dflash_ring_put(") == 0u64
         assert r2d_count(lanes, "} else if smp {") == 3u64
         assert r2d_count(lanes, "dflash_propose(") == 3u64
         assert r2d_count(lanes, "dflash_host_load(") == 3u64
         assert r2d_count(lanes, "pace.dflash_w = dflash_host_load(p, g)?") == 3u64
         // the inert flag-off state: the empty ring/weights allocate nothing
         let e = dflash_ring_empty()
-        assert !e.live && e.cells == 0u64 && e.k.len() == 0u64 && e.v.len() == 0u64 && e.pos.len() == 0u64
+        assert !e.live && e.cells == 0u64 && e.from == 0u64 && e.end == 0u64
+        assert e.k.handle == 0u64 && e.k.bytes == 0u64 && e.v.handle == 0u64 && e.v.bytes == 0u64
         let w = dflash_w_empty()
         assert !w.live && w.scale.len() == 0u64 && w.conv_w.len() == 0u64 && w.conv_base.len() == 0u64
+        assert !w.norms_card && w.card_norms.handle == 0u64
         // serve4's extra upload is behind the same flag
         let serve = std.sys.Fs.read_text("glimmer_serve4.blood")?
         assert serve.contains("let dflash_on = spec_draft_on()")
         assert serve.contains("let nd = if dflash_on {")
         assert r2d_count(serve, "dev_load_dflash(") == 1u64
-        std.sys.Stdio.write_out("  PASS: flag-off call graph is origin/main's (no blas in glimmer_lanes.blood, 5 main signatures, 3 dflash guards)\n") catch { _ => () }
+        std.sys.Stdio.write_out("  PASS: flag-off call graph is origin/main's (no blas in glimmer_lanes.blood, 5 main signatures, 21 dflash guards, 9 chunk + 12 step commits)\n") catch { _ => () }
     }
 }
 
@@ -299,11 +336,12 @@ test "r2d arm 5 (CPU): the conv offsets fit the pre-sized arrays at every (side,
         // the old (buggy) index, for the record: it must exceed the then-current length
         assert DFLASH_BLOCKS * DFLASH_CONV_OUT * EMBED + DFLASH_CONV_OUT * EMBED
             > 2u64 * DFLASH_CONV_OUT * EMBED
-        // the ring: window + block cells, so any pos0 wraps into a cell that fits
+        // the ring: window + 64 cells, so any pos0 wraps into a cell that fits
         let cells = DFLASH_RING_CELLS
-        assert cells == DFLASH_WINDOW + DFLASH_BLOCK
+        assert cells == DFLASH_WINDOW + DFLASH_RING_ROWS
+        assert cells == 2112u64
         let ring_len = DFLASH_BLOCKS * cells * DFLASH_KV_DIM
-        for pos0 in [0u64, 1u64, 2047u64, 2048u64, 2049u64, 2063u64, 2064u64, 4200u64, 58415u64, 262144u64] {
+        for pos0 in [0u64, 1u64, 2047u64, 2048u64, 2049u64, 2063u64, 2064u64, 2111u64, 2112u64, 4200u64, 58415u64, 262144u64] {
             let cell = pos0 % cells
             assert cell < cells
             for b in 0..DFLASH_BLOCKS {
@@ -319,8 +357,9 @@ test "r2d arm 5 (CPU): the conv offsets fit the pre-sized arrays at every (side,
                 }
             }
         }
-        // a live ring really has those lengths and starts empty-tagged
-        let ring = dflash_ring_new()
+        // the host reference ring really has those lengths and starts empty-tagged (the card
+        // ring's sizes are the same arithmetic; its CUDA allocation is exercised by the GPU gate)
+        let ring = dflash_host_ring_new()
         assert ring.live
         assert ring.cells == cells
         assert ring.k.len() == ring_len
@@ -329,6 +368,12 @@ test "r2d arm 5 (CPU): the conv offsets fit the pre-sized arrays at every (side,
         for i in 0..ring.pos.len() {
             assert ring.pos[i] == DFLASH_EMPTY
         }
+        // card ring byte arithmetic: 2 bytes a value, k and v, five layers
+        assert dflash_ring_cell_bytes() == 2u64 * DFLASH_KV_DIM * 2u64
+        assert dflash_ring_layer_bytes() == cells * dflash_ring_cell_bytes()
+        assert dflash_ring_bytes() == 5u64 * cells * DFLASH_KV_DIM * 2u64 * 2u64
+        assert dflash_ring_byte_off(4u64, cells - 1u64, DFLASH_N_HEAD_KV - 1u64, HEAD_DIM - 1u64)
+            == dflash_ring_bytes() / 2u64 - 2u64
         // the selector: head rows are VOCAB_ROWS wide, the tables VOCAB wide — a pad id must be
         // maskable, and the score array must cover the whole head row
         assert VOCAB_ROWS > VOCAB
