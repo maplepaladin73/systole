@@ -139,13 +139,19 @@ Details:
 - **Final norm + head**: after the five layers, `hn = norm_w(x, norm, eps)` (the pack's
   `dflash.norm.weight`) and `logits = W_out hn` with the *target model's* head `G_OUTPUT`
   (`[Vpad][E]` NVFP4), **plain rows** — before the model's `OUT_MULT` and `LOGIT_CAP`
-  (`basalt: .../batch_draft.cpp:114-120`; `basalt: .../dflash2_block.hpp:205-224`). Row `t`'s
-  logits predict position `pos0 + t + 1`.
+  (`basalt: .../batch_draft.cpp:114-120`; `basalt: .../dflash2_block.hpp:205-224`). The block
+  is a mask drafter: row `t` (`t >= 1`, a mask token at position `pos0 + t`) predicts the token
+  **at** position `pos0 + t`; the oracle's head rows are the block's `d.x + E` (rows 1..B-1) and
+  its verify window puts the anchor at `pos` and `draft[0]` at `pos + 1`. The lane therefore
+  anchors the block at `first` (its stored-logits token) at `pos0 = slots.pos`: `draft[0] =
+  first` and head row `t` gives `draft[t]` for `t = 1..15` (the scaffold previously walked head
+  rows 0..14 with the anchor at the previous token, which shifted every draft one position; fixed).
 - The drafter has no embedding table and no head of its own.
 
 ### 1.4 Selector walk (candidate scoring)
 
-Rows `0 .. n-1` with `n = min(max_k - 1, B)` (the block offers up to `B-1` drafts):
+Head rows `1 .. n` with `n = min(max_k - 1, B - 1)` (the block offers up to `B-1` drafts,
+positions `pos0+1 .. pos0+B-1`; row 0 is the anchor itself and is skipped):
 
 1. `row_logprobs` over each row's head logits (`V = 202048`, chunked):
    `lse = logsumexp_v(logits[t][v])`, `lp[t][v] = logits[t][v] - lse`; keep the top-16
@@ -188,7 +194,7 @@ Current host implementation: `prototype/glimmer_dflash.blood` (1286 lines), wire
 | 3 | Commit | Only the anchor feature, 1 row, once per propose, before the block (`:1063-1097`); no commit of target rows afterwards | Every row of every target forward (window/chunk/step), committed after the forward, `note_commit` tracks `from`/`end` | Stage 2 |
 | 4 | Ring | Stage 1 host f32 ring (`DflashHostRing`, `Vec<f32>` `[5][2064][1024]`, k and v, per-cell `pos` tags, 84.6 MB/lane host, zero card) — kept only as the reference `dflash_propose`; the card `DflashRing` (fp16, 2112 cells, `from`/`end`) is the stage-2 path | Card fp16 `[5][2112][8][128]` k and v; 43.25 MB/lane; `cells = window + kBatchRows = 2112`; guards by `from`/`end`/`min_pos` | Stage 2 (done) |
 | 5 | Attention bounds | Host loop, `ok = p != EMPTY && p + WINDOW > row_pos && p < row_pos + WINDOW` (`:790-870`) | `[max(min_pos, p - window + 1), pos0 + B)`, `min_pos = clamp(from, 0, pos0)`; ring `cap = 2112` | Stage 2/3 |
-| 6 | Norms | Applies `centre(w) = 1 + w` to `attn_norm`, `ffn_norm` (`post_attention_norm`), `q_norm`, `k_norm`, `hidden_norm`, `final_norm` (`:550-556`, `:589-601`, `:625-628`) | All drafter norms loaded plain, no `+1` (`drafter_load.cpp:73-88`: `f32_of_bf16`) | **Fix in Stage 1/2** (likely a scaffold bug; must be settled before any parity run) |
+| 6 | Norms | Applies `centre(w) = 1 + w` to `attn_norm`, `ffn_norm` (`post_attention_norm`), `q_norm`, `k_norm`, `hidden_norm`, `final_norm` (`:550-556`, `:589-601`, `:625-628`) | All drafter norms loaded plain, no `+1` (`drafter_load.cpp:73-88`: `f32_of_bf16`; pack stats: `hidden_norm` mean +0.34, `norm` mean +0.50, `attn_norm` mean +0.03, `q_norm` mean +0.93) | **Fixed**: `centre` removed, plain as stored |
 | 7 | QK norm | Host `rms` with `q_norm`/`k_norm` per head, then `rope_head` (`:1122-1143`) | `attn_qk_prepare`: weighted RMS (`q_norm`, `k_norm`) + NeoX rope, writes ring fp16 | Stage 3 |
 | 8 | Blocks | Host pure-Blood `rms`, `conv_delta`, `dflash_conv`, `dflash_attend`, `sel_project`, `topk`, `sel_edge` (~3.8 s/propose on CPU; prompt/window smoke tests only accept 1 token/verify) | Per-layer GPU kernels | Stage 3/4 |
 | 9 | Selector | Host f32 tables `[V][256]` (414 MB host), `sel_edge` over the full vocab per candidate (`:944-970`), O(topk·V·rank) | bf16 tables read on the card; candidate rows only (16/row); `candidate_path` walk | Stage 4 |
@@ -616,10 +622,12 @@ needs its GPU gate.
 
 ## 7. Risks and open questions
 
-1. **Norms are plain, not centred** (§2 #6). The scaffold applies `1 + w` to all six draft
-   norm vectors; the oracle loads them plain (`drafter_load.cpp:73-88`). Settle this first with
-   a pack-meta / golden check; a wrong norm convention silently costs acceptance, not
-   correctness of the forward.
+1. **Norms are plain, not centred** (§2 #6) — **settled and fixed**. The scaffold applied
+   `1 + w` to all six draft norm vectors; the pack's stats (`hidden_norm` mean 0.34, `norm`
+   0.50, `attn_norm` 0.03, `q_norm` 0.93) and the converter (`checkpoint_museglimmer_drafter.py`:
+   "BF16 as stored (plain RMS norm weights)") and the oracle (`drafter_load.cpp:73-88`,
+   `f32_of_bf16`, no `centre`) all agree the weights are plain. The host scaffold now loads them
+   plain; `dflash_norms_card` and the card block kernels take them plain too.
 2. **Rope base and table convention.** `dflash.rope.freq_base` = 500000 in the pack meta, plain
    positions, pairs `(i, i+64)`. The engine's `rope_table`/`rope_upload` (used by the main
    model) must be checked against the oracle's `RopeSpec` — the scaffolds' `rope_head`

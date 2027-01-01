@@ -526,15 +526,17 @@ pub fn dflash_headroom(card: u64, main_nvfp4: u64, kv_pair_lane: u64, lanes: u64
 // Host weights (the BF16/F32 groups dequantised once, like the main model's norms).
 // ------------------------------------------------------------------------------------------------
 
-/// The dflash host weights: BF16 tensors as f32, norm weights centred (`1 + w`), and every NVFP4
-/// group's `weight_scale_2` beside the group table for the on-card products. `live` is false until
-/// `dflash_host_load` has run; the flag-off path never allocates any of this.
+/// The dflash host weights: BF16 tensors as f32, norm weights plain (as stored: the pack's
+/// `dflash.*` RMS norm weights are plain, not centred -- the converter writes them BF16 as stored
+/// and basalt loads them plain, `f32_of_bf16` in its drafter_load.cpp, with no `1 + w`), and every
+/// NVFP4 group's `weight_scale_2` beside the group table for the on-card products. `live` is false
+/// until `dflash_host_load` has run; the flag-off path never allocates any of this.
 pub struct DflashW {
     pub live: bool,
     /// One entry per group: the NVFP4 `weight_scale_2`, 0 for the others.
     pub scale: Vec<f32>,
     /// Per block: `attn_norm`, `post_attention_norm` (`EMBED` each), `q_norm`, `k_norm`
-    /// (`HEAD_DIM` each) — centred.
+    /// (`HEAD_DIM` each) — plain weights as stored.
     pub attn_norm: Vec<f32>,
     pub post_norm: Vec<f32>,
     pub q_norm: Vec<f32>,
@@ -610,15 +612,6 @@ priv fn load_bf16(p: pack.Pack, g: pack.Section, offset: u64, n: u64) -> Vec<f32
     out
 }
 
-/// `1 + w` over a norm weight (the pack's norms are centred).
-priv fn centre(w: [f32]) -> Vec<f32> {
-    let out: Vec<f32> = Vec.with_capacity(w.len())
-    for i in 0..w.len() {
-        out.push(1.0f32 + w[i])
-    }
-    out
-}
-
 /// Reads every BF16/F32 `dflash.*` group once, into `DflashW`. Only called under BLOOD_SPEC_DRAFT.
 pub fn dflash_host_load(p: pack.Pack, g: pack.Section) -> DflashW
     needs { std.sys.Fs } fails { std.sys.IoError, pack.Status } {
@@ -650,19 +643,15 @@ pub fn dflash_host_load(p: pack.Pack, g: pack.Section) -> DflashW
     for b in 0..DFLASH_BLOCKS {
         let g0 = dflash_group(df_blk(b, DF_ATTN_NORM))
         let an = load_bf16(p, g, g0.offset, EMBED)?
-        let an = centre(an.view_of())
         for i in 0..EMBED { w.attn_norm.push(an[i]) }
         let g0 = dflash_group(df_blk(b, DF_POST_NORM))
         let pn = load_bf16(p, g, g0.offset, EMBED)?
-        let pn = centre(pn.view_of())
         for i in 0..EMBED { w.post_norm.push(pn[i]) }
         let g0 = dflash_group(df_blk(b, DF_ATTN_Q_NORM))
         let qn = load_bf16(p, g, g0.offset, HEAD_DIM)?
-        let qn = centre(qn.view_of())
         for i in 0..HEAD_DIM { w.q_norm.push(qn[i]) }
         let g0 = dflash_group(df_blk(b, DF_ATTN_K_NORM))
         let kn = load_bf16(p, g, g0.offset, HEAD_DIM)?
-        let kn = centre(kn.view_of())
         for i in 0..HEAD_DIM { w.k_norm.push(kn[i]) }
         // the two convs of this block: which 0 = attn, 1 = ffn
         for which in 0..2u64 {
@@ -686,10 +675,10 @@ pub fn dflash_host_load(p: pack.Pack, g: pack.Section) -> DflashW
         }
     }
     let g0 = dflash_group(DF_HIDDEN_NORM)
-    let hn = centre(load_bf16(p, g, g0.offset, EMBED)?.view_of())
+    let hn = load_bf16(p, g, g0.offset, EMBED)?
     for i in 0..EMBED { w.hidden_norm.push(hn[i]) }
     let g0 = dflash_group(DF_FINAL_NORM)
-    let fn_ = centre(load_bf16(p, g, g0.offset, EMBED)?.view_of())
+    let fn_ = load_bf16(p, g, g0.offset, EMBED)?
     for i in 0..EMBED { w.final_norm.push(fn_[i]) }
     let g0 = dflash_group(DF_SEL_HIDDEN)
     let sh = load_bf16(p, g, g0.offset, DFLASH_SEL_RANK * EMBED)?
@@ -721,7 +710,7 @@ pub fn card_knorm_off(l: u64) -> u64 {
 /// Upload the plain norm weights the commit path needs into one card buffer (lazily, once):
 /// `[hidden_norm (EMBED) | k_norm 0..4 (DFLASH_BLOCKS * HEAD_DIM)]` f32. `res_norm64` and
 /// `dflash_ring_put` multiply by these values directly (no `+1` in the kernels), matching the
-/// host `rms` oracle, which is why they are the already-centred `1 + w` host vectors.
+/// host `rms` oracle -- the pack's norm weights are plain and loaded plain (D2 doc section 2).
 pub fn dflash_norms_card(mut w: DflashW) -> () needs { cuda.Gpu } fails { cuda.Error } {
     if w.norms_card {
         return
@@ -1439,9 +1428,13 @@ pub fn dflash_commit_lane(
 ///
 /// `dev` carries the main group AND the dflash NVFP4 groups (dev_load_dflash under the flag); the
 /// BF16 weights come from `w`; the drafter ring is `ring`, mutated in place (window + block cells).
-/// `r` is the loop's 64-row activation set, used here at 16 rows. `anchor` is the last committed
-/// token and `pos0` its position: the block rows sit at pos0..pos0+15 (row 0 the anchor, rows 1..15
-/// the mask token), so row `j`'s head logits predict position pos0+j+1, i.e. draft token j+1.
+/// `r` is the loop's 64-row activation set, used here at 16 rows. `anchor` is the block's row-0
+/// token and `pos0` its position: the block rows sit at pos0..pos0+15 (row 0 the anchor, rows
+/// 1..15 the mask token). This is basalt's DFlash block convention, mask/same-position: the head
+/// logits of block row `t` (t >= 1) predict the token AT position pos0+t (basalt reads its head
+/// rows as `d.x + E`, the block rows 1..B-1, and its verify window puts `anchor` at pos and
+/// draft[0] at pos+1). The lane calls this with `anchor = first` (its own stored-logits token)
+/// and `pos0 = slots.pos`: draft[0] = first, and head row t gives draft[t], t = 1..15.
 pub fn dflash_propose(
     dev: Dev,
     p: pack.Pack,
@@ -1699,16 +1692,20 @@ pub fn dflash_propose(
     draft.push(first)
     let pred_tok = anchor.to_u64()
     let walk_rows = if max_k > 1u64 { max_k - 1u64 } else { 0u64 }
-    let walk_rows = if walk_rows > rows { rows } else { walk_rows }
+    let walk_rows = if walk_rows > rows - 1u64 { rows - 1u64 } else { walk_rows }
     assert logits.len() == rows * VOCAB_ROWS
     assert s.len() == rows * DFLASH_SEL_RANK
-    assert walk_rows <= rows
+    assert walk_rows <= rows - 1u64
+    // Head rows 1..15 = block rows 1..15 = the masks at pos0+1..pos0+15; row t's logits predict
+    // the token at pos0+t = draft[t]. Row 0 is the anchor itself (predicts the anchor token) and
+    // is skipped, as basalt's `d.x + E` does.
     for rr in 0..walk_rows {
-        let row = logits[rr * VOCAB_ROWS..(rr + 1u64) * VOCAB_ROWS]
+        let rrow = rr + 1u64
+        let row = logits[rrow * VOCAB_ROWS..(rrow + 1u64) * VOCAB_ROWS]
         let (ids, vals) = topk(row, DFLASH_SEL_TOPK)
         assert ids.len() <= DFLASH_SEL_TOPK
         assert vals.len() == ids.len()
-        let srow = s[rr * DFLASH_SEL_RANK..(rr + 1u64) * DFLASH_SEL_RANK]
+        let srow = s[rrow * DFLASH_SEL_RANK..(rrow + 1u64) * DFLASH_SEL_RANK]
         let score = sel_edge(pred_tok, srow, w.sel_pred.view_of(), w.sel_succ.view_of())
         assert score.len() >= VOCAB
         let best = 0u64

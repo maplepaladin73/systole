@@ -909,7 +909,7 @@ pub fn batch_step_duty(
                 }
                 let r64 = lctx.r64.clone()
                 let d = dflash_propose(dev, p, g, pace.dflash_w, mut slots[chunk_at].dflash_ref, r64,
-                    slots[chunk_at].park_tok, slots[chunk_at].park_pos, first, k)?
+                    first, slots[chunk_at].pos, first, k)?
                 // s64 fix: never feed a zero-length draft to the verify -- a drafter that
                 // produced no proposal falls back to the n-gram/stored-logits draft path
                 // (draft[0] is the lane's own stored-logits token either way), so spec_tokens,
@@ -1575,7 +1575,7 @@ pub fn batch_step_duty8(
                 }
                 let r64 = lctx.r64.clone()
                 let d = dflash_propose(dev, p, g, pace.dflash_w, mut slots[chunk_at].dflash_ref, r64,
-                    slots[chunk_at].park_tok, slots[chunk_at].park_pos, first, k)?
+                    first, slots[chunk_at].pos, first, k)?
                 // s64 fix: never feed a zero-length draft to the verify -- a drafter that
                 // produced no proposal falls back to the n-gram/stored-logits draft path
                 // (draft[0] is the lane's own stored-logits token either way), so spec_tokens,
@@ -2108,7 +2108,7 @@ pub fn batch_step_duty16(
                 }
                 let r64 = lctx.r64.clone()
                 let d = dflash_propose(dev, p, g, pace.dflash_w, mut slots[chunk_at].dflash_ref, r64,
-                    slots[chunk_at].park_tok, slots[chunk_at].park_pos, first, k)?
+                    first, slots[chunk_at].pos, first, k)?
                 // s64 fix: never feed a zero-length draft to the verify -- a drafter that
                 // produced no proposal falls back to the n-gram/stored-logits draft path
                 // (draft[0] is the lane's own stored-logits token either way), so spec_tokens,
