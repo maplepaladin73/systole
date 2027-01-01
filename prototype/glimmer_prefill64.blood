@@ -649,14 +649,47 @@ pub fn embd_gpu_rows(mut r: Res64, p: pack.Pack, g: pack.Section, tokens: [u32])
     let codes_bytes = VOCAB_ROWS * codes_row
     let g_blocks = groups / pack.TILE_GROUPS
     let tile_bytes = g_blocks * pack.TILE_BYTES
-    let blob: Vec<u8> = Vec.with_capacity(lay.total)
-    for j in 0..n {
-        let row = tokens[j].to_u64()
-        let codes = p.read_part(g, offset + row * codes_row, codes_row)?
-        for i in 0..codes_row {
-            blob.push(codes[i])
+    let blob = std.bytes.Bytes.with_capacity(lay.total)
+    // D2-1 (embd read): the old per-row `read_part` loop did one pread + one allocation copy per
+    // token row, then a byte-at-a-time push (~30 ms of host time per 2048-row chunk). The code
+    // plane is contiguous row-major, so a run of consecutive tokens is ONE `read_at` straight
+    // into the blob; only non-consecutive runs fall back to a per-row read. Same bytes, same
+    // order, bit-identical to the loop it replaces.
+    {
+        let run_start = 0u64
+        let run_n = 0u64
+        let last_row = 0u64
+        let have_run = false
+        let j = 0u64
+        while j < n {
+            let row = tokens[j].to_u64()
+            if have_run && row == last_row + 1u64 {
+                run_n = run_n + 1u64
+            } else {
+                if have_run {
+                    let got: u64 = std.sys.Fs.read_at(p.fd,
+                        g.offset + offset + run_start * codes_row, run_n * codes_row, mut blob)?
+                    if got != run_n * codes_row {
+                        fail pack.Status.Truncated { have: got, need: run_n * codes_row }
+                    }
+                }
+                run_start = row
+                run_n = 1u64
+                have_run = true
+            }
+            last_row = row
+            j = j + 1u64
+        }
+        if have_run {
+            let got: u64 = std.sys.Fs.read_at(p.fd,
+                g.offset + offset + run_start * codes_row, run_n * codes_row, mut blob)?
+            if got != run_n * codes_row {
+                fail pack.Status.Truncated { have: got, need: run_n * codes_row }
+            }
         }
     }
+    // Scales: the row's slice arithmetic stays in `embd_row_scales` (single source); the tile is
+    // read once per distinct 128-row block (`rbuf`), and the row's `groups` bytes are appended.
     let held_block: u64 = 0u64
     let held_any = false
     let tile_h: Vec<u8> = Vec.with_capacity(0u64)
@@ -669,9 +702,7 @@ pub fn embd_gpu_rows(mut r: Res64, p: pack.Pack, g: pack.Section, tokens: [u32])
             held_any = true
         }
         let scales = embd_row_scales(tile_h.view_of(), row, groups)
-        for i in 0..groups {
-            blob.push(scales[i])
-        }
+        blob.push_bytes(scales.view_of()[0..groups])
     }
     // One async byte upload (no stream drain), then the dequant kernel straight into `resid`.
     // The blob lives until this function returns; the copy is ordered against the chunk's head
