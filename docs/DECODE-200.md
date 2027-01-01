@@ -92,9 +92,15 @@ Secondary targets (same program):
 | n-gram, periodic 458 prompt | 6.76 | 47.6 ms | 141-142 |
 | n-gram, general prose | 1.1-2.4 | 47.6 ms | 44-64 |
 | basalt + DFlash, same pack | 5.75 (75% node acceptance) | **~15.4 ms** | 373 @2158; 299.6/392.2 @1k/4k |
-| systole + DFlash-2 (K=W=16, full-window ring), served A/B 2027-01-01 | **12.6 / 10.5 / 10.5** @~1k/4k/16k | ~48 ms cycle (verify + propose + host) | **242.7 / 208.9 / 210.2** @~1k/4k/16k |
-| systole + DFlash-2, final (attn rewrite + wide commit), 2027-01-01 | **12.6 / 10.5 / 12.6** @~1k/4k/16k | ~42 ms cycle (verify + propose + host) | **275.4 / 261.2 / 310.5** @~1k/4k/16k |
+| systole + DFlash-2 (K=W=16, full-window ring), served A/B 2027-01-01, `reasoning strength: xhigh` prompt | **12.6 / 10.5 / 10.5** @~1k/4k/16k | ~48 ms cycle (verify + propose + host) | **242.7 / 208.9 / 210.2** @~1k/4k/16k |
+| systole + DFlash-2, final (attn rewrite + wide commit), 2027-01-01, `reasoning strength: xhigh` prompt | **12.6 / 10.5 / 12.6** @~1k/4k/16k | ~42 ms cycle (verify + propose + host) | **275.4 / 261.2 / 310.5** @~1k/4k/16k |
+| systole + DFlash-2, K=W=8, current template default (`reasoning strength: medium`), live seat 2027-01-01 | **4.85-5.73** natural; 3.9-5.25 filler bench | ~29-30 ms cycle | **175.4** natural 1k in-lane; **141.1 / 171.1 / 169.8** filler bench (`tok_per_s`) |
 
+- The DFlash rows in the `xhigh` prompt class are not the shipped default: #120 set the
+  template default to `reasoning strength: medium` and the same request then accepts 5.7 (12.6
+  at `xhigh`, 3.7 at `low`) and serves 154-175 tok/s in-lane at K=W=16/K=W=8; the drafter's
+  win over the n-gram seat under the current default is 103.6/54.4/73.5 -> 165.8/122.0/130.8
+  in-lane (`docs/D2-GPU-DRAFT.md` section 8.2). Acceptance is a property of the text continued.
 - The budget for 200 tok/s is **5.0 ms per output token**: tokens-per-verify 4 → verify ≤ 20 ms;
   5 → ≤ 25 ms; 6 → ≤ 30 ms. Today the verify step is 47.6 ms — 2.4x an eager step, +28 ms
   overhead for the extra rows. The DFlash chain alone, at today's verify cost, projects to
@@ -199,19 +205,23 @@ construction); basalt serves it as `--spec 16`.
 Milestones: M2a DFlash chain at today's verify cost → 85-125 tok/s @1-4k; M2b tree + p-min +
 batched propose; M3 D1 + D2 → **≥ 200 tok/s @1-4k**.
 
-Status (2027-01-01, draft PR #111): the GPU drafter is wired end to end and beats the prod
-n-gram seat on the served A/B: with the full-window ring (cap-2048 taps), split-K bf16
-conv/selector GEMMs, the `dflash_attn` rewrite (4 dims a lane, 4 positions an iteration) and
-the wide prompt commit (a4 GEMMs over the 2048-row window, older prompt rows skipped), DFlash
-K=W=16 accepts **10.5-12.6 tokens a verify** and serves **275.4 / 261.2 / 310.5 tok/s** at
-~1k / 4k / 12k-16k prompt tokens single stream (`docs/D2-GPU-DRAFT.md` section 8; natural
-prose, gen 64 greedy, prod env, 4-lane server, in-lane decode rate). The same prompt class at
-n-gram prod settings: 193.0 / 176.6 / 178.3. Prefill is back to base parity (clean:
-3390 / 4289 / 5269 vs 3340 / 4277 / 5178 tok/s at ~1k / ~3k / ~12k tokens) after the
+Status (2027-01-01, merged #111, seat deployed #123/#124): the GPU drafter is wired end to
+end and beats the prod n-gram seat on the served A/B: with the full-window ring (cap-2048
+taps), split-K bf16 conv/selector GEMMs, the `dflash_attn` rewrite (4 dims a lane, 4 positions
+an iteration) and the wide prompt commit (a4 GEMMs over the 2048-row window, older prompt rows
+skipped), DFlash accepts **10.5-12.6 tokens a verify** and serves **275.4 / 261.2 / 310.5
+tok/s** at ~1k / 4k / 12k-16k prompt tokens single stream on the *pre-#120* prompt
+(`reasoning strength: xhigh`; natural prose, gen 64 greedy, prod env, 4-lane server, in-lane
+decode rate; same prompt class base n-gram 193.0 / 176.6 / 178.3; section 8 of
+`docs/D2-GPU-DRAFT.md`). At the current template default (`medium`) the same natural probe
+accepts 5.7 and the seat measures **175.4 in-lane at 1k** (K=W=8), filler-bench `tok_per_s`
+**141.1 / 171.1 / 169.8** against the eager baseline 50.5 / 48.6 / 48.5, and 338.7 in-lane when
+the request asks `reasoning_effort: xhigh` (section 8.2). Prefill is back to base parity
+(clean: 3390 / 4289 / 5269 vs 3340 / 4277 / 5178 tok/s at ~1k / ~3k / ~12k tokens) after the
 prompt-commit launch cost was found (section 8.1) and removed. Gates: g2 token-identical at
-K=W=16 (plen 2100/4200), block gates passed, `quick_eval` 23/24 (logic/zebra at the 3072 cap,
-as before). Remaining: merge to main, seat env flip (`BLOOD_SPEC_DRAFT=1 BLOOD_SPEC_K=16
-BLOOD_SPEC_W=16`), seat A/B + `quick_eval` on the seat, then tree / p-min (D2-5).
+K=W=16 (plen 2100/4200), block gates passed, `quick_eval` 23/24 on the seat @conc 4 (only
+logic/zebra at the 3072 cap). Open: 200 tok/s at the current default prompt class -- next
+levers acceptance (tree / p-min, D2-5) and the verify + propose cycle cost.
 Multi-lane: per-lane draft state; spec on all 4 lanes concurrently; gate aggregate ≥ 2x 169.2;
 8/16-lane opt-in unchanged; `BLOOD_PREFIX_POOL` unaffected (D4a covers the interaction).
 
