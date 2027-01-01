@@ -149,6 +149,13 @@ pub struct Slot {
     /// WORKPLAN 4.3 (BLOOD_FSMM_JSON, glimmer_fsm.blood): the per-lane structured-output FSM state.
     /// Mode NONE (the default, and the only mode with the flag off) never constrains the draw.
     pub fsm: LaneFsm
+    /// D2 stage 2 (BLOOD_SPEC_DRAFT): this lane's card-resident drafter KV ring (fp16, window +
+    /// 64 cells a layer). Empty until the first tap commit under the flag; never touched with the
+    /// flag unset. `dflash_commit_lane` allocates it lazily on the lane's first commit.
+    pub dflash: DflashRing
+    /// Stage 1's f32 host reference ring. The `dflash_propose` host oracle still owns it (the
+    /// flag-on n-gram swap under test); empty until the first verify under the flag.
+    pub dflash_ref: DflashHostRing
 }
 
 /// The (token, position) one lane writes in a step.
@@ -186,6 +193,20 @@ pub struct Pace {
     /// (LANES16); the four- and eight-lane loops index 0..4 / 0..8 of the same array, so their
     /// paths are unchanged.
     pub timing: [PhaseTime; 16],
+    /// vibe/r2-draft (BLOOD_SPEC_DRAFT): the dflash host weights, loaded lazily on the first
+    /// verify under the flag and shared by every lane. `live` false until then (and always, with
+    /// the flag unset), so the default path allocates nothing.
+    pub dflash_w: DflashW,
+    /// vibe/r2-draft (D2 stage 1): the five-tap residual scratch, allocated lazily on the first
+    /// iteration under BLOOD_SPEC_DRAFT and reused by every chunk, verify and step in this
+    /// schedule (DraftTaps, glimmer_dflash.blood). `live` false with the flag unset, so the
+    /// stock path allocates nothing.
+    pub dflash_taps: DraftTaps,
+    /// D2 stage 5: the card-resident DFlash drafter (bf16 conv/selector tensors + the 16-row block
+    /// scratch, glimmer_dflash.blood `DflashCard`), built lazily on the first propose under the
+    /// flag and shared by every lane (proposals run one at a time in the schedule). Empty with
+    /// the flag unset.
+    pub dflash_card: DflashCard,
 }
 
 /// A fresh schedule: step 0, no chunk yet, every lane due at once.
@@ -204,6 +225,9 @@ pub fn pace_new() -> Pace {
             phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off(),
             phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off(),
             phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off()],
+        dflash_w: dflash_w_empty(),
+        dflash_taps: draft_taps_empty(),
+        dflash_card: dflash_card_empty(),
     }
 }
 
@@ -293,6 +317,8 @@ pub fn slot_empty() -> Slot {
         spec_k: 0u64,
         logits: Vec.with_capacity(0u64),
         fsm: fsm_lane_new(FSM_MODE_NONE),
+        dflash: dflash_ring_empty(),
+        dflash_ref: dflash_host_ring_empty(),
     }
 }
 
@@ -322,6 +348,8 @@ pub fn slot_open(prompt: [u32], want: u64, temperature: f32, seed: u64) -> Slot 
         spec_k: 0u64,
         logits: Vec.with_capacity(0u64),
         fsm: fsm_lane_new(FSM_MODE_NONE),
+        dflash: dflash_ring_empty(),
+        dflash_ref: dflash_host_ring_empty(),
     }
 }
 
@@ -448,6 +476,86 @@ priv fn lane_apply(mut slots: Vec<Slot>, i: u64, a: LaneAction, move logits: Vec
     }
     slots[i].logits = move logits
     slots[i].fsm = a.fsm
+}
+
+// ------------------------------------------------------------------------------------------------
+// D2 stage 2: commit the taps into each lane's card ring at the chunk, verify and step points.
+// Everything is behind `dflash_on`/`taps.live`, so the flag-off path allocates and launches
+// nothing new. `dflash_commit_lane` allocates the ring lazily on the lane's first commit.
+// ------------------------------------------------------------------------------------------------
+
+/// Commit a prompt or verify chunk's rows into `slots[lane]`'s card ring. The taps kept the last
+/// `take = min(rows, cap)` rows at tap rows 0..take-1 (suffix capture), so the commit is at
+/// `pos0 + rows - take`; `r` is any Res64 with at least `take` rows of scratch. `take` can be a
+/// whole prefill chunk (the cap is the drafter's window), so the commit walks it in
+/// `DFLASH_TAP_COMMIT_ROWS`-row pieces -- one `dflash_commit` call's p64 width.
+priv fn dflash_chunk_commit(
+    dev: Dev,
+    mut pace: Pace,
+    mut slots: Vec<Slot>,
+    lane: u64,
+    r: Res64,
+    taps: DraftTaps,
+    pos0: u64,
+    rows: u64,
+    keep_from: u64,
+    wide_ok: bool,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    if taps.live && rows > 0u64 {
+        let take = draft_taps_take(taps, rows)
+        let base = pos0 + rows - take
+        // skip tap rows whose absolute position is below `keep_from` (0 commits everything): a
+        // prompt chunk older than the window still captured its taps, but the ring rows would be
+        // overwritten by the newest chunk before any decode reads them.
+        let off = if keep_from > base {
+            let d = keep_from - base
+            if d < take { d } else { take }
+        } else {
+            0u64
+        }
+        let rem = take - off
+        // a wide (prompt) chunk commits its window through the a4 GEMMs: one pass of ~30 launches
+        // for up to 2048 rows instead of a piece of 30 launches per 64 rows (the launch-rate cost
+        // that made a prompt commit ~0.15 s). The verify/tail sets keep the 64-row piecewise path
+        // (their scratch is a 64-row set, and `n <= 64` there anyway).
+        if wide_ok && rem > DFLASH_TAP_COMMIT_ROWS {
+            dflash_commit_lane_wide(dev, mut pace.dflash_w, mut slots[lane].dflash, r, taps,
+                off, base + off, rem)?
+        } else {
+            let o = off
+            while o < take {
+                let n = if take - o < DFLASH_TAP_COMMIT_ROWS { take - o } else { DFLASH_TAP_COMMIT_ROWS }
+                dflash_commit_lane(dev, mut pace.dflash_w, mut slots[lane].dflash, r, taps,
+                    o, base + o, n)?
+                o = o + n
+            }
+        }
+    }
+}
+
+/// Commit the step's per-lane rows: lane `lane0 + i` reads tap row `tap_row0 + i` and commits it
+/// at its own `pos` (1 row). Only lanes that are actively prefilling/decoding (the ones whose
+/// action position is their `pos`) and have a ring are committed; parked or empty lanes are
+/// skipped. The ring always exists after a lane's first prompt chunk.
+priv fn dflash_step_commit(
+    dev: Dev,
+    mut pace: Pace,
+    mut slots: Vec<Slot>,
+    r: Res64,
+    taps: DraftTaps,
+    lane0: u64,
+    nl: u64,
+    tap_row0: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    if taps.live {
+        for i in 0..nl {
+            let li = lane0 + i
+            if slots[li].dflash.live && (slots[li].state is .Prefill || (slots[li].state is .Decode && slots[li].out.len() < slots[li].want)) {
+                dflash_commit_lane(dev, mut pace.dflash_w, mut slots[li].dflash, r, taps,
+                    tap_row0 + i, slots[li].pos, 1u64)?
+            }
+        }
+    }
 }
 
 /// One iteration of the schedule as it was, at duty 1: a chunk every step that can carry one, given to the
@@ -584,6 +692,22 @@ pub fn batch_step_duty(
     // R2-A3: the runtime prefill chunk width (BLOOD_PREFILL_CHUNK, default CHUNK_WIDE), read once
     // an iteration like the others; the chunk branch below sizes its chunk with `chunk_w`.
     let chunk_w = prefill_chunk_wide()
+    // vibe/r2-draft: BLOOD_SPEC_DRAFT reads once an iteration like the other spec knobs.
+    let dflash_on = spec_draft_on()
+    // D2 stage 1: one tap scratch per schedule, allocated on the first iteration under the flag
+    // and reused by every forward below (cap 64 rows a tap: the 8-position chunk, the 4-lane
+    // step, the 8-lane step and a chunk-64 verify all fit). Flag off: empty, no allocation.
+    if dflash_on && !pace.dflash_taps.live {
+        pace.dflash_taps = draft_taps_new(DFLASH_TAPS_CAP)?
+    }
+    // stage 5 fix: the tap commit path (`dflash_commit`) needs the host BF16 drafter weights too, and the
+    // first commit is the first prompt chunk -- before any propose. Load them with the taps here;
+    // the propose branch's own lazy load below stays as the fallback for a schedule that admits a
+    // verify without a chunk.
+    if dflash_on && !pace.dflash_w.live {
+        pace.dflash_w = dflash_host_load(p, g)?
+    }
+    let taps = pace.dflash_taps
     for i in 0..4u64 {
         pace.timing[i].on = timing_on
         pace.timing[i].ht_on = ht_on
@@ -684,6 +808,10 @@ pub fn batch_step_duty(
             let start = slots[chunk_at].taken
             let pos = slots[chunk_at].pos
             let plen = slots[chunk_at].prompt.len()
+            // D2 stage 1: only the newest DFLASH_WINDOW_KEEP prompt positions are ever read by a
+            // propose after the prompt (the attention window starts at pos0 - 2047), so the older
+            // prompt chunks skip the tap commit: their rows would be overwritten before a decode.
+            let keep_from = if plen > DFLASH_WINDOW_KEEP { plen - DFLASH_WINDOW_KEEP } else { 0u64 }
             let left = plen - start
             let phases: Vec<f32> = Vec.with_capacity(0u64)
             // P1/P3: a full 64-position chunk when 64 prompt positions remain; more than 64 take a
@@ -722,7 +850,11 @@ pub fn batch_step_duty(
                 phase_end(mut tc, .Alloc, mark)?
                 let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
-                    chunk_at, true, run_head, fuse_on, embd_batch, embd_gpu, rope_async, chunk_w)?
+                    chunk_at, true, run_head, fuse_on, embd_batch, embd_gpu, rope_async, chunk_w, taps)?
+                if dflash_on {
+                    dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, rw, taps, pos, width, keep_from,
+                        true)?
+                }
                 let mark = phase_begin(mut tc)?
                 res64_free(rw)
                 phase_end(mut tc, .Alloc, mark)?
@@ -731,7 +863,7 @@ pub fn batch_step_duty(
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
                     lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at,
-                    true, run_head, fuse_on, embd_batch, embd_gpu, rope_async, chunk_w)?
+                    true, run_head, fuse_on, embd_batch, embd_gpu, rope_async, chunk_w, taps)?
             } else {
                 // The eight-position tail chunk: timed whole on a scratch (its internals are the
                 // 8-position path's, not the chunk-64 twins'), folded into the lane's `other` bucket.
@@ -739,11 +871,15 @@ pub fn batch_step_duty(
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                     mut r7, dev, p, g, tokens.view_of(), pos, mut kv0, mut kv1, w, lctx, false, false,
-                    mut phases, chunk_at, run_head)?
+                    mut phases, chunk_at, run_head, taps)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
                 tc.other_n = tc.other_n + ts.other_n
                 got8
+            }
+            if dflash_on && width <= CHUNK64 {
+                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
+                    pos, width, keep_from, false)?
             }
             if lcount {
                 // Per-chunk launches: lc1 is this chunk's, lc0 the stragglers since the last read.
@@ -802,7 +938,40 @@ pub fn batch_step_duty(
             let k = spec_k_eff(k_base, vw)
             let m = slots[chunk_at].out.len()
             let smp = slots[chunk_at].temperature > 0.0f32
-            let draft = if smp {
+            // vibe/r2-draft (PR #94): BLOOD_SPEC_DRAFT on swaps the n-gram drafter for the pack's
+            // DFlash-2 propose (glimmer_dflash.blood). Everything downstream -- spec_tokens, the
+            // batched verify, spec_accept[_s], spec_take, the snap-restore -- is unchanged, and
+            // draft[0] is still the lane's own stored-logits token (argmax, or the seeded draw for
+            // a sampling lane), so acceptance stays lossless whatever the block proposes. Flag
+            // unset: the n-gram drafter, byte-identical to main.
+            let draft = if dflash_on {
+                if !pace.dflash_w.live {
+                    pace.dflash_w = dflash_host_load(p, g)?
+                }
+                let first = if smp {
+                    spec_draw(slots[chunk_at].logits.view_of(), slots[chunk_at].temperature,
+                        slots[chunk_at].top_k, slots[chunk_at].top_p, slots[chunk_at].seed, m).to_u32()
+                } else {
+                    argmax(slots[chunk_at].logits.view_of()).to_u32()
+                }
+                let r64 = lctx.r64.clone()
+                let d = dflash_propose_card(dev, p, g, pace.dflash_w, mut pace.dflash_card,
+                    mut slots[chunk_at].dflash, mut r64, first, slots[chunk_at].pos, first, k)?
+                // s64 fix: never feed a zero-length draft to the verify -- a drafter that
+                // produced no proposal falls back to the n-gram/stored-logits draft path
+                // (draft[0] is the lane's own stored-logits token either way), so spec_tokens,
+                // the batched forward, spec_accept and spec_take always see at least one row.
+                if d.len() < 1u64 {
+                    if smp {
+                        d = spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
+                            slots[chunk_at].temperature, slots[chunk_at].top_k,
+                            slots[chunk_at].top_p, slots[chunk_at].seed, m)
+                    } else {
+                        d = spec_draft(ctx.view_of(), slots[chunk_at].logits.view_of(), k)
+                    }
+                }
+                d
+            } else if smp {
                 spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
                     slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
                     slots[chunk_at].seed, m)
@@ -838,7 +1007,7 @@ pub fn batch_step_duty(
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                     mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, mut kv0, mut kv1, w, lctx,
-                    false, true, mut phases, chunk_at, true)?
+                    false, true, mut phases, chunk_at, true, taps)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
                 tc.other_n = tc.other_n + ts.other_n
@@ -859,7 +1028,11 @@ pub fn batch_step_duty(
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     slots[chunk_at].pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, true,
                     mut phases, mut tc, chunk_at, vw > CHUNK64, true, fuse_on, embd_batch,
-                    embd_gpu, rope_async)?
+                    embd_gpu, rope_async, CHUNK_WIDE, taps)?
+            }
+            if dflash_on {
+                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
+                    slots[chunk_at].pos, vw, 0u64, false)?
             }
             pace.timing[chunk_at] = tc
             let acc = if smp {
@@ -1001,8 +1174,11 @@ pub fn batch_step_duty(
         kv_page_step_lanes4(mut kv1, 0u64, slots[0u64].pos + CHUNK64, slots[1u64].pos + CHUNK64, slots[2u64].pos + CHUNK64, slots[3u64].pos + CHUNK64)?
         let out = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0.view_of(),
             t1.view_of(), t2.view_of(), t3.view_of(), a0.at, a1.at, a2.at, a3.at, mut kv0, mut kv1, w, lctx,
-            false, step_eager(), mut core, mut phases)?
+            false, step_eager(), mut core, mut phases, taps)?
         phase_end(mut ts, .Step, mark)?
+        if dflash_on {
+            dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 0u64, 4u64, 0u64)?
+        }
         for i in 0..4u64 {
             if slots[i].state is .Prefill || slots[i].state is .Decode {
                 pace.timing[i].step_ns = pace.timing[i].step_ns + ts.step_ns
@@ -1251,6 +1427,21 @@ pub fn batch_step_duty8(
     let spec_gate = spec_gate_env()
     // R2-A3: the runtime prefill chunk width, read once an iteration like the others.
     let chunk_w = prefill_chunk_wide()
+    // vibe/r2-draft: BLOOD_SPEC_DRAFT reads once an iteration like the other spec knobs.
+    let dflash_on = spec_draft_on()
+    // D2 stage 1: one tap scratch per schedule, allocated on the first iteration under the flag
+    // (see batch_step_duty); empty and allocation-free with the flag off.
+    if dflash_on && !pace.dflash_taps.live {
+        pace.dflash_taps = draft_taps_new(DFLASH_TAPS_CAP)?
+    }
+    // stage 5 fix: the tap commit path (`dflash_commit`) needs the host BF16 drafter weights too, and the
+    // first commit is the first prompt chunk -- before any propose. Load them with the taps here;
+    // the propose branch's own lazy load below stays as the fallback for a schedule that admits a
+    // verify without a chunk.
+    if dflash_on && !pace.dflash_w.live {
+        pace.dflash_w = dflash_host_load(p, g)?
+    }
+    let taps = pace.dflash_taps
     for i in 0..LANES8 {
         pace.timing[i].on = timing_on
     }
@@ -1331,6 +1522,10 @@ pub fn batch_step_duty8(
             let start = slots[chunk_at].taken
             let pos = slots[chunk_at].pos
             let plen = slots[chunk_at].prompt.len()
+            // D2 stage 1: only the newest DFLASH_WINDOW_KEEP prompt positions are ever read by a
+            // propose after the prompt (the attention window starts at pos0 - 2047), so the older
+            // prompt chunks skip the tap commit: their rows would be overwritten before a decode.
+            let keep_from = if plen > DFLASH_WINDOW_KEEP { plen - DFLASH_WINDOW_KEEP } else { 0u64 }
             let left = plen - start
             let phases: Vec<f32> = Vec.with_capacity(0u64)
             let width = chunk_width(left, chunk_w)
@@ -1352,7 +1547,11 @@ pub fn batch_step_duty8(
                 phase_end(mut tc, .Alloc, mark)?
                 let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
-                    chunk_at, true, run_head, false, false, false, false, chunk_w)?
+                    chunk_at, true, run_head, false, false, false, false, chunk_w, taps)?
+                if dflash_on {
+                    dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, rw, taps, pos, width, keep_from,
+                        true)?
+                }
                 let mark = phase_begin(mut tc)?
                 res64_free(rw)
                 phase_end(mut tc, .Alloc, mark)?
@@ -1361,17 +1560,21 @@ pub fn batch_step_duty8(
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
                     lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at,
-                    true, run_head, false, false, false, false, chunk_w)?
+                    true, run_head, false, false, false, false, chunk_w, taps)?
             } else {
                 let ts = phase_time_scratch(timing_on)
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                     mut r7, dev, p, g, tokens.view_of(), pos, mut kv0, mut kv1, w, lctx, false, false,
-                    mut phases, chunk_at, run_head)?
+                    mut phases, chunk_at, run_head, taps)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
                 tc.other_n = tc.other_n + ts.other_n
                 got8
+            }
+            if dflash_on && width <= CHUNK64 {
+                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
+                    pos, width, keep_from, false)?
             }
             pace.timing[chunk_at] = tc
             let last = tokens[width - 1u64]
@@ -1413,7 +1616,40 @@ pub fn batch_step_duty8(
             let k = spec_k_eff(k_base, vw)
             let m = slots[chunk_at].out.len()
             let smp = slots[chunk_at].temperature > 0.0f32
-            let draft = if smp {
+            // vibe/r2-draft (PR #94): BLOOD_SPEC_DRAFT on swaps the n-gram drafter for the pack's
+            // DFlash-2 propose (glimmer_dflash.blood). Everything downstream -- spec_tokens, the
+            // batched verify, spec_accept[_s], spec_take, the snap-restore -- is unchanged, and
+            // draft[0] is still the lane's own stored-logits token (argmax, or the seeded draw for
+            // a sampling lane), so acceptance stays lossless whatever the block proposes. Flag
+            // unset: the n-gram drafter, byte-identical to main.
+            let draft = if dflash_on {
+                if !pace.dflash_w.live {
+                    pace.dflash_w = dflash_host_load(p, g)?
+                }
+                let first = if smp {
+                    spec_draw(slots[chunk_at].logits.view_of(), slots[chunk_at].temperature,
+                        slots[chunk_at].top_k, slots[chunk_at].top_p, slots[chunk_at].seed, m).to_u32()
+                } else {
+                    argmax(slots[chunk_at].logits.view_of()).to_u32()
+                }
+                let r64 = lctx.r64.clone()
+                let d = dflash_propose_card(dev, p, g, pace.dflash_w, mut pace.dflash_card,
+                    mut slots[chunk_at].dflash, mut r64, first, slots[chunk_at].pos, first, k)?
+                // s64 fix: never feed a zero-length draft to the verify -- a drafter that
+                // produced no proposal falls back to the n-gram/stored-logits draft path
+                // (draft[0] is the lane's own stored-logits token either way), so spec_tokens,
+                // the batched forward, spec_accept and spec_take always see at least one row.
+                if d.len() < 1u64 {
+                    if smp {
+                        d = spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
+                            slots[chunk_at].temperature, slots[chunk_at].top_k,
+                            slots[chunk_at].top_p, slots[chunk_at].seed, m)
+                    } else {
+                        d = spec_draft(ctx.view_of(), slots[chunk_at].logits.view_of(), k)
+                    }
+                }
+                d
+            } else if smp {
                 spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
                     slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
                     slots[chunk_at].seed, m)
@@ -1441,7 +1677,7 @@ pub fn batch_step_duty8(
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                     mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, mut kv0, mut kv1, w, lctx,
-                    false, true, mut phases, chunk_at, true)?
+                    false, true, mut phases, chunk_at, true, taps)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
                 tc.other_n = tc.other_n + ts.other_n
@@ -1459,7 +1695,11 @@ pub fn batch_step_duty8(
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     slots[chunk_at].pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, true,
                     mut phases, mut tc, chunk_at, vw > CHUNK64, true, fuse_on, embd_batch,
-                    embd_gpu, rope_async)?
+                    embd_gpu, rope_async, CHUNK_WIDE, taps)?
+            }
+            if dflash_on {
+                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
+                    slots[chunk_at].pos, vw, 0u64, false)?
             }
             pace.timing[chunk_at] = tc
             let acc = if smp {
@@ -1573,8 +1813,11 @@ pub fn batch_step_duty8(
                 mut r7, dev, p, g, t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
                 t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
                 a0.at, a1.at, a2.at, a3.at, a4.at, a5.at, a6.at, a7.at, mut kv0, mut kv1, w, lctx, false,
-                mut core, mut phases, serve8_elem8_on())?
+                mut core, mut phases, serve8_elem8_on(), taps)?
             phase_end(mut ts, .Step, mark)?
+            if dflash_on {
+                dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 0u64, 8u64, 0u64)?
+            }
             for i in 0..LANES8 {
                 if slots[i].state is .Prefill || slots[i].state is .Decode {
                     pace.timing[i].step_ns = pace.timing[i].step_ns + ts.step_ns
@@ -1600,7 +1843,10 @@ pub fn batch_step_duty8(
                 let half_a = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g,
                     t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
                     a0.at, a1.at, a2.at, a3.at, mut kv0, mut kv1, w, lctx, false, step_eager(), mut core,
-                    mut phases)?
+                    mut phases, taps)?
+                if dflash_on {
+                    dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 0u64, 4u64, 0u64)?
+                }
                 lane_apply(mut slots, 0u64, a0, move half_a.l0)
                 lane_apply(mut slots, 1u64, a1, move half_a.l1)
                 lane_apply(mut slots, 2u64, a2, move half_a.l2)
@@ -1614,7 +1860,10 @@ pub fn batch_step_duty8(
                 let half_b = forward_looped_res4(mut r4, mut r5, mut r6, mut r7, dev, p, g,
                     t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
                     a4.at, a5.at, a6.at, a7.at, mut v0, mut v1, w, lctx, false, step_eager(), mut core,
-                    mut phases)?
+                    mut phases, taps)?
+                if dflash_on {
+                    dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 4u64, 4u64, 0u64)?
+                }
                 lane_apply(mut slots, 4u64, a4, move half_b.l0)
                 lane_apply(mut slots, 5u64, a5, move half_b.l1)
                 lane_apply(mut slots, 6u64, a6, move half_b.l2)
@@ -1723,6 +1972,21 @@ pub fn batch_step_duty16(
     let spec_gate = spec_gate_env()
     // R2-A3: the runtime prefill chunk width, read once an iteration like the others.
     let chunk_w = prefill_chunk_wide()
+    // vibe/r2-draft: BLOOD_SPEC_DRAFT reads once an iteration like the other spec knobs.
+    let dflash_on = spec_draft_on()
+    // D2 stage 1: one tap scratch per schedule, allocated on the first iteration under the flag
+    // (see batch_step_duty); empty and allocation-free with the flag off.
+    if dflash_on && !pace.dflash_taps.live {
+        pace.dflash_taps = draft_taps_new(DFLASH_TAPS_CAP)?
+    }
+    // stage 5 fix: the tap commit path (`dflash_commit`) needs the host BF16 drafter weights too, and the
+    // first commit is the first prompt chunk -- before any propose. Load them with the taps here;
+    // the propose branch's own lazy load below stays as the fallback for a schedule that admits a
+    // verify without a chunk.
+    if dflash_on && !pace.dflash_w.live {
+        pace.dflash_w = dflash_host_load(p, g)?
+    }
+    let taps = pace.dflash_taps
     for i in 0..LANES16 {
         pace.timing[i].on = timing_on
     }
@@ -1803,6 +2067,10 @@ pub fn batch_step_duty16(
             let start = slots[chunk_at].taken
             let pos = slots[chunk_at].pos
             let plen = slots[chunk_at].prompt.len()
+            // D2 stage 1: only the newest DFLASH_WINDOW_KEEP prompt positions are ever read by a
+            // propose after the prompt (the attention window starts at pos0 - 2047), so the older
+            // prompt chunks skip the tap commit: their rows would be overwritten before a decode.
+            let keep_from = if plen > DFLASH_WINDOW_KEEP { plen - DFLASH_WINDOW_KEEP } else { 0u64 }
             let left = plen - start
             let phases: Vec<f32> = Vec.with_capacity(0u64)
             let width = chunk_width(left, chunk_w)
@@ -1824,7 +2092,11 @@ pub fn batch_step_duty16(
                 phase_end(mut tc, .Alloc, mark)?
                 let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
-                    chunk_at, true, run_head, false, false, false, false, chunk_w)?
+                    chunk_at, true, run_head, false, false, false, false, chunk_w, taps)?
+                if dflash_on {
+                    dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, rw, taps, pos, width, keep_from,
+                        true)?
+                }
                 let mark = phase_begin(mut tc)?
                 res64_free(rw)
                 phase_end(mut tc, .Alloc, mark)?
@@ -1833,17 +2105,21 @@ pub fn batch_step_duty16(
                 let r64 = lctx.r64.clone()
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
                     lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at,
-                    true, run_head, false, false, false, false, chunk_w)?
+                    true, run_head, false, false, false, false, chunk_w, taps)?
             } else {
                 let ts = phase_time_scratch(timing_on)
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                     mut r7, dev, p, g, tokens.view_of(), pos, mut kv0, mut kv1, w, lctx, false, false,
-                    mut phases, chunk_at, run_head)?
+                    mut phases, chunk_at, run_head, taps)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
                 tc.other_n = tc.other_n + ts.other_n
                 got8
+            }
+            if dflash_on && width <= CHUNK64 {
+                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
+                    pos, width, keep_from, false)?
             }
             pace.timing[chunk_at] = tc
             let last = tokens[width - 1u64]
@@ -1885,7 +2161,40 @@ pub fn batch_step_duty16(
             let k = spec_k_eff(k_base, vw)
             let m = slots[chunk_at].out.len()
             let smp = slots[chunk_at].temperature > 0.0f32
-            let draft = if smp {
+            // vibe/r2-draft (PR #94): BLOOD_SPEC_DRAFT on swaps the n-gram drafter for the pack's
+            // DFlash-2 propose (glimmer_dflash.blood). Everything downstream -- spec_tokens, the
+            // batched verify, spec_accept[_s], spec_take, the snap-restore -- is unchanged, and
+            // draft[0] is still the lane's own stored-logits token (argmax, or the seeded draw for
+            // a sampling lane), so acceptance stays lossless whatever the block proposes. Flag
+            // unset: the n-gram drafter, byte-identical to main.
+            let draft = if dflash_on {
+                if !pace.dflash_w.live {
+                    pace.dflash_w = dflash_host_load(p, g)?
+                }
+                let first = if smp {
+                    spec_draw(slots[chunk_at].logits.view_of(), slots[chunk_at].temperature,
+                        slots[chunk_at].top_k, slots[chunk_at].top_p, slots[chunk_at].seed, m).to_u32()
+                } else {
+                    argmax(slots[chunk_at].logits.view_of()).to_u32()
+                }
+                let r64 = lctx.r64.clone()
+                let d = dflash_propose_card(dev, p, g, pace.dflash_w, mut pace.dflash_card,
+                    mut slots[chunk_at].dflash, mut r64, first, slots[chunk_at].pos, first, k)?
+                // s64 fix: never feed a zero-length draft to the verify -- a drafter that
+                // produced no proposal falls back to the n-gram/stored-logits draft path
+                // (draft[0] is the lane's own stored-logits token either way), so spec_tokens,
+                // the batched forward, spec_accept and spec_take always see at least one row.
+                if d.len() < 1u64 {
+                    if smp {
+                        d = spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
+                            slots[chunk_at].temperature, slots[chunk_at].top_k,
+                            slots[chunk_at].top_p, slots[chunk_at].seed, m)
+                    } else {
+                        d = spec_draft(ctx.view_of(), slots[chunk_at].logits.view_of(), k)
+                    }
+                }
+                d
+            } else if smp {
                 spec_draft_s(ctx.view_of(), slots[chunk_at].logits.view_of(), k,
                     slots[chunk_at].temperature, slots[chunk_at].top_k, slots[chunk_at].top_p,
                     slots[chunk_at].seed, m)
@@ -1913,7 +2222,7 @@ pub fn batch_step_duty16(
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                     mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, mut kv0, mut kv1, w, lctx,
-                    false, true, mut phases, chunk_at, true)?
+                    false, true, mut phases, chunk_at, true, taps)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
                 tc.other_n = tc.other_n + ts.other_n
@@ -1931,7 +2240,11 @@ pub fn batch_step_duty16(
                 forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
                     slots[chunk_at].pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, true,
                     mut phases, mut tc, chunk_at, vw > CHUNK64, true, fuse_on, embd_batch,
-                    embd_gpu, rope_async)?
+                    embd_gpu, rope_async, CHUNK_WIDE, taps)?
+            }
+            if dflash_on {
+                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
+                    slots[chunk_at].pos, vw, 0u64, false)?
             }
             pace.timing[chunk_at] = tc
             let acc = if smp {
@@ -2077,14 +2390,20 @@ pub fn batch_step_duty16(
                 mut r7, dev, p, g, t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
                 t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
                 a0.at, a1.at, a2.at, a3.at, a4.at, a5.at, a6.at, a7.at, mut kv0, mut kv1, w, lctx, false,
-                mut core, mut phases, serve16_elem8_on())?
+                mut core, mut phases, serve16_elem8_on(), taps)?
+            if dflash_on {
+                dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 0u64, 8u64, 0u64)?
+            }
             let v0 = kv_view8(kv0, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64)?
             let v1 = kv_view8(kv1, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64)?
             let outB = forward_looped_res_l8(mut r8, mut r9, mut r10, mut r11, mut r12, mut r13,
                 mut r14, mut r15, dev, p, g, t8.view_of(), t9.view_of(), t10.view_of(), t11.view_of(),
                 t12.view_of(), t13.view_of(), t14.view_of(), t15.view_of(),
                 a8.at, a9.at, a10.at, a11.at, a12.at, a13.at, a14.at, a15.at, mut v0, mut v1, w, lctx, false,
-                mut core, mut phases, serve16_elem8_on())?
+                mut core, mut phases, serve16_elem8_on(), taps)?
+            if dflash_on {
+                dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 8u64, 8u64, 0u64)?
+            }
             phase_end(mut ts, .Step, mark)?
             for i in 0..LANES16 {
                 if slots[i].state is .Prefill || slots[i].state is .Decode {
@@ -2122,7 +2441,10 @@ pub fn batch_step_duty16(
                         mut r6, mut r7, dev, p, g, t0.view_of(), t1.view_of(), t2.view_of(),
                         t3.view_of(), t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
                         a0.at, a1.at, a2.at, a3.at, a4.at, a5.at, a6.at, a7.at, mut kv0, mut kv1, w,
-                        lctx, false, mut core, mut phases, serve16_elem8_on())?
+                        lctx, false, mut core, mut phases, serve16_elem8_on(), taps)?
+                    if dflash_on {
+                        dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 0u64, 8u64, 0u64)?
+                    }
                     lane_apply(mut slots, 0u64, a0, move out.l0)
                     lane_apply(mut slots, 1u64, a1, move out.l1)
                     lane_apply(mut slots, 2u64, a2, move out.l2)
@@ -2137,7 +2459,10 @@ pub fn batch_step_duty16(
                         let q = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g,
                             t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
                             a0.at, a1.at, a2.at, a3.at, mut kv0, mut kv1, w, lctx, false, step_eager(),
-                            mut core, mut phases)?
+                            mut core, mut phases, taps)?
+                        if dflash_on {
+                            dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 0u64, 4u64, 0u64)?
+                        }
                         lane_apply(mut slots, 0u64, a0, move q.l0)
                         lane_apply(mut slots, 1u64, a1, move q.l1)
                         lane_apply(mut slots, 2u64, a2, move q.l2)
@@ -2150,7 +2475,10 @@ pub fn batch_step_duty16(
                         let q = forward_looped_res4(mut r4, mut r5, mut r6, mut r7, dev, p, g,
                             t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
                             a4.at, a5.at, a6.at, a7.at, mut v0, mut v1, w, lctx, false, step_eager(),
-                            mut core, mut phases)?
+                            mut core, mut phases, taps)?
+                        if dflash_on {
+                            dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 4u64, 4u64, 0u64)?
+                        }
                         lane_apply(mut slots, 4u64, a4, move q.l0)
                         lane_apply(mut slots, 5u64, a5, move q.l1)
                         lane_apply(mut slots, 6u64, a6, move q.l2)
@@ -2167,7 +2495,10 @@ pub fn batch_step_duty16(
                         mut r14, mut r15, dev, p, g, t8.view_of(), t9.view_of(), t10.view_of(),
                         t11.view_of(), t12.view_of(), t13.view_of(), t14.view_of(), t15.view_of(),
                         a8.at, a9.at, a10.at, a11.at, a12.at, a13.at, a14.at, a15.at, mut v0, mut v1, w,
-                        lctx, false, mut core, mut phases, serve16_elem8_on())?
+                        lctx, false, mut core, mut phases, serve16_elem8_on(), taps)?
+                    if dflash_on {
+                        dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 8u64, 8u64, 0u64)?
+                    }
                     lane_apply(mut slots, 8u64, a8, move out.l0)
                     lane_apply(mut slots, 9u64, a9, move out.l1)
                     lane_apply(mut slots, 10u64, a10, move out.l2)
@@ -2183,7 +2514,10 @@ pub fn batch_step_duty16(
                         let q = forward_looped_res4(mut r8, mut r9, mut r10, mut r11, dev, p, g,
                             t8.view_of(), t9.view_of(), t10.view_of(), t11.view_of(),
                             a8.at, a9.at, a10.at, a11.at, mut v0, mut v1, w, lctx, false, step_eager(),
-                            mut core, mut phases)?
+                            mut core, mut phases, taps)?
+                        if dflash_on {
+                            dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 8u64, 4u64, 0u64)?
+                        }
                         lane_apply(mut slots, 8u64, a8, move q.l0)
                         lane_apply(mut slots, 9u64, a9, move q.l1)
                         lane_apply(mut slots, 10u64, a10, move q.l2)
@@ -2195,7 +2529,10 @@ pub fn batch_step_duty16(
                         let q = forward_looped_res4(mut r12, mut r13, mut r14, mut r15, dev, p, g,
                             t12.view_of(), t13.view_of(), t14.view_of(), t15.view_of(),
                             a12.at, a13.at, a14.at, a15.at, mut v0, mut v1, w, lctx, false, step_eager(),
-                            mut core, mut phases)?
+                            mut core, mut phases, taps)?
+                        if dflash_on {
+                            dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 12u64, 4u64, 0u64)?
+                        }
                         lane_apply(mut slots, 12u64, a12, move q.l0)
                         lane_apply(mut slots, 13u64, a13, move q.l1)
                         lane_apply(mut slots, 14u64, a14, move q.l2)

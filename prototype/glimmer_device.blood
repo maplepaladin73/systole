@@ -231,3 +231,65 @@ pub fn product_global(
     }
     matvec_nvfp4(p, g, global_offset(family), k, rows, global_scale(family), x)?
 }
+
+/// vibe/r2-draft (PR #94 study, WORKPLAN-R2 D1): uploads every NVFP4 group of the pack's
+/// `dflash.*` tensor group (the DFlash-2 assistant, glimmer_dflash.blood's table) into the same
+/// `Dev`, exactly as `dev_load_all` uploads the main group -- one `dev_upload` per group, so the
+/// pack-swizzle and the scale untile are the same code. The BF16/F32 groups (norms, convolutions,
+/// selector) stay host-side like the main model's norms (`dflash_host_load`). Only called under
+/// BLOOD_SPEC_DRAFT; with the flag unset nothing here runs and `Dev` is exactly main's.
+pub fn dev_load_dflash(
+    mut dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+) -> u64 needs { std.sys.Fs, cuda.Gpu } fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error } {
+    let n: u64 = 0u64
+    for i in 0..DFLASH_GROUPS {
+        let grp = dflash_group(i)
+        if grp.kind != DFK_NVFP4 {
+            continue
+        }
+        let _ = dev_upload(mut dev, p, g, grp.offset, grp.k, grp.rows)?
+        n = n + 1u64
+    }
+    n
+}
+
+/// `y = dequant(tensor at `offset`) * x` over `nrows` activation rows on the card, via the chunk-64
+/// p64 GEMM -- the same product `dev_matvec_into64` makes for a layer's tensor, exposed for the
+/// dflash groups (whose offsets live in the same `Dev` after `dev_load_dflash`).
+pub fn dev_product64(
+    dev: Dev,
+    offset: u64,
+    k: u64,
+    rows: u64,
+    ts: f32,
+    x: cuda.Buffer,
+    y: cuda.Buffer,
+    nrows: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    let .Some(i) = dev_index(dev, offset) else {
+        fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
+    }
+    cuda.Gpu.gemm_nvfp4_p64(dev.codes[i], dev.scales[i], x, y, rows, k, ts, nrows)?
+}
+
+/// D2 stage 1: the a4 GEMM for a wide commit -- activations already quantized into
+/// `acodes`/`ascales`/`gs` by `a4_quantize`, weights `[rows][k]` at `offset` (NVFP4 groups).
+pub fn dev_gemm_a4_wide(
+    dev: Dev,
+    offset: u64,
+    k: u64,
+    rows: u64,
+    ts: f32,
+    y: cuda.Buffer,
+    nrows: u64,
+    acodes: cuda.Buffer,
+    ascales: cuda.Buffer,
+    gs: cuda.Buffer,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    let .Some(i) = dev_index(dev, offset) else {
+        fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
+    }
+    cuda.Gpu.gemm_nvfp4_a4(dev.codes[i], dev.scales[i], acodes, ascales, gs, y, rows, k, ts, nrows)?
+}

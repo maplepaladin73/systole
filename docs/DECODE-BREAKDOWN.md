@@ -394,3 +394,36 @@ greedy lanes (`temperature <= 0`); sampling lanes and 3-4 decoding lanes (BLOOD_
 keep the stock verify+step layout.
 
 Logs: private window logs (not in the repository).
+
+## 12. DFlash-2 served cycle (2027-01-01, PR #111 branch)
+
+With the GPU drafter wired (`BLOOD_SPEC_DRAFT=1`), the full-window ring (taps cap 2048,
+every prompt chunk row committed) and split-K bf16 conv/selector GEMMs, the same served A/B
+as section 11 (single stream, natural prose 893/3111/11991 tokens, gen 64 greedy, prod env
+on the 4-lane dev server):
+
+| config | a @893/3111/11991 | in-lane tok/s @893/3111/11991 | per-verify cycle @4k |
+|---|---|---|---|
+| n-gram prod (base) | 4.69 / 4.69 / 4.69 | 195.8 / 176.9 / 178.3 | ~25.2 ms |
+| DFlash K=W=8, full window | 7.0 / 7.0 / 7.0 | 198.5 / 188.5 / 187.1 | ~35.8-37.7 ms |
+| DFlash K=W=12, full window | 10.5 / 9.0 / 9.0 | 212.8 / 185.6 / 183.1 | ~46.7 ms |
+| DFlash K=W=16, full window | 12.6 / 10.5 / 10.5 | 242.7 / 208.9 / 210.2 | ~48 ms |
+| DFlash K=W=16 + `dflash_attn` rewrite + wide commit | 12.6 / 10.5 / 12.6 | **275.4 / 261.2 / 310.5** | ~42 ms |
+
+Where the W=16 cycle goes (probe + served logs): verify chunk ~21-27 ms (p64 is weight-bound,
+so W=8 -> W=16 adds only a few ms), propose **13.24 ms** measured at a 2048-position ring
+window (block 11.75 ms of which `dflash_attn` 5 x 1.12 ms, head 1.16, rest ~0.3), commit of
+the verify rows 0.5 ms, host/sync ~2-5 ms. The `dflash_attn` rewrite (4 dims a lane, 4
+positions an iteration, incremental ring cell) cuts the window attention from 5.6 ms to
+~1 ms, and the wide commit (a4 GEMMs over the prompt window) removes the 64-row piecewise
+launch cost, so the last row is the same served A/B re-run on the final code: **275.4 /
+261.2 / 310.5 tok/s** in-lane at 893 / 3111 / 11991 prompt tokens (5-6 verifies a request,
+acceptance 10.5-12.6).
+
+Ms to kill next, in order: (1) the verify chunk elementwise 3.3 ms and head 2.0 ms (D1b)
+for headroom beyond 300 tok/s; (2) fold is doing its job (9 of 10 cycles fold at W=8; 5-6
+verifies + 1 plain step at W=16).
+
+Prefill (clean, uninstrumented dev runs, same window): base 3340 / 4277 / 5178 tok/s vs d16
+3390 / 4289 / 5269 at ~1k / ~3k / ~12k prompt tokens -- the prompt commit is off the
+critical path (suffix commit + wide a4 commit, see `docs/D2-GPU-DRAFT.md` section 8.1).

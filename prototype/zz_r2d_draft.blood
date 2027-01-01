@@ -1,0 +1,643 @@
+/// Gate zz_r2d_draft for branch vibe/r2-draft: the external draft-model speculative decoding of
+/// WORKPLAN-R2 item D1 (PR #91), designed in the PR #94 study (`docs/SPEC-DRAFT-STUDY.md` on the
+/// study branch). BLOOD_SPEC_DRAFT is default OFF; with it unset nothing in this branch reads a
+/// `dflash.*` byte, allocates a drafter buffer or changes a launch, so the flag-off path is
+/// byte-identical to origin/main.
+///
+///   BLOOD_SPEC_DRAFT=on|1|true|yes|pack|dflash   the pack's DFlash-2 assistant proposes
+///   (anything else, including unset)              the stock n-gram drafter (glimmer_draft.blood)
+///
+/// What this branch adds (steps 1-2 of the study):
+///   - step 1: the `dflash.*` group table (glimmer_dflash.blood, generated from the pack's
+///     `meta.tensors`), `dev_load_dflash` (glimmer_device.blood) uploading the NVFP4 groups to the
+///     card in addition to the main group when the flag is on, `dflash_host_load` for the BF16/F32
+///     groups, and the memory budget against the 32.6 GB card.
+///   - step 2: `dflash_propose` — one 16-row draft block (anchor + 15 mask tokens) through the five
+///     draft layers (fc tap projection summed + hidden_norm, per-layer k_norm/RoPE commit into the
+///     lane's drafter ring, two-tap grouped convs around attention and MLP, windowed non-causal
+///     attention, model head before OUT_MULT/LOGIT_CAP, rank-256 selector walk over per-row
+///     top-16) — wired as the draft source in the three verify arms of glimmer_lanes.blood. The
+///     verify itself (spec_tokens / forward / spec_accept[_s] / spec_take / kv_vsnap/restore) is
+///     untouched. draft[0] stays the lane's stored-logits token, so acceptance is lossless.
+///
+/// Arms:
+///   arm 1 (CPU): BLOOD_SPEC_DRAFT parses like the other knobs (env mirror + pure truth table).
+///   arm 2 (CPU, pack): the group table and the geometry constants are asserted against the real
+///                pack's `meta` section (`tensors` entries and `museglimmer.dflash.*` gguf_kv),
+///                and the byte sums. SKIP when no pack is present.
+///   arm 3 (CPU): the memory budget — main group + dflash NVFP4 groups + KV pair + scratch +
+///                co-resident workload vs the 32.6 GB card must leave >= 4 GiB headroom at 4 lanes.
+///   arm 4 (CPU): the flag-off call graph is origin/main's — glimmer_lanes.blood holds no blas
+///                reference at all, the five schedule functions carry main's exact needs/fails,
+///                and every dflash call in the schedule/serve path sits behind `if dflash_on`.
+///   arm 5 (CPU): the dflash layouts fit their arrays — the conv weight/base offsets at every
+///                (side, block), and the ring cell at every wrapping position (2048 boundary
+///                included), plus the empty (flag-off) ring/weights allocating nothing.
+///   g1 (GPU, flag-OFF window): at prompts 2100 and 4200 (past the 2048 ring, so prefill, verifies
+///                and steps all wrap), a speculating lane's output is token-identical to the
+///                non-spec eager arm -- the zz_s36 g1 shape on this branch, flag off.
+///   g2 (GPU, flag-ON window, BLOOD_SPEC_DRAFT=1): same two prompts, the spec lane now proposes
+///                with the DFlash block; output must STILL be token-identical to non-spec greedy
+///                (speculation stays lossless), and verifies must have run (spec_runs > 0).
+///
+/// GPU window commands (never run in a CPU window; the GPU is busy then):
+///   cd prototype && BLOOD_PACK=<the serving host's Muse pack> \
+///     BLOOD_SPEC_K=16 BLOOD_SPEC_W=16 BLOOD_SPEC_ALWAYS=1 BLOOD_SPEC_FEED=1 \
+///     blood test zz_r2d_draft.blood --release --show-output -k "r2d"
+///   (g1 must run with BLOOD_SPEC_DRAFT unset; rerun with BLOOD_SPEC_DRAFT=1 for g2)
+namespace glimmer
+
+// ------------------------------------------------------------------------------------------------
+// arm 1: the flag set
+// ------------------------------------------------------------------------------------------------
+
+test "r2d arm 1 (CPU): BLOOD_SPEC_DRAFT reads the environment like the other knobs and parses the documented values" {
+    provide { std.sys.Host } {
+        assert spec_draft_on() == spec_draft_parse(std.sys.Env.var("BLOOD_SPEC_DRAFT"))
+        assert spec_draft_on() == env_on(std.sys.Env.var("BLOOD_SPEC_DRAFT"))
+            || spec_draft_parse(std.sys.Env.var("BLOOD_SPEC_DRAFT")) && !env_on(std.sys.Env.var("BLOOD_SPEC_DRAFT"))
+    }
+    // on-values: the shared env_on set plus the study's `pack` spelling and `dflash`
+    assert spec_draft_parse(Option.Some("1"))
+    assert spec_draft_parse(Option.Some("on"))
+    assert spec_draft_parse(Option.Some("true"))
+    assert spec_draft_parse(Option.Some("yes"))
+    assert spec_draft_parse(Option.Some("pack"))
+    assert spec_draft_parse(Option.Some("dflash"))
+    // off-values: unset, empty, and everything else -- the stock n-gram drafter
+    assert !spec_draft_parse(Option.None)
+    assert !spec_draft_parse(Option.Some(""))
+    assert !spec_draft_parse(Option.Some("off"))
+    assert !spec_draft_parse(Option.Some("0"))
+    assert !spec_draft_parse(Option.Some("false"))
+    assert !spec_draft_parse(Option.Some("no"))
+    assert !spec_draft_parse(Option.Some("ngram"))
+    assert !spec_draft_parse(Option.Some("garbage"))
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 2: the group table against the real pack's meta
+// ------------------------------------------------------------------------------------------------
+
+/// One `dflash.*` tensor entry's rows = product of shape[1..], pure.
+priv fn meta_rows(mut shape: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let rows = 1u64
+    let first = true
+    loop {
+        match shape.next_elem()? {
+            .Some(el) => {
+                if first {
+                    first = false
+                } else {
+                    rows = rows * el.as_u64()?
+                }
+            }
+            .None => break,
+        }
+    }
+    rows
+}
+
+test "r2d arm 2 (CPU, pack): the dflash group table and geometry match the pack's meta; byte sums" {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let opened: Option<pack.Pack> = try {
+            Option.Some(pack.open(path)?)
+        } catch {
+            std.sys.IoError => Option.None,
+            _ => ?,
+        }
+        let .Some(p) = opened else {
+            std.sys.Stdio.write_out("  SKIP: no pack at ${path}\n")?
+            return
+        }
+        let meta_s = p.need("meta") catch { failure => { p.close()?; fail failure } }
+        let meta = p.read_all(meta_s) catch { failure => { p.close()?; fail failure } }
+        p.close()?
+
+        let c = std.json.Cursor.new(meta.view_of())
+        let tensors = c.field("tensors")?
+        let kv = c.field("gguf_kv")?
+
+        // geometry: the table's constants vs museglimmer.dflash.*
+        assert kv.field("museglimmer.dflash.block_count")?.as_u64()? == DFLASH_BLOCKS
+        assert kv.field("museglimmer.dflash.block_size")?.as_u64()? == DFLASH_BLOCK
+        assert kv.field("museglimmer.dflash.mask_token_id")?.as_u64()? == DFLASH_MASK.to_u64()
+        assert kv.field("museglimmer.dflash.conv_kernel")?.as_u64()? == DFLASH_CONV_TAPS
+        assert kv.field("museglimmer.dflash.conv_group")?.as_u64()? == DFLASH_CONV_GROUP
+        assert kv.field("museglimmer.dflash.selector_rank")?.as_u64()? == DFLASH_SEL_RANK
+        assert kv.field("museglimmer.dflash.selector_top_k")?.as_u64()? == DFLASH_SEL_TOPK
+        assert kv.field("museglimmer.dflash.sliding_window")?.as_u64()? == DFLASH_WINDOW
+        assert kv.field("museglimmer.dflash.attention.head_count")?.as_u64()? == DFLASH_N_HEAD
+        assert kv.field("museglimmer.dflash.attention.head_count_kv")?.as_u64()? == DFLASH_N_HEAD_KV
+        assert kv.field("museglimmer.dflash.attention.key_length")?.as_u64()? == HEAD_DIM
+        assert kv.field("museglimmer.dflash.feed_forward_length")?.as_u64()? == FFN
+        assert kv.field("museglimmer.dflash.rope.freq_base")?.as_f64()? == 500000.0
+        let tl = kv.field("museglimmer.dflash.target_layers")?
+        let ti = 0u64
+        loop {
+            match tl.next_elem()? {
+                .Some(el) => {
+                    assert el.as_u64()? == DFLASH_TAPS[ti]
+                    ti = ti + 1u64
+                }
+                .None => break,
+            }
+        }
+        assert ti == 5u64
+
+        // the table: every group's name, offset, bytes, shape and type vs meta.tensors
+        let count = 0u64
+        for i in 0..DFLASH_GROUPS {
+            let grp = dflash_group(i)
+            let e = tensors.field(dflash_name(i))?
+            assert e.field("offset")?.as_u64()? == grp.offset
+            assert e.field("bytes")?.as_u64()? == grp.bytes
+            let shape = e.field("shape")?
+            assert shape.index(0u64)?.as_u64()? == grp.k
+            assert meta_rows(mut shape)? == grp.rows
+            let ty = e.field("type")?.as_str_raw()?
+            let want: [u8] = if grp.kind == DFK_NVFP4 {
+                text_bytes("NVFP4_PLANES").view_of()
+            } else if grp.kind == DFK_BF16 {
+                text_bytes("BF16").view_of()
+            } else {
+                text_bytes("F32").view_of()
+            }
+            assert std.bytes.eq(ty, want)
+            if grp.kind == DFK_NVFP4 {
+                assert grp.scale_off != 0u64
+            }
+            count = count + 1u64
+        }
+        assert count == 125u64
+
+        // byte sums the budget arm relies on
+        assert dflash_weights_bytes() == 1_870_207_648u64
+        assert dflash_nvfp4_bytes() == 1_437_696_000u64
+        assert dflash_raw_bytes() == 432_511_648u64
+        // D2 stage 2: the card ring is fp16 k/v, window + 64 cells a layer
+        assert DFLASH_RING_CELLS == 2112u64
+        assert dflash_ring_cells() == 2112u64
+        assert dflash_ring_bytes() == 43_253_760u64
+        assert dflash_ring_bytes() * 4u64 == 173_015_040u64
+        assert draft_taps_bytes(DFLASH_TAPS_CAP) == 272_629_760u64
+        std.sys.Stdio.write_out("  PASS: 125 dflash groups match meta; weights ${dflash_weights_bytes()} B (nvfp4 ${dflash_nvfp4_bytes()} B, raw ${dflash_raw_bytes()} B)\n")?
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 3: the memory budget against the 32.6 GB card
+// ------------------------------------------------------------------------------------------------
+
+test "r2d arm 3 (CPU): the budget -- main group + dflash groups + KV + scratch + co-resident leave >= 4 GiB on the card" {
+    provide { std.sys.Host } {
+    // The main group's resident bytes: every NVFP4 layer/global group's codes+scales = rows*k*9/16,
+    // the same arithmetic dev_upload allocates.
+    let main = 0u64
+    for l in 0..N_LAYER {
+        for fam in 0..LAYER_FAMILIES {
+            if layer_kind(l, fam) == KIND_NVFP4 {
+                let (k, rows) = layer_shape(l, fam)
+                main = main + rows * k * 9u64 / 16u64
+            }
+        }
+    }
+    for fam in 0..GLOBAL_FAMILIES {
+        if global_kind(fam) == KIND_NVFP4 {
+            let (k, rows) = global_shape(fam)
+            main = main + rows * k * 9u64 / 16u64
+        }
+    }
+    // matches the pack meta's text-model NVFP4 bytes (arm 2's pack read agrees)
+    assert main == 15_668_011_008u64
+
+    // the serving KV pair per lane at the full context, fp4 globals (kv_new_lanes_fp4's split)
+    let kv_lane = kv_range_bytes_kind(0u64, N_LAYER, KV_CONTEXT, KV_RING, true)
+        + kv_range_bytes_kind(CORE_START, CORE_END, KV_CONTEXT, KV_RING, true)
+
+    let card: u64 = 32u64 * 1024u64 * 1024u64 * 1024u64      // 32 GiB, the 5090's card
+    let comfy: u64 = 1_395_864_372u64                          // ~1.3 GiB co-resident
+    assert dflash_budget_ok(card, main, kv_lane, 4u64, comfy, DFLASH_TAPS_CAP)
+    // D2 stage 2: the delta the flag adds on the card, itemised: dflash NVFP4 groups, the four
+    // lanes' fp16 rings and the tap scratch at the shipped cap (suffix capture, cap 64).
+    let off = main + kv_lane * 4u64 + DFLASH_SCRATCH_BYTES + comfy
+    let rings4 = dflash_ring_bytes() * 4u64
+    let taps = draft_taps_bytes(DFLASH_TAPS_CAP)
+    assert rings4 == 173_015_040u64
+    assert taps == 272_629_760u64
+    assert dflash_draft_card_bytes(4u64, DFLASH_TAPS_CAP)
+        == dflash_nvfp4_bytes() + rings4 + taps
+    let on = off + dflash_draft_card_bytes(4u64, DFLASH_TAPS_CAP)
+    assert on + DFLASH_HEADROOM_BYTES <= card
+    let headroom = dflash_headroom(card, main, kv_lane, 4u64, comfy, DFLASH_TAPS_CAP)
+    assert headroom == card - on
+    assert headroom >= DFLASH_HEADROOM_BYTES
+    assert headroom == 9_324_096_716u64
+    // the cap-64 suffix-capture alternative the first served runs used: it keeps the whole thing
+    // 264,110,080 B smaller (headroom 9,588,206,796 B) but leaves the drafter's window holding
+    // only the last 64 target positions; the shipped cap 2048 still passes the 4 GiB rule at
+    // 4 lanes (docs/D2-GPU-DRAFT.md section 7).
+    assert draft_taps_bytes(64u64) == 8_519_680u64
+    let headroom64 = dflash_headroom(card, main, kv_lane, 4u64, comfy, 64u64)
+    assert headroom64 == 9_588_206_796u64
+    assert headroom64 >= DFLASH_HEADROOM_BYTES
+    assert headroom64 - headroom == 264_110_080u64
+    // 16 lanes: the rule already fails on the 16 KV pairs at the full context before D2 (main +
+    // 16 KV + dflash nvfp4 + scratch + comfy = 40,653,263,668 B > the 32 GiB card), and the
+    // rings (+692,060,160 B) and taps (+8,519,680 B) only widen the gap: the 4 GiB rule does
+    // not hold at 16 lanes on this card at this context regardless of the draft.
+    assert !dflash_budget_ok(card, main, kv_lane, 16u64, comfy, 0u64)
+    assert dflash_headroom(card, main, kv_lane, 16u64, comfy, DFLASH_TAPS_CAP) == 0u64
+    assert dflash_ring_bytes() * 16u64 == 692_060_160u64
+    // sanity: the check bites -- 10 GiB more resident must fail it
+    assert !dflash_budget_ok(card, main + 10u64 * 1024u64 * 1024u64 * 1024u64, kv_lane, 4u64, comfy, DFLASH_TAPS_CAP)
+    std.sys.Stdio.write_out("  r2d budget: main ${main} B, kv/lane ${kv_lane} B x4, dflash on card ${dflash_nvfp4_bytes()} B, rings/lane ${dflash_ring_bytes()} B x4=${rings4}, taps ${taps}, headroom ${headroom} B (>= 4 GiB)\n") catch { _ => () }
+    std.sys.Stdio.write_out("  r2d budget alt: cap 64 taps ${draft_taps_bytes(64u64)} B, headroom ${headroom64} B; 16 lanes: rule fails before D2, +${rings4 * 4u64 + taps} B from D2\n") catch { _ => () }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 4 (CPU): the flag-off call graph is unchanged -- origin/main's signatures, dflash only
+// behind BLOOD_SPEC_DRAFT. Reads the sources, so it replays on any CPU window.
+// ------------------------------------------------------------------------------------------------
+
+/// Occurrences of `needle` in `hay`, via split (str has no count).
+priv fn r2d_count(hay: str, needle: str) -> u64 {
+    let parts = hay.split(needle)
+    parts.len() - 1u64
+}
+
+test "r2d arm 4 (CPU): flag-off, the schedule is origin/main's call graph — no blas in glimmer_lanes.blood, main's needs/fails on the five schedule functions, every dflash call behind `if dflash_on`" {
+    provide { std.sys.Host } {
+        // the flag itself: unset means the stock n-gram drafter (arm 1 has the full table)
+        assert !spec_draft_parse(Option.None)
+        assert !spec_draft_parse(std.sys.Env.var("BLOOD_SPEC_DRAFT")) || spec_draft_on()
+
+        let lanes = std.sys.Fs.read_text("glimmer_lanes.blood")?
+        // the s62 regression was the blas ripple on the shared schedule: with the flag unset
+        // the lanes file must not reference blas at all, so batch_step/batch_step_duty{,8,16}/
+        // run_slots hold exactly origin/main's needs set
+        assert r2d_count(lanes, "blas") == 0u64
+        let main_needs = "    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }"
+        let main_fails = "    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError }"
+        assert r2d_count(lanes, main_needs) == 5u64
+        assert r2d_count(lanes, main_fails) == 5u64
+        // the draft path is reachable only through the flag: three verify arms, three guards,
+        // and the guard is the first thing each arm evaluates
+        assert r2d_count(lanes, "let dflash_on = spec_draft_on()") == 3u64
+        // D2 stage 2 added the commit guards: 3 prompt-chunk, 3 verify, 12 step (duty 1, duty8 3,
+        // duty16 8) on top of the 3 stage-1 verify guards = 21 `if dflash_on {` blocks.
+        assert r2d_count(lanes, "if dflash_on {") == 21u64
+        assert r2d_count(lanes, "if dflash_on && width <= CHUNK64") == 3u64
+        assert r2d_count(lanes, "dflash_chunk_commit(dev, mut pace, mut slots, chunk_at") == 9u64
+        assert r2d_count(lanes, "dflash_step_commit(dev, mut pace, mut slots") == 12u64
+        // no ring allocation in the schedule itself: `dflash_commit_lane` in glimmer_dflash.blood
+        // allocates lazily, and only from those guards
+        assert r2d_count(lanes, "dflash_ring_new(") == 0u64
+        assert r2d_count(lanes, "dflash_ring_put(") == 0u64
+        assert r2d_count(lanes, "} else if smp {") == 3u64
+        // stage 5: the schedule's three verify arms call the card propose; the host oracle
+        // `dflash_propose(` is gone from the lanes file
+        assert r2d_count(lanes, "dflash_propose_card(") == 3u64
+        assert r2d_count(lanes, "dflash_propose(") == 0u64
+        assert r2d_count(lanes, "dflash_host_load(") == 6u64
+        // stage 5 fix: the weights load with the taps at the three init sites as well, so the
+        // first prompt-chunk commit has them; 3 init sites + the 3 propose fallbacks = 6
+        assert r2d_count(lanes, "pace.dflash_w = dflash_host_load(p, g)?") == 6u64
+        // the inert flag-off state: the empty ring/weights allocate nothing
+        let e = dflash_ring_empty()
+        assert !e.live && e.cells == 0u64 && e.from == 0u64 && e.end == 0u64
+        assert e.k.handle == 0u64 && e.k.bytes == 0u64 && e.v.handle == 0u64 && e.v.bytes == 0u64
+        let w = dflash_w_empty()
+        assert !w.live && w.scale.len() == 0u64 && w.conv_w.len() == 0u64 && w.conv_base.len() == 0u64
+        assert !w.norms_card && w.card_norms.handle == 0u64
+        // serve4's extra upload is behind the same flag
+        let serve = std.sys.Fs.read_text("glimmer_serve4.blood")?
+        assert serve.contains("let dflash_on = spec_draft_on()")
+        assert serve.contains("let nd = if dflash_on {")
+        assert r2d_count(serve, "dev_load_dflash(") == 1u64
+        std.sys.Stdio.write_out("  PASS: flag-off call graph is origin/main's (no blas in glimmer_lanes.blood, 5 main signatures, 21 dflash guards, 9 chunk + 12 step commits)\n") catch { _ => () }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arm 5 (CPU): the dflash layouts fit their arrays — the s62 bounds traps, replayed on CPU
+// ------------------------------------------------------------------------------------------------
+
+test "r2d arm 5 (CPU): the conv offsets fit the pre-sized arrays at every (side, block) and the ring cell fits at every wrapping position, 2048 boundary included" {
+    provide { std.sys.Host } {
+        // dflash_host_load sizes conv_w/conv_base once, whole (the s62 crash: the old pass
+        // pushed zeros per (block, side) while writing at the whole-array offset, so side 1 of
+        // block 0 wrote at 5*C over a len-2*C Vec -- bounds_check at the old line 597).
+        let cw_len = 2u64 * DFLASH_BLOCKS * DFLASH_CONV_OUT * EMBED
+        let cb_len = 2u64 * DFLASH_BLOCKS * 2u64 * DFLASH_CONV_TAPS * EMBED
+        for which in 0..2u64 {
+            for b in 0..DFLASH_BLOCKS {
+                assert conv_w_off(which, b) + DFLASH_CONV_OUT * EMBED <= cw_len
+                assert conv_b_off(which, b) + 2u64 * DFLASH_CONV_TAPS * EMBED <= cb_len
+            }
+        }
+        // the old (buggy) index, for the record: it must exceed the then-current length
+        assert DFLASH_BLOCKS * DFLASH_CONV_OUT * EMBED + DFLASH_CONV_OUT * EMBED
+            > 2u64 * DFLASH_CONV_OUT * EMBED
+        // the ring: window + 64 cells, so any pos0 wraps into a cell that fits
+        let cells = DFLASH_RING_CELLS
+        assert cells == DFLASH_WINDOW + DFLASH_RING_ROWS
+        assert cells == 2112u64
+        let ring_len = DFLASH_BLOCKS * cells * DFLASH_KV_DIM
+        for pos0 in [0u64, 1u64, 2047u64, 2048u64, 2049u64, 2063u64, 2064u64, 2111u64, 2112u64, 4200u64, 58415u64, 262144u64] {
+            let cell = pos0 % cells
+            assert cell < cells
+            for b in 0..DFLASH_BLOCKS {
+                assert (b * cells + cell) * DFLASH_KV_DIM + DFLASH_KV_DIM <= ring_len
+                assert b * cells + cell < DFLASH_BLOCKS * cells
+            }
+            // and the block rows pos0..pos0+15 land in cells that fit too
+            for rr in 0..DFLASH_BLOCK {
+                let c2 = (pos0 + rr) % cells
+                for b in 0..DFLASH_BLOCKS {
+                    assert (b * cells + c2) * DFLASH_KV_DIM + DFLASH_KV_DIM <= ring_len
+                    assert b * cells + c2 < DFLASH_BLOCKS * cells
+                }
+            }
+        }
+        // the host reference ring really has those lengths and starts empty-tagged (the card
+        // ring's sizes are the same arithmetic; its CUDA allocation is exercised by the GPU gate)
+        let ring = dflash_host_ring_new()
+        assert ring.live
+        assert ring.cells == cells
+        assert ring.k.len() == ring_len
+        assert ring.v.len() == ring_len
+        assert ring.pos.len() == DFLASH_BLOCKS * cells
+        for i in 0..ring.pos.len() {
+            assert ring.pos[i] == DFLASH_EMPTY
+        }
+        // card ring byte arithmetic: 2 bytes a value, k and v, five layers
+        assert dflash_ring_cell_bytes() == 2u64 * DFLASH_KV_DIM * 2u64
+        assert dflash_ring_layer_bytes() == cells * dflash_ring_cell_bytes()
+        assert dflash_ring_bytes() == 5u64 * cells * DFLASH_KV_DIM * 2u64 * 2u64
+        assert dflash_ring_byte_off(4u64, cells - 1u64, DFLASH_N_HEAD_KV - 1u64, HEAD_DIM - 1u64)
+            == dflash_ring_bytes() / 2u64 - 2u64
+        // the selector: head rows are VOCAB_ROWS wide, the tables VOCAB wide — a pad id must be
+        // maskable, and the score array must cover the whole head row
+        assert VOCAB_ROWS > VOCAB
+        std.sys.Stdio.write_out("  PASS: conv offsets fit (cw_len ${cw_len}, cb_len ${cb_len}); ring cells fit at every wrap pos; ring ${ring_len} f32 k/v per layer-set\n") catch { _ => () }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// g1/g2 (GPU): the zz_s36 g1 shape -- token-identical spec vs non-spec at wrapping contexts
+// ------------------------------------------------------------------------------------------------
+
+/// One eager arm and one spec arm at prompt `plen`, returning the two output streams and the spec
+/// arm's verify counts. The harness is zz_s36 g1's: one lane, the stock res sets, a fresh KV pair
+/// per arm at cap = plen + want + CHUNK64.
+priv fn r2d_pair(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    w: RunW,
+    lctx: LoopDev,
+    mut r0: Res,
+    mut r1: Res,
+    mut r2: Res,
+    mut r3: Res,
+    mut r4: Res,
+    mut r5: Res,
+    mut r6: Res,
+    mut r7: Res,
+    plen: u64,
+    want: u64,
+    spec: bool,
+) -> (Vec<u32>, u64, u64, u64)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
+    let cap = plen + want + CHUNK64
+    let i16 = kv_i16_on()
+    let kv0 = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16)?
+    let kv1 = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16)?
+    let slots: Vec<Slot> = Vec.with_capacity(4u64)
+    slots.push(slot_open(r2d_prompt(plen).view_of(), want, 0.0f32, 1u64))
+    slots.push(slot_empty())
+    slots.push(slot_empty())
+    slots.push(slot_empty())
+    if spec {
+        slots[0u64].spec = true
+    }
+    let pace = pace_new()
+    let iters = 0u64
+    while !all_done(slots.view_of()) && iters < 1200u64 {
+        // s66 fix: the call shape is zz_s36 g1's exactly -- the eager (non-spec) arm passes
+        // `false` and takes the schedule's default spec_k (8), the spec arm passes
+        // `true, 16u64` (s36 g1 runs precisely these two forms). The old `spec, 16u64` for
+        // both arms was the r2d-only divergence in spec flags from the proven s36 g1 shape.
+        let k_arg = if spec { 16u64 } else { 8u64 }
+        let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, 1u64,
+            ChunkPick.MostRemaining, move pace, mut r0, mut r1, mut r2, mut r3, mut r4,
+            mut r5, mut r6, mut r7, move slots, spec, k_arg) catch { failure => fail failure }
+        slots = stepped.slots
+        pace = stepped.pace
+        iters = iters + 1u64
+    }
+    let out = slots[0u64].out.clone()
+    // s68: the shim's handle registry holds 4096 buffers and a 4-lane cache is ~445 of them, so
+    // each pair's caches must go back before the next pair allocates -- leaked, the plen-4200
+    // pairs filled the registry and the arm died with cuda.Error AllocFailed (tag 3) after
+    // plen 2100 had passed. Same rule as zz_s7w_chunk64's kv_free block.
+    kv_free(kv0)
+    kv_free(kv1)
+    (out, slots[0u64].pos, pace.spec_runs, pace.spec_toks)
+}
+
+priv fn r2d_prompt(plen: u64) -> Vec<u32> {
+    // s67: zz_s36 g1's exact prompt construction -- a zero-filled buffer of the prompt
+    // length with every entry set to token 279 by index over 0..plen (s36 g1: `let pr:
+    // [u32; 2100] = [0u32; 2100]; for i in 0..plen { pr[i] = 279u32 }`).
+    let pr: Vec<u32> = Vec.with_capacity(plen)
+    for _ in 0..plen {
+        pr.push(0u32)
+    }
+    for i in 0..plen {
+        pr[i] = 279u32
+    }
+    pr
+}
+
+/// The first index where the two streams differ (`min(len)` when they agree).
+priv fn r2d_first_bad(a: [u32], b: [u32]) -> u64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for j in 0..n {
+        if a[j] != b[j] {
+            return j
+        }
+    }
+    n
+}
+
+/// s66 diagnosis for a red g1/g2 arm: prints the first mismatching token index with the
+/// draft(spec) vs eager token ids there, then both streams, and returns the index (== want
+/// when the streams agree, so the arm can assert on it).
+priv fn r2d_report(arm: str, plen: u64, spec: [u32], eager: [u32], want: u64) -> u64
+    needs { std.sys.Stdio } {
+    let bad = r2d_first_bad(spec, eager)
+    if bad < want {
+        let st = spec[bad]
+        let et = eager[bad]
+        std.sys.Stdio.write_out("  ${arm} plen ${plen}: FIRST MISMATCH at j=${bad}: spec id ${st} vs eager id ${et}\n") catch { _ => () }
+        std.sys.Stdio.write_out("  ${arm} plen ${plen} spec stream:") catch { _ => () }
+        for j in 0..want {
+            let t = spec[j]
+            std.sys.Stdio.write_out(" ${t}") catch { _ => () }
+        }
+        std.sys.Stdio.write_out("\n  ${arm} plen ${plen} eager stream:") catch { _ => () }
+        for j in 0..want {
+            let t = eager[j]
+            std.sys.Stdio.write_out(" ${t}") catch { _ => () }
+        }
+        std.sys.Stdio.write_out("\n") catch { _ => () }
+    }
+    bad
+}
+
+test "r2d g1 (GPU, flag-off window): at prompts 2100 and 4200 (ring wrap), spec output is token-identical to non-spec with BLOOD_SPEC_DRAFT unset" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        // s64 fix: this is the flag-OFF window arm -- with BLOOD_SPEC_DRAFT on there is
+        // nothing to compare here (the flag-on window runs g2), so the arm refuses/skips
+        // instead of failing, like the other flag-conditional arms (zz_s48_serve16).
+        if spec_draft_on() {
+            std.sys.Stdio.write_out("  SKIP: BLOOD_SPEC_DRAFT on -- the flag-off arm runs in the flag-off window; the flag-on window runs g2\n")?
+            return
+        }
+        // s68: assert the parse mirror, not the flag value -- in this flag-off window
+        // BLOOD_SPEC_DRAFT=false (or unset) must be accepted, exactly like arm 1's mirror
+        assert spec_draft_on() == spec_draft_parse(std.sys.Env.var("BLOOD_SPEC_DRAFT"))
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        let want = 24u64
+        // s67: print the env the arm runs under, exactly like zz_s36 g1's env line
+        std.sys.Stdio.write_out("  r2d env: BLOOD_KV_I16=${kv_i16_on()} BLOOD_SPEC_K=${spec_k_env()} BLOOD_SPEC_W=${spec_w_env()} ALWAYS=${spec_always_on()} FEED=${spec_feed_on()} BLOOD_SPEC_DRAFT=${spec_draft_on()}\n") catch { _ => () }
+        for plen in [2100u64, 4200u64] {
+            let (eager, epos, _, _) = r2d_pair(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, false) catch { failure => { p.close()?; fail failure } }
+            let (spec, spos, runs, toks) = r2d_pair(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, true) catch { failure => { p.close()?; fail failure } }
+            std.sys.Stdio.write_out("  r2d g1 plen ${plen}: eager ${eager.len()} toks, spec ${spec.len()} toks, verifies ${runs}, accepted ${toks}\n") catch { _ => () }
+            assert eager.len() == want
+            assert spec.len() == want
+            // s67: zz_s36 g1's position assert, on both arms
+            assert epos == plen + want
+            assert spos == plen + want
+            assert runs > 0u64
+            // s66: on a mismatch, say where and what first (first differing index + both
+            // streams' ids), then the identity assert below fires as before
+            assert r2d_report("r2d g1", plen, spec.view_of(), eager.view_of(), want) == want
+            for j in 0..want {
+                assert spec[j] == eager[j]
+            }
+        }
+        p.close()?
+    }
+}
+
+test "r2d g2 (GPU, flag-on window BLOOD_SPEC_DRAFT=1): at prompts 2100 and 4200, the DFlash-proposed spec lane is still token-identical to non-spec greedy" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        // s64 fix: this is the flag-ON window arm -- with BLOOD_SPEC_DRAFT unset the
+        // DFlash propose never runs (the flag-off path is the stock n-gram drafter,
+        // covered by g1 and arm 4), so the arm refuses/skips instead of failing,
+        // like the other flag-conditional arms (zz_s48_serve16).
+        if !spec_draft_on() {
+            std.sys.Stdio.write_out("  SKIP: BLOOD_SPEC_DRAFT unset -- the DFlash arm runs in the flag-on window (BLOOD_SPEC_DRAFT=1); flag-off propose is the stock n-gram drafter (g1, arm 4)\n")?
+            return
+        }
+        // s68: the parse mirror, not the flag value, so the assert holds whichever window ran
+        assert spec_draft_on() == spec_draft_parse(std.sys.Env.var("BLOOD_SPEC_DRAFT"))
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let nd = dev_load_dflash(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        std.sys.Stdio.write_out("  r2d g2: dev_load_dflash uploaded ${nd} groups, ${dflash_nvfp4_bytes()} B; card free ${cuda.Gpu.info()?.free_bytes} B\n") catch { _ => () }
+        assert nd == 40u64
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
+
+        let want = 24u64
+        // s67: print the env the arm runs under, exactly like zz_s36 g1's env line
+        std.sys.Stdio.write_out("  r2d env: BLOOD_KV_I16=${kv_i16_on()} BLOOD_SPEC_K=${spec_k_env()} BLOOD_SPEC_W=${spec_w_env()} ALWAYS=${spec_always_on()} FEED=${spec_feed_on()} BLOOD_SPEC_DRAFT=${spec_draft_on()}\n") catch { _ => () }
+        for plen in [2100u64, 4200u64] {
+            let (eager, epos, _, _) = r2d_pair(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, false) catch { failure => { p.close()?; fail failure } }
+            let (spec, spos, runs, toks) = r2d_pair(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, true) catch { failure => { p.close()?; fail failure } }
+            std.sys.Stdio.write_out("  r2d g2 plen ${plen}: eager ${eager.len()} toks, spec ${spec.len()} toks, verifies ${runs}, accepted ${toks}\n") catch { _ => () }
+            assert eager.len() == want
+            assert spec.len() == want
+            // s67: zz_s36 g1's position assert, on both arms
+            assert epos == plen + want
+            assert spos == plen + want
+            assert runs > 0u64
+            // lossless: the DFlash-proposed lane answers the eager arm token for token, at a
+            // wrapping context, with the draft model on. s66: on a mismatch, report the first
+            // differing index and both streams' ids before the assert fires.
+            assert r2d_report("r2d g2", plen, spec.view_of(), eager.view_of(), want) == want
+            for j in 0..want {
+                assert spec[j] == eager[j]
+            }
+        }
+        p.close()?
+    }
+}

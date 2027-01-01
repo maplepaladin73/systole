@@ -1,0 +1,2224 @@
+/// The pack's DFlash-2 draft model (`dflash.*`) and the draft-forward propose, behind
+/// `BLOOD_SPEC_DRAFT` (default OFF — unset leaves every path byte-identical to main).
+///
+/// Design doc: `docs/SPEC-DRAFT-STUDY.md` on the study branch (PR #94; WORKPLAN-R2 item D1,
+/// PR #91). The production pack carries Meta's DFlash-2 assistant as 125 `dflash.*` tensors
+/// (~1.87 GB) with full geometry in the pack `meta` section's `gguf_kv` (`museglimmer.dflash.*`):
+/// five non-causal sliding-window draft layers over five tapped target layers [1,13,25,37,49],
+/// a rank-256 bilinear candidate selector with top-16, two-tap dynamic convolutions around the
+/// attention and MLP of every draft layer, and no embedding or head of its own — it reads the
+/// model's `token_embd` and `output`.
+///
+/// What this file lands (steps 1-2 of the study):
+///
+///   * Step 1 (scaffold): the `dflash.*` group table below (offsets/shapes/kinds/scales inside
+///     the `gguf` section, generated from the pack's own `meta` and asserted against it by the
+///     zz gate), `dev_load_dflash` (glimmer_device.blood) uploading the NVFP4 groups to the card
+///     exactly like `dev_load_all` does the main group, `dflash_host_load` reading the BF16/F32
+///     groups (norms, convolutions, selector) to host f32 — the same split the main model uses —
+///     and the memory budget math against the 32.6 GB card.
+///   * Step 2 (propose): `dflash_propose` runs one draft block of 16 rows (the anchor token, then
+///     15 mask tokens 201818) through the five draft layers — the tap projection `dflash.fc.*`
+///     summed and `hidden_norm`-ed into the anchor feature, committed per draft layer into the
+///     lane's drafter KV ring keyed (k_norm, RoPE) at the anchor position; per layer the two-tap
+///     conv around attention and MLP, windowed non-causal attention over the ring plus the block;
+///     the block is scored by the model's head `output` (before OUT_MULT/LOGIT_CAP) and the
+///     rank-256 selector walks the per-row top-16 candidates greedily. The chain it returns feeds
+///     the EXISTING W-wide verify (`spec_tokens`/`spec_accept`/`spec_take` in glimmer_lanes.blood,
+///     unchanged): `draft[0]` is still the lane's own stored-logits token, so acceptance stays
+///     lossless whatever the draft proposes — the zz g2 gate proves token-identity against
+///     non-spec greedy.
+///
+/// Deliberate simplifications of this pass, all behind the flag (step 3 items):
+///
+///   * The tap is the anchor token's embedding row (a fixed hidden tap), projected by all five
+///     `fc` blocks and summed. The study's five in-forward taps at layers [1,13,25,37,49] — hooks in
+///     `forward_looped_res4`/`forward_prefill`/`forward_prefill64` after those layers — remain
+///     step 3, together with the GPU oracle arm (tap product vs a numpy golden).
+///   * The draft-layer attention, the two-tap convs and the selector walk run on the host in
+///     PURE Blood (no blas service): needs propagate to every caller in Blood, so anything the
+///     lanes schedule can reach must stay blas-free for batch_step_duty* to keep origin/main's
+///     exact needs set — the s62 flag-off regression was exactly that ripple. Only the NVFP4
+///     weight GEMMs and the head run on the card via `gemm_nvfp4_p64`. The drafter's 8-KV-head
+///     non-causal block attention needs its own kernel (the shipped H32 batch kernel is the
+///     model's 2-KV-head causal one) — that kernel is step 3; the host ring here is the same
+///     `window + block` cell semantics.
+///   * `dflash.fc.*` are stored `nvfp4_columns` (the release matrix's five column blocks); they
+///     are read with the same (k, rows) convention as every other NVFP4 tensor. The step-3 oracle
+///     arm double-checks the orientation against a reference.
+///
+/// The n-gram drafter (glimmer_draft.blood) stays the default; with BLOOD_SPEC_DRAFT unset no
+/// dflash byte is read, no buffer is allocated and no flag is consulted beyond one env read.
+namespace glimmer
+
+// ------------------------------------------------------------------------------------------------
+// Geometry, from the pack `meta.gguf_kv` `museglimmer.dflash.*` (asserted against the real pack by
+// the zz gate's pack arm).
+// ------------------------------------------------------------------------------------------------
+
+pub const DFLASH_BLOCKS: u64 = 5u64
+pub const DFLASH_BLOCK: u64 = 16u64
+pub const DFLASH_MASK: u32 = 201818u32
+/// The tapped target layers, in `fc` order: [1,13,25,37,49].
+pub const DFLASH_TAPS: [u64; 5] = [1u64, 13u64, 25u64, 37u64, 49u64]
+pub const DFLASH_CONV_TAPS: u64 = 2u64
+/// `conv_group` is the group SIZE: 16 elements share one delta coefficient.
+pub const DFLASH_CONV_GROUP: u64 = 16u64
+pub const DFLASH_NUM_GROUPS: u64 = EMBED / DFLASH_CONV_GROUP          // 416
+/// The conv projection's output width: 2 sides x taps x groups.
+pub const DFLASH_CONV_OUT: u64 = 2u64 * DFLASH_CONV_TAPS * DFLASH_NUM_GROUPS   // 1664
+pub const DFLASH_SEL_RANK: u64 = 256u64
+/// bf16 conv GEMM split-K: the row blocks x splits fill the card (26 x 6 = 156 of 170 SMs)
+/// instead of leaving the 26-block grid latency-bound (0.19 ms -> ~0.03 ms a call).
+pub const DFLASH_CONV_SPLIT: u64 = 6u64
+/// selector hidden projection split-K (4 row blocks x 8 = 32 blocks)
+pub const DFLASH_SEL_SPLIT: u64 = 8u64
+pub const DFLASH_SEL_TOPK: u64 = 16u64
+pub const DFLASH_WINDOW: u64 = 2048u64
+pub const DFLASH_N_HEAD: u64 = 32u64
+pub const DFLASH_N_HEAD_KV: u64 = 8u64
+pub const DFLASH_KV_DIM: u64 = DFLASH_N_HEAD_KV * HEAD_DIM              // 1024
+pub const DFLASH_Q_DIM: u64 = DFLASH_N_HEAD * HEAD_DIM                 // 4096
+pub const DFLASH_ROPE_BASE: f32 = 500000f32
+pub const DFLASH_EPS: f32 = 9.99999975e-06f32
+
+// ------------------------------------------------------------------------------------------------
+// The `dflash.*` group table: 125 entries, generated from the pack's `meta.tensors` (the zz gate's
+// pack arm re-reads the pack and asserts every row of this table against it). Layout:
+//   0..10    fc.0..fc.4, weight then scale          df_fc_w(j) / df_fc_s(j)
+//   10..120  five blocks x 22 groups                 df_blk(b, fam)
+//   120..125 hidden_norm, norm, selector hidden/pred/succ
+// ------------------------------------------------------------------------------------------------
+
+/// One `dflash.*` tensor's place in the `gguf` section.
+@derive(Copy)
+pub struct DflashGroup {
+    pub offset: u64,
+    pub kind: u8,
+    pub k: u64,
+    pub rows: u64,
+    /// For NVFP4 groups, the offset of the F32 `weight_scale_2` tensor; 0 otherwise.
+    pub scale_off: u64,
+    /// The tensor's byte length in the section, as `meta.tensors` records it.
+    pub bytes: u64,
+}
+
+pub const DFK_NVFP4: u8 = 2u8
+pub const DFK_BF16: u8 = 3u8
+pub const DFK_F32: u8 = 4u8
+
+pub const DFLASH_GROUPS: u64 = 125u64
+
+pub const DF_BLK_GROUPS: u64 = 22u64
+pub const DF_FC_BASE: u64 = 0u64
+pub const DF_BLK_BASE: u64 = 10u64
+pub const DF_G_BASE: u64 = 120u64
+
+pub fn df_fc_w(j: u64) -> u64 { DF_FC_BASE + 2u64 * j }
+pub fn df_fc_s(j: u64) -> u64 { DF_FC_BASE + 2u64 * j + 1u64 }
+pub fn df_blk(b: u64, fam: u64) -> u64 { DF_BLK_BASE + b * DF_BLK_GROUPS + fam }
+
+/// Per-block family ids (the 22 groups of one `dflash.blk.b`).
+pub const DF_ATTN_NORM: u64 = 0u64
+pub const DF_ATTN_Q_NORM: u64 = 1u64
+pub const DF_ATTN_K_NORM: u64 = 2u64
+pub const DF_POST_NORM: u64 = 3u64
+pub const DF_ATTN_Q: u64 = 4u64
+pub const DF_ATTN_Q_S: u64 = 5u64
+pub const DF_ATTN_K: u64 = 6u64
+pub const DF_ATTN_K_S: u64 = 7u64
+pub const DF_ATTN_V: u64 = 8u64
+pub const DF_ATTN_V_S: u64 = 9u64
+pub const DF_ATTN_O: u64 = 10u64
+pub const DF_ATTN_O_S: u64 = 11u64
+pub const DF_ATTN_CONV_W: u64 = 12u64
+pub const DF_ATTN_CONV_B: u64 = 13u64
+pub const DF_FFN_GATE: u64 = 14u64
+pub const DF_FFN_GATE_S: u64 = 15u64
+pub const DF_FFN_UP: u64 = 16u64
+pub const DF_FFN_UP_S: u64 = 17u64
+pub const DF_FFN_DOWN: u64 = 18u64
+pub const DF_FFN_DOWN_S: u64 = 19u64
+pub const DF_FFN_CONV_W: u64 = 20u64
+pub const DF_FFN_CONV_B: u64 = 21u64
+
+/// The five global groups.
+pub const DF_HIDDEN_NORM: u64 = DF_G_BASE + 0u64
+pub const DF_FINAL_NORM: u64 = DF_G_BASE + 1u64
+pub const DF_SEL_HIDDEN: u64 = DF_G_BASE + 2u64
+pub const DF_SEL_PRED: u64 = DF_G_BASE + 3u64
+pub const DF_SEL_SUCC: u64 = DF_G_BASE + 4u64
+
+/// The group table itself. The trailing arm is unreachable for i < DFLASH_GROUPS.
+pub fn dflash_group(i: u64) -> DflashGroup {
+    match i {
+0u64 => DflashGroup { offset: 15673147392u64, kind: 2u8, k: 6656u64, rows: 6656u64, scale_off: 15698067456u64, bytes: 24920064u64 }, // dflash.fc.0.weight
+        1u64 => DflashGroup { offset: 15698067456u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.fc.0.scale
+        2u64 => DflashGroup { offset: 15698071552u64, kind: 2u8, k: 6656u64, rows: 6656u64, scale_off: 15722991616u64, bytes: 24920064u64 }, // dflash.fc.1.weight
+        3u64 => DflashGroup { offset: 15722991616u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.fc.1.scale
+        4u64 => DflashGroup { offset: 15722995712u64, kind: 2u8, k: 6656u64, rows: 6656u64, scale_off: 15747915776u64, bytes: 24920064u64 }, // dflash.fc.2.weight
+        5u64 => DflashGroup { offset: 15747915776u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.fc.2.scale
+        6u64 => DflashGroup { offset: 15747919872u64, kind: 2u8, k: 6656u64, rows: 6656u64, scale_off: 15772839936u64, bytes: 24920064u64 }, // dflash.fc.3.weight
+        7u64 => DflashGroup { offset: 15772839936u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.fc.3.scale
+        8u64 => DflashGroup { offset: 15772844032u64, kind: 2u8, k: 6656u64, rows: 6656u64, scale_off: 15797764096u64, bytes: 24920064u64 }, // dflash.fc.4.weight
+        9u64 => DflashGroup { offset: 15797764096u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.fc.4.scale
+        10u64 => DflashGroup { offset: 16008105984u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.0.attn_norm.weight
+        11u64 => DflashGroup { offset: 16008138752u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.0.attn_q_norm.weight
+        12u64 => DflashGroup { offset: 16008142848u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.0.attn_k_norm.weight
+        13u64 => DflashGroup { offset: 16008122368u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.0.post_attention_norm.weight
+        14u64 => DflashGroup { offset: 16052555776u64, kind: 2u8, k: 6656u64, rows: 4096u64, scale_off: 16067891200u64, bytes: 15335424u64 }, // dflash.blk.0.attn_q.weight
+        15u64 => DflashGroup { offset: 16067891200u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.0.attn_q.scale
+        16u64 => DflashGroup { offset: 16067895296u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 16071729152u64, bytes: 3833856u64 }, // dflash.blk.0.attn_k.weight
+        17u64 => DflashGroup { offset: 16071729152u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.0.attn_k.scale
+        18u64 => DflashGroup { offset: 16071733248u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 16075567104u64, bytes: 3833856u64 }, // dflash.blk.0.attn_v.weight
+        19u64 => DflashGroup { offset: 16075567104u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.0.attn_v.scale
+        20u64 => DflashGroup { offset: 16075571200u64, kind: 2u8, k: 4096u64, rows: 6656u64, scale_off: 16090906624u64, bytes: 15335424u64 }, // dflash.blk.0.attn_output.weight
+        21u64 => DflashGroup { offset: 16090906624u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.0.attn_output.scale
+        22u64 => DflashGroup { offset: 16008200192u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.0.attn_conv.weight
+        23u64 => DflashGroup { offset: 16008146944u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.0.attn_conv.base
+        24u64 => DflashGroup { offset: 16090910720u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 16165670912u64, bytes: 74760192u64 }, // dflash.blk.0.ffn_gate.weight
+        25u64 => DflashGroup { offset: 16165670912u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.0.ffn_gate.scale
+        26u64 => DflashGroup { offset: 16165675008u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 16240435200u64, bytes: 74760192u64 }, // dflash.blk.0.ffn_up.weight
+        27u64 => DflashGroup { offset: 16240435200u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.0.ffn_up.scale
+        28u64 => DflashGroup { offset: 16240439296u64, kind: 2u8, k: 19968u64, rows: 6656u64, scale_off: 16315199488u64, bytes: 74760192u64 }, // dflash.blk.0.ffn_down.weight
+        29u64 => DflashGroup { offset: 16315199488u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.0.ffn_down.scale
+        30u64 => DflashGroup { offset: 16030404608u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.0.ffn_conv.weight
+        31u64 => DflashGroup { offset: 16030351360u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.0.ffn_conv.base
+        32u64 => DflashGroup { offset: 16315203584u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.1.attn_norm.weight
+        33u64 => DflashGroup { offset: 16315236352u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.1.attn_q_norm.weight
+        34u64 => DflashGroup { offset: 16315240448u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.1.attn_k_norm.weight
+        35u64 => DflashGroup { offset: 16315219968u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.1.post_attention_norm.weight
+        36u64 => DflashGroup { offset: 16359653376u64, kind: 2u8, k: 6656u64, rows: 4096u64, scale_off: 16374988800u64, bytes: 15335424u64 }, // dflash.blk.1.attn_q.weight
+        37u64 => DflashGroup { offset: 16374988800u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.1.attn_q.scale
+        38u64 => DflashGroup { offset: 16374992896u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 16378826752u64, bytes: 3833856u64 }, // dflash.blk.1.attn_k.weight
+        39u64 => DflashGroup { offset: 16378826752u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.1.attn_k.scale
+        40u64 => DflashGroup { offset: 16378830848u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 16382664704u64, bytes: 3833856u64 }, // dflash.blk.1.attn_v.weight
+        41u64 => DflashGroup { offset: 16382664704u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.1.attn_v.scale
+        42u64 => DflashGroup { offset: 16382668800u64, kind: 2u8, k: 4096u64, rows: 6656u64, scale_off: 16398004224u64, bytes: 15335424u64 }, // dflash.blk.1.attn_output.weight
+        43u64 => DflashGroup { offset: 16398004224u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.1.attn_output.scale
+        44u64 => DflashGroup { offset: 16315297792u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.1.attn_conv.weight
+        45u64 => DflashGroup { offset: 16315244544u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.1.attn_conv.base
+        46u64 => DflashGroup { offset: 16398008320u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 16472768512u64, bytes: 74760192u64 }, // dflash.blk.1.ffn_gate.weight
+        47u64 => DflashGroup { offset: 16472768512u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.1.ffn_gate.scale
+        48u64 => DflashGroup { offset: 16472772608u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 16547532800u64, bytes: 74760192u64 }, // dflash.blk.1.ffn_up.weight
+        49u64 => DflashGroup { offset: 16547532800u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.1.ffn_up.scale
+        50u64 => DflashGroup { offset: 16547536896u64, kind: 2u8, k: 19968u64, rows: 6656u64, scale_off: 16622297088u64, bytes: 74760192u64 }, // dflash.blk.1.ffn_down.weight
+        51u64 => DflashGroup { offset: 16622297088u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.1.ffn_down.scale
+        52u64 => DflashGroup { offset: 16337502208u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.1.ffn_conv.weight
+        53u64 => DflashGroup { offset: 16337448960u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.1.ffn_conv.base
+        54u64 => DflashGroup { offset: 16622301184u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.2.attn_norm.weight
+        55u64 => DflashGroup { offset: 16622333952u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.2.attn_q_norm.weight
+        56u64 => DflashGroup { offset: 16622338048u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.2.attn_k_norm.weight
+        57u64 => DflashGroup { offset: 16622317568u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.2.post_attention_norm.weight
+        58u64 => DflashGroup { offset: 16666750976u64, kind: 2u8, k: 6656u64, rows: 4096u64, scale_off: 16682086400u64, bytes: 15335424u64 }, // dflash.blk.2.attn_q.weight
+        59u64 => DflashGroup { offset: 16682086400u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.2.attn_q.scale
+        60u64 => DflashGroup { offset: 16682090496u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 16685924352u64, bytes: 3833856u64 }, // dflash.blk.2.attn_k.weight
+        61u64 => DflashGroup { offset: 16685924352u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.2.attn_k.scale
+        62u64 => DflashGroup { offset: 16685928448u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 16689762304u64, bytes: 3833856u64 }, // dflash.blk.2.attn_v.weight
+        63u64 => DflashGroup { offset: 16689762304u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.2.attn_v.scale
+        64u64 => DflashGroup { offset: 16689766400u64, kind: 2u8, k: 4096u64, rows: 6656u64, scale_off: 16705101824u64, bytes: 15335424u64 }, // dflash.blk.2.attn_output.weight
+        65u64 => DflashGroup { offset: 16705101824u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.2.attn_output.scale
+        66u64 => DflashGroup { offset: 16622395392u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.2.attn_conv.weight
+        67u64 => DflashGroup { offset: 16622342144u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.2.attn_conv.base
+        68u64 => DflashGroup { offset: 16705105920u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 16779866112u64, bytes: 74760192u64 }, // dflash.blk.2.ffn_gate.weight
+        69u64 => DflashGroup { offset: 16779866112u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.2.ffn_gate.scale
+        70u64 => DflashGroup { offset: 16779870208u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 16854630400u64, bytes: 74760192u64 }, // dflash.blk.2.ffn_up.weight
+        71u64 => DflashGroup { offset: 16854630400u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.2.ffn_up.scale
+        72u64 => DflashGroup { offset: 16854634496u64, kind: 2u8, k: 19968u64, rows: 6656u64, scale_off: 16929394688u64, bytes: 74760192u64 }, // dflash.blk.2.ffn_down.weight
+        73u64 => DflashGroup { offset: 16929394688u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.2.ffn_down.scale
+        74u64 => DflashGroup { offset: 16644599808u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.2.ffn_conv.weight
+        75u64 => DflashGroup { offset: 16644546560u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.2.ffn_conv.base
+        76u64 => DflashGroup { offset: 16929398784u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.3.attn_norm.weight
+        77u64 => DflashGroup { offset: 16929431552u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.3.attn_q_norm.weight
+        78u64 => DflashGroup { offset: 16929435648u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.3.attn_k_norm.weight
+        79u64 => DflashGroup { offset: 16929415168u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.3.post_attention_norm.weight
+        80u64 => DflashGroup { offset: 16973848576u64, kind: 2u8, k: 6656u64, rows: 4096u64, scale_off: 16989184000u64, bytes: 15335424u64 }, // dflash.blk.3.attn_q.weight
+        81u64 => DflashGroup { offset: 16989184000u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.3.attn_q.scale
+        82u64 => DflashGroup { offset: 16989188096u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 16993021952u64, bytes: 3833856u64 }, // dflash.blk.3.attn_k.weight
+        83u64 => DflashGroup { offset: 16993021952u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.3.attn_k.scale
+        84u64 => DflashGroup { offset: 16993026048u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 16996859904u64, bytes: 3833856u64 }, // dflash.blk.3.attn_v.weight
+        85u64 => DflashGroup { offset: 16996859904u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.3.attn_v.scale
+        86u64 => DflashGroup { offset: 16996864000u64, kind: 2u8, k: 4096u64, rows: 6656u64, scale_off: 17012199424u64, bytes: 15335424u64 }, // dflash.blk.3.attn_output.weight
+        87u64 => DflashGroup { offset: 17012199424u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.3.attn_output.scale
+        88u64 => DflashGroup { offset: 16929492992u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.3.attn_conv.weight
+        89u64 => DflashGroup { offset: 16929439744u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.3.attn_conv.base
+        90u64 => DflashGroup { offset: 17012203520u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 17086963712u64, bytes: 74760192u64 }, // dflash.blk.3.ffn_gate.weight
+        91u64 => DflashGroup { offset: 17086963712u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.3.ffn_gate.scale
+        92u64 => DflashGroup { offset: 17086967808u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 17161728000u64, bytes: 74760192u64 }, // dflash.blk.3.ffn_up.weight
+        93u64 => DflashGroup { offset: 17161728000u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.3.ffn_up.scale
+        94u64 => DflashGroup { offset: 17161732096u64, kind: 2u8, k: 19968u64, rows: 6656u64, scale_off: 17236492288u64, bytes: 74760192u64 }, // dflash.blk.3.ffn_down.weight
+        95u64 => DflashGroup { offset: 17236492288u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.3.ffn_down.scale
+        96u64 => DflashGroup { offset: 16951697408u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.3.ffn_conv.weight
+        97u64 => DflashGroup { offset: 16951644160u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.3.ffn_conv.base
+        98u64 => DflashGroup { offset: 17236496384u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.4.attn_norm.weight
+        99u64 => DflashGroup { offset: 17236529152u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.4.attn_q_norm.weight
+        100u64 => DflashGroup { offset: 17236533248u64, kind: 3u8, k: 128u64, rows: 1u64, scale_off: 0u64, bytes: 256u64 }, // dflash.blk.4.attn_k_norm.weight
+        101u64 => DflashGroup { offset: 17236512768u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.blk.4.post_attention_norm.weight
+        102u64 => DflashGroup { offset: 17280946176u64, kind: 2u8, k: 6656u64, rows: 4096u64, scale_off: 17296281600u64, bytes: 15335424u64 }, // dflash.blk.4.attn_q.weight
+        103u64 => DflashGroup { offset: 17296281600u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.4.attn_q.scale
+        104u64 => DflashGroup { offset: 17296285696u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 17300119552u64, bytes: 3833856u64 }, // dflash.blk.4.attn_k.weight
+        105u64 => DflashGroup { offset: 17300119552u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.4.attn_k.scale
+        106u64 => DflashGroup { offset: 17300123648u64, kind: 2u8, k: 6656u64, rows: 1024u64, scale_off: 17303957504u64, bytes: 3833856u64 }, // dflash.blk.4.attn_v.weight
+        107u64 => DflashGroup { offset: 17303957504u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.4.attn_v.scale
+        108u64 => DflashGroup { offset: 17303961600u64, kind: 2u8, k: 4096u64, rows: 6656u64, scale_off: 17319297024u64, bytes: 15335424u64 }, // dflash.blk.4.attn_output.weight
+        109u64 => DflashGroup { offset: 17319297024u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.4.attn_output.scale
+        110u64 => DflashGroup { offset: 17236590592u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.4.attn_conv.weight
+        111u64 => DflashGroup { offset: 17236537344u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.4.attn_conv.base
+        112u64 => DflashGroup { offset: 17319301120u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 17394061312u64, bytes: 74760192u64 }, // dflash.blk.4.ffn_gate.weight
+        113u64 => DflashGroup { offset: 17394061312u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.4.ffn_gate.scale
+        114u64 => DflashGroup { offset: 17394065408u64, kind: 2u8, k: 6656u64, rows: 19968u64, scale_off: 17468825600u64, bytes: 74760192u64 }, // dflash.blk.4.ffn_up.weight
+        115u64 => DflashGroup { offset: 17468825600u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.4.ffn_up.scale
+        116u64 => DflashGroup { offset: 17468829696u64, kind: 2u8, k: 19968u64, rows: 6656u64, scale_off: 17543589888u64, bytes: 74760192u64 }, // dflash.blk.4.ffn_down.weight
+        117u64 => DflashGroup { offset: 17543589888u64, kind: 4u8, k: 1u64, rows: 1u64, scale_off: 0u64, bytes: 4u64 }, // dflash.blk.4.ffn_down.scale
+        118u64 => DflashGroup { offset: 17258795008u64, kind: 3u8, k: 6656u64, rows: 1664u64, scale_off: 0u64, bytes: 22151168u64 }, // dflash.blk.4.ffn_conv.weight
+        119u64 => DflashGroup { offset: 17258741760u64, kind: 3u8, k: 6656u64, rows: 4u64, scale_off: 0u64, bytes: 53248u64 }, // dflash.blk.4.ffn_conv.base
+        120u64 => DflashGroup { offset: 15797768192u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.hidden_norm.weight
+        121u64 => DflashGroup { offset: 15797784576u64, kind: 3u8, k: 6656u64, rows: 1u64, scale_off: 0u64, bytes: 13312u64 }, // dflash.norm.weight
+        122u64 => DflashGroup { offset: 15797800960u64, kind: 3u8, k: 6656u64, rows: 256u64, scale_off: 0u64, bytes: 3407872u64 }, // dflash.selector.hidden.weight
+        123u64 => DflashGroup { offset: 15801208832u64, kind: 3u8, k: 256u64, rows: 202048u64, scale_off: 0u64, bytes: 103448576u64 }, // dflash.selector.pred
+        124u64 => DflashGroup { offset: 15904657408u64, kind: 3u8, k: 256u64, rows: 202048u64, scale_off: 0u64, bytes: 103448576u64 }, // dflash.selector.succ
+        _ => DflashGroup { offset: 0u64, kind: 0u8, k: 0u64, rows: 0u64, scale_off: 0u64, bytes: 0u64 },
+    }
+}
+
+/// The group's pack name, for the zz gate's pack arm (generated with the table).
+pub fn dflash_name(i: u64) -> str {
+    match i {
+        0u64 => "dflash.fc.0.weight",
+        1u64 => "dflash.fc.0.scale",
+        2u64 => "dflash.fc.1.weight",
+        3u64 => "dflash.fc.1.scale",
+        4u64 => "dflash.fc.2.weight",
+        5u64 => "dflash.fc.2.scale",
+        6u64 => "dflash.fc.3.weight",
+        7u64 => "dflash.fc.3.scale",
+        8u64 => "dflash.fc.4.weight",
+        9u64 => "dflash.fc.4.scale",
+        10u64 => "dflash.blk.0.attn_norm.weight",
+        11u64 => "dflash.blk.0.attn_q_norm.weight",
+        12u64 => "dflash.blk.0.attn_k_norm.weight",
+        13u64 => "dflash.blk.0.post_attention_norm.weight",
+        14u64 => "dflash.blk.0.attn_q.weight",
+        15u64 => "dflash.blk.0.attn_q.scale",
+        16u64 => "dflash.blk.0.attn_k.weight",
+        17u64 => "dflash.blk.0.attn_k.scale",
+        18u64 => "dflash.blk.0.attn_v.weight",
+        19u64 => "dflash.blk.0.attn_v.scale",
+        20u64 => "dflash.blk.0.attn_output.weight",
+        21u64 => "dflash.blk.0.attn_output.scale",
+        22u64 => "dflash.blk.0.attn_conv.weight",
+        23u64 => "dflash.blk.0.attn_conv.base",
+        24u64 => "dflash.blk.0.ffn_gate.weight",
+        25u64 => "dflash.blk.0.ffn_gate.scale",
+        26u64 => "dflash.blk.0.ffn_up.weight",
+        27u64 => "dflash.blk.0.ffn_up.scale",
+        28u64 => "dflash.blk.0.ffn_down.weight",
+        29u64 => "dflash.blk.0.ffn_down.scale",
+        30u64 => "dflash.blk.0.ffn_conv.weight",
+        31u64 => "dflash.blk.0.ffn_conv.base",
+        32u64 => "dflash.blk.1.attn_norm.weight",
+        33u64 => "dflash.blk.1.attn_q_norm.weight",
+        34u64 => "dflash.blk.1.attn_k_norm.weight",
+        35u64 => "dflash.blk.1.post_attention_norm.weight",
+        36u64 => "dflash.blk.1.attn_q.weight",
+        37u64 => "dflash.blk.1.attn_q.scale",
+        38u64 => "dflash.blk.1.attn_k.weight",
+        39u64 => "dflash.blk.1.attn_k.scale",
+        40u64 => "dflash.blk.1.attn_v.weight",
+        41u64 => "dflash.blk.1.attn_v.scale",
+        42u64 => "dflash.blk.1.attn_output.weight",
+        43u64 => "dflash.blk.1.attn_output.scale",
+        44u64 => "dflash.blk.1.attn_conv.weight",
+        45u64 => "dflash.blk.1.attn_conv.base",
+        46u64 => "dflash.blk.1.ffn_gate.weight",
+        47u64 => "dflash.blk.1.ffn_gate.scale",
+        48u64 => "dflash.blk.1.ffn_up.weight",
+        49u64 => "dflash.blk.1.ffn_up.scale",
+        50u64 => "dflash.blk.1.ffn_down.weight",
+        51u64 => "dflash.blk.1.ffn_down.scale",
+        52u64 => "dflash.blk.1.ffn_conv.weight",
+        53u64 => "dflash.blk.1.ffn_conv.base",
+        54u64 => "dflash.blk.2.attn_norm.weight",
+        55u64 => "dflash.blk.2.attn_q_norm.weight",
+        56u64 => "dflash.blk.2.attn_k_norm.weight",
+        57u64 => "dflash.blk.2.post_attention_norm.weight",
+        58u64 => "dflash.blk.2.attn_q.weight",
+        59u64 => "dflash.blk.2.attn_q.scale",
+        60u64 => "dflash.blk.2.attn_k.weight",
+        61u64 => "dflash.blk.2.attn_k.scale",
+        62u64 => "dflash.blk.2.attn_v.weight",
+        63u64 => "dflash.blk.2.attn_v.scale",
+        64u64 => "dflash.blk.2.attn_output.weight",
+        65u64 => "dflash.blk.2.attn_output.scale",
+        66u64 => "dflash.blk.2.attn_conv.weight",
+        67u64 => "dflash.blk.2.attn_conv.base",
+        68u64 => "dflash.blk.2.ffn_gate.weight",
+        69u64 => "dflash.blk.2.ffn_gate.scale",
+        70u64 => "dflash.blk.2.ffn_up.weight",
+        71u64 => "dflash.blk.2.ffn_up.scale",
+        72u64 => "dflash.blk.2.ffn_down.weight",
+        73u64 => "dflash.blk.2.ffn_down.scale",
+        74u64 => "dflash.blk.2.ffn_conv.weight",
+        75u64 => "dflash.blk.2.ffn_conv.base",
+        76u64 => "dflash.blk.3.attn_norm.weight",
+        77u64 => "dflash.blk.3.attn_q_norm.weight",
+        78u64 => "dflash.blk.3.attn_k_norm.weight",
+        79u64 => "dflash.blk.3.post_attention_norm.weight",
+        80u64 => "dflash.blk.3.attn_q.weight",
+        81u64 => "dflash.blk.3.attn_q.scale",
+        82u64 => "dflash.blk.3.attn_k.weight",
+        83u64 => "dflash.blk.3.attn_k.scale",
+        84u64 => "dflash.blk.3.attn_v.weight",
+        85u64 => "dflash.blk.3.attn_v.scale",
+        86u64 => "dflash.blk.3.attn_output.weight",
+        87u64 => "dflash.blk.3.attn_output.scale",
+        88u64 => "dflash.blk.3.attn_conv.weight",
+        89u64 => "dflash.blk.3.attn_conv.base",
+        90u64 => "dflash.blk.3.ffn_gate.weight",
+        91u64 => "dflash.blk.3.ffn_gate.scale",
+        92u64 => "dflash.blk.3.ffn_up.weight",
+        93u64 => "dflash.blk.3.ffn_up.scale",
+        94u64 => "dflash.blk.3.ffn_down.weight",
+        95u64 => "dflash.blk.3.ffn_down.scale",
+        96u64 => "dflash.blk.3.ffn_conv.weight",
+        97u64 => "dflash.blk.3.ffn_conv.base",
+        98u64 => "dflash.blk.4.attn_norm.weight",
+        99u64 => "dflash.blk.4.attn_q_norm.weight",
+        100u64 => "dflash.blk.4.attn_k_norm.weight",
+        101u64 => "dflash.blk.4.post_attention_norm.weight",
+        102u64 => "dflash.blk.4.attn_q.weight",
+        103u64 => "dflash.blk.4.attn_q.scale",
+        104u64 => "dflash.blk.4.attn_k.weight",
+        105u64 => "dflash.blk.4.attn_k.scale",
+        106u64 => "dflash.blk.4.attn_v.weight",
+        107u64 => "dflash.blk.4.attn_v.scale",
+        108u64 => "dflash.blk.4.attn_output.weight",
+        109u64 => "dflash.blk.4.attn_output.scale",
+        110u64 => "dflash.blk.4.attn_conv.weight",
+        111u64 => "dflash.blk.4.attn_conv.base",
+        112u64 => "dflash.blk.4.ffn_gate.weight",
+        113u64 => "dflash.blk.4.ffn_gate.scale",
+        114u64 => "dflash.blk.4.ffn_up.weight",
+        115u64 => "dflash.blk.4.ffn_up.scale",
+        116u64 => "dflash.blk.4.ffn_down.weight",
+        117u64 => "dflash.blk.4.ffn_down.scale",
+        118u64 => "dflash.blk.4.ffn_conv.weight",
+        119u64 => "dflash.blk.4.ffn_conv.base",
+        120u64 => "dflash.hidden_norm.weight",
+        121u64 => "dflash.norm.weight",
+        122u64 => "dflash.selector.hidden.weight",
+        123u64 => "dflash.selector.pred",
+        124u64 => "dflash.selector.succ",
+        _ => "",
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Memory budget, pure so the CPU gate asserts the arithmetic against the 32.6 GB card.
+// ------------------------------------------------------------------------------------------------
+
+/// Every `dflash.*` byte in the pack (weights as stored).
+pub fn dflash_weights_bytes() -> u64 {
+    let s = 0u64
+    for i in 0..DFLASH_GROUPS {
+        s = s + dflash_group(i).bytes
+    }
+    s
+}
+
+/// The NVFP4 groups' bytes — what `dev_load_dflash` puts on the card.
+pub fn dflash_nvfp4_bytes() -> u64 {
+    let s = 0u64
+    for i in 0..DFLASH_GROUPS {
+        let g = dflash_group(i)
+        if g.kind == DFK_NVFP4 {
+            s = s + g.bytes
+        }
+    }
+    s
+}
+
+/// The BF16/F32 groups' bytes — read to host f32 by `dflash_host_load` (2 bytes per f32 on host).
+pub fn dflash_raw_bytes() -> u64 {
+    dflash_weights_bytes() - dflash_nvfp4_bytes()
+}
+
+/// Drafter ring cells: the window plus one 64-row commit window, so a rejected draft's rows are
+/// overwritten by the next block before it attends (the basalt `draft_ring_cells = window +
+/// batch_rows` rule). Stage 2: 2048 + 64 = 2112 cells.
+pub const DFLASH_RING_ROWS: u64 = 64u64
+pub const DFLASH_RING_CELLS: u64 = DFLASH_WINDOW + DFLASH_RING_ROWS
+
+/// Cells a lane's ring holds (pure).
+pub fn dflash_ring_cells() -> u64 {
+    DFLASH_RING_CELLS
+}
+
+/// One layer's ring cell: fp16 k and v, `DFLASH_KV_DIM` values each (2 bytes a value).
+pub fn dflash_ring_cell_bytes() -> u64 {
+    2u64 * DFLASH_KV_DIM * 2u64
+}
+
+/// One layer's ring bytes: `cells * cell_bytes`.
+pub fn dflash_ring_layer_bytes() -> u64 {
+    DFLASH_RING_CELLS * dflash_ring_cell_bytes()
+}
+
+/// One lane's whole drafter ring, card bytes: five layers of fp16 k and v (43,253,760 B = 41.25
+/// MiB a lane; 173,015,040 B = 165 MiB for four lanes).
+pub fn dflash_ring_bytes() -> u64 {
+    DFLASH_BLOCKS * dflash_ring_layer_bytes()
+}
+
+/// Element offset of (layer, cell, kv head, dim) in a ring's k or v buffer (u16 elements).
+pub fn dflash_ring_elem(l: u64, cell: u64, h: u64, d: u64) -> u64 {
+    (((l * DFLASH_RING_CELLS + cell) * DFLASH_N_HEAD_KV + h) * HEAD_DIM) + d
+}
+
+/// Byte offset of (layer, cell, kv head, dim) in a ring's k or v buffer.
+pub fn dflash_ring_byte_off(l: u64, cell: u64, h: u64, d: u64) -> u64 {
+    dflash_ring_elem(l, cell, h, d) * 2u64
+}
+
+/// The commit span update, pure (D2 brief section 1.2): `from`/`end` replace per-cell position
+/// tags. `pos == 0` (a prompt's first commit), a jump past `end` (a fresh sequence) or a rewind
+/// below `from` (a rejected draft's rewind) moves `from` to `pos`; otherwise the span grows only
+/// at its end. Returns the new `(from, end)`.
+pub fn dflash_note_commit(from: u64, end: u64, pos: u64, n: u64) -> (u64, u64) {
+    let f = from
+    if pos == 0u64 || pos > end || pos < from {
+        f = pos
+    }
+    (f, pos + n)
+}
+
+/// The attention floor for rows at `pos0`: `clamp(from, 0, pos0)` -- a u64 clamped below is a
+/// min. Cells at or below `min_pos` are masked: a cell's position is known by the span only.
+pub fn dflash_min_pos(from: u64, pos0: u64) -> u64 {
+    if from > pos0 { pos0 } else { from }
+}
+
+/// The engine's non-draft scratch beside the weights and KV (the ~0.7 GB the study books).
+pub const DFLASH_SCRATCH_BYTES: u64 = 734_003_200u64
+/// Headroom the budget demands on top of everything resident (the study's ~4 GB).
+pub const DFLASH_HEADROOM_BYTES: u64 = 4u64 * 1024u64 * 1024u64 * 1024u64
+
+/// The card bytes the draft adds at `lanes` lanes and `taps_cap` tap rows: the dflash NVFP4
+/// groups, the per-lane fp16 rings and the `[5][taps_cap][EMBED]` tap scratch.
+pub fn dflash_draft_card_bytes(lanes: u64, taps_cap: u64) -> u64 {
+    dflash_nvfp4_bytes() + dflash_ring_bytes() * lanes + draft_taps_bytes(taps_cap)
+}
+
+/// The budget check, pure: `card` minus the main group's resident bytes, the KV pair per lane,
+/// the draft's card bytes (dflash NVFP4 groups + per-lane rings + tap scratch), the scratch and
+/// the co-resident workload must leave at least DFLASH_HEADROOM_BYTES.
+pub fn dflash_budget_ok(card: u64, main_nvfp4: u64, kv_pair_lane: u64, lanes: u64, comfy: u64,
+    taps_cap: u64) -> bool {
+    let resident = main_nvfp4 + dflash_draft_card_bytes(lanes, taps_cap)
+        + kv_pair_lane * lanes + DFLASH_SCRATCH_BYTES + comfy
+    resident + DFLASH_HEADROOM_BYTES <= card
+}
+
+/// The headroom the budget check leaves (zero when the resident set exceeds the card).
+pub fn dflash_headroom(card: u64, main_nvfp4: u64, kv_pair_lane: u64, lanes: u64, comfy: u64,
+    taps_cap: u64) -> u64 {
+    let resident = main_nvfp4 + dflash_draft_card_bytes(lanes, taps_cap)
+        + kv_pair_lane * lanes + DFLASH_SCRATCH_BYTES + comfy
+    if resident >= card { 0u64 } else { card - resident }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Host weights (the BF16/F32 groups dequantised once, like the main model's norms).
+// ------------------------------------------------------------------------------------------------
+
+/// The dflash host weights: BF16 tensors as f32, norm weights plain (as stored: the pack's
+/// `dflash.*` RMS norm weights are plain, not centred -- the converter writes them BF16 as stored
+/// and basalt loads them plain, `f32_of_bf16` in its drafter_load.cpp, with no `1 + w`), and every
+/// NVFP4 group's `weight_scale_2` beside the group table for the on-card products. `live` is false
+/// until `dflash_host_load` has run; the flag-off path never allocates any of this.
+pub struct DflashW {
+    pub live: bool,
+    /// One entry per group: the NVFP4 `weight_scale_2`, 0 for the others.
+    pub scale: Vec<f32>,
+    /// Per block: `attn_norm`, `post_attention_norm` (`EMBED` each), `q_norm`, `k_norm`
+    /// (`HEAD_DIM` each) — plain weights as stored.
+    pub attn_norm: Vec<f32>,
+    pub post_norm: Vec<f32>,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    /// The 2*BLOCKS convolution kernel projections, `[DFLASH_CONV_OUT][EMBED]` row-major each.
+    /// Index `which * DFLASH_BLOCKS + b`, `which` 0 = attention conv, 1 = MLP conv.
+    pub conv_w: Vec<f32>,
+    /// The 2*BLOCKS base kernels, `[2*taps][EMBED]` each (memory order of `.base`).
+    pub conv_base: Vec<f32>,
+    pub hidden_norm: Vec<f32>,
+    pub final_norm: Vec<f32>,
+    /// `selector.hidden.weight` as `[SEL_RANK][EMBED]` row-major.
+    pub sel_hidden: Vec<f32>,
+    /// `selector.pred` / `selector.succ` as `[VOCAB][SEL_RANK]` row-major.
+    pub sel_pred: Vec<f32>,
+    pub sel_succ: Vec<f32>,
+    /// The plain norm weights the commit path needs on the card, one buffer:
+    /// `[hidden_norm (EMBED) | k_norm 0..4 (DFLASH_BLOCKS * HEAD_DIM)]` f32 (already `1 + w`).
+    /// Zero handle until `dflash_norms_card` uploads it lazily under the flag; flag off never
+    /// allocates it.
+    pub card_norms: cuda.Buffer,
+    pub norms_card: bool,
+}
+
+/// The empty (flag-off) weight set: no allocation beyond the struct.
+pub fn dflash_w_empty() -> DflashW {
+    DflashW {
+        live: false,
+        scale: Vec.with_capacity(0u64),
+        attn_norm: Vec.with_capacity(0u64),
+        post_norm: Vec.with_capacity(0u64),
+        q_norm: Vec.with_capacity(0u64),
+        k_norm: Vec.with_capacity(0u64),
+        conv_w: Vec.with_capacity(0u64),
+        conv_base: Vec.with_capacity(0u64),
+        hidden_norm: Vec.with_capacity(0u64),
+        final_norm: Vec.with_capacity(0u64),
+        sel_hidden: Vec.with_capacity(0u64),
+        sel_pred: Vec.with_capacity(0u64),
+        sel_succ: Vec.with_capacity(0u64),
+        card_norms: cuda.Buffer { handle: 0u64, bytes: 0u64 },
+        norms_card: false,
+    }
+}
+
+priv fn bf16_f32(lo: u8, hi: u8) -> f32 {
+    std.f32.from_bits((lo.to_u32() << 16u32) | (hi.to_u32() << 24u32))
+}
+
+priv fn le_u32(b: [u8]) -> u32 {
+    assert b.len() >= 4u64
+    b[0].to_u32() | (b[1].to_u32() << 8u32) | (b[2].to_u32() << 16u32) | (b[3].to_u32() << 24u32)
+}
+
+/// One F32 scalar (a `weight_scale_2`) out of the section.
+pub fn dflash_read_scale(p: pack.Pack, g: pack.Section, at: u64) -> f32
+    needs { std.sys.Fs } fails { std.sys.IoError, pack.Status } {
+    let raw = p.read_part(g, at, 4u64)?
+    assert raw.len() >= 4u64
+    std.f32.from_bits(le_u32(raw.view_of()))
+}
+
+/// `n` BF16 values at `offset` dequantised to f32.
+priv fn load_bf16(p: pack.Pack, g: pack.Section, offset: u64, n: u64) -> Vec<f32>
+    needs { std.sys.Fs } fails { std.sys.IoError, pack.Status } {
+    let raw = p.read_part(g, offset, n * 2u64)?
+    let all = raw.view_of()
+    assert all.len() >= n * 2u64
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(bf16_f32(all[i * 2u64], all[i * 2u64 + 1u64]))
+    }
+    out
+}
+
+/// Reads every BF16/F32 `dflash.*` group once, into `DflashW`. Only called under BLOOD_SPEC_DRAFT.
+pub fn dflash_host_load(p: pack.Pack, g: pack.Section) -> DflashW
+    needs { std.sys.Fs } fails { std.sys.IoError, pack.Status } {
+    let w = dflash_w_empty()
+    w.live = true
+    for i in 0..DFLASH_GROUPS {
+        let grp = dflash_group(i)
+        if grp.kind == DFK_NVFP4 {
+            let s = dflash_read_scale(p, g, grp.scale_off)?
+            w.scale.push(s)
+        } else {
+            w.scale.push(0.0f32)
+        }
+    }
+    // s62 fix: the conv arrays are sized ONCE, whole -- 2*BLOCKS kernel projections of
+    // [DFLASH_CONV_OUT][EMBED] and 2*BLOCKS base kernels of [2*taps][EMBED]. The previous pass
+    // pushed the zeros per (block, side) while writing at the whole-array offset, so the second
+    // side's first write landed at (BLOCKS + 0)*C over a Vec of only 2*C entries -- the
+    // bounds_check trap the s62 serve window hit on the first spec:true request
+    // (glimmer_dflash.blood:597, index 55377920 out of len 22151168).
+    assert w.conv_w.len() == 0u64
+    assert w.conv_base.len() == 0u64
+    for _ in 0..2u64 * DFLASH_BLOCKS * DFLASH_CONV_OUT * EMBED {
+        w.conv_w.push(0.0f32)
+    }
+    for _ in 0..2u64 * DFLASH_BLOCKS * 2u64 * DFLASH_CONV_TAPS * EMBED {
+        w.conv_base.push(0.0f32)
+    }
+    for b in 0..DFLASH_BLOCKS {
+        let g0 = dflash_group(df_blk(b, DF_ATTN_NORM))
+        let an = load_bf16(p, g, g0.offset, EMBED)?
+        for i in 0..EMBED { w.attn_norm.push(an[i]) }
+        let g0 = dflash_group(df_blk(b, DF_POST_NORM))
+        let pn = load_bf16(p, g, g0.offset, EMBED)?
+        for i in 0..EMBED { w.post_norm.push(pn[i]) }
+        let g0 = dflash_group(df_blk(b, DF_ATTN_Q_NORM))
+        let qn = load_bf16(p, g, g0.offset, HEAD_DIM)?
+        for i in 0..HEAD_DIM { w.q_norm.push(qn[i]) }
+        let g0 = dflash_group(df_blk(b, DF_ATTN_K_NORM))
+        let kn = load_bf16(p, g, g0.offset, HEAD_DIM)?
+        for i in 0..HEAD_DIM { w.k_norm.push(kn[i]) }
+        // the two convs of this block: which 0 = attn, 1 = ffn
+        for which in 0..2u64 {
+            let gw = dflash_group(df_blk(b, if which == 0u64 { DF_ATTN_CONV_W } else { DF_FFN_CONV_W }))
+            let cw = load_bf16(p, g, gw.offset, DFLASH_CONV_OUT * EMBED)?
+            let base = df_blk(b, if which == 0u64 { DF_ATTN_CONV_B } else { DF_FFN_CONV_B })
+            let gb = dflash_group(base)
+            let cb = load_bf16(p, g, gb.offset, 2u64 * DFLASH_CONV_TAPS * EMBED)?
+            let ci = conv_w_off(which, b)
+            let bi = conv_b_off(which, b)
+            assert ci + DFLASH_CONV_OUT * EMBED <= w.conv_w.len()
+            assert bi + 2u64 * DFLASH_CONV_TAPS * EMBED <= w.conv_base.len()
+            assert cw.len() == DFLASH_CONV_OUT * EMBED
+            assert cb.len() == 2u64 * DFLASH_CONV_TAPS * EMBED
+            for i in 0..DFLASH_CONV_OUT * EMBED {
+                w.conv_w[ci + i] = cw[i]
+            }
+            for i in 0..2u64 * DFLASH_CONV_TAPS * EMBED {
+                w.conv_base[bi + i] = cb[i]
+            }
+        }
+    }
+    let g0 = dflash_group(DF_HIDDEN_NORM)
+    let hn = load_bf16(p, g, g0.offset, EMBED)?
+    for i in 0..EMBED { w.hidden_norm.push(hn[i]) }
+    let g0 = dflash_group(DF_FINAL_NORM)
+    let fn_ = load_bf16(p, g, g0.offset, EMBED)?
+    for i in 0..EMBED { w.final_norm.push(fn_[i]) }
+    let g0 = dflash_group(DF_SEL_HIDDEN)
+    let sh = load_bf16(p, g, g0.offset, DFLASH_SEL_RANK * EMBED)?
+    for i in 0..DFLASH_SEL_RANK * EMBED { w.sel_hidden.push(sh[i]) }
+    let g0 = dflash_group(DF_SEL_PRED)
+    let sp = load_bf16(p, g, g0.offset, VOCAB * DFLASH_SEL_RANK)?
+    for i in 0..VOCAB * DFLASH_SEL_RANK { w.sel_pred.push(sp[i]) }
+    let g0 = dflash_group(DF_SEL_SUCC)
+    let ss = load_bf16(p, g, g0.offset, VOCAB * DFLASH_SEL_RANK)?
+    for i in 0..VOCAB * DFLASH_SEL_RANK { w.sel_succ.push(ss[i]) }
+    w
+}
+
+/// Offset of block `b`'s conv weight inside `DflashW.conv_w` (`which` 0 = attn, 1 = ffn).
+pub fn conv_w_off(which: u64, b: u64) -> u64 {
+    (which * DFLASH_BLOCKS + b) * DFLASH_CONV_OUT * EMBED
+}
+
+/// Offset of block `b`'s conv base kernel inside `DflashW.conv_base`.
+pub fn conv_b_off(which: u64, b: u64) -> u64 {
+    (which * DFLASH_BLOCKS + b) * 2u64 * DFLASH_CONV_TAPS * EMBED
+}
+
+/// Offset inside `DflashW.card_norms` of block `l`'s `k_norm` (`hidden_norm` sits at 0).
+pub fn card_knorm_off(l: u64) -> u64 {
+    EMBED + l * HEAD_DIM
+}
+
+/// Upload the plain norm weights the commit path needs into one card buffer (lazily, once):
+/// `[hidden_norm (EMBED) | k_norm 0..4 (DFLASH_BLOCKS * HEAD_DIM)]` f32. `res_norm64` and
+/// `dflash_ring_put` multiply by these values directly (no `+1` in the kernels), matching the
+/// host `rms` oracle -- the pack's norm weights are plain and loaded plain (D2 doc section 2).
+pub fn dflash_norms_card(mut w: DflashW) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    if w.norms_card {
+        return
+    }
+    let n = EMBED + DFLASH_BLOCKS * HEAD_DIM
+    let h: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..EMBED { h.push(w.hidden_norm[i]) }
+    for i in 0..DFLASH_BLOCKS * HEAD_DIM { h.push(w.k_norm[i]) }
+    let buf = cuda.Gpu.alloc(n * 4u64)?
+    cuda.Gpu.upload(buf, h.view_of())?
+    w.card_norms = buf
+    w.norms_card = true
+}
+
+// ------------------------------------------------------------------------------------------------
+// The per-lane drafter KV ring. The card ring (stage 2) is `window + 64` cells a layer of fp16
+// k/v, allocated lazily on a lane's first commit under the flag and freed with the lane. The
+// host f32 ring below is the CPU/oracle for `dflash_propose`, kept usable for parity.
+// ------------------------------------------------------------------------------------------------
+
+pub const DFLASH_EMPTY: u64 = 18446744073709551615u64
+
+/// The host reference ring (`dflash_propose`'s CPU and parity path): fp32 k/v and a position
+/// tag per cell. Not allocated under the flag except in the gates.
+pub struct DflashHostRing {
+    pub live: bool,
+    pub cells: u64,
+    /// `[DFLASH_BLOCKS][cells][DFLASH_KV_DIM]`.
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    /// `[DFLASH_BLOCKS][cells]` last committed position; DFLASH_EMPTY when never written.
+    pub pos: Vec<u64>,
+}
+
+pub fn dflash_host_ring_empty() -> DflashHostRing {
+    DflashHostRing {
+        live: false,
+        cells: 0u64,
+        k: Vec.with_capacity(0u64),
+        v: Vec.with_capacity(0u64),
+        pos: Vec.with_capacity(0u64),
+    }
+}
+
+pub fn dflash_host_ring_new() -> DflashHostRing {
+    let cells = DFLASH_RING_CELLS
+    let n = DFLASH_BLOCKS * cells * DFLASH_KV_DIM
+    let k: Vec<f32> = Vec.with_capacity(n)
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        k.push(0.0f32)
+        v.push(0.0f32)
+    }
+    let pos: Vec<u64> = Vec.with_capacity(DFLASH_BLOCKS * cells)
+    for _ in 0..DFLASH_BLOCKS * cells {
+        pos.push(DFLASH_EMPTY)
+    }
+    DflashHostRing { live: true, cells: cells, k: k, v: v, pos: pos }
+}
+
+/// One lane's card ring: five layers of fp16 k and v, `[5][cells][8][128]` u16 each, and the
+/// committed span `[from, end)` that replaces per-cell position tags (section 1.2). `live` is
+/// false and the handles zero until the first commit under the flag.
+pub struct DflashRing {
+    pub live: bool,
+    pub cells: u64,
+    pub from: u64,
+    pub end: u64,
+    pub k: cuda.Buffer,
+    pub v: cuda.Buffer,
+}
+
+/// The empty (flag-off) card ring: no allocation, zero handles.
+pub fn dflash_ring_empty() -> DflashRing {
+    let z = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+    DflashRing { live: false, cells: 0u64, from: 0u64, end: 0u64, k: z, v: z }
+}
+
+/// Allocate one lane's card ring (lazy, first commit under the flag).
+pub fn dflash_ring_new() -> DflashRing needs { cuda.Gpu } fails { cuda.Error } {
+    let bytes = DFLASH_BLOCKS * DFLASH_RING_CELLS * DFLASH_KV_DIM * 2u64
+    let k = cuda.Gpu.alloc(bytes)?
+    let v = cuda.Gpu.alloc(bytes)?
+    DflashRing { live: true, cells: DFLASH_RING_CELLS, from: 0u64, end: 0u64, k: k, v: v }
+}
+
+/// Free one lane's card ring; a no-op on the empty ring.
+pub fn dflash_ring_free(ring: DflashRing) -> () needs { cuda.Gpu } {
+    if ring.live {
+        let _ = cuda.Gpu.release(ring.k) catch { _ => () }
+        let _ = cuda.Gpu.release(ring.v) catch { _ => () }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Stage 1 tap scratch (D2 brief §3): the five residual taps captured by the target forward
+// schedules, after target layers DFLASH_TAPS = {1, 13, 25, 37, 49} on each layer's final visit.
+// One device buffer, `[5][cap][EMBED]` f32, tap-major: tap `j`'s rows start at byte
+// `j * cap * EMBED * 4` and are `[cap][EMBED]` f32, the layout every fc GEMM wants. `live`
+// comes from `spec_draft_on()` at the schedule or test; the empty value allocates nothing and
+// every capture is behind `if taps.live` so the flag-off path is a predictable branch only.
+// ------------------------------------------------------------------------------------------------
+
+/// The default tap scratch cap the schedules allocate: 2048 rows a tap, the drafter's whole
+/// attention window (`DFLASH_WINDOW`), so a prompt chunk of the serving width (`CHUNK_WIDE`,
+/// 2048) commits every row and the ring's window is fully populated -- the basalt drafter's
+/// block-window attention over the 2048-position ring. The earlier cap of 64 (suffix capture,
+/// one commit call's width) left the window holding only the last 64 target positions, which
+/// is why the first served acceptance sat at 4.4-5.2 tokens a verify instead of the ~5.75 the
+/// reference sees. Cost: 272,629,760 B (5 x 2048 x EMBED f32), once per schedule; see
+/// `docs/D2-GPU-DRAFT.md` section 7 for the budget arithmetic.
+pub const DFLASH_TAPS_CAP: u64 = 2048u64
+/// The newest prompt positions a following propose can read: the block attention window starts
+/// at `pos0 - 2047` (the ring holds 2112 cells), so a prompt commit keeps this many rows.
+pub const DFLASH_WINDOW_KEEP: u64 = 2048u64
+
+/// Rows one `dflash_commit` call takes: its p64 products cap at 64 tokens. A wider committed
+/// chunk (`dflash_chunk_commit`) loops over pieces of this many rows.
+pub const DFLASH_TAP_COMMIT_ROWS: u64 = 64u64
+
+/// One environment: the tap scratch for the five tap layers.
+pub struct DraftTaps {
+    pub live: bool,
+    /// Rows a tap bit holds: `[cap][EMBED]` f32 a tap. Zero when `live` is false.
+    pub cap: u64,
+    /// `[5][cap][EMBED]` f32, tap-major. Empty handle when `live` is false.
+    pub buf: cuda.Buffer,
+}
+
+/// The inert value: no allocation, no device handle. This is the default of every forward's
+/// taps parameter, so a call site that does not speculate pays nothing.
+pub fn draft_taps_empty() -> DraftTaps {
+    DraftTaps {
+        live: false,
+        cap: 0u64,
+        buf: cuda.Buffer { handle: 0u64, bytes: 0u64 },
+    }
+}
+
+/// Bytes of one tap slot: `[cap][EMBED]` f32.
+pub fn draft_taps_slot_bytes(cap: u64) -> u64 {
+    cap * EMBED * 4u64
+}
+
+/// Bytes of the whole scratch: `[5][cap][EMBED]` f32.
+pub fn draft_taps_bytes(cap: u64) -> u64 {
+    DFLASH_BLOCKS * draft_taps_slot_bytes(cap)
+}
+
+/// Byte offset of tap `j`'s slot inside `DraftTaps.buf` (tap-major).
+pub fn draft_taps_off(j: u64, cap: u64) -> u64 {
+    j * draft_taps_slot_bytes(cap)
+}
+
+/// Allocate the scratch for `cap` rows a tap and mark it live. The caller decides `live` from
+/// `spec_draft_on()`; the constructor itself reads no environment, so a CPU-only gate can build
+/// one and a flag-off schedule never calls it.
+pub fn draft_taps_new(cap: u64) -> DraftTaps needs { cuda.Gpu } fails { cuda.Error } {
+    DraftTaps {
+        live: true,
+        cap: cap,
+        buf: cuda.Gpu.alloc(draft_taps_bytes(cap))?,
+    }
+}
+
+/// The flag-gated constructor: allocates only when `on` (the schedule's `spec_draft_on()`).
+pub fn draft_taps_for(on: bool, cap: u64) -> DraftTaps needs { cuda.Gpu } fails { cuda.Error } {
+    if on {
+        draft_taps_new(cap)?
+    } else {
+        draft_taps_empty()
+    }
+}
+
+/// Tap slot for target layer `l`: 0..4 for the five tap layers, DFLASH_BLOCKS otherwise.
+pub fn draft_tap_slot(l: u64) -> u64 {
+    let n = DFLASH_TAPS.len()
+    for j in 0..n {
+        if DFLASH_TAPS[j] == l {
+            return j
+        }
+    }
+    n
+}
+
+/// Whether the pass-0 loop captures tap layer `l`. Layers 1 and 13 are final in pass 0 in both
+/// loop modes. With the loop on (`looping` true) layers 25, 37 and 49 are final in the core and
+/// coda loops and are captured there instead. With the loop off (`!looping`, the production
+/// setting) pass 0 runs the whole model (`l = 0..N_LAYER`), so 25, 37 and 49 are final in pass 0
+/// and must be captured there too.
+pub fn draft_tap_pass0(l: u64, looping: bool) -> bool {
+    if l == 1u64 || l == 13u64 {
+        true
+    } else {
+        !looping && (l == 25u64 || l == 37u64 || l == 49u64)
+    }
+}
+
+/// Copy the last `min(rows, cap)` of `rows` contiguous residual rows of `EMBED` f32 from `src`
+/// into tap `j` (at tap rows 0..take-1). Suffix capture: the source starts at row
+/// `rows - take` (byte `(rows - take) * EMBED * 4`), so a chunk wider than the cap keeps the
+/// newest positions -- exactly the window a following propose reads. One stream-ordered D2D
+/// copy, no host sync. Guarded by `taps.live`; `rows <= cap` is the plain copy of rows 0..rows.
+pub fn draft_taps_capture_rows(taps: DraftTaps, j: u64, rows: u64, src: cuda.Buffer)
+    needs { cuda.Gpu } fails { cuda.Error } {
+    if taps.live && j < DFLASH_BLOCKS && rows > 0u64 && taps.cap > 0u64 {
+        let take = if rows < taps.cap { rows } else { taps.cap }
+        let src_byte = (rows - take) * EMBED * 4u64
+        cuda.Gpu.copy_at(taps.buf, draft_taps_off(j, taps.cap), src, src_byte,
+            take * EMBED * 4u64)?
+    }
+}
+
+/// Rows of a chunk of `rows` the taps keep: `min(rows, cap)` (what `draft_taps_capture_rows`
+/// copies, and what the commit must therefore use, at `pos0 + rows - take`).
+pub fn draft_taps_take(taps: DraftTaps, rows: u64) -> u64 {
+    if rows < taps.cap { rows } else { taps.cap }
+}
+
+/// Copy one residual row into row `row` of tap `j` (the per-token single-lane path).
+pub fn draft_taps_capture_row(taps: DraftTaps, j: u64, row: u64, src: cuda.Buffer)
+    needs { cuda.Gpu } fails { cuda.Error } {
+    if taps.live && j < DFLASH_BLOCKS && row < taps.cap {
+        cuda.Gpu.copy_at(taps.buf, draft_taps_off(j, taps.cap) + row * EMBED * 4u64, src, 0u64,
+            EMBED * 4u64)?
+    }
+}
+
+/// Four lane residuals (one row each) into tap `j`, rows 0..3 (the four-lane step).
+pub fn draft_taps_capture4(taps: DraftTaps, j: u64, s0: cuda.Buffer, s1: cuda.Buffer,
+    s2: cuda.Buffer, s3: cuda.Buffer) needs { cuda.Gpu } fails { cuda.Error } {
+    if taps.live && j < DFLASH_BLOCKS && taps.cap >= 4u64 {
+        let off = draft_taps_off(j, taps.cap)
+        let rb = EMBED * 4u64
+        cuda.Gpu.copy_at(taps.buf, off, s0, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + rb, s1, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + 2u64 * rb, s2, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + 3u64 * rb, s3, 0u64, rb)?
+    }
+}
+
+/// Eight position/lane residuals (one row each) into tap `j`, rows 0..7 (the 8-position prefill
+/// and the eight-lane step).
+pub fn draft_taps_capture8(taps: DraftTaps, j: u64, s0: cuda.Buffer, s1: cuda.Buffer,
+    s2: cuda.Buffer, s3: cuda.Buffer, s4: cuda.Buffer, s5: cuda.Buffer, s6: cuda.Buffer,
+    s7: cuda.Buffer) needs { cuda.Gpu } fails { cuda.Error } {
+    if taps.live && j < DFLASH_BLOCKS && taps.cap >= 8u64 {
+        let off = draft_taps_off(j, taps.cap)
+        let rb = EMBED * 4u64
+        cuda.Gpu.copy_at(taps.buf, off, s0, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + rb, s1, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + 2u64 * rb, s2, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + 3u64 * rb, s3, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + 4u64 * rb, s4, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + 5u64 * rb, s5, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + 6u64 * rb, s6, 0u64, rb)?
+        cuda.Gpu.copy_at(taps.buf, off + 7u64 * rb, s7, 0u64, rb)?
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Host math: RMS norm, the two-tap grouped dynamic conv, the windowed non-causal attention,
+// top-k and the selector walk.
+// ------------------------------------------------------------------------------------------------
+
+/// Centred RMS norm: `x / sqrt(mean(x^2) + eps) * w` with `w` already `1 + w`.
+///
+/// `x` may carry several rows of `w.len()` values each -- the block forward norms all `rows`
+/// token rows of a `[rows][EMBED]` activation at once with the layer's shared weight -- and
+/// every row is normed on its own sum of squares (RMS norm is per token row; one norm over
+/// the concatenated rows would mix tokens). A single-row `x` (rows == 1) is exactly the old
+/// arithmetic. The s66 trap at the old line 707 (index 6656 out of bounds for len 6656) was the
+/// old loop indexing `w` with the whole-`x` range: with `x` of `rows * EMBED` and `w` of
+/// `EMBED`, `w[EMBED]` read one past the end.
+priv fn rms(x: [f32], w: [f32], eps: f32) -> Vec<f32> {
+    let n = x.len()
+    let wl = w.len()
+    assert wl > 0u64
+    assert n % wl == 0u64
+    let rows = n / wl
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for r in 0..rows {
+        let base = r * wl
+        let ss = 0.0f32
+        for i in 0..wl {
+            ss = ss + x[base + i] * x[base + i]
+        }
+        let d = (ss / wl.to_f32() + eps).sqrt()
+        for i in 0..wl {
+            out.push(x[base + i] / d * w[i])
+        }
+    }
+    out
+}
+
+/// The conv projection `delta = W_conv @ x` for `rows` rows: W is `[DFLASH_CONV_OUT][EMBED]`
+/// row-major, x is `[rows][EMBED]`; returns `deltaT` as `[DFLASH_CONV_OUT][rows]` row-major
+/// (the BLAS-friendly orientation), so `delta[t][o] = deltaT[o * rows + t]`.
+priv fn conv_delta(w: [f32], x: [f32], rows: u64) -> Vec<f32> {
+    // c[m][t] = sum_i w[m*EMBED + i] * x[t*EMBED + i]  (the sgemm this replaced computed exactly
+    // this, with x transposed into XT first; summing over i directly is the same product).
+    assert w.len() >= DFLASH_CONV_OUT * EMBED
+    assert x.len() >= rows * EMBED
+    let c: Vec<f32> = Vec.with_capacity(DFLASH_CONV_OUT * rows)
+    for _ in 0..DFLASH_CONV_OUT * rows {
+        c.push(0.0f32)
+    }
+    for m in 0..DFLASH_CONV_OUT {
+        let wb = m * EMBED
+        for t in 0..rows {
+            let xb = t * EMBED
+            let acc = 0.0f32
+            for i in 0..EMBED {
+                acc = acc + w[wb + i] * x[xb + i]
+            }
+            c[m * rows + t] = acc
+        }
+    }
+    c
+}
+
+/// The two-tap grouped dynamic conv (sglang's `_grouped_conv`): per row `t` and channel `c`
+/// (group `g = c / DFLASH_CONV_GROUP`), `out[t][c] = sum_tap coeff[t, side, tap, g, c] * x[t-tap][c]`,
+/// with `coeff = base[(side*taps+tap)][c] + delta[t][(side*taps+tap)*groups + g]` and tap 0
+/// unshifted; rows before tap `tap` in the block contribute nothing (`t % BLOCK >= tap`).
+/// `delta` is the `conv_delta` output: `deltaT[o * rows + t]`.
+priv fn dflash_conv(x: [f32], rows: u64, delta: [f32], base: [f32], side: u64) -> Vec<f32> {
+    // s67 audit: every index below is strict against these lengths -- side < 2 keeps
+    // `base` inside (side+1)*TAPS*EMBED, and `delta` inside CONV_OUT*rows
+    // (max o = (side*TAPS + TAPS-1)*NUM_GROUPS + NUM_GROUPS-1 = (side+1)*TAPS*NUM_GROUPS-1).
+    assert side < 2u64
+    assert rows >= 1u64
+    assert x.len() >= rows * EMBED
+    assert delta.len() >= DFLASH_CONV_OUT * rows
+    assert base.len() >= (side + 1u64) * DFLASH_CONV_TAPS * EMBED
+    let out: Vec<f32> = Vec.with_capacity(rows * EMBED)
+    for t in 0..rows {
+        let bt = t % DFLASH_BLOCK
+        for c in 0..EMBED {
+            let g = c / DFLASH_CONV_GROUP
+            let acc = 0.0f32
+            for tap in 0..DFLASH_CONV_TAPS {
+                if bt >= tap {
+                    let o = (side * DFLASH_CONV_TAPS + tap) * DFLASH_NUM_GROUPS + g
+                    let coeff = base[(side * DFLASH_CONV_TAPS + tap) * EMBED + c]
+                        + delta[o * rows + t]
+                    acc = acc + coeff * x[(t - tap) * EMBED + c]
+                }
+            }
+            out.push(acc)
+        }
+    }
+    out
+}
+
+/// Windowed non-causal attention of `rows` queries (q `[rows][DFLASH_Q_DIM]`) over one draft
+/// layer's ring: per head, scores against every cell whose committed position lies within
+/// `DFLASH_WINDOW` of the row's position (the block's own rows included — the draft layers are
+/// non-causal), softmax, then the value mix. `rk`/`rv`/`rpos` are this layer's ring slices.
+priv fn dflash_attend(
+    q: [f32],
+    rows: u64,
+    rk: [f32],
+    rv: [f32],
+    rpos: [u64],
+    cells: u64,
+    pos0: u64,
+) -> Vec<f32>
+    needs { libm.Math } {
+    assert q.len() >= rows * DFLASH_Q_DIM
+    assert rk.len() >= cells * DFLASH_KV_DIM
+    assert rv.len() >= cells * DFLASH_KV_DIM
+    assert rpos.len() >= cells
+    assert rows >= 1u64
+    assert cells >= 1u64
+    // s67 fix (the :814 trap, index 2113536 == len 2113536): the ring stores
+    // KV_DIM = N_HEAD_KV * HEAD_DIM per cell, but h walked all N_HEAD query heads, so
+    // h >= N_HEAD_KV read past the cell (at c == cells-1, h == N_HEAD_KV, i == 0 the
+    // index lands exactly on len). GQA maps query head h to kv head h / gqa.
+    assert DFLASH_N_HEAD % DFLASH_N_HEAD_KV == 0u64
+    let gqa = DFLASH_N_HEAD / DFLASH_N_HEAD_KV
+    let scale = 1.0f32 / (HEAD_DIM.to_f32()).sqrt()
+    let out: Vec<f32> = Vec.with_capacity(rows * DFLASH_Q_DIM)
+    for _ in 0..rows * DFLASH_Q_DIM {
+        out.push(0.0f32)
+    }
+    let scores: Vec<f32> = Vec.with_capacity(rows * cells)
+    let oh: Vec<f32> = Vec.with_capacity(rows * HEAD_DIM)
+    for h in 0..DFLASH_N_HEAD {
+        let kvh = h / gqa
+        assert kvh < DFLASH_N_HEAD_KV
+        for _ in 0..rows * cells {
+            scores.push(0.0f32)
+        }
+        // scores [rows][cells] = scale * Q_h @ K_h^T (pure; the head's slices stride the buffers)
+        for r in 0..rows {
+            for c in 0..cells {
+                let acc = 0.0f32
+                for i in 0..HEAD_DIM {
+                    acc = acc + q[r * DFLASH_Q_DIM + h * HEAD_DIM + i]
+                        * rk[c * DFLASH_KV_DIM + kvh * HEAD_DIM + i]
+                }
+                scores[r * cells + c] = scale * acc
+            }
+        }
+        for r in 0..rows {
+            // basalt's gqa_window_attn_segs block mode: every row of the block sees the anchor's window
+            // [max(min_pos, pos0 - window + 1), pos0 + rows), not a per-row window (the s74 gate fix: the
+            // per-row mask cost row r its first r context positions whenever the window was full).
+            let hi = -1.0e30f32
+            for c in 0..cells {
+                let p = rpos[c]
+                let ok = p != DFLASH_EMPTY && p + DFLASH_WINDOW > pos0 && p < pos0 + rows
+                let s = if ok { scores[r * cells + c] } else { -1.0e30f32 }
+                scores[r * cells + c] = s
+                if s > hi {
+                    hi = s
+                }
+            }
+            let total = 0.0f32
+            for c in 0..cells {
+                let e = libm.Math.exp(scores[r * cells + c] - hi)
+                scores[r * cells + c] = e
+                total = total + e
+            }
+            for c in 0..cells {
+                scores[r * cells + c] = scores[r * cells + c] / total
+            }
+        }
+        // oh [rows][HEAD_DIM] = probs @ V_h (pure); then written into the head's slice of out
+        for _ in 0..rows * HEAD_DIM {
+            oh.push(0.0f32)
+        }
+        for r in 0..rows {
+            for i in 0..HEAD_DIM {
+                let acc = 0.0f32
+                for c in 0..cells {
+                    acc = acc + scores[r * cells + c] * rv[c * DFLASH_KV_DIM + kvh * HEAD_DIM + i]
+                }
+                oh[r * HEAD_DIM + i] = acc
+            }
+        }
+        for r in 0..rows {
+            for i in 0..HEAD_DIM {
+                out[r * DFLASH_Q_DIM + h * HEAD_DIM + i] = oh[r * HEAD_DIM + i]
+            }
+        }
+        scores.clear()
+        oh.clear()
+    }
+    out
+}
+
+/// Top-`k` of one logits row: the ids and values, descending. One pass with a shift-insert into
+/// two Vecs (the row is VOCAB_ROWS and k is 16).
+priv fn topk(v: [f32], k: u64) -> (Vec<u32>, Vec<f32>) {
+    // s67 audit: `vals[k - 1u64]` is reached when ids.len() == k, so k must be >= 1
+    assert k >= 1u64
+    let ids: Vec<u32> = Vec.with_capacity(k)
+    let vals: Vec<f32> = Vec.with_capacity(k)
+    for i in 0..v.len() {
+        let x = v[i]
+        // s69: !(x > min) instead of x <= min so a NaN score can never reach the shift-insert
+        // with j == k (NaN compares false everywhere and would leave j == ids.len() == k)
+        if ids.len() == k && !(x > vals[k - 1u64]) {
+            continue
+        }
+        let j = ids.len()
+        while j > 0u64 && vals[j - 1u64] < x {
+            j = j - 1u64
+        }
+        if ids.len() < k {
+            ids.push(0u32)
+            vals.push(0.0f32)
+        }
+        let m = ids.len() - 1u64
+        while m > j {
+            ids[m] = ids[m - 1u64]
+            vals[m] = vals[m - 1u64]
+            m = m - 1u64
+        }
+        ids[j] = i.to_u32()
+        vals[j] = x
+    }
+    (ids, vals)
+}
+
+/// The selector's hidden projection: `s = hidden @ h` for `rows` rows of `h`
+/// (`[rows][EMBED]`), with `hidden` as `[SEL_RANK][EMBED]` row-major — s is `[rows][SEL_RANK]`.
+priv fn sel_project(h: [f32], rows: u64, hidden: [f32]) -> Vec<f32> {
+    assert h.len() >= rows * EMBED
+    assert hidden.len() >= DFLASH_SEL_RANK * EMBED
+    let s: Vec<f32> = Vec.with_capacity(rows * DFLASH_SEL_RANK)
+    for _ in 0..rows * DFLASH_SEL_RANK {
+        s.push(0.0f32)
+    }
+    for r in 0..rows {
+        for i in 0..DFLASH_SEL_RANK {
+            let acc = 0.0f32
+            for k in 0..EMBED {
+                acc = acc + h[r * EMBED + k] * hidden[i * EMBED + k]
+            }
+            s[r * DFLASH_SEL_RANK + i] = acc
+        }
+    }
+    s
+}
+
+/// The selector's edge score vector for one row: `score[c] = sum_i succ[c][i] * v[i]` with
+/// `v[i] = pred[pred_tok][i] * s[i]` (the rank-256 bilinear term), over the whole vocab in one
+/// sgemv. `succ`/`pred` are `[VOCAB][SEL_RANK]` row-major.
+priv fn sel_edge(pred_tok: u64, srow: [f32], pred: [f32], succ: [f32]) -> Vec<f32> {
+    assert VOCAB_ROWS >= VOCAB
+    assert pred_tok < VOCAB
+    assert srow.len() >= DFLASH_SEL_RANK
+    assert pred.len() >= VOCAB * DFLASH_SEL_RANK
+    assert succ.len() >= VOCAB * DFLASH_SEL_RANK
+    let v: Vec<f32> = Vec.with_capacity(DFLASH_SEL_RANK)
+    for i in 0..DFLASH_SEL_RANK {
+        v.push(pred[pred_tok * DFLASH_SEL_RANK + i] * srow[i])
+    }
+    // One score per vocab entry; the head's rows are VOCAB_ROWS wide (padded past VOCAB), so the
+    // pads get -inf and can never be walked (s62 fix: the old VOCAB-long score trapped
+    // bounds_check if the row's top-16 held a pad id).
+    let score: Vec<f32> = Vec.with_capacity(VOCAB_ROWS)
+    for c in 0..VOCAB {
+        let acc = 0.0f32
+        for i in 0..DFLASH_SEL_RANK {
+            acc = acc + succ[c * DFLASH_SEL_RANK + i] * v[i]
+        }
+        score.push(acc)
+    }
+    for _ in VOCAB..VOCAB_ROWS {
+        score.push(-1.0e30f32)
+    }
+    score
+}
+
+/// RoPE one head's 128 values at `pos`, in place, with the engine's own table and rotation.
+priv fn rope_head(mut v: Vec<f32>, pos: u64) -> () needs { libm.Math } {
+    let tab = rope_table(HEAD_DIM, DFLASH_ROPE_BASE, pos)
+    rope_rotate_tab(mut v.view_of_mut(), tab.cos.view_of(), tab.sin.view_of())
+}
+
+// ------------------------------------------------------------------------------------------------
+// Stage 2 commit path (D2 brief sections 1.2 and 4.2): five tap rows -> hidden feature -> per
+// layer k/v into the card ring. `dflash_commit` is the GPU path (reuses res_norm64, the p64
+// GEMMs and the dflash_ring_put kernel); `dflash_commit_host` is the f32 oracle the gate
+// compares the downloaded fp16 ring bits against.
+// ------------------------------------------------------------------------------------------------
+
+/// `y[r][o] = sum_i W[o][i] * x[r][i]` for an NVFP4 group `(offset, k, rows, ts)` and `x`
+/// `[n][k]` f32: one `pack.dequant` + one BLAS sgemm per 128-row block of W. Result `[rows][n]`
+/// (row-major, token fastest) so every caller reads `out[o * n + r]`.
+priv fn dflash_host_product(p: pack.Pack, g: pack.Section, offset: u64, k: u64, rows: u64,
+    ts: f32, xs: [f32], n: u64) -> Vec<f32>
+    needs { std.sys.Fs, blas.Blas }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error } {
+    assert xs.len() == n * k
+    let out = blood_inference.zeros(rows * n)
+    let g_blocks = k / pack.GROUP / pack.TILE_GROUPS
+    let codes_bytes = rows * (k / 2u64)
+    // x transposed: xt[c][t] = xs[t][c], so W [nb][k] x xt [k][n] is [nb][n].
+    let xt = blood_inference.zeros(k * n)
+    for t in 0..n {
+        for c in 0..k {
+            xt[c * n + t] = xs[t * k + c]
+        }
+    }
+    let r0: u64 = 0u64
+    while r0 < rows {
+        let nb = if rows - r0 < 128u64 { rows - r0 } else { 128u64 }
+        let codes = p.read_part(g, offset + r0 * (k / 2u64), nb * (k / 2u64))?
+        let block_at = offset + codes_bytes + r0 / 128u64 * (g_blocks * pack.TILE_BYTES)
+        let tiled = p.read_part(g, block_at, g_blocks * pack.TILE_BYTES)?
+        let scales = pack.untile(tiled, 128u64, k / pack.GROUP)?
+        let w = pack.dequant(codes, scales, k, nb, ts)?
+        let y = blood_inference.zeros(nb * n)
+        blas.Blas.sgemm(.NoTrans, .NoTrans, nb, n, k, 1.0f32, w.view_of(), k, xt.view_of(), n,
+            0.0f32, mut y.view_of_mut(), n)?
+        for rr in 0..nb {
+            for t in 0..n {
+                out[(r0 + rr) * n + t] = y[rr * n + t]
+            }
+        }
+        r0 = r0 + nb
+    }
+    out
+}
+
+/// The f32 host oracle for one commit (`docs/D2-GPU-DRAFT.md` section 1.2): taps `[5][cap][EMBED]`
+/// f32 at rows `row0..row0+n-1`, one hidden feature a row:
+/// `c = rms(sum_j Wfc_j x_j, hidden_norm)`, then per layer `K = Wk_l c`, `V = Wv_l c`, then per
+/// kv head `k = rope(rms(K_h, k_norm_l), pos0 + r)` (`NeoX`, base 500000) and raw `V`.
+/// Returns `(k, v)` as `[5][n][8][128]` f32 (the values the ring stores as f16).
+pub fn dflash_commit_host(p: pack.Pack, g: pack.Section, w: DflashW, taps: [f32], cap: u64,
+    row0: u64, n: u64, pos0: u64) -> (Vec<f32>, Vec<f32>)
+    needs { std.sys.Fs, blas.Blas, libm.Math }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error } {
+    assert w.live
+    assert n > 0u64 && row0 + n <= cap
+    let d = blood_inference.zeros(n * EMBED)
+    for j in 0..DFLASH_BLOCKS {
+        let xj = blood_inference.zeros(n * EMBED)
+        for r in 0..n {
+            for i in 0..EMBED {
+                xj[r * EMBED + i] = taps[(j * cap + row0 + r) * EMBED + i]
+            }
+        }
+        let gi = df_fc_w(j)
+        let gf = dflash_group(gi)
+        let tj = dflash_host_product(p, g, gf.offset, gf.k, gf.rows, w.scale[gi], xj.view_of(), n)?
+        for i in 0..EMBED {
+            for r in 0..n {
+                d[r * EMBED + i] = d[r * EMBED + i] + tj[i * n + r]
+            }
+        }
+    }
+    let c = rms(d.view_of(), w.hidden_norm.view_of(), DFLASH_EPS)
+    let kout = blood_inference.zeros(DFLASH_BLOCKS * n * DFLASH_KV_DIM)
+    let vout = blood_inference.zeros(DFLASH_BLOCKS * n * DFLASH_KV_DIM)
+    for l in 0..DFLASH_BLOCKS {
+        let gk = dflash_group(df_blk(l, DF_ATTN_K))
+        let gv = dflash_group(df_blk(l, DF_ATTN_V))
+        let kh = dflash_host_product(p, g, gk.offset, gk.k, gk.rows, w.scale[df_blk(l, DF_ATTN_K)],
+            c.view_of(), n)?
+        let vh = dflash_host_product(p, g, gv.offset, gv.k, gv.rows, w.scale[df_blk(l, DF_ATTN_V)],
+            c.view_of(), n)?
+        for r in 0..n {
+            let pos = pos0 + r
+            for h in 0..DFLASH_N_HEAD_KV {
+                let head: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+                for i in 0..HEAD_DIM {
+                    head.push(kh[(h * HEAD_DIM + i) * n + r])
+                }
+                let kn = w.k_norm[l * HEAD_DIM..(l + 1u64) * HEAD_DIM]
+                let nrm = rms(head.view_of(), kn, DFLASH_EPS)
+                rope_head(mut nrm, pos)
+                let cov: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+                for i in 0..HEAD_DIM {
+                    cov.push(vh[(h * HEAD_DIM + i) * n + r])
+                }
+                let ob = ((l * n + r) * DFLASH_N_HEAD_KV + h) * HEAD_DIM
+                for i in 0..HEAD_DIM {
+                    kout[ob + i] = nrm[i]
+                    vout[ob + i] = cov[i]
+                }
+            }
+        }
+    }
+    (kout, vout)
+}
+
+/// The card commit path: `n` rows (<= 64) of `taps` from tap row `row0`, at positions
+/// `pos0..pos0+n-1`, into `ring` (allocated by the caller on first use). Reuses `res_norm64`
+/// for the hidden feature (plain `hidden_norm` in `card_norms`, no `+1` in the kernel), the p64
+/// GEMMs for the five fc and 5x2 k/v products, and the new `dflash_ring_put` kernel for
+/// k_norm + NeoX RoPE + fp16 ring stores. `mut w` uploads `card_norms` lazily; `mut ring`
+/// updates the `(from, end)` commit span via `dflash_note_commit`.
+/// Scratch: `r.m` (tap rows), `r.o`/`r.post` (fc sum), `r.normed` (c), `r.attn`/`r.q` (K/V).
+pub fn dflash_commit(
+    dev: Dev,
+    mut w: DflashW,
+    mut ring: DflashRing,
+    r: Res64,
+    taps: DraftTaps,
+    row0: u64,
+    pos0: u64,
+    n: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    if !w.live || !ring.live || !taps.live || n == 0u64 || n > 64u64
+        || row0 + n > taps.cap || ring.cells != DFLASH_RING_CELLS {
+        fail cuda.Error.SizeMismatch { expected: taps.cap, actual: row0 + n }
+    }
+    dflash_norms_card(mut w)?
+    let m = n
+    for j in 0..DFLASH_BLOCKS {
+        let gi = df_fc_w(j)
+        let gf = dflash_group(gi)
+        let src_elem = (j * taps.cap + row0) * EMBED
+        cuda.Gpu.copy_flat64(r.m, 0u64, taps.buf, src_elem, m * EMBED)?
+        if j == 0u64 {
+            dev_product64(dev, gf.offset, gf.k, gf.rows, w.scale[gi], r.m, r.o, m)?
+        } else {
+            dev_product64(dev, gf.offset, gf.k, gf.rows, w.scale[gi], r.m, r.post, m)?
+            cuda.Gpu.elem_add64(r.o, r.post, EMBED, m)?
+        }
+    }
+    cuda.Gpu.res_norm64(r.normed, r.o, w.card_norms, 0u64, EMBED, m, DFLASH_EPS)?
+    for l in 0..DFLASH_BLOCKS {
+        let gk = dflash_group(df_blk(l, DF_ATTN_K))
+        let gv = dflash_group(df_blk(l, DF_ATTN_V))
+        dev_product64(dev, gk.offset, gk.k, gk.rows, w.scale[df_blk(l, DF_ATTN_K)],
+            r.normed, r.attn, m)?
+        dev_product64(dev, gv.offset, gv.k, gv.rows, w.scale[df_blk(l, DF_ATTN_V)],
+            r.normed, r.q, m)?
+        cuda.Gpu.dflash_ring_put(r.attn, r.q, w.card_norms, card_knorm_off(l), ring.k, ring.v,
+            l, ring.cells, 0u64, pos0, m, DFLASH_EPS)?
+    }
+    let (f, e) = dflash_note_commit(ring.from, ring.end, pos0, n)
+    ring.from = f
+    ring.end = e
+}
+
+/// Lazy ring allocation + `dflash_commit`: the lane's first commit under the flag allocates the
+/// card ring, later commits reuse it. A schedule calls this at the chunk/step/verify commit
+/// points behind `if dflash_on`; flag off, nothing here runs.
+pub fn dflash_commit_lane(
+    dev: Dev,
+    mut w: DflashW,
+    mut ring: DflashRing,
+    r: Res64,
+    taps: DraftTaps,
+    row0: u64,
+    pos0: u64,
+    n: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    if !ring.live {
+        ring = dflash_ring_new()?
+    }
+    dflash_commit(dev, mut w, mut ring, r, taps, row0, pos0, n)?
+}
+
+/// D2 stage 1: the wide commit -- `dflash_commit`'s math over `n` rows (<= 2048) through the a4
+/// GEMMs, so a prompt window commits with a handful of launches instead of `n/64` pieces of 30.
+/// `r` is any Res64 whose rows cover `n` (the wide chunk set); the ring cells and the tap rows
+/// are the same as the piecewise path, so a later propose reads the same window.
+pub fn dflash_commit_wide(
+    dev: Dev,
+    mut w: DflashW,
+    mut ring: DflashRing,
+    r: Res64,
+    taps: DraftTaps,
+    row0: u64,
+    pos0: u64,
+    n: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    if !w.live || !ring.live || !taps.live || n == 0u64 || n > DFLASH_TAPS_CAP
+        || row0 + n > taps.cap || ring.cells != DFLASH_RING_CELLS {
+        fail cuda.Error.SizeMismatch { expected: taps.cap, actual: row0 + n }
+    }
+    dflash_norms_card(mut w)?
+    let m = n
+    for j in 0..DFLASH_BLOCKS {
+        let gi = df_fc_w(j)
+        let gf = dflash_group(gi)
+        let src_elem = (j * taps.cap + row0) * EMBED
+        cuda.Gpu.copy_flat64(r.m, 0u64, taps.buf, src_elem, m * EMBED)?
+        cuda.Gpu.a4_quantize(r.m, r.a4_codes, r.a4_scales, r.a4_gs, EMBED, m)?
+        if j == 0u64 {
+            dev_gemm_a4_wide(dev, gf.offset, gf.k, gf.rows, w.scale[gi], r.o, m,
+                r.a4_codes, r.a4_scales, r.a4_gs)?
+        } else {
+            dev_gemm_a4_wide(dev, gf.offset, gf.k, gf.rows, w.scale[gi], r.post, m,
+                r.a4_codes, r.a4_scales, r.a4_gs)?
+            cuda.Gpu.elem_add64(r.o, r.post, EMBED, m)?
+        }
+    }
+    cuda.Gpu.res_norm64(r.normed, r.o, w.card_norms, 0u64, EMBED, m, DFLASH_EPS)?
+    // the ring's keys and values are the same projection of the same normed rows: quantize once
+    cuda.Gpu.a4_quantize(r.normed, r.a4_codes, r.a4_scales, r.a4_gs, EMBED, m)?
+    for l in 0..DFLASH_BLOCKS {
+        let gk = dflash_group(df_blk(l, DF_ATTN_K))
+        let gv = dflash_group(df_blk(l, DF_ATTN_V))
+        dev_gemm_a4_wide(dev, gk.offset, gk.k, gk.rows, w.scale[df_blk(l, DF_ATTN_K)],
+            r.attn, m, r.a4_codes, r.a4_scales, r.a4_gs)?
+        dev_gemm_a4_wide(dev, gv.offset, gv.k, gv.rows, w.scale[df_blk(l, DF_ATTN_V)],
+            r.q, m, r.a4_codes, r.a4_scales, r.a4_gs)?
+        cuda.Gpu.dflash_ring_put_wide(r.attn, r.q, w.card_norms, card_knorm_off(l), ring.k,
+            ring.v, l, ring.cells, 0u64, pos0, m, DFLASH_EPS)?
+    }
+    let (f, e) = dflash_note_commit(ring.from, ring.end, pos0, n)
+    ring.from = f
+    ring.end = e
+}
+
+/// Lazy ring allocation + `dflash_commit_wide`: the lane's first commit under the flag allocates
+/// the card ring, later commits reuse it.
+pub fn dflash_commit_lane_wide(
+    dev: Dev,
+    mut w: DflashW,
+    mut ring: DflashRing,
+    r: Res64,
+    taps: DraftTaps,
+    row0: u64,
+    pos0: u64,
+    n: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    if !ring.live {
+        ring = dflash_ring_new()?
+    }
+    dflash_commit_wide(dev, mut w, mut ring, r, taps, row0, pos0, n)?
+}
+
+/// One draft block forward + head + selector walk. Returns the draft: `draft[0] = first` (the
+/// lane's own stored-logits token — acceptance stays lossless whatever the block proposes), then
+/// one walked token per block row, up to `max_k` total.
+///
+/// `dev` carries the main group AND the dflash NVFP4 groups (dev_load_dflash under the flag); the
+/// BF16 weights come from `w`; the drafter ring is `ring`, mutated in place (window + block cells).
+/// `r` is the loop's 64-row activation set, used here at 16 rows. `anchor` is the block's row-0
+/// token and `pos0` its position: the block rows sit at pos0..pos0+15 (row 0 the anchor, rows
+/// 1..15 the mask token). This is basalt's DFlash block convention, mask/same-position: the head
+/// logits of block row `t` (t >= 1) predict the token AT position pos0+t (basalt reads its head
+/// rows as `d.x + E`, the block rows 1..B-1, and its verify window puts `anchor` at pos and
+/// draft[0] at pos+1). The lane calls this with `anchor = first` (its own stored-logits token)
+/// and `pos0 = slots.pos`: draft[0] = first, and head row t gives draft[t], t = 1..15.
+pub fn dflash_propose(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    w: DflashW,
+    mut ring: DflashHostRing,
+    r: Res64,
+    anchor: u32,
+    pos0: u64,
+    first: u32,
+    max_k: u64,
+) -> Vec<u32>
+    needs { std.sys.Fs, cuda.Gpu, libm.Math }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, LoadError } {
+    if !w.live {
+        fail LoadError.NoTokens
+    }
+    if !ring.live {
+        // First verify on this lane under the flag: build the host reference ring.
+        ring = dflash_host_ring_new()
+    }
+    let rows = DFLASH_BLOCK
+    let cells = ring.cells
+    // s62 bounds asserts: the host weight layout and the ring layout must be exactly what the
+    // indices below assume, or a malformed pack/ring would read or write out of range.
+    assert w.scale.len() == DFLASH_GROUPS
+    assert w.attn_norm.len() == DFLASH_BLOCKS * EMBED
+    assert w.post_norm.len() == DFLASH_BLOCKS * EMBED
+    assert w.q_norm.len() == DFLASH_BLOCKS * HEAD_DIM
+    assert w.k_norm.len() == DFLASH_BLOCKS * HEAD_DIM
+    assert w.conv_w.len() == 2u64 * DFLASH_BLOCKS * DFLASH_CONV_OUT * EMBED
+    assert w.conv_base.len() == 2u64 * DFLASH_BLOCKS * 2u64 * DFLASH_CONV_TAPS * EMBED
+    assert w.hidden_norm.len() == EMBED
+    assert w.final_norm.len() == EMBED
+    assert w.sel_hidden.len() == DFLASH_SEL_RANK * EMBED
+    assert w.sel_pred.len() == VOCAB * DFLASH_SEL_RANK
+    assert w.sel_succ.len() == VOCAB * DFLASH_SEL_RANK
+    assert cells == DFLASH_RING_CELLS
+    assert ring.k.len() == DFLASH_BLOCKS * cells * DFLASH_KV_DIM
+    assert ring.v.len() == DFLASH_BLOCKS * cells * DFLASH_KV_DIM
+    assert ring.pos.len() == DFLASH_BLOCKS * cells
+    assert max_k >= 1u64
+
+    // The block's tokens: the anchor, then BLOCK-1 mask tokens; embedded with the model's head
+    // table (the drafter has no embedding of its own; plain rows, no embedding norm).
+    let toks: Vec<u32> = Vec.with_capacity(rows)
+    toks.push(anchor)
+    for _ in 1..rows {
+        toks.push(DFLASH_MASK)
+    }
+    let emb = rows_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS, toks.view_of(),
+        global_scale(G_TOKEN_EMBD))?
+    assert emb.len() == rows * EMBED
+    cuda.Gpu.upload_at(r.resid, 0u64, emb.view_of())?
+    let xh: Vec<f32> = emb
+
+    // The tap: this pass uses the anchor's embedding row as the fixed hidden tap (step 3 taps the
+    // target's residual at layers [1,13,25,37,49] inside the forwards). All five fc column blocks
+    // project it, the sum is hidden_norm-ed, and the result is the anchor feature h.
+    assert xh.len() >= EMBED
+    let tap = xh[0..EMBED].to_vec()
+    cuda.Gpu.upload_at(r.o, 0u64, tap.view_of())?
+    let hsum: Vec<f32> = Vec.with_capacity(EMBED)
+    for i in 0..EMBED {
+        hsum.push(0.0f32)
+    }
+    for j in 0..DFLASH_BLOCKS {
+        let gi = df_fc_w(j)
+        let grp = dflash_group(gi)
+        dev_product64(dev, grp.offset, grp.k, grp.rows, w.scale[gi], r.o, r.post, 1u64)?
+        let yj: Vec<f32> = blood_inference.zeros(EMBED)   // s64: sized, not capacity-only -- a len-0 host vec is refused by download_at (SizeMismatch expected EMBED actual 0)
+        cuda.Gpu.download_at(mut yj.view_of_mut(), 0u64, r.post, 0u64, EMBED)?
+        assert yj.len() == EMBED
+        for i in 0..EMBED {
+            hsum[i] = hsum[i] + yj[i]
+        }
+    }
+    let h = rms(hsum.view_of(), w.hidden_norm.view_of(), DFLASH_EPS)
+    cuda.Gpu.upload_at(r.o, 0u64, h.view_of())?
+
+    // Commit the anchor feature's k/v into every draft layer's ring at pos0 (k_norm + RoPE on k).
+    for b in 0..DFLASH_BLOCKS {
+        let gk = dflash_group(df_blk(b, DF_ATTN_K))
+        let gv = dflash_group(df_blk(b, DF_ATTN_V))
+        dev_product64(dev, gk.offset, gk.k, gk.rows, w.scale[df_blk(b, DF_ATTN_K)], r.o, r.attn, 1u64)?
+        dev_product64(dev, gv.offset, gv.k, gv.rows, w.scale[df_blk(b, DF_ATTN_V)], r.o, r.q, 1u64)?
+        let kh: Vec<f32> = blood_inference.zeros(DFLASH_KV_DIM)
+        let vh: Vec<f32> = blood_inference.zeros(DFLASH_KV_DIM)
+        cuda.Gpu.download_at(mut kh.view_of_mut(), 0u64, r.attn, 0u64, DFLASH_KV_DIM)?
+        cuda.Gpu.download_at(mut vh.view_of_mut(), 0u64, r.q, 0u64, DFLASH_KV_DIM)?
+        for hh in 0..DFLASH_N_HEAD_KV {
+            let hv: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+            for i in 0..HEAD_DIM {
+                hv.push(kh[hh * HEAD_DIM + i])
+            }
+            let nrm = rms(hv.view_of(), w.k_norm[b * HEAD_DIM..(b + 1u64) * HEAD_DIM], DFLASH_EPS)
+            rope_head(mut nrm, pos0)
+            for i in 0..HEAD_DIM {
+                kh[hh * HEAD_DIM + i] = nrm[i]
+            }
+        }
+        let cell = pos0 % cells
+        let base = (b * cells + cell) * DFLASH_KV_DIM
+        assert cell < cells
+        assert base + DFLASH_KV_DIM <= ring.k.len()
+        assert base + DFLASH_KV_DIM <= ring.v.len()
+        assert b * cells + cell < ring.pos.len()
+        for i in 0..DFLASH_KV_DIM {
+            ring.k[base + i] = kh[i]
+            ring.v[base + i] = vh[i]
+        }
+        ring.pos[b * cells + cell] = pos0
+    }
+
+    // The five draft layers.
+    for b in 0..DFLASH_BLOCKS {
+        assert xh.len() == rows * EMBED
+        let an = w.attn_norm[b * EMBED..(b + 1u64) * EMBED]
+        let n1 = rms(xh.view_of(), an, DFLASH_EPS)
+        let cw = w.conv_w[conv_w_off(0u64, b)..conv_w_off(0u64, b) + DFLASH_CONV_OUT * EMBED]
+        let cb = w.conv_base[conv_b_off(0u64, b)..conv_b_off(0u64, b) + 2u64 * DFLASH_CONV_TAPS * EMBED]
+        let da = conv_delta(cw, n1.view_of(), rows)
+        let xc = dflash_conv(n1.view_of(), rows, da.view_of(), cb, 0u64)
+        cuda.Gpu.upload_at(r.normed, 0u64, xc.view_of())?
+        let gq = dflash_group(df_blk(b, DF_ATTN_Q))
+        let gk = dflash_group(df_blk(b, DF_ATTN_K))
+        let gv = dflash_group(df_blk(b, DF_ATTN_V))
+        dev_product64(dev, gq.offset, gq.k, gq.rows, w.scale[df_blk(b, DF_ATTN_Q)], r.normed, r.q, rows)?
+        dev_product64(dev, gk.offset, gk.k, gk.rows, w.scale[df_blk(b, DF_ATTN_K)], r.normed, r.attn, rows)?
+        dev_product64(dev, gv.offset, gv.k, gv.rows, w.scale[df_blk(b, DF_ATTN_V)], r.normed, r.o, rows)?
+        let qh: Vec<f32> = blood_inference.zeros(rows * DFLASH_Q_DIM)
+        let kxh: Vec<f32> = blood_inference.zeros(rows * DFLASH_KV_DIM)
+        let vxh: Vec<f32> = blood_inference.zeros(rows * DFLASH_KV_DIM)
+        cuda.Gpu.download_at(mut qh.view_of_mut(), 0u64, r.q, 0u64, rows * DFLASH_Q_DIM)?
+        cuda.Gpu.download_at(mut kxh.view_of_mut(), 0u64, r.attn, 0u64, rows * DFLASH_KV_DIM)?
+        cuda.Gpu.download_at(mut vxh.view_of_mut(), 0u64, r.o, 0u64, rows * DFLASH_KV_DIM)?
+        // q/k norm (per head) + rope at each row's position; commit this block's k/v per layer.
+        for rr in 0..rows {
+            let rp = pos0 + rr
+            for hh in 0..DFLASH_N_HEAD {
+                let hv: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+                for i in 0..HEAD_DIM {
+                    hv.push(qh[rr * DFLASH_Q_DIM + hh * HEAD_DIM + i])
+                }
+                let nrm = rms(hv.view_of(), w.q_norm[b * HEAD_DIM..(b + 1u64) * HEAD_DIM], DFLASH_EPS)
+                rope_head(mut nrm, rp)
+                for i in 0..HEAD_DIM {
+                    qh[rr * DFLASH_Q_DIM + hh * HEAD_DIM + i] = nrm[i]
+                }
+            }
+            for hh in 0..DFLASH_N_HEAD_KV {
+                let hv: Vec<f32> = Vec.with_capacity(HEAD_DIM)
+                for i in 0..HEAD_DIM {
+                    hv.push(kxh[rr * DFLASH_KV_DIM + hh * HEAD_DIM + i])
+                }
+                let nrm = rms(hv.view_of(), w.k_norm[b * HEAD_DIM..(b + 1u64) * HEAD_DIM], DFLASH_EPS)
+                rope_head(mut nrm, rp)
+                for i in 0..HEAD_DIM {
+                    kxh[rr * DFLASH_KV_DIM + hh * HEAD_DIM + i] = nrm[i]
+                }
+            }
+            let cell = rp % cells
+            let base = (b * cells + cell) * DFLASH_KV_DIM
+            assert cell < cells
+            assert base + DFLASH_KV_DIM <= ring.k.len()
+            assert base + DFLASH_KV_DIM <= ring.v.len()
+            assert b * cells + cell < ring.pos.len()
+            for i in 0..DFLASH_KV_DIM {
+                ring.k[base + i] = kxh[rr * DFLASH_KV_DIM + i]
+                ring.v[base + i] = vxh[rr * DFLASH_KV_DIM + i]
+            }
+            ring.pos[b * cells + cell] = rp
+        }
+        // windowed non-causal attention over the ring (the block's own rows are committed above).
+        let lo = b * cells * DFLASH_KV_DIM
+        assert lo + cells * DFLASH_KV_DIM <= ring.k.len()
+        assert lo + cells * DFLASH_KV_DIM <= ring.v.len()
+        assert (b + 1u64) * cells <= ring.pos.len()
+        let attn = dflash_attend(qh.view_of(), rows,
+            ring.k[lo..lo + cells * DFLASH_KV_DIM],
+            ring.v[lo..lo + cells * DFLASH_KV_DIM],
+            ring.pos[b * cells..(b + 1u64) * cells],
+            cells, pos0)
+        // the output projection first -- r.attn is Q_ROWS wide, so it takes the raw attention
+        // output (DFLASH_Q_DIM per row), never the EMBED-wide conv result -- then the attention
+        // conv finish (side 1) on the projection rows, EMBED wide, like the reference post_conv
+        // on b.tmp after prod(O). The s68 trap at the dflash_conv :767 assert was this call fed
+        // the Q_DIM-wide attn as x, short of the rows * EMBED the conv indexes; the zeros buffer
+        // is sized rows * EMBED to match exactly (rows is always DFLASH_BLOCK here).
+        cuda.Gpu.upload_at(r.attn, 0u64, attn.view_of())?
+        let go = dflash_group(df_blk(b, DF_ATTN_O))
+        dev_product64(dev, go.offset, go.k, go.rows, w.scale[df_blk(b, DF_ATTN_O)], r.attn, r.normed, rows)?
+        let oh: Vec<f32> = blood_inference.zeros(rows * EMBED)
+        cuda.Gpu.download_at(mut oh.view_of_mut(), 0u64, r.normed, 0u64, rows * EMBED)?
+        let oc = dflash_conv(oh.view_of(), rows, da.view_of(), cb, 1u64)
+        // residual + post-attention norm; MLP conv prepare (side 0)
+        assert xh.len() == rows * EMBED
+        assert oc.len() == rows * EMBED
+        let res: Vec<f32> = Vec.with_capacity(rows * EMBED)
+        for i in 0..rows * EMBED {
+            res.push(xh[i] + oc[i])
+        }
+        let pn = w.post_norm[b * EMBED..(b + 1u64) * EMBED]
+        let n2 = rms(res.view_of(), pn, DFLASH_EPS)
+        let mw = w.conv_w[conv_w_off(1u64, b)..conv_w_off(1u64, b) + DFLASH_CONV_OUT * EMBED]
+        let mb = w.conv_base[conv_b_off(1u64, b)..conv_b_off(1u64, b) + 2u64 * DFLASH_CONV_TAPS * EMBED]
+        let dm = conv_delta(mw, n2.view_of(), rows)
+        let x2 = dflash_conv(n2.view_of(), rows, dm.view_of(), mb, 0u64)
+        cuda.Gpu.upload_at(r.resid, 0u64, x2.view_of())?
+        let gg = dflash_group(df_blk(b, DF_FFN_GATE))
+        let gu = dflash_group(df_blk(b, DF_FFN_UP))
+        let gd = dflash_group(df_blk(b, DF_FFN_DOWN))
+        dev_product64(dev, gg.offset, gg.k, gg.rows, w.scale[df_blk(b, DF_FFN_GATE)], r.resid, r.gu, rows)?
+        dev_product64(dev, gu.offset, gu.k, gu.rows, w.scale[df_blk(b, DF_FFN_UP)], r.resid, r.uu, rows)?
+        let gh: Vec<f32> = blood_inference.zeros(rows * FFN)
+        let uh: Vec<f32> = blood_inference.zeros(rows * FFN)
+        cuda.Gpu.download_at(mut gh.view_of_mut(), 0u64, r.gu, 0u64, rows * FFN)?
+        cuda.Gpu.download_at(mut uh.view_of_mut(), 0u64, r.uu, 0u64, rows * FFN)?
+        assert gh.len() == rows * FFN
+        assert uh.len() == rows * FFN
+        let sh: Vec<f32> = Vec.with_capacity(rows * FFN)
+        for i in 0..rows * FFN {
+            let gv2 = gh[i]
+            sh.push(gv2 / (1.0f32 + libm.Math.exp(-gv2)) * uh[i])
+        }
+        cuda.Gpu.upload_at(r.s, 0u64, sh.view_of())?
+        dev_product64(dev, gd.offset, gd.k, gd.rows, w.scale[df_blk(b, DF_FFN_DOWN)], r.s, r.mlp, rows)?
+        let mh: Vec<f32> = blood_inference.zeros(rows * EMBED)
+        cuda.Gpu.download_at(mut mh.view_of_mut(), 0u64, r.mlp, 0u64, rows * EMBED)?
+        // MLP conv finish (side 1), residual, next block input
+        let mc = dflash_conv(mh.view_of(), rows, dm.view_of(), mb, 1u64)
+        assert res.len() == rows * EMBED
+        assert mc.len() == rows * EMBED
+        let nx: Vec<f32> = Vec.with_capacity(rows * EMBED)
+        for i in 0..rows * EMBED {
+            nx.push(res[i] + mc[i])
+        }
+        xh = nx
+        cuda.Gpu.upload_at(r.resid, 0u64, xh.view_of())?
+    }
+
+    // Final norm, then the model's head on all 16 rows (plain rows, before OUT_MULT/LOGIT_CAP).
+    let hf = rms(xh.view_of(), w.final_norm.view_of(), DFLASH_EPS)
+    cuda.Gpu.upload_at(r.resid, 0u64, hf.view_of())?
+    dev_product64(dev, global_offset(G_OUTPUT), EMBED, VOCAB_ROWS, global_scale(G_OUTPUT),
+        r.resid, r.logit, rows)?
+    let logits: Vec<f32> = blood_inference.zeros(rows * VOCAB_ROWS)
+    cuda.Gpu.download_at(mut logits.view_of_mut(), 0u64, r.logit, 0u64, rows * VOCAB_ROWS)?
+
+    // The selector walk: per row, the top-16 candidates by unary (head) logits; the chain picks
+    // argmax over candidates of unary + edge, with the predecessor = the previous row's pick
+    // (the anchor for row 0).
+    let s = sel_project(hf.view_of(), rows, w.sel_hidden.view_of())
+    let draft: Vec<u32> = Vec.with_capacity(max_k)
+    draft.push(first)
+    let pred_tok = anchor.to_u64()
+    let walk_rows = if max_k > 1u64 { max_k - 1u64 } else { 0u64 }
+    let walk_rows = if walk_rows > rows - 1u64 { rows - 1u64 } else { walk_rows }
+    assert logits.len() == rows * VOCAB_ROWS
+    assert s.len() == rows * DFLASH_SEL_RANK
+    assert walk_rows <= rows - 1u64
+    // Head rows 1..15 = block rows 1..15 = the masks at pos0+1..pos0+15; row t's logits predict
+    // the token at pos0+t = draft[t]. Row 0 is the anchor itself (predicts the anchor token) and
+    // is skipped, as basalt's `d.x + E` does.
+    for rr in 0..walk_rows {
+        let rrow = rr + 1u64
+        let row = logits[rrow * VOCAB_ROWS..(rrow + 1u64) * VOCAB_ROWS]
+        let (ids, vals) = topk(row, DFLASH_SEL_TOPK)
+        assert ids.len() <= DFLASH_SEL_TOPK
+        assert vals.len() == ids.len()
+        let srow = s[rrow * DFLASH_SEL_RANK..(rrow + 1u64) * DFLASH_SEL_RANK]
+        let score = sel_edge(pred_tok, srow, w.sel_pred.view_of(), w.sel_succ.view_of())
+        assert score.len() >= VOCAB
+        let best = 0u64
+        let bestv = -1.0e30f32
+        let any = false
+        for c in 0..ids.len() {
+            let id = ids[c].to_u64()
+            if id >= VOCAB {
+                continue
+            }
+            let sc = vals[c] + score[id]
+            if !any || sc > bestv {
+                bestv = sc
+                best = c
+            }
+        }
+        if any {
+            assert best < ids.len()
+        }
+        let tok = if any {
+            ids[best]
+        } else {
+            // every top-16 candidate was a pad (cannot happen with a sane head, but never emit
+            // a pad id): take the row's own argmax, which acceptance judges like any draft
+            argmax(row).to_u32()
+        }
+        pred_tok = tok.to_u64()
+        draft.push(tok)
+    }
+    assert draft.len() >= 1u64
+    assert draft.len() <= max_k
+    assert draft[0u64] == first
+    draft
+}
+
+// ------------------------------------------------------------------------------------------------
+// D2 stage 3b/4 (docs/D2-GPU-DRAFT.md sections 5-6): the card draft path. `DflashCard` holds the
+// BF16/F32 draft weights uploaded once from `DflashW` (the two-tap convolution projections as bf16,
+// their base kernels and every norm as f32, the selector hidden projection and codebooks as bf16)
+// plus the 16-row block scratch. `dflash_block_card` is a one-to-one port of basalt
+// `spec/dflash2_block.hpp block_layers` for one block (S = 1) through the model's DraftOps:
+//
+//   per layer l:
+//     xn  = RMSNorm(x, attn_norm[l])                    (res_norm64, plain w)
+//     dyn = xn @ conv_a[l]^T                            (bf16 gemm, 1664 columns: 4 x 416 groups)
+//     bh  = conv2(xn, dyn, base_a[l], side 0)           (two-tap grouped dynamic conv, pre)
+//     q,k,v = bh @ W_qkv[l]^T                           (NVFP4 p64 products)
+//     attn_qk_prepare: q normed (q_norm[l]) + RoPE, k normed (k_norm[l]) + RoPE stored fp16 into
+//       the lane's card ring at (pos0 + t) % cells, v stored as-is
+//     ao  = window attention over [max(min_pos, pos0 - window + 1), pos0 + 16), non-causal
+//     tmp = ao @ W_o[l]^T                               (NVFP4 product, 4096 -> EMBED)
+//     x  += conv2(tmp, dyn, base_a[l], side 1)          (the attention conv's finish, adds into x)
+//     xn  = RMSNorm(x, post_attention_norm[l])
+//     dyn = xn @ conv_f[l]^T
+//     bh  = conv2(xn, dyn, base_f[l], side 0)
+//     gate,up = bh @ W_gate/up[l]^T ; h = silu(gate) * up ; tmp = h @ W_down[l]^T
+//     x  += conv2(tmp, dyn, base_f[l], side 1)
+//
+// and `dflash_propose_card` runs the whole propose: the block's embedded token rows, the block
+// forward, the final norm, the model head on block rows 1..15, the selector hidden projection,
+// row_logprobs (basalt logprobs.cu) and the greedy candidate_path walk (basalt
+// dense_ops_candidates.cuh). One-to-one with basalt `models/museglimmer/batch_draft.cpp`.
+// ------------------------------------------------------------------------------------------------
+
+/// The card norms buffer layout: attn_norm 5*EMBED, post_attention_norm 5*EMBED, final_norm EMBED.
+pub const DFLASH_CARD_NORMS: u64 = 2u64 * DFLASH_BLOCKS * EMBED + EMBED
+
+/// Offset inside `DflashCard.norms` of layer `l`'s `attn_norm`.
+pub fn card_norm_attn_off(l: u64) -> u64 { l * EMBED }
+/// Offset inside `DflashCard.norms` of layer `l`'s `post_attention_norm`.
+pub fn card_norm_post_off(l: u64) -> u64 { DFLASH_BLOCKS * EMBED + l * EMBED }
+/// Offset inside `DflashCard.norms` of the drafter's final norm (`w.norm` in basalt).
+pub fn card_norm_final_off() -> u64 { 2u64 * DFLASH_BLOCKS * EMBED }
+
+pub struct DflashCard {
+    pub live: bool,
+    /// Per layer conv projections as bf16 `[DFLASH_CONV_OUT][EMBED]` (ConvA, ConvF).
+    pub conv_a: Vec<cuda.Buffer>,
+    pub conv_f: Vec<cuda.Buffer>,
+    /// Per layer base kernels f32 `[4][EMBED]` (side 0/1 x tap 0/1) (base_a, base_f).
+    pub base_a: Vec<cuda.Buffer>,
+    pub base_f: Vec<cuda.Buffer>,
+    /// f32 norms: attn_norm 5E | post_attention_norm 5E | final_norm E.
+    pub norms: cuda.Buffer,
+    /// Per layer q_norm / k_norm f32 `[HEAD_DIM]` (attn_qk_prepare reads each at its buffer base).
+    pub q_norm: Vec<cuda.Buffer>,
+    pub k_norm: Vec<cuda.Buffer>,
+    /// BF16 selector: hidden projection `[rank][EMBED]`, codebooks `[VOCAB][rank]` each.
+    pub sel_h: cuda.Buffer,
+    pub pred: cuda.Buffer,
+    pub succ: cuda.Buffer,
+    /// 16-row block scratch (f32).
+    pub x: cuda.Buffer,
+    pub xn: cuda.Buffer,
+    pub dyn: cuda.Buffer,
+    pub bh: cuda.Buffer,
+    pub bq: cuda.Buffer,
+    pub bk: cuda.Buffer,
+    pub bv: cuda.Buffer,
+    pub bqo: cuda.Buffer,
+    pub bao: cuda.Buffer,
+    pub tmp: cuda.Buffer,
+    pub gate: cuda.Buffer,
+    pub up: cuda.Buffer,
+    pub h: cuda.Buffer,
+    pub hf: cuda.Buffer,
+    /// 15-row head/selector inputs (block rows 1..15, final-normed).
+    pub xh: cuda.Buffer,
+    pub logit: cuda.Buffer,
+    pub sel: cuda.Buffer,
+    pub lp: cuda.Buffer,
+    pub lp_scratch: cuda.Buffer,
+    /// 15 device i32 picks (the mask id, the block's row token) for row_logprobs.
+    pub picks: cuda.Buffer,
+    /// 1 f32 anchor slot (the candidate path's start token, bit-carried).
+    pub anchor: cuda.Buffer,
+    pub ids: cuda.Buffer,
+    pub conf: cuda.Buffer,
+}
+
+/// The empty (flag-off) card set: no allocation beyond the struct.
+pub fn dflash_card_empty() -> DflashCard {
+    let z = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+    DflashCard {
+        live: false,
+        conv_a: Vec.with_capacity(0u64),
+        conv_f: Vec.with_capacity(0u64),
+        base_a: Vec.with_capacity(0u64),
+        base_f: Vec.with_capacity(0u64),
+        norms: z,
+        q_norm: Vec.with_capacity(0u64),
+        k_norm: Vec.with_capacity(0u64),
+        sel_h: z,
+        pred: z,
+        succ: z,
+        x: z,
+        xn: z,
+        dyn: z,
+        bh: z,
+        bq: z,
+        bk: z,
+        bv: z,
+        bqo: z,
+        bao: z,
+        tmp: z,
+        gate: z,
+        up: z,
+        h: z,
+        hf: z,
+        xh: z,
+        logit: z,
+        sel: z,
+        lp: z,
+        lp_scratch: z,
+        picks: z,
+        anchor: z,
+        ids: z,
+        conf: z,
+    }
+}
+
+/// f32 rows -> a bf16 card buffer, chunked through one 4 MB f32 staging buffer so the bf16 selector
+/// codebooks (207 MB each as f32) never need a full f32 copy on the card.
+priv fn dflash_card_bf16(src: [f32]) -> cuda.Buffer needs { cuda.Gpu } fails { cuda.Error } {
+    let n = src.len()
+    assert n > 0u64
+    assert n % 2u64 == 0u64
+    let dst = cuda.Gpu.alloc(n * 2u64)?
+    let chunk = 1048576u64
+    let tmp = cuda.Gpu.alloc(chunk * 4u64)?
+    let off: u64 = 0u64
+    while off < n {
+        let m = if n - off < chunk { n - off } else { chunk }
+        cuda.Gpu.upload_at(tmp, 0u64, src[off..off + m])?
+        let _ = cuda.Gpu.dflash_f32_to_bf16(dst, off, tmp, m)?
+        off = off + m
+    }
+    let _ = cuda.Gpu.release(tmp) catch { _ => () }
+    dst
+}
+
+/// Upload the BF16/F32 draft weights and allocate the 16-row block scratch, once (idempotent).
+pub fn dflash_card_init(mut card: DflashCard, w: DflashW) -> ()
+    needs { cuda.Gpu } fails { cuda.Error } {
+    if card.live {
+        return
+    }
+    if !w.live {
+        fail cuda.Error.SizeMismatch { expected: 1u64, actual: 0u64 }
+    }
+    for l in 0..DFLASH_BLOCKS {
+        let wa = conv_w_off(0u64, l)
+        card.conv_a.push(dflash_card_bf16(w.conv_w[wa..wa + DFLASH_CONV_OUT * EMBED])?)
+        let wf = conv_w_off(1u64, l)
+        card.conv_f.push(dflash_card_bf16(w.conv_w[wf..wf + DFLASH_CONV_OUT * EMBED])?)
+        let ba = conv_b_off(0u64, l)
+        let b1 = cuda.Gpu.alloc(2u64 * DFLASH_CONV_TAPS * EMBED * 4u64)?
+        cuda.Gpu.upload(b1, w.conv_base[ba..ba + 2u64 * DFLASH_CONV_TAPS * EMBED])?
+        card.base_a.push(b1)
+        let bf = conv_b_off(1u64, l)
+        let b2 = cuda.Gpu.alloc(2u64 * DFLASH_CONV_TAPS * EMBED * 4u64)?
+        cuda.Gpu.upload(b2, w.conv_base[bf..bf + 2u64 * DFLASH_CONV_TAPS * EMBED])?
+        card.base_f.push(b2)
+    }
+    let nh: Vec<f32> = Vec.with_capacity(DFLASH_CARD_NORMS)
+    for i in 0..DFLASH_BLOCKS * EMBED { nh.push(w.attn_norm[i]) }
+    for i in 0..DFLASH_BLOCKS * EMBED { nh.push(w.post_norm[i]) }
+    for i in 0..EMBED { nh.push(w.final_norm[i]) }
+    let nb = cuda.Gpu.alloc(DFLASH_CARD_NORMS * 4u64)?
+    cuda.Gpu.upload(nb, nh.view_of())?
+    card.norms = nb
+    for l in 0..DFLASH_BLOCKS {
+        let qb = cuda.Gpu.alloc(HEAD_DIM * 4u64)?
+        cuda.Gpu.upload(qb, w.q_norm[l * HEAD_DIM..(l + 1u64) * HEAD_DIM])?
+        card.q_norm.push(qb)
+        let kb = cuda.Gpu.alloc(HEAD_DIM * 4u64)?
+        cuda.Gpu.upload(kb, w.k_norm[l * HEAD_DIM..(l + 1u64) * HEAD_DIM])?
+        card.k_norm.push(kb)
+    }
+    card.sel_h = dflash_card_bf16(w.sel_hidden.view_of())?
+    card.pred = dflash_card_bf16(w.sel_pred.view_of())?
+    card.succ = dflash_card_bf16(w.sel_succ.view_of())?
+    // 16-row block scratch and the 15-row head/selector rows (block rows 1..15)
+    let n_walk = DFLASH_BLOCK - 1u64
+    card.x = cuda.Gpu.alloc(DFLASH_BLOCK * EMBED * 4u64)?
+    card.xn = cuda.Gpu.alloc(DFLASH_BLOCK * EMBED * 4u64)?
+    card.dyn = cuda.Gpu.alloc(DFLASH_BLOCK * DFLASH_CONV_OUT * 4u64)?
+    card.bh = cuda.Gpu.alloc(DFLASH_BLOCK * EMBED * 4u64)?
+    card.bq = cuda.Gpu.alloc(DFLASH_BLOCK * DFLASH_Q_DIM * 4u64)?
+    card.bk = cuda.Gpu.alloc(DFLASH_BLOCK * DFLASH_KV_DIM * 4u64)?
+    card.bv = cuda.Gpu.alloc(DFLASH_BLOCK * DFLASH_KV_DIM * 4u64)?
+    card.bqo = cuda.Gpu.alloc(DFLASH_BLOCK * DFLASH_Q_DIM * 4u64)?
+    card.bao = cuda.Gpu.alloc(DFLASH_BLOCK * DFLASH_Q_DIM * 4u64)?
+    card.tmp = cuda.Gpu.alloc(DFLASH_BLOCK * EMBED * 4u64)?
+    card.gate = cuda.Gpu.alloc(DFLASH_BLOCK * FFN * 4u64)?
+    card.up = cuda.Gpu.alloc(DFLASH_BLOCK * FFN * 4u64)?
+    card.h = cuda.Gpu.alloc(DFLASH_BLOCK * FFN * 4u64)?
+    card.hf = cuda.Gpu.alloc(DFLASH_BLOCK * EMBED * 4u64)?
+    card.xh = cuda.Gpu.alloc(n_walk * EMBED * 4u64)?
+    card.logit = cuda.Gpu.alloc(n_walk * VOCAB_ROWS * 4u64)?
+    card.sel = cuda.Gpu.alloc(n_walk * DFLASH_SEL_RANK * 4u64)?
+    card.lp = cuda.Gpu.alloc(n_walk * 130u64 * 4u64)?
+    let nc = (VOCAB + 2047u64) / 2048u64
+    card.lp_scratch = cuda.Gpu.alloc(n_walk * nc * 132u64 * 4u64)?
+    card.picks = cuda.Gpu.alloc(n_walk * 4u64)?
+    let pb: Vec<u8> = Vec.with_capacity(n_walk * 4u64)
+    for _ in 0..n_walk {
+        pb.push((DFLASH_MASK & 255u32).to_u8())
+        pb.push(((DFLASH_MASK >> 8u32) & 255u32).to_u8())
+        pb.push(((DFLASH_MASK >> 16u32) & 255u32).to_u8())
+        pb.push(((DFLASH_MASK >> 24u32) & 255u32).to_u8())
+    }
+    cuda.Gpu.upload_bytes(card.picks, pb.view_of())?
+    card.anchor = cuda.Gpu.alloc(4u64)?
+    card.ids = cuda.Gpu.alloc(n_walk * 4u64)?
+    card.conf = cuda.Gpu.alloc(n_walk * 4u64)?
+    card.live = true
+}
+
+/// Release every card buffer of a `DflashCard` (gate cleanup; the server keeps the card live).
+pub fn dflash_card_free(mut card: DflashCard) -> () needs { cuda.Gpu } {
+    if card.live {
+        for l in 0..card.conv_a.len() { let _ = cuda.Gpu.release(card.conv_a[l]) catch { _ => () } }
+        for l in 0..card.conv_f.len() { let _ = cuda.Gpu.release(card.conv_f[l]) catch { _ => () } }
+        for l in 0..card.base_a.len() { let _ = cuda.Gpu.release(card.base_a[l]) catch { _ => () } }
+        for l in 0..card.base_f.len() { let _ = cuda.Gpu.release(card.base_f[l]) catch { _ => () } }
+        for l in 0..card.q_norm.len() { let _ = cuda.Gpu.release(card.q_norm[l]) catch { _ => () } }
+        for l in 0..card.k_norm.len() { let _ = cuda.Gpu.release(card.k_norm[l]) catch { _ => () } }
+        let _ = cuda.Gpu.release(card.norms) catch { _ => () }
+        let _ = cuda.Gpu.release(card.sel_h) catch { _ => () }
+        let _ = cuda.Gpu.release(card.pred) catch { _ => () }
+        let _ = cuda.Gpu.release(card.succ) catch { _ => () }
+        let _ = cuda.Gpu.release(card.x) catch { _ => () }
+        let _ = cuda.Gpu.release(card.xn) catch { _ => () }
+        let _ = cuda.Gpu.release(card.dyn) catch { _ => () }
+        let _ = cuda.Gpu.release(card.bh) catch { _ => () }
+        let _ = cuda.Gpu.release(card.bq) catch { _ => () }
+        let _ = cuda.Gpu.release(card.bk) catch { _ => () }
+        let _ = cuda.Gpu.release(card.bv) catch { _ => () }
+        let _ = cuda.Gpu.release(card.bqo) catch { _ => () }
+        let _ = cuda.Gpu.release(card.bao) catch { _ => () }
+        let _ = cuda.Gpu.release(card.tmp) catch { _ => () }
+        let _ = cuda.Gpu.release(card.gate) catch { _ => () }
+        let _ = cuda.Gpu.release(card.up) catch { _ => () }
+        let _ = cuda.Gpu.release(card.h) catch { _ => () }
+        let _ = cuda.Gpu.release(card.hf) catch { _ => () }
+        let _ = cuda.Gpu.release(card.xh) catch { _ => () }
+        let _ = cuda.Gpu.release(card.logit) catch { _ => () }
+        let _ = cuda.Gpu.release(card.sel) catch { _ => () }
+        let _ = cuda.Gpu.release(card.lp) catch { _ => () }
+        let _ = cuda.Gpu.release(card.lp_scratch) catch { _ => () }
+        let _ = cuda.Gpu.release(card.picks) catch { _ => () }
+        let _ = cuda.Gpu.release(card.anchor) catch { _ => () }
+        let _ = cuda.Gpu.release(card.ids) catch { _ => () }
+        let _ = cuda.Gpu.release(card.conf) catch { _ => () }
+        card.live = false
+    }
+}
+
+/// One DFlash-2 block forward on the card over `card.x`'s 16 token rows at positions pos0..pos0+15
+/// (basalt `block_layers`, one block). Leaves the last layer's residual in `card.x`. The block's
+/// own keys/values are written into `ring` (the lane's card ring) at those positions per layer;
+/// the attention window is `[max(min_pos, pos0 - 2047), pos0 + 16)` non-causal.
+pub fn dflash_block_card(
+    dev: Dev,
+    w: DflashW,
+    card: DflashCard,
+    ring: DflashRing,
+    pos0: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    dflash_block_card_n(dev, w, card, ring, pos0, DFLASH_BLOCKS)?
+}
+
+/// `dflash_block_card` over the first `layers` draft layers (`layers == 1` for the stepwise gate probes).
+pub fn dflash_block_card_n(
+    dev: Dev,
+    w: DflashW,
+    card: DflashCard,
+    ring: DflashRing,
+    pos0: u64,
+    layers: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    let rows = DFLASH_BLOCK
+    let cells = ring.cells
+    let min_pos = dflash_min_pos(ring.from, pos0)
+    let eps = DFLASH_EPS
+    for l in 0..layers {
+        // attention sublayer: conv prepare on the attention norm, pre-conv, q/k/v products
+        cuda.Gpu.res_norm64(card.xn, card.x, card.norms, card_norm_attn_off(l), EMBED, rows, eps)?
+        cuda.Gpu.dflash_bf16_gemm(card.conv_a[l], card.xn, card.dyn, DFLASH_CONV_OUT, EMBED, rows, DFLASH_CONV_SPLIT)?
+        cuda.Gpu.dflash_conv2(card.xn, card.dyn, card.base_a[l], card.bh, rows, 0u64, 0u64, 0u64)?
+        let gq = dflash_group(df_blk(l, DF_ATTN_Q))
+        let gk = dflash_group(df_blk(l, DF_ATTN_K))
+        let gv = dflash_group(df_blk(l, DF_ATTN_V))
+        dev_product64(dev, gq.offset, gq.k, gq.rows, w.scale[df_blk(l, DF_ATTN_Q)], card.bh, card.bq, rows)?
+        dev_product64(dev, gk.offset, gk.k, gk.rows, w.scale[df_blk(l, DF_ATTN_K)], card.bh, card.bk, rows)?
+        dev_product64(dev, gv.offset, gv.k, gv.rows, w.scale[df_blk(l, DF_ATTN_V)], card.bh, card.bv, rows)?
+        cuda.Gpu.dflash_qk_prepare(card.bq, card.bk, card.bv, card.q_norm[l], card.k_norm[l],
+            card.bqo, ring.k, ring.v, rows, pos0, cells, l, eps)?
+        cuda.Gpu.dflash_attn(card.bqo, ring.k, ring.v, card.bao, l, cells, pos0, min_pos, rows)?
+        let go = dflash_group(df_blk(l, DF_ATTN_O))
+        dev_product64(dev, go.offset, go.k, go.rows, w.scale[df_blk(l, DF_ATTN_O)], card.bao, card.tmp, rows)?
+        cuda.Gpu.dflash_conv2(card.tmp, card.dyn, card.base_a[l], card.x, rows, 0u64, 1u64, 1u64)?
+        // FFN sublayer: post-attention norm, conv prepare, pre-conv, gate/up, SwiGLU, down
+        cuda.Gpu.res_norm64(card.xn, card.x, card.norms, card_norm_post_off(l), EMBED, rows, eps)?
+        cuda.Gpu.dflash_bf16_gemm(card.conv_f[l], card.xn, card.dyn, DFLASH_CONV_OUT, EMBED, rows, DFLASH_CONV_SPLIT)?
+        cuda.Gpu.dflash_conv2(card.xn, card.dyn, card.base_f[l], card.bh, rows, 0u64, 0u64, 0u64)?
+        let gg = dflash_group(df_blk(l, DF_FFN_GATE))
+        let gu = dflash_group(df_blk(l, DF_FFN_UP))
+        let gd = dflash_group(df_blk(l, DF_FFN_DOWN))
+        dev_product64(dev, gg.offset, gg.k, gg.rows, w.scale[df_blk(l, DF_FFN_GATE)], card.bh, card.gate, rows)?
+        dev_product64(dev, gu.offset, gu.k, gu.rows, w.scale[df_blk(l, DF_FFN_UP)], card.bh, card.up, rows)?
+        cuda.Gpu.elem_silu64(card.h, card.gate, card.up, FFN, rows)?
+        dev_product64(dev, gd.offset, gd.k, gd.rows, w.scale[df_blk(l, DF_FFN_DOWN)], card.h, card.tmp, rows)?
+        cuda.Gpu.dflash_conv2(card.tmp, card.dyn, card.base_f[l], card.x, rows, 0u64, 1u64, 1u64)?
+    }
+}
+
+/// The full card propose: block embedding rows, the card block forward, final norm, the model head
+/// and selector hidden projection on block rows 1..15, row_logprobs and the greedy candidate_path
+/// walk. Returns `draft[0] = first` then the walked tokens (up to `max_k`), exactly the host
+/// `dflash_propose` / basalt `draft_blocks` output convention. `anchor` is the block row-0 token
+/// (`first`), `pos0` its position (the lane's `slots.pos`); `ring` is the lane's card ring already
+/// committed through pos0 - 1. `r` only supplies the embedding staging (`r.resid`, `r.embd_stage`).
+pub fn dflash_propose_card(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    w: DflashW,
+    mut card: DflashCard,
+    mut ring: DflashRing,
+    mut r: Res64,
+    anchor: u32,
+    pos0: u64,
+    first: u32,
+    max_k: u64,
+) -> Vec<u32>
+    needs { std.sys.Fs, cuda.Gpu, libm.Math }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, LoadError } {
+    if !w.live {
+        fail LoadError.NoTokens
+    }
+    if !ring.live {
+        ring = dflash_ring_new()?
+    }
+    dflash_card_init(mut card, w)?
+    assert max_k >= 1u64
+    let rows = DFLASH_BLOCK
+    let n_walk = rows - 1u64
+    // The block's token rows: the anchor, then the masks; the embedding rows are the block's input.
+    let toks: Vec<u32> = Vec.with_capacity(rows)
+    toks.push(anchor)
+    for _ in 1..rows {
+        toks.push(DFLASH_MASK)
+    }
+    embd_gpu_rows(mut r, p, g, toks.view_of())?
+    cuda.Gpu.copy_flat64(card.x, 0u64, r.resid, 0u64, rows * EMBED)?
+    dflash_block_card(dev, w, card, ring, pos0)?
+    // Final norm, then the model head and the selector hidden projection on block rows 1..15
+    // (row t's logits predict the token at pos0 + t; row 0 is the anchor itself).
+    cuda.Gpu.res_norm64(card.hf, card.x, card.norms, card_norm_final_off(), EMBED, rows, DFLASH_EPS)?
+    cuda.Gpu.copy_flat64(card.xh, 0u64, card.hf, EMBED, n_walk * EMBED)?
+    dev_product64(dev, global_offset(G_OUTPUT), EMBED, VOCAB_ROWS, global_scale(G_OUTPUT),
+        card.xh, card.logit, n_walk)?
+    cuda.Gpu.dflash_bf16_gemm(card.sel_h, card.xh, card.sel, DFLASH_SEL_RANK, EMBED, n_walk, DFLASH_SEL_SPLIT)?
+    cuda.Gpu.dflash_row_logprobs(card.logit, n_walk, VOCAB, card.picks, DFLASH_SEL_TOPK,
+        card.lp, card.lp_scratch, VOCAB_ROWS)?
+    // The candidate path after the anchor: the anchor rides as the f32 bit carrier of `first`.
+    let av: Vec<f32> = Vec.with_capacity(1u64)
+    av.push(std.f32.from_bits(first))
+    cuda.Gpu.upload_at(card.anchor, 0u64, av.view_of())?
+    let walk_rows = if max_k > 1u64 { max_k - 1u64 } else { 0u64 }
+    let walk_rows = if walk_rows > n_walk { n_walk } else { walk_rows }
+    let draft: Vec<u32> = Vec.with_capacity(max_k)
+    draft.push(first)
+    if walk_rows > 0u64 {
+        cuda.Gpu.dflash_candidate_path(card.lp, 130u64, DFLASH_SEL_TOPK, card.sel, card.pred,
+            card.succ, DFLASH_SEL_RANK, VOCAB, card.anchor, walk_rows, card.ids, card.conf)?
+        let ids_h: Vec<f32> = blood_inference.zeros(walk_rows)
+        cuda.Gpu.download_at(mut ids_h.view_of_mut(), 0u64, card.ids, 0u64, walk_rows)?
+        for i in 0..walk_rows {
+            draft.push(ids_h[i].to_bits())
+        }
+    }
+    assert draft.len() >= 1u64
+    assert draft[0u64] == first
+    draft
+}
