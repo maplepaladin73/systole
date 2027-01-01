@@ -89,6 +89,6 @@ env BLOOD_PACK=<pack> BLOOD_SERVE16=1 BLOOD_SERVE16_PORT=8011 BLOOD_SERVE16_CTX=
 curl -s -m 3 http://127.0.0.1:8011/health          # lanes_free:16
 nvidia-smi --query-gpu=memory.used --format=csv,noheader   # VRAM at 262144 paged + 16 lanes
 python3 $HOME/bench_agg16.py                 # 16 concurrent 64-token requests, agg tok/s
-python3 $HOME/quick_eval.py http://127.0.0.1:8011/v1 glummer quick16.jsonl 24 16 3072 20261225
+python3 $HOME/quick_eval.py http://127.0.0.1:8011/v1 Muse-Glimmer-1.5-30B-Unbound quick16.jsonl 24 16 3072 20261225
 # compare: serve8 agg 224.6 tok/s, serve4 agg 169.4 tok/s (s43)
 ```

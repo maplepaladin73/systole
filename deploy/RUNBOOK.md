@@ -105,23 +105,22 @@ for i in $(seq 1 36); do sleep 5; curl -s -m 3 http://127.0.0.1:8011/health | gr
 curl -s -m 3 http://127.0.0.1:8011/health; echo
 ```
 
-Expect (model loaded — the port only binds after the pack upload; loop off per
-`BLOOD_LOOP=off`; tokenizer loaded so text prompts work):
+Expect (model loaded — the port only binds after the pack upload; tokenizer loaded so text prompts work):
 
 ```json
-{"ok":true,"engine":"blood","loop":"off","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":...}
+{"ok":true,"engine":"blood","model":"Muse-Glimmer-1.5-30B-Unbound","tokenizer":"loaded","lanes_busy":0,"lanes_free":4,"last_step_ms":...}
 ```
 
 `lanes_free: 4` is the four-lane readiness signal. Also:
-`curl -s -m 3 http://127.0.0.1:8011/v1/models` → `{"object":"list","data":[{"id":"glummer",...}]}`
-(`glummer` with loop off; `glummer-looped` when `BLOOD_LOOP=on`).
+`curl -s -m 3 http://127.0.0.1:8011/v1/models` → `{"object":"list","data":[{"id":"Muse-Glimmer-1.5-30B-Unbound","object":"model"}]}`
+(the id is the pack's `meta.name`).
 
 Smoke chat completion **with a tool call**:
 
 ```sh
 curl -s -m 300 http://127.0.0.1:8011/v1/chat/completions \
   -H 'Content-Type: application/json' -d '{
-    "model": "glummer", "max_tokens": 256, "temperature": 0, "seed": 1,
+    "model": "Muse-Glimmer-1.5-30B-Unbound", "max_tokens": 256, "temperature": 0, "seed": 1,
     "messages": [{"role": "user", "content": "What is the weather in Paris right now? You must call the get_weather tool with city=\"Paris\" and then answer from its result."}],
     "tools": [{"type": "function", "function": {"name": "get_weather",
                "description": "Current weather for a city",
@@ -195,7 +194,7 @@ otherwise leave it enabled for the next window.
 | port | 8011 on 0.0.0.0 → `http://127.0.0.1:8011` (or the host's LAN address) |
 | pack | `%h/basalt/models/Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt`, set by `Environment=BLOOD_PACK` (~19.3 GB) |
 | lanes / ctx | 4 lanes (`BLOOD_SERVE4_PORT`), ctx 262144 (`BLOOD_SERVE4_CTX`) |
-| env | `BLOOD_GLIMMER_DEVICE=1`, `BLOOD_LOOP=off`, `BLOOD_PREFILL_FUSE=on`, `BLOOD_EMBD_BATCH=on`, `BLOOD_HEAD_LAST=on`, `BLOOD_SKIP_IDLE_STEP=on`, `BLOOD_EMBD_GPU=1`, `BLOOD_ROPE_ASYNC=1`, `BLOOD_SPEC_K=16`, `BLOOD_SPEC_W=16`, `BLOOD_SPEC_ALWAYS=1`, `BLOOD_SPEC_FEED=1`, `PATH` incl. `$HOME/.blood/bin`, `LIBRARY_PATH=/tmp:` |
+| env | `BLOOD_GLIMMER_DEVICE=1`, `BLOOD_PREFILL_FUSE=on`, `BLOOD_EMBD_BATCH=on`, `BLOOD_HEAD_LAST=on`, `BLOOD_SKIP_IDLE_STEP=on`, `BLOOD_EMBD_GPU=1`, `BLOOD_ROPE_ASYNC=1`, `BLOOD_SPEC_K=16`, `BLOOD_SPEC_W=16`, `BLOOD_SPEC_ALWAYS=1`, `BLOOD_SPEC_FEED=1`, `PATH` incl. `$HOME/.blood/bin`, `LIBRARY_PATH=/tmp:` |
 | restart | `Restart=on-failure`, `RestartSec=10`, `TimeoutStopSec=60` |
 
 Endpoints (docs/OPERATING.md): `GET /health` (`ok`, `engine`, `loop`, `tokenizer`,

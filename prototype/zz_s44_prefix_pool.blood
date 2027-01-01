@@ -559,7 +559,7 @@ test "D4b prefix pool counters: stats JSON bytes and the /health fragment" {
     match decide4(raw.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { status, body } => {
             assert status == "200 OK"
-            assert body == "{\"ok\":true,\"engine\":\"blood\",\"tokenizer\":\"missing\",\"lanes_busy\":0,\"lanes_free\":4,\"last_step_ms\":0.0}"
+            assert body == "{\"ok\":true,\"engine\":\"blood\",\"model\":\"Muse-Glimmer-1.5-30B-Unbound\",\"tokenizer\":\"missing\",\"lanes_busy\":0,\"lanes_free\":4,\"last_step_ms\":0.0}"
         },
         .Admit { .. } => assert false,
     }
@@ -568,7 +568,7 @@ test "D4b prefix pool counters: stats JSON bytes and the /health fragment" {
     match decide4(raw.view_of(), 1u64, 0u64, Option.None, "", 4u64, 262144u64, false, stats) {
         .Reply { status, body } => {
             assert status == "200 OK"
-            assert body == "{\"ok\":true,\"engine\":\"blood\",\"tokenizer\":\"missing\",\"lanes_busy\":1,\"lanes_free\":3,\"last_step_ms\":0.0,\"prefix\":{\"lookups\":3,\"hits\":2,\"reused_tokens\":1024,\"captures\":1,\"refused\":0,\"evictions\":0}}"
+            assert body == "{\"ok\":true,\"engine\":\"blood\",\"model\":\"Muse-Glimmer-1.5-30B-Unbound\",\"tokenizer\":\"missing\",\"lanes_busy\":1,\"lanes_free\":3,\"last_step_ms\":0.0,\"prefix\":{\"lookups\":3,\"hits\":2,\"reused_tokens\":1024,\"captures\":1,\"refused\":0,\"evictions\":0}}"
         },
         .Admit { .. } => assert false,
     }

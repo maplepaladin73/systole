@@ -134,12 +134,14 @@ pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, mut kv: KvCache, mut r: R
     let is_post = is_method(raw, h, text_bytes("post").view_of())
 
     if is_get && is_path(raw, h, text_bytes("/health").view_of()) {
-        return Answer { status: "200 OK", body: "{\"ok\":true,\"engine\":\"blood\",\"tokenizer\":\"not applied\"}" }
+        let model_id = pack_model_name4(p) ?? "Muse-Glimmer-1.5-30B-Unbound"
+        return Answer { status: "200 OK", body: "{\"ok\":true,\"engine\":\"blood\",\"model\":\"${json_escape4(model_id)}\",\"tokenizer\":\"not applied\"}" }
     }
     if is_get && is_path(raw, h, text_bytes("/v1/models").view_of()) {
+        let model_id = pack_model_name4(p) ?? "Muse-Glimmer-1.5-30B-Unbound"
         return Answer {
             status: "200 OK",
-            body: "{\"object\":\"list\",\"data\":[{\"id\":\"glummer-looped\",\"object\":\"model\"}]}",
+            body: "{\"object\":\"list\",\"data\":[{\"id\":\"${json_escape4(model_id)}\",\"object\":\"model\"}]}",
         }
     }
     if is_post && is_path(raw, h, text_bytes("/v1/completions").view_of()) {
