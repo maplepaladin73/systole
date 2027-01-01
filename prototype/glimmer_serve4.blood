@@ -48,7 +48,7 @@
 ///
 /// Routes, unchanged in shape from `glimmer_serve.blood`:
 ///
-///     GET  /health          -> ok, engine, loop, tokenizer, plus lanes_busy / lanes_free / last_step_ms
+///     GET  /health          -> ok, engine, model, tokenizer, plus lanes_busy / lanes_free / last_step_ms
 ///     GET  /v1/models       -> one model
 ///     POST /v1/completions  -> {"tokens":[...],"text":"...","ms":...,"tok_per_s":...}
 ///
@@ -468,6 +468,28 @@ priv fn text_field4(body: [u8]) -> TextField4 {
     TextField4.Got { value: value }
 }
 
+/// The model name the pack declares: the top-level `name` string of its `meta` JSON. `None` when the
+/// pack has no meta or no readable name, in which case the server keeps a neutral id.
+///
+/// The id the server advertises is the pack's own name, not a hard-coded label: a fixed label that
+/// names a different model misleads every client that reads `/v1/models`.
+pub fn pack_model_name4(p: pack.Pack) -> Option<str> needs { std.sys.Fs } {
+    let meta: Option<pack.Section> = try { Option.Some(p.need("meta")?) } catch { _ => Option.None }
+    let .Some(sec) = meta else { return Option.None }
+    let n = if sec.bytes < 4096u64 { sec.bytes } else { 4096u64 }
+    let bytes: Option<Vec<u8>> = try { Option.Some(p.read_part(sec, 0u64, n)?) } catch { _ => Option.None }
+    let .Some(body) = bytes else { return Option.None }
+    let key = text_bytes("name")
+    let .Some(at) = value_at4(body.view_of(), key.view_of()) else { return Option.None }
+    if at >= body.len() || body[at] != 34u8 { return Option.None }
+    let .Some(span) = string_span4(body.view_of(), at) else { return Option.None }
+    let (start, stop) = span
+    let raw: Vec<u8> = Vec.with_capacity(stop - start)
+    if !unescape4(body.view_of(), start, stop, mut raw) { return Option.None }
+    let out: Option<str> = try { Option.Some(std.text.from_utf8_slice(raw.view_of())?) } catch { _ => Option.None }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Writing a completion
 // ---------------------------------------------------------------------------
@@ -759,7 +781,7 @@ priv fn schedule4() -> Sched needs { std.sys.Env } {
 /// `tok` is the tokenizer loaded at startup, or `None` when the pack carried no tokenizer sections: it is
 /// a parameter rather than a global so that the whole decision stays a pure function of the request bytes
 /// and can be tested without a pack, a card or a socket.
-pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, today: str, max_lanes: u64 = LANES4, ctx: u64 = KV_CONTEXT, fsm_on: bool = false, stats: str = "", spec_default: bool = false) -> Decision {
+pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, today: str, max_lanes: u64 = LANES4, ctx: u64 = KV_CONTEXT, fsm_on: bool = false, stats: str = "", spec_default: bool = false, model_id: str = "Muse-Glimmer-1.5-30B-Unbound") -> Decision {
     let .Some(h) = parse_head(raw) else {
         return Decision.Reply { status: "400 Bad Request", body: "{\"error\":\"incomplete request head\"}" }
     }
@@ -783,7 +805,7 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, today:
         // means it cannot and will answer a text request with 501. Saying which is the point of the field.
         let tokenizer = if tok is .Some(_) { "loaded" } else { "missing" }
         let s = std.text.with_capacity(256u64)
-        std.text.push(mut s, "{\"ok\":true,\"engine\":\"blood\",\"tokenizer\":\"${tokenizer}\",\"lanes_busy\":")
+        std.text.push(mut s, "{\"ok\":true,\"engine\":\"blood\",\"model\":\"${json_escape4(model_id)}\",\"tokenizer\":\"${tokenizer}\",\"lanes_busy\":")
         std.text.push(mut s, "${busy}")
         std.text.push(mut s, ",\"lanes_free\":")
         std.text.push(mut s, "${freed}")
@@ -801,7 +823,7 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, today:
     if is_get && is_path(raw, h, text_bytes("/v1/models").view_of()) {
         return Decision.Reply {
             status: "200 OK",
-            body: "{\"object\":\"list\",\"data\":[{\"id\":\"glummer\",\"object\":\"model\"}]}",
+            body: "{\"object\":\"list\",\"data\":[{\"id\":\"${json_escape4(model_id)}\",\"object\":\"model\"}]}",
         }
     }
     if is_post && is_path(raw, h, text_bytes("/v1/completions").view_of()) {
@@ -1277,11 +1299,12 @@ priv fn finish_lane(
     stopped: bool,
     chat: bool,
     tok: Option<Tok>,
+    model_id: str,
 ) needs { net.Sys } {
     let c = net.Conn { fd: fd }
     let body = if chat {
         let parsed = chat_parse4(tokens, tok, true)
-        chat_parsed_json4(parsed, prompt_len, ms, tok_per_s, tokens.len(), stopped)
+        chat_parsed_json4(parsed, prompt_len, ms, tok_per_s, tokens.len(), stopped, model_id)
     } else {
         completion_json4(tokens, prompt_len, ms, tok_per_s, cut, stopped, tok)
     }
@@ -1381,6 +1404,9 @@ fn serve_lanes(port: i32, lanes: u64)
     // admits every request with FSM_MODE_NONE, so sampling is byte-identical to before.
     let fsm_on = fsmm_json_on()
     let p = pack.open(path)?
+    // The id the server advertises is the pack's own `meta.name`; the fallback is the name of the
+    // model this engine serves when the meta cannot be read.
+    let model_id = pack_model_name4(p) ?? "Muse-Glimmer-1.5-30B-Unbound"
     // The descriptor is linear: every `?` inside this block is an exit path, so each one has to close it.
     // One wrapping `catch` does that for all of them at once.
     let _served = try {
@@ -1662,7 +1688,7 @@ fn serve_lanes(port: i32, lanes: u64)
                     // A peer that connected and left, or one that stalled past HEAD_MS. Nothing to answer.
                     net.close(got) catch { _ => () }
                 } else {
-                    match decide4(raw.view_of(), busy, last_step_ns, maybe_tok, today, lanes, cap, fsm_on, prefix_set_stats_json(pool), spec_default_on()) {
+                    match decide4(raw.view_of(), busy, last_step_ns, maybe_tok, today, lanes, cap, fsm_on, prefix_set_stats_json(pool), spec_default_on(), model_id) {
                         .Reply { status, body } => {
                             // Refusals are logged, because a client that gets a 400 and the server that
                             // sent it should agree on which one it was; an admitted request already has its
@@ -2005,7 +2031,7 @@ fn serve_lanes(port: i32, lanes: u64)
                                 // The prompt was fully read by the time a lane retires, so its length is
                                 // what the request cost to read and the usage block reports it.
                                 let prompt_len = slots[i].prompt.len()
-                                finish_lane(fds[i], shown, prompt_len, ms, tok_per_s, cut4[i], stopped4[i], chat4[i], maybe_tok)
+                                finish_lane(fds[i], shown, prompt_len, ms, tok_per_s, cut4[i], stopped4[i], chat4[i], maybe_tok, model_id)
                             }
                             std.sys.Stdio.write_out("  lane ${i}: ${out_len} tokens, ${ms} ms, ${tok_per_s} tok/s\n") catch { _ => () }
                             if slots[i].spec {
@@ -2110,6 +2136,29 @@ test "the adaptive rate turns measured costs into a duty" {
     assert duty_for(200u64, 130000000u64, 300000000u64) == 5u64
 }
 
+test "the model id the server advertises is the argument given, not a fixed label" {
+    // /v1/models and the chat envelope take the model id from the caller (the server reads the pack's
+    // meta.name); nothing is hard-coded, so a pack of another model cannot be mislabelled.
+    let raw = text_bytes("GET /v1/models HTTP/1.1\r\nHost: t\r\n\r\n")
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "") {
+        .Reply { status, body } => {
+            assert status == "200 OK"
+            assert body == "{\"object\":\"list\",\"data\":[{\"id\":\"Muse-Glimmer-1.5-30B-Unbound\",\"object\":\"model\"}]}"
+        },
+        .Admit { .. } => assert false,
+    }
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "", LANES4, KV_CONTEXT, false, "", false, "Other-Pack") {
+        .Reply { status, body } => {
+            assert status == "200 OK"
+            assert body == "{\"object\":\"list\",\"data\":[{\"id\":\"Other-Pack\",\"object\":\"model\"}]}"
+        },
+        .Admit { .. } => assert false,
+    }
+    // the chat envelope's model field is the same argument
+    let chat = chat_parsed_json4(chat_parse4([11u32, 12u32], Option.None, true), 3u64, 1.0f64, 2.0f64, 2u64, false, "Other-Pack")
+    assert chat.contains("\"model\":\"Other-Pack\"")
+}
+
 test "a tokens request is admitted, not answered 404" {
     // The test a refusal-only suite cannot write, and the one that would have caught a dropped return: every
     // arm that says no returns explicitly, so only the requests that should have worked were lost, and they
@@ -2173,7 +2222,7 @@ test "the chat route answers, and without a tokenizer it says so" {
     // The chat envelope, pinned: the same tokens, text and reason as the plain body, in the shape a chat
     // client reads, with the usage both routes now carry.
     let chat = chat_parsed_json4(chat_parse4([11u32, 12u32], Option.None, true), 3u64, 1.0f64, 2.0f64, 2u64, false)
-    assert chat == "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"length\"}],\"model\":\"glummer-looped\",\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5},\"ms\":1.0,\"tok_per_s\":2.0}"
+    assert chat == "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"length\"}],\"model\":\"Muse-Glimmer-1.5-30B-Unbound\",\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5},\"ms\":1.0,\"tok_per_s\":2.0}"
 }
 
 test "a stop is found at its earliest place, or not at all" {

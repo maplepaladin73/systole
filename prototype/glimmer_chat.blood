@@ -1364,6 +1364,7 @@ pub fn chat_parsed_json4(
     tok_per_s: f64,
     completion_len: u64,
     stopped: bool,
+    model_id: str = "Muse-Glimmer-1.5-30B-Unbound",
 ) -> str {
     let s = std.text.with_capacity(512u64 + completion_len * 8u64)
     std.text.push(mut s, "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"")
@@ -1394,7 +1395,7 @@ pub fn chat_parsed_json4(
     } else {
         "length"
     }
-    std.text.push(mut s, "},\"finish_reason\":\"${reason}\"}],\"model\":\"glummer-looped\"")
+    std.text.push(mut s, "},\"finish_reason\":\"${reason}\"}],\"model\":\"${json_escape4(model_id)}\"")
     let total = prompt_len + completion_len
     std.text.push(mut s, ",\"usage\":{\"prompt_tokens\":${prompt_len},\"completion_tokens\":${completion_len},\"total_tokens\":${total}}")
     std.text.push(mut s, ",\"ms\":${ms},\"tok_per_s\":${tok_per_s}}")

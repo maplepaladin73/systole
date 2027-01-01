@@ -57,7 +57,7 @@ def log_size(path):
 
 
 def run_case(base, log_path, name, prompt_tokens, gen, spec, natural):
-    body = {"model": "glummer",
+    body = {"model": "Muse-Glimmer-1.5-30B-Unbound",
             "messages": [{"role": "user", "content": make_text(prompt_tokens, natural)},
                          {"role": "user", "content": "Reply with exactly: OK"}],
             "max_tokens": gen, "temperature": 0.0}

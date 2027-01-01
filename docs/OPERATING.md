@@ -2,10 +2,10 @@
 
 > **Status note (2026-12-30).** Most of this manual describes the v0.1 single-prompt server and predates
 > the chat renderer. Production now runs four lanes on :8011 as the `systole-muse` user unit with the
-> base Muse Glimmer 1.5 30B Unbound NVFP4 pack (`BLOOD_LOOP=off`), built from `deploy/env.production`.
+> base Muse Glimmer 1.5 30B Unbound NVFP4 pack, built from `deploy/env.production`.
 > The chat route renders `messages` with the pack's Muse template (`glimmer_chat.blood`: tools, reasoning
-> effort, date, response_format, media placeholders) and parses tool calls; `/v1/models` reports
-> `glummer`. The measured record is `PERFORMANCE.md`.
+> effort, date, response_format, media placeholders) and parses tool calls; `/v1/models` reports the
+> pack's `meta.name` (`Muse-Glimmer-1.5-30B-Unbound`). The measured record is `PERFORMANCE.md`.
 
 Everything here is how the shipped server is actually started, addressed and tuned. Numbers are measured and
 cross-referenced to `PERFORMANCE.md`, which is the record; this file is the manual.
@@ -38,8 +38,8 @@ A server left over from an earlier run holds the card's memory and makes the nex
 
 ## Endpoints
 
-- `GET /health` — `lanes_busy`, `lanes_free`, `last_step_ms`, and whether the tokenizer loaded.
-- `GET /v1/models` — the one id, `glummer-looped`.
+- `GET /health` — `model`, `lanes_busy`, `lanes_free`, `last_step_ms`, and whether the tokenizer loaded.
+- `GET /v1/models` — the one id, the pack's `meta.name` (`Muse-Glimmer-1.5-30B-Unbound`).
 - `POST /v1/completions` — the plain route. The prompt is `tokens` (an array of ids) or `text` (a string;
   both is a 400).
 - `POST /v1/chat/completions` — the chat route. The prompt is the `messages` array; each message's
