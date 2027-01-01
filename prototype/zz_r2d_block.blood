@@ -511,7 +511,7 @@ test "r2d block g-qk-prep (GPU): dflash_qk_prepare vs host rms+rope and fp16 rin
 // non-causal windowed GQA attention over the ring
 // ------------------------------------------------------------------------------------------------
 
-priv fn r2b_attn_case(pos0: u64, layer: u64, seed: u64) -> R2bStat
+priv fn r2b_attn_case(pos0: u64, layer: u64, seed: u64) -> (R2bStat, R2bStat, R2bStat)
     needs { cuda.Gpu, libm.Math } fails { cuda.Error } {
     let eps = DFLASH_EPS
     let cells = DFLASH_RING_CELLS
@@ -599,6 +599,21 @@ priv fn r2b_attn_case(pos0: u64, layer: u64, seed: u64) -> R2bStat
     for i in 0..rows * DFLASH_Q_DIM {
         st = r2b_acc(st, got[i], ref[i])
     }
+    // split-K arm (BLOOD_DFLASH_ATTN_SPLIT under the runtime override): same call with the
+    // window split into 8 chunks; compared to the host reference and to the shipped kernel.
+    cuda.Gpu.dflash_attn_set_split(8u64)?
+    let outb2 = cuda.Gpu.alloc(rows * DFLASH_Q_DIM * 4u64)?
+    cuda.Gpu.dflash_attn(qob, ring.k, ring.v, outb2, layer, cells, pos0, from0, rows)?
+    let got2 = blood_inference.zeros(rows * DFLASH_Q_DIM)
+    cuda.Gpu.download(outb2, mut got2.view_of_mut())?
+    cuda.Gpu.dflash_attn_set_split(0u64)?
+    let sst = r2b_zero()
+    let vst = r2b_zero()
+    for i in 0..rows * DFLASH_Q_DIM {
+        sst = r2b_acc(sst, got2[i], ref[i])
+        vst = r2b_acc(vst, got2[i], got[i])
+    }
+    let _ = cuda.Gpu.release(outb2) catch { _ => () }
     let _ = cuda.Gpu.release(qnb) catch { _ => () }
     let _ = cuda.Gpu.release(knb) catch { _ => () }
     let _ = cuda.Gpu.release(kb) catch { _ => () }
@@ -607,18 +622,141 @@ priv fn r2b_attn_case(pos0: u64, layer: u64, seed: u64) -> R2bStat
     let _ = cuda.Gpu.release(qob) catch { _ => () }
     let _ = cuda.Gpu.release(outb) catch { _ => () }
     dflash_ring_free(ring)
-    st
+    (st, sst, vst)
+}
+
+// Full-window split-K parity: builds the whole 2112-cell ring directly (random fp16 k/v
+// packed in the kernel's u16 cell layout, rpos[c] = the position mapped to cell c), so the
+// window can be the real 2048+ block window (2063 keys at n = 16) and can wrap the ring.
+// Runs the shipped kernel and the split-K arm on the same inputs and compares both against
+// host dflash_attend and against each other.
+priv fn r2b_attn_full_case(pos0: u64, min_pos: u64, layer: u64, seed: u64, splits: u64)
+    -> (R2bStat, R2bStat, R2bStat) needs { cuda.Gpu, libm.Math } fails { cuda.Error } {
+    let cells = DFLASH_RING_CELLS
+    let rows = DFLASH_BLOCK
+    let l0 = if pos0 > 2047u64 { pos0 - 2047u64 } else { 0u64 }
+    let lo = if l0 < min_pos { min_pos } else { l0 }
+    let hi = pos0 + rows
+    let rk_h = blood_inference.zeros(cells * DFLASH_KV_DIM)
+    let rv_h = blood_inference.zeros(cells * DFLASH_KV_DIM)
+    let rpos = Vec.with_capacity(cells)
+    for _ in 0..cells {
+        rpos.push(DFLASH_EMPTY)
+    }
+    let words = blood_inference.zeros(5u64 * cells * 512u64)
+    let wordsv = blood_inference.zeros(5u64 * cells * 512u64)
+    for p in lo..hi {
+        let cell = p % cells
+        rpos[cell] = p
+        for i in 0..512u64 {
+            let kb0 = r2b_f16_bits(r2b_val(seed + 1u64, p, 2u64 * i) * 0.5f32)
+            let kb1 = r2b_f16_bits(r2b_val(seed + 1u64, p, 2u64 * i + 1u64) * 0.5f32)
+            let vb0 = r2b_f16_bits(r2b_val(seed + 2u64, p, 2u64 * i) * 0.5f32)
+            let vb1 = r2b_f16_bits(r2b_val(seed + 2u64, p, 2u64 * i + 1u64) * 0.5f32)
+            rk_h[cell * DFLASH_KV_DIM + 2u64 * i] = r2b_f16_val(kb0)
+            rk_h[cell * DFLASH_KV_DIM + 2u64 * i + 1u64] = r2b_f16_val(kb1)
+            rv_h[cell * DFLASH_KV_DIM + 2u64 * i] = r2b_f16_val(vb0)
+            rv_h[cell * DFLASH_KV_DIM + 2u64 * i + 1u64] = r2b_f16_val(vb1)
+            words[layer * cells * 512u64 + cell * 512u64 + i] =
+                std.f32.from_bits(kb0 | (kb1 << 16u32))
+            wordsv[layer * cells * 512u64 + cell * 512u64 + i] =
+                std.f32.from_bits(vb0 | (vb1 << 16u32))
+        }
+    }
+    let qh: Vec<f32> = Vec.with_capacity(rows * DFLASH_Q_DIM)
+    for t in 0..rows {
+        for i in 0..DFLASH_Q_DIM {
+            qh.push(r2b_val(seed, t, i))
+        }
+    }
+    let qb = cuda.Gpu.alloc(rows * DFLASH_Q_DIM * 4u64)?
+    let kb = cuda.Gpu.alloc(5u64 * cells * 1024u64 * 2u64)?
+    let vb = cuda.Gpu.alloc(5u64 * cells * 1024u64 * 2u64)?
+    let outb = cuda.Gpu.alloc(rows * DFLASH_Q_DIM * 4u64)?
+    let outb2 = cuda.Gpu.alloc(rows * DFLASH_Q_DIM * 4u64)?
+    cuda.Gpu.upload(kb, words.view_of())?
+    cuda.Gpu.upload(vb, wordsv.view_of())?
+    cuda.Gpu.upload(qb, qh.view_of())?
+    cuda.Gpu.dflash_attn_set_split(0u64)?
+    cuda.Gpu.dflash_attn(qb, kb, vb, outb, layer, cells, pos0, min_pos, rows)?
+    cuda.Gpu.dflash_attn_set_split(splits)?
+    cuda.Gpu.dflash_attn(qb, kb, vb, outb2, layer, cells, pos0, min_pos, rows)?
+    cuda.Gpu.dflash_attn_set_split(0u64)?
+    let got = blood_inference.zeros(rows * DFLASH_Q_DIM)
+    let got2 = blood_inference.zeros(rows * DFLASH_Q_DIM)
+    cuda.Gpu.download(outb, mut got.view_of_mut())?
+    cuda.Gpu.download(outb2, mut got2.view_of_mut())?
+    let ref = dflash_attend(qh.view_of(), rows, rk_h.view_of(), rv_h.view_of(),
+        rpos[0..cells], cells, pos0)
+    let st = r2b_zero()
+    let sst = r2b_zero()
+    let vst = r2b_zero()
+    for i in 0..rows * DFLASH_Q_DIM {
+        st = r2b_acc(st, got[i], ref[i])
+        sst = r2b_acc(sst, got2[i], ref[i])
+        vst = r2b_acc(vst, got2[i], got[i])
+    }
+    let _ = cuda.Gpu.release(qb) catch { _ => () }
+    let _ = cuda.Gpu.release(kb) catch { _ => () }
+    let _ = cuda.Gpu.release(vb) catch { _ => () }
+    let _ = cuda.Gpu.release(outb) catch { _ => () }
+    let _ = cuda.Gpu.release(outb2) catch { _ => () }
+    (st, sst, vst)
 }
 
 test "r2d block g-attn (GPU): dflash_attn vs host dflash_attend over 512 context rows + 16 block rows -- pos 600 and pos 2100 (cell wrap)" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        let a = r2b_attn_case(600u64, 2u64, 41u64) catch { failure => fail failure }
+        let (a, as_, av) = r2b_attn_case(600u64, 2u64, 41u64) catch { failure => fail failure }
         assert r2b_rel(a) < 5.0e-3
         assert a.wabs < 0.05f32
-        std.sys.Stdio.write_out("  r2d block g-attn pos600 layer2: rel_rms ${r2b_rel(a)} wabs ${a.wabs}\n")?
-        let b = r2b_attn_case(2100u64, 4u64, 42u64) catch { failure => fail failure }
+        assert r2b_rel(as_) < 5.0e-3
+        assert as_.wabs < 0.05f32
+        assert r2b_rel(av) < 1.0e-4
+        assert av.wabs < 1.0e-3
+        std.sys.Stdio.write_out("  r2d block g-attn pos600 layer2: rel_rms ${r2b_rel(a)} wabs ${a.wabs}; split8-vs-host rel ${r2b_rel(as_)} wabs ${as_.wabs}; split8-vs-base rel ${r2b_rel(av)} wabs ${av.wabs}\n")?
+        let (b, bs, bv) = r2b_attn_case(2100u64, 4u64, 42u64) catch { failure => fail failure }
         assert r2b_rel(b) < 5.0e-3
         assert b.wabs < 0.05f32
-        std.sys.Stdio.write_out("  r2d block g-attn pos2100 layer4: rel_rms ${r2b_rel(b)} wabs ${b.wabs}\n")?
+        assert r2b_rel(bs) < 5.0e-3
+        assert bs.wabs < 0.05f32
+        assert r2b_rel(bv) < 1.0e-4
+        assert bv.wabs < 1.0e-3
+        std.sys.Stdio.write_out("  r2d block g-attn pos2100 layer4: rel_rms ${r2b_rel(b)} wabs ${b.wabs}; split8-vs-host rel ${r2b_rel(bs)} wabs ${bs.wabs}; split8-vs-base rel ${r2b_rel(bv)} wabs ${bv.wabs}\n")?
+        // full 2063-key window, ring not wrapped: pos0 2048 -> [1, 2064)
+        let (c, cs, cv) = r2b_attn_full_case(2048u64, 0u64, 1u64, 51u64, 8u64) catch { failure => fail failure }
+        assert r2b_rel(c) < 5.0e-3
+        assert c.wabs < 0.05f32
+        assert r2b_rel(cs) < 5.0e-3
+        assert cs.wabs < 0.05f32
+        assert r2b_rel(cv) < 1.0e-4
+        assert cv.wabs < 1.0e-3
+        std.sys.Stdio.write_out("  r2d block g-attn full w2048 pos2048 layer1: base-vs-host rel ${r2b_rel(c)} wabs ${c.wabs}; split8-vs-host rel ${r2b_rel(cs)} wabs ${cs.wabs}; split8-vs-base rel ${r2b_rel(cv)} wabs ${cv.wabs}\n")?
+        // full 2063-key window wrapping the 2112-cell ring once: pos0 2212 -> [165, 2228)
+        let (d, ds, dv) = r2b_attn_full_case(2212u64, 0u64, 3u64, 52u64, 8u64) catch { failure => fail failure }
+        assert r2b_rel(d) < 5.0e-3
+        assert d.wabs < 0.05f32
+        assert r2b_rel(ds) < 5.0e-3
+        assert ds.wabs < 0.05f32
+        assert r2b_rel(dv) < 1.0e-4
+        assert dv.wabs < 1.0e-3
+        std.sys.Stdio.write_out("  r2d block g-attn full w2048 pos2212 wrap layer3: base-vs-host rel ${r2b_rel(d)} wabs ${d.wabs}; split8-vs-host rel ${r2b_rel(ds)} wabs ${ds.wabs}; split8-vs-base rel ${r2b_rel(dv)} wabs ${dv.wabs}\n")?
+        // min_pos clamps lo above the window start: pos0 2212, min_pos 2000 -> [2000, 2228)
+        let (e, es, ev) = r2b_attn_full_case(2212u64, 2000u64, 2u64, 53u64, 4u64) catch { failure => fail failure }
+        assert r2b_rel(e) < 5.0e-3
+        assert e.wabs < 0.05f32
+        assert r2b_rel(es) < 5.0e-3
+        assert es.wabs < 0.05f32
+        assert r2b_rel(ev) < 1.0e-4
+        assert ev.wabs < 1.0e-3
+        std.sys.Stdio.write_out("  r2d block g-attn full min_pos2000 split4 layer2: base-vs-host rel ${r2b_rel(e)} wabs ${e.wabs}; split4-vs-host rel ${r2b_rel(es)} wabs ${es.wabs}; split4-vs-base rel ${r2b_rel(ev)} wabs ${ev.wabs}\n")?
+        // short early window: pos0 100, min_pos 50 -> [50, 116) (66 keys), 16 splits
+        let (f, fs, fv) = r2b_attn_full_case(100u64, 50u64, 0u64, 54u64, 16u64) catch { failure => fail failure }
+        assert r2b_rel(f) < 5.0e-3
+        assert f.wabs < 0.05f32
+        assert r2b_rel(fs) < 5.0e-3
+        assert fs.wabs < 0.05f32
+        assert r2b_rel(fv) < 1.0e-4
+        assert fv.wabs < 1.0e-3
+        std.sys.Stdio.write_out("  r2d block g-attn short pos100 min50 split16 layer0: base-vs-host rel ${r2b_rel(f)} wabs ${f.wabs}; split16-vs-host rel ${r2b_rel(fs)} wabs ${fs.wabs}; split16-vs-base rel ${r2b_rel(fv)} wabs ${fv.wabs}\n")?
     }
 }

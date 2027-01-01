@@ -4762,6 +4762,15 @@ static int g_attn_h32_f32_win = -1;
    selection; BLOOD_ATTN_H32_F32_WIN still applies only when both all-layer flags are off.
    bi_kv_set_prefill_f32 overrides it at runtime so a gate can run both arms in one process. */
 static int g_attn_prefill_f32 = -1;
+/* BLOOD_DFLASH_ATTN_SPLIT (default off): -1 until the first dflash_attn launch reads the
+   env, then the split count -- 0 runs the shipped single-kernel dflash_attn, 2..16 runs
+   dflash_attn_split over that many contiguous key chunks of the window followed by
+   dflash_attn_combine.  bi_dflash_attn_set_split overrides it at runtime so a gate can run
+   both arms in one process. */
+static int g_dflash_attn_split = -1;
+/* Persistent split-K partial workspace, allocated once on the first split launch (the
+   g_xh_ws pattern): n 16 * 32 q heads * 16 splits * (128 o + 2 m/l) floats. */
+static void * g_dfa_part = 0;
 static void * g_kernel_kv_partial_mp2 = 0;
 static void * g_kernel_kv_partial_mp4 = 0;
 static void * g_kernel_kv_partial_mp8 = 0;
@@ -4825,6 +4834,8 @@ static void * g_kernel_dflash_bf16_gemm = 0;
 static void * g_kernel_dflash_conv2 = 0;
 static void * g_kernel_dflash_qk_prepare = 0;
 static void * g_kernel_dflash_attn = 0;
+static void * g_kernel_dflash_attn_split = 0;
+static void * g_kernel_dflash_attn_combine = 0;
 static void * g_kernel_dflash_f32_to_bf16 = 0;
 static void * g_kernel_dflash_lp_chunk = 0;
 static void * g_kernel_dflash_lp_merge = 0;
@@ -11970,6 +11981,140 @@ static const char * BI_DFLASH_SRC =
     "    __syncthreads();\n"
     "  }\n"
     "}\n"
+    "// ---- dflash_attn split-K (BLOOD_DFLASH_ATTN_SPLIT, default off) -------------------------------\n"
+    "// dflash_attn_split: first stage of the split-K restructure. Grid (n, 8, nsplit) x 128\n"
+    "// threads: block (row r, kv head hkv, split sp) attends the sp-th contiguous chunk of the\n"
+    "// block window [lo, hi) (lo = max(min_pos, pos0 - 2047), hi = pos0 + n) with the same\n"
+    "// per-warp arithmetic as dflash_attn (4 warps = the 4 query heads of the GQA group, lane\n"
+    "// owns dims 4*lane..4*lane+3, 4 keys per iteration, same online-softmax update order), and\n"
+    "// writes its partial (m, l, o) -- o unnormalized, relative to the split's own m -- to part:\n"
+    "// o at [n][32][nsplit][128] floats, then m,l at [n][32][nsplit][2] floats. A split whose\n"
+    "// chunk is empty writes m = -1e30, l = 0, o = 0. dflash_attn_combine folds the nsplit\n"
+    "// partials back into out: M = max m_s, l = sum l_s * 2^(m_s - M), o = sum o_s *\n"
+    "// 2^(m_s - M), out = o / l. Only the launch geometry differs: the arithmetic is identical\n"
+    "// up to the reassociation of the split partials (same f32 accumulation, no m/l drift).\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void dflash_attn_split(\n"
+    "    const float * __restrict__ q, const unsigned short * __restrict__ rk,\n"
+    "    const unsigned short * __restrict__ rv, float * __restrict__ part,\n"
+    "    long long layer, long long cells, long long pos0, long long min_pos, long long n,\n"
+    "    long long nsplit) {\n"
+    "  const int r = (int) blockIdx.x;\n"
+    "  const int hkv = (int) blockIdx.y;\n"
+    "  const int sp = (int) blockIdx.z;\n"
+    "  const int warp = (int) (threadIdx.x >> 5);\n"
+    "  const int lane = (int) (threadIdx.x & 31);\n"
+    "  const int h = hkv * 4 + warp;\n"
+    "  const long long hi = pos0 + n;\n"
+    "  long long lo = pos0 - 2047;\n"
+    "  if (lo < min_pos) lo = min_pos;\n"
+    "  const long long chunk = (hi - lo + nsplit - 1) / nsplit;\n"
+    "  long long p = lo + (long long) sp * chunk;\n"
+    "  long long p1 = p + chunk;\n"
+    "  if (p1 > hi) p1 = hi;\n"
+    "  const long long nb = (long long) r * 32 + h;\n"
+    "  float * po = part + (nb * nsplit + (long long) sp) * 128;\n"
+    "  float * pml = part + (long long) n * 32 * nsplit * 128 + (nb * nsplit + (long long) sp) * 2;\n"
+    "  const int b = lane * 4;\n"
+    "  if (p >= p1) {\n"
+    "    *reinterpret_cast<float4 *>(po + b) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n"
+    "    if (lane == 0) { pml[0] = -1.0e30f; pml[1] = 0.0f; }\n"
+    "    return;\n"
+    "  }\n"
+    "  const float * qh = q + ((long long) r * 32 + h) * 128;\n"
+    "  const float scale = 1.4426950408889634f / 11.313708498984761f;\n"
+    "  const float4 qv = *reinterpret_cast<const float4 *>(qh + b);\n"
+    "  const float q0 = qv.x * scale, q1 = qv.y * scale, q2 = qv.z * scale, q3 = qv.w * scale;\n"
+    "  const unsigned short * kbase = rk + (long long) layer * cells * 1024;\n"
+    "  const unsigned short * vbase = rv + (long long) layer * cells * 1024;\n"
+    "  float m = -1.0e30f;\n"
+    "  float l = 0.0f;\n"
+    "  float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;\n"
+    "  long long cell = p % cells;\n"
+    "  for (; p + 4 <= p1; p += 4) {\n"
+    "    const long long c0 = cell;\n"
+    "    const long long c1 = (c0 + 1 >= cells) ? c0 + 1 - cells : c0 + 1;\n"
+    "    const long long c2 = (c0 + 2 >= cells) ? c0 + 2 - cells : c0 + 2;\n"
+    "    const long long c3 = (c0 + 3 >= cells) ? c0 + 3 - cells : c0 + 3;\n"
+    "    const uint2 k0v = *reinterpret_cast<const uint2 *>(kbase + (c0 * 8 + hkv) * 128 + b);\n"
+    "    const uint2 k1v = *reinterpret_cast<const uint2 *>(kbase + (c1 * 8 + hkv) * 128 + b);\n"
+    "    const uint2 k2v = *reinterpret_cast<const uint2 *>(kbase + (c2 * 8 + hkv) * 128 + b);\n"
+    "    const uint2 k3v = *reinterpret_cast<const uint2 *>(kbase + (c3 * 8 + hkv) * 128 + b);\n"
+    "    const uint2 v0v = *reinterpret_cast<const uint2 *>(vbase + (c0 * 8 + hkv) * 128 + b);\n"
+    "    const uint2 v1v = *reinterpret_cast<const uint2 *>(vbase + (c1 * 8 + hkv) * 128 + b);\n"
+    "    const uint2 v2v = *reinterpret_cast<const uint2 *>(vbase + (c2 * 8 + hkv) * 128 + b);\n"
+    "    const uint2 v3v = *reinterpret_cast<const uint2 *>(vbase + (c3 * 8 + hkv) * 128 + b);\n"
+    "    float s0 = df_attn_dot4(q0, q1, q2, q3, k0v.x, k0v.y);\n"
+    "    float s1 = df_attn_dot4(q0, q1, q2, q3, k1v.x, k1v.y);\n"
+    "    float s2 = df_attn_dot4(q0, q1, q2, q3, k2v.x, k2v.y);\n"
+    "    float s3 = df_attn_dot4(q0, q1, q2, q3, k3v.x, k3v.y);\n"
+    "    for (int off = 16; off > 0; off >>= 1) {\n"
+    "      s0 += __shfl_xor_sync(0xffffffffu, s0, off);\n"
+    "      s1 += __shfl_xor_sync(0xffffffffu, s1, off);\n"
+    "      s2 += __shfl_xor_sync(0xffffffffu, s2, off);\n"
+    "      s3 += __shfl_xor_sync(0xffffffffu, s3, off);\n"
+    "    }\n"
+    "    float a0, a1, a2, a3;\n"
+    "    df_attn_v4(v0v.x, v0v.y, a0, a1, a2, a3);\n"
+    "    df_attn_upd(s0, a0, a1, a2, a3, m, l, o0, o1, o2, o3);\n"
+    "    df_attn_v4(v1v.x, v1v.y, a0, a1, a2, a3);\n"
+    "    df_attn_upd(s1, a0, a1, a2, a3, m, l, o0, o1, o2, o3);\n"
+    "    df_attn_v4(v2v.x, v2v.y, a0, a1, a2, a3);\n"
+    "    df_attn_upd(s2, a0, a1, a2, a3, m, l, o0, o1, o2, o3);\n"
+    "    df_attn_v4(v3v.x, v3v.y, a0, a1, a2, a3);\n"
+    "    df_attn_upd(s3, a0, a1, a2, a3, m, l, o0, o1, o2, o3);\n"
+    "    cell = c0 + 4 >= cells ? c0 + 4 - cells : c0 + 4;\n"
+    "  }\n"
+    "  for (; p < p1; ++p) {\n"
+    "    const uint2 kv = *reinterpret_cast<const uint2 *>(kbase + (cell * 8 + hkv) * 128 + b);\n"
+    "    const uint2 vv = *reinterpret_cast<const uint2 *>(vbase + (cell * 8 + hkv) * 128 + b);\n"
+    "    float sc = df_attn_dot4(q0, q1, q2, q3, kv.x, kv.y);\n"
+    "    for (int off = 16; off > 0; off >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, off);\n"
+    "    float a0, a1, a2, a3;\n"
+    "    df_attn_v4(vv.x, vv.y, a0, a1, a2, a3);\n"
+    "    df_attn_upd(sc, a0, a1, a2, a3, m, l, o0, o1, o2, o3);\n"
+    "    cell = cell + 1 >= cells ? cell + 1 - cells : cell + 1;\n"
+    "  }\n"
+    "  *reinterpret_cast<float4 *>(po + b) = make_float4(o0, o1, o2, o3);\n"
+    "  if (lane == 0) { pml[0] = m; pml[1] = l; }\n"
+    "}\n"
+    "// dflash_attn_combine: second stage of the split-K restructure. Grid (n, 8) x 128 threads,\n"
+    "// same block geometry as dflash_attn: warp = q head, lane = 4 dims. Reads the nsplit\n"
+    "// partials of its (row, q head) and folds them: M = max m_s; l = sum l_s * exp2(m_s - M);\n"
+    "// o = sum o_s * exp2(m_s - M); out = o / l. An empty split (m = -1e30, l = 0) contributes\n"
+    "// nothing because exp2(-1e30 - M) underflows to 0 (at least one split is non-empty because\n"
+    "// the launcher only takes this path when lo < hi).\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void dflash_attn_combine(\n"
+    "    const float * __restrict__ part, float * __restrict__ out,\n"
+    "    long long nsplit, long long n) {\n"
+    "  const int r = (int) blockIdx.x;\n"
+    "  const int hkv = (int) blockIdx.y;\n"
+    "  const int warp = (int) (threadIdx.x >> 5);\n"
+    "  const int lane = (int) (threadIdx.x & 31);\n"
+    "  const int h = hkv * 4 + warp;\n"
+    "  const int b = lane * 4;\n"
+    "  const long long nb = (long long) r * 32 + h;\n"
+    "  const float * po = part + nb * nsplit * 128;\n"
+    "  const float * pml = part + (long long) n * 32 * nsplit * 128 + nb * nsplit * 2;\n"
+    "  float M = -1.0e30f;\n"
+    "  for (long long s = 0; s < nsplit; ++s) {\n"
+    "    if (pml[s * 2] > M) M = pml[s * 2];\n"
+    "  }\n"
+    "  float l = 0.0f, o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;\n"
+    "  for (long long s = 0; s < nsplit; ++s) {\n"
+    "    const float ms = pml[s * 2];\n"
+    "    const float ls = pml[s * 2 + 1];\n"
+    "    const float w = exp2f(ms - M);\n"
+    "    const float4 ov = *reinterpret_cast<const float4 *>(po + s * 128 + b);\n"
+    "    l += ls * w;\n"
+    "    o0 += ov.x * w;\n"
+    "    o1 += ov.y * w;\n"
+    "    o2 += ov.z * w;\n"
+    "    o3 += ov.w * w;\n"
+    "  }\n"
+    "  const float inv = l > 0.0f ? 1.0f / l : 0.0f;\n"
+    "  float * oh = out + (long long) nb * 128;\n"
+    "  *reinterpret_cast<float4 *>(oh + b) = make_float4(o0 * inv, o1 * inv, o2 * inv, o3 * inv);\n"
+    "}\n"
     "\n";
 
 static int32_t bi_kernels_init(void) {
@@ -12244,6 +12389,8 @@ static int32_t bi_kernels_init(void) {
     void * fn_dflash_conv2 = 0;
     void * fn_dflash_qk_prepare = 0;
     void * fn_dflash_attn = 0;
+    void * fn_dflash_attn_split = 0;
+    void * fn_dflash_attn_combine = 0;
     void * fn_dflash_f32_to_bf16 = 0;
     void * fn_dflash_lp_chunk = 0;
     void * fn_dflash_lp_merge = 0;
@@ -12360,6 +12507,8 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_dflash_conv2, mod, "dflash_conv2") != 0
         || cu_fn(&fn_dflash_qk_prepare, mod, "dflash_qk_prepare") != 0
         || cu_fn(&fn_dflash_attn, mod, "dflash_attn") != 0
+        || cu_fn(&fn_dflash_attn_split, mod, "dflash_attn_split") != 0
+        || cu_fn(&fn_dflash_attn_combine, mod, "dflash_attn_combine") != 0
         || cu_fn(&fn_dflash_f32_to_bf16, mod, "dflash_f32_to_bf16") != 0
         || cu_fn(&fn_dflash_lp_chunk, mod, "dflash_lp_chunk") != 0
         || cu_fn(&fn_dflash_lp_merge, mod, "dflash_lp_merge") != 0
@@ -12487,6 +12636,8 @@ static int32_t bi_kernels_init(void) {
     g_kernel_dflash_conv2 = fn_dflash_conv2;
     g_kernel_dflash_qk_prepare = fn_dflash_qk_prepare;
     g_kernel_dflash_attn = fn_dflash_attn;
+    g_kernel_dflash_attn_split = fn_dflash_attn_split;
+    g_kernel_dflash_attn_combine = fn_dflash_attn_combine;
     g_kernel_dflash_f32_to_bf16 = fn_dflash_f32_to_bf16;
     g_kernel_dflash_lp_chunk = fn_dflash_lp_chunk;
     g_kernel_dflash_lp_merge = fn_dflash_lp_merge;
@@ -19038,16 +19189,81 @@ int32_t bi_dflash_attn(int64_t q, int64_t rk, int64_t rv, int64_t out, int64_t l
     int64_t q_addr = sq->address, rk_addr = srk->address, rv_addr = srv->address;
     int64_t o_addr = so->address;
     int64_t i_layer = layer, i_cells = cells, i_pos0 = pos0, i_min = min_pos, i_n = n;
-    void * args[] = {&q_addr, &rk_addr, &rv_addr, &o_addr, &i_layer, &i_cells, &i_pos0,
-                     &i_min, &i_n};
+    /* BLOOD_DFLASH_ATTN_SPLIT (default off): when set, the window is split into nsplit
+       contiguous key chunks, grid (n, 8, nsplit) dflash_attn_split writes the partial
+       (m, l, o) of each chunk to g_dfa_part, and grid (n, 8) dflash_attn_combine folds them
+       into out.  With the flag unset g_dflash_attn_split is 0 and everything below is the
+       shipped single-kernel launch, byte-identical to before.  An empty window (lo >= hi)
+       keeps the shipped kernel in both arms (it writes the zero rows). */
+    if (g_dflash_attn_split < 0) {
+        const char * e = getenv("BLOOD_DFLASH_ATTN_SPLIT");
+        int v = 0;
+        if (e != 0 && *e != 0) {
+            if (strcmp(e, "on") == 0 || strcmp(e, "true") == 0 || strcmp(e, "yes") == 0) {
+                v = 16;
+            } else {
+                v = atoi(e);
+                if (v < 0) v = 0;
+                if (v > 16) v = 16;
+                if (v == 1) v = 16;
+            }
+        }
+        g_dflash_attn_split = v;
+    }
     bi_fn_culaunch launch = bi_launch();
     if (launch == 0) {
         return BI_ERR_NO_NVRTC;
     }
+    if (g_dflash_attn_split >= 2) {
+        long long ilo = pos0 - 2047;
+        if (ilo < min_pos) ilo = min_pos;
+        if (ilo < pos0 + n) {
+            if (g_dfa_part == 0 &&
+                cudaMalloc(&g_dfa_part, (bi_size_t) (16 * 32 * 16 * 130 * 4)) != 0) {
+                return BI_ERR_KERNEL_LAUNCH;
+            }
+            int64_t part_addr = (int64_t) (intptr_t) g_dfa_part;
+            int64_t i_ns = g_dflash_attn_split;
+            void * sargs[] = {&q_addr, &rk_addr, &rv_addr, &part_addr, &i_layer, &i_cells,
+                              &i_pos0, &i_min, &i_n, &i_ns};
+            int rc = launch(g_kernel_dflash_attn_split, (unsigned) n, 8,
+                            (unsigned) g_dflash_attn_split, 128, 1, 1, 0,
+                            (void *) stream(), sargs, 0);
+            if (rc != 0) {
+                return BI_ERR_KERNEL_LAUNCH;
+            }
+            void * cargs[] = {&part_addr, &o_addr, &i_ns, &i_n};
+            rc = launch(g_kernel_dflash_attn_combine, (unsigned) n, 8, 1, 128, 1, 1, 0,
+                        (void *) stream(), cargs, 0);
+            if (rc != 0) {
+                return BI_ERR_KERNEL_LAUNCH;
+            }
+            return 0;
+        }
+    }
+    void * args[] = {&q_addr, &rk_addr, &rv_addr, &o_addr, &i_layer, &i_cells, &i_pos0,
+                     &i_min, &i_n};
     int rc = launch(g_kernel_dflash_attn, (unsigned) n, 8, 1, 128, 1, 1, 0,
                     (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+// BLOOD_DFLASH_ATTN_SPLIT (default off): runtime override of the dflash_attn split-K
+// selection the env var sets at the first launch, so a gate can run both arms in one
+// process.  v == 0 runs the shipped single-kernel dflash_attn; v == 1 selects the default
+// 16 splits; 2..16 selects that many key splits (clamped at 16).
+int32_t bi_dflash_attn_set_split(int64_t v) {
+    if (v <= 0) {
+        g_dflash_attn_split = 0;
+    } else if (v == 1) {
+        g_dflash_attn_split = 16;
+    } else if (v > 16) {
+        g_dflash_attn_split = 16;
+    } else {
+        g_dflash_attn_split = (int) v;
     }
     return 0;
 }

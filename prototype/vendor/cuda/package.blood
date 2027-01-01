@@ -75,6 +75,7 @@ Package {
             "bi_dflash_conv2",
             "bi_dflash_qk_prepare",
             "bi_dflash_attn",
+            "bi_dflash_attn_set_split",
             "bi_dflash_f32_to_bf16",
             "bi_dflash_row_logprobs",
             "bi_dflash_candidate_path",
