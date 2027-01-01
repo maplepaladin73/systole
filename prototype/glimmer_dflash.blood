@@ -1107,11 +1107,13 @@ priv fn dflash_attend(
             }
         }
         for r in 0..rows {
-            let row_pos = pos0 + r
+            // basalt's gqa_window_attn_segs block mode: every row of the block sees the anchor's window
+            // [max(min_pos, pos0 - window + 1), pos0 + rows), not a per-row window (the s74 gate fix: the
+            // per-row mask cost row r its first r context positions whenever the window was full).
             let hi = -1.0e30f32
             for c in 0..cells {
                 let p = rpos[c]
-                let ok = p != DFLASH_EMPTY && p + DFLASH_WINDOW > row_pos && p < row_pos + DFLASH_WINDOW
+                let ok = p != DFLASH_EMPTY && p + DFLASH_WINDOW > pos0 && p < pos0 + rows
                 let s = if ok { scores[r * cells + c] } else { -1.0e30f32 }
                 scores[r * cells + c] = s
                 if s > hi {
@@ -2016,11 +2018,23 @@ pub fn dflash_block_card(
     ring: DflashRing,
     pos0: u64,
 ) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    dflash_block_card_n(dev, w, card, ring, pos0, DFLASH_BLOCKS)?
+}
+
+/// `dflash_block_card` over the first `layers` draft layers (`layers == 1` for the stepwise gate probes).
+pub fn dflash_block_card_n(
+    dev: Dev,
+    w: DflashW,
+    card: DflashCard,
+    ring: DflashRing,
+    pos0: u64,
+    layers: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
     let rows = DFLASH_BLOCK
     let cells = ring.cells
     let min_pos = dflash_min_pos(ring.from, pos0)
     let eps = DFLASH_EPS
-    for l in 0..DFLASH_BLOCKS {
+    for l in 0..layers {
         // attention sublayer: conv prepare on the attention norm, pre-conv, q/k/v products
         cuda.Gpu.res_norm64(card.xn, card.x, card.norms, card_norm_attn_off(l), EMBED, rows, eps)?
         cuda.Gpu.dflash_bf16_gemm(card.conv_a[l], card.xn, card.dyn, DFLASH_CONV_OUT, EMBED, rows, 1u64)?

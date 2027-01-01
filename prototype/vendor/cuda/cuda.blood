@@ -208,8 +208,9 @@ pub service Gpu {
     /// out [n_rows][130] f32 ([0] pick lp, [1] lse, [2+2j] id, [3+2j] lp); scratch n_rows*nc*132 f32.
     fn dflash_row_logprobs(logits: Buffer, n_rows: u64, n_vocab: u64, picks: Buffer, top: u64,
         out: Buffer, scratch: Buffer, ld: u64) fails { Error }
-    /// candidate_path, greedy: lp [n][130], h [n][rank] f32, pred/succ bf16 [vocab][rank], anchor
-    /// device i32 [1]; ids/conf [n] written by the block.
+    /// candidate_path, greedy: lp [n][130], h [n][rank] f32, pred/succ bf16 [vocab][rank]; anchor,
+    /// ids ride as f32 bit carriers of i32 (`__float_as_int`/`__int_as_float`, read with to_bits());
+    /// ids/conf [n] written by the block.
     fn dflash_candidate_path(lp: Buffer, stride: u64, top: u64, h: Buffer, pred: Buffer,
         succ: Buffer, rank: u64, vocab: u64, anchor: Buffer, n: u64, ids: Buffer,
         conf: Buffer) fails { Error }
