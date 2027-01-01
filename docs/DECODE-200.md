@@ -21,6 +21,16 @@ Tools: `bench_speeds3.py`, `bench_speeds3_spec.py`, `bench_agg.py` against the l
 (non-stream, engine-reported `tok_per_s`; a 3-run streaming cross-check agreed within 1 tok/s).
 Prompt tokens are the bench's periodic filler ("The quick brown fox…"): 1072 / 3803 / 14725.
 
+Deployed since (2026-12-31 19:33 EST, main `4eca526`; the seat flags have moved on from the
+baseline): spec K=W=8 ALWAYS/FEED GATE=2, `BLOOD_SPEC_FOLD=on`, `BLOOD_VERIFY_W8A16=on`,
+`BLOOD_SPEC_DEFAULT=on` (a greedy request without `spec` opts in, explicit `spec:false` keeps it
+out), harness-template guidance and `thinking` content parts (#120). Re-measured on that seat:
+prefill 3518 / 4388 / 5351 tok/s @1.07k / 3.80k / 14.7k; filler-bench decode 65.0 / 60.1 / 68.4
+tok/s; natural-prose single-lane dev window (prod env, fold on) 195.3 @893 / 176.8 @3111 /
+178.1 @11991 tok/s at n-gram acceptance 4.69; quick_eval 22/24 at max_tokens 3072 (math
+linear_sys; logic zebra is a budget truncation that passes at 6144) — unchanged from the
+pre-default-spec run.
+
 | path | ~1k ctx | ~4k ctx | ~16k ctx |
 |---|---|---|---|
 | prefill tok/s | 3498 | 4385 | 5364 |
@@ -187,20 +197,21 @@ construction); basalt serves it as `--spec 16`.
 Milestones: M2a DFlash chain at today's verify cost → 85-125 tok/s @1-4k; M2b tree + p-min +
 batched propose; M3 D1 + D2 → **≥ 200 tok/s @1-4k**.
 
-Status (2026-12-31, draft PR #111): **D2-1** scaffold landed on `d2/dflash-rebase` —
-`prototype/glimmer_dflash.blood` (125-group pack table, `BLOOD_SPEC_DRAFT` flag, per-lane
-`DflashRing`, a host-reference `dflash_propose` with host attention/conv/selector),
-`BLOOD_SPEC_DRAFT` wired into the three verify arms, gates g1 (flag-off token identity) and
-g2 (flag-on lossless) pass; the host propose is ~3.8 s/verify and accepts only `draft[0]` on a
-synthetic prompt. **D2 GPU-port brief**: `docs/D2-GPU-DRAFT.md` (on #111) — oracle semantics
-from the reference drafter (taps after layers 1/13/25/37/49 final visit → 5 NVFP4 fc GEMMs →
-plain-weight `hidden_norm` → commit into five fp16 rings after every target forward; ring
-[5][2112][8][128], 43.25 MB/lane; rejected rows not rolled back), the five scaffold gaps, an
-eight-kernel inventory reusing `p64`/`res_norm64`/`elem_*`/`embd_dequant`, a ~4.5–5.5 ms per
-propose budget (~2.42 GB read) and a staged plan: (1) tap-capture plumbing in the three
-forward schedules, (2) ring commit, (3) drafter block kernels, (4) selector + head scoring,
-(5) verify wiring + served A/B. 200 tok/s at fold-on W=8 (window ~20 ms with D1h) needs
-a ≥ 6/8 tokens per window.
+Status (2026-12-31 19:50 EST, draft PR #111 @ `b5d4aed`): **D2-1..D2-2** landed on
+`d2/dflash-rebase`, rebased onto main `65dc5b0`. Stage 1: `DraftTaps` + hooks after layers
+1/13/25/37/49 (pass-0 predicate; CPU 4/4; GPU g1 empty taps inert, g2 finite taps, g3 with
+`BLOOD_LOOP=on` PASS). Stage 2: card fp16 ring `[5][2112][8][128]` k+v (43,253,760 B/lane),
+`dflash_ring_put` kernel (k_norm, NeoX rope base 500000, fp16 store), commit path (5x
+`gemm_nvfp4_p64` fc + sum -> `res_norm64` hidden_norm -> 5x2 kv p64 -> ring put), lane
+chunk/step commit wiring, budget arm (4 lanes: headroom 8,899,226,828 B of 33,670,758,400 B),
+wide-chunk decision = suffix capture cap 64; gates `zz_r2d_ring -k "r2d ring"` 7/7 (g-ring k
+rel_rms 3.0e-4 / v 2.9e-4 vs the host oracle on 209 rows, worst abs 0.0058 / 0.0173;
+g-attn-context; g-budget), CPU gates 4/4. Stage 3a (block kernels `dflash_bf16_gemm`,
+`dflash_conv2`, `dflash_qk_prepare`, `dflash_attn` + gates) is in progress; stage 3b block
+forward on card, stage 4 selector + head, stage 5 verify wiring + served A/B remain.
+`BLOOD_SPEC_DRAFT` stays off; the flag-on path still uses the host `dflash_propose` scaffold
+(~3.8 s/verify) and the host f32 ring. 200 tok/s at fold-on W=8 needs a >= 6/8 tokens per
+window.
 Multi-lane: per-lane draft state; spec on all 4 lanes concurrently; gate aggregate ≥ 2x 169.2;
 8/16-lane opt-in unchanged; `BLOOD_PREFIX_POOL` unaffected (D4a covers the interaction).
 
