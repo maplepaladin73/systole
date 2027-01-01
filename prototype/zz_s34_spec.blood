@@ -206,7 +206,7 @@ test "s34 the spec line carries the lane's verify count and acceptance" {
 
 test "s34 a request's spec_k reaches the admitted lane, and absent means the schedule's own" {
     let raw = s34_request("{\"tokens\":[1,2],\"max_tokens\":2,\"spec\":true,\"spec_k\":16}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "") {
         .Admit { spec, spec_k, .. } => {
             assert spec
             assert spec_k == 16u64
@@ -214,7 +214,7 @@ test "s34 a request's spec_k reaches the admitted lane, and absent means the sch
         .Reply { status, .. } => assert status == "a spec request must be admitted",
     }
     let raw2 = s34_request("{\"tokens\":[1,2],\"max_tokens\":2,\"spec\":true}")
-    match decide4(raw2.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(raw2.view_of(), 0u64, 0u64, Option.None, "") {
         .Admit { spec_k, .. } => assert spec_k == 0u64,
         .Reply { status, .. } => assert status == "a spec request must be admitted",
     }
@@ -227,34 +227,24 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
 
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r1 = res_new() catch { failure => { p.close()?; fail failure } }
         let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
         let r2 = res_new() catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
         let r3 = res_new() catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
         let r4 = res_new() catch { failure => { p.close()?; fail failure } }
         let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
-        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
         let r5 = res_new() catch { failure => { p.close()?; fail failure } }
         let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
-        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
         let r6 = res_new() catch { failure => { p.close()?; fail failure } }
         let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
-        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
         let r7 = res_new() catch { failure => { p.close()?; fail failure } }
         let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
-        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
 
         // s35: the caches are allocated with headroom past the lane's furthest position (64 prompt
         // + 24 wanted) PLUS one verify width: a verify writes pos..pos+W-1 in one batched put, so
@@ -283,7 +273,6 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
 
         // The eager arm: spec off, the non-spec reference.
         let kv0a = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1a = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let eager: Vec<Slot> = Vec.with_capacity(4u64)
         eager.push(slot_open(pr, want, 0.0f32, 1u64))
         eager.push(slot_empty())
@@ -293,7 +282,7 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
         let iters_a = 0u64
         let t_a = std.sys.Clock.now()
         while !all_done(eager.view_of()) && iters_a < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut r64, 1u64,
                 ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
             eager = stepped.slots
@@ -304,7 +293,6 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
 
         // The drafter-disabled arm: verify chunks that propose the greedy token alone (spec_k = 1).
         let kv0c = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1c = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let plain: Vec<Slot> = Vec.with_capacity(4u64)
         plain.push(slot_open(pr, want, 0.0f32, 1u64))
         plain.push(slot_empty())
@@ -315,7 +303,7 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
         let iters_c = 0u64
         let t_c = std.sys.Clock.now()
         while !all_done(plain.view_of()) && iters_c < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0c, mut kv1c, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0c, mut r64, 1u64,
                 ChunkPick.MostRemaining, move pace_c, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move plain, true, 1u64) catch { failure => { p.close()?; fail failure } }
             plain = stepped.slots
@@ -326,7 +314,6 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
 
         // The speculative arm: the drafter on at the widest cap (16, clamped to the verify width).
         let kv0b = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1b = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let spec: Vec<Slot> = Vec.with_capacity(4u64)
         spec.push(slot_open(pr, want, 0.0f32, 1u64))
         spec.push(slot_empty())
@@ -337,7 +324,7 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
         let iters_b = 0u64
         let t_b = std.sys.Clock.now()
         while !all_done(spec.view_of()) && iters_b < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut kv1b, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut r64, 1u64,
                 ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move spec, true, 16u64) catch { failure => { p.close()?; fail failure } }
             spec = stepped.slots
@@ -368,7 +355,6 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
         // duty: with the flag on, verifies run every step; off, every fourth. Either way the
         // output is token-identical to the drafter-off arm at the same duty.
         let kv0d = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1d = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let plain4: Vec<Slot> = Vec.with_capacity(4u64)
         plain4.push(slot_open(pr, want, 0.0f32, 1u64))
         plain4.push(slot_empty())
@@ -378,7 +364,7 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
         let pace_d = pace_new()
         let iters_d = 0u64
         while !all_done(plain4.view_of()) && iters_d < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0d, mut kv1d, w, lctx, 4u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0d, mut r64, 4u64,
                 ChunkPick.MostRemaining, move pace_d, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move plain4, true, 1u64) catch { failure => { p.close()?; fail failure } }
             plain4 = stepped.slots
@@ -386,7 +372,6 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
             iters_d = iters_d + 1u64
         }
         let kv0e = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1e = kv_new_sized(4u64, 64u64 + want + CHUNK64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let spec4: Vec<Slot> = Vec.with_capacity(4u64)
         spec4.push(slot_open(pr, want, 0.0f32, 1u64))
         spec4.push(slot_empty())
@@ -396,7 +381,7 @@ test "s34 GPU: with the tuning flags on, greedy spec output is token-identical t
         let pace_e = pace_new()
         let iters_e = 0u64
         while !all_done(spec4.view_of()) && iters_e < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0e, mut kv1e, w, lctx, 4u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0e, mut r64, 4u64,
                 ChunkPick.MostRemaining, move pace_e, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move spec4, true, 16u64) catch { failure => { p.close()?; fail failure } }
             spec4 = stepped.slots

@@ -187,7 +187,7 @@ construction); basalt serves it as `--spec 16`.
    flag-off path byte-identical.
 2. **Taps + rings** — hooks after layers [1,13,25,37,49] in the three verify forwards; per-lane
    drafter rings (~42.5 MB/lane, fp16); CPU offset gate + GPU oracle gate on golden vectors
-   (amplified harness per LOOP_SPEC.md's trap).
+   (amplified harness: a misplaced tap hides under fp32 noise otherwise).
 3. **Propose block** — `prototype/glimmer_dflash.blood`: 16-row block-diffusion propose (anchor
    + 15 rows, 5 non-causal layers, conv + selector top-k kernels, head scoring before
    mult/softcap). CPU gate vs numpy goldens; GPU gate vs basalt's drafter on the same prompt

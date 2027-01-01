@@ -546,12 +546,9 @@ test "r2d ring g-attn-context (GPU): a real 16-row chunk's captured taps commit 
         let nd = dev_load_dflash(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
         assert nd == 40u64      // the 40 NVFP4 groups (5 fc + 5 x 7 block); the bf16/f32 groups stay host
         let dw = dflash_host_load(p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
         let cap = DFLASH_TAPS_CAP
         let taps = draft_taps_new(cap) catch { failure => { p.close()?; fail failure } }
@@ -568,8 +565,8 @@ test "r2d ring g-attn-context (GPU): a real 16-row chunk's captured taps commit 
             failure => { p.close()?; fail failure }
         }
         let ph: Vec<f32> = Vec.with_capacity(0u64)
-        let _ = forward_prefill64(mut r64, mut a0, mut a1, dev, p, g, toks.view_of(), 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut ph, mut phase_time_off(),
+        let _ = forward_prefill64(mut r64, mut a0, dev, p, g, toks.view_of(), 0u64,
+            r0.norms, r0.onorm, false, true, mut ph, mut phase_time_off(),
             0u64, false, true, false, false, false, false, CHUNK_WIDE, taps) catch {
             failure => { p.close()?; fail failure }
         }

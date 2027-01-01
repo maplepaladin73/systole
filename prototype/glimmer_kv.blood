@@ -507,7 +507,7 @@ pub fn kv_new_auto(
 ///
 /// The second stream holds only the core's layers, because the core writes each of its layers once at the
 /// token's position and pass 0 and the coda need their own copy of those same sixteen layers.
-pub fn kv_new_four_lane(cap_global: u64, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> (KvCache, KvCache)
+pub fn kv_new_four_lane(cap_global: u64, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> KvCache
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     // The wave-derived pair the auto paths already use, not a hardcoded one: the group sweep
     // (zz_s7i_groups.blood, PERFORMANCE.md 8.21) timed the same call over counts from 8 to 1024 and
@@ -515,14 +515,12 @@ pub fn kv_new_four_lane(cap_global: u64, paged: bool = false, fp8_paged: bool = 
     // over a 32768 span against 206.5 at the 32 this pair used to pick -- and at 64 groups for a 2048
     // window, 26.1 us against 34.1. The hardcoded pair sat at 256 and 32, both off the optimum, and the
     // four-lane cache is the path the server runs.
-    let kv0 = kv_new_ranged_auto(4u64, cap_global, KV_RING, 0u64, N_LAYER, false, paged, fp8_paged, wide)?
-    let kv1 = kv_new_ranged_auto(4u64, cap_global, KV_RING, CORE_START, CORE_END, false, paged, fp8_paged, wide)?
-    (kv0, kv1)
+    kv_new_ranged_auto(4u64, cap_global, KV_RING, 0u64, N_LAYER, false, paged, fp8_paged, wide)?
 }
 
-/// The four-lane serving pair with NVFP4 global layers (P2): `kv_new_four_lane`'s geometry and the
+/// The four-lane serving cache with NVFP4 global layers (P2): `kv_new_four_lane`'s geometry and the
 /// same wave-derived group sizes, at 288 bytes a position for the 13 global layers instead of 528.
-pub fn kv_new_four_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> (KvCache, KvCache)
+pub fn kv_new_four_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> KvCache
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     kv_new_lanes_fp4(4u64, cap_global, i16_window, paged, fp8_paged, wide)?
 }
@@ -533,20 +531,17 @@ pub fn kv_new_four_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bo
 /// with 4. Bytes scale linearly in `lanes`: at 262144 a lane holds ~0.953 GiB in the full-width
 /// stream and ~0.293 GiB in the core-only one, so the pair is ~5.35 GB at 4 lanes and ~10.7 GB at 8
 /// (docs/serve8-design.md).
-pub fn kv_new_lanes_fp4(lanes: u64, cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> (KvCache, KvCache)
+pub fn kv_new_lanes_fp4(lanes: u64, cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> KvCache
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     let g_global = kv_wave_group_global(cap_global)?
     let g_window = kv_wave_group_window(KV_RING)?
-    let kv0 = kv_new_ranged_split_kind(lanes, cap_global, KV_RING, g_global, g_window, 0u64,
+    kv_new_ranged_split_kind(lanes, cap_global, KV_RING, g_global, g_window, 0u64,
         N_LAYER, true, i16_window, paged, fp8_paged, wide)?
-    let kv1 = kv_new_ranged_split_kind(lanes, cap_global, KV_RING, g_global, g_window, CORE_START,
-        CORE_END, true, i16_window, paged, fp8_paged, wide)?
-    (kv0, kv1)
 }
 
 /// The eight-lane serving pair (serve8, BLOOD_SERVE8=on): `kv_new_lanes_fp4` with 8 lanes. The full
 /// 262144-position context is the default; BLOOD_SERVE8_CTX caps it lower when the card is shared.
-pub fn kv_new_eight_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> (KvCache, KvCache)
+pub fn kv_new_eight_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> KvCache
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     kv_new_lanes_fp4(8u64, cap_global, i16_window, paged, fp8_paged, wide)?
 }
@@ -555,7 +550,7 @@ pub fn kv_new_eight_lane_fp4(cap_global: u64, i16_window: bool = false, paged: b
 /// with 16 lanes. Unpaged at the full 262144 context the pair is ~21.4 GB, which does not fit
 /// beside the weights on a 32.6 GB card, so the 262144 serve runs with paged=true
 /// (BLOOD_KV_PAGED=on, PR #88): each lane's global-layer blocks are allocated on first touch.
-pub fn kv_new_sixteen_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> (KvCache, KvCache)
+pub fn kv_new_sixteen_lane_fp4(cap_global: u64, i16_window: bool = false, paged: bool = false, fp8_paged: bool = false, wide: u64 = CHUNK_WIDE) -> KvCache
     needs { cuda.Gpu } fails { cuda.Error, KvError } {
     kv_new_lanes_fp4(16u64, cap_global, i16_window, paged, fp8_paged, wide)?
 }
@@ -894,7 +889,7 @@ pub fn kv_page_ensure(
     }
     // vibe/kv-paging-fix: read the layer straight off the lane instead of through `kv_layer_at`:
     // an ABSENT layer -- a ranged cache's outside-range entry, e.g. the core-only second stream's
-    // layers 0..CORE_START, which `kv_page_ensure_lane` walks on every step of a paged server --
+    // layers 0..18u64, which `kv_page_ensure_lane` walks on every step of a paged server --
     // holds no blocks and needs no ensure, so it is a no-op here, not a refusal. Going through
     // `kv_layer_at` failed NotPresent { layer: 0 } on the first served step with the flag on
     // ('blood failure: NotPresent { layer: 0 }' in the s48 serve_B_on.log).
@@ -2705,8 +2700,8 @@ test "a head of zeros and a head of ones quantise to what the rule says" {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Ranged caches. A core-only second cache allocates the core's layers and no others, refuses anything
-// outside them before the card is touched, and answers bit for bit what a full cache answers.
+// Ranged caches allocate a contiguous layer range and no others, refuse anything outside them
+// before the card is touched, and answer bit for bit what a full cache answers.
 // ------------------------------------------------------------------------------------------------
 
 /// True when the cache refuses the layer `want` as one it never allocated, with the refusal naming
@@ -2722,59 +2717,26 @@ priv fn kv_refuses(c: KvCache, lane: u64, want: u64) -> bool fails { KvError } {
     false
 }
 
-/// The budget as pure arithmetic, before any card is involved: what a full lane and a core-only lane
-/// cost at the finish line's context, and the four-lane payloads the server is built on.
-test "a full lane and a core-only lane cost exactly what the budget says" {
-    provide { std.sys.Host } {
-        let full_lane = kv_range_bytes(0u64, N_LAYER, KV_CONTEXT, KV_RING)
-        let core_lane = kv_range_bytes(CORE_START, CORE_END, KV_CONTEXT, KV_RING)
-        std.sys.Stdio.write_out("  a full lane ${full_lane} B, a core-only lane ${core_lane} B\n")?
-        // 13 global layers at 262144 positions and 39 window layers at the 2048 ring.
-        assert full_lane == 1841528832u64
-        // The core, layers 18..33: four global layers (19, 23, 27, 31) and twelve window ones.
-        assert core_lane == 566624256u64
-        // Four lanes of full plus core-only, against four lanes of two full caches.
-        assert 4u64 * full_lane + 4u64 * core_lane == 9632612352u64
-        assert 8u64 * full_lane == 14732230656u64
-
-        // P2: the same caches with the 13 global layers in NVFP4 (288 B a position) and the rings
-        // int8: 13 * 262144 * 288 + 39 * 2048 * 528 = 1023639552 a full lane, 4 * 262144 * 288 +
-        // 12 * 2048 * 528 = 314966016 the core.
-        let full_fp4 = kv_range_bytes_kind(0u64, N_LAYER, KV_CONTEXT, KV_RING, true)
-        let core_fp4 = kv_range_bytes_kind(CORE_START, CORE_END, KV_CONTEXT, KV_RING, true)
-        std.sys.Stdio.write_out("  fp4: a full lane ${full_fp4} B, a core-only lane ${core_fp4} B\n")?
-        assert full_fp4 == 1023639552u64
-        assert core_fp4 == 314966016u64
-        assert 4u64 * full_fp4 + 4u64 * core_fp4 == 5354422272u64
-        assert 8u64 * full_fp4 == 8189116416u64
-        // The int8 form still adds up the same way: kv_layer_bytes_kind is 288 / 528 a position.
-        assert kv_layer_bytes_kind(1u64, true) == 288u64
-        assert kv_layer_bytes_kind(1u64, false) == 528u64
-    }
-}
-
-/// The card agrees with the arithmetic: a ranged cache holds exactly its range's layers, absent ones
-/// hold the zero handle, and `kv_bytes` counts only what was allocated.
 test "a ranged cache allocates only its range and reports exact bytes" {
     provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
         let cap_global = 64u64
         let cap_window = 16u64
         let full = kv_new_sized(1u64, cap_global, cap_window, 16u64)?
-        let core = kv_new_ranged(1u64, cap_global, cap_window, 16u64, CORE_START, CORE_END)?
+        let core = kv_new_ranged(1u64, cap_global, cap_window, 16u64, 18u64, 34u64)?
         assert kv_bytes(full) == kv_range_bytes(0u64, N_LAYER, cap_global, cap_window)
-        assert kv_bytes(core) == kv_range_bytes(CORE_START, CORE_END, cap_global, cap_window)
+        assert kv_bytes(core) == kv_range_bytes(18u64, 34u64, cap_global, cap_window)
         let held: u64 = 0u64
         for l in 0..N_LAYER {
             if core.lanes[0u64].layers[l].present {
                 held = held + 1u64
             }
         }
-        assert held == CORE_LEN
+        assert held == 16u64
         // The boundaries: the first and last core layers are present, their neighbours are not.
-        assert core.lanes[0u64].layers[CORE_START].present
-        assert core.lanes[0u64].layers[CORE_END - 1u64].present
-        assert !core.lanes[0u64].layers[CORE_START - 1u64].present
-        assert !core.lanes[0u64].layers[CORE_END].present
+        assert core.lanes[0u64].layers[18u64].present
+        assert core.lanes[0u64].layers[34u64 - 1u64].present
+        assert !core.lanes[0u64].layers[18u64 - 1u64].present
+        assert !core.lanes[0u64].layers[34u64].present
         assert full.lanes[0u64].layers[0u64].present
         // An absent layer is the zero handle with no capacity; a present one keeps its own cap.
         assert core.lanes[0u64].layers[0u64].cells.handle == 0u64
@@ -2792,7 +2754,7 @@ test "a ranged cache allocates only its range and reports exact bytes" {
 /// card: an absent layer's zero handle can never get as far as a kernel.
 test "a ranged cache refuses a layer it never allocated, at every accessor" {
     provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
-        let core = kv_new_ranged(1u64, 64u64, 16u64, 16u64, CORE_START, CORE_END)?
+        let core = kv_new_ranged(1u64, 64u64, 16u64, 16u64, 18u64, 34u64)?
         let k: Vec<f32> = Vec.with_capacity(KV_ROWS)
         let v: Vec<f32> = Vec.with_capacity(KV_ROWS)
         for i in 0..KV_ROWS {
@@ -2815,11 +2777,11 @@ test "a ranged cache refuses a layer it never allocated, at every accessor" {
 
         // The checked access itself: refused outside the range and past the model, held inside it.
         let r0 = kv_refuses(core, 0u64, 0u64)?
-        let r17 = kv_refuses(core, 0u64, CORE_START - 1u64)?
-        let r34 = kv_refuses(core, 0u64, CORE_END)?
+        let r17 = kv_refuses(core, 0u64, 18u64 - 1u64)?
+        let r34 = kv_refuses(core, 0u64, 34u64)?
         let r52 = kv_refuses(core, 0u64, N_LAYER)?
-        let r18 = kv_refuses(core, 0u64, CORE_START)?
-        let r33 = kv_refuses(core, 0u64, CORE_END - 1u64)?
+        let r18 = kv_refuses(core, 0u64, 18u64)?
+        let r33 = kv_refuses(core, 0u64, 34u64 - 1u64)?
         assert r0
         assert r17
         assert r34
@@ -2837,10 +2799,10 @@ test "a ranged cache refuses a layer it never allocated, at every accessor" {
         }
         assert w_below
         let w_above: bool = try {
-            kv_write(mut core, 0u64, CORE_END, 0u64, k.view_of(), v.view_of())?
+            kv_write(mut core, 0u64, 34u64, 0u64, k.view_of(), v.view_of())?
             false
         } catch {
-            KvError.NotPresent { layer } => layer == CORE_END,
+            KvError.NotPresent { layer } => layer == 34u64,
             _ => ?,
         }
         assert w_above
@@ -2853,27 +2815,27 @@ test "a ranged cache refuses a layer it never allocated, at every accessor" {
         }
         assert p_below
         let d_above: bool = try {
-            kv_attend_dev(core, 0u64, CORE_END, dq, dout, 1u64)?
+            kv_attend_dev(core, 0u64, 34u64, dq, dout, 1u64)?
             false
         } catch {
-            KvError.NotPresent { layer } => layer == CORE_END,
+            KvError.NotPresent { layer } => layer == 34u64,
             _ => ?,
         }
         assert d_above
         let h_above: bool = try {
-            let _got = kv_attend(core, 0u64, CORE_END, q.view_of(), 1u64)?
+            let _got = kv_attend(core, 0u64, 34u64, q.view_of(), 1u64)?
             false
         } catch {
-            KvError.NotPresent { layer } => layer == CORE_END,
+            KvError.NotPresent { layer } => layer == 34u64,
             _ => ?,
         }
         assert h_above
 
         // A present layer still serves through the same accessors.
-        kv_write(mut core, 0u64, CORE_START, 0u64, k.view_of(), v.view_of())?
-        kv_put_dev(mut core, 0u64, CORE_START, 1u64, both)?
-        kv_attend_dev(core, 0u64, CORE_START, dq, dout, 2u64)?
-        let _host = kv_attend(core, 0u64, CORE_START, q.view_of(), 2u64)?
+        kv_write(mut core, 0u64, 18u64, 0u64, k.view_of(), v.view_of())?
+        kv_put_dev(mut core, 0u64, 18u64, 1u64, both)?
+        kv_attend_dev(core, 0u64, 18u64, dq, dout, 2u64)?
+        let _host = kv_attend(core, 0u64, 18u64, q.view_of(), 2u64)?
 
         let _ = cuda.Gpu.release(both) catch { _ => () }
         let _ = cuda.Gpu.release(dq) catch { _ => () }
@@ -2887,7 +2849,7 @@ test "a ranged cache refuses a layer it never allocated, at every accessor" {
 test "a ranged cache keeps each present layer's capacity and ring" {
     provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
         // Layer 19 is global at cap 64; layer 18 is windowed at the ring of 16. Both are in the core.
-        let core = kv_new_ranged(1u64, 64u64, 16u64, 16u64, CORE_START, CORE_END)?
+        let core = kv_new_ranged(1u64, 64u64, 16u64, 16u64, 18u64, 34u64)?
         let k: Vec<f32> = Vec.with_capacity(KV_ROWS)
         let v: Vec<f32> = Vec.with_capacity(KV_ROWS)
         for i in 0..KV_ROWS {
@@ -2927,94 +2889,13 @@ test "a ranged cache keeps each present layer's capacity and ring" {
     }
 }
 
-/// Pass 0's cache is full and pass 1's holds only the core, but the same layer in the two must be
-/// distinct allocations with independent histories: a pass-1 layer attends over the keys it wrote on
-/// pass 1 and nothing else.
-test "the base and adapted core histories sit in distinct buffers" {
-    provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
-        let base = kv_new_sized(1u64, 64u64, 16u64, 16u64)?
-        let adapted = kv_new_ranged(1u64, 64u64, 16u64, 16u64, CORE_START, CORE_END)?
-        assert base.lanes[0u64].layers[19u64].cells.handle != adapted.lanes[0u64].layers[19u64].cells.handle
-        assert base.lanes[0u64].layers[19u64].scales.handle != adapted.lanes[0u64].layers[19u64].scales.handle
-        // Same layer, same position, different values: each cache must answer with its own.
-        let k: Vec<f32> = Vec.with_capacity(KV_ROWS)
-        let v_base: Vec<f32> = Vec.with_capacity(KV_ROWS)
-        let v_adapted: Vec<f32> = Vec.with_capacity(KV_ROWS)
-        for i in 0..KV_ROWS {
-            k.push(0.5f32)
-            v_base.push(1.0f32)
-            v_adapted.push(2.0f32)
-        }
-        kv_write(mut base, 0u64, 19u64, 0u64, k.view_of(), v_base.view_of())?
-        kv_write(mut adapted, 0u64, 19u64, 0u64, k.view_of(), v_adapted.view_of())?
-        let q: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
-        for i in 0..32u64 * 128u64 {
-            q.push(0.125f32)
-        }
-        // One position attends, so each output is that position's own values dequantised: 1.0 and 2.0
-        // up to the int8 rounding (127 cells at a scale of value/127), and never each other's.
-        let got_base = kv_attend(base, 0u64, 19u64, q.view_of(), 1u64)?
-        let got_adapted = kv_attend(adapted, 0u64, 19u64, q.view_of(), 1u64)?
-        for i in 0..got_base.len() {
-            assert (got_base[i] - 1.0f32).abs() < 1.0e-5f32
-            assert (got_adapted[i] - 2.0f32).abs() < 1.0e-5f32
-        }
-        kv_free(base)
-        kv_free(adapted)
-    }
-}
-
-/// The same positions and the same queries through a full cache and through one holding only the
-/// core: same cells, same kernel, same order, so the answers must be identical, not merely close.
-test "a core-only cache answers bit for bit what a full cache answers" {
-    provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
-        let full = kv_new_sized(1u64, 1024u64, 64u64, 1024u64)?
-        let core = kv_new_ranged(1u64, 1024u64, 64u64, 1024u64, CORE_START, CORE_END)?
-        let total = 100u64
-        for pos in 0..total {
-            let k: Vec<f32> = Vec.with_capacity(KV_ROWS)
-            let v: Vec<f32> = Vec.with_capacity(KV_ROWS)
-            for i in 0..KV_ROWS {
-                let head = i / 128u64
-                k.push(probe(pos, i) * key_scale_factor(head))
-                v.push(probe(pos + 1000u64, i) * value_scale_factor(head))
-            }
-            // Layers 18 and 19: the windowed and the global kind, both inside the core range. The
-            // window ring wraps at 64 positions, so both layer kinds are exercised past a boundary.
-            kv_write(mut full, 0u64, 19u64, pos, k.view_of(), v.view_of())?
-            kv_write(mut core, 0u64, 19u64, pos, k.view_of(), v.view_of())?
-            kv_write(mut full, 0u64, 18u64, pos, k.view_of(), v.view_of())?
-            kv_write(mut core, 0u64, 18u64, pos, k.view_of(), v.view_of())?
-        }
-        let q: Vec<f32> = Vec.with_capacity(32u64 * 128u64)
-        for i in 0..32u64 * 128u64 {
-            q.push(((i * 5u64 % 37u64).to_f32() - 18.0f32) / 500.0f32)
-        }
-        let worst: f32 = 0.0f32
-        for l in 18u64..20u64 {
-            let a = kv_attend(full, 0u64, l, q.view_of(), total)?
-            let b = kv_attend(core, 0u64, l, q.view_of(), total)?
-            for i in 0..a.len() {
-                let d = (a[i] - b[i]).abs()
-                if d > worst {
-                    worst = d
-                }
-            }
-        }
-        std.sys.Stdio.write_out("  full vs core-only over layers 18 and 19: worst |d| ${worst}\n")?
-        assert worst == 0.0f32
-        kv_free(full)
-        kv_free(core)
-    }
-}
-
 /// The constructor refuses what would otherwise divide by zero or silently hold no layers: a zero
 /// group, an empty or transposed range, and a range reaching past the model's last layer. The boundary
 /// that must keep working — a range ending exactly at the last layer — is checked too.
 test "kv_new_ranged refuses a zero group and an empty, transposed or past-the-model range" {
     provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
         let bad_group: bool = try {
-            let _bad = kv_new_ranged(1u64, 64u64, 16u64, 0u64, CORE_START, CORE_END)?
+            let _bad = kv_new_ranged(1u64, 64u64, 16u64, 0u64, 18u64, 34u64)?
             false
         } catch {
             KvError.BadGroup { group } => group == 0u64,
@@ -3022,26 +2903,26 @@ test "kv_new_ranged refuses a zero group and an empty, transposed or past-the-mo
         }
         assert bad_group
         let bad_empty: bool = try {
-            let _bad = kv_new_ranged(1u64, 64u64, 16u64, 16u64, CORE_START, CORE_START)?
+            let _bad = kv_new_ranged(1u64, 64u64, 16u64, 16u64, 18u64, 18u64)?
             false
         } catch {
-            KvError.BadRange { first, end } => first == CORE_START && end == CORE_START,
+            KvError.BadRange { first, end } => first == 18u64 && end == 18u64,
             _ => ?,
         }
         assert bad_empty
         let bad_transposed: bool = try {
-            let _bad = kv_new_ranged(1u64, 64u64, 16u64, 16u64, CORE_END, CORE_START)?
+            let _bad = kv_new_ranged(1u64, 64u64, 16u64, 16u64, 34u64, 18u64)?
             false
         } catch {
-            KvError.BadRange { first, end } => first == CORE_END && end == CORE_START,
+            KvError.BadRange { first, end } => first == 34u64 && end == 18u64,
             _ => ?,
         }
         assert bad_transposed
         let bad_past: bool = try {
-            let _bad = kv_new_ranged(1u64, 64u64, 16u64, 16u64, CORE_START, N_LAYER + 1u64)?
+            let _bad = kv_new_ranged(1u64, 64u64, 16u64, 16u64, 18u64, N_LAYER + 1u64)?
             false
         } catch {
-            KvError.BadRange { first, end } => first == CORE_START && end == N_LAYER + 1u64,
+            KvError.BadRange { first, end } => first == 18u64 && end == N_LAYER + 1u64,
             _ => ?,
         }
         assert bad_past
@@ -3074,7 +2955,7 @@ test "kv_new_ranged refuses a zero group and an empty, transposed or past-the-mo
 /// device accessor — rather than trapping the index; the lane that exists still serves.
 test "a cache refuses a lane it does not hold" {
     provide { std.sys.Host, cuda.Sys, cuda.Live, libm.Sys, libm.Live } {
-        let core = kv_new_ranged(1u64, 64u64, 16u64, 16u64, CORE_START, CORE_END)?
+        let core = kv_new_ranged(1u64, 64u64, 16u64, 16u64, 18u64, 34u64)?
         let k: Vec<f32> = Vec.with_capacity(KV_ROWS)
         let v: Vec<f32> = Vec.with_capacity(KV_ROWS)
         for i in 0..KV_ROWS {
@@ -3090,7 +2971,7 @@ test "a cache refuses a lane it does not hold" {
         let dout = cuda.Gpu.alloc(32u64 * 128u64 * 4u64)?
         // One lane holds: lane 1 is already past the end, and lane 7 is further out.
         let bad_at_end: bool = try {
-            kv_write(mut core, 1u64, CORE_START, 0u64, k.view_of(), v.view_of())?
+            kv_write(mut core, 1u64, 18u64, 0u64, k.view_of(), v.view_of())?
             false
         } catch {
             KvError.BadLane { lane } => lane == 1u64,
@@ -3098,7 +2979,7 @@ test "a cache refuses a lane it does not hold" {
         }
         assert bad_at_end
         let bad_far: bool = try {
-            kv_attend_dev(core, 7u64, CORE_START, dq, dout, 1u64)?
+            kv_attend_dev(core, 7u64, 18u64, dq, dout, 1u64)?
             false
         } catch {
             KvError.BadLane { lane } => lane == 7u64,
@@ -3106,7 +2987,7 @@ test "a cache refuses a lane it does not hold" {
         }
         assert bad_far
         // The lane that exists still serves.
-        kv_write(mut core, 0u64, CORE_START, 0u64, k.view_of(), v.view_of())?
+        kv_write(mut core, 0u64, 18u64, 0u64, k.view_of(), v.view_of())?
         let _ = cuda.Gpu.release(dq) catch { _ => () }
         let _ = cuda.Gpu.release(dout) catch { _ => () }
         kv_free(core)

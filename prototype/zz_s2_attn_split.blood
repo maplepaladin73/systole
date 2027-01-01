@@ -45,14 +45,6 @@ test "s2 attention split geometry and parity" {
         assert kv_bytes(split) == kv_range_bytes(0u64, N_LAYER, KV_CONTEXT, KV_RING)
         kv_free(split)
 
-        // The core-only second cache: absent layers stay absent, present layers keep their kind's
-        // derived count, and the one part buffer still covers the larger kind.
-        let core = kv_new_ranged_auto(1u64, KV_CONTEXT, KV_RING, CORE_START, CORE_END)?
-        assert core.lanes[0u64].layers[0u64].groups == 0u64
-        assert core.lanes[0u64].layers[CORE_START].groups == n_window
-        assert core.lanes[0u64].layers[CORE_START + 1u64].groups == n_global
-        assert core.lanes[0u64].scratch.part.bytes == part_bytes
-        kv_free(core)
 
         // Six positions through the old production geometry and the new one. Global: both partitions
         // give each non-empty group one position, so the split cannot move the sum. Windowed: the old

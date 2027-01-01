@@ -251,29 +251,8 @@ pub service Gpu {
     /// Fold the group partials of a chunk-64 H32 attention call: [npos][32][groups][130] -> [npos][32][128].
     fn kv_attn_combine_p64b(part: Buffer, out: Buffer, groups: u64, npos: u64) fails { Error }
 
-    /// Flat [rows][n] copies and the chunk-64 loop/lora twins (blockIdx.y the row).
+    /// Flat [rows][n] copies (blockIdx.y the row).
     fn copy_flat64(dst: Buffer, doff: u64, src: Buffer, soff: u64, n: u64) fails { Error }
-    fn loop_mixer_64(r: Buffer, m: Buffer, norm: Buffer, mix_a: Buffer, mix_b: Buffer,
-        gamma: Buffer, gamma_p: Buffer, gamma_r: Buffer,
-        dkap: Buffer, dkap_p: Buffer, dkap_r: Buffer,
-        h: u64, rank: u64, amp: f32, eps: f32, rows: u64) fails { Error }
-    fn loop_entry_64(r: Buffer, a: Buffer, m: Buffer, norm_s: Buffer, norm_a: Buffer,
-        entry_a: Buffer, entry_b: Buffer, gs_b: Buffer, gs_p: Buffer, gs_r: Buffer,
-        gm_b: Buffer, gm_p: Buffer, gm_r: Buffer,
-        h: u64, rank: u64, amp: f32, eps: f32, rows: u64) fails { Error }
-    fn res_lora_a3_64(h: Buffer, x: Buffer, a0: Buffer, a1: Buffer, a2: Buffer, gate: Buffer,
-        goff: u64, k: u64, rank: u64, rows: u64, hrows: u64, xrows: u64, grows: u64) fails { Error }
-    fn res_lora_b3_64(y: Buffer, h: Buffer, b0: Buffer, b1: Buffer, b2: Buffer, rank: u64,
-        out0: u64, out1: u64, out2: u64, yoff0: u64, yoff1: u64, yoff2: u64,
-        widest: u64, scale: f32, rows: u64, yrows: u64, hrows: u64) fails { Error }
-    fn res_lora_a2_64(h: Buffer, x: Buffer, a0: Buffer, a1: Buffer, gate: Buffer, goff: u64,
-        k: u64, rank: u64, rows: u64, hrows: u64, xrows: u64, grows: u64) fails { Error }
-    fn res_lora_b2_64(y0: Buffer, y1: Buffer, h: Buffer, b0: Buffer, b1: Buffer, rank: u64,
-        out: u64, yoff: u64, scale: f32, rows: u64, yrows: u64, hrows: u64) fails { Error }
-    fn res_lora_a_64(h: Buffer, x: Buffer, a: Buffer, gate: Buffer, goff: u64, k: u64,
-        rank: u64, rows: u64, hrows: u64, xrows: u64, grows: u64) fails { Error }
-    fn res_lora_b_64(y: Buffer, h: Buffer, b: Buffer, rank: u64, out: u64, yoff: u64,
-        scale: f32, rows: u64, yrows: u64, hrows: u64) fails { Error }
 
     /// The queries and keys normed per head, in place in their own buffers: `nq` heads out of `src` from
     /// the start, then `nk` heads from element `koff`. The queries are scaled by `qscale`, the keys are
@@ -287,62 +266,14 @@ pub service Gpu {
     /// `dst[doff + i] = src[soff + i]` on the card.
     fn res_copy(dst: Buffer, doff: u64, src: Buffer, soff: u64, n: u64) fails { Error }
 
-    /// One LoRA projection in one launch: `y[yoff + r] += scale * B (gate[goff ..] * A x)`.
-    fn res_lora(y: Buffer, x: Buffer, a: Buffer, b: Buffer, gate: Buffer, goff: u64, k: u64, rank: u64,
-                out: u64, yoff: u64, scale: f32) fails { Error }
 
-    /// The LoRA pair in two halves. `res_lora_a` writes the rank channels, `res_lora_b` the output rows:
-    /// one launch each, sharing the work across the card rather than reading `a` on a single SM.
-    /// A group of projections sharing an input and a rank, in one launch a half: a launch costs 6.6 us of
-    /// critical path here and the arithmetic is a few hundred thousand multiply-adds, so the pair for seven
-    /// projections was fourteen launches and 96 us of nothing.
-    fn res_lora_a3(h: Buffer, x: Buffer, a0: Buffer, a1: Buffer, a2: Buffer, gate: Buffer, goff: u64,
-                   k: u64, rank: u64) fails { Error }
-    fn res_lora_b3(y: Buffer, h: Buffer, b0: Buffer, b1: Buffer, b2: Buffer, rank: u64, out0: u64,
-                   out1: u64, out2: u64, yoff0: u64, yoff1: u64, yoff2: u64, scale: f32) fails { Error }
-    fn res_lora_a2(h: Buffer, x: Buffer, a0: Buffer, a1: Buffer, gate: Buffer, goff: u64, k: u64,
-                   rank: u64) fails { Error }
-    fn res_lora_b2(y0: Buffer, y1: Buffer, h: Buffer, b0: Buffer, b1: Buffer, rank: u64, out: u64,
-                   yoff: u64, scale: f32) fails { Error }
 
-    fn res_lora_a(h: Buffer, x: Buffer, a: Buffer, gate: Buffer, goff: u64, k: u64, rank: u64) fails { Error }
-    fn res_lora_b(y: Buffer, h: Buffer, b: Buffer, rank: u64, out: u64, yoff: u64, scale: f32) fails { Error }
 
-    /// The four lanes' LoRA halves, one launch each (8.53): the a3/b3/a2/b2/a/b kernels
-    /// with the lane as blockIdx.x, bit-identical to the four separate calls. The size
-    /// checks are the shim's, once per lane.
-    fn res_lora_a3_l4(h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
-                      x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer,
-                      a0: Buffer, a1: Buffer, a2: Buffer,
-                      gate0: Buffer, gate1: Buffer, gate2: Buffer, gate3: Buffer,
-                      goff: u64, k: u64, rank: u64) fails { Error }
 
-    fn res_lora_b3_l4(y0: Buffer, y1: Buffer, y2: Buffer, y3: Buffer,
-                      h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
-                      b0: Buffer, b1: Buffer, b2: Buffer, rank: u64,
-                      out0: u64, out1: u64, out2: u64,
-                      yoff0: u64, yoff1: u64, yoff2: u64, scale: f32) fails { Error }
 
-    fn res_lora_a2_l4(h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
-                      x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer,
-                      a0: Buffer, a1: Buffer,
-                      gate0: Buffer, gate1: Buffer, gate2: Buffer, gate3: Buffer,
-                      goff: u64, k: u64, rank: u64) fails { Error }
 
-    fn res_lora_b2_l4(y00: Buffer, y01: Buffer, y10: Buffer, y11: Buffer,
-                      y20: Buffer, y21: Buffer, y30: Buffer, y31: Buffer,
-                      h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
-                      b0: Buffer, b1: Buffer, rank: u64, out: u64,
-                      yoff: u64, scale: f32) fails { Error }
 
-    fn res_lora_a_l4(h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
-                     x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer,
-                     a: Buffer, gate0: Buffer, gate1: Buffer, gate2: Buffer, gate3: Buffer,
-                     goff: u64, k: u64, rank: u64) fails { Error }
 
-    fn res_lora_b_l4(y0: Buffer, y1: Buffer, y2: Buffer, y3: Buffer,
-                     h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
-                     b: Buffer, rank: u64, out: u64, yoff: u64, scale: f32) fails { Error }
 
     /// `dst[i] = cap * tanh(src[i] * mult / cap)`.
     fn res_softcap(dst: Buffer, src: Buffer, n: u64, mult: f32, cap: f32) fails { Error }
@@ -690,50 +621,9 @@ pub service Gpu {
     /// Blocks currently parked on the free-list (at most 64).
     fn alloc_cache_count() -> u64
 
-    /// The loop adapter's cross-pass mixer on the card: one block a lane, the whole
-    /// mixer arithmetic fused, `r{j}` updated in place and `m{j}` the lane's `mprev`
-    /// snapshot. The device twin of `loop_mixer` in `glimmer_loop.blood` (8.51).
-    fn loop_mixer_l4(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
-                     m0: Buffer, m1: Buffer, m2: Buffer, m3: Buffer,
-                     norm: Buffer, mix_a: Buffer, mix_b: Buffer,
-                     gamma: Buffer, gamma_p: Buffer, gamma_r: Buffer,
-                     dkap: Buffer, dkap_p: Buffer, dkap_r: Buffer,
-                     h: u64, rank: u64, amp: f32, eps: f32) fails { Error }
 
-    /// The workspace entry on the card: `r{j}` holds the anchor on entry and the entered
-    /// residual on return, `a{j}` is the anchor snapshot, `m{j}` the `mprev` snapshot.
-    /// The device twin of `loop_entry` (8.51).
-    fn loop_entry_l4(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
-                     a0: Buffer, a1: Buffer, a2: Buffer, a3: Buffer,
-                     m0: Buffer, m1: Buffer, m2: Buffer, m3: Buffer,
-                     norm_s: Buffer, norm_a: Buffer, entry_a: Buffer, entry_b: Buffer,
-                     gs_b: Buffer, gs_p: Buffer, gs_r: Buffer,
-                     gm_b: Buffer, gm_p: Buffer, gm_r: Buffer,
-                     h: u64, rank: u64, amp: f32, eps: f32) fails { Error }
 
-    /// The prefill adapter (8.64): the mixer over eight positions, one block a position,
-    /// `r{j}` updated in place against the `m{j}` `mprev` snapshot.
-    fn loop_mixer_l8(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
-                     r4: Buffer, r5: Buffer, r6: Buffer, r7: Buffer,
-                     m0: Buffer, m1: Buffer, m2: Buffer, m3: Buffer,
-                     m4: Buffer, m5: Buffer, m6: Buffer, m7: Buffer,
-                     norm: Buffer, mix_a: Buffer, mix_b: Buffer,
-                     gamma: Buffer, gamma_p: Buffer, gamma_r: Buffer,
-                     dkap: Buffer, dkap_p: Buffer, dkap_r: Buffer,
-                     h: u64, rank: u64, amp: f32, eps: f32) fails { Error }
 
-    /// The prefill adapter (8.64): the workspace entry over eight positions, one block a
-    /// position, `r{j}` overwritten with the entered stream from the anchor `a{j}`.
-    fn loop_entry_l8(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
-                     r4: Buffer, r5: Buffer, r6: Buffer, r7: Buffer,
-                     a0: Buffer, a1: Buffer, a2: Buffer, a3: Buffer,
-                     a4: Buffer, a5: Buffer, a6: Buffer, a7: Buffer,
-                     m0: Buffer, m1: Buffer, m2: Buffer, m3: Buffer,
-                     m4: Buffer, m5: Buffer, m6: Buffer, m7: Buffer,
-                     norm_s: Buffer, norm_a: Buffer, entry_a: Buffer, entry_b: Buffer,
-                     gs_b: Buffer, gs_p: Buffer, gs_r: Buffer,
-                     gm_b: Buffer, gm_p: Buffer, gm_r: Buffer,
-                     h: u64, rank: u64, amp: f32, eps: f32) fails { Error }
 
     /// A device-to-device copy on the kernel stream: the snapshots the entry and the
     /// mixers read, taken without a host round trip.
@@ -1923,181 +1813,13 @@ pub layer Live: Gpu needs { Sys } {
         fail_for(rc, Error.CopyFailed { code: rc })?
     }
 
-    fn loop_mixer_64(r: Buffer, m: Buffer, norm: Buffer, mix_a: Buffer, mix_b: Buffer,
-        gamma: Buffer, gamma_p: Buffer, gamma_r: Buffer,
-        dkap: Buffer, dkap_p: Buffer, dkap_r: Buffer,
-        h: u64, rank: u64, amp: f32, eps: f32, rows: u64) fails { Error } {
-        if rows == 0u64 || rows > rows_max() || rank == 0u64 || rank > 32u64 {
-            fail Error.SizeMismatch { expected: rows_max(), actual: rows }
-        }
-        if r.bytes < rows * h * 4u64 || m.bytes < rows * h * 4u64 {
-            fail Error.SizeMismatch { expected: rows * h * 4u64, actual: r.bytes }
-        }
-        let rc = Sys.bi_loop_mixer_64(r.handle.to_i64(), m.handle.to_i64(), norm.handle.to_i64(),
-            mix_a.handle.to_i64(), mix_b.handle.to_i64(), gamma.handle.to_i64(),
-            gamma_p.handle.to_i64(), gamma_r.handle.to_i64(), dkap.handle.to_i64(),
-            dkap_p.handle.to_i64(), dkap_r.handle.to_i64(), h.to_i64(), rank.to_i64(),
-            amp.to_bits().to_i64(), eps.to_bits().to_i64(), rows.to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        if rc == SHIM_KERNEL_LAUNCH {
-            fail Error.KernelLaunchFailed { code: rc }
-        }
-        fail_for(rc, Error.CopyFailed { code: rc })?
-    }
 
-    fn loop_entry_64(r: Buffer, a: Buffer, m: Buffer, norm_s: Buffer, norm_a: Buffer,
-        entry_a: Buffer, entry_b: Buffer, gs_b: Buffer, gs_p: Buffer, gs_r: Buffer,
-        gm_b: Buffer, gm_p: Buffer, gm_r: Buffer,
-        h: u64, rank: u64, amp: f32, eps: f32, rows: u64) fails { Error } {
-        if rows == 0u64 || rows > rows_max() || rank == 0u64 || rank > 32u64 {
-            fail Error.SizeMismatch { expected: rows_max(), actual: rows }
-        }
-        if r.bytes < rows * h * 4u64 || a.bytes < rows * h * 4u64 || m.bytes < rows * h * 4u64 {
-            fail Error.SizeMismatch { expected: rows * h * 4u64, actual: r.bytes }
-        }
-        let rc = Sys.bi_loop_entry_64(r.handle.to_i64(), a.handle.to_i64(), m.handle.to_i64(),
-            norm_s.handle.to_i64(), norm_a.handle.to_i64(), entry_a.handle.to_i64(),
-            entry_b.handle.to_i64(), gs_b.handle.to_i64(), gs_p.handle.to_i64(),
-            gs_r.handle.to_i64(), gm_b.handle.to_i64(), gm_p.handle.to_i64(),
-            gm_r.handle.to_i64(), h.to_i64(), rank.to_i64(), amp.to_bits().to_i64(),
-            eps.to_bits().to_i64(), rows.to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        if rc == SHIM_KERNEL_LAUNCH {
-            fail Error.KernelLaunchFailed { code: rc }
-        }
-        fail_for(rc, Error.CopyFailed { code: rc })?
-    }
 
-    fn res_lora_a3_64(h: Buffer, x: Buffer, a0: Buffer, a1: Buffer, a2: Buffer, gate: Buffer,
-        goff: u64, k: u64, rank: u64, rows: u64, hrows: u64, xrows: u64, grows: u64) fails { Error } {
-        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > rows_max() {
-            fail Error.SizeMismatch { expected: rows_max(), actual: rows }
-        }
-        if h.bytes < rows * hrows * 4u64 || x.bytes < rows * xrows * 4u64 ||
-            gate.bytes < rows * grows * 4u64 {
-            fail Error.SizeMismatch { expected: rows * hrows * 4u64, actual: h.bytes }
-        }
-        let rc = Sys.bi_res_lora_a3_64(h.handle.to_i64(), x.handle.to_i64(), a0.handle.to_i64(),
-            a1.handle.to_i64(), a2.handle.to_i64(), gate.handle.to_i64(), goff.to_i64(),
-            k.to_i64(), rank.to_i64(), rows.to_i64(), hrows.to_i64(), xrows.to_i64(),
-            grows.to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        if rc == SHIM_KERNEL_LAUNCH {
-            fail Error.KernelLaunchFailed { code: rc }
-        }
-        fail_for(rc, Error.CopyFailed { code: rc })?
-    }
 
-    fn res_lora_b3_64(y: Buffer, h: Buffer, b0: Buffer, b1: Buffer, b2: Buffer, rank: u64,
-        out0: u64, out1: u64, out2: u64, yoff0: u64, yoff1: u64, yoff2: u64,
-        widest: u64, scale: f32, rows: u64, yrows: u64, hrows: u64) fails { Error } {
-        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > rows_max() || widest == 0u64 {
-            fail Error.SizeMismatch { expected: rows_max(), actual: rows }
-        }
-        if y.bytes < rows * yrows * 4u64 || h.bytes < rows * hrows * 4u64 {
-            fail Error.SizeMismatch { expected: rows * yrows * 4u64, actual: y.bytes }
-        }
-        let rc = Sys.bi_res_lora_b3_64(y.handle.to_i64(), h.handle.to_i64(), b0.handle.to_i64(),
-            b1.handle.to_i64(), b2.handle.to_i64(), rank.to_i64(), out0.to_i64(), out1.to_i64(),
-            out2.to_i64(), yoff0.to_i64(), yoff1.to_i64(), yoff2.to_i64(), widest.to_i64(),
-            scale.to_bits().to_i64(), rows.to_i64(), yrows.to_i64(), hrows.to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        if rc == SHIM_KERNEL_LAUNCH {
-            fail Error.KernelLaunchFailed { code: rc }
-        }
-        fail_for(rc, Error.CopyFailed { code: rc })?
-    }
 
-    fn res_lora_a2_64(h: Buffer, x: Buffer, a0: Buffer, a1: Buffer, gate: Buffer, goff: u64,
-        k: u64, rank: u64, rows: u64, hrows: u64, xrows: u64, grows: u64) fails { Error } {
-        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > rows_max() {
-            fail Error.SizeMismatch { expected: rows_max(), actual: rows }
-        }
-        if h.bytes < rows * hrows * 4u64 || x.bytes < rows * xrows * 4u64 ||
-            gate.bytes < rows * grows * 4u64 {
-            fail Error.SizeMismatch { expected: rows * hrows * 4u64, actual: h.bytes }
-        }
-        let rc = Sys.bi_res_lora_a2_64(h.handle.to_i64(), x.handle.to_i64(), a0.handle.to_i64(),
-            a1.handle.to_i64(), gate.handle.to_i64(), goff.to_i64(), k.to_i64(), rank.to_i64(),
-            rows.to_i64(), hrows.to_i64(), xrows.to_i64(), grows.to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        if rc == SHIM_KERNEL_LAUNCH {
-            fail Error.KernelLaunchFailed { code: rc }
-        }
-        fail_for(rc, Error.CopyFailed { code: rc })?
-    }
 
-    fn res_lora_b2_64(y0: Buffer, y1: Buffer, h: Buffer, b0: Buffer, b1: Buffer, rank: u64,
-        out: u64, yoff: u64, scale: f32, rows: u64, yrows: u64, hrows: u64) fails { Error } {
-        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > rows_max() || out == 0u64 {
-            fail Error.SizeMismatch { expected: rows_max(), actual: rows }
-        }
-        if y0.bytes < rows * yrows * 4u64 || y1.bytes < rows * yrows * 4u64 ||
-            h.bytes < rows * hrows * 4u64 {
-            fail Error.SizeMismatch { expected: rows * yrows * 4u64, actual: y0.bytes }
-        }
-        let rc = Sys.bi_res_lora_b2_64(y0.handle.to_i64(), y1.handle.to_i64(), h.handle.to_i64(),
-            b0.handle.to_i64(), b1.handle.to_i64(), rank.to_i64(), out.to_i64(), yoff.to_i64(),
-            scale.to_bits().to_i64(), rows.to_i64(), yrows.to_i64(), hrows.to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        if rc == SHIM_KERNEL_LAUNCH {
-            fail Error.KernelLaunchFailed { code: rc }
-        }
-        fail_for(rc, Error.CopyFailed { code: rc })?
-    }
 
-    fn res_lora_a_64(h: Buffer, x: Buffer, a: Buffer, gate: Buffer, goff: u64, k: u64,
-        rank: u64, rows: u64, hrows: u64, xrows: u64, grows: u64) fails { Error } {
-        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > rows_max() {
-            fail Error.SizeMismatch { expected: rows_max(), actual: rows }
-        }
-        if h.bytes < rows * hrows * 4u64 || x.bytes < rows * xrows * 4u64 ||
-            gate.bytes < rows * grows * 4u64 {
-            fail Error.SizeMismatch { expected: rows * hrows * 4u64, actual: h.bytes }
-        }
-        let rc = Sys.bi_res_lora_a_64(h.handle.to_i64(), x.handle.to_i64(), a.handle.to_i64(),
-            gate.handle.to_i64(), goff.to_i64(), k.to_i64(), rank.to_i64(), rows.to_i64(),
-            hrows.to_i64(), xrows.to_i64(), grows.to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        if rc == SHIM_KERNEL_LAUNCH {
-            fail Error.KernelLaunchFailed { code: rc }
-        }
-        fail_for(rc, Error.CopyFailed { code: rc })?
-    }
 
-    fn res_lora_b_64(y: Buffer, h: Buffer, b: Buffer, rank: u64, out: u64, yoff: u64,
-        scale: f32, rows: u64, yrows: u64, hrows: u64) fails { Error } {
-        if rank == 0u64 || rank > 32u64 || rows == 0u64 || rows > rows_max() || out == 0u64 {
-            fail Error.SizeMismatch { expected: rows_max(), actual: rows }
-        }
-        if y.bytes < rows * yrows * 4u64 || h.bytes < rows * hrows * 4u64 {
-            fail Error.SizeMismatch { expected: rows * yrows * 4u64, actual: y.bytes }
-        }
-        let rc = Sys.bi_res_lora_b_64(y.handle.to_i64(), h.handle.to_i64(), b.handle.to_i64(),
-            rank.to_i64(), out.to_i64(), yoff.to_i64(), scale.to_bits().to_i64(),
-            rows.to_i64(), yrows.to_i64(), hrows.to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        if rc == SHIM_KERNEL_LAUNCH {
-            fail Error.KernelLaunchFailed { code: rc }
-        }
-        fail_for(rc, Error.CopyFailed { code: rc })?
-    }
 
     fn res_qk(q: Buffer, k: Buffer, src: Buffer, koff: u64, qscale: f32, cos: Buffer, sin: Buffer,
               dim: u64, nq: u64, nk: u64, rope: bool, eps: f32) fails { Error } {
@@ -2164,262 +1886,18 @@ pub layer Live: Gpu needs { Sys } {
         fail_for(rc, Error.CopyFailed { code: rc })?
     }
 
-    fn res_lora(y: Buffer, x: Buffer, a: Buffer, b: Buffer, gate: Buffer, goff: u64, k: u64, rank: u64,
-                out: u64, yoff: u64, scale: f32) fails { Error } {
-        if rank == 0u64 || rank > 32u64 {
-            fail Error.SizeMismatch { expected: 32u64, actual: rank }
-        }
-        if y.bytes < (yoff + out) * 4u64 {
-            fail Error.SizeMismatch { expected: (yoff + out) * 4u64, actual: y.bytes }
-        }
-        if x.bytes < k * 4u64 {
-            fail Error.SizeMismatch { expected: k * 4u64, actual: x.bytes }
-        }
-        if a.bytes < rank * k * 4u64 {
-            fail Error.SizeMismatch { expected: rank * k * 4u64, actual: a.bytes }
-        }
-        if b.bytes < out * rank * 4u64 {
-            fail Error.SizeMismatch { expected: out * rank * 4u64, actual: b.bytes }
-        }
-        if gate.bytes < (goff + rank) * 4u64 {
-            fail Error.SizeMismatch { expected: (goff + rank) * 4u64, actual: gate.bytes }
-        }
-        let rc = Sys.bi_res_lora(y.handle.to_i64(), x.handle.to_i64(), a.handle.to_i64(),
-            b.handle.to_i64(), gate.handle.to_i64(), goff.to_i64(), k.to_i64(), rank.to_i64(),
-            out.to_i64(), yoff.to_i64(), scale.to_bits().to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        if rc == SHIM_KERNEL_LAUNCH {
-            fail Error.KernelLaunchFailed { code: rc }
-        }
-        fail_for(rc, Error.CopyFailed { code: rc })?
-    }
 
-    fn res_lora_a3(h: Buffer, x: Buffer, a0: Buffer, a1: Buffer, a2: Buffer, gate: Buffer, goff: u64,
-                   k: u64, rank: u64) fails { Error } {
-        if rank == 0u64 || rank > 32u64 {
-            fail Error.SizeMismatch { expected: 32u64, actual: rank }
-        }
-        if h.bytes < 3u64 * rank * 4u64 {
-            fail Error.SizeMismatch { expected: 3u64 * rank * 4u64, actual: h.bytes }
-        }
-        if x.bytes < k * 4u64 {
-            fail Error.SizeMismatch { expected: k * 4u64, actual: x.bytes }
-        }
-        let rc = Sys.bi_res_lora_a3(h.handle.to_i64(), x.handle.to_i64(), a0.handle.to_i64(),
-            a1.handle.to_i64(), a2.handle.to_i64(), gate.handle.to_i64(), goff.to_i64(), k.to_i64(),
-            rank.to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
-    }
 
-    fn res_lora_b3(y: Buffer, h: Buffer, b0: Buffer, b1: Buffer, b2: Buffer, rank: u64, out0: u64,
-                   out1: u64, out2: u64, yoff0: u64, yoff1: u64, yoff2: u64, scale: f32) fails { Error } {
-        if rank == 0u64 || rank > 32u64 {
-            fail Error.SizeMismatch { expected: 32u64, actual: rank }
-        }
-        if h.bytes < 3u64 * rank * 4u64 {
-            fail Error.SizeMismatch { expected: 3u64 * rank * 4u64, actual: h.bytes }
-        }
-        if y.bytes < (yoff0 + out0) * 4u64 {
-            fail Error.SizeMismatch { expected: (yoff0 + out0) * 4u64, actual: y.bytes }
-        }
-        let rc = Sys.bi_res_lora_b3(y.handle.to_i64(), h.handle.to_i64(), b0.handle.to_i64(),
-            b1.handle.to_i64(), b2.handle.to_i64(), rank.to_i64(), out0.to_i64(), out1.to_i64(),
-            out2.to_i64(), yoff0.to_i64(), yoff1.to_i64(), yoff2.to_i64(), scale.to_bits().to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
-    }
 
-    fn res_lora_a2(h: Buffer, x: Buffer, a0: Buffer, a1: Buffer, gate: Buffer, goff: u64, k: u64,
-                   rank: u64) fails { Error } {
-        if rank == 0u64 || rank > 32u64 {
-            fail Error.SizeMismatch { expected: 32u64, actual: rank }
-        }
-        if h.bytes < 2u64 * rank * 4u64 {
-            fail Error.SizeMismatch { expected: 2u64 * rank * 4u64, actual: h.bytes }
-        }
-        if x.bytes < k * 4u64 {
-            fail Error.SizeMismatch { expected: k * 4u64, actual: x.bytes }
-        }
-        let rc = Sys.bi_res_lora_a2(h.handle.to_i64(), x.handle.to_i64(), a0.handle.to_i64(),
-            a1.handle.to_i64(), gate.handle.to_i64(), goff.to_i64(), k.to_i64(), rank.to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
-    }
 
-    fn res_lora_b2(y0: Buffer, y1: Buffer, h: Buffer, b0: Buffer, b1: Buffer, rank: u64, out: u64,
-                   yoff: u64, scale: f32) fails { Error } {
-        if rank == 0u64 || rank > 32u64 {
-            fail Error.SizeMismatch { expected: 32u64, actual: rank }
-        }
-        if h.bytes < 2u64 * rank * 4u64 {
-            fail Error.SizeMismatch { expected: 2u64 * rank * 4u64, actual: h.bytes }
-        }
-        if y0.bytes < (yoff + out) * 4u64 {
-            fail Error.SizeMismatch { expected: (yoff + out) * 4u64, actual: y0.bytes }
-        }
-        if y1.bytes < (yoff + out) * 4u64 {
-            fail Error.SizeMismatch { expected: (yoff + out) * 4u64, actual: y1.bytes }
-        }
-        let rc = Sys.bi_res_lora_b2(y0.handle.to_i64(), y1.handle.to_i64(), h.handle.to_i64(),
-            b0.handle.to_i64(), b1.handle.to_i64(), rank.to_i64(), out.to_i64(), yoff.to_i64(),
-            scale.to_bits().to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
-    }
 
-    fn res_lora_a(h: Buffer, x: Buffer, a: Buffer, gate: Buffer, goff: u64, k: u64, rank: u64) fails { Error } {
-        if rank == 0u64 || rank > 32u64 {
-            fail Error.SizeMismatch { expected: 32u64, actual: rank }
-        }
-        if h.bytes < rank * 4u64 {
-            fail Error.SizeMismatch { expected: rank * 4u64, actual: h.bytes }
-        }
-        if x.bytes < k * 4u64 {
-            fail Error.SizeMismatch { expected: k * 4u64, actual: x.bytes }
-        }
-        if a.bytes < rank * k * 4u64 {
-            fail Error.SizeMismatch { expected: rank * k * 4u64, actual: a.bytes }
-        }
-        if gate.bytes < (goff + rank) * 4u64 {
-            fail Error.SizeMismatch { expected: (goff + rank) * 4u64, actual: gate.bytes }
-        }
-        let rc = Sys.bi_res_lora_a(h.handle.to_i64(), x.handle.to_i64(), a.handle.to_i64(),
-            gate.handle.to_i64(), goff.to_i64(), k.to_i64(), rank.to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
-    }
 
-    fn res_lora_b(y: Buffer, h: Buffer, b: Buffer, rank: u64, out: u64, yoff: u64, scale: f32) fails { Error } {
-        if rank == 0u64 || rank > 32u64 {
-            fail Error.SizeMismatch { expected: 32u64, actual: rank }
-        }
-        if y.bytes < (yoff + out) * 4u64 {
-            fail Error.SizeMismatch { expected: (yoff + out) * 4u64, actual: y.bytes }
-        }
-        if h.bytes < rank * 4u64 {
-            fail Error.SizeMismatch { expected: rank * 4u64, actual: h.bytes }
-        }
-        if b.bytes < out * rank * 4u64 {
-            fail Error.SizeMismatch { expected: out * rank * 4u64, actual: b.bytes }
-        }
-        let rc = Sys.bi_res_lora_b(y.handle.to_i64(), h.handle.to_i64(), b.handle.to_i64(),
-            rank.to_i64(), out.to_i64(), yoff.to_i64(), scale.to_bits().to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
-    }
 
-    fn res_lora_a3_l4(h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
-                      x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer,
-                      a0: Buffer, a1: Buffer, a2: Buffer,
-                      gate0: Buffer, gate1: Buffer, gate2: Buffer, gate3: Buffer,
-                      goff: u64, k: u64, rank: u64) fails { Error } {
-        let rc = Sys.bi_res_lora_a3_l4(
-            h0.handle.to_i64(), h1.handle.to_i64(), h2.handle.to_i64(), h3.handle.to_i64(),
-            x0.handle.to_i64(), x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(),
-            a0.handle.to_i64(), a1.handle.to_i64(), a2.handle.to_i64(),
-            gate0.handle.to_i64(), gate1.handle.to_i64(), gate2.handle.to_i64(), gate3.handle.to_i64(),
-            goff.to_i64(), k.to_i64(), rank.to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
-    }
 
-    fn res_lora_b3_l4(y0: Buffer, y1: Buffer, y2: Buffer, y3: Buffer,
-                      h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
-                      b0: Buffer, b1: Buffer, b2: Buffer, rank: u64,
-                      out0: u64, out1: u64, out2: u64,
-                      yoff0: u64, yoff1: u64, yoff2: u64, scale: f32) fails { Error } {
-        let rc = Sys.bi_res_lora_b3_l4(
-            y0.handle.to_i64(), y1.handle.to_i64(), y2.handle.to_i64(), y3.handle.to_i64(),
-            h0.handle.to_i64(), h1.handle.to_i64(), h2.handle.to_i64(), h3.handle.to_i64(),
-            b0.handle.to_i64(), b1.handle.to_i64(), b2.handle.to_i64(), rank.to_i64(),
-            out0.to_i64(), out1.to_i64(), out2.to_i64(),
-            yoff0.to_i64(), yoff1.to_i64(), yoff2.to_i64(), scale.to_bits().to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
-    }
 
-    fn res_lora_a2_l4(h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
-                      x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer,
-                      a0: Buffer, a1: Buffer,
-                      gate0: Buffer, gate1: Buffer, gate2: Buffer, gate3: Buffer,
-                      goff: u64, k: u64, rank: u64) fails { Error } {
-        let rc = Sys.bi_res_lora_a2_l4(
-            h0.handle.to_i64(), h1.handle.to_i64(), h2.handle.to_i64(), h3.handle.to_i64(),
-            x0.handle.to_i64(), x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(),
-            a0.handle.to_i64(), a1.handle.to_i64(),
-            gate0.handle.to_i64(), gate1.handle.to_i64(), gate2.handle.to_i64(), gate3.handle.to_i64(),
-            goff.to_i64(), k.to_i64(), rank.to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
-    }
 
-    fn res_lora_b2_l4(y00: Buffer, y01: Buffer, y10: Buffer, y11: Buffer,
-                      y20: Buffer, y21: Buffer, y30: Buffer, y31: Buffer,
-                      h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
-                      b0: Buffer, b1: Buffer, rank: u64, out: u64,
-                      yoff: u64, scale: f32) fails { Error } {
-        let rc = Sys.bi_res_lora_b2_l4(
-            y00.handle.to_i64(), y01.handle.to_i64(), y10.handle.to_i64(), y11.handle.to_i64(),
-            y20.handle.to_i64(), y21.handle.to_i64(), y30.handle.to_i64(), y31.handle.to_i64(),
-            h0.handle.to_i64(), h1.handle.to_i64(), h2.handle.to_i64(), h3.handle.to_i64(),
-            b0.handle.to_i64(), b1.handle.to_i64(), rank.to_i64(), out.to_i64(),
-            yoff.to_i64(), scale.to_bits().to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
-    }
 
-    fn res_lora_a_l4(h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
-                     x0: Buffer, x1: Buffer, x2: Buffer, x3: Buffer,
-                     a: Buffer, gate0: Buffer, gate1: Buffer, gate2: Buffer, gate3: Buffer,
-                     goff: u64, k: u64, rank: u64) fails { Error } {
-        let rc = Sys.bi_res_lora_a_l4(
-            h0.handle.to_i64(), h1.handle.to_i64(), h2.handle.to_i64(), h3.handle.to_i64(),
-            x0.handle.to_i64(), x1.handle.to_i64(), x2.handle.to_i64(), x3.handle.to_i64(),
-            a.handle.to_i64(),
-            gate0.handle.to_i64(), gate1.handle.to_i64(), gate2.handle.to_i64(), gate3.handle.to_i64(),
-            goff.to_i64(), k.to_i64(), rank.to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
-    }
 
-    fn res_lora_b_l4(y0: Buffer, y1: Buffer, y2: Buffer, y3: Buffer,
-                     h0: Buffer, h1: Buffer, h2: Buffer, h3: Buffer,
-                     b: Buffer, rank: u64, out: u64, yoff: u64, scale: f32) fails { Error } {
-        let rc = Sys.bi_res_lora_b_l4(
-            y0.handle.to_i64(), y1.handle.to_i64(), y2.handle.to_i64(), y3.handle.to_i64(),
-            h0.handle.to_i64(), h1.handle.to_i64(), h2.handle.to_i64(), h3.handle.to_i64(),
-            b.handle.to_i64(), rank.to_i64(), out.to_i64(), yoff.to_i64(),
-            scale.to_bits().to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
-    }
 
     fn res_softcap(dst: Buffer, src: Buffer, n: u64, mult: f32, cap: f32) fails { Error } {
         if dst.bytes < n * 4u64 {
@@ -4548,97 +4026,9 @@ fn gemm_nvfp4_w4a16(d0: Buffer, d1: Buffer, d2: Buffer, d3: Buffer, codes: Buffe
         Sys.bi_alloc_cache_count().to_u64()
     }
 
-    fn loop_mixer_l4(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
-                     m0: Buffer, m1: Buffer, m2: Buffer, m3: Buffer,
-                     norm: Buffer, mix_a: Buffer, mix_b: Buffer,
-                     gamma: Buffer, gamma_p: Buffer, gamma_r: Buffer,
-                     dkap: Buffer, dkap_p: Buffer, dkap_r: Buffer,
-                     h: u64, rank: u64, amp: f32, eps: f32) fails { Error } {
-        let rc = Sys.bi_loop_mixer_l4(
-            r0.handle.to_i64(), r1.handle.to_i64(), r2.handle.to_i64(), r3.handle.to_i64(),
-            m0.handle.to_i64(), m1.handle.to_i64(), m2.handle.to_i64(), m3.handle.to_i64(),
-            norm.handle.to_i64(), mix_a.handle.to_i64(), mix_b.handle.to_i64(),
-            gamma.handle.to_i64(), gamma_p.handle.to_i64(), gamma_r.handle.to_i64(),
-            dkap.handle.to_i64(), dkap_p.handle.to_i64(), dkap_r.handle.to_i64(),
-            h.to_i64(), rank.to_i64(), amp.to_bits().to_i64(), eps.to_bits().to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
-    }
 
-    fn loop_entry_l4(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
-                     a0: Buffer, a1: Buffer, a2: Buffer, a3: Buffer,
-                     m0: Buffer, m1: Buffer, m2: Buffer, m3: Buffer,
-                     norm_s: Buffer, norm_a: Buffer, entry_a: Buffer, entry_b: Buffer,
-                     gs_b: Buffer, gs_p: Buffer, gs_r: Buffer,
-                     gm_b: Buffer, gm_p: Buffer, gm_r: Buffer,
-                     h: u64, rank: u64, amp: f32, eps: f32) fails { Error } {
-        let rc = Sys.bi_loop_entry_l4(
-            r0.handle.to_i64(), r1.handle.to_i64(), r2.handle.to_i64(), r3.handle.to_i64(),
-            a0.handle.to_i64(), a1.handle.to_i64(), a2.handle.to_i64(), a3.handle.to_i64(),
-            m0.handle.to_i64(), m1.handle.to_i64(), m2.handle.to_i64(), m3.handle.to_i64(),
-            norm_s.handle.to_i64(), norm_a.handle.to_i64(),
-            entry_a.handle.to_i64(), entry_b.handle.to_i64(),
-            gs_b.handle.to_i64(), gs_p.handle.to_i64(), gs_r.handle.to_i64(),
-            gm_b.handle.to_i64(), gm_p.handle.to_i64(), gm_r.handle.to_i64(),
-            h.to_i64(), rank.to_i64(), amp.to_bits().to_i64(), eps.to_bits().to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
-    }
 
-    fn loop_mixer_l8(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
-                     r4: Buffer, r5: Buffer, r6: Buffer, r7: Buffer,
-                     m0: Buffer, m1: Buffer, m2: Buffer, m3: Buffer,
-                     m4: Buffer, m5: Buffer, m6: Buffer, m7: Buffer,
-                     norm: Buffer, mix_a: Buffer, mix_b: Buffer,
-                     gamma: Buffer, gamma_p: Buffer, gamma_r: Buffer,
-                     dkap: Buffer, dkap_p: Buffer, dkap_r: Buffer,
-                     h: u64, rank: u64, amp: f32, eps: f32) fails { Error } {
-        let rc = Sys.bi_loop_mixer_l8(
-            r0.handle.to_i64(), r1.handle.to_i64(), r2.handle.to_i64(), r3.handle.to_i64(),
-            r4.handle.to_i64(), r5.handle.to_i64(), r6.handle.to_i64(), r7.handle.to_i64(),
-            m0.handle.to_i64(), m1.handle.to_i64(), m2.handle.to_i64(), m3.handle.to_i64(),
-            m4.handle.to_i64(), m5.handle.to_i64(), m6.handle.to_i64(), m7.handle.to_i64(),
-            norm.handle.to_i64(), mix_a.handle.to_i64(), mix_b.handle.to_i64(),
-            gamma.handle.to_i64(), gamma_p.handle.to_i64(), gamma_r.handle.to_i64(),
-            dkap.handle.to_i64(), dkap_p.handle.to_i64(), dkap_r.handle.to_i64(),
-            h.to_i64(), rank.to_i64(), amp.to_bits().to_i64(), eps.to_bits().to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
-    }
 
-    fn loop_entry_l8(r0: Buffer, r1: Buffer, r2: Buffer, r3: Buffer,
-                     r4: Buffer, r5: Buffer, r6: Buffer, r7: Buffer,
-                     a0: Buffer, a1: Buffer, a2: Buffer, a3: Buffer,
-                     a4: Buffer, a5: Buffer, a6: Buffer, a7: Buffer,
-                     m0: Buffer, m1: Buffer, m2: Buffer, m3: Buffer,
-                     m4: Buffer, m5: Buffer, m6: Buffer, m7: Buffer,
-                     norm_s: Buffer, norm_a: Buffer, entry_a: Buffer, entry_b: Buffer,
-                     gs_b: Buffer, gs_p: Buffer, gs_r: Buffer,
-                     gm_b: Buffer, gm_p: Buffer, gm_r: Buffer,
-                     h: u64, rank: u64, amp: f32, eps: f32) fails { Error } {
-        let rc = Sys.bi_loop_entry_l8(
-            r0.handle.to_i64(), r1.handle.to_i64(), r2.handle.to_i64(), r3.handle.to_i64(),
-            r4.handle.to_i64(), r5.handle.to_i64(), r6.handle.to_i64(), r7.handle.to_i64(),
-            a0.handle.to_i64(), a1.handle.to_i64(), a2.handle.to_i64(), a3.handle.to_i64(),
-            a4.handle.to_i64(), a5.handle.to_i64(), a6.handle.to_i64(), a7.handle.to_i64(),
-            m0.handle.to_i64(), m1.handle.to_i64(), m2.handle.to_i64(), m3.handle.to_i64(),
-            m4.handle.to_i64(), m5.handle.to_i64(), m6.handle.to_i64(), m7.handle.to_i64(),
-            norm_s.handle.to_i64(), norm_a.handle.to_i64(),
-            entry_a.handle.to_i64(), entry_b.handle.to_i64(),
-            gs_b.handle.to_i64(), gs_p.handle.to_i64(), gs_r.handle.to_i64(),
-            gm_b.handle.to_i64(), gm_p.handle.to_i64(), gm_r.handle.to_i64(),
-            h.to_i64(), rank.to_i64(), amp.to_bits().to_i64(), eps.to_bits().to_i64())
-        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
-            fail Error.KernelLoadFailed { code: rc }
-        }
-        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
-    }
 
     fn copy(dst: Buffer, src: Buffer, bytes: u64) fails { Error } {
         let rc = Sys.bi_copy(dst.handle.to_i64(), src.handle.to_i64(), bytes.to_i64())

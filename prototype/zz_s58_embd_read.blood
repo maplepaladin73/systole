@@ -24,22 +24,19 @@ test "s58 GPU: embd_gpu_rows contiguous/scattered reads are bit-identical to row
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = glimmer.dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
 
         // warm NVRTC (norms/gates load like zz_s30)
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r64w = res64_new() catch { failure => { p.close()?; fail failure } }
         let kw0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let kw1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let toksw: Vec<u32> = Vec.with_capacity(64u64)
         for i in 0..64u64 { toksw.push(900u32 + i.to_u32()) }
         let tail: Vec<f32> = Vec.with_capacity(0u64)
-        let _ = forward_prefill64(mut r64w, mut kw0, mut kw1, dev, p, g, toksw.view_of(), 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+        let _ = forward_prefill64(mut r64w, mut kw0, dev, p, g, toksw.view_of(), 0u64,
+            r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64,
             false, true, false) catch { failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
 

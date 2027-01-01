@@ -570,9 +570,7 @@ pub fn batch_step(
     p: pack.Pack,
     g: pack.Section,
     mut kv0: KvCache,
-    mut kv1: KvCache,
-    w: RunW,
-    lctx: LoopDev,
+    mut r64: Res64,
     mut r0: Res,
     mut r1: Res,
     mut r2: Res,
@@ -586,7 +584,7 @@ pub fn batch_step(
 ) -> Vec<Slot>
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
-    let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, 1u64,
+    let stepped = batch_step_duty(dev, p, g, mut kv0, mut r64, 1u64,
         ChunkPick.MostRemaining, pace_new(), mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
         mut r6, mut r7, move slots, false, 8u64, fsm_tok)?
     move stepped.slots
@@ -629,9 +627,7 @@ pub fn batch_step_duty(
     p: pack.Pack,
     g: pack.Section,
     mut kv0: KvCache,
-    mut kv1: KvCache,
-    w: RunW,
-    lctx: LoopDev,
+    mut r64: Res64,
     duty: u64,
     pick_by: ChunkPick,
     move pace: Pace,
@@ -848,8 +844,8 @@ pub fn batch_step_duty(
                 let mark = phase_begin(mut tc)?
                 let rw = res64_new_sized(width, CHUNK64, chunk_w)?
                 phase_end(mut tc, .Alloc, mark)?
-                let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
-                    pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
+                let gotw = forward_prefill64(mut rw, mut kv0, dev, p, g, tokens.view_of(),
+                    pos, r0.norms, r0.onorm, false, false, mut phases, mut tc,
                     chunk_at, true, run_head, fuse_on, embd_batch, embd_gpu, rope_async, chunk_w, taps)?
                 if dflash_on {
                     dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, rw, taps, pos, width, keep_from,
@@ -860,9 +856,9 @@ pub fn batch_step_duty(
                 phase_end(mut tc, .Alloc, mark)?
                 gotw
             } else if width == CHUNK64 {
-                let r64 = lctx.r64.clone()
-                forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
-                    lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at,
+                let r64 = r64.clone()
+                forward_prefill64(mut r64, mut kv0, dev, p, g, tokens.view_of(), pos,
+                    r0.norms, r0.onorm, false, false, mut phases, mut tc, chunk_at,
                     true, run_head, fuse_on, embd_batch, embd_gpu, rope_async, chunk_w, taps)?
             } else {
                 // The eight-position tail chunk: timed whole on a scratch (its internals are the
@@ -870,7 +866,7 @@ pub fn batch_step_duty(
                 let ts = phase_time_scratch(timing_on)
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-                    mut r7, dev, p, g, tokens.view_of(), pos, mut kv0, mut kv1, w, lctx, false, false,
+                    mut r7, dev, p, g, tokens.view_of(), pos, mut kv0, false, false,
                     mut phases, chunk_at, run_head, taps)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
@@ -878,7 +874,7 @@ pub fn batch_step_duty(
                 got8
             }
             if dflash_on && width <= CHUNK64 {
-                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
+                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, r64.clone(), taps,
                     pos, width, keep_from, false)?
             }
             if lcount {
@@ -954,7 +950,7 @@ pub fn batch_step_duty(
                 } else {
                     argmax(slots[chunk_at].logits.view_of()).to_u32()
                 }
-                let r64 = lctx.r64.clone()
+                let r64 = r64.clone()
                 let d = dflash_propose_card(dev, p, g, pace.dflash_w, mut pace.dflash_card,
                     mut slots[chunk_at].dflash, mut r64, first, slots[chunk_at].pos, first, k)?
                 // s64 fix: never feed a zero-length draft to the verify -- a drafter that
@@ -991,7 +987,6 @@ pub fn batch_step_duty(
             // reads. When no windowed layer wraps this launches nothing and allocates nothing,
             // so the default path is unchanged.
             kv_vsnap_lane(mut kv0, chunk_at, slots[chunk_at].pos, vw)?
-            kv_vsnap_lane(mut kv1, chunk_at, slots[chunk_at].pos, vw)?
             let phases: Vec<f32> = Vec.with_capacity(0u64)
             // head_all = true: acceptance needs every position's logits, not only the last, so the
             // head always runs on a verify (BLOOD_HEAD_LAST never gates it).
@@ -1007,7 +1002,7 @@ pub fn batch_step_duty(
                 let ts = phase_time_scratch(timing_on)
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-                    mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, mut kv0, mut kv1, w, lctx,
+                    mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, mut kv0,
                     false, true, mut phases, chunk_at, true, taps, hix)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
@@ -1025,14 +1020,14 @@ pub fn batch_step_duty(
                 // activations (W4A4, §8.38) perturb the logits far past the near-tied argmax of
                 // periodic text, which is what held acceptance near one token a verify; the
                 // f16-activation kernels keep the rows in the same parity class as the step.
-                let r64 = lctx.r64.clone()
-                forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
-                    slots[chunk_at].pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, true,
+                let r64 = r64.clone()
+                forward_prefill64(mut r64, mut kv0, dev, p, g, tokens.view_of(),
+                    slots[chunk_at].pos, r0.norms, r0.onorm, false, true,
                     mut phases, mut tc, chunk_at, vw > CHUNK64, true, fuse_on, embd_batch,
                     embd_gpu, rope_async, CHUNK_WIDE, taps)?
             }
             if dflash_on {
-                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
+                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, r64.clone(), taps,
                     slots[chunk_at].pos, vw, 0u64, false)?
             }
             pace.timing[chunk_at] = tc
@@ -1062,7 +1057,6 @@ pub fn batch_step_duty(
             // Unwrapped rings (and take==vw) launch nothing, so the default path is unchanged.
             if take < vw {
                 kv_snap_restore_lane(mut kv0, chunk_at, slots[chunk_at].pos, take, vw)?
-                kv_snap_restore_lane(mut kv1, chunk_at, slots[chunk_at].pos, take, vw)?
             }
             for j in 0..take {
                 slots[chunk_at].out.push(draft[j])
@@ -1203,7 +1197,6 @@ pub fn batch_step_duty(
         t1.push(a1.tok)
         t2.push(a2.tok)
         t3.push(a3.tok)
-        let core: Vec<f32> = Vec.with_capacity(0u64)
         let phases: Vec<f32> = Vec.with_capacity(0u64)
         // The interleaved four-lane step, timed whole on a scratch and folded into every live lane's
         // `step` bucket (one step serves all four lanes, so each live lane carries the same number).
@@ -1213,13 +1206,12 @@ pub fn batch_step_duty(
         // runs (each lane to its own position, then the four leveled for the spec path's single-cap
         // l4_pos put). No-op when the cache is not paged.
         kv_page_step_lanes4(mut kv0, 0u64, slots[0u64].pos + CHUNK64, slots[1u64].pos + CHUNK64, slots[2u64].pos + CHUNK64, slots[3u64].pos + CHUNK64)?
-        kv_page_step_lanes4(mut kv1, 0u64, slots[0u64].pos + CHUNK64, slots[1u64].pos + CHUNK64, slots[2u64].pos + CHUNK64, slots[3u64].pos + CHUNK64)?
         let out = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0.view_of(),
-            t1.view_of(), t2.view_of(), t3.view_of(), a0.at, a1.at, a2.at, a3.at, mut kv0, mut kv1, w, lctx,
-            false, step_eager(), mut core, mut phases, taps)?
+            t1.view_of(), t2.view_of(), t3.view_of(), a0.at, a1.at, a2.at, a3.at, mut kv0,
+            false, step_eager(), mut phases, taps)?
         phase_end(mut ts, .Step, mark)?
         if dflash_on {
-            dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 0u64, 4u64, 0u64)?
+            dflash_step_commit(dev, mut pace, mut slots, r64.clone(), taps, 0u64, 4u64, 0u64)?
         }
         for i in 0..4u64 {
             if slots[i].state is .Prefill || slots[i].state is .Decode {
@@ -1250,9 +1242,7 @@ pub fn run_slots(
     p: pack.Pack,
     g: pack.Section,
     mut kv0: KvCache,
-    mut kv1: KvCache,
-    w: RunW,
-    lctx: LoopDev,
+    mut r64: Res64,
     mut r0: Res,
     mut r1: Res,
     mut r2: Res,
@@ -1269,7 +1259,7 @@ pub fn run_slots(
     let guard = 0u64
     let slot_cap = 1000000u64
     while !all_done(slots.view_of()) && guard < slot_cap {
-        slots = batch_step(dev, p, g, mut kv0, mut kv1, w, lctx, mut r0, mut r1, mut r2, mut r3,
+        slots = batch_step(dev, p, g, mut kv0, mut r64, mut r0, mut r1, mut r2, mut r3,
             mut r4, mut r5, mut r6, mut r7, move slots, fsm_tok)?
         guard = guard + 1u64
     }
@@ -1420,9 +1410,7 @@ pub fn batch_step_duty8(
     p: pack.Pack,
     g: pack.Section,
     mut kv0: KvCache,
-    mut kv1: KvCache,
-    w: RunW,
-    lctx: LoopDev,
+    mut r64: Res64,
     duty: u64,
     pick_by: ChunkPick,
     move pace: Pace,
@@ -1587,8 +1575,8 @@ pub fn batch_step_duty8(
                 let mark = phase_begin(mut tc)?
                 let rw = res64_new_sized(width, CHUNK64, chunk_w)?
                 phase_end(mut tc, .Alloc, mark)?
-                let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
-                    pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
+                let gotw = forward_prefill64(mut rw, mut kv0, dev, p, g, tokens.view_of(),
+                    pos, r0.norms, r0.onorm, false, false, mut phases, mut tc,
                     chunk_at, true, run_head, false, false, false, false, chunk_w, taps)?
                 if dflash_on {
                     dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, rw, taps, pos, width, keep_from,
@@ -1599,15 +1587,15 @@ pub fn batch_step_duty8(
                 phase_end(mut tc, .Alloc, mark)?
                 gotw
             } else if width == CHUNK64 {
-                let r64 = lctx.r64.clone()
-                forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
-                    lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at,
+                let r64 = r64.clone()
+                forward_prefill64(mut r64, mut kv0, dev, p, g, tokens.view_of(), pos,
+                    r0.norms, r0.onorm, false, false, mut phases, mut tc, chunk_at,
                     true, run_head, false, false, false, false, chunk_w, taps)?
             } else {
                 let ts = phase_time_scratch(timing_on)
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-                    mut r7, dev, p, g, tokens.view_of(), pos, mut kv0, mut kv1, w, lctx, false, false,
+                    mut r7, dev, p, g, tokens.view_of(), pos, mut kv0, false, false,
                     mut phases, chunk_at, run_head, taps)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
@@ -1615,7 +1603,7 @@ pub fn batch_step_duty8(
                 got8
             }
             if dflash_on && width <= CHUNK64 {
-                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
+                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, r64.clone(), taps,
                     pos, width, keep_from, false)?
             }
             pace.timing[chunk_at] = tc
@@ -1674,7 +1662,7 @@ pub fn batch_step_duty8(
                 } else {
                     argmax(slots[chunk_at].logits.view_of()).to_u32()
                 }
-                let r64 = lctx.r64.clone()
+                let r64 = r64.clone()
                 let d = dflash_propose_card(dev, p, g, pace.dflash_w, mut pace.dflash_card,
                     mut slots[chunk_at].dflash, mut r64, first, slots[chunk_at].pos, first, k)?
                 // s64 fix: never feed a zero-length draft to the verify -- a drafter that
@@ -1708,7 +1696,6 @@ pub fn batch_step_duty8(
             // reads. When no windowed layer wraps this launches nothing and allocates nothing,
             // so the default path is unchanged.
             kv_vsnap_lane(mut kv0, chunk_at, slots[chunk_at].pos, vw)?
-            kv_vsnap_lane(mut kv1, chunk_at, slots[chunk_at].pos, vw)?
             let phases: Vec<f32> = Vec.with_capacity(0u64)
             let tc = pace.timing[chunk_at].clone()
             tc.on = timing_on
@@ -1719,7 +1706,7 @@ pub fn batch_step_duty8(
                 let ts = phase_time_scratch(timing_on)
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-                    mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, mut kv0, mut kv1, w, lctx,
+                    mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, mut kv0,
                     false, true, mut phases, chunk_at, true, taps, hix)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
@@ -1734,14 +1721,14 @@ pub fn batch_step_duty8(
                 // parity class as the 8-position verify and the step -- so the rows' argmax can
                 // agree with the draft on periodic text instead of flipping on fp4-activation
                 // noise. This arm also passes the same fuse/embd/rope flags as the four-lane one.
-                let r64 = lctx.r64.clone()
-                forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
-                    slots[chunk_at].pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, true,
+                let r64 = r64.clone()
+                forward_prefill64(mut r64, mut kv0, dev, p, g, tokens.view_of(),
+                    slots[chunk_at].pos, r0.norms, r0.onorm, false, true,
                     mut phases, mut tc, chunk_at, vw > CHUNK64, true, fuse_on, embd_batch,
                     embd_gpu, rope_async, CHUNK_WIDE, taps)?
             }
             if dflash_on {
-                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
+                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, r64.clone(), taps,
                     slots[chunk_at].pos, vw, 0u64, false)?
             }
             pace.timing[chunk_at] = tc
@@ -1771,7 +1758,6 @@ pub fn batch_step_duty8(
             // Unwrapped rings (and take==vw) launch nothing, so the default path is unchanged.
             if take < vw {
                 kv_snap_restore_lane(mut kv0, chunk_at, slots[chunk_at].pos, take, vw)?
-                kv_snap_restore_lane(mut kv1, chunk_at, slots[chunk_at].pos, take, vw)?
             }
             for j in 0..take {
                 slots[chunk_at].out.push(draft[j])
@@ -1871,7 +1857,6 @@ pub fn batch_step_duty8(
         t5.push(a5.tok)
         t6.push(a6.tok)
         t7.push(a7.tok)
-        let core: Vec<f32> = Vec.with_capacity(0u64)
         let phases: Vec<f32> = Vec.with_capacity(0u64)
         let ts = phase_time_scratch(timing_on)
         let mark = phase_begin(mut ts)?
@@ -1889,18 +1874,16 @@ pub fn batch_step_duty8(
         // both halves, so the `kv_view4` views made for the second half never need to grow (a view's
         // lanes are clones; `kv_page_ensure` refuses a growth through one). No-op when not paged.
         kv_page_step_lanes4(mut kv0, 0u64, slots[0u64].pos + CHUNK64, slots[1u64].pos + CHUNK64, slots[2u64].pos + CHUNK64, slots[3u64].pos + CHUNK64)?
-        kv_page_step_lanes4(mut kv1, 0u64, slots[0u64].pos + CHUNK64, slots[1u64].pos + CHUNK64, slots[2u64].pos + CHUNK64, slots[3u64].pos + CHUNK64)?
         kv_page_step_lanes4(mut kv0, 4u64, slots[4u64].pos + CHUNK64, slots[5u64].pos + CHUNK64, slots[6u64].pos + CHUNK64, slots[7u64].pos + CHUNK64)?
-        kv_page_step_lanes4(mut kv1, 4u64, slots[4u64].pos + CHUNK64, slots[5u64].pos + CHUNK64, slots[6u64].pos + CHUNK64, slots[7u64].pos + CHUNK64)?
         if w8_step_dispatch(serve8_on(), live) {
             let out = forward_looped_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                 mut r7, dev, p, g, t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
                 t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
-                a0.at, a1.at, a2.at, a3.at, a4.at, a5.at, a6.at, a7.at, mut kv0, mut kv1, w, lctx, false,
-                mut core, mut phases, serve8_elem8_on(), taps)?
+                a0.at, a1.at, a2.at, a3.at, a4.at, a5.at, a6.at, a7.at, mut kv0, false,
+                mut phases, serve8_elem8_on(), taps)?
             phase_end(mut ts, .Step, mark)?
             if dflash_on {
-                dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 0u64, 8u64, 0u64)?
+                dflash_step_commit(dev, mut pace, mut slots, r64.clone(), taps, 0u64, 8u64, 0u64)?
             }
             for i in 0..LANES8 {
                 if slots[i].state is .Prefill || slots[i].state is .Decode {
@@ -1926,10 +1909,10 @@ pub fn batch_step_duty8(
                 // Lanes 0..3 on the cache itself: this call is byte-identical to the shipped one.
                 let half_a = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g,
                     t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
-                    a0.at, a1.at, a2.at, a3.at, mut kv0, mut kv1, w, lctx, false, step_eager(), mut core,
+                    a0.at, a1.at, a2.at, a3.at, mut kv0, false, step_eager(),
                     mut phases, taps)?
                 if dflash_on {
-                    dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 0u64, 4u64, 0u64)?
+                    dflash_step_commit(dev, mut pace, mut slots, r64.clone(), taps, 0u64, 4u64, 0u64)?
                 }
                 lane_apply(mut slots, 0u64, a0, move half_a.l0)
                 lane_apply(mut slots, 1u64, a1, move half_a.l1)
@@ -1940,13 +1923,12 @@ pub fn batch_step_duty8(
                 // Lanes 4..7 through the four-lane view of the same cache, so the stock call's
                 // lane-0..3 accesses land on rows 4..7 with those lanes' own scratch.
                 let v0 = kv_view4(kv0, 4u64, 5u64, 6u64, 7u64)?
-                let v1 = kv_view4(kv1, 4u64, 5u64, 6u64, 7u64)?
                 let half_b = forward_looped_res4(mut r4, mut r5, mut r6, mut r7, dev, p, g,
                     t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
-                    a4.at, a5.at, a6.at, a7.at, mut v0, mut v1, w, lctx, false, step_eager(), mut core,
+                    a4.at, a5.at, a6.at, a7.at, mut v0, false, step_eager(),
                     mut phases, taps)?
                 if dflash_on {
-                    dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 4u64, 4u64, 0u64)?
+                    dflash_step_commit(dev, mut pace, mut slots, r64.clone(), taps, 4u64, 4u64, 0u64)?
                 }
                 lane_apply(mut slots, 4u64, a4, move half_b.l0)
                 lane_apply(mut slots, 5u64, a5, move half_b.l1)
@@ -1999,9 +1981,7 @@ pub fn batch_step_duty16(
     p: pack.Pack,
     g: pack.Section,
     mut kv0: KvCache,
-    mut kv1: KvCache,
-    w: RunW,
-    lctx: LoopDev,
+    mut r64: Res64,
     duty: u64,
     pick_by: ChunkPick,
     move pace: Pace,
@@ -2174,8 +2154,8 @@ pub fn batch_step_duty16(
                 let mark = phase_begin(mut tc)?
                 let rw = res64_new_sized(width, CHUNK64, chunk_w)?
                 phase_end(mut tc, .Alloc, mark)?
-                let gotw = forward_prefill64(mut rw, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
-                    pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
+                let gotw = forward_prefill64(mut rw, mut kv0, dev, p, g, tokens.view_of(),
+                    pos, r0.norms, r0.onorm, false, false, mut phases, mut tc,
                     chunk_at, true, run_head, false, false, false, false, chunk_w, taps)?
                 if dflash_on {
                     dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, rw, taps, pos, width, keep_from,
@@ -2186,15 +2166,15 @@ pub fn batch_step_duty16(
                 phase_end(mut tc, .Alloc, mark)?
                 gotw
             } else if width == CHUNK64 {
-                let r64 = lctx.r64.clone()
-                forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(), pos, w,
-                    lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc, chunk_at,
+                let r64 = r64.clone()
+                forward_prefill64(mut r64, mut kv0, dev, p, g, tokens.view_of(), pos,
+                    r0.norms, r0.onorm, false, false, mut phases, mut tc, chunk_at,
                     true, run_head, false, false, false, false, chunk_w, taps)?
             } else {
                 let ts = phase_time_scratch(timing_on)
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-                    mut r7, dev, p, g, tokens.view_of(), pos, mut kv0, mut kv1, w, lctx, false, false,
+                    mut r7, dev, p, g, tokens.view_of(), pos, mut kv0, false, false,
                     mut phases, chunk_at, run_head, taps)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
@@ -2202,7 +2182,7 @@ pub fn batch_step_duty16(
                 got8
             }
             if dflash_on && width <= CHUNK64 {
-                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
+                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, r64.clone(), taps,
                     pos, width, keep_from, false)?
             }
             pace.timing[chunk_at] = tc
@@ -2261,7 +2241,7 @@ pub fn batch_step_duty16(
                 } else {
                     argmax(slots[chunk_at].logits.view_of()).to_u32()
                 }
-                let r64 = lctx.r64.clone()
+                let r64 = r64.clone()
                 let d = dflash_propose_card(dev, p, g, pace.dflash_w, mut pace.dflash_card,
                     mut slots[chunk_at].dflash, mut r64, first, slots[chunk_at].pos, first, k)?
                 // s64 fix: never feed a zero-length draft to the verify -- a drafter that
@@ -2295,7 +2275,6 @@ pub fn batch_step_duty16(
             // reads. When no windowed layer wraps this launches nothing and allocates nothing,
             // so the default path is unchanged.
             kv_vsnap_lane(mut kv0, chunk_at, slots[chunk_at].pos, vw)?
-            kv_vsnap_lane(mut kv1, chunk_at, slots[chunk_at].pos, vw)?
             let phases: Vec<f32> = Vec.with_capacity(0u64)
             let tc = pace.timing[chunk_at].clone()
             tc.on = timing_on
@@ -2306,7 +2285,7 @@ pub fn batch_step_duty16(
                 let ts = phase_time_scratch(timing_on)
                 let mark = phase_begin(mut ts)?
                 let got8 = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-                    mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, mut kv0, mut kv1, w, lctx,
+                    mut r7, dev, p, g, tokens.view_of(), slots[chunk_at].pos, mut kv0,
                     false, true, mut phases, chunk_at, true, taps, hix)?
                 phase_end(mut ts, .Other, mark)?
                 tc.other_ns = tc.other_ns + ts.other_ns
@@ -2321,14 +2300,14 @@ pub fn batch_step_duty16(
                 // parity class as the 8-position verify and the step -- so the rows' argmax can
                 // agree with the draft on periodic text instead of flipping on fp4-activation
                 // noise. This arm also passes the same fuse/embd/rope flags as the four-lane one.
-                let r64 = lctx.r64.clone()
-                forward_prefill64(mut r64, mut kv0, mut kv1, dev, p, g, tokens.view_of(),
-                    slots[chunk_at].pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, true,
+                let r64 = r64.clone()
+                forward_prefill64(mut r64, mut kv0, dev, p, g, tokens.view_of(),
+                    slots[chunk_at].pos, r0.norms, r0.onorm, false, true,
                     mut phases, mut tc, chunk_at, vw > CHUNK64, true, fuse_on, embd_batch,
                     embd_gpu, rope_async, CHUNK_WIDE, taps)?
             }
             if dflash_on {
-                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
+                dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, r64.clone(), taps,
                     slots[chunk_at].pos, vw, 0u64, false)?
             }
             pace.timing[chunk_at] = tc
@@ -2358,7 +2337,6 @@ pub fn batch_step_duty16(
             // Unwrapped rings (and take==vw) launch nothing, so the default path is unchanged.
             if take < vw {
                 kv_snap_restore_lane(mut kv0, chunk_at, slots[chunk_at].pos, take, vw)?
-                kv_snap_restore_lane(mut kv1, chunk_at, slots[chunk_at].pos, take, vw)?
             }
             for j in 0..take {
                 slots[chunk_at].out.push(draft[j])
@@ -2482,7 +2460,6 @@ pub fn batch_step_duty16(
         t13.push(a13.tok)
         t14.push(a14.tok)
         t15.push(a15.tok)
-        let core: Vec<f32> = Vec.with_capacity(0u64)
         let phases: Vec<f32> = Vec.with_capacity(0u64)
         let ts = phase_time_scratch(timing_on)
         let mark = phase_begin(mut ts)?
@@ -2491,13 +2468,9 @@ pub fn batch_step_duty16(
         // quarters never need to grow (a view's lanes are clones; `kv_page_ensure` refuses a
         // growth through one). No-op when not paged.
         kv_page_step_lanes4(mut kv0, 0u64, slots[0u64].pos + CHUNK64, slots[1u64].pos + CHUNK64, slots[2u64].pos + CHUNK64, slots[3u64].pos + CHUNK64)?
-        kv_page_step_lanes4(mut kv1, 0u64, slots[0u64].pos + CHUNK64, slots[1u64].pos + CHUNK64, slots[2u64].pos + CHUNK64, slots[3u64].pos + CHUNK64)?
         kv_page_step_lanes4(mut kv0, 4u64, slots[4u64].pos + CHUNK64, slots[5u64].pos + CHUNK64, slots[6u64].pos + CHUNK64, slots[7u64].pos + CHUNK64)?
-        kv_page_step_lanes4(mut kv1, 4u64, slots[4u64].pos + CHUNK64, slots[5u64].pos + CHUNK64, slots[6u64].pos + CHUNK64, slots[7u64].pos + CHUNK64)?
         kv_page_step_lanes4(mut kv0, 8u64, slots[8u64].pos + CHUNK64, slots[9u64].pos + CHUNK64, slots[10u64].pos + CHUNK64, slots[11u64].pos + CHUNK64)?
-        kv_page_step_lanes4(mut kv1, 8u64, slots[8u64].pos + CHUNK64, slots[9u64].pos + CHUNK64, slots[10u64].pos + CHUNK64, slots[11u64].pos + CHUNK64)?
         kv_page_step_lanes4(mut kv0, 12u64, slots[12u64].pos + CHUNK64, slots[13u64].pos + CHUNK64, slots[14u64].pos + CHUNK64, slots[15u64].pos + CHUNK64)?
-        kv_page_step_lanes4(mut kv1, 12u64, slots[12u64].pos + CHUNK64, slots[13u64].pos + CHUNK64, slots[14u64].pos + CHUNK64, slots[15u64].pos + CHUNK64)?
         // THE DISPATCH: with BLOOD_SERVE16=on and all sixteen lanes live, TWO eight-lane steps --
         // `forward_looped_res_l8` for slots 0..7 on the cache's own lanes 0..7, then slots 8..15
         // through `kv_view8(kv, 8..15)` so that call's lane-0..7 accesses land on rows 8..15. Each
@@ -2515,20 +2488,19 @@ pub fn batch_step_duty16(
             let outA = forward_looped_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
                 mut r7, dev, p, g, t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
                 t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
-                a0.at, a1.at, a2.at, a3.at, a4.at, a5.at, a6.at, a7.at, mut kv0, mut kv1, w, lctx, false,
-                mut core, mut phases, serve16_elem8_on(), taps)?
+                a0.at, a1.at, a2.at, a3.at, a4.at, a5.at, a6.at, a7.at, mut kv0, false,
+                mut phases, serve16_elem8_on(), taps)?
             if dflash_on {
-                dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 0u64, 8u64, 0u64)?
+                dflash_step_commit(dev, mut pace, mut slots, r64.clone(), taps, 0u64, 8u64, 0u64)?
             }
             let v0 = kv_view8(kv0, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64)?
-            let v1 = kv_view8(kv1, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64)?
             let outB = forward_looped_res_l8(mut r8, mut r9, mut r10, mut r11, mut r12, mut r13,
                 mut r14, mut r15, dev, p, g, t8.view_of(), t9.view_of(), t10.view_of(), t11.view_of(),
                 t12.view_of(), t13.view_of(), t14.view_of(), t15.view_of(),
-                a8.at, a9.at, a10.at, a11.at, a12.at, a13.at, a14.at, a15.at, mut v0, mut v1, w, lctx, false,
-                mut core, mut phases, serve16_elem8_on(), taps)?
+                a8.at, a9.at, a10.at, a11.at, a12.at, a13.at, a14.at, a15.at, mut v0, false,
+                mut phases, serve16_elem8_on(), taps)?
             if dflash_on {
-                dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 8u64, 8u64, 0u64)?
+                dflash_step_commit(dev, mut pace, mut slots, r64.clone(), taps, 8u64, 8u64, 0u64)?
             }
             phase_end(mut ts, .Step, mark)?
             for i in 0..LANES16 {
@@ -2566,10 +2538,10 @@ pub fn batch_step_duty16(
                     let out = forward_looped_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
                         mut r6, mut r7, dev, p, g, t0.view_of(), t1.view_of(), t2.view_of(),
                         t3.view_of(), t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
-                        a0.at, a1.at, a2.at, a3.at, a4.at, a5.at, a6.at, a7.at, mut kv0, mut kv1, w,
-                        lctx, false, mut core, mut phases, serve16_elem8_on(), taps)?
+                        a0.at, a1.at, a2.at, a3.at, a4.at, a5.at, a6.at, a7.at, mut kv0,
+                        false, mut phases, serve16_elem8_on(), taps)?
                     if dflash_on {
-                        dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 0u64, 8u64, 0u64)?
+                        dflash_step_commit(dev, mut pace, mut slots, r64.clone(), taps, 0u64, 8u64, 0u64)?
                     }
                     lane_apply(mut slots, 0u64, a0, move out.l0)
                     lane_apply(mut slots, 1u64, a1, move out.l1)
@@ -2584,10 +2556,10 @@ pub fn batch_step_duty16(
                         // Quarter 0..3 on the cache itself: byte-identical to the shipped call.
                         let q = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g,
                             t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
-                            a0.at, a1.at, a2.at, a3.at, mut kv0, mut kv1, w, lctx, false, step_eager(),
-                            mut core, mut phases, taps)?
+                            a0.at, a1.at, a2.at, a3.at, mut kv0, false, step_eager(),
+                            mut phases, taps)?
                         if dflash_on {
-                            dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 0u64, 4u64, 0u64)?
+                            dflash_step_commit(dev, mut pace, mut slots, r64.clone(), taps, 0u64, 4u64, 0u64)?
                         }
                         lane_apply(mut slots, 0u64, a0, move q.l0)
                         lane_apply(mut slots, 1u64, a1, move q.l1)
@@ -2597,13 +2569,12 @@ pub fn batch_step_duty16(
                     if half_live(slots.view_of(), 4u64) {
                         // Quarter 4..7 through the four-lane view of the same cache.
                         let v0 = kv_view4(kv0, 4u64, 5u64, 6u64, 7u64)?
-                        let v1 = kv_view4(kv1, 4u64, 5u64, 6u64, 7u64)?
                         let q = forward_looped_res4(mut r4, mut r5, mut r6, mut r7, dev, p, g,
                             t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
-                            a4.at, a5.at, a6.at, a7.at, mut v0, mut v1, w, lctx, false, step_eager(),
-                            mut core, mut phases, taps)?
+                            a4.at, a5.at, a6.at, a7.at, mut v0, false, step_eager(),
+                            mut phases, taps)?
                         if dflash_on {
-                            dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 4u64, 4u64, 0u64)?
+                            dflash_step_commit(dev, mut pace, mut slots, r64.clone(), taps, 4u64, 4u64, 0u64)?
                         }
                         lane_apply(mut slots, 4u64, a4, move q.l0)
                         lane_apply(mut slots, 5u64, a5, move q.l1)
@@ -2616,14 +2587,13 @@ pub fn batch_step_duty16(
                 if w8_half_dispatch(s16, lanes_live_from(slots.view_of(), 8u64, LANES8)) {
                     // Lanes 8..15 full: one l8 step through the eight-lane view of the cache.
                     let v0 = kv_view8(kv0, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64)?
-                    let v1 = kv_view8(kv1, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64)?
                     let out = forward_looped_res_l8(mut r8, mut r9, mut r10, mut r11, mut r12, mut r13,
                         mut r14, mut r15, dev, p, g, t8.view_of(), t9.view_of(), t10.view_of(),
                         t11.view_of(), t12.view_of(), t13.view_of(), t14.view_of(), t15.view_of(),
-                        a8.at, a9.at, a10.at, a11.at, a12.at, a13.at, a14.at, a15.at, mut v0, mut v1, w,
-                        lctx, false, mut core, mut phases, serve16_elem8_on(), taps)?
+                        a8.at, a9.at, a10.at, a11.at, a12.at, a13.at, a14.at, a15.at, mut v0,
+                        false, mut phases, serve16_elem8_on(), taps)?
                     if dflash_on {
-                        dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 8u64, 8u64, 0u64)?
+                        dflash_step_commit(dev, mut pace, mut slots, r64.clone(), taps, 8u64, 8u64, 0u64)?
                     }
                     lane_apply(mut slots, 8u64, a8, move out.l0)
                     lane_apply(mut slots, 9u64, a9, move out.l1)
@@ -2636,13 +2606,12 @@ pub fn batch_step_duty16(
                 } else {
                     if half_live(slots.view_of(), 8u64) {
                         let v0 = kv_view4(kv0, 8u64, 9u64, 10u64, 11u64)?
-                        let v1 = kv_view4(kv1, 8u64, 9u64, 10u64, 11u64)?
                         let q = forward_looped_res4(mut r8, mut r9, mut r10, mut r11, dev, p, g,
                             t8.view_of(), t9.view_of(), t10.view_of(), t11.view_of(),
-                            a8.at, a9.at, a10.at, a11.at, mut v0, mut v1, w, lctx, false, step_eager(),
-                            mut core, mut phases, taps)?
+                            a8.at, a9.at, a10.at, a11.at, mut v0, false, step_eager(),
+                            mut phases, taps)?
                         if dflash_on {
-                            dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 8u64, 4u64, 0u64)?
+                            dflash_step_commit(dev, mut pace, mut slots, r64.clone(), taps, 8u64, 4u64, 0u64)?
                         }
                         lane_apply(mut slots, 8u64, a8, move q.l0)
                         lane_apply(mut slots, 9u64, a9, move q.l1)
@@ -2651,13 +2620,12 @@ pub fn batch_step_duty16(
                     }
                     if half_live(slots.view_of(), 12u64) {
                         let v0 = kv_view4(kv0, 12u64, 13u64, 14u64, 15u64)?
-                        let v1 = kv_view4(kv1, 12u64, 13u64, 14u64, 15u64)?
                         let q = forward_looped_res4(mut r12, mut r13, mut r14, mut r15, dev, p, g,
                             t12.view_of(), t13.view_of(), t14.view_of(), t15.view_of(),
-                            a12.at, a13.at, a14.at, a15.at, mut v0, mut v1, w, lctx, false, step_eager(),
-                            mut core, mut phases, taps)?
+                            a12.at, a13.at, a14.at, a15.at, mut v0, false, step_eager(),
+                            mut phases, taps)?
                         if dflash_on {
-                            dflash_step_commit(dev, mut pace, mut slots, lctx.r64.clone(), taps, 12u64, 4u64, 0u64)?
+                            dflash_step_commit(dev, mut pace, mut slots, r64.clone(), taps, 12u64, 4u64, 0u64)?
                         }
                         lane_apply(mut slots, 12u64, a12, move q.l0)
                         lane_apply(mut slots, 13u64, a13, move q.l1)

@@ -239,8 +239,8 @@ free, never kill comfy pid 1064000, restore after); agents may run `blood check`
    asserted against the pack `meta` for the prod pack; flag-off path byte-identical (depth-0 arm).
 2. **Taps + drafter rings** — hooks after layers [1,13,25,37,49] in the three forwards; per-lane rings
    (window+16 cells, fp16). Gate `zz_r2d1`: CPU pure offset/shape asserts; GPU arm: tap product vs a
-   `pack_ref.py`-style numpy oracle on golden vectors — run the **amplified** harness too (LOOP_SPEC.md's
-   trap: a misplaced tap hides under fp32 noise otherwise).
+   `pack_ref.py`-style numpy oracle on golden vectors — run the **amplified** harness too: a misplaced tap hides under fp32 noise
+   otherwise.
 3. **Propose block** — `glimmer_dflash.blood`: 16-row block (anchor + 15×201818), 5 non-causal layers,
    new conv + selector-topk NVRTC kernels, head scoring before mult/softcap. Gate `zz_r2d2`: CPU —
    conv/selector vs numpy golden; GPU — draft tokens+chances vs **basalt's drafter on the same prompt**

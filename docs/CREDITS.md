@@ -72,6 +72,6 @@ produced it.
   round-1/2 results — the numbers this plan builds on live there and in the window logs.
 - `docs/SPEC-DRAFT-STUDY.md` (#94): the DFlash-2 study and its measured anchors.
 - `docs/VISION-STUDY.md` (#100): the vision study.
-- `docs/PERFORMANCE.md`, `docs/serve8-design.md`, `docs/kv-paging.md`, `docs/LOOP_SPEC.md`:
+- `docs/PERFORMANCE.md`, `docs/serve8-design.md`, `docs/kv-paging.md`:
   engine measurements and designs.
 - `docs/HANDOFF.md`, `docs/ROADMAP-pre-0.1.md`, `docs/OPERATING.md`: the operating record.

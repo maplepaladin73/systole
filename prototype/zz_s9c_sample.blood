@@ -126,34 +126,24 @@ test "a sampling lane speculates through the whole schedule and stays determinis
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
 
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r1 = res_new() catch { failure => { p.close()?; fail failure } }
         let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
         let r2 = res_new() catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
         let r3 = res_new() catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
         let r4 = res_new() catch { failure => { p.close()?; fail failure } }
         let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
-        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
         let r5 = res_new() catch { failure => { p.close()?; fail failure } }
         let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
-        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
         let r6 = res_new() catch { failure => { p.close()?; fail failure } }
         let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
-        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
         let r7 = res_new() catch { failure => { p.close()?; fail failure } }
         let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
-        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
 
         // One lane, a prompt of one token sixteen times, eight tokens wanted at a
         // temperature a user would actually set: the repeated-token workload the greedy
@@ -169,7 +159,6 @@ test "a sampling lane speculates through the whole schedule and stays determinis
 
         // The eager arm: the same request with no drafter, pure steps at the same seed.
         let kv0a = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1a = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let eager: Vec<Slot> = Vec.with_capacity(4u64)
         eager.push(slot_open(pr, want, temp, seed))
         eager.push(slot_empty())
@@ -179,7 +168,7 @@ test "a sampling lane speculates through the whole schedule and stays determinis
         let iters_a = 0u64
         let t_a = std.sys.Clock.now()
         while !all_done(eager.view_of()) && iters_a < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut r64, 1u64,
                 ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
             eager = stepped.slots
@@ -190,7 +179,6 @@ test "a sampling lane speculates through the whole schedule and stays determinis
 
         // The spec arm: fresh caches, the same request, the lane flagged.
         let kv0b = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1b = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let spec: Vec<Slot> = Vec.with_capacity(4u64)
         spec.push(slot_open(pr, want, temp, seed))
         spec.push(slot_empty())
@@ -201,7 +189,7 @@ test "a sampling lane speculates through the whole schedule and stays determinis
         let iters_b = 0u64
         let t_b = std.sys.Clock.now()
         while !all_done(spec.view_of()) && iters_b < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut kv1b, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut r64, 1u64,
                 ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move spec, true, 8u64) catch { failure => { p.close()?; fail failure } }
             spec = stepped.slots
@@ -215,7 +203,6 @@ test "a sampling lane speculates through the whole schedule and stays determinis
         // bit-identical, so two runs must answer identically -- the property that makes
         // the losslessness claim checkable rather than statistical.
         let kv0c = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1c = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let again: Vec<Slot> = Vec.with_capacity(4u64)
         again.push(slot_open(pr, want, temp, seed))
         again.push(slot_empty())
@@ -225,7 +212,7 @@ test "a sampling lane speculates through the whole schedule and stays determinis
         let pace_c = pace_new()
         let iters_c = 0u64
         while !all_done(again.view_of()) && iters_c < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0c, mut kv1c, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0c, mut r64, 1u64,
                 ChunkPick.MostRemaining, move pace_c, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move again, true, 8u64) catch { failure => { p.close()?; fail failure } }
             again = stepped.slots

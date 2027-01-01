@@ -114,16 +114,12 @@ test "serve8 KV budget: per-lane and per-pair bytes at 262144, 4 vs 8 lanes (the
         // global layers at 288 B a position, the 39 windowed ones at 528 B a ring position.
         let per_lane_full = kv_range_bytes_kind(0u64, N_LAYER, KV_CONTEXT, KV_RING, true)
         assert per_lane_full == 13u64 * 262144u64 * 288u64 + 39u64 * 2048u64 * 528u64
-        // The core-only second stream (layers 18..34: 4 global, 12 windowed).
-        let per_lane_core = kv_range_bytes_kind(CORE_START, CORE_END, KV_CONTEXT, KV_RING, true)
-        assert per_lane_core == 4u64 * 262144u64 * 288u64 + 12u64 * 2048u64 * 528u64
-        // The serving pair at 4 and 8 lanes: the pair scales linearly, and at 262144 the 8-lane
-        // pair is ~10.7 GB -- the number the memory table in docs/serve8-design.md carries.
-        let pair4 = 4u64 * (per_lane_full + per_lane_core)
-        let pair8 = 8u64 * (per_lane_full + per_lane_core)
+        // The serving cache at 4 and 8 lanes: it scales linearly.
+        let pair4 = 4u64 * per_lane_full
+        let pair8 = 8u64 * per_lane_full
         assert pair8 == 2u64 * pair4
-        assert pair8 == 10708844544u64
-        std.sys.Stdio.write_out("  KV at 262144: per lane full ${per_lane_full} B, core ${per_lane_core} B; serving pair 4 lanes ${pair4 / 1000000000u64} GB, 8 lanes ${pair8 / 1000000000u64} GB\n")?
+        assert pair8 == 8189116416u64
+        std.sys.Stdio.write_out("  KV at 262144: per lane full ${per_lane_full} B; serving cache 4 lanes ${pair4 / 1000000000u64} GB, 8 lanes ${pair8 / 1000000000u64} GB\n")?
     }
 }
 

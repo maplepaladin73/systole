@@ -15,9 +15,8 @@
 ///   cpu 3: source structure — hooks only behind `taps.live`, final-visit layer sets counted
 ///          per forward, all capture copies in the guarded helpers, one lazy allocation per
 ///          schedule, serve untouched, shim copy is stream-ordered cudaMemcpyAsync.
-///   cpu 4: the pass-0 predicate — with the loop on only 1 and 13 are final in pass 0 (25 is
-///          core, 37/49 coda); with the loop off (production BLOOD_LOOP=off) pass 0 runs the
-///          whole model, so 25/37/49 are final there too.
+///   cpu 4: the pass-0 predicate — pass 0 runs the whole model, so all five tap layers
+///          (1, 13, 25, 37, 49) are final there.
 /// GPU arms (never run in a CPU window; pack + GPU required):
 ///   g1: DraftTaps.empty() is inert — prefill64, prefill and res4 logits bitwise equal to the
 ///       default call and launch counts equal.
@@ -156,7 +155,7 @@ test "r2d tap cpu 3 (CPU): hooks are behind taps.live and final-visit only; capt
         // glimmer_dflash.blood are draft_taps_new's one plus the ring (dflash_ring_new) and the
         // card workspace (dflash_card_init's buffers); none is reachable with the flag off.
         assert dflash.contains("pub fn draft_taps_empty() -> DraftTaps {")
-        assert r2t_count(dflash, "cuda.Gpu.alloc(") == 34u64
+        assert r2t_count(dflash, "cuda.Gpu.alloc(") == 37u64
         assert r2t_count(dflash, "buf: cuda.Gpu.alloc(draft_taps_bytes(cap))?,") == 1u64
         assert r2t_count(dflash, "buf: cuda.Buffer { handle: 0u64, bytes: 0u64 },") == 1u64
         // every capture helper is guarded by taps.live; 14 copy_at calls = 1 rows + 1 row + 4 + 8
@@ -166,24 +165,20 @@ test "r2d tap cpu 3 (CPU): hooks are behind taps.live and final-visit only; capt
         assert r2t_count(res, "cuda.Gpu.copy_at(") == 0u64
         assert r2t_count(lanes, "cuda.Gpu.copy_at(") == 0u64
 
-        // final-visit hooks: pass 0 (1, 13), core (25), coda (37, 49); prefill64 has one forward,
-        // glimmer_resident.blood has four (prefill, res4, res, l8) -> 5 forwards total
-        assert r2t_count(pre, "if taps.live && draft_tap_pass0(l, looping)") == 1u64
-        assert r2t_count(pre, "if taps.live && l == 25u64") == 1u64
-        assert r2t_count(pre, "if taps.live && (l == 37u64 || l == 49u64)") == 1u64
-        assert r2t_count(res, "if taps.live && draft_tap_pass0(l, looping)") == 4u64
-        assert r2t_count(res, "if taps.live && l == 25u64") == 4u64
-        assert r2t_count(res, "if taps.live && (l == 37u64 || l == 49u64)") == 4u64
+        // final-visit hooks: every tap layer (1, 13, 25, 37, 49) is final in pass 0; prefill64
+        // has one forward, glimmer_resident.blood has four (prefill, res4, res, l8) -> 5 total
+        assert r2t_count(pre, "if taps.live && draft_tap_pass0(l)") == 1u64
+        assert r2t_count(res, "if taps.live && draft_tap_pass0(l)") == 4u64
         // all five forwards call the shared pass-0 predicate (1 in prefill64, 4 in resident)
-        assert r2t_count(dflash, "pub fn draft_tap_pass0(l: u64, looping: bool) -> bool") == 1u64
-        assert r2t_count(pre, "draft_tap_pass0(l, looping)") == 1u64
-        assert r2t_count(res, "draft_tap_pass0(l, looping)") == 4u64
-        assert r2t_count(pre, "if taps.live &&") == 3u64
-        assert r2t_count(res, "if taps.live &&") == 12u64
-        assert r2t_count(pre, "draft_taps_capture_rows(") == 3u64
-        assert r2t_count(res, "draft_taps_capture_row(") == 3u64
-        assert r2t_count(res, "draft_taps_capture4(") == 3u64
-        assert r2t_count(res, "draft_taps_capture8(") == 6u64
+        assert r2t_count(dflash, "pub fn draft_tap_pass0(l: u64) -> bool") == 1u64
+        assert r2t_count(pre, "draft_tap_pass0(l)") == 1u64
+        assert r2t_count(res, "draft_tap_pass0(l)") == 4u64
+        assert r2t_count(pre, "if taps.live &&") == 1u64
+        assert r2t_count(res, "if taps.live &&") == 4u64
+        assert r2t_count(pre, "draft_taps_capture_rows(") == 1u64
+        assert r2t_count(res, "draft_taps_capture_row(") == 1u64
+        assert r2t_count(res, "draft_taps_capture4(") == 1u64
+        assert r2t_count(res, "draft_taps_capture8(") == 2u64
 
         // the schedule: one lazy allocation and one scratch copy per schedule function; every
         // forward call site in the three duty arms passes the schedule's scratch
@@ -191,7 +186,7 @@ test "r2d tap cpu 3 (CPU): hooks are behind taps.live and final-visit only; capt
         assert r2t_count(lanes, "if dflash_on && !pace.dflash_taps.live") == 3u64
         assert r2t_count(lanes, "let taps = pace.dflash_taps") == 3u64
         assert r2t_count(lanes, "draft_taps_new(") == 3u64
-        assert r2t_count(lanes, ", taps)?") == 27u64
+        assert r2t_count(lanes, ", taps)?") == 24u64
         assert r2t_count(lanes, "forward_prefill64(") == 9u64
         assert r2t_count(lanes, "forward_prefill(") == 6u64
         assert r2t_count(lanes, "forward_looped_res4(") == 7u64
@@ -211,44 +206,33 @@ test "r2d tap cpu 3 (CPU): hooks are behind taps.live and final-visit only; capt
 }
 
 // ------------------------------------------------------------------------------------------------
-// cpu 4: the pass-0 predicate, loop-on vs loop-off (production)
+// cpu 4: the pass-0 predicate (the loop is gone; every tap layer is final in pass 0)
 // ------------------------------------------------------------------------------------------------
 
-test "r2d tap cpu 4 (CPU): pass-0 predicate — loop on captures 1/13; loop off adds 25/37/49 in pass 0" {
+test "r2d tap cpu 4 (CPU): pass-0 predicate — all five tap layers are final in pass 0" {
     provide { std.sys.Host } {
-        // loop on: 1 and 13 are final in pass 0; 25 is core, 37/49 are coda (not pass 0)
-        assert draft_tap_pass0(1u64, true)
-        assert draft_tap_pass0(13u64, true)
-        assert !draft_tap_pass0(25u64, true)
-        assert !draft_tap_pass0(37u64, true)
-        assert !draft_tap_pass0(49u64, true)
-        assert !draft_tap_pass0(0u64, true)
-        assert !draft_tap_pass0(2u64, true)
-        assert !draft_tap_pass0(26u64, true)
-        assert !draft_tap_pass0(50u64, true)
-        // loop off (production BLOOD_LOOP=off): pass 0 runs 0..N_LAYER, so all five tap layers
-        // are final there; every non-tap layer is false in both modes
+        assert draft_tap_pass0(1u64)
+        assert draft_tap_pass0(13u64)
+        assert draft_tap_pass0(25u64)
+        assert draft_tap_pass0(37u64)
+        assert draft_tap_pass0(49u64)
+        assert !draft_tap_pass0(0u64)
+        assert !draft_tap_pass0(2u64)
+        assert !draft_tap_pass0(26u64)
+        assert !draft_tap_pass0(50u64)
+        // pass 0 runs 0..N_LAYER, so all five tap layers are final there; every non-tap
+        // layer is false
         for l in 0..N_LAYER {
             let want = l == 1u64 || l == 13u64 || l == 25u64 || l == 37u64 || l == 49u64
-            assert draft_tap_pass0(l, false) == want
-            assert draft_tap_pass0(l, true) == (l == 1u64 || l == 13u64)
+            assert draft_tap_pass0(l) == want
         }
-        // the core (l == 25) and coda (l == 37 || l == 49) predicates name exactly taps 2 and 3/4
-        for l in 0..N_LAYER {
-            assert (l == 25u64) == (l == DFLASH_TAPS[2])
-            assert (l == 37u64 || l == 49u64) == (l == DFLASH_TAPS[3] || l == DFLASH_TAPS[4])
-        }
-        // every tap layer is captured by exactly one final-visit hook in each loop mode:
-        // loop off -> all five in pass 0; loop on -> 1/13 pass 0, 25 core, 37/49 coda
+        // every tap layer is captured by the one final-visit hook in pass 0
         for j in 0..5u64 {
-            assert draft_tap_pass0(DFLASH_TAPS[j], false)
-            let core = DFLASH_TAPS[j] == 25u64
-            let coda = DFLASH_TAPS[j] == 37u64 || DFLASH_TAPS[j] == 49u64
-            let pass0 = DFLASH_TAPS[j] == 1u64 || DFLASH_TAPS[j] == 13u64
-            assert pass0 || core || coda
-            assert !(pass0 && core) && !(pass0 && coda) && !(core && coda)
+            assert draft_tap_pass0(DFLASH_TAPS[j])
+            assert DFLASH_TAPS[j] == 1u64 || DFLASH_TAPS[j] == 13u64 || DFLASH_TAPS[j] == 25u64
+                || DFLASH_TAPS[j] == 37u64 || DFLASH_TAPS[j] == 49u64
         }
-        std.sys.Stdio.write_out("  PASS: pass-0 predicate — loop on {1,13}, loop off {1,13,25,37,49}\n") catch { _ => () }
+        std.sys.Stdio.write_out("  PASS: pass-0 predicate — taps {1,13,25,37,49}\n") catch { _ => () }
     }
 }
 
@@ -263,33 +247,23 @@ test "r2d tap g1 (GPU): DraftTaps.empty() is inert — prefill64, prefill and re
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r1 = res_new() catch { failure => { p.close()?; fail failure } }
         let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
         let r2 = res_new() catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
         let r3 = res_new() catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
         let r4 = res_new() catch { failure => { p.close()?; fail failure } }
         let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
-        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
         let r5 = res_new() catch { failure => { p.close()?; fail failure } }
         let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
-        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
         let r6 = res_new() catch { failure => { p.close()?; fail failure } }
         let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
-        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
         let r7 = res_new() catch { failure => { p.close()?; fail failure } }
         let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
-        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
         let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
 
         let empty = draft_taps_empty()
@@ -303,23 +277,23 @@ test "r2d tap g1 (GPU): DraftTaps.empty() is inert — prefill64, prefill and re
         let t1: [u32; 1] = [323u32]
         let t2: [u32; 1] = [373u32]
         let t3: [u32; 1] = [954u32]
-        // forward_looped_res4 is the four-lane step: the pair is kv_new_four_lane's (lanes 4,
-        // kv0 0..N_LAYER, kv1 CORE_START..CORE_END, wave-derived groups), as zz_graph_step's
-        // GPU step builds it. A one-lane cache fails the step's lane-1..3 layer lookups.
-        let (a0, a1) = kv_new_four_lane(64u64) catch {
+        // forward_looped_res4 is the four-lane step: the cache is kv_new_four_lane's (lanes 4,
+        // kv0 0..N_LAYER, wave-derived groups), as zz_graph_step's GPU step builds it. A one-lane
+        // cache fails the step's lane-1..3 layer lookups.
+        let a0 = kv_new_four_lane(64u64) catch {
             failure => { p.close()?; fail failure }
         }
-        let (b0, b1) = kv_new_four_lane(64u64) catch {
+        let b0 = kv_new_four_lane(64u64) catch {
             failure => { p.close()?; fail failure }
         }
         let _ = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
         let qa = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
-            0u64, 0u64, 0u64, 0u64, mut a0, mut a1, w, lctx, false, step_eager(), mut sink, mut ph) catch {
+            0u64, 0u64, 0u64, 0u64, mut a0, false, step_eager(), mut ph) catch {
             failure => { p.close()?; fail failure }
         }
         let nqa = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
         let qb = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
-            0u64, 0u64, 0u64, 0u64, mut b0, mut b1, w, lctx, false, step_eager(), mut sink, mut ph, empty) catch {
+            0u64, 0u64, 0u64, 0u64, mut b0, false, step_eager(), mut ph, empty) catch {
             failure => { p.close()?; fail failure }
         }
         let nqb = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
@@ -330,9 +304,7 @@ test "r2d tap g1 (GPU): DraftTaps.empty() is inert — prefill64, prefill and re
         assert r2t_mismatch(qa.l3.view_of(), qb.l3.view_of(), 0u64, 0u64, VOCAB_ROWS) == 0u64
         // give the caches' shim handles back before the next pair allocates (registry cap 4096)
         kv_free(a0)
-        kv_free(a1)
         kv_free(b0)
-        kv_free(b1)
 
         // --- forward_prefill (8 positions), default vs explicit empty
         let toks8: Vec<u32> = Vec.with_capacity(8u64)
@@ -353,11 +325,11 @@ test "r2d tap g1 (GPU): DraftTaps.empty() is inert — prefill64, prefill and re
         }
         let _ = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
         let pa = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-            mut r7, dev, p, g, toks8.view_of(), 0u64, mut c0, mut c1, w, lctx, false, true,
+            mut r7, dev, p, g, toks8.view_of(), 0u64, mut c0, false, true,
             mut ph) catch { failure => { p.close()?; fail failure } }
         let npa = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
         let pb = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
-            mut r7, dev, p, g, toks8.view_of(), 0u64, mut d0, mut d1, w, lctx, false, true,
+            mut r7, dev, p, g, toks8.view_of(), 0u64, mut d0, false, true,
             mut ph, 0u64, true, empty) catch { failure => { p.close()?; fail failure } }
         let npb = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
         assert npa == npb
@@ -385,12 +357,12 @@ test "r2d tap g1 (GPU): DraftTaps.empty() is inert — prefill64, prefill and re
             failure => { p.close()?; fail failure }
         }
         let _ = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
-        let ga = forward_prefill64(mut r64, mut e0, mut e1, dev, p, g, toks16.view_of(), 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut ph, mut phase_time_off(),
+        let ga = forward_prefill64(mut r64, mut e0, dev, p, g, toks16.view_of(), 0u64,
+            r0.norms, r0.onorm, false, true, mut ph, mut phase_time_off(),
             0u64, false) catch { failure => { p.close()?; fail failure } }
         let nga = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
-        let gb = forward_prefill64(mut r64, mut f0, mut f1, dev, p, g, toks16.view_of(), 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut ph, mut phase_time_off(),
+        let gb = forward_prefill64(mut r64, mut f0, dev, p, g, toks16.view_of(), 0u64,
+            r0.norms, r0.onorm, false, true, mut ph, mut phase_time_off(),
             0u64, false, true, false, false, false, false, CHUNK_WIDE, empty) catch {
             failure => { p.close()?; fail failure }
         }
@@ -411,9 +383,7 @@ test "r2d tap g1 (GPU): DraftTaps.empty() is inert — prefill64, prefill and re
 // g2: live taps — finite, non-zero, shape, causal prefix
 // ------------------------------------------------------------------------------------------------
 
-// Runs in either loop mode: with BLOOD_LOOP off all five taps fire in pass 0 (the predicate
-// draft_tap_pass0), with it on they fire in pass 0 / core / coda; the causal-prefix property is
-// the same in both.
+// All five taps fire in pass 0 (the predicate draft_tap_pass0).
 test "r2d tap g2 (GPU): live taps capture all five layers — finite, non-zero, cap-shape, and rows=1 equals row 0 of rows=8 bitwise" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
@@ -421,12 +391,9 @@ test "r2d tap g2 (GPU): live taps capture all five layers — finite, non-zero, 
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
         let r64b = res64_new() catch { failure => { p.close()?; fail failure } }
 
@@ -445,8 +412,8 @@ test "r2d tap g2 (GPU): live taps capture all five layers — finite, non-zero, 
             failure => { p.close()?; fail failure }
         }
         let ph: Vec<f32> = Vec.with_capacity(0u64)
-        let _ = forward_prefill64(mut r64, mut a0, mut a1, dev, p, g, toks8.view_of(), 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut ph, mut phase_time_off(),
+        let _ = forward_prefill64(mut r64, mut a0, dev, p, g, toks8.view_of(), 0u64,
+            r0.norms, r0.onorm, false, true, mut ph, mut phase_time_off(),
             0u64, false, true, false, false, false, false, CHUNK_WIDE, taps8) catch {
             failure => { p.close()?; fail failure }
         }
@@ -503,8 +470,8 @@ test "r2d tap g2 (GPU): live taps capture all five layers — finite, non-zero, 
             }
         }
         let ph1: Vec<f32> = Vec.with_capacity(0u64)
-        let _ = forward_prefill64(mut r64b, mut b0, mut b1, dev, p, g, toks1.view_of(), 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut ph1, mut phase_time_off(),
+        let _ = forward_prefill64(mut r64b, mut b0, dev, p, g, toks1.view_of(), 0u64,
+            r0.norms, r0.onorm, false, true, mut ph1, mut phase_time_off(),
             0u64, false, true, false, false, false, false, CHUNK_WIDE, taps1) catch {
             failure => { p.close()?; fail failure }
         }
@@ -533,99 +500,3 @@ test "r2d tap g2 (GPU): live taps capture all five layers — finite, non-zero, 
     }
 }
 
-// ------------------------------------------------------------------------------------------------
-// g3: layer 25 is the core (final) visit, not pass 0
-// ------------------------------------------------------------------------------------------------
-
-// Only meaningful with the loop on: with BLOOD_LOOP=off (production) layer 25's only and final
-// visit is in pass 0, so its tap equals the pass-0 replay; the arm skips rather than fails there.
-test "r2d tap g3 (GPU): layer-25 tap is the core visit — differs from the pass-0 replay; layer-13 tap equals it bitwise" {
-    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        if !loop_enabled() {
-            std.sys.Stdio.write_out("  SKIP: BLOOD_LOOP=off -- g3 asserts the looped core visit of layer 25; rerun with BLOOD_LOOP=on\n") catch { _ => () }
-            return
-        }
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
-        let p = pack.open(path)?
-        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
-        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
-        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
-        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
-        let r64b = res64_new() catch { failure => { p.close()?; fail failure } }
-
-        let taps = draft_taps_new(8u64) catch { failure => { p.close()?; fail failure } }
-        let toks8: Vec<u32> = Vec.with_capacity(8u64)
-        for i in 0..8u64 {
-            toks8.push((271u64 + i * 37u64).to_u32())
-        }
-        let a0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch {
-            failure => { p.close()?; fail failure }
-        }
-        let a1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch {
-            failure => { p.close()?; fail failure }
-        }
-        let ph: Vec<f32> = Vec.with_capacity(0u64)
-        let _ = forward_prefill64(mut r64, mut a0, mut a1, dev, p, g, toks8.view_of(), 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut ph, mut phase_time_off(),
-            0u64, false, true, false, false, false, false, CHUNK_WIDE, taps) catch {
-            failure => { p.close()?; fail failure }
-        }
-
-        let tap13: Vec<f32> = blood_inference.zeros(EMBED)
-        let tap25: Vec<f32> = blood_inference.zeros(EMBED)
-        cuda.Gpu.download_at(mut tap13, 0u64, taps.buf, draft_taps_off(1u64, 8u64) / 4u64, EMBED) catch {
-            failure => { p.close()?; fail failure }
-        }
-        cuda.Gpu.download_at(mut tap25, 0u64, taps.buf, draft_taps_off(2u64, 8u64) / 4u64, EMBED) catch {
-            failure => { p.close()?; fail failure }
-        }
-
-        // pass-0 replay on a fresh activation set and KV cache: embedding row-norm (the same
-        // rows_nvfp4 host dequant forward_prefill64's embd_batch path uses; the comment there
-        // says it is bit-identical to the per-row loop), then layers 0..25 one by one exactly as
-        // the pass-0 loop calls them (kv = kv0, step 0, lora false, a4/fuse/rope_async false,
-        // wide = CHUNK_WIDE)
-        let rh = rows_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS, toks8.view_of(),
-            global_scale(G_TOKEN_EMBD)) catch { failure => { p.close()?; fail failure } }
-        cuda.Gpu.upload_at_async(r64b.resid, 0u64, rh.view_of()) catch { failure => { p.close()?; fail failure } }
-        cuda.Gpu.res_norm64(r64b.resid, r64b.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 },
-            0u64, EMBED, 8u64, RMS_EPS) catch { failure => { p.close()?; fail failure } }
-        let b0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch {
-            failure => { p.close()?; fail failure }
-        }
-        let ref13: Vec<f32> = blood_inference.zeros(EMBED)
-        let ref25: Vec<f32> = blood_inference.zeros(EMBED)
-        for l in 0..26u64 {
-            layer_res64(mut r64b, mut b0, dev, l, 0u64, 8u64, 0u64, w, 0u64, false, r0.norms,
-                r0.gates, mut phase_time_off()) catch { failure => { p.close()?; fail failure } }
-            if l == 13u64 {
-                cuda.Gpu.download_at(mut ref13, 0u64, r64b.resid, 0u64, EMBED) catch {
-            failure => { p.close()?; fail failure }
-        }
-            }
-            if l == 25u64 {
-                cuda.Gpu.download_at(mut ref25, 0u64, r64b.resid, 0u64, EMBED) catch {
-            failure => { p.close()?; fail failure }
-        }
-            }
-        }
-
-        // layer 13's final visit IS pass 0, so its tap must equal the replay exactly; layer 25's
-        // final visit is the core loop, so its tap must differ from the pass-0 residual
-        let m13 = r2t_mismatch(tap13.view_of(), ref13.view_of(), 0u64, 0u64, EMBED)
-        let m25 = r2t_mismatch(tap25.view_of(), ref25.view_of(), 0u64, 0u64, EMBED)
-        let w25 = r2t_worst(tap25.view_of(), ref25.view_of(), 0u64, 0u64, EMBED)
-        std.sys.Stdio.write_out("  layer-13 mismatch=${m13}, layer-25 mismatch=${m25}, worst=${w25}\n") catch { _ => () }
-        assert m13 == 0u64
-        assert m25 > 0u64
-        assert w25 > 0.01f32
-        std.sys.Stdio.write_out("  PASS: layer-13 tap equals pass-0 replay; layer-25 tap is the core visit\n") catch { _ => () }
-        p.close()?
-    }
-}

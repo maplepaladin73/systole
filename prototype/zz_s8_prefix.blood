@@ -33,7 +33,7 @@ test "prefix pool: the mechanics without the model" {
         let pool = prefix_pool_new()?
         assert prefix_match(pool, prompt.view_of()) == 0u64
 
-        let filled = prefix_fill(move pool, mut c0, mut c1, 0u64, prompt.view_of(), n)?
+        let filled = prefix_fill(move pool, mut c0, 0u64, prompt.view_of(), n)?
         assert filled.len == n
         assert filled.hash == prefix_hash(filled.tokens.view_of())
 
@@ -58,7 +58,7 @@ test "prefix pool: the mechanics without the model" {
         // The copy: lane 1 takes the pool, and every layer's cells and scales agree with lane 0's
         // bitwise over the positions the entry covers. Words are compared as bits: an fp4 cell is
         // arbitrary bytes, so a float comparison could read a NaN and report agreement.
-        prefix_take(mut filled, mut c0, mut c1, 1u64)?
+        prefix_take(mut filled, mut c0, 1u64)?
         let bad: u64 = 0u64
         for l in 0..N_LAYER {
             let da = c0.lanes[0u64].layers[l]
@@ -125,7 +125,6 @@ test "prefix pool: the mechanics without the model" {
         kv_free(c0)
         kv_free(c1)
         kv_free(filled.cache0)
-        kv_free(filled.cache1)
     }
 }
 
@@ -136,35 +135,25 @@ test "prefix pool: a reused prefix prefill is bit-identical, rings wrapping at t
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
 
         // Eight state blocks, as every prefill chunk needs.
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r1 = res_new() catch { failure => { p.close()?; fail failure } }
         let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
         let r2 = res_new() catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
         let r3 = res_new() catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
         let r4 = res_new() catch { failure => { p.close()?; fail failure } }
         let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
-        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
         let r5 = res_new() catch { failure => { p.close()?; fail failure } }
         let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
-        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
         let r6 = res_new() catch { failure => { p.close()?; fail failure } }
         let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
-        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
         let r7 = res_new() catch { failure => { p.close()?; fail failure } }
         let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
-        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
 
         // 2064 tokens: 258 chunks, the cut at 2048 so the windowed rings are exactly full at the
         // moment the pool captures them. Deterministic ids from a small LCG, in vocabulary range.
@@ -200,7 +189,7 @@ test "prefix pool: a reused prefix prefill is bit-identical, rings wrapping at t
                 eight.push(toks[at + j])
             }
             got_a = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-                dev, p, g, eight.view_of(), at, mut f0, mut f1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
+                dev, p, g, eight.view_of(), at, mut f0, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
             at = at + PREFILL_K
         }
         std.sys.Stdio.write_out("  arm A prefilled ${plen} positions from empty\n") catch { _ => () }
@@ -215,11 +204,11 @@ test "prefix pool: a reused prefix prefill is bit-identical, rings wrapping at t
                 eight.push(toks[at + j])
             }
             let _ = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-                dev, p, g, eight.view_of(), at, mut s0, mut s1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
+                dev, p, g, eight.view_of(), at, mut s0, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
             at = at + PREFILL_K
         }
-        let filled = prefix_fill(move pool, mut s0, mut s1, 0u64, toks.view_of(), cut) catch { failure => { p.close()?; fail failure } }
-        prefix_take(mut filled, mut t0, mut t1, 0u64) catch { failure => { p.close()?; fail failure } }
+        let filled = prefix_fill(move pool, mut s0, 0u64, toks.view_of(), cut) catch { failure => { p.close()?; fail failure } }
+        prefix_take(mut filled, mut t0, 0u64) catch { failure => { p.close()?; fail failure } }
         let got_b: Vec<f32> = Vec.with_capacity(0u64)
         while at < plen {
             let eight: Vec<u32> = Vec.with_capacity(PREFILL_K)
@@ -227,7 +216,7 @@ test "prefix pool: a reused prefix prefill is bit-identical, rings wrapping at t
                 eight.push(toks[at + j])
             }
             got_b = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-                dev, p, g, eight.view_of(), at, mut t0, mut t1, w, lctx, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
+                dev, p, g, eight.view_of(), at, mut t0, run_chunk, head_all, mut phases, 0u64) catch { failure => { p.close()?; fail failure } }
             at = at + PREFILL_K
         }
         std.sys.Stdio.write_out("  arm B prefilled ${cut} from empty and ${plen - cut} from the pool\n") catch { _ => () }
@@ -281,7 +270,6 @@ test "prefix pool: a reused prefix prefill is bit-identical, rings wrapping at t
         kv_free(t0)
         kv_free(t1)
         kv_free(filled.cache0)
-        kv_free(filled.cache1)
         p.close()?
         assert lw == 0.0f32
         assert cw == 0u64

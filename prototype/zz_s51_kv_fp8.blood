@@ -495,8 +495,8 @@ test "s51 arm 4 (GPU): paged fp8 layer is fmt 3, cells match the host codec, att
 test "s51 arm 5 (GPU): batched paged put/attend paths on fp8, accounting + delta" {
     provide { std.sys.Host, cuda.Sys, cuda.Live } {
         let cap = 1024u64
-        let (f0a, f0b) = kv_new_lanes_fp4(4u64, cap, false, true, true)?
-        let (d0a, d0b) = kv_new_lanes_fp4(4u64, cap, false, true)?
+        let f0a = kv_new_lanes_fp4(4u64, cap, false, true, true)?
+        let d0a = kv_new_lanes_fp4(4u64, cap, false, true)?
         assert f0a.lanes[0u64].layers[3u64].fp8 && kv_fmt(f0a.lanes[0u64].layers[3u64]) == 3u64
 
         let total = 700u64
@@ -619,9 +619,7 @@ test "s51 arm 5 (GPU): batched paged put/attend paths on fp8, accounting + delta
         let _ = cuda.Gpu.release(a64f) catch { _ => () }
         let _ = cuda.Gpu.release(a64d) catch { _ => () }
         kv_free(f0a)
-        kv_free(f0b)
         kv_free(d0a)
-        kv_free(d0b)
     }
 }
 
@@ -651,9 +649,7 @@ test "s51 arm 6 (BLOOD_PACK): looped forward on paged fp8 cache vs flag-off -- w
         let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, gguf) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
 
         // cap 700 (3 blocks a paged global layer can bill); the 300-token forward writes
         // positions 0..299, billing blocks 0..1 on the paged caches
@@ -662,13 +658,15 @@ test "s51 arm 6 (BLOOD_PACK): looped forward on paged fp8 cache vs flag-off -- w
         let spent: Vec<f32> = Vec.with_capacity(0u64)
         let sink: Vec<f32> = Vec.with_capacity(0u64)
         let fkv0 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, 0u64, N_LAYER, false, true, true) catch { failure => { p.close()?; fail failure } }
-        let fkv1 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, CORE_START, CORE_END, false, true, true) catch { failure => { p.close()?; fail failure } }
         let dkv0 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, 0u64, N_LAYER, false, true, false) catch { failure => { p.close()?; fail failure } }
-        let dkv1 = kv_new_ranged_auto_fp4(1u64, cap, KV_RING, CORE_START, CORE_END, false, true, false) catch { failure => { p.close()?; fail failure } }
         assert fkv0.paged && fkv0.lanes[0u64].layers[3u64].fp8 && kv_fmt(fkv0.lanes[0u64].layers[3u64]) == 3u64
         assert !dkv0.lanes[0u64].layers[3u64].fp8
-        let f_logits = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, mut fkv0, mut fkv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
-        let d_logits = forward_looped_at(dev, p, gguf, tokens, 0u64, mut trace, mut dkv0, mut dkv1, mut spent, w, lctx, mut sink) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, gguf) catch { failure => { p.close()?; fail failure } }
+        let pf: Vec<f32> = Vec.with_capacity(0u64)
+        let pd: Vec<f32> = Vec.with_capacity(0u64)
+        let f_logits = forward_looped_res(mut r0, dev, p, gguf, tokens, 0u64, mut fkv0, false, mut pf) catch { failure => { p.close()?; fail failure } }
+        let d_logits = forward_looped_res(mut r0, dev, p, gguf, tokens, 0u64, mut dkv0, false, mut pd) catch { failure => { p.close()?; fail failure } }
         assert f_logits.len() == d_logits.len()
         let worst = s51_worst(f_logits.view_of(), d_logits.view_of())
         let am_f = s51_argmax(f_logits.view_of())
@@ -684,9 +682,7 @@ test "s51 arm 6 (BLOOD_PACK): looped forward on paged fp8 cache vs flag-off -- w
         assert am_f == am_d
         assert worst < 1.0f32 // garbage guard; the number itself is the measurement
         kv_free(fkv0)
-        kv_free(fkv1)
         kv_free(dkv0)
-        kv_free(dkv1)
         p.close()?
     }
 }
