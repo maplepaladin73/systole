@@ -1,0 +1,89 @@
+// zz_d2attn_time.blood -- standalone timing probe for dflash_attn (no pack, no seat window):
+// allocates a 5-layer fp16 ring (cells 2112, ~43 MB) plus q/out, fills them with
+// deterministic data, and reports us/call for the shipped kernel (splits 0) and the split-K
+// arm (splits 2..16) at n = 15/16 rows and window 2048/1024/512.  Not a gate.
+namespace glimmer
+
+priv fn d2a_sync(buf: cuda.Buffer) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    let v: Vec<f32> = blood_inference.zeros(1u64)
+    cuda.Gpu.download_at(mut v.view_of_mut(), 0u64, buf, 0u64, 1u64)?
+}
+
+priv fn d2a_rand(s: u64) -> u32 {
+    let h = (s * 2654435761u64 + 40503u64) % 65536u64
+    h.to_u32()
+}
+
+priv fn d2a_case(n: u64, min_pos: u64, pos0: u64, cells: u64, reps: u64, splits: u64)
+    -> u64 needs { cuda.Gpu, std.sys.Clock } fails { cuda.Error } {
+    cuda.Gpu.dflash_attn_set_split(splits)?
+    let qb = cuda.Gpu.alloc(n * 4096u64 * 4u64)?
+    let qh: Vec<f32> = Vec.with_capacity(n * 4096u64)
+    for i in 0..n * 4096u64 {
+        let r = d2a_rand(i + 7u64)
+        qh.push((r.to_f32() - 32768.0f32) / 32768.0f32)
+    }
+    cuda.Gpu.upload(qb, qh.view_of())?
+    let ring_words = 5u64 * cells * 512u64
+    let kb = cuda.Gpu.alloc(ring_words * 4u64)?
+    let vb = cuda.Gpu.alloc(ring_words * 4u64)?
+    let rh: Vec<f32> = Vec.with_capacity(ring_words)
+    for i in 0..ring_words {
+        let a = d2a_rand(i * 2u64 + 1u64)
+        let b = d2a_rand(i * 2u64 + 2u64)
+        let ha = (((a >> 15u32) & 1u32) << 15u32) | 0x3800u32 | (a & 1023u32)
+        let hb = (((b >> 15u32) & 1u32) << 15u32) | 0x3800u32 | (b & 1023u32)
+        rh.push(std.f32.from_bits(ha | (hb << 16u32)))
+    }
+    cuda.Gpu.upload(kb, rh.view_of())?
+    cuda.Gpu.upload(vb, rh.view_of())?
+    let ob = cuda.Gpu.alloc(n * 4096u64 * 4u64)?
+    cuda.Gpu.dflash_attn(qb, kb, vb, ob, 0u64, cells, pos0, min_pos, n)?
+    d2a_sync(ob)?
+    let t0 = std.sys.Clock.now()
+    for _ in 0..reps {
+        cuda.Gpu.dflash_attn(qb, kb, vb, ob, 0u64, cells, pos0, min_pos, n)?
+    }
+    d2a_sync(ob)?
+    let t1 = std.sys.Clock.now()
+    let _ = cuda.Gpu.release(qb) catch { _ => () }
+    let _ = cuda.Gpu.release(kb) catch { _ => () }
+    let _ = cuda.Gpu.release(vb) catch { _ => () }
+    let _ = cuda.Gpu.release(ob) catch { _ => () }
+    t1 - t0
+}
+
+priv fn d2a_print(tag: str, n: u64, min_pos: u64, pos0: u64, cells: u64, reps: u64,
+    splits: u64) needs { cuda.Gpu, std.sys.Stdio, std.sys.Clock } fails { cuda.Error, std.sys.IoError } {
+    let ns = d2a_case(n, min_pos, pos0, cells, reps, splits)?
+    let us = ns.to_f32() / reps.to_f32() / 1000.0f32
+    std.sys.Stdio.write_out("  d2attn ${tag} n=${n} splits=${splits}: ${us} us/call (${reps} reps)\n")?
+}
+
+test "d2attn time (GPU): dflash_attn per-call us, shipped vs split-K (n 15/16, window 2048/1024/512)" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let cells = DFLASH_RING_CELLS
+        let pos0 = 2212u64
+        // window 2048 (2063 keys at n = 16, wraps the 2112-cell ring once)
+        d2a_print("w2048", 16u64, 0u64, pos0, cells, 100u64, 0u64) catch { failure => fail failure }
+        d2a_print("w2048", 16u64, 0u64, pos0, cells, 100u64, 2u64) catch { failure => fail failure }
+        d2a_print("w2048", 16u64, 0u64, pos0, cells, 100u64, 4u64) catch { failure => fail failure }
+        d2a_print("w2048", 16u64, 0u64, pos0, cells, 100u64, 6u64) catch { failure => fail failure }
+        d2a_print("w2048", 16u64, 0u64, pos0, cells, 100u64, 8u64) catch { failure => fail failure }
+        d2a_print("w2048", 16u64, 0u64, pos0, cells, 100u64, 10u64) catch { failure => fail failure }
+        d2a_print("w2048", 16u64, 0u64, pos0, cells, 100u64, 12u64) catch { failure => fail failure }
+        d2a_print("w2048", 16u64, 0u64, pos0, cells, 100u64, 16u64) catch { failure => fail failure }
+        d2a_print("w2048", 15u64, 0u64, pos0, cells, 100u64, 0u64) catch { failure => fail failure }
+        d2a_print("w2048", 15u64, 0u64, pos0, cells, 100u64, 8u64) catch { failure => fail failure }
+        d2a_print("w2048", 15u64, 0u64, pos0, cells, 100u64, 12u64) catch { failure => fail failure }
+        d2a_print("w2048", 15u64, 0u64, pos0, cells, 100u64, 16u64) catch { failure => fail failure }
+        // window 1024 (1024 keys at n = 16), window 512 (512 keys), n = 16
+        d2a_print("w1024", 16u64, pos0 - 1008u64, pos0, cells, 100u64, 0u64) catch { failure => fail failure }
+        d2a_print("w1024", 16u64, pos0 - 1008u64, pos0, cells, 100u64, 8u64) catch { failure => fail failure }
+        d2a_print("w1024", 16u64, pos0 - 1008u64, pos0, cells, 100u64, 16u64) catch { failure => fail failure }
+        d2a_print("w512", 16u64, pos0 - 496u64, pos0, cells, 100u64, 0u64) catch { failure => fail failure }
+        d2a_print("w512", 16u64, pos0 - 496u64, pos0, cells, 100u64, 8u64) catch { failure => fail failure }
+        d2a_print("w512", 16u64, pos0 - 496u64, pos0, cells, 100u64, 16u64) catch { failure => fail failure }
+        cuda.Gpu.dflash_attn_set_split(0u64) catch { failure => fail failure }
+    }
+}

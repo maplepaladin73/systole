@@ -206,6 +206,11 @@ pub service Gpu {
     /// out [n][4096] f32 (n <= 16); window [max(min_pos, pos0 - 2047), pos0 + n).
     fn dflash_attn(q: Buffer, rk: Buffer, rv: Buffer, out: Buffer, layer: u64, cells: u64,
         pos0: u64, min_pos: u64, n: u64) fails { Error }
+    /// BLOOD_DFLASH_ATTN_SPLIT (default off): runtime override of the `dflash_attn` split-K
+    /// selection the env var sets at the first launch, so a gate can run both arms in one
+    /// process.  `splits` 0 runs the shipped single-kernel `dflash_attn`, 1 selects the
+    /// default split count, 2..16 that many contiguous key chunks (split + combine kernels).
+    fn dflash_attn_set_split(splits: u64) fails { Error }
     /// f32 rows -> bf16 bits (RNE, wg::pack's bf16_bits), n even.
     fn dflash_f32_to_bf16(dst: Buffer, dst_off: u64, src: Buffer, n: u64) fails { Error }
     /// row_logprobs (basalt logprobs.cu): logits [n_rows][ld] f32, n_vocab entries scored, top <= 64;
@@ -1537,6 +1542,15 @@ pub layer Live: Gpu needs { Sys } {
             fail Error.KernelLaunchFailed { code: rc }
         }
         fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    /// BLOOD_DFLASH_ATTN_SPLIT (default off): runtime override of the `dflash_attn` split-K
+    /// selection the env var sets at the first launch, so a gate can run both arms in one
+    /// process.  `splits` 0 runs the shipped single-kernel `dflash_attn`, 1 selects the
+    /// default split count, 2..16 that many contiguous key chunks (split + combine kernels).
+    fn dflash_attn_set_split(splits: u64) fails { Error } {
+        let rc = Sys.bi_dflash_attn_set_split(splits.to_i64())
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
     }
 
     fn dflash_f32_to_bf16(dst: Buffer, dst_off: u64, src: Buffer, n: u64) fails { Error } {
