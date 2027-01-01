@@ -144,6 +144,11 @@ pub extern service Sys {
                                layer: i64, cells: i64, krow: i64, pos0: i64, n: i64,
                                eps_bits: i64) -> i32 = "bi_dflash_ring_put"
 
+    /// D2 stage 1: the wide variant of the ring commit kernel for a prompt window (n <= 2048 rows).
+    priv fn bi_dflash_ring_put_wide(k: i64, v: i64, knorm: i64, kwoff: i64, rk: i64, rv: i64,
+                                    layer: i64, cells: i64, krow: i64, pos0: i64, n: i64,
+                                    eps_bits: i64) -> i32 = "bi_dflash_ring_put_wide"
+
     /// D2 stage 3a: the DFlash 2 block kernels, ported from basalt: the Bf16 window gemm, dyn_conv2, the q/k
     /// attention prepare and the non-causal block window attention.
     priv fn bi_dflash_bf16_gemm(w: i64, x: i64, y: i64, n_out: i64, k: i64, n: i64,

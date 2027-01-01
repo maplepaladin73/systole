@@ -718,9 +718,10 @@ needs its GPU gate.
     block-window attention over the 2048 ring. Budget: 4-lane headroom at cap 2048 is
     9,324,096,716 B (still >= 4 GiB; `zz_r2d_draft` arm 3 and `zz_r2d_ring` cpu 3 pin the
     arithmetic; the cap-64 alternative is 264,110,080 B smaller). The +264 MB is well inside
-    the seat's measured ~8.9 GiB free (idle seat, 262k/4 lanes). Prefill cost: a 2048-row
-    chunk commits 32 pieces x 0.63 ms = 20 ms; measured prefill at 16k was 3315 vs 3278
-    tok/s (base) and 3732 vs 3769 ms, i.e. inside run noise. The generic suffix-capture path
+    the seat's measured ~8.9 GiB free (idle seat, 262k/4 lanes). (The instrumented prefill
+    runs of that pass said inside noise, but the clean path disagreed: see section 8.1 --
+    the prompt commit's launch rate, not the 0.63 ms per piece, cost ~0.9-1.3 s at 9-12k
+    tokens until the suffix + wide commit landed.) The generic suffix-capture path
     (`draft_taps_capture_rows` with a source offset, `draft_taps_take` at
     `pos0 + rows - take`) stays and is what a chunk wider than the cap (e.g.
     `BLOOD_PREFILL_CHUNK=4096`) still uses. Served result: acceptance 4.43-5.25 -> **7.0**
@@ -766,6 +767,7 @@ verifies:
 | DFlash K=W=8, cap 2048 | 7.0 | 7.0 | 7.0 | 198.5 | 188.5 | 187.1 |
 | DFlash K=W=12, cap 2048 | 10.5 | 9.0 | 9.0 | 212.8 | 185.6 | 183.1 |
 | DFlash K=W=16, cap 2048 | **12.6** | **10.5** | **10.5** | **242.7** | **208.9** | **210.2** |
+| DFlash K=W=16, final (8.1) | **12.6** | **10.5** | **12.6** | **275.4** | **261.2** | **310.5** |
 
 DFlash K=W=16 at cap 2048 is the first configuration over the 200 tok/s target at 4k and 16k
 context on this prompt class, and 243 at 1k. Per-verify cycle from the same logs: 64 tokens /
@@ -782,7 +784,56 @@ Gates on this branch: `zz_r2d_draft.blood` g2 token-identical spec vs eager at 2
 prompt tokens with K=W=8 and FOLD on under the new cap and split-K; `zz_r2d_taps`/`zz_r2d_ring`/
 `zz_r2d_draft` CPU arms updated for cap 2048 (budget numbers, commit loop, source counts).
 
-Next: (1) re-run g2 at K=W=16 and the uninstrumented prefill check; (2) rewrite `dflash_attn`
-for the full window (the 5.6 ms) to take the cycle under the 200 tok/s line at W=16 and
-W=12; (3) then fold the branch into main, flip the seat env (`BLOOD_SPEC_DRAFT=1
-BLOOD_SPEC_K=16 BLOOD_SPEC_W=16`) and re-measure quick_eval + the seat A/B.
+### 8.1 The prompt commit on the clean path (attn rewrite + wide commit)
+
+The tables above were measured with timing off (the `tok/s` columns) except the prefill
+line, which was instrumented. A clean prefill probe (same prompts, no timing flags) then
+showed a real regression: d16 8.8k-token prompt 2.60 s vs base 1.70 s, 12k 3.67 s vs 2.34 s.
+Attribution: the timing buckets put `dflash_chunk_commit` at 17.6 ms per 2048-row chunk
+(0.63 ms per 64-row piece); a host-timing-only run showed the commit's host wall at 11 ms
+per chunk; skipping the tap capture changed nothing (2.60 s again). The remaining ~0.9 s at
+9k tokens is the per-launch cost of the 960 tiny commit kernels (30 per 64-row piece) queued
+into a busy stream: ~0.1-0.2 ms per launch when tiny kernels sit behind a chunk's work.
+
+Three changes:
+
+- **Suffix commit** (`DFLASH_WINDOW_KEEP` = 2048, `keep_from` in `dflash_chunk_commit`): only
+  the newest 2048 prompt positions can be read by a following propose (the block window
+  starts at `pos0 - 2047`), so prompt rows older than `plen - 2048` skip the ring commit; the
+  ring's `from` becomes the first kept row, which is exactly the window floor. Caveat: the
+  prefix pool does not carry the drafter ring, so a prefix-cache hit starts the ring at
+  `taken` and the block window is shorter for that request (lossless, slightly lower
+  acceptance; the ring hook belongs to the D4a prompt-cache work).
+- **Wide commit** (`dflash_commit_wide`, `dflash_commit_lane_wide`, `dev_gemm_a4_wide`,
+  `bi_dflash_ring_put_wide`): the window commits through the a4 GEMMs in ~36 launches for up
+  to 2048 rows (`copy_flat64`, `a4_quantize`, `gemm_nvfp4_a4`, `elem_add64`, `res_norm64`, a
+  wide `dflash_ring_put`) instead of 32 pieces of 30 launches. `dflash_chunk_commit` takes
+  `wide_ok` and dispatches: a wide prompt chunk with > 64 kept rows uses the wide path, the
+  tail/verify sets (64-row scratch, `n <= 64`) keep the piecewise path. The ring kernel's
+  grid is `n` x 8 blocks, so the wide form is the same kernel with a 2048 bound.
+- **`dflash_attn` rewrite**: 4 dims a lane (`float4` q/out, `uint2` 8-byte k/v loads per
+  position), 4 positions per outer iteration, a 12-way interleaved `__shfl_xor_sync`
+  butterfly for the dot, and the ring cell carried incrementally (`cell = c0 + 4 >= cells ?
+  c0 + 4 - cells : c0 + 4`, seeded at `lo % cells`) instead of `p % cells` per position; f32
+  online softmax in the oracle's order. Probe: 5 x 1.12 ms -> 5 x ~0.2 ms; propose 13.2 ->
+  ~8 ms.
+
+Clean verification (dev window, prod env, `BLOOD_PREFIX_POOL=1` in the window for VRAM, 4
+lanes, natural prose; base = prod n-gram):
+
+| probe (clean, `prompt tok/s` / in-lane `tok/s`) | base | DFlash d16 final |
+|---|---|---|
+| prefill 895 tokens | 3340 | 3390 |
+| prefill 3114 | 4277 | 4289 |
+| prefill 11993 | 5178 | 5269 |
+| decode 893 (gen 64) | 193.0 | **275.4** |
+| decode 3111 | 176.6 | **261.2** |
+| decode 11991 | 178.3 | **310.5** |
+
+Gates: `zz_r2d_block` g-attn / g-qk-prep / g-conv2 / g-bf16-gemm passed with the rewritten
+kernel; `zz_r2d_draft` g2 token-identical at plen 2100 (9 verifies, 16 accepted) and 4200
+(9, 15) at K=W=16 with the wide commit; CPU arms (flag-off call graph, budget, ring cells)
+passed; `quick_eval` 24 @conc 2 concurrency 23/24 in 218 s (only `logic/zebra`, the 3072-cap
+question, as before).
+
+Next: fold into main, flip the seat env and re-measure the seat A/B + `quick_eval`.

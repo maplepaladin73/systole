@@ -828,6 +828,9 @@ pub fn dflash_ring_free(ring: DflashRing) -> () needs { cuda.Gpu } {
 /// reference sees. Cost: 272,629,760 B (5 x 2048 x EMBED f32), once per schedule; see
 /// `docs/D2-GPU-DRAFT.md` section 7 for the budget arithmetic.
 pub const DFLASH_TAPS_CAP: u64 = 2048u64
+/// The newest prompt positions a following propose can read: the block attention window starts
+/// at `pos0 - 2047` (the ring holds 2112 cells), so a prompt commit keeps this many rows.
+pub const DFLASH_WINDOW_KEEP: u64 = 2048u64
 
 /// Rows one `dflash_commit` call takes: its p64 products cap at 64 tokens. A wider committed
 /// chunk (`dflash_chunk_commit`) loops over pieces of this many rows.
@@ -1434,6 +1437,77 @@ pub fn dflash_commit_lane(
         ring = dflash_ring_new()?
     }
     dflash_commit(dev, mut w, mut ring, r, taps, row0, pos0, n)?
+}
+
+/// D2 stage 1: the wide commit -- `dflash_commit`'s math over `n` rows (<= 2048) through the a4
+/// GEMMs, so a prompt window commits with a handful of launches instead of `n/64` pieces of 30.
+/// `r` is any Res64 whose rows cover `n` (the wide chunk set); the ring cells and the tap rows
+/// are the same as the piecewise path, so a later propose reads the same window.
+pub fn dflash_commit_wide(
+    dev: Dev,
+    mut w: DflashW,
+    mut ring: DflashRing,
+    r: Res64,
+    taps: DraftTaps,
+    row0: u64,
+    pos0: u64,
+    n: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    if !w.live || !ring.live || !taps.live || n == 0u64 || n > DFLASH_TAPS_CAP
+        || row0 + n > taps.cap || ring.cells != DFLASH_RING_CELLS {
+        fail cuda.Error.SizeMismatch { expected: taps.cap, actual: row0 + n }
+    }
+    dflash_norms_card(mut w)?
+    let m = n
+    for j in 0..DFLASH_BLOCKS {
+        let gi = df_fc_w(j)
+        let gf = dflash_group(gi)
+        let src_elem = (j * taps.cap + row0) * EMBED
+        cuda.Gpu.copy_flat64(r.m, 0u64, taps.buf, src_elem, m * EMBED)?
+        cuda.Gpu.a4_quantize(r.m, r.a4_codes, r.a4_scales, r.a4_gs, EMBED, m)?
+        if j == 0u64 {
+            dev_gemm_a4_wide(dev, gf.offset, gf.k, gf.rows, w.scale[gi], r.o, m,
+                r.a4_codes, r.a4_scales, r.a4_gs)?
+        } else {
+            dev_gemm_a4_wide(dev, gf.offset, gf.k, gf.rows, w.scale[gi], r.post, m,
+                r.a4_codes, r.a4_scales, r.a4_gs)?
+            cuda.Gpu.elem_add64(r.o, r.post, EMBED, m)?
+        }
+    }
+    cuda.Gpu.res_norm64(r.normed, r.o, w.card_norms, 0u64, EMBED, m, DFLASH_EPS)?
+    // the ring's keys and values are the same projection of the same normed rows: quantize once
+    cuda.Gpu.a4_quantize(r.normed, r.a4_codes, r.a4_scales, r.a4_gs, EMBED, m)?
+    for l in 0..DFLASH_BLOCKS {
+        let gk = dflash_group(df_blk(l, DF_ATTN_K))
+        let gv = dflash_group(df_blk(l, DF_ATTN_V))
+        dev_gemm_a4_wide(dev, gk.offset, gk.k, gk.rows, w.scale[df_blk(l, DF_ATTN_K)],
+            r.attn, m, r.a4_codes, r.a4_scales, r.a4_gs)?
+        dev_gemm_a4_wide(dev, gv.offset, gv.k, gv.rows, w.scale[df_blk(l, DF_ATTN_V)],
+            r.q, m, r.a4_codes, r.a4_scales, r.a4_gs)?
+        cuda.Gpu.dflash_ring_put_wide(r.attn, r.q, w.card_norms, card_knorm_off(l), ring.k,
+            ring.v, l, ring.cells, 0u64, pos0, m, DFLASH_EPS)?
+    }
+    let (f, e) = dflash_note_commit(ring.from, ring.end, pos0, n)
+    ring.from = f
+    ring.end = e
+}
+
+/// Lazy ring allocation + `dflash_commit_wide`: the lane's first commit under the flag allocates
+/// the card ring, later commits reuse it.
+pub fn dflash_commit_lane_wide(
+    dev: Dev,
+    mut w: DflashW,
+    mut ring: DflashRing,
+    r: Res64,
+    taps: DraftTaps,
+    row0: u64,
+    pos0: u64,
+    n: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    if !ring.live {
+        ring = dflash_ring_new()?
+    }
+    dflash_commit_wide(dev, mut w, mut ring, r, taps, row0, pos0, n)?
 }
 
 /// One draft block forward + head + selector walk. Returns the draft: `draft[0] = first` (the

@@ -183,6 +183,10 @@ pub service Gpu {
     /// the first row of K/V, so a 4/8-lane step can commit one row of a batched product per lane.
     fn dflash_ring_put(k: Buffer, v: Buffer, knorm: Buffer, kwoff: u64, rk: Buffer, rv: Buffer,
         layer: u64, cells: u64, krow: u64, pos0: u64, n: u64, eps: f32) fails { Error }
+    /// D2 stage 1: `dflash_ring_put` for a prompt window up to 2048 rows (the same kernel, a wider
+    /// grid); the block path keeps the 64-row form above.
+    fn dflash_ring_put_wide(k: Buffer, v: Buffer, knorm: Buffer, kwoff: u64, rk: Buffer, rv: Buffer,
+        layer: u64, cells: u64, krow: u64, pos0: u64, n: u64, eps: f32) fails { Error }
     /// D2 stage 3a: the DFlash 2 block kernels ported from basalt (kernels/wgemm Format::Bf16, dyn_conv2,
     /// attn_qk_prepare, gqa_window_attn). `w` is bf16 [N][K] u16, `x` f32 [n][K] rounded to bf16, `y` f32
     /// [n][N] (N % 64 == 0, K % 16 == 0, n <= 64); split_k > 1 adds into a zeroed y.
@@ -1386,6 +1390,34 @@ pub layer Live: Gpu needs { Sys } {
             fail Error.SizeMismatch { expected: 5u64 * cells * 1024u64 * 2u64, actual: rk.bytes }
         }
         let rc = Sys.bi_dflash_ring_put(k.handle.to_i64(), v.handle.to_i64(),
+            knorm.handle.to_i64(), kwoff.to_i64(), rk.handle.to_i64(), rv.handle.to_i64(),
+            layer.to_i64(), cells.to_i64(), krow.to_i64(), pos0.to_i64(), n.to_i64(),
+            eps.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        if rc == SHIM_KERNEL_LAUNCH {
+            fail Error.KernelLaunchFailed { code: rc }
+        }
+        fail_for(rc, Error.CopyFailed { code: rc })?
+    }
+
+    /// D2 stage 1: the wide ring commit for a prompt window (`n` up to 2048).
+    fn dflash_ring_put_wide(k: Buffer, v: Buffer, knorm: Buffer, kwoff: u64, rk: Buffer, rv: Buffer,
+        layer: u64, cells: u64, krow: u64, pos0: u64, n: u64, eps: f32) fails { Error } {
+        if n == 0u64 || n > 2048u64 || krow + n > 2048u64 || layer >= 5u64 || cells == 0u64 {
+            fail Error.SizeMismatch { expected: n, actual: 2048u64 }
+        }
+        if k.bytes < (krow + n) * 1024u64 * 4u64 || v.bytes < (krow + n) * 1024u64 * 4u64 {
+            fail Error.SizeMismatch { expected: (krow + n) * 1024u64 * 4u64, actual: k.bytes }
+        }
+        if knorm.bytes < (kwoff + 128u64) * 4u64 {
+            fail Error.SizeMismatch { expected: (kwoff + 128u64) * 4u64, actual: knorm.bytes }
+        }
+        if rk.bytes < 5u64 * cells * 1024u64 * 2u64 || rv.bytes < 5u64 * cells * 1024u64 * 2u64 {
+            fail Error.SizeMismatch { expected: 5u64 * cells * 1024u64 * 2u64, actual: rk.bytes }
+        }
+        let rc = Sys.bi_dflash_ring_put_wide(k.handle.to_i64(), v.handle.to_i64(),
             knorm.handle.to_i64(), kwoff.to_i64(), rk.handle.to_i64(), rv.handle.to_i64(),
             layer.to_i64(), cells.to_i64(), krow.to_i64(), pos0.to_i64(), n.to_i64(),
             eps.to_bits().to_i64())

@@ -11561,12 +11561,49 @@ static const char * BI_DFLASH_SRC =
     "  rv[off] = df_f16(v[(t * 8 + head) * 128 + d]);\n"
     "}\n"
     "\n"
-    "// gqa_window_attn_segs<128> for one non-causal block: q [n][32][128] f32 (prepared), ring fp16\n"
-    "// [5][cells][8][128] for layer `layer`; grid (n, 8) x 128 threads: block = (row r, kv head hkv),\n"
-    "// warp = q head hkv*4 + warp of the GQA group, lane owns dims lane, lane+32, lane+64, lane+96.\n"
-    "// Row r (all rows share the block's window): hi = pos0 + n, lo = max(min_pos, pos0 - 2047), cell\n"
-    "// p % cells, score = log2(e)/sqrt(128) * (q . k), online f32 softmax (exp2f), out f32\n"
-    "// [n][32][128]. min_pos is the caller's clamp(from, 0, pos0).\n"
+    "// dflash block window attention (non-causal). q [n][32][128] f32 prepared, ring k/v fp16\n"
+    "// [5][cells][8][128] for layer `layer`; grid (n, 8) x 128 threads: block = (row r, kv head\n"
+    "// hkv), warp = q head hkv*4 + warp of the GQA group. Lane owns the 4 contiguous dims\n"
+    "// 4*lane..4*lane+3: q and out as one float4, k and v as one 8-byte half4 load per position.\n"
+    "// Rows share the block window: hi = pos0 + n, lo = max(min_pos, pos0 - 2047); the ring cell\n"
+    "// (p % cells) is tracked incrementally (one modulo at lo, then +4/+1 with a wrap test). Four\n"
+    "// positions per iteration: 4 k loads and 4 dots issued together, one interleaved 4-chain\n"
+    "// butterfly, then 4 sequential online-softmax updates (exp2f, f32) so the per-position m/l/o\n"
+    "// order is the scalar order. score = log2(e)/sqrt(128) * (q . k); out f32 [n][32][128].\n"
+    "__device__ __forceinline__ void df_attn_upd(\n"
+    "    float sc, float v0, float v1, float v2, float v3, float & m, float & l,\n"
+    "    float & o0, float & o1, float & o2, float & o3) {\n"
+    "  if (sc > m) {\n"
+    "    float a = ((threadIdx.x & 31) == 0) ? exp2f(m - sc) : 0.0f;\n"
+    "    a = __shfl_sync(0xffffffffu, a, 0);\n"
+    "    l = l * a + 1.0f;\n"
+    "    o0 = o0 * a + v0;\n"
+    "    o1 = o1 * a + v1;\n"
+    "    o2 = o2 * a + v2;\n"
+    "    o3 = o3 * a + v3;\n"
+    "    m = sc;\n"
+    "  } else {\n"
+    "    float w = ((threadIdx.x & 31) == 0) ? exp2f(sc - m) : 0.0f;\n"
+    "    w = __shfl_sync(0xffffffffu, w, 0);\n"
+    "    l += w;\n"
+    "    o0 += w * v0;\n"
+    "    o1 += w * v1;\n"
+    "    o2 += w * v2;\n"
+    "    o3 += w * v3;\n"
+    "  }\n"
+    "}\n"
+    "__device__ __forceinline__ float df_attn_dot4(float q0, float q1, float q2, float q3,\n"
+    "                                              unsigned x, unsigned y) {\n"
+    "  return q0 * df_h2f((unsigned short) (x & 0xffffu)) + q1 * df_h2f((unsigned short) (x >> 16))\n"
+    "       + q2 * df_h2f((unsigned short) (y & 0xffffu)) + q3 * df_h2f((unsigned short) (y >> 16));\n"
+    "}\n"
+    "__device__ __forceinline__ void df_attn_v4(unsigned x, unsigned y, float & v0, float & v1,\n"
+    "                                           float & v2, float & v3) {\n"
+    "  v0 = df_h2f((unsigned short) (x & 0xffffu));\n"
+    "  v1 = df_h2f((unsigned short) (x >> 16));\n"
+    "  v2 = df_h2f((unsigned short) (y & 0xffffu));\n"
+    "  v3 = df_h2f((unsigned short) (y >> 16));\n"
+    "}\n"
     "extern \"C\" __global__ __launch_bounds__(128) void dflash_attn(\n"
     "    const float * __restrict__ q, const unsigned short * __restrict__ rk,\n"
     "    const unsigned short * __restrict__ rv, float * __restrict__ out,\n"
@@ -11580,51 +11617,68 @@ static const char * BI_DFLASH_SRC =
     "  long long lo = pos0 - 2047;\n"
     "  if (lo < min_pos) lo = min_pos;\n"
     "  float * oh = out + ((long long) r * 32 + h) * 128;\n"
+    "  const int b = lane * 4;\n"
     "  if (lo >= hi) {\n"
-    "    oh[lane] = 0.0f; oh[lane + 32] = 0.0f; oh[lane + 64] = 0.0f; oh[lane + 96] = 0.0f;\n"
+    "    *reinterpret_cast<float4 *>(oh + b) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n"
     "    return;\n"
     "  }\n"
     "  const float * qh = q + ((long long) r * 32 + h) * 128;\n"
     "  const float scale = 1.4426950408889634f / 11.313708498984761f;\n"
-    "  const float q0 = qh[lane] * scale;\n"
-    "  const float q1 = qh[lane + 32] * scale;\n"
-    "  const float q2 = qh[lane + 64] * scale;\n"
-    "  const float q3 = qh[lane + 96] * scale;\n"
+    "  const float4 qv = *reinterpret_cast<const float4 *>(qh + b);\n"
+    "  const float q0 = qv.x * scale, q1 = qv.y * scale, q2 = qv.z * scale, q3 = qv.w * scale;\n"
     "  const unsigned short * kbase = rk + (long long) layer * cells * 1024;\n"
     "  const unsigned short * vbase = rv + (long long) layer * cells * 1024;\n"
     "  float m = -1.0e30f;\n"
     "  float l = 0.0f;\n"
     "  float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;\n"
-    "  for (long long p = lo; p < hi; ++p) {\n"
-    "    const long long cell = p % cells;\n"
-    "    const long long kb = (cell * 8 + hkv) * 128 + lane;\n"
-    "    float sc = q0 * df_h2f(kbase[kb]) + q1 * df_h2f(kbase[kb + 32]) + q2 * df_h2f(kbase[kb + 64])\n"
-    "               + q3 * df_h2f(kbase[kb + 96]);\n"
-    "    for (int off = 16; off > 0; off >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, off);\n"
-    "    if (sc > m) {\n"
-    "      float a = (lane == 0) ? exp2f(m - sc) : 0.0f;\n"
-    "      a = __shfl_sync(0xffffffffu, a, 0);\n"
-    "      l = l * a + 1.0f;\n"
-    "      o0 = o0 * a + df_h2f(vbase[kb]);\n"
-    "      o1 = o1 * a + df_h2f(vbase[kb + 32]);\n"
-    "      o2 = o2 * a + df_h2f(vbase[kb + 64]);\n"
-    "      o3 = o3 * a + df_h2f(vbase[kb + 96]);\n"
-    "      m = sc;\n"
-    "    } else {\n"
-    "      float w = (lane == 0) ? exp2f(sc - m) : 0.0f;\n"
-    "      w = __shfl_sync(0xffffffffu, w, 0);\n"
-    "      l += w;\n"
-    "      o0 += w * df_h2f(vbase[kb]);\n"
-    "      o1 += w * df_h2f(vbase[kb + 32]);\n"
-    "      o2 += w * df_h2f(vbase[kb + 64]);\n"
-    "      o3 += w * df_h2f(vbase[kb + 96]);\n"
+    "  long long cell = lo % cells;\n"
+    "  long long p = lo;\n"
+    "  for (; p + 4 <= hi; p += 4) {\n"
+    "    const long long c0 = cell;\n"
+    "    const long long c1 = (c0 + 1 >= cells) ? c0 + 1 - cells : c0 + 1;\n"
+    "    const long long c2 = (c0 + 2 >= cells) ? c0 + 2 - cells : c0 + 2;\n"
+    "    const long long c3 = (c0 + 3 >= cells) ? c0 + 3 - cells : c0 + 3;\n"
+    "    const uint2 k0v = *reinterpret_cast<const uint2 *>(kbase + (c0 * 8 + hkv) * 128 + b);\n"
+    "    const uint2 k1v = *reinterpret_cast<const uint2 *>(kbase + (c1 * 8 + hkv) * 128 + b);\n"
+    "    const uint2 k2v = *reinterpret_cast<const uint2 *>(kbase + (c2 * 8 + hkv) * 128 + b);\n"
+    "    const uint2 k3v = *reinterpret_cast<const uint2 *>(kbase + (c3 * 8 + hkv) * 128 + b);\n"
+    "    const uint2 v0v = *reinterpret_cast<const uint2 *>(vbase + (c0 * 8 + hkv) * 128 + b);\n"
+    "    const uint2 v1v = *reinterpret_cast<const uint2 *>(vbase + (c1 * 8 + hkv) * 128 + b);\n"
+    "    const uint2 v2v = *reinterpret_cast<const uint2 *>(vbase + (c2 * 8 + hkv) * 128 + b);\n"
+    "    const uint2 v3v = *reinterpret_cast<const uint2 *>(vbase + (c3 * 8 + hkv) * 128 + b);\n"
+    "    float s0 = df_attn_dot4(q0, q1, q2, q3, k0v.x, k0v.y);\n"
+    "    float s1 = df_attn_dot4(q0, q1, q2, q3, k1v.x, k1v.y);\n"
+    "    float s2 = df_attn_dot4(q0, q1, q2, q3, k2v.x, k2v.y);\n"
+    "    float s3 = df_attn_dot4(q0, q1, q2, q3, k3v.x, k3v.y);\n"
+    "    for (int off = 16; off > 0; off >>= 1) {\n"
+    "      s0 += __shfl_xor_sync(0xffffffffu, s0, off);\n"
+    "      s1 += __shfl_xor_sync(0xffffffffu, s1, off);\n"
+    "      s2 += __shfl_xor_sync(0xffffffffu, s2, off);\n"
+    "      s3 += __shfl_xor_sync(0xffffffffu, s3, off);\n"
     "    }\n"
+    "    float a0, a1, a2, a3;\n"
+    "    df_attn_v4(v0v.x, v0v.y, a0, a1, a2, a3);\n"
+    "    df_attn_upd(s0, a0, a1, a2, a3, m, l, o0, o1, o2, o3);\n"
+    "    df_attn_v4(v1v.x, v1v.y, a0, a1, a2, a3);\n"
+    "    df_attn_upd(s1, a0, a1, a2, a3, m, l, o0, o1, o2, o3);\n"
+    "    df_attn_v4(v2v.x, v2v.y, a0, a1, a2, a3);\n"
+    "    df_attn_upd(s2, a0, a1, a2, a3, m, l, o0, o1, o2, o3);\n"
+    "    df_attn_v4(v3v.x, v3v.y, a0, a1, a2, a3);\n"
+    "    df_attn_upd(s3, a0, a1, a2, a3, m, l, o0, o1, o2, o3);\n"
+    "    cell = c0 + 4 >= cells ? c0 + 4 - cells : c0 + 4;\n"
+    "  }\n"
+    "  for (; p < hi; ++p) {\n"
+    "    const uint2 kv = *reinterpret_cast<const uint2 *>(kbase + (cell * 8 + hkv) * 128 + b);\n"
+    "    const uint2 vv = *reinterpret_cast<const uint2 *>(vbase + (cell * 8 + hkv) * 128 + b);\n"
+    "    float sc = df_attn_dot4(q0, q1, q2, q3, kv.x, kv.y);\n"
+    "    for (int off = 16; off > 0; off >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, off);\n"
+    "    float a0, a1, a2, a3;\n"
+    "    df_attn_v4(vv.x, vv.y, a0, a1, a2, a3);\n"
+    "    df_attn_upd(sc, a0, a1, a2, a3, m, l, o0, o1, o2, o3);\n"
+    "    cell = cell + 1 >= cells ? cell + 1 - cells : cell + 1;\n"
     "  }\n"
     "  const float inv = 1.0f / l;\n"
-    "  oh[lane] = o0 * inv;\n"
-    "  oh[lane + 32] = o1 * inv;\n"
-    "  oh[lane + 64] = o2 * inv;\n"
-    "  oh[lane + 96] = o3 * inv;\n"
+    "  *reinterpret_cast<float4 *>(oh + b) = make_float4(o0 * inv, o1 * inv, o2 * inv, o3 * inv);\n"
     "}\n"
     "// ---- D2 stage 3b/4: weight conversion, row_logprobs (basalt src/kernels/cuda/logprobs.cu) and the\n"
     "#define DF_INF (__int_as_float(0x7f800000))\n"
@@ -18667,6 +18721,53 @@ int32_t bi_dflash_ring_put(int64_t k, int64_t v, int64_t knorm, int64_t kwoff,
         return BI_ERR_UNKNOWN_HANDLE;
     }
     if (n <= 0 || n > 64 || krow < 0 || krow + n > 64 || layer < 0 || layer >= 5 ||
+        cells <= 0 || kwoff < 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (sk->bytes < (bi_size_t) ((krow + n) * 1024 * 4) ||
+        sv->bytes < (bi_size_t) ((krow + n) * 1024 * 4) ||
+        sn->bytes < (bi_size_t) ((kwoff + 128) * 4) ||
+        srk->bytes < (bi_size_t) (5 * cells * 1024 * 2) ||
+        srv->bytes < (bi_size_t) (5 * cells * 1024 * 2)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t k_addr = sk->address, v_addr = sv->address, n_addr = sn->address;
+    int64_t rk_addr = srk->address, rv_addr = srv->address;
+    int64_t i_layer = layer, i_cells = cells, i_krow = krow, i_pos0 = pos0, i_n = n;
+    float eps;
+    int64_t eb = eps_bits;
+    memcpy(&eps, &eb, sizeof(float));
+    void * args[] = {&k_addr, &v_addr, &n_addr, &kwoff, &rk_addr, &rv_addr, &i_layer,
+                     &i_cells, &i_krow, &i_pos0, &i_n, &eps};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int rc = launch(g_kernel_dflash_ring_put, (unsigned) n, 8, 1, 128, 1, 1, 0,
+                    (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+
+int32_t bi_dflash_ring_put_wide(int64_t k, int64_t v, int64_t knorm, int64_t kwoff,
+                           int64_t rk, int64_t rv, int64_t layer, int64_t cells,
+                           int64_t krow, int64_t pos0, int64_t n, int64_t eps_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * sk = resolve(k);
+    bi_slot * sv = resolve(v);
+    bi_slot * sn = resolve(knorm);
+    bi_slot * srk = resolve(rk);
+    bi_slot * srv = resolve(rv);
+    if (sk == 0 || sv == 0 || sn == 0 || srk == 0 || srv == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (n <= 0 || n > 2048 || krow < 0 || krow + n > 2048 || layer < 0 || layer >= 5 ||
         cells <= 0 || kwoff < 0) {
         return BI_ERR_SIZE_MISMATCH;
     }

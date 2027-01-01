@@ -273,3 +273,23 @@ pub fn dev_product64(
     }
     cuda.Gpu.gemm_nvfp4_p64(dev.codes[i], dev.scales[i], x, y, rows, k, ts, nrows)?
 }
+
+/// D2 stage 1: the a4 GEMM for a wide commit -- activations already quantized into
+/// `acodes`/`ascales`/`gs` by `a4_quantize`, weights `[rows][k]` at `offset` (NVFP4 groups).
+pub fn dev_gemm_a4_wide(
+    dev: Dev,
+    offset: u64,
+    k: u64,
+    rows: u64,
+    ts: f32,
+    y: cuda.Buffer,
+    nrows: u64,
+    acodes: cuda.Buffer,
+    ascales: cuda.Buffer,
+    gs: cuda.Buffer,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    let .Some(i) = dev_index(dev, offset) else {
+        fail cuda.Error.AllocFailed { code: -1i32, bytes: 0u64 }
+    }
+    cuda.Gpu.gemm_nvfp4_a4(dev.codes[i], dev.scales[i], acodes, ascales, gs, y, rows, k, ts, nrows)?
+}

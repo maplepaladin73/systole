@@ -498,16 +498,37 @@ priv fn dflash_chunk_commit(
     taps: DraftTaps,
     pos0: u64,
     rows: u64,
+    keep_from: u64,
+    wide_ok: bool,
 ) -> () needs { cuda.Gpu } fails { cuda.Error } {
     if taps.live && rows > 0u64 {
         let take = draft_taps_take(taps, rows)
         let base = pos0 + rows - take
-        let off = 0u64
-        while off < take {
-            let n = if take - off < DFLASH_TAP_COMMIT_ROWS { take - off } else { DFLASH_TAP_COMMIT_ROWS }
-            dflash_commit_lane(dev, mut pace.dflash_w, mut slots[lane].dflash, r, taps,
-                off, base + off, n)?
-            off = off + n
+        // skip tap rows whose absolute position is below `keep_from` (0 commits everything): a
+        // prompt chunk older than the window still captured its taps, but the ring rows would be
+        // overwritten by the newest chunk before any decode reads them.
+        let off = if keep_from > base {
+            let d = keep_from - base
+            if d < take { d } else { take }
+        } else {
+            0u64
+        }
+        let rem = take - off
+        // a wide (prompt) chunk commits its window through the a4 GEMMs: one pass of ~30 launches
+        // for up to 2048 rows instead of a piece of 30 launches per 64 rows (the launch-rate cost
+        // that made a prompt commit ~0.15 s). The verify/tail sets keep the 64-row piecewise path
+        // (their scratch is a 64-row set, and `n <= 64` there anyway).
+        if wide_ok && rem > DFLASH_TAP_COMMIT_ROWS {
+            dflash_commit_lane_wide(dev, mut pace.dflash_w, mut slots[lane].dflash, r, taps,
+                off, base + off, rem)?
+        } else {
+            let o = off
+            while o < take {
+                let n = if take - o < DFLASH_TAP_COMMIT_ROWS { take - o } else { DFLASH_TAP_COMMIT_ROWS }
+                dflash_commit_lane(dev, mut pace.dflash_w, mut slots[lane].dflash, r, taps,
+                    o, base + o, n)?
+                o = o + n
+            }
         }
     }
 }
@@ -787,6 +808,10 @@ pub fn batch_step_duty(
             let start = slots[chunk_at].taken
             let pos = slots[chunk_at].pos
             let plen = slots[chunk_at].prompt.len()
+            // D2 stage 1: only the newest DFLASH_WINDOW_KEEP prompt positions are ever read by a
+            // propose after the prompt (the attention window starts at pos0 - 2047), so the older
+            // prompt chunks skip the tap commit: their rows would be overwritten before a decode.
+            let keep_from = if plen > DFLASH_WINDOW_KEEP { plen - DFLASH_WINDOW_KEEP } else { 0u64 }
             let left = plen - start
             let phases: Vec<f32> = Vec.with_capacity(0u64)
             // P1/P3: a full 64-position chunk when 64 prompt positions remain; more than 64 take a
@@ -827,7 +852,8 @@ pub fn batch_step_duty(
                     pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
                     chunk_at, true, run_head, fuse_on, embd_batch, embd_gpu, rope_async, chunk_w, taps)?
                 if dflash_on {
-                    dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, rw, taps, pos, width)?
+                    dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, rw, taps, pos, width, keep_from,
+                        true)?
                 }
                 let mark = phase_begin(mut tc)?
                 res64_free(rw)
@@ -853,7 +879,7 @@ pub fn batch_step_duty(
             }
             if dflash_on && width <= CHUNK64 {
                 dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
-                    pos, width)?
+                    pos, width, keep_from, false)?
             }
             if lcount {
                 // Per-chunk launches: lc1 is this chunk's, lc0 the stragglers since the last read.
@@ -1006,7 +1032,7 @@ pub fn batch_step_duty(
             }
             if dflash_on {
                 dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
-                    slots[chunk_at].pos, vw)?
+                    slots[chunk_at].pos, vw, 0u64, false)?
             }
             pace.timing[chunk_at] = tc
             let acc = if smp {
@@ -1496,6 +1522,10 @@ pub fn batch_step_duty8(
             let start = slots[chunk_at].taken
             let pos = slots[chunk_at].pos
             let plen = slots[chunk_at].prompt.len()
+            // D2 stage 1: only the newest DFLASH_WINDOW_KEEP prompt positions are ever read by a
+            // propose after the prompt (the attention window starts at pos0 - 2047), so the older
+            // prompt chunks skip the tap commit: their rows would be overwritten before a decode.
+            let keep_from = if plen > DFLASH_WINDOW_KEEP { plen - DFLASH_WINDOW_KEEP } else { 0u64 }
             let left = plen - start
             let phases: Vec<f32> = Vec.with_capacity(0u64)
             let width = chunk_width(left, chunk_w)
@@ -1519,7 +1549,8 @@ pub fn batch_step_duty8(
                     pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
                     chunk_at, true, run_head, false, false, false, false, chunk_w, taps)?
                 if dflash_on {
-                    dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, rw, taps, pos, width)?
+                    dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, rw, taps, pos, width, keep_from,
+                        true)?
                 }
                 let mark = phase_begin(mut tc)?
                 res64_free(rw)
@@ -1543,7 +1574,7 @@ pub fn batch_step_duty8(
             }
             if dflash_on && width <= CHUNK64 {
                 dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
-                    pos, width)?
+                    pos, width, keep_from, false)?
             }
             pace.timing[chunk_at] = tc
             let last = tokens[width - 1u64]
@@ -1668,7 +1699,7 @@ pub fn batch_step_duty8(
             }
             if dflash_on {
                 dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
-                    slots[chunk_at].pos, vw)?
+                    slots[chunk_at].pos, vw, 0u64, false)?
             }
             pace.timing[chunk_at] = tc
             let acc = if smp {
@@ -2036,6 +2067,10 @@ pub fn batch_step_duty16(
             let start = slots[chunk_at].taken
             let pos = slots[chunk_at].pos
             let plen = slots[chunk_at].prompt.len()
+            // D2 stage 1: only the newest DFLASH_WINDOW_KEEP prompt positions are ever read by a
+            // propose after the prompt (the attention window starts at pos0 - 2047), so the older
+            // prompt chunks skip the tap commit: their rows would be overwritten before a decode.
+            let keep_from = if plen > DFLASH_WINDOW_KEEP { plen - DFLASH_WINDOW_KEEP } else { 0u64 }
             let left = plen - start
             let phases: Vec<f32> = Vec.with_capacity(0u64)
             let width = chunk_width(left, chunk_w)
@@ -2059,7 +2094,8 @@ pub fn batch_step_duty16(
                     pos, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut phases, mut tc,
                     chunk_at, true, run_head, false, false, false, false, chunk_w, taps)?
                 if dflash_on {
-                    dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, rw, taps, pos, width)?
+                    dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, rw, taps, pos, width, keep_from,
+                        true)?
                 }
                 let mark = phase_begin(mut tc)?
                 res64_free(rw)
@@ -2083,7 +2119,7 @@ pub fn batch_step_duty16(
             }
             if dflash_on && width <= CHUNK64 {
                 dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
-                    pos, width)?
+                    pos, width, keep_from, false)?
             }
             pace.timing[chunk_at] = tc
             let last = tokens[width - 1u64]
@@ -2208,7 +2244,7 @@ pub fn batch_step_duty16(
             }
             if dflash_on {
                 dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, lctx.r64.clone(), taps,
-                    slots[chunk_at].pos, vw)?
+                    slots[chunk_at].pos, vw, 0u64, false)?
             }
             pace.timing[chunk_at] = tc
             let acc = if smp {
