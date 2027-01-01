@@ -1,0 +1,81 @@
+// zz_d1a_argmax -- temporary gate (not committed) for the D1a kernel: `logit_argmax8` equals the
+// host argmax on eight full 202112-float rows (negative values, a tie, a peak at the first and at
+// the last index), and `spec_accept_idx` equals `spec_accept` on the same rows.
+namespace glimmer
+
+test "d1a argmax gate (GPU): logit_argmax8 == host argmax on 8 rows, spec_accept_idx == spec_accept" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let n = VOCAB_ROWS
+        let b0 = cuda.Gpu.alloc(n * 4u64)?
+        let b1 = cuda.Gpu.alloc(n * 4u64)?
+        let b2 = cuda.Gpu.alloc(n * 4u64)?
+        let b3 = cuda.Gpu.alloc(n * 4u64)?
+        let b4 = cuda.Gpu.alloc(n * 4u64)?
+        let b5 = cuda.Gpu.alloc(n * 4u64)?
+        let b6 = cuda.Gpu.alloc(n * 4u64)?
+        let b7 = cuda.Gpu.alloc(n * 4u64)?
+        let ob = cuda.Gpu.alloc(32u64)?
+        let peaks: [u64; 8] = [0u64, 1u64, 4097u64, 127u64, 202111u64, 100000u64, 131072u64, 255u64]
+        let exps: [u64; 8] = [0u64, 1u64, 4097u64, 127u64, 202111u64, 100000u64, 131072u64, 255u64]
+        for r in 0..8u64 {
+            let rv: Vec<f32> = Vec.with_capacity(n)
+            for i in 0..n {
+                // row 2 carries an exact tie at 5000 that the peak at 4097 wins (first maximum)
+                let v = if i == peaks[r] || (r == 2u64 && i == 5000u64) {
+                    12.5f32
+                } else {
+                    -(((i * 37u64 + r * 11u64) % 1000u64).to_f32())
+                }
+                rv.push(v)
+            }
+            let want = argmax(rv.view_of())
+            assert want == exps[r]
+            let b = if r == 0u64 { b0 } else if r == 1u64 { b1 } else if r == 2u64 { b2 }
+                else if r == 3u64 { b3 } else if r == 4u64 { b4 } else if r == 5u64 { b5 }
+                else if r == 6u64 { b6 } else { b7 }
+            cuda.Gpu.upload(b, rv.view_of())?
+        }
+        cuda.Gpu.logit_argmax8(b0, b1, b2, b3, b4, b5, b6, b7, n, ob)?
+        let gotv: Vec<f32> = blood_inference.zeros(8u64)
+        cuda.Gpu.download_at(mut gotv.view_of_mut(), 0u64, ob, 0u64, 8u64)?
+        for r in 0..8u64 {
+            let got = gotv[r].to_bits().to_u64()
+            assert got == exps[r]
+        }
+        // spec_accept_idx == spec_accept on small rows (vocab 8): all-accept, a mismatch at 3, and
+        // a zero-length draft
+        let vocab = 8u64
+        let rows: Vec<f32> = Vec.with_capacity(8u64 * vocab)
+        let pks: [u64; 8] = [3u64, 5u64, 7u64, 1u64, 6u64, 0u64, 2u64, 4u64]
+        for j in 0..8u64 {
+            for i in 0..vocab {
+                rows.push(if i == pks[j] { 9.0f32 } else { 0.0f32 })
+            }
+        }
+        let picks: Vec<f32> = Vec.with_capacity(8u64)
+        for j in 0..8u64 {
+            picks.push(pks[j].to_f32())
+        }
+        let d_full: Vec<u32> = Vec.with_capacity(8u64)
+        d_full.push(99u32)
+        for j in 1..8u64 {
+            d_full.push(pks[j - 1u64].to_u32())
+        }
+        assert spec_accept(d_full.view_of(), rows.view_of(), vocab) == 8u64
+        assert spec_accept_idx(d_full.view_of(), picks.view_of()) == 8u64
+        let d_bad: Vec<u32> = Vec.with_capacity(4u64)
+        d_bad.push(99u32)
+        d_bad.push(pks[0u64].to_u32())
+        d_bad.push(pks[1u64].to_u32())
+        d_bad.push(6u32)
+        assert spec_accept(d_bad.view_of(), rows.view_of(), vocab) == 3u64
+        assert spec_accept_idx(d_bad.view_of(), picks.view_of()) == 3u64
+        let d_one: Vec<u32> = Vec.with_capacity(1u64)
+        d_one.push(77u32)
+        assert spec_accept(d_one.view_of(), rows.view_of(), vocab) == 1u64
+        assert spec_accept_idx(d_one.view_of(), picks.view_of()) == 1u64
+        cuda.Gpu.release(b0)?
+        cuda.Gpu.release(ob)?
+        std.sys.Stdio.write_out("d1a argmax gate ok\n") catch { _ => () }
+    }
+}

@@ -4038,6 +4038,41 @@ static const char * BI_KERNEL_SRC =
     "    dst[i] = cap * tanhf(src[i] * k);\n"
     "  }\n"
     "}\n"
+    "// Greedy row argmax of eight logits buffers: one block per row, first maximum wins ties\n"
+    "// (the same convention as the host argmax/argmax_from). out[j] = row j's argmax index.\n"
+    "// Replaces a verify's 8-row logits download and host scan with 32 bytes.\n"
+    "extern \"C\" __global__ void logit_argmax8(const float * __restrict__ a0, const float * __restrict__ a1,\n"
+    "                                         const float * __restrict__ a2, const float * __restrict__ a3,\n"
+    "                                         const float * __restrict__ a4, const float * __restrict__ a5,\n"
+    "                                         const float * __restrict__ a6, const float * __restrict__ a7,\n"
+    "                                         int n, unsigned int * __restrict__ out) {\n"
+    "  __shared__ float sm[256];\n"
+    "  __shared__ unsigned int si[256];\n"
+    "  int b = (int) blockIdx.x;\n"
+    "  const float * x = b == 0 ? a0 : b == 1 ? a1 : b == 2 ? a2 : b == 3 ? a3\n"
+    "                  : b == 4 ? a4 : b == 5 ? a5 : b == 6 ? a6 : a7;\n"
+    "  int i = (int) threadIdx.x;\n"
+    "  float best = -3.402823466e38f;\n"
+    "  unsigned int bi = 0u;\n"
+    "  if (i < n) { best = x[i]; bi = (unsigned int) i; }\n"
+    "  for (i += 256; i < n; i += 256) {\n"
+    "    float v = x[i];\n"
+    "    if (v > best) { best = v; bi = (unsigned int) i; }\n"
+    "  }\n"
+    "  sm[threadIdx.x] = best; si[threadIdx.x] = bi;\n"
+    "  __syncthreads();\n"
+    "  for (int st = 128; st > 0; st >>= 1) {\n"
+    "    if ((int) threadIdx.x < st) {\n"
+    "      float o = sm[threadIdx.x + st];\n"
+    "      unsigned int oi = si[threadIdx.x + st];\n"
+    "      if (o > sm[threadIdx.x] || (o == sm[threadIdx.x] && oi < si[threadIdx.x])) {\n"
+    "        sm[threadIdx.x] = o; si[threadIdx.x] = oi;\n"
+    "      }\n"
+    "    }\n"
+    "    __syncthreads();\n"
+    "  }\n"
+    "  if (threadIdx.x == 0) out[b] = si[0];\n"
+    "}\n"
     ;
 
 // The four-lane attention pair, a separate source so the kernels above stay byte-unchanged.
@@ -4830,6 +4865,7 @@ static void * g_kernel_res_lora_b2 = 0;
 static void * g_kernel_res_lora_a = 0;
 static void * g_kernel_res_lora_b = 0;
 static void * g_kernel_res_softcap = 0;
+static void * g_kernel_logit_argmax8 = 0;
 static void * g_kernel_gemv_nv4_k = 0;
 static void * g_kernel_gemv_nv4_probe = 0;
 // Which `--gpu-architecture` the kernel was actually compiled for, so a caller can print it and see
@@ -12195,6 +12231,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_res_lora_a2 = 0;
     void * fn_res_lora_b2 = 0;
     void * fn_res_softcap = 0;
+    void * fn_logit_argmax8 = 0;
     void * fn_gemv_nv4_k = 0;
     void * fn_gemv_nv4_probe = 0;
     void * fn_gemv_nv4_kt = 0;
@@ -12310,6 +12347,7 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_res_lora_a2, mod, "res_lora_a2") != 0
         || cu_fn(&fn_res_lora_b2, mod, "res_lora_b2") != 0
         || cu_fn(&fn_res_softcap, mod, "res_softcap") != 0
+        || cu_fn(&fn_logit_argmax8, mod, "logit_argmax8") != 0
         || cu_fn(&fn_gemv_nv4_k, mod, "gemv_nvfp4_k") != 0
         || cu_fn(&fn_gemv_nv4_probe, mod, "gemv_nvfp4_probe") != 0
         || cu_fn(&fn_gemv_nv4_kt, mod, "gemv_nvfp4_kt") != 0
@@ -12436,6 +12474,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_res_lora_a2 = fn_res_lora_a2;
     g_kernel_res_lora_b2 = fn_res_lora_b2;
     g_kernel_res_softcap = fn_res_softcap;
+    g_kernel_logit_argmax8 = fn_logit_argmax8;
     g_kernel_gemv_nv4_k = fn_gemv_nv4_k;
     g_kernel_gemv_nv4_probe = fn_gemv_nv4_probe;
     g_kernel_gemv_nv4_kt = fn_gemv_nv4_kt;
@@ -18003,6 +18042,41 @@ int32_t bi_res_softcap(int64_t dst, int64_t src, int64_t n, int64_t mult_bits, i
     unsigned blocks = (unsigned) ((n + 255) / 256);
     if (blocks > MAX_GRID) blocks = MAX_GRID;
     return bi_launch_elem(g_kernel_res_softcap, blocks, 256u, args);
+}
+
+/// Greedy row argmax of eight logits buffers: out[j] = argmax index of row j (u32, 8 entries,
+/// 32 bytes), first maximum wins ties. n is the row length in floats.
+int32_t bi_logit_argmax8(int64_t a0, int64_t a1, int64_t a2, int64_t a3,
+                         int64_t a4, int64_t a5, int64_t a6, int64_t a7,
+                         int64_t n, int64_t out) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    if (n <= 0 || n > 2147483647) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    bi_slot * s;
+    int64_t aa[8] = {a0, a1, a2, a3, a4, a5, a6, a7};
+    for (int i = 0; i < 8; ++i) {
+        int32_t rc = res_size(aa[i], &s, n * 4);
+        if (rc != 0) return rc;
+        aa[i] = s->address;
+    }
+    int32_t rc = res_size(out, &s, 8 * 4);
+    if (rc != 0) return rc;
+    int64_t oa = s->address;
+    int i_n = (int) n;
+    void * args[] = {&aa[0], &aa[1], &aa[2], &aa[3], &aa[4], &aa[5], &aa[6], &aa[7], &i_n, &oa};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int lrc = launch(g_kernel_logit_argmax8, 8, 1, 1, 256, 1, 1, 0, (void *) stream(), args, 0);
+    if (lrc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
 }
 
 // `y[r*k + j] = dequant(codes row r) * x[:, j] * ts`, `x` column-major. Several activations, one read of

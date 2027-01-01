@@ -124,6 +124,25 @@ pub fn spec_accept(draft: [u32], rows: [f32], vocab: u64) -> u64 {
     acc
 }
 
+/// Greedy acceptance from per-row argmax indices: `picks[i]` is the verify row `i`'s argmax
+/// (row i predicts draft[i+1]), the exact value `spec_accept` computes over the full row. The
+/// walk is identical -- `draft[0]` accepted by construction, then the prefix whose row argmax
+/// is the drafted token -- so the two agree wherever the argmax is well-defined.
+pub fn spec_accept_idx(draft: [u32], picks: [f32]) -> u64 {
+    let k = draft.len()
+    if k == 0u64 || picks.len() < k {
+        return 0u64
+    }
+    let acc = 1u64
+    while acc < k {
+        if picks[acc - 1u64].to_u64() != draft[acc].to_u64() {
+            break
+        }
+        acc = acc + 1u64
+    }
+    acc
+}
+
 /// The seeded draw for one position of a sampling lane: `pick_n` over the row with no
 /// penalties (the schedule never speculates a penalised request) and the seed the eager
 /// schedule gives that position, which is `seed + out.len()` when `at` is how many tokens

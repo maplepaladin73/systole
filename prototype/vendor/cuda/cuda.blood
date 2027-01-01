@@ -341,6 +341,9 @@ pub service Gpu {
 
     /// `dst[i] = cap * tanh(src[i] * mult / cap)`.
     fn res_softcap(dst: Buffer, src: Buffer, n: u64, mult: f32, cap: f32) fails { Error }
+    /// Greedy row argmax of eight logits buffers (first maximum wins ties): `out` holds the
+    /// eight argmax indices as u32 (32 bytes).
+    fn logit_argmax8(a0: Buffer, a1: Buffer, a2: Buffer, a3: Buffer, a4: Buffer, a5: Buffer, a6: Buffer, a7: Buffer, n: u64, out: Buffer) fails { Error }
 
     /// Several activations against one read of the codes: `dst[r*k + j] = dequant(row r) * x[:, j] * ts`.
     /// `x` is column-major, `dst` is row-major with k to a row, and k is at most 8.
@@ -2413,6 +2416,27 @@ pub layer Live: Gpu needs { Sys } {
         }
         let rc = Sys.bi_res_softcap(dst.handle.to_i64(), src.handle.to_i64(), n.to_i64(),
             mult.to_bits().to_i64(), cap.to_bits().to_i64())
+        if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
+            fail Error.KernelLoadFailed { code: rc }
+        }
+        fail_for(rc, Error.KernelLaunchFailed { code: rc })?
+    }
+
+    /// Greedy row argmax of eight logits buffers (first maximum wins ties): `out` holds the eight
+    /// argmax indices as u32 (32 bytes). The acceptance walk's input without the 8-row download.
+    fn logit_argmax8(a0: Buffer, a1: Buffer, a2: Buffer, a3: Buffer, a4: Buffer, a5: Buffer,
+        a6: Buffer, a7: Buffer, n: u64, out: Buffer) fails { Error } {
+        if a0.bytes < n * 4u64 || a1.bytes < n * 4u64 || a2.bytes < n * 4u64 || a3.bytes < n * 4u64
+            || a4.bytes < n * 4u64 || a5.bytes < n * 4u64 || a6.bytes < n * 4u64
+            || a7.bytes < n * 4u64 {
+            fail Error.SizeMismatch { expected: n * 4u64, actual: a0.bytes }
+        }
+        if out.bytes < 32u64 {
+            fail Error.SizeMismatch { expected: 32u64, actual: out.bytes }
+        }
+        let rc = Sys.bi_logit_argmax8(a0.handle.to_i64(), a1.handle.to_i64(), a2.handle.to_i64(),
+            a3.handle.to_i64(), a4.handle.to_i64(), a5.handle.to_i64(), a6.handle.to_i64(),
+            a7.handle.to_i64(), n.to_i64(), out.handle.to_i64())
         if rc == SHIM_NO_NVRTC || rc == SHIM_KERNEL_LOAD {
             fail Error.KernelLoadFailed { code: rc }
         }

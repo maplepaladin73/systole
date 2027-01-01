@@ -2981,6 +2981,7 @@ pub fn forward_prefill(
     lane: u64 = 0u64,
     head_run: bool = true,
     taps: DraftTaps = draft_taps_empty(),
+    head_idx: bool = false,
 ) -> Vec<f32>
     needs { std.sys.Fs, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -2993,7 +2994,14 @@ pub fn forward_prefill(
         // not have, and a duplicated token writes a cell at a position this lane does not hold.
         fail LoadError.NoTokens
     }
-    let out = blood_inference.zeros(PREFILL_K * VOCAB_ROWS)
+    // D1a: with `head_idx` the only output is the eight rows' argmax indices (PREFILL_K f32
+    // values, exact integers); otherwise the full PREFILL_K x VOCAB_ROWS logits buffer, zeroed
+    // as before. The big buffer is the head's to allocate in that arm.
+    let out: Vec<f32> = if head_idx {
+        Vec.with_capacity(PREFILL_K)
+    } else {
+        blood_inference.zeros(PREFILL_K * VOCAB_ROWS)
+    }
     let anchor0 = blood_inference.zeros(EMBED)
     let anchor1 = blood_inference.zeros(EMBED)
     let anchor2 = blood_inference.zeros(EMBED)
@@ -3278,6 +3286,19 @@ pub fn forward_prefill(
         dev_matvec_into8(dev, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT),
             r0.m, r1.m, r2.m, r3.m, r4.m, r5.m, r6.m, r7.m,
             r0.logit, r1.logit, r2.logit, r3.logit, r4.logit, r5.logit, r6.logit, r7.logit)?
+        if head_idx {
+            // D1a: greedy acceptance wants one index per row, not eight rows of logits. The cap
+            // `out_mod * tanh(cap * x / out_mod)` is monotone, so a row's argmax is its raw
+            // argmax; the keep row is capped in the lane once acceptance picks it. r0.m is dead
+            // after the head product, so its first 32 bytes hold the eight u32 indices.
+            cuda.Gpu.logit_argmax8(r0.logit, r1.logit, r2.logit, r3.logit, r4.logit, r5.logit,
+                r6.logit, r7.logit, VOCAB_ROWS, r0.m)?
+            let idxv: Vec<f32> = blood_inference.zeros(PREFILL_K)
+            cuda.Gpu.download_at(mut idxv.view_of_mut(), 0u64, r0.m, 0u64, PREFILL_K)?
+            for j in 0..PREFILL_K {
+                out.push(idxv[j].to_bits().to_u64().to_f32())
+            }
+        } else {
         cuda.Gpu.res_softcap(r0.logit, r0.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
         cuda.Gpu.res_softcap(r1.logit, r1.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
         cuda.Gpu.res_softcap(r2.logit, r2.logit, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
@@ -3305,6 +3326,7 @@ pub fn forward_prefill(
         cuda.Gpu.download_at_async(mut out.view_of_mut(), 7u64 * VOCAB_ROWS, r7.logit, 0u64,
             VOCAB_ROWS)?
         cuda.Gpu.sync()?
+        }
     } else {
         cuda.Gpu.res_norm(r7.m, r7.resid, r7.onorm, 0u64, EMBED, RMS_EPS)?
         dev_matvec_into(dev, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT), r7.m,
