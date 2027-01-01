@@ -4790,6 +4790,10 @@ static void * g_kernel_dflash_bf16_gemm = 0;
 static void * g_kernel_dflash_conv2 = 0;
 static void * g_kernel_dflash_qk_prepare = 0;
 static void * g_kernel_dflash_attn = 0;
+static void * g_kernel_dflash_f32_to_bf16 = 0;
+static void * g_kernel_dflash_lp_chunk = 0;
+static void * g_kernel_dflash_lp_merge = 0;
+static void * g_kernel_dflash_candidate_path = 0;
 static void * g_kernel_elem_silu64 = 0;
 static void * g_kernel_res_gate64 = 0;
 static void * g_kernel_res_copy64 = 0;
@@ -11621,7 +11625,262 @@ static const char * BI_DFLASH_SRC =
     "  oh[lane + 32] = o1 * inv;\n"
     "  oh[lane + 64] = o2 * inv;\n"
     "  oh[lane + 96] = o3 * inv;\n"
-    "}\n"    "\n";
+    "}\n"
+    "// ---- D2 stage 3b/4: weight conversion, row_logprobs (basalt src/kernels/cuda/logprobs.cu) and the\n"
+    "#define DF_INF (__int_as_float(0x7f800000))\n"
+    "// greedy candidate_path walk (basalt src/kernels/cuda/dense_ops_candidates.cuh) ----\n"
+    "// f32 -> bf16 round-to-nearest-even (wg::pack's bf16_bits via df_bf16x2), pairs; n even.\n"
+    "extern \"C\" __global__ __launch_bounds__(256) void dflash_f32_to_bf16(\n"
+    "    const float * __restrict__ src, unsigned short * __restrict__ dst, long long n) {\n"
+    "  const long long i = ((long long) blockIdx.x * 256 + (long long) threadIdx.x) * 2;\n"
+    "  if (i >= n) return;\n"
+    "  const unsigned lo = df_bf16x2(src[i], 0.0f) & 0xFFFFu;\n"
+    "  const unsigned hi = (i + 1 < n) ? (df_bf16x2(src[i + 1], 0.0f) & 0xFFFFu) : 0u;\n"
+    "  ((unsigned *) dst)[i >> 1] = lo | (hi << 16);\n"
+    "}\n"
+    "// row_logprobs constants: kLogprobMaxTop 64, kLogprobChunk 2048, kLogprobStride 130, kMaxVocab 1<<20.\n"
+    "// scratch: per (row, chunk) 132 f32 -- [mx, (pad), sum as double at [1..2], 64 ids at [4..67],\n"
+    "// 64 values at [68..131]]; out per row 130 f32: [0] pick logprob, [1] lse, [2+2j] id, [3+2j] lp.\n"
+    "#define DF_LP_CHUNK 2048\n"
+    "#define DF_LP_PART 132\n"
+    "__device__ __forceinline__ bool df_lp_better(float v, int i, float bv, int bi) {\n"
+    "  return v > bv || (v == bv && i < bi);\n"
+    "}\n"
+    "// warp best (value, id): the larger value, ties to the lower id; the butterfly leaves every lane the winner\n"
+    "__device__ __forceinline__ void df_lp_best(float & bv, int & bi) {\n"
+    "  #pragma unroll\n"
+    "  for (int o = 16; o > 0; o >>= 1) {\n"
+    "    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);\n"
+    "    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);\n"
+    "    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }\n"
+    "  }\n"
+    "}\n"
+    "__device__ void df_lp_block_best(float & bv, int & bi, float * s_v, int * s_i, int tid) {\n"
+    "  const int lane = tid & 31, warp = tid >> 5;\n"
+    "  df_lp_best(bv, bi);\n"
+    "  if (lane == 0) { s_v[warp] = bv; s_i[warp] = bi; }\n"
+    "  __syncthreads();\n"
+    "  bv = s_v[tid & 7];\n"
+    "  bi = s_i[tid & 7];\n"
+    "  df_lp_best(bv, bi);\n"
+    "  __syncthreads();\n"
+    "}\n"
+    "extern \"C\" __global__ __launch_bounds__(256) void dflash_lp_chunk(\n"
+    "    const float * __restrict__ logits, long long ld, int n_vocab, int top,\n"
+    "    float * __restrict__ scratch) {\n"
+    "  const int chunk = (int) blockIdx.x, row = (int) blockIdx.y, tid = (int) threadIdx.x;\n"
+    "  float x[8];\n"
+    "  unsigned live = 0;\n"
+    "  __shared__ float s_v[8];\n"
+    "  __shared__ int s_i[8];\n"
+    "  __shared__ double s_d[8];\n"
+    "  const int i0 = chunk * DF_LP_CHUNK;\n"
+    "  const int n = min(DF_LP_CHUNK, n_vocab - i0);\n"
+    "  const float * src = logits + (size_t) row * (size_t) ld + i0;\n"
+    "  float mx = -DF_INF;\n"
+    "  #pragma unroll\n"
+    "  for (int k = 0; k < 8; ++k) {\n"
+    "    const int i = tid + k * 256;\n"
+    "    x[k] = i < n ? src[i] : -DF_INF;\n"
+    "    mx = fmaxf(mx, x[k]);\n"
+    "    if (i < n) live |= 1u << k;\n"
+    "  }\n"
+    "  float bv = mx;\n"
+    "  int bi = 0;\n"
+    "  df_lp_block_best(bv, bi, s_v, s_i, tid);\n"
+    "  mx = bv;\n"
+    "  double sum = 0.0;\n"
+    "  if (isfinite(mx)) {\n"
+    "    #pragma unroll\n"
+    "    for (int k = 0; k < 8; ++k) sum += (double) expf(x[k] - mx);\n"
+    "  } else if (mx > 0.0f) {\n"
+    "    #pragma unroll\n"
+    "    for (int k = 0; k < 8; ++k) sum += x[k] == mx ? 1.0 : 0.0;\n"
+    "  }\n"
+    "  #pragma unroll\n"
+    "  for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);\n"
+    "  if ((tid & 31) == 0) s_d[tid >> 5] = sum;\n"
+    "  __syncthreads();\n"
+    "  const int nc = (n_vocab + DF_LP_CHUNK - 1) / DF_LP_CHUNK;\n"
+    "  float * part = scratch + ((size_t) row * nc + chunk) * DF_LP_PART;\n"
+    "  if (tid == 0) {\n"
+    "    double total = 0.0;\n"
+    "    for (int w = 0; w < 8; ++w) total += s_d[w];\n"
+    "    part[0] = mx;\n"
+    "    reinterpret_cast<double *>(part)[1] = total;\n"
+    "  }\n"
+    "  for (int j = 0; j < top; ++j) {\n"
+    "    bv = -DF_INF;\n"
+    "    bi = 0x7fffffff;\n"
+    "    #pragma unroll\n"
+    "    for (int k = 0; k < 8; ++k) {\n"
+    "      const int id = i0 + tid + k * 256;\n"
+    "      if ((live & (1u << k)) && df_lp_better(x[k], id, bv, bi)) { bv = x[k]; bi = id; }\n"
+    "    }\n"
+    "    df_lp_block_best(bv, bi, s_v, s_i, tid);\n"
+    "    if (bi < n_vocab && (bi - i0) % 256 == tid) live &= ~(1u << ((bi - i0) / 256));\n"
+    "    if (tid == 0) {\n"
+    "      reinterpret_cast<int *>(part)[4 + j] = bi;\n"
+    "      part[4 + 64 + j] = bv;\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "extern \"C\" __global__ __launch_bounds__(256) void dflash_lp_merge(\n"
+    "    const float * __restrict__ logits, long long ld, int n_vocab,\n"
+    "    const int * __restrict__ picks, int top, float * __restrict__ out,\n"
+    "    const float * __restrict__ scratch) {\n"
+    "  const int row = (int) blockIdx.x, tid = (int) threadIdx.x;\n"
+    "  __shared__ float s_v[8];\n"
+    "  __shared__ int s_i[8];\n"
+    "  __shared__ double s_lse;\n"
+    "  __shared__ double s_inf_lp;\n"
+    "  __shared__ double s_c[(1048576 + DF_LP_CHUNK - 1) / DF_LP_CHUNK];\n"
+    "  const int nc = (n_vocab + DF_LP_CHUNK - 1) / DF_LP_CHUNK;\n"
+    "  const float * parts = scratch + (size_t) row * nc * DF_LP_PART;\n"
+    "  float * o = out + (size_t) row * 130;\n"
+    "  float bv = -DF_INF;\n"
+    "  int bi = 0;\n"
+    "  for (int c = tid; c < nc; c += 256) bv = fmaxf(bv, parts[(size_t) c * DF_LP_PART]);\n"
+    "  df_lp_block_best(bv, bi, s_v, s_i, tid);\n"
+    "  const float mx = bv;\n"
+    "  for (int c = tid; c < nc; c += 256) {\n"
+    "    const float cmx = parts[(size_t) c * DF_LP_PART];\n"
+    "    const double csum = reinterpret_cast<const double *>(parts + (size_t) c * DF_LP_PART)[1];\n"
+    "    if (isfinite(mx)) {\n"
+    "      s_c[c] = isfinite(cmx) ? csum * exp((double) cmx - (double) mx) : 0.0;\n"
+    "    } else if (mx > 0.0f) {\n"
+    "      s_c[c] = cmx == mx ? csum : 0.0;\n"
+    "    } else {\n"
+    "      s_c[c] = 0.0;\n"
+    "    }\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  if (tid == 0) {\n"
+    "    double sum = 0.0;\n"
+    "    for (int c = 0; c < nc; ++c) sum += s_c[c];\n"
+    "    const double lse = isfinite(mx) ? ((double) mx + log(sum))\n"
+    "                                    : (mx > 0.0f ? (double) DF_INF : (double) -DF_INF);\n"
+    "    const double inf_lp = (mx > 0.0f && sum > 0.0) ? (sum > 1.0 ? -log(sum) : 0.0) : (double) -DF_INF;\n"
+    "    s_lse = lse;\n"
+    "    s_inf_lp = inf_lp;\n"
+    "    const int pick = picks[row];\n"
+    "    if (pick >= 0 && pick < n_vocab) {\n"
+    "      const float lp = logits[(size_t) row * (size_t) ld + pick];\n"
+    "      if (isfinite(mx)) o[0] = (float) ((double) lp - lse);\n"
+    "      else if (mx > 0.0f) o[0] = lp == mx ? (float) inf_lp : -DF_INF;\n"
+    "      else o[0] = -DF_INF;\n"
+    "    } else {\n"
+    "      o[0] = -DF_INF;\n"
+    "    }\n"
+    "    o[1] = (float) lse;\n"
+    "  }\n"
+    "  __syncthreads();\n"
+    "  const double lse = s_lse;\n"
+    "  const double inf_lp = s_inf_lp;\n"
+    "  int next[2] = {0, 0};\n"
+    "  for (int j = 0; j < top; ++j) {\n"
+    "    bv = -DF_INF;\n"
+    "    bi = 0x7fffffff;\n"
+    "    #pragma unroll\n"
+    "    for (int l = 0; l < 2; ++l) {\n"
+    "      const int c = tid + l * 256;\n"
+    "      if (c < nc) {\n"
+    "        const float * part = parts + (size_t) c * DF_LP_PART;\n"
+    "        const int id = reinterpret_cast<const int *>(part)[4 + next[l]];\n"
+    "        const float v = part[4 + 64 + next[l]];\n"
+    "        if (id < n_vocab && df_lp_better(v, id, bv, bi)) { bv = v; bi = id; }\n"
+    "      }\n"
+    "    }\n"
+    "    df_lp_block_best(bv, bi, s_v, s_i, tid);\n"
+    "    #pragma unroll\n"
+    "    for (int l = 0; l < 2; ++l)\n"
+    "      if (bi / DF_LP_CHUNK == tid + l * 256) ++next[l];\n"
+    "    if (tid == 0) {\n"
+    "      const bool real = bi < n_vocab;\n"
+    "      reinterpret_cast<int *>(o)[2 + 2 * j] = real ? bi : -1;\n"
+    "      if (!real) {\n"
+    "        o[3 + 2 * j] = -DF_INF;\n"
+    "      } else if (isfinite(mx)) {\n"
+    "        o[3 + 2 * j] = (float) ((double) bv - lse);\n"
+    "      } else if (mx > 0.0f) {\n"
+    "        o[3 + 2 * j] = bv == mx ? (float) inf_lp : -DF_INF;\n"
+    "      } else {\n"
+    "        o[3 + 2 * j] = -DF_INF;\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "// candidate_path, greedy (temperature <= 0; CandidateDraw null, u_scale/c_scale null = 1.0);\n"
+    "// ids/anchor ride as float bit carriers (__int_as_float) so the host reads ids with to_bits():\n"
+    "// one block of `rank` threads, one position per iteration; warp w scores its candidates\n"
+    "// (candidate_dot: ph = __fmul_rn(pred[i], h[i]), fma(ph, succ[i], v), xor tree), candidate_score\n"
+    "// = lp + v (or -INF), then thread 0 picks argmax (ties to the lower index, NaN skipped), conf =\n"
+    "// softmax(score)[best], prev = the pick's id, -1 when the row has no candidate.\n"
+    "extern \"C\" __global__ __launch_bounds__(256) void dflash_candidate_path(\n"
+    "    const float * __restrict__ lp, int stride, int top,\n"
+    "    const float * __restrict__ h, const unsigned short * __restrict__ pred,\n"
+    "    const unsigned short * __restrict__ succ, int rank,\n"
+    "    const float * __restrict__ anchor, int n, float * __restrict__ ids,\n"
+    "    float * __restrict__ conf) {\n"
+    "  __shared__ float score[64];\n"
+    "  __shared__ int s_prev;\n"
+    "  const int r = (int) threadIdx.x, lane = r & 31, warp = r >> 5;\n"
+    "  const int warps = (int) (blockDim.x >> 5);\n"
+    "  if (r == 0) s_prev = __float_as_int(anchor[0]);\n"
+    "  __syncthreads();\n"
+    "  for (int p = 0; p < n; ++p) {\n"
+    "    const float * row = lp + (size_t) p * stride;\n"
+    "    const int prev = s_prev;\n"
+    "    const float * hrow = h + (size_t) p * rank;\n"
+    "    for (int k = warp; k < top; k += warps) {\n"
+    "      const int cand = __float_as_int(row[2 + 2 * k]);\n"
+    "      float v = 0.0f;\n"
+    "      if (cand >= 0 && prev >= 0) {\n"
+    "        const unsigned short * pr = pred + (size_t) prev * rank;\n"
+    "        const unsigned short * sr = succ + (size_t) cand * rank;\n"
+    "        for (int i = lane; i < rank; i += 32) {\n"
+    "          const float ph = __fmul_rn(__uint_as_float((unsigned) pr[i] << 16), hrow[i]);\n"
+    "          v = __fmaf_rn(ph, __uint_as_float((unsigned) sr[i] << 16), v);\n"
+    "        }\n"
+    "        #pragma unroll\n"
+    "        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);\n"
+    "      }\n"
+    "      if (lane == 0) score[k] = cand >= 0 ? row[3 + 2 * k] + v : -DF_INF;\n"
+    "    }\n"
+    "    __syncthreads();\n"
+    "    if (r == 0) {\n"
+    "      int best = -1;\n"
+    "      int first_valid = -1;\n"
+    "      float best_s = -DF_INF;\n"
+    "      for (int k = 0; k < top; ++k) {\n"
+    "        const int ck = __float_as_int(row[2 + 2 * k]);\n"
+    "        if (ck < 0) continue;\n"
+    "        if (first_valid < 0) first_valid = k;\n"
+    "        if (!isnan(score[k]) && (best < 0 || score[k] > best_s)) { best = k; best_s = score[k]; }\n"
+    "      }\n"
+    "      if (first_valid < 0) {\n"
+    "        ids[p] = 0.0f;\n"
+    "        conf[p] = 0.0f;\n"
+    "        s_prev = -1;\n"
+    "      } else {\n"
+    "        if (best < 0) best = first_valid;\n"
+    "        const bool finite_best = isfinite(best_s);\n"
+    "        float z = 0.0f;\n"
+    "        if (finite_best) {\n"
+    "          for (int k = 0; k < top; ++k) if (score[k] > -DF_INF) z += expf(score[k] - best_s);\n"
+    "        } else {\n"
+    "          z = 1.0f;\n"
+    "        }\n"
+    "        const int pick_id = __float_as_int(row[2 + 2 * best]);\n"
+    "        ids[p] = __int_as_float(pick_id);\n"
+    "        conf[p] = z > 0.0f ? 1.0f / z : 0.0f;\n"
+    "        s_prev = pick_id;\n"
+    "      }\n"
+    "    }\n"
+    "    __syncthreads();\n"
+    "  }\n"
+    "}\n"
+    "\n";
 
 static int32_t bi_kernels_init(void) {
     if (g_kernel_state != 0) {
@@ -11894,6 +12153,10 @@ static int32_t bi_kernels_init(void) {
     void * fn_dflash_conv2 = 0;
     void * fn_dflash_qk_prepare = 0;
     void * fn_dflash_attn = 0;
+    void * fn_dflash_f32_to_bf16 = 0;
+    void * fn_dflash_lp_chunk = 0;
+    void * fn_dflash_lp_merge = 0;
+    void * fn_dflash_candidate_path = 0;
     if (cu_fn(&fn, mod, "dequant_q8_0") != 0 || cu_fn(&fn_gemv, mod, "gemv_q8_0") != 0
         || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0 || cu_fn(&fn_read, mod, "read_bench") != 0
         || cu_fn(&fn_kv_put, mod, "kv_put") != 0
@@ -12004,7 +12267,11 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_dflash_bf16_gemm, mod, "dflash_bf16_gemm") != 0
         || cu_fn(&fn_dflash_conv2, mod, "dflash_conv2") != 0
         || cu_fn(&fn_dflash_qk_prepare, mod, "dflash_qk_prepare") != 0
-        || cu_fn(&fn_dflash_attn, mod, "dflash_attn") != 0) {
+        || cu_fn(&fn_dflash_attn, mod, "dflash_attn") != 0
+        || cu_fn(&fn_dflash_f32_to_bf16, mod, "dflash_f32_to_bf16") != 0
+        || cu_fn(&fn_dflash_lp_chunk, mod, "dflash_lp_chunk") != 0
+        || cu_fn(&fn_dflash_lp_merge, mod, "dflash_lp_merge") != 0
+        || cu_fn(&fn_dflash_candidate_path, mod, "dflash_candidate_path") != 0) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
         return g_kernel_state;
     }
@@ -12127,6 +12394,10 @@ static int32_t bi_kernels_init(void) {
     g_kernel_dflash_conv2 = fn_dflash_conv2;
     g_kernel_dflash_qk_prepare = fn_dflash_qk_prepare;
     g_kernel_dflash_attn = fn_dflash_attn;
+    g_kernel_dflash_f32_to_bf16 = fn_dflash_f32_to_bf16;
+    g_kernel_dflash_lp_chunk = fn_dflash_lp_chunk;
+    g_kernel_dflash_lp_merge = fn_dflash_lp_merge;
+    g_kernel_dflash_candidate_path = fn_dflash_candidate_path;
     g_kernel_state = 1;
     // vibe/attn-prec BLOOD_ATTN_F32 (default off): set the device global that switches
     // every attention kernel's softmax exp (KV_EXP / H32_EXP) from the fast intrinsic to
@@ -18592,6 +18863,130 @@ int32_t bi_dflash_attn(int64_t q, int64_t rk, int64_t rv, int64_t out, int64_t l
         return BI_ERR_NO_NVRTC;
     }
     int rc = launch(g_kernel_dflash_attn, (unsigned) n, 8, 1, 128, 1, 1, 0,
+                    (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+int32_t bi_dflash_f32_to_bf16(int64_t dst, int64_t dst_off, int64_t src, int64_t n) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * sd = resolve(dst);
+    bi_slot * ss = resolve(src);
+    if (sd == 0 || ss == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (n <= 0 || (n % 2) != 0 || dst_off < 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (sd->bytes < (bi_size_t) ((dst_off + n) * 2) || ss->bytes < (bi_size_t) (n * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t s_addr = ss->address, d_addr = sd->address + dst_off * 2, nn = n;
+    void * args[] = {&s_addr, &d_addr, &nn};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    unsigned grid = (unsigned) ((n + 511) / 512);
+    int rc = launch(g_kernel_dflash_f32_to_bf16, grid, 1, 1, 256, 1, 1, 0,
+                    (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+int32_t bi_dflash_row_logprobs(int64_t logits, int64_t n_rows, int64_t n_vocab,
+                               int64_t picks, int64_t top, int64_t out, int64_t scratch,
+                               int64_t ld) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * sl = resolve(logits);
+    bi_slot * sp = resolve(picks);
+    bi_slot * so = resolve(out);
+    bi_slot * sc = resolve(scratch);
+    if (sl == 0 || sp == 0 || so == 0 || sc == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (ld == 0) {
+        ld = n_vocab;
+    }
+    if (n_rows <= 0 || n_rows > 16 || n_vocab <= 0 || n_vocab > (1 << 20) || ld < n_vocab ||
+        top < 0 || top > 64) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t nc = (n_vocab + 2047) / 2048;
+    if (sl->bytes < (bi_size_t) (n_rows * ld * 4) || sp->bytes < (bi_size_t) (n_rows * 4) ||
+        so->bytes < (bi_size_t) (n_rows * 130 * 4) ||
+        sc->bytes < (bi_size_t) (n_rows * nc * 132 * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t lg = sl->address, pk = sp->address, o_addr = so->address, sc_addr = sc->address;
+    int64_t rows = n_rows, nv = n_vocab, ty = top, ldd = ld;
+    void * chunk_args[] = {&lg, &ldd, &nv, &ty, &sc_addr};
+    void * merge_args[] = {&lg, &ldd, &nv, &pk, &ty, &o_addr, &sc_addr};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int rc = launch(g_kernel_dflash_lp_chunk, (unsigned) nc, (unsigned) rows, 1, 256, 1, 1, 0,
+                    (void *) stream(), chunk_args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    rc = launch(g_kernel_dflash_lp_merge, (unsigned) rows, 1, 1, 256, 1, 1, 0,
+                (void *) stream(), merge_args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+int32_t bi_dflash_candidate_path(int64_t lp, int64_t stride, int64_t top, int64_t h,
+                                 int64_t pred, int64_t succ, int64_t rank, int64_t vocab,
+                                 int64_t anchor, int64_t n, int64_t ids, int64_t conf) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * slp = resolve(lp);
+    bi_slot * sh = resolve(h);
+    bi_slot * spr = resolve(pred);
+    bi_slot * ssu = resolve(succ);
+    bi_slot * san = resolve(anchor);
+    bi_slot * sid = resolve(ids);
+    bi_slot * sco = resolve(conf);
+    if (slp == 0 || sh == 0 || spr == 0 || ssu == 0 || san == 0 || sid == 0 || sco == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (stride < 2 + 2 * top || top <= 0 || top > 64 || rank <= 0 || rank > 256 ||
+        (rank % 32) != 0 || n <= 0 || n > 16 || vocab <= 0 || vocab > (1 << 20)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (slp->bytes < (bi_size_t) (n * stride * 4) || sh->bytes < (bi_size_t) (n * rank * 4) ||
+        spr->bytes < (bi_size_t) (vocab * rank * 2) ||
+        ssu->bytes < (bi_size_t) (vocab * rank * 2) || san->bytes < 4 ||
+        sid->bytes < (bi_size_t) (n * 4) || sco->bytes < (bi_size_t) (n * 4)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t lp_a = slp->address, h_a = sh->address, pr_a = spr->address, su_a = ssu->address;
+    int64_t an_a = san->address, id_a = sid->address, co_a = sco->address;
+    int32_t i_stride = (int32_t) stride, i_top = (int32_t) top, i_rank = (int32_t) rank;
+    int32_t i_n = (int32_t) n;
+    void * args[] = {&lp_a, &i_stride, &i_top, &h_a, &pr_a, &su_a, &i_rank, &an_a, &i_n,
+                     &id_a, &co_a};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int rc = launch(g_kernel_dflash_candidate_path, 1, 1, 1, (unsigned) rank, 1, 1, 0,
                     (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;

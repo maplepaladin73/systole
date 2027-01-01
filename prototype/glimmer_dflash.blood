@@ -1740,3 +1740,385 @@ pub fn dflash_propose(
     assert draft[0u64] == first
     draft
 }
+
+// ------------------------------------------------------------------------------------------------
+// D2 stage 3b/4 (docs/D2-GPU-DRAFT.md sections 5-6): the card draft path. `DflashCard` holds the
+// BF16/F32 draft weights uploaded once from `DflashW` (the two-tap convolution projections as bf16,
+// their base kernels and every norm as f32, the selector hidden projection and codebooks as bf16)
+// plus the 16-row block scratch. `dflash_block_card` is a one-to-one port of basalt
+// `spec/dflash2_block.hpp block_layers` for one block (S = 1) through the model's DraftOps:
+//
+//   per layer l:
+//     xn  = RMSNorm(x, attn_norm[l])                    (res_norm64, plain w)
+//     dyn = xn @ conv_a[l]^T                            (bf16 gemm, 1664 columns: 4 x 416 groups)
+//     bh  = conv2(xn, dyn, base_a[l], side 0)           (two-tap grouped dynamic conv, pre)
+//     q,k,v = bh @ W_qkv[l]^T                           (NVFP4 p64 products)
+//     attn_qk_prepare: q normed (q_norm[l]) + RoPE, k normed (k_norm[l]) + RoPE stored fp16 into
+//       the lane's card ring at (pos0 + t) % cells, v stored as-is
+//     ao  = window attention over [max(min_pos, pos0 - window + 1), pos0 + 16), non-causal
+//     tmp = ao @ W_o[l]^T                               (NVFP4 product, 4096 -> EMBED)
+//     x  += conv2(tmp, dyn, base_a[l], side 1)          (the attention conv's finish, adds into x)
+//     xn  = RMSNorm(x, post_attention_norm[l])
+//     dyn = xn @ conv_f[l]^T
+//     bh  = conv2(xn, dyn, base_f[l], side 0)
+//     gate,up = bh @ W_gate/up[l]^T ; h = silu(gate) * up ; tmp = h @ W_down[l]^T
+//     x  += conv2(tmp, dyn, base_f[l], side 1)
+//
+// and `dflash_propose_card` runs the whole propose: the block's embedded token rows, the block
+// forward, the final norm, the model head on block rows 1..15, the selector hidden projection,
+// row_logprobs (basalt logprobs.cu) and the greedy candidate_path walk (basalt
+// dense_ops_candidates.cuh). One-to-one with basalt `models/museglimmer/batch_draft.cpp`.
+// ------------------------------------------------------------------------------------------------
+
+/// The card norms buffer layout: attn_norm 5*EMBED, post_attention_norm 5*EMBED, final_norm EMBED.
+pub const DFLASH_CARD_NORMS: u64 = 2u64 * DFLASH_BLOCKS * EMBED + EMBED
+
+/// Offset inside `DflashCard.norms` of layer `l`'s `attn_norm`.
+pub fn card_norm_attn_off(l: u64) -> u64 { l * EMBED }
+/// Offset inside `DflashCard.norms` of layer `l`'s `post_attention_norm`.
+pub fn card_norm_post_off(l: u64) -> u64 { DFLASH_BLOCKS * EMBED + l * EMBED }
+/// Offset inside `DflashCard.norms` of the drafter's final norm (`w.norm` in basalt).
+pub fn card_norm_final_off() -> u64 { 2u64 * DFLASH_BLOCKS * EMBED }
+
+pub struct DflashCard {
+    pub live: bool,
+    /// Per layer conv projections as bf16 `[DFLASH_CONV_OUT][EMBED]` (ConvA, ConvF).
+    pub conv_a: Vec<cuda.Buffer>,
+    pub conv_f: Vec<cuda.Buffer>,
+    /// Per layer base kernels f32 `[4][EMBED]` (side 0/1 x tap 0/1) (base_a, base_f).
+    pub base_a: Vec<cuda.Buffer>,
+    pub base_f: Vec<cuda.Buffer>,
+    /// f32 norms: attn_norm 5E | post_attention_norm 5E | final_norm E.
+    pub norms: cuda.Buffer,
+    /// Per layer q_norm / k_norm f32 `[HEAD_DIM]` (attn_qk_prepare reads each at its buffer base).
+    pub q_norm: Vec<cuda.Buffer>,
+    pub k_norm: Vec<cuda.Buffer>,
+    /// BF16 selector: hidden projection `[rank][EMBED]`, codebooks `[VOCAB][rank]` each.
+    pub sel_h: cuda.Buffer,
+    pub pred: cuda.Buffer,
+    pub succ: cuda.Buffer,
+    /// 16-row block scratch (f32).
+    pub x: cuda.Buffer,
+    pub xn: cuda.Buffer,
+    pub dyn: cuda.Buffer,
+    pub bh: cuda.Buffer,
+    pub bq: cuda.Buffer,
+    pub bk: cuda.Buffer,
+    pub bv: cuda.Buffer,
+    pub bqo: cuda.Buffer,
+    pub bao: cuda.Buffer,
+    pub tmp: cuda.Buffer,
+    pub gate: cuda.Buffer,
+    pub up: cuda.Buffer,
+    pub h: cuda.Buffer,
+    pub hf: cuda.Buffer,
+    /// 15-row head/selector inputs (block rows 1..15, final-normed).
+    pub xh: cuda.Buffer,
+    pub logit: cuda.Buffer,
+    pub sel: cuda.Buffer,
+    pub lp: cuda.Buffer,
+    pub lp_scratch: cuda.Buffer,
+    /// 15 device i32 picks (the mask id, the block's row token) for row_logprobs.
+    pub picks: cuda.Buffer,
+    /// 1 f32 anchor slot (the candidate path's start token, bit-carried).
+    pub anchor: cuda.Buffer,
+    pub ids: cuda.Buffer,
+    pub conf: cuda.Buffer,
+}
+
+/// The empty (flag-off) card set: no allocation beyond the struct.
+pub fn dflash_card_empty() -> DflashCard {
+    let z = cuda.Buffer { handle: 0u64, bytes: 0u64 }
+    DflashCard {
+        live: false,
+        conv_a: Vec.with_capacity(0u64),
+        conv_f: Vec.with_capacity(0u64),
+        base_a: Vec.with_capacity(0u64),
+        base_f: Vec.with_capacity(0u64),
+        norms: z,
+        q_norm: Vec.with_capacity(0u64),
+        k_norm: Vec.with_capacity(0u64),
+        sel_h: z,
+        pred: z,
+        succ: z,
+        x: z,
+        xn: z,
+        dyn: z,
+        bh: z,
+        bq: z,
+        bk: z,
+        bv: z,
+        bqo: z,
+        bao: z,
+        tmp: z,
+        gate: z,
+        up: z,
+        h: z,
+        hf: z,
+        xh: z,
+        logit: z,
+        sel: z,
+        lp: z,
+        lp_scratch: z,
+        picks: z,
+        anchor: z,
+        ids: z,
+        conf: z,
+    }
+}
+
+/// f32 rows -> a bf16 card buffer, chunked through one 4 MB f32 staging buffer so the bf16 selector
+/// codebooks (207 MB each as f32) never need a full f32 copy on the card.
+priv fn dflash_card_bf16(src: [f32]) -> cuda.Buffer needs { cuda.Gpu } fails { cuda.Error } {
+    let n = src.len()
+    assert n > 0u64
+    assert n % 2u64 == 0u64
+    let dst = cuda.Gpu.alloc(n * 2u64)?
+    let chunk = 1048576u64
+    let tmp = cuda.Gpu.alloc(chunk * 4u64)?
+    let off: u64 = 0u64
+    while off < n {
+        let m = if n - off < chunk { n - off } else { chunk }
+        cuda.Gpu.upload_at(tmp, 0u64, src[off..off + m])?
+        let _ = cuda.Gpu.dflash_f32_to_bf16(dst, off, tmp, m)?
+        off = off + m
+    }
+    let _ = cuda.Gpu.release(tmp) catch { _ => () }
+    dst
+}
+
+/// Upload the BF16/F32 draft weights and allocate the 16-row block scratch, once (idempotent).
+pub fn dflash_card_init(mut card: DflashCard, w: DflashW) -> ()
+    needs { cuda.Gpu } fails { cuda.Error } {
+    if card.live {
+        return
+    }
+    if !w.live {
+        fail cuda.Error.SizeMismatch { expected: 1u64, actual: 0u64 }
+    }
+    for l in 0..DFLASH_BLOCKS {
+        let wa = conv_w_off(0u64, l)
+        card.conv_a.push(dflash_card_bf16(w.conv_w[wa..wa + DFLASH_CONV_OUT * EMBED])?)
+        let wf = conv_w_off(1u64, l)
+        card.conv_f.push(dflash_card_bf16(w.conv_w[wf..wf + DFLASH_CONV_OUT * EMBED])?)
+        let ba = conv_b_off(0u64, l)
+        let b1 = cuda.Gpu.alloc(2u64 * DFLASH_CONV_TAPS * EMBED * 4u64)?
+        cuda.Gpu.upload(b1, w.conv_base[ba..ba + 2u64 * DFLASH_CONV_TAPS * EMBED])?
+        card.base_a.push(b1)
+        let bf = conv_b_off(1u64, l)
+        let b2 = cuda.Gpu.alloc(2u64 * DFLASH_CONV_TAPS * EMBED * 4u64)?
+        cuda.Gpu.upload(b2, w.conv_base[bf..bf + 2u64 * DFLASH_CONV_TAPS * EMBED])?
+        card.base_f.push(b2)
+    }
+    let nh: Vec<f32> = Vec.with_capacity(DFLASH_CARD_NORMS)
+    for i in 0..DFLASH_BLOCKS * EMBED { nh.push(w.attn_norm[i]) }
+    for i in 0..DFLASH_BLOCKS * EMBED { nh.push(w.post_norm[i]) }
+    for i in 0..EMBED { nh.push(w.final_norm[i]) }
+    let nb = cuda.Gpu.alloc(DFLASH_CARD_NORMS * 4u64)?
+    cuda.Gpu.upload(nb, nh.view_of())?
+    card.norms = nb
+    for l in 0..DFLASH_BLOCKS {
+        let qb = cuda.Gpu.alloc(HEAD_DIM * 4u64)?
+        cuda.Gpu.upload(qb, w.q_norm[l * HEAD_DIM..(l + 1u64) * HEAD_DIM])?
+        card.q_norm.push(qb)
+        let kb = cuda.Gpu.alloc(HEAD_DIM * 4u64)?
+        cuda.Gpu.upload(kb, w.k_norm[l * HEAD_DIM..(l + 1u64) * HEAD_DIM])?
+        card.k_norm.push(kb)
+    }
+    card.sel_h = dflash_card_bf16(w.sel_hidden.view_of())?
+    card.pred = dflash_card_bf16(w.sel_pred.view_of())?
+    card.succ = dflash_card_bf16(w.sel_succ.view_of())?
+    // 16-row block scratch and the 15-row head/selector rows (block rows 1..15)
+    let n_walk = DFLASH_BLOCK - 1u64
+    card.x = cuda.Gpu.alloc(DFLASH_BLOCK * EMBED * 4u64)?
+    card.xn = cuda.Gpu.alloc(DFLASH_BLOCK * EMBED * 4u64)?
+    card.dyn = cuda.Gpu.alloc(DFLASH_BLOCK * DFLASH_CONV_OUT * 4u64)?
+    card.bh = cuda.Gpu.alloc(DFLASH_BLOCK * EMBED * 4u64)?
+    card.bq = cuda.Gpu.alloc(DFLASH_BLOCK * DFLASH_Q_DIM * 4u64)?
+    card.bk = cuda.Gpu.alloc(DFLASH_BLOCK * DFLASH_KV_DIM * 4u64)?
+    card.bv = cuda.Gpu.alloc(DFLASH_BLOCK * DFLASH_KV_DIM * 4u64)?
+    card.bqo = cuda.Gpu.alloc(DFLASH_BLOCK * DFLASH_Q_DIM * 4u64)?
+    card.bao = cuda.Gpu.alloc(DFLASH_BLOCK * DFLASH_Q_DIM * 4u64)?
+    card.tmp = cuda.Gpu.alloc(DFLASH_BLOCK * EMBED * 4u64)?
+    card.gate = cuda.Gpu.alloc(DFLASH_BLOCK * FFN * 4u64)?
+    card.up = cuda.Gpu.alloc(DFLASH_BLOCK * FFN * 4u64)?
+    card.h = cuda.Gpu.alloc(DFLASH_BLOCK * FFN * 4u64)?
+    card.hf = cuda.Gpu.alloc(DFLASH_BLOCK * EMBED * 4u64)?
+    card.xh = cuda.Gpu.alloc(n_walk * EMBED * 4u64)?
+    card.logit = cuda.Gpu.alloc(n_walk * VOCAB_ROWS * 4u64)?
+    card.sel = cuda.Gpu.alloc(n_walk * DFLASH_SEL_RANK * 4u64)?
+    card.lp = cuda.Gpu.alloc(n_walk * 130u64 * 4u64)?
+    let nc = (VOCAB + 2047u64) / 2048u64
+    card.lp_scratch = cuda.Gpu.alloc(n_walk * nc * 132u64 * 4u64)?
+    card.picks = cuda.Gpu.alloc(n_walk * 4u64)?
+    let pb: Vec<u8> = Vec.with_capacity(n_walk * 4u64)
+    for _ in 0..n_walk {
+        pb.push((DFLASH_MASK & 255u32).to_u8())
+        pb.push(((DFLASH_MASK >> 8u32) & 255u32).to_u8())
+        pb.push(((DFLASH_MASK >> 16u32) & 255u32).to_u8())
+        pb.push(((DFLASH_MASK >> 24u32) & 255u32).to_u8())
+    }
+    cuda.Gpu.upload_bytes(card.picks, pb.view_of())?
+    card.anchor = cuda.Gpu.alloc(4u64)?
+    card.ids = cuda.Gpu.alloc(n_walk * 4u64)?
+    card.conf = cuda.Gpu.alloc(n_walk * 4u64)?
+    card.live = true
+}
+
+/// Release every card buffer of a `DflashCard` (gate cleanup; the server keeps the card live).
+pub fn dflash_card_free(mut card: DflashCard) -> () needs { cuda.Gpu } {
+    if card.live {
+        for l in 0..card.conv_a.len() { let _ = cuda.Gpu.release(card.conv_a[l]) catch { _ => () } }
+        for l in 0..card.conv_f.len() { let _ = cuda.Gpu.release(card.conv_f[l]) catch { _ => () } }
+        for l in 0..card.base_a.len() { let _ = cuda.Gpu.release(card.base_a[l]) catch { _ => () } }
+        for l in 0..card.base_f.len() { let _ = cuda.Gpu.release(card.base_f[l]) catch { _ => () } }
+        for l in 0..card.q_norm.len() { let _ = cuda.Gpu.release(card.q_norm[l]) catch { _ => () } }
+        for l in 0..card.k_norm.len() { let _ = cuda.Gpu.release(card.k_norm[l]) catch { _ => () } }
+        let _ = cuda.Gpu.release(card.norms) catch { _ => () }
+        let _ = cuda.Gpu.release(card.sel_h) catch { _ => () }
+        let _ = cuda.Gpu.release(card.pred) catch { _ => () }
+        let _ = cuda.Gpu.release(card.succ) catch { _ => () }
+        let _ = cuda.Gpu.release(card.x) catch { _ => () }
+        let _ = cuda.Gpu.release(card.xn) catch { _ => () }
+        let _ = cuda.Gpu.release(card.dyn) catch { _ => () }
+        let _ = cuda.Gpu.release(card.bh) catch { _ => () }
+        let _ = cuda.Gpu.release(card.bq) catch { _ => () }
+        let _ = cuda.Gpu.release(card.bk) catch { _ => () }
+        let _ = cuda.Gpu.release(card.bv) catch { _ => () }
+        let _ = cuda.Gpu.release(card.bqo) catch { _ => () }
+        let _ = cuda.Gpu.release(card.bao) catch { _ => () }
+        let _ = cuda.Gpu.release(card.tmp) catch { _ => () }
+        let _ = cuda.Gpu.release(card.gate) catch { _ => () }
+        let _ = cuda.Gpu.release(card.up) catch { _ => () }
+        let _ = cuda.Gpu.release(card.h) catch { _ => () }
+        let _ = cuda.Gpu.release(card.hf) catch { _ => () }
+        let _ = cuda.Gpu.release(card.xh) catch { _ => () }
+        let _ = cuda.Gpu.release(card.logit) catch { _ => () }
+        let _ = cuda.Gpu.release(card.sel) catch { _ => () }
+        let _ = cuda.Gpu.release(card.lp) catch { _ => () }
+        let _ = cuda.Gpu.release(card.lp_scratch) catch { _ => () }
+        let _ = cuda.Gpu.release(card.picks) catch { _ => () }
+        let _ = cuda.Gpu.release(card.anchor) catch { _ => () }
+        let _ = cuda.Gpu.release(card.ids) catch { _ => () }
+        let _ = cuda.Gpu.release(card.conf) catch { _ => () }
+        card.live = false
+    }
+}
+
+/// One DFlash-2 block forward on the card over `card.x`'s 16 token rows at positions pos0..pos0+15
+/// (basalt `block_layers`, one block). Leaves the last layer's residual in `card.x`. The block's
+/// own keys/values are written into `ring` (the lane's card ring) at those positions per layer;
+/// the attention window is `[max(min_pos, pos0 - 2047), pos0 + 16)` non-causal.
+pub fn dflash_block_card(
+    dev: Dev,
+    w: DflashW,
+    card: DflashCard,
+    ring: DflashRing,
+    pos0: u64,
+) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    let rows = DFLASH_BLOCK
+    let cells = ring.cells
+    let min_pos = dflash_min_pos(ring.from, pos0)
+    let eps = DFLASH_EPS
+    for l in 0..DFLASH_BLOCKS {
+        // attention sublayer: conv prepare on the attention norm, pre-conv, q/k/v products
+        cuda.Gpu.res_norm64(card.xn, card.x, card.norms, card_norm_attn_off(l), EMBED, rows, eps)?
+        cuda.Gpu.dflash_bf16_gemm(card.conv_a[l], card.xn, card.dyn, DFLASH_CONV_OUT, EMBED, rows, 1u64)?
+        cuda.Gpu.dflash_conv2(card.xn, card.dyn, card.base_a[l], card.bh, rows, 0u64, 0u64, 0u64)?
+        let gq = dflash_group(df_blk(l, DF_ATTN_Q))
+        let gk = dflash_group(df_blk(l, DF_ATTN_K))
+        let gv = dflash_group(df_blk(l, DF_ATTN_V))
+        dev_product64(dev, gq.offset, gq.k, gq.rows, w.scale[df_blk(l, DF_ATTN_Q)], card.bh, card.bq, rows)?
+        dev_product64(dev, gk.offset, gk.k, gk.rows, w.scale[df_blk(l, DF_ATTN_K)], card.bh, card.bk, rows)?
+        dev_product64(dev, gv.offset, gv.k, gv.rows, w.scale[df_blk(l, DF_ATTN_V)], card.bh, card.bv, rows)?
+        cuda.Gpu.dflash_qk_prepare(card.bq, card.bk, card.bv, card.q_norm[l], card.k_norm[l],
+            card.bqo, ring.k, ring.v, rows, pos0, cells, l, eps)?
+        cuda.Gpu.dflash_attn(card.bqo, ring.k, ring.v, card.bao, l, cells, pos0, min_pos, rows)?
+        let go = dflash_group(df_blk(l, DF_ATTN_O))
+        dev_product64(dev, go.offset, go.k, go.rows, w.scale[df_blk(l, DF_ATTN_O)], card.bao, card.tmp, rows)?
+        cuda.Gpu.dflash_conv2(card.tmp, card.dyn, card.base_a[l], card.x, rows, 0u64, 1u64, 1u64)?
+        // FFN sublayer: post-attention norm, conv prepare, pre-conv, gate/up, SwiGLU, down
+        cuda.Gpu.res_norm64(card.xn, card.x, card.norms, card_norm_post_off(l), EMBED, rows, eps)?
+        cuda.Gpu.dflash_bf16_gemm(card.conv_f[l], card.xn, card.dyn, DFLASH_CONV_OUT, EMBED, rows, 1u64)?
+        cuda.Gpu.dflash_conv2(card.xn, card.dyn, card.base_f[l], card.bh, rows, 0u64, 0u64, 0u64)?
+        let gg = dflash_group(df_blk(l, DF_FFN_GATE))
+        let gu = dflash_group(df_blk(l, DF_FFN_UP))
+        let gd = dflash_group(df_blk(l, DF_FFN_DOWN))
+        dev_product64(dev, gg.offset, gg.k, gg.rows, w.scale[df_blk(l, DF_FFN_GATE)], card.bh, card.gate, rows)?
+        dev_product64(dev, gu.offset, gu.k, gu.rows, w.scale[df_blk(l, DF_FFN_UP)], card.bh, card.up, rows)?
+        cuda.Gpu.elem_silu64(card.h, card.gate, card.up, FFN, rows)?
+        dev_product64(dev, gd.offset, gd.k, gd.rows, w.scale[df_blk(l, DF_FFN_DOWN)], card.h, card.tmp, rows)?
+        cuda.Gpu.dflash_conv2(card.tmp, card.dyn, card.base_f[l], card.x, rows, 0u64, 1u64, 1u64)?
+    }
+}
+
+/// The full card propose: block embedding rows, the card block forward, final norm, the model head
+/// and selector hidden projection on block rows 1..15, row_logprobs and the greedy candidate_path
+/// walk. Returns `draft[0] = first` then the walked tokens (up to `max_k`), exactly the host
+/// `dflash_propose` / basalt `draft_blocks` output convention. `anchor` is the block row-0 token
+/// (`first`), `pos0` its position (the lane's `slots.pos`); `ring` is the lane's card ring already
+/// committed through pos0 - 1. `r` only supplies the embedding staging (`r.resid`, `r.embd_stage`).
+pub fn dflash_propose_card(
+    dev: Dev,
+    p: pack.Pack,
+    g: pack.Section,
+    w: DflashW,
+    mut card: DflashCard,
+    mut ring: DflashRing,
+    mut r: Res64,
+    anchor: u32,
+    pos0: u64,
+    first: u32,
+    max_k: u64,
+) -> Vec<u32>
+    needs { std.sys.Fs, cuda.Gpu, libm.Math }
+    fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, LoadError } {
+    if !w.live {
+        fail LoadError.NoTokens
+    }
+    if !ring.live {
+        ring = dflash_ring_new()?
+    }
+    dflash_card_init(mut card, w)?
+    assert max_k >= 1u64
+    let rows = DFLASH_BLOCK
+    let n_walk = rows - 1u64
+    // The block's token rows: the anchor, then the masks; the embedding rows are the block's input.
+    let toks: Vec<u32> = Vec.with_capacity(rows)
+    toks.push(anchor)
+    for _ in 1..rows {
+        toks.push(DFLASH_MASK)
+    }
+    embd_gpu_rows(mut r, p, g, toks.view_of())?
+    cuda.Gpu.copy_flat64(card.x, 0u64, r.resid, 0u64, rows * EMBED)?
+    dflash_block_card(dev, w, card, ring, pos0)?
+    // Final norm, then the model head and the selector hidden projection on block rows 1..15
+    // (row t's logits predict the token at pos0 + t; row 0 is the anchor itself).
+    cuda.Gpu.res_norm64(card.hf, card.x, card.norms, card_norm_final_off(), EMBED, rows, DFLASH_EPS)?
+    cuda.Gpu.copy_flat64(card.xh, 0u64, card.hf, EMBED, n_walk * EMBED)?
+    dev_product64(dev, global_offset(G_OUTPUT), EMBED, VOCAB_ROWS, global_scale(G_OUTPUT),
+        card.xh, card.logit, n_walk)?
+    cuda.Gpu.dflash_bf16_gemm(card.sel_h, card.xh, card.sel, DFLASH_SEL_RANK, EMBED, n_walk, 1u64)?
+    cuda.Gpu.dflash_row_logprobs(card.logit, n_walk, VOCAB, card.picks, DFLASH_SEL_TOPK,
+        card.lp, card.lp_scratch, VOCAB_ROWS)?
+    // The candidate path after the anchor: the anchor rides as the f32 bit carrier of `first`.
+    let av: Vec<f32> = Vec.with_capacity(1u64)
+    av.push(std.f32.from_bits(first))
+    cuda.Gpu.upload_at(card.anchor, 0u64, av.view_of())?
+    let walk_rows = if max_k > 1u64 { max_k - 1u64 } else { 0u64 }
+    let walk_rows = if walk_rows > n_walk { n_walk } else { walk_rows }
+    let draft: Vec<u32> = Vec.with_capacity(max_k)
+    draft.push(first)
+    if walk_rows > 0u64 {
+        cuda.Gpu.dflash_candidate_path(card.lp, 130u64, DFLASH_SEL_TOPK, card.sel, card.pred,
+            card.succ, DFLASH_SEL_RANK, VOCAB, card.anchor, walk_rows, card.ids, card.conf)?
+        let ids_h: Vec<f32> = blood_inference.zeros(walk_rows)
+        cuda.Gpu.download_at(mut ids_h.view_of_mut(), 0u64, card.ids, 0u64, walk_rows)?
+        for i in 0..walk_rows {
+            draft.push(ids_h[i].to_bits())
+        }
+    }
+    assert draft.len() >= 1u64
+    assert draft[0u64] == first
+    draft
+}

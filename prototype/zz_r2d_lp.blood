@@ -1,0 +1,429 @@
+// zz_r2d_lp.blood -- D2 stage 3b/4 gates for the card-side draft tail, ported from basalt:
+//   r2d lp g-f32-bf16:       dflash_f32_to_bf16 (wg::pack's bf16 rounding) at offsets 0 and 1024
+//   r2d lp g-row-logprobs:   dflash_row_logprobs (basalt src/kernels/cuda/logprobs.cu): the merge
+//                            output lse, pick logprob and top-16 ids/values vs the host reference
+//                            at n_vocab 4096 (random row and an all-zero tie row) and at the
+//                            real VOCAB 202048 / ld VOCAB_ROWS with its 99 chunks
+//   r2d lp g-candidate-path: dflash_candidate_path (basalt dense_ops_candidates.cuh greedy walk,
+//                            no CandidateDraw / sampling): picks, confidence softmax share and the
+//                            no-candidate row (prev -1) vs a host replica of the same math.
+//
+// GPU arms (need a free card; no pack needed). Run with
+//   blood test zz_r2d_lp.blood --release --show-output -k "r2d lp g-"
+// inside a GPU window.
+
+namespace glimmer
+
+priv fn r2l_val(seed: u64, r: u64, c: u64) -> f32 {
+    let h = (c * 2654435761u64 + r * 40503u64 + seed * 7919u64) % 2001u64
+    (h.to_f32() - 1000.0f32) * 0.001f32
+}
+
+/// Round-to-nearest-even f32 -> bf16 value (df_bf16x2 / wg::pack's bf16_bits: add 0x7FFF + lsb, cut).
+priv fn r2l_bf16_rn(x: f32) -> f32 {
+    let a = x.to_bits()
+    let r = a + 32767u32 + ((a >> 16u32) & 1u32)
+    std.f32.from_bits((r >> 16u32) << 16u32)
+}
+
+/// Pack two bf16-exact values as the u16 little-endian pair the kernel reads.
+priv fn r2l_pack2(lo: f32, hi: f32) -> f32 {
+    let l = lo.to_bits() >> 16u32
+    let h = hi.to_bits() >> 16u32
+    std.f32.from_bits((h << 16u32) | l)
+}
+
+// ------------------------------------------------------------------------------------------------
+// f32 -> bf16 conversion
+// ------------------------------------------------------------------------------------------------
+
+pub struct R2lBfStat {
+    pub bad: u64,
+    pub total: u64,
+    pub wabs: f32,
+}
+
+priv fn r2l_bf16_case(n: u64, off: u64, seed: u64) -> R2lBfStat
+    needs { cuda.Gpu } fails { cuda.Error } {
+    let xh: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        xh.push(r2l_val(seed, 0u64, i) * 3.5f32 + 0.001f32 * i.to_f32())
+    }
+    let nb = off + n
+    let sb = cuda.Gpu.alloc(n * 4u64)?
+    let db = cuda.Gpu.alloc(nb * 2u64)?
+    cuda.Gpu.upload(sb, xh.view_of())?
+    let _ = cuda.Gpu.dflash_f32_to_bf16(db, off, sb, n)?
+    // read back as f32 words (two bf16 each): off must be even
+    let words = nb / 2u64
+    let got: Vec<f32> = blood_inference.zeros(words)
+    cuda.Gpu.download(db, mut got.view_of_mut())?
+    let bad: u64 = 0u64
+    let wabs: f32 = 0.0f32
+    for i in 0..n {
+        let w = got[(off + i) / 2u64].to_bits()
+        let lo = w & 65535u32
+        let hi = (w >> 16u32) & 65535u32
+        let gotb = if ((off + i) % 2u64) == 0u64 { lo } else { hi }
+        let wantb = r2l_bf16_rn(xh[i]).to_bits() >> 16u32
+        if gotb != wantb { bad = bad + 1u64 }
+        let d = (std.f32.from_bits(gotb << 16u32) - xh[i]).abs()
+        if d > wabs { wabs = d }
+    }
+    R2lBfStat { bad: bad, total: n, wabs: wabs }
+}
+
+// ------------------------------------------------------------------------------------------------
+// row_logprobs
+// ------------------------------------------------------------------------------------------------
+
+pub struct R2lLpStat {
+    pub rel: f32,
+    pub pick_abs: f32,
+    pub val_abs: f32,
+    pub id_bad: u64,
+    pub val_bad: u64,
+    pub order_bad: u64,
+    pub rows: u64,
+}
+
+/// The host reference for one row: max, sum(exp(x - max)) in f32, and the top-k ids by repeated
+/// selection (ties keep the lower id, as df_lp_better's `i < bi`).
+priv fn r2l_lp_ref(x: [f32], ld: u64, r: u64, v: u64, top: u64) -> (f32, f32, Vec<u64>)
+    needs { libm.Math } {
+    let mx: f32 = -1.0e30f32
+    for c in 0..v {
+        let t = x[r * ld + c]
+        if t > mx { mx = t }
+    }
+    let sum: f32 = 0.0f32
+    for c in 0..v {
+        sum = sum + libm.Math.exp(x[r * ld + c] - mx)
+    }
+    let used: Vec<u8> = Vec.with_capacity(v)
+    for _ in 0..v { used.push(0u8) }
+    let ids: Vec<u64> = Vec.with_capacity(top)
+    for _ in 0..top {
+        let bi: u64 = 0u64
+        let bv: f32 = -1.0e30f32
+        let any = false
+        for c in 0..v {
+            if used[c] == 0u8 {
+                let t = x[r * ld + c]
+                if !any || t > bv {
+                    bi = c
+                    bv = t
+                    any = true
+                }
+            }
+        }
+        ids.push(bi)
+        used[bi] = 1u8
+    }
+    (mx, sum, ids)
+}
+
+priv fn r2l_lp_case(v: u64, ld: u64, seed: u64, zero: bool) -> R2lLpStat
+    needs { cuda.Gpu, libm.Math } fails { cuda.Error } {
+    let rows = 2u64
+    let top = DFLASH_SEL_TOPK
+    let xh: Vec<f32> = Vec.with_capacity(rows * ld)
+    for r in 0..rows {
+        for c in 0..ld {
+            let t = if zero {
+                0.0f32
+            } else if r == 0u64 {
+                if c == 50000u64 && c < v { 4.0f32 } else { r2l_val(seed, r, c) * 3.0f32 }
+            } else {
+                r2l_val(seed + 5u64, r, c) * 3.0f32
+            }
+            xh.push(t)
+        }
+    }
+    let pick0 = 17u64
+    let pick1 = v - 1u64
+    let pb: Vec<u8> = Vec.with_capacity(rows * 4u64)
+    let p0 = pick0.to_u32()
+    pb.push((p0 & 255u32).to_u8())
+    pb.push(((p0 >> 8u32) & 255u32).to_u8())
+    pb.push(((p0 >> 16u32) & 255u32).to_u8())
+    pb.push(((p0 >> 24u32) & 255u32).to_u8())
+    let p1 = pick1.to_u32()
+    pb.push((p1 & 255u32).to_u8())
+    pb.push(((p1 >> 8u32) & 255u32).to_u8())
+    pb.push(((p1 >> 16u32) & 255u32).to_u8())
+    pb.push(((p1 >> 24u32) & 255u32).to_u8())
+    let lb = cuda.Gpu.alloc(rows * ld * 4u64)?
+    let pickb = cuda.Gpu.alloc(rows * 4u64)?
+    let ob = cuda.Gpu.alloc(rows * 130u64 * 4u64)?
+    let nc = (v + 2047u64) / 2048u64
+    let sb = cuda.Gpu.alloc(rows * nc * 132u64 * 4u64)?
+    cuda.Gpu.upload(lb, xh.view_of())?
+    cuda.Gpu.upload_bytes(pickb, pb.view_of())?
+    cuda.Gpu.dflash_row_logprobs(lb, rows, v, pickb, top, ob, sb, ld)?
+    let got: Vec<f32> = blood_inference.zeros(rows * 130u64)
+    cuda.Gpu.download_at(mut got.view_of_mut(), 0u64, ob, 0u64, rows * 130u64)?
+    let rel: f32 = 0.0f32
+    let pick_abs: f32 = 0.0f32
+    let val_abs: f32 = 0.0f32
+    let id_bad: u64 = 0u64
+    let val_bad: u64 = 0u64
+    let order_bad: u64 = 0u64
+    for r in 0..rows {
+        let (mx, sum, ids) = r2l_lp_ref(xh.view_of(), ld, r, v, top)
+        let lse = got[r * 130u64 + 1u64]
+        let got_sum = libm.Math.exp(lse - mx)
+        let rl = (got_sum - sum).abs() / sum
+        if rl > rel { rel = rl }
+        let pick = if r == 0u64 { pick0 } else { pick1 }
+        let want_pick = xh[r * ld + pick] - lse
+        let pa = (got[r * 130u64] - want_pick).abs()
+        if pa > pick_abs { pick_abs = pa }
+        for j in 0..top {
+            let got_id = got[r * 130u64 + 2u64 + 2u64 * j].to_bits()
+            let got_val = got[r * 130u64 + 3u64 + 2u64 * j]
+            let want_id = ids[j]
+            if got_id.to_u64() != want_id { id_bad = id_bad + 1u64 }
+            if got_id.to_u64() < v {
+                let want_val = xh[r * ld + got_id.to_u64()] - lse
+                let dv = (got_val - want_val).abs()
+                if dv > val_abs { val_abs = dv }
+                if dv > 2.0e-5f32 { val_bad = val_bad + 1u64 }
+            } else {
+                val_bad = val_bad + 1u64
+            }
+            if j > 0u64 {
+                let prev = got[r * 130u64 + 1u64 + 2u64 * j]
+                if got_val > prev + 1.0e-6f32 { order_bad = order_bad + 1u64 }
+            }
+        }
+    }
+    R2lLpStat {
+        rel: rel, pick_abs: pick_abs, val_abs: val_abs,
+        id_bad: id_bad, val_bad: val_bad, order_bad: order_bad, rows: rows,
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// candidate_path
+// ------------------------------------------------------------------------------------------------
+
+pub struct R2lCpStat {
+    pub id_bad: u64,
+    pub conf_abs: f32,
+    pub rows: u64,
+}
+
+/// The host replica of the kernel's 32-lane candidate dot: lane l sums i = l, l+32, ... with
+/// `ph = pred[prev][i] * h[p][i]`, `v += ph * succ[cand][i]`, then the xor butterfly reduction.
+priv fn r2l_cp_dot(predf: [f32], succf: [f32], hf: [f32], rank: u64, prev: u64, cand: u64,
+    p: u64) -> f32 {
+    let cur: Vec<f32> = Vec.with_capacity(32u64)
+    for l in 0..32u64 {
+        let v: f32 = 0.0f32
+        let i = l
+        while i < rank {
+            let ph = predf[prev * rank + i] * hf[p * rank + i]
+            v = v + ph * succf[cand * rank + i]
+            i = i + 32u64
+        }
+        cur.push(v)
+    }
+    let o = 16u64
+    while o > 0u64 {
+        let nxt: Vec<f32> = Vec.with_capacity(32u64)
+        for l in 0..32u64 { nxt.push(cur[l] + cur[l ^ o]) }
+        cur = nxt
+        o = o >> 1u64
+    }
+    cur[0u64]
+}
+
+/// The host replica of the greedy candidate walk (basalt candidate_path_kernel, greedy branch):
+/// candidate_score = lp + selector dot, greedy argmax (ties to the lower index, NaN skipped),
+/// confidence = softmax(score)[best], prev = picked id; a row with no valid candidate yields
+/// id 0 and confidence 0 and leaves prev -1.
+priv fn r2l_cp_ref(lp: [f32], top: u64, hf: [f32], predf: [f32], succf: [f32], rank: u64, n: u64,
+    anchor: i64) -> (Vec<u32>, Vec<f32>) needs { libm.Math } {
+    let ids: Vec<u32> = Vec.with_capacity(n)
+    let confs: Vec<f32> = Vec.with_capacity(n)
+    let prev: i64 = anchor
+    for p in 0..n {
+        let base = p * 130u64
+        let scores: Vec<f32> = Vec.with_capacity(top)
+        let cands: Vec<i64> = Vec.with_capacity(top)
+        for k in 0..top {
+            // an invalid candidate is carried as a negative int bit pattern (the gate's rows use
+            // -1.0f -> 0xBF800000); the high bit set means invalid
+            let b = lp[base + 2u64 + 2u64 * k].to_bits()
+            let cand = if (b >> 31u32) != 0u32 { -1i64 } else { b.to_i64() }
+            cands.push(cand)
+            if cand >= 0i64 {
+                let dv: f32 = 0.0f32
+                if prev >= 0i64 {
+                    dv = r2l_cp_dot(predf, succf, hf, rank, prev.to_u64(), cand.to_u64(), p)
+                }
+                let sc = lp[base + 3u64 + 2u64 * k] + dv
+                scores.push(sc)
+            } else {
+                scores.push(-1.0e30f32)
+            }
+        }
+        let bi: i64 = -1i64
+        let bs: f32 = -1.0e30f32
+        for k in 0..top {
+            if cands[k] < 0i64 { continue }
+            let sc = scores[k]
+            let nan = sc != sc
+            if !nan && (bi < 0i64 || sc > bs) {
+                bi = k.to_i64()
+                bs = sc
+            }
+        }
+        if bi >= 0i64 {
+            let z: f32 = 0.0f32
+            for k in 0..top {
+                let sc = scores[k]
+                if sc > -1.0e30f32 {
+                    z = z + libm.Math.exp(sc - bs)
+                }
+            }
+            ids.push(cands[bi.to_u64()].to_u32())
+            confs.push(1.0f32 / z)
+            prev = cands[bi.to_u64()]
+        } else {
+            ids.push(0u32)
+            confs.push(0.0f32)
+            prev = -1i64
+        }
+    }
+    (ids, confs)
+}
+
+priv fn r2l_cp_case(seed: u64) -> R2lCpStat
+    needs { cuda.Gpu, libm.Math, std.sys.Stdio } fails { cuda.Error, std.sys.IoError } {
+    let rank = 64u64
+    let vocab_t = 128u64
+    let top = 8u64
+    let n = 4u64
+    let anchor_id = 5u64
+    // bf16-exact codebooks and f32 hidden rows
+    let predf: Vec<f32> = Vec.with_capacity(vocab_t * rank)
+    let succf: Vec<f32> = Vec.with_capacity(vocab_t * rank)
+    for v in 0..vocab_t {
+        for i in 0..rank {
+            predf.push(r2l_bf16_rn(r2l_val(seed, v, i) * 0.5f32))
+            succf.push(r2l_bf16_rn(r2l_val(seed + 1u64, v, i) * 0.5f32))
+        }
+    }
+    let hf: Vec<f32> = Vec.with_capacity(n * rank)
+    for p in 0..n {
+        for i in 0..rank {
+            hf.push(r2l_val(seed + 2u64, p, i) * 1.5f32)
+        }
+    }
+    let wp: Vec<f32> = Vec.with_capacity(vocab_t * rank / 2u64)
+    let ws: Vec<f32> = Vec.with_capacity(vocab_t * rank / 2u64)
+    for i in 0..vocab_t * rank / 2u64 {
+        wp.push(r2l_pack2(predf[2u64 * i], predf[2u64 * i + 1u64]))
+        ws.push(r2l_pack2(succf[2u64 * i], succf[2u64 * i + 1u64]))
+    }
+    // lp rows: row 2 has no valid candidate, the others walk with the drop as it comes
+    let lp: Vec<f32> = Vec.with_capacity(n * 130u64)
+    for p in 0..n {
+        for _ in 0..130u64 { lp.push(0.0f32) }
+        if p != 2u64 {
+            for k in 0..top {
+                let id = (p * 29u64 + k * 13u64 + 3u64) % vocab_t
+                let val = -0.5f32 * k.to_f32() - 0.05f32 * p.to_f32()
+                    + 0.3f32 * r2l_val(seed + 3u64, p, k)
+                lp[p * 130u64 + 2u64 + 2u64 * k] = std.f32.from_bits(id.to_u32())
+                lp[p * 130u64 + 3u64 + 2u64 * k] = val
+            }
+        } else {
+            for k in 0..top {
+                lp[p * 130u64 + 2u64 + 2u64 * k] = -1.0f32
+            }
+        }
+    }
+    let av: Vec<f32> = Vec.with_capacity(1u64)
+    av.push(std.f32.from_bits(anchor_id.to_u32()))
+    let lpb = cuda.Gpu.alloc(n * 130u64 * 4u64)?
+    let hb = cuda.Gpu.alloc(n * rank * 4u64)?
+    let pb = cuda.Gpu.alloc(vocab_t * rank * 2u64)?
+    let sb = cuda.Gpu.alloc(vocab_t * rank * 2u64)?
+    let ab = cuda.Gpu.alloc(4u64)?
+    let idb = cuda.Gpu.alloc(n * 4u64)?
+    let cfb = cuda.Gpu.alloc(n * 4u64)?
+    cuda.Gpu.upload(lpb, lp.view_of())?
+    cuda.Gpu.upload(hb, hf.view_of())?
+    cuda.Gpu.upload(pb, wp.view_of())?
+    cuda.Gpu.upload(sb, ws.view_of())?
+    cuda.Gpu.upload(ab, av.view_of())?
+    cuda.Gpu.dflash_candidate_path(lpb, 130u64, top, hb, pb, sb, rank, vocab_t, ab, n, idb, cfb)?
+    let got_ids: Vec<f32> = blood_inference.zeros(n)
+    let got_conf: Vec<f32> = blood_inference.zeros(n)
+    cuda.Gpu.download(idb, mut got_ids.view_of_mut())?
+    cuda.Gpu.download(cfb, mut got_conf.view_of_mut())?
+    let (want_ids, want_conf) = r2l_cp_ref(lp.view_of(), top, hf.view_of(), predf.view_of(),
+        succf.view_of(), rank, n, anchor_id.to_i64())
+    let id_bad: u64 = 0u64
+    let conf_abs: f32 = 0.0f32
+    for p in 0..n {
+        if got_ids[p].to_bits() != want_ids[p] { id_bad = id_bad + 1u64 }
+        let cd = (got_conf[p] - want_conf[p]).abs()
+        if cd > conf_abs { conf_abs = cd }
+    }
+    R2lCpStat { id_bad: id_bad, conf_abs: conf_abs, rows: n }
+}
+
+// ------------------------------------------------------------------------------------------------
+// arms
+// ------------------------------------------------------------------------------------------------
+
+test "r2d lp g-f32-bf16 (GPU): dflash_f32_to_bf16 matches host bf16 RNE at offsets 0 and 1024" {
+    provide { std.sys.Host, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let s0 = r2l_bf16_case(512u64, 0u64, 21u64) catch { failure => fail failure }
+        std.sys.Stdio.write_out("  r2d lp g-f32-bf16 off0 n512: bad ${s0.bad} wabs ${s0.wabs}\n")?
+        assert s0.bad == 0u64
+        let s1 = r2l_bf16_case(512u64, 1024u64, 22u64) catch { failure => fail failure }
+        std.sys.Stdio.write_out("  r2d lp g-f32-bf16 off1024 n512: bad ${s1.bad} wabs ${s1.wabs}\n")?
+        assert s1.bad == 0u64
+    }
+}
+
+test "r2d lp g-row-logprobs (GPU): dflash_row_logprobs host logsumexp + top-16 at n_vocab 4096 (random, zero row) and VOCAB 202048" {
+    provide { std.sys.Host, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let s0 = r2l_lp_case(4096u64, 4096u64, 31u64, false) catch { failure => fail failure }
+        std.sys.Stdio.write_out("  r2d lp g-row-logprobs v4096 random: rel ${s0.rel} pick_abs ${s0.pick_abs} val_abs ${s0.val_abs} id_bad ${s0.id_bad} val_bad ${s0.val_bad} order_bad ${s0.order_bad}\n")?
+        assert s0.rel < 5.0e-4f32
+        assert s0.pick_abs < 2.0e-5f32
+        assert s0.val_abs < 2.0e-5f32
+        assert s0.id_bad == 0u64
+        assert s0.val_bad == 0u64
+        assert s0.order_bad == 0u64
+        let s1 = r2l_lp_case(4096u64, 4096u64, 32u64, true) catch { failure => fail failure }
+        std.sys.Stdio.write_out("  r2d lp g-row-logprobs v4096 zero row: rel ${s1.rel} pick_abs ${s1.pick_abs} val_abs ${s1.val_abs} id_bad ${s1.id_bad} val_bad ${s1.val_bad} order_bad ${s1.order_bad}\n")?
+        assert s1.rel < 5.0e-4f32
+        assert s1.id_bad == 0u64
+        assert s1.val_bad == 0u64
+        assert s1.order_bad == 0u64
+        let s2 = r2l_lp_case(VOCAB, VOCAB_ROWS, 33u64, false) catch { failure => fail failure }
+        std.sys.Stdio.write_out("  r2d lp g-row-logprobs VOCAB: rel ${s2.rel} pick_abs ${s2.pick_abs} val_abs ${s2.val_abs} id_bad ${s2.id_bad} val_bad ${s2.val_bad} order_bad ${s2.order_bad}\n")?
+        assert s2.rel < 5.0e-4f32
+        assert s2.pick_abs < 2.0e-5f32
+        assert s2.val_abs < 2.0e-5f32
+        assert s2.id_bad == 0u64
+        assert s2.val_bad == 0u64
+        assert s2.order_bad == 0u64
+    }
+}
+
+test "r2d lp g-candidate-path (GPU): dflash_candidate_path greedy walk vs host replica (chain, no-candidate row)" {
+    provide { std.sys.Host, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let s = r2l_cp_case(41u64) catch { failure => fail failure }
+        std.sys.Stdio.write_out("  r2d lp g-candidate-path rank64 v128 top8 n4: id_bad ${s.id_bad} conf_abs ${s.conf_abs}\n")?
+        assert s.id_bad == 0u64
+        assert s.conf_abs < 1.0e-4f32
+    }
+}
