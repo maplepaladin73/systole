@@ -1,0 +1,77 @@
+/// zz_s58_embd_read -- gate for the D2-1 embedding read change (contiguous-run `read_at` of the
+/// code plane instead of one pread+alloc per token row in `embd_gpu_rows`). The GPU dequant output
+/// must be bit-identical to the host `rows_nvfp4` path for: (a) a scattered token set (the old
+/// path's shape, 128 rows), (b) a contiguous run (1..128), and (c) a run mixed with a gap.
+/// Run in a GPU window with BLOOD_PACK set; same harness as zz_s30_prefill_overlap.blood.
+///
+///   BLOOD_EMBD_GPU=1 BLOOD_PACK=<pack> blood test zz_s58_embd_read.blood --release --show-output
+namespace glimmer
+
+priv fn s58_worst(a: [f32], aoff: u64, b: [f32], boff: u64, n: u64) -> f32 {
+    let w = 0.0f32
+    for i in 0..n {
+        let d = a[aoff + i] - b[boff + i]
+        let ad = if d < 0.0f32 { -d } else { d }
+        if ad > w { w = ad }
+    }
+    w
+}
+
+test "s58 GPU: embd_gpu_rows contiguous/scattered reads are bit-identical to rows_nvfp4" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = glimmer.dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
+        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
+        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+
+        // warm NVRTC (norms/gates load like zz_s30)
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
+        let r64w = res64_new() catch { failure => { p.close()?; fail failure } }
+        let kw0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let kw1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let toksw: Vec<u32> = Vec.with_capacity(64u64)
+        for i in 0..64u64 { toksw.push(900u32 + i.to_u32()) }
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+        let _ = forward_prefill64(mut r64w, mut kw0, mut kw1, dev, p, g, toksw.view_of(), 0u64,
+            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+            false, true, false) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
+            4242u32, 279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32]
+
+        // (a) scattered: the old path's shape (128 tokens cycling 16 values).
+        let ts: Vec<u32> = Vec.with_capacity(128u64)
+        for i in 0..128u64 { ts.push(base[i % 16u64]) }
+        // (b) contiguous run: 128 consecutive token ids.
+        let tc: Vec<u32> = Vec.with_capacity(128u64)
+        for i in 0..128u64 { tc.push(5000u32 + i.to_u32()) }
+        // (c) run with a gap: 0..63, then 4096..4159.
+        let tg: Vec<u32> = Vec.with_capacity(128u64)
+        for i in 0..64u64 { tg.push(i.to_u32()) }
+        for i in 0..64u64 { tg.push(4096u32 + i.to_u32()) }
+
+        let names: [str; 3] = ["scattered", "contiguous", "gap"]
+        let sets: [Vec<u32>; 3] = [ts, tc, tg]
+        for k in 0..3 {
+            let tk = sets[k]
+            let rx = res64_new_sized(128u64, 128u64) catch { failure => { p.close()?; fail failure } }
+            let _ = embd_gpu_rows(mut rx, p, g, tk.view_of()) catch { failure => { p.close()?; fail failure } }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+            let got: Vec<f32> = blood_inference.zeros(128u64 * EMBED)
+            let _ = cuda.Gpu.download_at(mut got.view_of_mut(), 0u64, rx.resid, 0u64, 128u64 * EMBED) catch { failure => { p.close()?; fail failure } }
+            let want = rows_nvfp4(p, g, global_offset(G_TOKEN_EMBD), EMBED, VOCAB_ROWS, tk.view_of(),
+                global_scale(G_TOKEN_EMBD)) catch { failure => { p.close()?; fail failure } }
+            let worst = s58_worst(got.view_of(), 0u64, want.view_of(), 0u64, 128u64 * EMBED)
+            std.sys.Stdio.write_out("  s58 arm ${names[k]} worst=${worst}\n") catch { _ => () }
+            assert worst == 0.0f32
+        }
+        p.close()?
+    }
+}
