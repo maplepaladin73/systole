@@ -183,6 +183,12 @@ test "s34 the spec default flag reads the environment (BLOOD_SPEC_DEFAULT)" {
     }
 }
 
+test "s35 the spec default banner note follows the flag" {
+    assert spec_default_note4("on").contains("greedy requests without spec opt in")
+    assert spec_default_note4("off") == "a request spec:true opts its lane in"
+    assert spec_default_note4("") == "a request spec:true opts its lane in"
+}
+
 test "s35 the verify w8a16 flag reads the environment (BLOOD_VERIFY_W8A16)" {
     // the env reader mirrors the parse; default off keeps the TMA path
     provide { std.sys.Host } {

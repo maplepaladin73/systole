@@ -1371,6 +1371,13 @@ pub fn serve16(port: i32)
 /// free lane per iteration, one prefill chunk per iteration at the duty-cycled rate, then one step
 /// for every lane -- four lanes through one `gemm_nvfp4_w4a16` read of the weights at width 4, eight
 /// lanes through one `gemm_nvfp4_w8a16` read at width 8 when all eight are live.
+/// The one-line note after BLOOD_SPEC_DEFAULT in the startup banner: with the default on, a greedy
+/// request that omits `spec` opts in; with it off, only an explicit `spec: true` does.
+pub fn spec_default_note4(sd: str) -> str {
+    if sd == "on" { return "greedy requests without spec opt in; explicit spec:false keeps them out" }
+    "a request spec:true opts its lane in"
+}
+
 fn serve_lanes(port: i32, lanes: u64)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock, net.Sys }
     fails { std.sys.IoError, std.Malformed, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError, net.Error } {
@@ -1627,7 +1634,7 @@ fn serve_lanes(port: i32, lanes: u64)
         let sg4 = spec_gate_env()
         let so4 = if spec_fold_on() { "on" } else { "off" }
         let sd4 = if spec_default_on() { "on" } else { "off" }
-        std.sys.Stdio.write_out("  spec: BLOOD_SPEC_K=${spec_k4} BLOOD_SPEC_W=${spec_w4} BLOOD_SPEC_ALWAYS=${sa4} BLOOD_SPEC_FEED=${sf4} BLOOD_SPEC_GATE=${sg4} BLOOD_SPEC_FOLD=${so4} BLOOD_SPEC_DEFAULT=${sd4} (a request spec:true opts its lane in)\n") catch { _ => () }
+        std.sys.Stdio.write_out("  spec: BLOOD_SPEC_K=${spec_k4} BLOOD_SPEC_W=${spec_w4} BLOOD_SPEC_ALWAYS=${sa4} BLOOD_SPEC_FEED=${sf4} BLOOD_SPEC_GATE=${sg4} BLOOD_SPEC_FOLD=${so4} BLOOD_SPEC_DEFAULT=${sd4} (${spec_default_note4(sd4)})\n") catch { _ => () }
         let pick = sched.pick
         let base_duty = sched.duty
         let target_ms = sched.target_ms
