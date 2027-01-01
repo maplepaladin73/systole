@@ -221,11 +221,10 @@ test "prefill and one token of continuation match one pass over all five" {
 
         // four prefilled, then one continued at position 4
         let split = kv_new_sized(1u64, FIXTURE_TOKENS.len(), KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let caps: Vec<f32> = Vec.with_capacity(2u64 * 6656u64)
         let head: [u32; 4] = [FIXTURE_TOKENS[0], FIXTURE_TOKENS[1], FIXTURE_TOKENS[2], FIXTURE_TOKENS[3]]
         let last: [u32; 1] = [FIXTURE_TOKENS[4]]
-        let _pre = forward_at(fresh, p, gguf, head, 0u64, mut trace, mut split, mut spent, mut caps) catch { failure => { p.close()?; fail failure } }
-        let stepped = forward_at(fresh, p, gguf, last, 4u64, mut trace, mut split, mut spent, mut caps) catch { failure => { p.close()?; fail failure } }
+        let _pre = forward_at(fresh, p, gguf, head, 0u64, mut trace, mut split, mut spent) catch { failure => { p.close()?; fail failure } }
+        let stepped = forward_at(fresh, p, gguf, last, 4u64, mut trace, mut split, mut spent) catch { failure => { p.close()?; fail failure } }
         kv_free(split)
         p.close()?
 

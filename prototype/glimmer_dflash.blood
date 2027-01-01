@@ -901,17 +901,10 @@ pub fn draft_tap_slot(l: u64) -> u64 {
     n
 }
 
-/// Whether the pass-0 loop captures tap layer `l`. Layers 1 and 13 are final in pass 0 in both
-/// loop modes. With the loop on (`looping` true) layers 25, 37 and 49 are final in the core and
-/// coda loops and are captured there instead. With the loop off (`!looping`, the production
-/// setting) pass 0 runs the whole model (`l = 0..N_LAYER`), so 25, 37 and 49 are final in pass 0
-/// and must be captured there too.
-pub fn draft_tap_pass0(l: u64, looping: bool) -> bool {
-    if l == 1u64 || l == 13u64 {
-        true
-    } else {
-        !looping && (l == 25u64 || l == 37u64 || l == 49u64)
-    }
+/// Whether pass 0 captures tap layer `l`. Pass 0 runs the whole model (`l = 0..N_LAYER`),
+/// so the five tap layers 1, 13, 25, 37 and 49 are final there.
+pub fn draft_tap_pass0(l: u64) -> bool {
+    l == 1u64 || l == 13u64 || l == 25u64 || l == 37u64 || l == 49u64
 }
 
 /// Copy the last `min(rows, cap)` of `rows` contiguous residual rows of `EMBED` f32 from `src`

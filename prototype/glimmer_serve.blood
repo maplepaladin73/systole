@@ -27,10 +27,7 @@ fn generate(
     p: pack.Pack,
     g: pack.Section,
     mut kv: KvCache,
-    mut kv1: KvCache,
     mut r: Res,
-    w: RunW,
-    lctx: LoopDev,
     prompt: [u32],
     max_new: u64,
     temperature: f32,
@@ -48,7 +45,7 @@ fn generate(
     // The phase recorder is off while serving; it exists so a measurement can say where a token's time
     // goes without a second copy of this orchestration.
     let tail: Vec<f32> = Vec.with_capacity(0u64)
-    let logits = forward_looped_res(mut r, dev, p, g, prompt, 0u64, mut kv, mut kv1, w, lctx, false, mut sink,
+    let logits = forward_looped_res(mut r, dev, p, g, prompt, 0u64, mut kv, false,
         mut tail, lane)?
     let prefill_done = std.sys.Clock.now()
     let position = prompt.len()
@@ -59,8 +56,8 @@ fn generate(
         out.push(tok.to_u32())
         // one token of work, at the position it belongs to
         let one: [u32; 1] = [tok.to_u32()]
-        let next = forward_looped_res(mut r, dev, p, g, one, position + t, mut kv, mut kv1, w, lctx, false,
-            mut sink, mut tail, lane)?
+        let next = forward_looped_res(mut r, dev, p, g, one, position + t, mut kv, false,
+            mut tail, lane)?
         logits = next
         t = t + 1u64
     }
@@ -127,7 +124,7 @@ pub struct Answer {
 
 /// Everything a request can ask for, decided from the parsed head and body alone — no socket, so this is
 /// testable directly.
-pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, mut kv: KvCache, mut kv1: KvCache, mut r: Res, w: RunW, lctx: LoopDev, raw: [u8], lane: u64) -> Answer
+pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, mut kv: KvCache, mut r: Res, raw: [u8], lane: u64) -> Answer
     needs { std.sys.Fs, std.sys.Env, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError } {
     let .Some(h) = parse_head(raw) else {
@@ -137,7 +134,7 @@ pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, mut kv: KvCache, mut kv1:
     let is_post = is_method(raw, h, text_bytes("post").view_of())
 
     if is_get && is_path(raw, h, text_bytes("/health").view_of()) {
-        return Answer { status: "200 OK", body: "{\"ok\":true,\"engine\":\"blood\",\"loop\":\"on\",\"tokenizer\":\"not applied\"}" }
+        return Answer { status: "200 OK", body: "{\"ok\":true,\"engine\":\"blood\",\"tokenizer\":\"not applied\"}" }
     }
     if is_get && is_path(raw, h, text_bytes("/v1/models").view_of()) {
         return Answer {
@@ -159,7 +156,7 @@ pub fn answer(dev: Dev, p: pack.Pack, g: pack.Section, mut kv: KvCache, mut kv1:
         let max_new = json_u64(body, text_bytes("max_tokens").view_of()) ?? 16u64
         let temperature = json_f64(body, text_bytes("temperature").view_of()) ?? 0.0f64
         let seed = json_u64(body, text_bytes("seed").view_of()) ?? 1u64
-        let done = generate(dev, p, g, mut kv, mut kv1, mut r, w, lctx, prompt.view_of(), max_new, temperature.to_f32(), seed, lane)?
+        let done = generate(dev, p, g, mut kv, mut r, prompt.view_of(), max_new, temperature.to_f32(), seed, lane)?
         return Answer { status: "200 OK", body: completion_json(done) }
     }
     Answer { status: "404 Not Found", body: "{\"error\":\"no such route\"}" }
@@ -184,13 +181,8 @@ pub fn serve(port: i32)
         std.sys.Stdio.write_out("  uploaded ${n} four-bit tensors\n")?
         // vibe/attn-prec (BLOOD_KV_I16, default off): int16 windowed rings.
         let kv = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, 0u64, N_LAYER, kv_i16_on(), kv_paged_on(), kv_fp8_on(), prefill_chunk_wide())?
-        // The second cache serves only the core pass — layers CORE_START..CORE_END — so it allocates
-        // those and no others. With NVFP4 on the 13 global layers (P2) at four lanes two full caches
-        // would be 8189116416 B of KV; a full cache plus a core-only one is 5354422272 B.
-        let kv1 = kv_new_ranged_auto_fp4(1u64, KV_CONTEXT, KV_RING, CORE_START, CORE_END, kv_i16_on(), kv_paged_on(), kv_fp8_on(), prefill_chunk_wide())?
         let full_bytes = kv_bytes(kv)
-        let core_bytes = kv_bytes(kv1)
-        std.sys.Stdio.write_out("  kv bytes: full ${full_bytes}, core only ${core_bytes}\n")?
+        std.sys.Stdio.write_out("  kv bytes: full ${full_bytes}\n")?
         if kv_paged_on() {
             let lane_full = kv_lane_bytes_full(kv, 0u64)
             let lane_now = kv_lane_bytes_actual(kv, 0u64)
@@ -209,14 +201,10 @@ pub fn serve(port: i32)
             let delta = d16 - d8
             std.sys.Stdio.write_out("  kv i16 rings: +${delta} B (+${delta / 1048576u64} MiB) at 1 lane, cap ${KV_CONTEXT}, ring ${KV_RING} (windowed layers int16 1040 B/pos vs int8 528 B/pos)\n")?
         }
-        let lctx = loop_dev(true)?
-        let gk = golden_open("tools/loop_ckpt")?
-        let w = loop_run_load(gk, lctx, 1.0f32)?
-        // The resident path's buffers, its 5.5 MB of norm weights and the adapter's 112 gates: once, at
-        // startup, because none of them change.
+        // The resident path's buffers and its 5.5 MB of norm weights: once, at startup, because none
+        // of them change.
         let r = res_new()?
         let r = res_load_norms(mut r, p, g)?
-        let r = res_load_gates(mut r, w)?
         let l = net.listen(port, false, 8)?
         std.sys.Stdio.write_out("  serving on 127.0.0.1:${port}\n")?
         let running = true
@@ -224,7 +212,7 @@ pub fn serve(port: i32)
             let c = net.accept(l)?
             net.set_timeout(c, 300000i32)?
             let raw = read_request(c)?
-            let a = answer(dev, p, g, mut kv, mut kv1, mut r, w, lctx, raw.view_of(), 0u64)?
+            let a = answer(dev, p, g, mut kv, mut r, raw.view_of(), 0u64)?
             let text = reply(a.status, a.body)
             net.write_all(c, text_bytes(text).view_of())?
             net.close(c)?

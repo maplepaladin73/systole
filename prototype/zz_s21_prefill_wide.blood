@@ -51,14 +51,11 @@ test "s21 wide-chunk prefill (512/2048): parity vs chunk-64, wrapped-ring arm, r
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
 
         let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
 
         let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
             4242u32, 279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32]
@@ -71,17 +68,17 @@ test "s21 wide-chunk prefill (512/2048): parity vs chunk-64, wrapped-ring arm, r
         let rw = res64_new_sized(512u64, 512u64) catch { failure => { p.close()?; fail failure } }
         let wa0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let wa1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let wide = forward_prefill64(mut rw, mut wa0, mut wa1, dev, p, g,
-            toks[0u64..512u64], 0u64, w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, mut phase_time_off(),
+        let wide = forward_prefill64(mut rw, mut wa0, dev, p, g,
+            toks[0u64..512u64], 0u64, r0.norms, r0.onorm, false, true, mut tail, mut phase_time_off(),
             0u64, true) catch { failure => { p.close()?; fail failure } }
         let ra0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let ra1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let worst: f32 = 0.0f32
         let agree: u64 = 0u64
         for c in 0..8u64 {
-            let rchunk = forward_prefill64(mut r64, mut ra0, mut ra1, dev, p, g,
-                toks[c * 64u64..(c + 1u64) * 64u64], c * 64u64, w, lctx, r0.norms, r0.onorm,
-                r0.gates, false, true, mut tail, mut phase_time_off(), 0u64, true) catch {
+            let rchunk = forward_prefill64(mut r64, mut ra0, dev, p, g,
+                toks[c * 64u64..(c + 1u64) * 64u64], c * 64u64, r0.norms, r0.onorm,
+                false, true, mut tail, mut phase_time_off(), 0u64, true) catch {
                 failure => { p.close()?; fail failure } }
             for j in 0..64u64 {
                 let roff = (c * 64u64 + j) * VOCAB_ROWS
@@ -104,8 +101,8 @@ test "s21 wide-chunk prefill (512/2048): parity vs chunk-64, wrapped-ring arm, r
         let rw2 = res64_new_sized(512u64, CHUNK64) catch { failure => { p.close()?; fail failure } }
         let wb0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let wb1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let wlast = forward_prefill64(mut rw2, mut wb0, mut wb1, dev, p, g,
-            toks[0u64..512u64], 2048u64, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(),
+        let wlast = forward_prefill64(mut rw2, mut wb0, dev, p, g,
+            toks[0u64..512u64], 2048u64, r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(),
             0u64, true) catch { failure => { p.close()?; fail failure } }
         std.sys.Stdio.write_out("s21: arm2 wide ok\n") catch { _ => () }
         let rc0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
@@ -113,9 +110,9 @@ test "s21 wide-chunk prefill (512/2048): parity vs chunk-64, wrapped-ring arm, r
         let rc1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let rlast: Vec<f32> = Vec.with_capacity(0u64)
         for c in 0..8u64 {
-            rlast = forward_prefill64(mut r64, mut rc0, mut rc1, dev, p, g,
-                toks[c * 64u64..(c + 1u64) * 64u64], 2048u64 + c * 64u64, w, lctx, r0.norms,
-                r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64, true) catch {
+            rlast = forward_prefill64(mut r64, mut rc0, dev, p, g,
+                toks[c * 64u64..(c + 1u64) * 64u64], 2048u64 + c * 64u64, r0.norms,
+                r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64, true) catch {
                 failure => { p.close()?; fail failure } }
         }
         // head_all = false puts the last row at (rows - 1) * VOCAB_ROWS: 511 for the wide call,
@@ -143,18 +140,18 @@ test "s21 wide-chunk prefill (512/2048): parity vs chunk-64, wrapped-ring arm, r
             let y1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
             if k == 0u64 {
                 // warm both arms once (the first kernel launch in a process is the JIT artifact)
-                let _ = forward_prefill64(mut rbig, mut x0, mut x1, dev, p, g, toks[0u64..64u64],
-                    0u64, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64, true) catch {
+                let _ = forward_prefill64(mut rbig, mut x0, dev, p, g, toks[0u64..64u64],
+                    0u64, r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64, true) catch {
                     failure => { p.close()?; fail failure } }
-                let _ = forward_prefill64(mut r64, mut y0, mut y1, dev, p, g, toks[0u64..64u64],
-                    0u64, w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64, true) catch {
+                let _ = forward_prefill64(mut r64, mut y0, dev, p, g, toks[0u64..64u64],
+                    0u64, r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64, true) catch {
                     failure => { p.close()?; fail failure } }
                 cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
             }
             let phases: Vec<f32> = Vec.with_capacity(0u64)
             let t0 = std.sys.Clock.now()
-            let _ = forward_prefill64(mut rbig, mut x0, mut x1, dev, p, g, toks.view_of(), 0u64, w,
-                lctx, r0.norms, r0.onorm, r0.gates, k == 0u64, false, mut phases, mut phase_time_off(), 0u64, true) catch {
+            let _ = forward_prefill64(mut rbig, mut x0, dev, p, g, toks.view_of(), 0u64,
+                r0.norms, r0.onorm, k == 0u64, false, mut phases, mut phase_time_off(), 0u64, true) catch {
                 failure => { p.close()?; fail failure } }
             cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
             wr[k] = std.sys.Clock.now() - t0
@@ -166,9 +163,9 @@ test "s21 wide-chunk prefill (512/2048): parity vs chunk-64, wrapped-ring arm, r
             }
             let t1 = std.sys.Clock.now()
             for c in 0..32u64 {
-                let _ = forward_prefill64(mut r64, mut y0, mut y1, dev, p, g,
-                    toks[c * 64u64..(c + 1u64) * 64u64], c * 64u64, w, lctx, r0.norms, r0.onorm,
-                    r0.gates, false, false, mut tail, mut phase_time_off(), 0u64, true) catch {
+                let _ = forward_prefill64(mut r64, mut y0, dev, p, g,
+                    toks[c * 64u64..(c + 1u64) * 64u64], c * 64u64, r0.norms, r0.onorm,
+                    false, false, mut tail, mut phase_time_off(), 0u64, true) catch {
                     failure => { p.close()?; fail failure } }
             }
             cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }

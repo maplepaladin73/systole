@@ -326,22 +326,22 @@ test "FSM request kind: tools, json_object, none -- and the flag gates admission
         // The flag argument gates the decision: off -> NONE whatever the body says, on -> the kind.
         let raw_t = s50_req(tools_body)
         let raw_j = s50_req(json_body)
-        match decide4(raw_t.view_of(), 0u64, 0u64, Option.None, true, "", LANES4, KV_CONTEXT, false) {
+        match decide4(raw_t.view_of(), 0u64, 0u64, Option.None, "", LANES4, KV_CONTEXT, false) {
             .Admit { fsm, .. } => assert fsm == FSM_MODE_NONE,
             .Reply { .. } => assert false,
         }
-        match decide4(raw_t.view_of(), 0u64, 0u64, Option.None, true, "", LANES4, KV_CONTEXT, true) {
+        match decide4(raw_t.view_of(), 0u64, 0u64, Option.None, "", LANES4, KV_CONTEXT, true) {
             .Admit { fsm, .. } => assert fsm == FSM_MODE_TOOLS,
             .Reply { .. } => assert false,
         }
-        match decide4(raw_j.view_of(), 0u64, 0u64, Option.None, true, "", LANES4, KV_CONTEXT, true) {
+        match decide4(raw_j.view_of(), 0u64, 0u64, Option.None, "", LANES4, KV_CONTEXT, true) {
             .Admit { fsm, .. } => assert fsm == FSM_MODE_JSON,
             .Reply { .. } => assert false,
         }
         // A constrained request never speculates even when it names spec.
         let spec_body = "{\"tokens\":[954,7963],\"max_tokens\":4,\"spec\":true,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"d\",\"parameters\":{\"type\":\"object\"}}}]}"
         let raw_s = s50_req(spec_body)
-        match decide4(raw_s.view_of(), 0u64, 0u64, Option.None, true, "", LANES4, KV_CONTEXT, true) {
+        match decide4(raw_s.view_of(), 0u64, 0u64, Option.None, "", LANES4, KV_CONTEXT, true) {
             .Admit { spec, fsm, .. } => {
                 assert fsm == FSM_MODE_TOOLS
                 assert !spec
@@ -363,36 +363,26 @@ test "FSM engine arm (BLOOD_PACK): 32 tool-prompt completions flag on vs off + s
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
         let tok = tokens_load(path) catch { failure => { p.close()?; fail failure } }
         let tokw: Option<Tok> = Option.Some(tokens_load(path) catch { failure => { p.close()?; fail failure } })
 
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r1 = res_new() catch { failure => { p.close()?; fail failure } }
         let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
         let r2 = res_new() catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
         let r3 = res_new() catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
         let r4 = res_new() catch { failure => { p.close()?; fail failure } }
         let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
-        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
         let r5 = res_new() catch { failure => { p.close()?; fail failure } }
         let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
-        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
         let r6 = res_new() catch { failure => { p.close()?; fail failure } }
         let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
-        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
         let r7 = res_new() catch { failure => { p.close()?; fail failure } }
         let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
-        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
 
         // Eight tool-call prompts, four lanes per batch, eight batches = 32 completions.
         let asks: [str; 8] = [
@@ -410,9 +400,7 @@ test "FSM engine arm (BLOOD_PACK): 32 tool-prompt completions flag on vs off + s
         let cap = 8192u64
 
         let kv_off0 = kv_new_sized(4u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv_off1 = kv_new_sized(4u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let kv_on0 = kv_new_sized(4u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv_on1 = kv_new_sized(4u64, cap, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
 
         let off_out: Vec<Vec<u32>> = Vec.with_capacity(32u64)
         let on_out: Vec<Vec<u32>> = Vec.with_capacity(32u64)
@@ -428,7 +416,7 @@ test "FSM engine arm (BLOOD_PACK): 32 tool-prompt completions flag on vs off + s
                 let s = slot_open_p(tokens, want, 0.0f32, 1u64, 0u64, 1.0f32, 0.0f32, 0.0f32)
                 slots_off.push(s)
             }
-            let done_off = run_slots(dev, p, g, mut kv_off0, mut kv_off1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots_off, Option.None) catch { failure => { p.close()?; fail failure } }
+            let done_off = run_slots(dev, p, g, mut kv_off0, mut r64, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots_off, Option.None) catch { failure => { p.close()?; fail failure } }
             // flag on: mode TOOLS, tokenizer passed down
             let slots_on: Vec<Slot> = Vec.with_capacity(4u64)
             for lane in 0..4u64 {
@@ -439,7 +427,7 @@ test "FSM engine arm (BLOOD_PACK): 32 tool-prompt completions flag on vs off + s
                 s.fsm = fsm_lane_new(FSM_MODE_TOOLS)
                 slots_on.push(s)
             }
-            let done_on = run_slots(dev, p, g, mut kv_on0, mut kv_on1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots_on, tokw) catch { failure => { p.close()?; fail failure } }
+            let done_on = run_slots(dev, p, g, mut kv_on0, mut r64, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots_on, tokw) catch { failure => { p.close()?; fail failure } }
 
             for lane in 0..4u64 {
                 let o = done_off[lane].out.clone()
@@ -488,8 +476,8 @@ test "FSM engine arm (BLOOD_PACK): 32 tool-prompt completions flag on vs off + s
         let p0: [u32; 12] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32, 4242u32,
             279u32, 6212u32, 411u32, 1584u32]
         let steps = 12u64
-        let ms_off = s50_time_steps(dev, p, g, mut kv_off0, mut kv_off1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, p0, want, false, Option.None, steps) catch { failure => { p.close()?; fail failure } }
-        let ms_on = s50_time_steps(dev, p, g, mut kv_on0, mut kv_on1, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, p0, want, true, tokw, steps) catch { failure => { p.close()?; fail failure } }
+        let ms_off = s50_time_steps(dev, p, g, mut r64, mut kv_off0, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, p0, want, false, Option.None, steps) catch { failure => { p.close()?; fail failure } }
+        let ms_on = s50_time_steps(dev, p, g, mut r64, mut kv_on0, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, p0, want, true, tokw, steps) catch { failure => { p.close()?; fail failure } }
         let off_ms = ms_off.to_f64() / 1.0e6f64 / steps.to_f64()
         let on_ms = ms_on.to_f64() / 1.0e6f64 / steps.to_f64()
         let over = if off_ms > 0.0f64 { (on_ms - off_ms) / off_ms * 100.0f64 } else { 0.0f64 }
@@ -516,10 +504,8 @@ priv fn s50_time_steps(
     dev: Dev,
     p: pack.Pack,
     g: pack.Section,
+    mut r64: Res64,
     mut kv0: KvCache,
-    mut kv1: KvCache,
-    w: RunW,
-    lctx: LoopDev,
     mut r0: Res,
     mut r1: Res,
     mut r2: Res,
@@ -550,7 +536,7 @@ priv fn s50_time_steps(
     let t0 = std.sys.Clock.now()
     let guard = 0u64
     while guard < steps {
-        let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, 1u64,
+        let stepped = batch_step_duty(dev, p, g, mut kv0, mut r64, 1u64,
             ChunkPick.MostRemaining, pace_new(), mut r0, mut r1, mut r2, mut r3, mut r4, mut r5,
             mut r6, mut r7, move slots, false, 8u64, fsm_tok)?
         slots = stepped.slots

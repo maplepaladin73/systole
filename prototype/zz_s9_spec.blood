@@ -100,34 +100,24 @@ test "a speculative schedule answers the same schedule with nothing speculated" 
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
 
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r1 = res_new() catch { failure => { p.close()?; fail failure } }
         let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
         let r2 = res_new() catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
         let r3 = res_new() catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
         let r4 = res_new() catch { failure => { p.close()?; fail failure } }
         let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
-        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
         let r5 = res_new() catch { failure => { p.close()?; fail failure } }
         let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
-        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
         let r6 = res_new() catch { failure => { p.close()?; fail failure } }
         let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
-        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
         let r7 = res_new() catch { failure => { p.close()?; fail failure } }
         let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
-        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
 
         // Four prompts with repetition inside them, six greedy tokens each: the repetition
         // gives the drafter material, the want is short enough that exact greedy agreement is a
@@ -143,7 +133,6 @@ test "a speculative schedule answers the same schedule with nothing speculated" 
 
         // The eager arm: the schedule as it ships, speculation off.
         let kv0a = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1a = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let eager: Vec<Slot> = Vec.with_capacity(4u64)
         eager.push(slot_open(p0, want, 0.0f32, 1u64))
         eager.push(slot_open(p1, want, 0.0f32, 1u64))
@@ -153,7 +142,7 @@ test "a speculative schedule answers the same schedule with nothing speculated" 
         let iters_a = 0u64
         let t_a = std.sys.Clock.now()
         while !all_done(eager.view_of()) && iters_a < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut r64, 1u64,
                 ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
             eager = stepped.slots
@@ -166,7 +155,6 @@ test "a speculative schedule answers the same schedule with nothing speculated" 
         // the reference the enabled drafter must match exactly -- same machinery, nothing
         // speculated.
         let kv0c = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1c = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let plain: Vec<Slot> = Vec.with_capacity(4u64)
         plain.push(slot_open(p0, want, 0.0f32, 1u64))
         plain.push(slot_open(p1, want, 0.0f32, 1u64))
@@ -179,7 +167,7 @@ test "a speculative schedule answers the same schedule with nothing speculated" 
         let iters_c = 0u64
         let t_c = std.sys.Clock.now()
         while !all_done(plain.view_of()) && iters_c < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0c, mut kv1c, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0c, mut r64, 1u64,
                 ChunkPick.MostRemaining, move pace_c, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move plain, true, 1u64) catch { failure => { p.close()?; fail failure } }
             plain = stepped.slots
@@ -190,7 +178,6 @@ test "a speculative schedule answers the same schedule with nothing speculated" 
 
         // The speculative arm: the n-gram drafter at full width.
         let kv0b = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1b = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let spec: Vec<Slot> = Vec.with_capacity(4u64)
         spec.push(slot_open(p0, want, 0.0f32, 1u64))
         spec.push(slot_open(p1, want, 0.0f32, 1u64))
@@ -203,7 +190,7 @@ test "a speculative schedule answers the same schedule with nothing speculated" 
         let iters_b = 0u64
         let t_b = std.sys.Clock.now()
         while !all_done(spec.view_of()) && iters_b < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut kv1b, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut r64, 1u64,
                 ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move spec, true, 8u64) catch { failure => { p.close()?; fail failure } }
             spec = stepped.slots
@@ -255,34 +242,24 @@ test "a repeated-token lane drafts, verifies and lands where it started" {
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
 
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r1 = res_new() catch { failure => { p.close()?; fail failure } }
         let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
         let r2 = res_new() catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
         let r3 = res_new() catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
         let r4 = res_new() catch { failure => { p.close()?; fail failure } }
         let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
-        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
         let r5 = res_new() catch { failure => { p.close()?; fail failure } }
         let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
-        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
         let r6 = res_new() catch { failure => { p.close()?; fail failure } }
         let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
-        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
         let r7 = res_new() catch { failure => { p.close()?; fail failure } }
         let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
-        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
 
         // One lane, a prompt of one token sixteen times, eight greedy tokens wanted: the most
         // repetition a drafter can be offered. The three empty lanes park through every
@@ -294,7 +271,6 @@ test "a repeated-token lane drafts, verifies and lands where it started" {
         let want = 8u64
 
         let kv0a = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1a = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let eager: Vec<Slot> = Vec.with_capacity(4u64)
         eager.push(slot_open(pr, want, 0.0f32, 1u64))
         eager.push(slot_empty())
@@ -304,7 +280,7 @@ test "a repeated-token lane drafts, verifies and lands where it started" {
         let iters_a = 0u64
         let t_a = std.sys.Clock.now()
         while !all_done(eager.view_of()) && iters_a < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut r64, 1u64,
                 ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
             eager = stepped.slots
@@ -314,7 +290,6 @@ test "a repeated-token lane drafts, verifies and lands where it started" {
         let ms_a = (std.sys.Clock.now() - t_a).to_f32() / 1.0e6f32
 
         let kv0b = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kv1b = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let spec: Vec<Slot> = Vec.with_capacity(4u64)
         spec.push(slot_open(pr, want, 0.0f32, 1u64))
         spec.push(slot_empty())
@@ -325,7 +300,7 @@ test "a repeated-token lane drafts, verifies and lands where it started" {
         let iters_b = 0u64
         let t_b = std.sys.Clock.now()
         while !all_done(spec.view_of()) && iters_b < 400u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut kv1b, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut r64, 1u64,
                 ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move spec, true, 8u64) catch { failure => { p.close()?; fail failure } }
             spec = stepped.slots

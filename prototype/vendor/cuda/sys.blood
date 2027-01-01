@@ -93,43 +93,9 @@ pub extern service Sys {
     /// Total kernel launches since process start; unlike `bi_launch_count` it never resets.
     priv fn bi_launch_count_total() -> i64 = "bi_launch_count_total"
 
-    /// The cross-pass mixer on the card, four lanes one launch (8.51).
-    priv fn bi_loop_mixer_l4(r0: i64, r1: i64, r2: i64, r3: i64,
-                             m0: i64, m1: i64, m2: i64, m3: i64,
-                             norm: i64, mix_a: i64, mix_b: i64,
-                             gamma: i64, gamma_p: i64, gamma_r: i64,
-                             dkap: i64, dkap_p: i64, dkap_r: i64,
-                             h: i64, rank: i64, amp: i64, eps: i64) -> i32 = "bi_loop_mixer_l4"
 
-    /// The workspace entry on the card, four lanes one launch (8.51).
-    priv fn bi_loop_entry_l4(r0: i64, r1: i64, r2: i64, r3: i64,
-                             a0: i64, a1: i64, a2: i64, a3: i64,
-                             m0: i64, m1: i64, m2: i64, m3: i64,
-                             norm_s: i64, norm_a: i64, entry_a: i64, entry_b: i64,
-                             gs_b: i64, gs_p: i64, gs_r: i64,
-                             gm_b: i64, gm_p: i64, gm_r: i64,
-                             h: i64, rank: i64, amp: i64, eps: i64) -> i32 = "bi_loop_entry_l4"
 
-    /// The prefill adapter (8.64): the mixer and the entry for eight positions, one launch.
-    priv fn bi_loop_mixer_l8(r0: i64, r1: i64, r2: i64, r3: i64,
-                             r4: i64, r5: i64, r6: i64, r7: i64,
-                             m0: i64, m1: i64, m2: i64, m3: i64,
-                             m4: i64, m5: i64, m6: i64, m7: i64,
-                             norm: i64, mix_a: i64, mix_b: i64,
-                             gamma: i64, gamma_p: i64, gamma_r: i64,
-                             dkap: i64, dkap_p: i64, dkap_r: i64,
-                             h: i64, rank: i64, amp: i64, eps: i64) -> i32 = "bi_loop_mixer_l8"
 
-    priv fn bi_loop_entry_l8(r0: i64, r1: i64, r2: i64, r3: i64,
-                             r4: i64, r5: i64, r6: i64, r7: i64,
-                             a0: i64, a1: i64, a2: i64, a3: i64,
-                             a4: i64, a5: i64, a6: i64, a7: i64,
-                             m0: i64, m1: i64, m2: i64, m3: i64,
-                             m4: i64, m5: i64, m6: i64, m7: i64,
-                             norm_s: i64, norm_a: i64, entry_a: i64, entry_b: i64,
-                             gs_b: i64, gs_p: i64, gs_r: i64,
-                             gm_b: i64, gm_p: i64, gm_r: i64,
-                             h: i64, rank: i64, amp: i64, eps: i64) -> i32 = "bi_loop_entry_l8"
 
     /// A device-to-device copy, ordered on the kernel stream.
     priv fn bi_copy(dst: i64, src: i64, bytes: i64) -> i32 = "bi_copy"
@@ -233,46 +199,11 @@ pub extern service Sys {
                               groups0: i64, groups1: i64, groups2: i64, groups3: i64,
                               cap: i64, windowed: i64, fp4: i64) -> i32 = "bi_kv_attn_m4_pos"
 
-    /// The four lanes' q/k/v LoRA a-half, one launch (8.53).
-    priv fn bi_res_lora_a3_l4(h0: i64, h1: i64, h2: i64, h3: i64,
-                               x0: i64, x1: i64, x2: i64, x3: i64,
-                               a0: i64, a1: i64, a2: i64,
-                               gate0: i64, gate1: i64, gate2: i64, gate3: i64,
-                               goff: i64, k: i64, rank: i64) -> i32 = "bi_res_lora_a3_l4"
 
-    /// The four lanes' q/k/v LoRA b-half, one launch (8.53).
-    priv fn bi_res_lora_b3_l4(y0: i64, y1: i64, y2: i64, y3: i64,
-                               h0: i64, h1: i64, h2: i64, h3: i64,
-                               b0: i64, b1: i64, b2: i64, rank: i64,
-                               out0: i64, out1: i64, out2: i64,
-                               yoff0: i64, yoff1: i64, yoff2: i64,
-                               scale: i64) -> i32 = "bi_res_lora_b3_l4"
 
-    /// The four lanes' gate/up LoRA a-half, one launch (8.53).
-    priv fn bi_res_lora_a2_l4(h0: i64, h1: i64, h2: i64, h3: i64,
-                               x0: i64, x1: i64, x2: i64, x3: i64,
-                               a0: i64, a1: i64,
-                               gate0: i64, gate1: i64, gate2: i64, gate3: i64,
-                               goff: i64, k: i64, rank: i64) -> i32 = "bi_res_lora_a2_l4"
 
-    /// The four lanes' gate/up LoRA b-half, one launch (8.53).
-    priv fn bi_res_lora_b2_l4(y00: i64, y01: i64, y10: i64, y11: i64,
-                               y20: i64, y21: i64, y30: i64, y31: i64,
-                               h0: i64, h1: i64, h2: i64, h3: i64,
-                               b0: i64, b1: i64, rank: i64, out: i64,
-                               yoff: i64, scale: i64) -> i32 = "bi_res_lora_b2_l4"
 
-    /// The four lanes' single-projection LoRA a-half, one launch (8.53).
-    priv fn bi_res_lora_a_l4(h0: i64, h1: i64, h2: i64, h3: i64,
-                              x0: i64, x1: i64, x2: i64, x3: i64,
-                              a: i64, gate0: i64, gate1: i64, gate2: i64, gate3: i64,
-                              goff: i64, k: i64, rank: i64) -> i32 = "bi_res_lora_a_l4"
 
-    /// The four lanes' single-projection LoRA b-half, one launch (8.53).
-    priv fn bi_res_lora_b_l4(y0: i64, y1: i64, y2: i64, y3: i64,
-                              h0: i64, h1: i64, h2: i64, h3: i64,
-                              b: i64, rank: i64, out: i64, yoff: i64,
-                              scale: i64) -> i32 = "bi_res_lora_b_l4"
 
     /// Host nanoseconds inside cuLaunchKernel since the last read (BI_LAUNCH_TIME=1; resets).
     priv fn bi_launch_ns() -> i64 = "bi_launch_ns"
@@ -378,35 +309,6 @@ pub extern service Sys {
                            pos0: i64, cap: i64, rows: i64) -> i32 = "bi_kv_snap_b64";
     priv fn bi_kv_attn_combine_p64b(part: i64, out: i64, groups: i64, npos: i64) -> i32 = "bi_kv_attn_combine_p64b";
     priv fn bi_copy_flat64(dst: i64, doff: i64, src: i64, soff: i64, n: i64) -> i32 = "bi_copy_flat64";
-    priv fn bi_loop_mixer_64(r: i64, m: i64, norm: i64, mix_a: i64, mix_b: i64,
-                             gamma: i64, gamma_p: i64, gamma_r: i64,
-                             dkap: i64, dkap_p: i64, dkap_r: i64,
-                             h: i64, rank: i64, amp_bits: i64, eps_bits: i64,
-                             rows: i64) -> i32 = "bi_loop_mixer_64";
-    priv fn bi_loop_entry_64(r: i64, a: i64, m: i64, norm_s: i64, norm_a: i64,
-                             entry_a: i64, entry_b: i64, gs_b: i64, gs_p: i64, gs_r: i64,
-                             gm_b: i64, gm_p: i64, gm_r: i64,
-                             h: i64, rank: i64, amp_bits: i64, eps_bits: i64,
-                             rows: i64) -> i32 = "bi_loop_entry_64";
-    priv fn bi_res_lora_a3_64(h: i64, x: i64, a0: i64, a1: i64, a2: i64, gate: i64,
-                              goff: i64, k: i64, rank: i64, rows: i64, hrows: i64,
-                              xrows: i64, grows: i64) -> i32 = "bi_res_lora_a3_64";
-    priv fn bi_res_lora_b3_64(y: i64, h: i64, b0: i64, b1: i64, b2: i64, rank: i64,
-                              out0: i64, out1: i64, out2: i64, yoff0: i64, yoff1: i64,
-                              yoff2: i64, widest: i64, scale_bits: i64,
-                              rows: i64, yrows: i64, hrows: i64) -> i32 = "bi_res_lora_b3_64";
-    priv fn bi_res_lora_a2_64(h: i64, x: i64, a0: i64, a1: i64, gate: i64, goff: i64,
-                              k: i64, rank: i64, rows: i64, hrows: i64,
-                              xrows: i64, grows: i64) -> i32 = "bi_res_lora_a2_64";
-    priv fn bi_res_lora_b2_64(y0: i64, y1: i64, h: i64, b0: i64, b1: i64, rank: i64,
-                              out: i64, yoff: i64, scale_bits: i64,
-                              rows: i64, yrows: i64, hrows: i64) -> i32 = "bi_res_lora_b2_64";
-    priv fn bi_res_lora_a_64(h: i64, x: i64, a: i64, gate: i64, goff: i64, k: i64,
-                             rank: i64, rows: i64, hrows: i64, xrows: i64,
-                             grows: i64) -> i32 = "bi_res_lora_a_64";
-    priv fn bi_res_lora_b_64(y: i64, h: i64, b: i64, rank: i64, out: i64, yoff: i64,
-                             scale_bits: i64, rows: i64, yrows: i64,
-                             hrows: i64) -> i32 = "bi_res_lora_b_64";
 
     priv fn bi_res_norm8(d0: i64, d1: i64, d2: i64, d3: i64, d4: i64, d5: i64, d6: i64, d7: i64,
                          s0: i64, s1: i64, s2: i64, s3: i64, s4: i64, s5: i64, s6: i64, s7: i64,
@@ -444,24 +346,8 @@ pub extern service Sys {
     /// `dst[doff + i] = src[soff + i]` on the card.
     priv fn bi_res_copy(dst: i64, doff: i64, src: i64, soff: i64, n: i64) -> i32 = "bi_res_copy";
 
-    /// One LoRA projection fused: `y[yoff + r] += scale * B (gate * A x)`.
-    priv fn bi_res_lora(y: i64, x: i64, a: i64, b: i64, gate: i64, goff: i64, k: i64, rank: i64,
-                        out: i64, yoff: i64, scale_bits: i64) -> i32 = "bi_res_lora";
 
-    /// The LoRA pair in two halves, so neither reads a 425 KB matrix on a single SM: the rank channels,
-    /// then the output rows.
-    /// A group of LoRA projections sharing an input, one launch a half of the pair.
-    priv fn bi_res_lora_a3(h: i64, x: i64, a0: i64, a1: i64, a2: i64, gate: i64, goff: i64, k: i64,
-                           rank: i64) -> i32 = "bi_res_lora_a3";
-    priv fn bi_res_lora_b3(y: i64, h: i64, b0: i64, b1: i64, b2: i64, rank: i64, out0: i64, out1: i64,
-                           out2: i64, yoff0: i64, yoff1: i64, yoff2: i64, scale_bits: i64) -> i32 = "bi_res_lora_b3";
-    priv fn bi_res_lora_a2(h: i64, x: i64, a0: i64, a1: i64, gate: i64, goff: i64, k: i64,
-                           rank: i64) -> i32 = "bi_res_lora_a2";
-    priv fn bi_res_lora_b2(y0: i64, y1: i64, h: i64, b0: i64, b1: i64, rank: i64, out: i64, yoff: i64,
-                           scale_bits: i64) -> i32 = "bi_res_lora_b2";
 
-    priv fn bi_res_lora_a(h: i64, x: i64, a: i64, gate: i64, goff: i64, k: i64, rank: i64) -> i32 = "bi_res_lora_a";
-    priv fn bi_res_lora_b(y: i64, h: i64, b: i64, rank: i64, out: i64, yoff: i64, scale_bits: i64) -> i32 = "bi_res_lora_b";
 
     /// `dst[i] = cap * tanh(src[i] * mult / cap)`, the head's softcap.
     priv fn bi_res_softcap(dst: i64, src: i64, n: i64, mult_bits: i64, cap_bits: i64) -> i32 = "bi_res_softcap";

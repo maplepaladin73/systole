@@ -759,7 +759,7 @@ priv fn schedule4() -> Sched needs { std.sys.Env } {
 /// `tok` is the tokenizer loaded at startup, or `None` when the pack carried no tokenizer sections: it is
 /// a parameter rather than a global so that the whole decision stays a pure function of the request bytes
 /// and can be tested without a pack, a card or a socket.
-pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_on: bool, today: str, max_lanes: u64 = LANES4, ctx: u64 = KV_CONTEXT, fsm_on: bool = false, stats: str = "", spec_default: bool = false) -> Decision {
+pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, today: str, max_lanes: u64 = LANES4, ctx: u64 = KV_CONTEXT, fsm_on: bool = false, stats: str = "", spec_default: bool = false) -> Decision {
     let .Some(h) = parse_head(raw) else {
         return Decision.Reply { status: "400 Bad Request", body: "{\"error\":\"incomplete request head\"}" }
     }
@@ -783,8 +783,7 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_o
         // means it cannot and will answer a text request with 501. Saying which is the point of the field.
         let tokenizer = if tok is .Some(_) { "loaded" } else { "missing" }
         let s = std.text.with_capacity(256u64)
-        let loop_txt = if loop_on { "on" } else { "off" }
-        std.text.push(mut s, "{\"ok\":true,\"engine\":\"blood\",\"loop\":\"${loop_txt}\",\"tokenizer\":\"${tokenizer}\",\"lanes_busy\":")
+        std.text.push(mut s, "{\"ok\":true,\"engine\":\"blood\",\"tokenizer\":\"${tokenizer}\",\"lanes_busy\":")
         std.text.push(mut s, "${busy}")
         std.text.push(mut s, ",\"lanes_free\":")
         std.text.push(mut s, "${freed}")
@@ -800,12 +799,6 @@ pub fn decide4(raw: [u8], busy: u64, last_step_ns: u64, tok: Option<Tok>, loop_o
         return Decision.Reply { status: "200 OK", body: s }
     }
     if is_get && is_path(raw, h, text_bytes("/v1/models").view_of()) {
-        if loop_on {
-            return Decision.Reply {
-                status: "200 OK",
-                body: "{\"object\":\"list\",\"data\":[{\"id\":\"glummer-looped\",\"object\":\"model\"}]}",
-            }
-        }
         return Decision.Reply {
             status: "200 OK",
             body: "{\"object\":\"list\",\"data\":[{\"id\":\"glummer\",\"object\":\"model\"}]}",
@@ -1316,12 +1309,12 @@ priv fn finish_lane(
 /// A fresh per-lane activation set with norms and gates loaded -- what the server builds one of
 /// per lane at startup. Factored out so the serve16-only lanes 8..15 build theirs through one call
 /// each (the `mut` convention needs a named binding at the call site).
-priv fn serve_lane_res(p: pack.Pack, g: pack.Section, w: RunW) -> Res
+priv fn serve_lane_res(p: pack.Pack, g: pack.Section) -> Res
     needs { std.sys.Fs, cuda.Gpu }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, LoadError } {
     let r = res_new()?
     let r = res_load_norms(mut r, p, g)?
-    res_load_gates(mut r, w)?
+    r
 }
 
 pub fn serve4(port: i32)
@@ -1381,18 +1374,12 @@ pub fn spec_default_note4(sd: str) -> str {
 fn serve_lanes(port: i32, lanes: u64)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, blas.Blas, libm.Math, cuda.Gpu, std.sys.Clock, net.Sys }
     fails { std.sys.IoError, std.Malformed, pack.Status, pack.ShapeError, blas.Error, cuda.Error, LoadError, KvError, net.Error } {
-    let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+    let path = std.sys.Env.var("BLOOD_PACK") ?? "Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt"
     std.sys.Stdio.write_out("  opening ${path}\n")?
-    // BLOOD_LOOP=off serves the pack without the loop: the forwards skip the entry, the core's second
-    // pass and the coda re-run (pass 0 runs to N_LAYER on kv0 alone). The adapter is still loaded and
-    // zeroed, so the gates stay inert on any path that reads them.
     let today = current_date4()?
-    let loop_on = loop_enabled()
     // WORKPLAN 4.3: BLOOD_FSMM_JSON, read once at startup like the other serve flags. Off (the default)
     // admits every request with FSM_MODE_NONE, so sampling is byte-identical to before.
     let fsm_on = fsmm_json_on()
-    let loop_txt0 = if loop_on { "on" } else { "off" }
-    std.sys.Stdio.write_out("  loop: ${loop_txt0}\n")?
     let p = pack.open(path)?
     // The descriptor is linear: every `?` inside this block is an exit path, so each one has to close it.
     // One wrapping `catch` does that for all of them at once.
@@ -1432,7 +1419,7 @@ fn serve_lanes(port: i32, lanes: u64)
         // BLOOD_KV_PAGED is also on, since only paged layers can be fp8.
         // R2-A3: the serving pair's snapshot buffers are sized for the runtime widest chunk
         // (BLOOD_PREFILL_CHUNK, default CHUNK_WIDE = 2048, which is what main allocates).
-        let (kv0, kv1) = kv_new_lanes_fp4(lanes, cap, kv_i16_on(), kv_paged_on(), kv_fp8_on(), prefill_chunk_wide())?
+        let kv0 = kv_new_lanes_fp4(lanes, cap, kv_i16_on(), kv_paged_on(), kv_fp8_on(), prefill_chunk_wide())?
         // The prompt-prefix pool: cached prompts' KV, so a request that extends one starts prefill
         // at the cut instead of from empty. Allocated once here so no request path ever allocates.
         // vibe/prefix-pool (PR #84, WORKPLAN 1.3): BLOOD_PREFIX_POOL=N (default 1) makes it an LRU
@@ -1447,8 +1434,7 @@ fn serve_lanes(port: i32, lanes: u64)
             std.sys.Stdio.write_out("  prefix pool: ${pool.cap} entries, ${pool.funded} funded, entry ${pool.entry_bytes} B, budget ${pool.budget} B\n") catch { _ => () }
         }
         let full_bytes = kv_bytes(kv0)
-        let core_bytes = kv_bytes(kv1)
-        std.sys.Stdio.write_out("  kv bytes: full ${full_bytes}, core only ${core_bytes}\n")?
+        std.sys.Stdio.write_out("  kv bytes: full ${full_bytes}\n")?
         // vibe/kv-paging: with BLOOD_KV_PAGED=on the startup allocation is the one initial block per
         // paged global layer, not the full cap -- print both, per lane, at the configured cap.
         if kv_paged_on() {
@@ -1472,77 +1458,66 @@ fn serve_lanes(port: i32, lanes: u64)
             let delta = (d16 - d8) * lanes
             std.sys.Stdio.write_out("  kv i16 rings: +${delta} B (+${delta / 1048576u64} MiB) at ${lanes} lanes, cap ${cap}, ring ${KV_RING} (windowed layers int16 1040 B/pos vs int8 528 B/pos)\n")?
         }
-        let lctx = loop_dev(true)?
-        let gk = golden_open("tools/loop_ckpt")?
-        let w = loop_run_load(gk, lctx, 1.0f32)?
-        let w = if loop_on { w } else { run_zeroed(move w, lctx)? }
+        let r64 = res64_new()?
         // Eight buffer sets once, at startup, because none of them change: r0..r3 are the four lanes of a
         // step and r0..r7 are the eight positions of a chunk.
         let r0 = res_new()?
         let r0 = res_load_norms(mut r0, p, g)?
-        let r0 = res_load_gates(mut r0, w)?
         let r1 = res_new()?
         let r1 = res_load_norms(mut r1, p, g)?
-        let r1 = res_load_gates(mut r1, w)?
         let r2 = res_new()?
         let r2 = res_load_norms(mut r2, p, g)?
-        let r2 = res_load_gates(mut r2, w)?
         let r3 = res_new()?
         let r3 = res_load_norms(mut r3, p, g)?
-        let r3 = res_load_gates(mut r3, w)?
         let r4 = res_new()?
         let r4 = res_load_norms(mut r4, p, g)?
-        let r4 = res_load_gates(mut r4, w)?
         let r5 = res_new()?
         let r5 = res_load_norms(mut r5, p, g)?
-        let r5 = res_load_gates(mut r5, w)?
         let r6 = res_new()?
         let r6 = res_load_norms(mut r6, p, g)?
-        let r6 = res_load_gates(mut r6, w)?
         let r7 = res_new()?
         let r7 = res_load_norms(mut r7, p, g)?
-        let r7 = res_load_gates(mut r7, w)?
         // Lanes 8..15's buffer sets exist only at width 16 (serve16): allocating them for the
         // four- and eight-lane servers would change their resident set for nothing, so they are
         // held as Options and unwrapped only on the `lanes == LANES16` step path below. At width
         // 16 they are the sixteen lanes of a step (and lanes 8..15's chunk scratch is r0..r7's).
         let r8o: Option<Res> = if lanes == LANES16 {
-            Option.Some(serve_lane_res(p, g, w)?)
+            Option.Some(serve_lane_res(p, g)?)
         } else {
             Option.None
         }
         let r9o: Option<Res> = if lanes == LANES16 {
-            Option.Some(serve_lane_res(p, g, w)?)
+            Option.Some(serve_lane_res(p, g)?)
         } else {
             Option.None
         }
         let r10o: Option<Res> = if lanes == LANES16 {
-            Option.Some(serve_lane_res(p, g, w)?)
+            Option.Some(serve_lane_res(p, g)?)
         } else {
             Option.None
         }
         let r11o: Option<Res> = if lanes == LANES16 {
-            Option.Some(serve_lane_res(p, g, w)?)
+            Option.Some(serve_lane_res(p, g)?)
         } else {
             Option.None
         }
         let r12o: Option<Res> = if lanes == LANES16 {
-            Option.Some(serve_lane_res(p, g, w)?)
+            Option.Some(serve_lane_res(p, g)?)
         } else {
             Option.None
         }
         let r13o: Option<Res> = if lanes == LANES16 {
-            Option.Some(serve_lane_res(p, g, w)?)
+            Option.Some(serve_lane_res(p, g)?)
         } else {
             Option.None
         }
         let r14o: Option<Res> = if lanes == LANES16 {
-            Option.Some(serve_lane_res(p, g, w)?)
+            Option.Some(serve_lane_res(p, g)?)
         } else {
             Option.None
         }
         let r15o: Option<Res> = if lanes == LANES16 {
-            Option.Some(serve_lane_res(p, g, w)?)
+            Option.Some(serve_lane_res(p, g)?)
         } else {
             Option.None
         }
@@ -1687,7 +1662,7 @@ fn serve_lanes(port: i32, lanes: u64)
                     // A peer that connected and left, or one that stalled past HEAD_MS. Nothing to answer.
                     net.close(got) catch { _ => () }
                 } else {
-                    match decide4(raw.view_of(), busy, last_step_ns, maybe_tok, loop_on, today, lanes, cap, fsm_on, prefix_set_stats_json(pool), spec_default_on()) {
+                    match decide4(raw.view_of(), busy, last_step_ns, maybe_tok, today, lanes, cap, fsm_on, prefix_set_stats_json(pool), spec_default_on()) {
                         .Reply { status, body } => {
                             // Refusals are logged, because a client that gets a 400 and the server that
                             // sent it should agree on which one it was; an admitted request already has its
@@ -1723,9 +1698,8 @@ fn serve_lanes(port: i32, lanes: u64)
                             // at their high-water mark), and the pool take below allocates the
                             // entry's blocks on it.
                             kv_page_reset(mut kv0, at)
-                            kv_page_reset(mut kv1, at)
                             if reuse >= PREFIX_MIN {
-                                prefix_set_take(mut pool, mut kv0, mut kv1, at)?
+                                prefix_set_take(mut pool, mut kv0, at)?
                                 slots[at].taken = reuse
                                 slots[at].pos = reuse
                                 std.sys.Stdio.write_out("  lane ${at}: ${reuse} of ${prompt.len()} tokens from the prefix pool\n") catch { _ => () }
@@ -1806,7 +1780,7 @@ fn serve_lanes(port: i32, lanes: u64)
                     let r13 = if r13o is .Some(v) { v } else { r0 }
                     let r14 = if r14o is .Some(v) { v } else { r0 }
                     let r15 = if r15o is .Some(v) { v } else { r0 }
-                    batch_step_duty16(dev, p, g, mut kv0, mut kv1, w, lctx, duty, pick, pace,
+                    batch_step_duty16(dev, p, g, mut kv0, mut r64, duty, pick, pace,
                         mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
                         mut r8, mut r9, mut r10, mut r11, mut r12, mut r13, mut r14, mut r15,
                         move slots, spec_on, spec_k4, maybe_tok)?
@@ -1815,11 +1789,11 @@ fn serve_lanes(port: i32, lanes: u64)
                     // `forward_looped_res_l8` through the w8a16 kernel when BLOOD_SERVE8=on and all
                     // eight lanes are live, else the stock four-lane step over just the live lanes
                     // (one call per half that holds a lane, on that half's own KV rows).
-                    batch_step_duty8(dev, p, g, mut kv0, mut kv1, w, lctx, duty, pick, pace,
+                    batch_step_duty8(dev, p, g, mut kv0, mut r64, duty, pick, pace,
                         mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots,
                         spec_on, spec_k4, maybe_tok)?
                 } else {
-                    batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, duty, pick, pace,
+                    batch_step_duty(dev, p, g, mut kv0, mut r64, duty, pick, pace,
                         mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, move slots,
                         spec_on, spec_k4, maybe_tok)?
                 }
@@ -1855,7 +1829,7 @@ fn serve_lanes(port: i32, lanes: u64)
                         // The ring picks the entry: the one already holding this exact cut (a
                         // re-capture is a copy for nothing), else the least-recently-used funded
                         // slot; a capture that would fund a slot past the VRAM budget is refused.
-                        let got = prefix_set_fill(mut pool, mut kv0, mut kv1, i, slots[i].prompt.view_of(), n)?
+                        let got = prefix_set_fill(mut pool, mut kv0, i, slots[i].prompt.view_of(), n)?
                         if got > 0i64 {
                             std.sys.Stdio.write_out("  prefix pool: captured ${n} tokens\n") catch { _ => () }
                         } else if got < 0i64 {
@@ -2113,7 +2087,7 @@ priv fn text_value4(body: str) -> str {
 
 test "a request that names no prompt is a 400, not a hang" {
     let raw = completions_request("{\"max_tokens\":4}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { status, .. } => assert status == "400 Bad Request",
         .Admit { .. } => assert false,
     }
@@ -2141,7 +2115,7 @@ test "a tokens request is admitted, not answered 404" {
     // arm that says no returns explicitly, so only the requests that should have worked were lost, and they
     // were lost silently to the 404 that ends this function.
     let raw = completions_request("{\"tokens\":[954,7963,323],\"max_tokens\":4}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { status, body } => {
             assert status == "200 OK"
             assert body == "an admitted request must not be a reply"
@@ -2161,14 +2135,14 @@ test "a body past the cap is refused before it is parsed" {
     // A Content-Length past the cap, on a body that was never going to arrive: refused by the number the
     // head declares, before a body byte is read.
     let raw = text_bytes("POST /v1/completions HTTP/1.1\r\nHost: t\r\nContent-Length: 16777217\r\n\r\n")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { status, .. } => assert status == "413 Content Too Large",
         .Admit { .. } => assert false,
     }
     // The same POST with a small body is parsed as normal and refused for its own reasons -- here, for
     // naming no prompt -- which is the check that the cap did not become a blanket refusal.
     let small = completions_request("{}")
-    match decide4(small.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(small.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { status, .. } => assert status == "400 Bad Request",
         .Admit { .. } => assert false,
     }
@@ -2180,19 +2154,19 @@ test "the chat route answers, and without a tokenizer it says so" {
     let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Length: "
     let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":4}"
     let raw = text_bytes(std.text.concat(head, "${std.text.len(body)}\r\n\r\n${body}"))
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { status, .. } => assert status == "501 Not Implemented",
         .Admit { .. } => assert false,
     }
     // No messages named at all.
     let bare = text_bytes(std.text.concat(head, "2\r\n\r\n{}"))
-    match decide4(bare.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(bare.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { status, .. } => assert status == "400 Bad Request",
         .Admit { .. } => assert false,
     }
     // A full server refuses before it reads a word of the messages, as the plain route does.
     let full = text_bytes(std.text.concat(head, "${std.text.len(body)}\r\n\r\n${body}"))
-    match decide4(full.view_of(), 4u64, 0u64, Option.None, true, "") {
+    match decide4(full.view_of(), 4u64, 0u64, Option.None, "") {
         .Reply { status, .. } => assert status == "503 Service Unavailable",
         .Admit { .. } => assert false,
     }
@@ -2256,7 +2230,7 @@ test "a stop is found at its earliest place, or not at all" {
 
 test "stop arrives decoded, as a string or an array, and a bad one is refused" {
     let one = completions_request("{\"tokens\":[1,2],\"max_tokens\":4,\"stop\":\"User:\"}")
-    match decide4(one.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(one.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { status, .. } => {
             assert status == "200 OK"
             assert status == "a request naming a stop must be admitted"
@@ -2269,7 +2243,7 @@ test "stop arrives decoded, as a string or an array, and a bad one is refused" {
         },
     }
     let arr = completions_request("{\"tokens\":[1,2],\"max_tokens\":4,\"stop\":[\"User:\",\"\\n\\n\"]}")
-    match decide4(arr.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(arr.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { .. } => assert false,
         .Admit { stops, .. } => {
             assert stops.len() == 2u64
@@ -2278,7 +2252,7 @@ test "stop arrives decoded, as a string or an array, and a bad one is refused" {
         },
     }
     let ids = completions_request("{\"tokens\":[1,2],\"max_tokens\":4,\"stop_token_ids\":[151643,13]}")
-    match decide4(ids.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(ids.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { .. } => assert false,
         .Admit { stops, stop_ids, .. } => {
             assert stops.len() == 0u64
@@ -2287,12 +2261,12 @@ test "stop arrives decoded, as a string or an array, and a bad one is refused" {
         },
     }
     let bad = completions_request("{\"tokens\":[1,2],\"max_tokens\":4,\"stop\":42}")
-    match decide4(bad.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(bad.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { status, .. } => assert status == "400 Bad Request",
         .Admit { .. } => assert false,
     }
     let broken = completions_request("{\"tokens\":[1,2],\"max_tokens\":4,\"stop\":[\"a\",\"\\x\"]}")
-    match decide4(broken.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(broken.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { status, .. } => assert status == "400 Bad Request",
         .Admit { .. } => assert false,
     }
@@ -2310,7 +2284,7 @@ test "stop arrives decoded, as a string or an array, and a bad one is refused" {
 
 test "presence and frequency penalties reach the lane, clamped to the range the API defines" {
     let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"presence_penalty\":0.5,\"frequency_penalty\":-1.5}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { status, .. } => {
             assert status == "200 OK"
             assert status == "a request naming penalties must be admitted"
@@ -2322,7 +2296,7 @@ test "presence and frequency penalties reach the lane, clamped to the range the 
     }
     // Absent: no penalty, which costs nothing at draw time.
     let plain = completions_request("{\"tokens\":[1,2],\"max_tokens\":2}")
-    match decide4(plain.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(plain.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { .. } => assert false,
         .Admit { presence, frequency, .. } => {
             assert presence == 0.0f32
@@ -2331,7 +2305,7 @@ test "presence and frequency penalties reach the lane, clamped to the range the 
     }
     // Outside the range: clamped to its end, not refused and not passed through.
     let wide = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"presence_penalty\":10}")
-    match decide4(wide.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(wide.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { .. } => assert false,
         .Admit { presence, .. } => assert presence == 2.0f32,
     }
@@ -2340,7 +2314,7 @@ test "presence and frequency penalties reach the lane, clamped to the range the 
 test "top_p and top_k reach the lane, and an absurd top_p is read as no truncation" {
     // What a chat client sends when it wants nucleus sampling, and the numbers it must arrive as.
     let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"temperature\":0.7,\"top_p\":0.9,\"top_k\":40}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { status, .. } => {
             assert status == "200 OK"
             assert status == "a request that names top_p and top_k must be admitted"
@@ -2352,7 +2326,7 @@ test "top_p and top_k reach the lane, and an absurd top_p is read as no truncati
     }
     // Absent: the untruncated draw, which is what every measurement in this repository ran at.
     let plain = completions_request("{\"tokens\":[1,2],\"max_tokens\":2}")
-    match decide4(plain.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(plain.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { .. } => assert false,
         .Admit { top_k, top_p, .. } => {
             assert top_k == 0u64
@@ -2361,7 +2335,7 @@ test "top_p and top_k reach the lane, and an absurd top_p is read as no truncati
     }
     // A client that sends a percentage, and one that sends zero: both mean no truncation, not an empty set.
     let wide = completions_request("{\"tokens\":[1,2],\"top_p\":100}")
-    match decide4(wide.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(wide.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { .. } => assert false,
         .Admit { top_p, .. } => assert top_p == 1.0f32,
     }
@@ -2369,7 +2343,7 @@ test "top_p and top_k reach the lane, and an absurd top_p is read as no truncati
 
 test "the stream flag reaches the lane the request is admitted to" {
     let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"stream\":true}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { status, .. } => {
             assert status == "200 OK"
             assert status == "a stream request must be admitted"
@@ -2380,7 +2354,7 @@ test "the stream flag reaches the lane the request is admitted to" {
 
 test "the spec flag reaches the lane the request is admitted to" {
     let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"spec\":true}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { status, .. } => {
             assert status == "200 OK"
             assert status == "a spec request must be admitted"
@@ -2392,36 +2366,36 @@ test "the spec flag reaches the lane the request is admitted to" {
 test "the spec default opts a greedy request in, an explicit spec:false keeps it out, sampling stays stock" {
     // BLOOD_SPEC_DEFAULT on (spec_default = true): no "spec" field, greedy (temperature absent -> 0)
     let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "", LANES4, KV_CONTEXT, false, "", true) {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "", LANES4, KV_CONTEXT, false, "", true) {
         .Admit { spec, .. } => assert spec,
         .Reply { status, .. } => assert status == "a greedy request must be admitted",
     }
     // explicit false wins over the default
     let off = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"spec\":false}")
-    match decide4(off.view_of(), 0u64, 0u64, Option.None, true, "", LANES4, KV_CONTEXT, false, "", true) {
+    match decide4(off.view_of(), 0u64, 0u64, Option.None, "", LANES4, KV_CONTEXT, false, "", true) {
         .Admit { spec, .. } => assert !spec,
         .Reply { status, .. } => assert status == "a spec:false request must be admitted",
     }
     // a sampling request stays stock under the default
     let hot = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"temperature\":0.7}")
-    match decide4(hot.view_of(), 0u64, 0u64, Option.None, true, "", LANES4, KV_CONTEXT, false, "", true) {
+    match decide4(hot.view_of(), 0u64, 0u64, Option.None, "", LANES4, KV_CONTEXT, false, "", true) {
         .Admit { spec, .. } => assert !spec,
         .Reply { status, .. } => assert status == "a sampling request must be admitted",
     }
     // explicit true still opts a sampling request in
     let warm = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"temperature\":0.7,\"spec\":true}")
-    match decide4(warm.view_of(), 0u64, 0u64, Option.None, true, "", LANES4, KV_CONTEXT, false, "", true) {
+    match decide4(warm.view_of(), 0u64, 0u64, Option.None, "", LANES4, KV_CONTEXT, false, "", true) {
         .Admit { spec, .. } => assert spec,
         .Reply { status, .. } => assert status == "an explicit spec request must be admitted",
     }
     // default off: absent spec stays out, explicit true still opts in
     let plain = completions_request("{\"tokens\":[1,2],\"max_tokens\":2}")
-    match decide4(plain.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(plain.view_of(), 0u64, 0u64, Option.None, "") {
         .Admit { spec, .. } => assert !spec,
         .Reply { status, .. } => assert status == "a plain request must be admitted",
     }
     let asked = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"spec\":true}")
-    match decide4(asked.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(asked.view_of(), 0u64, 0u64, Option.None, "") {
         .Admit { spec, .. } => assert spec,
         .Reply { status, .. } => assert status == "a spec request must be admitted",
     }
@@ -2429,7 +2403,7 @@ test "the spec default opts a greedy request in, an explicit spec:false keeps it
 
 test "a request's spec_k reaches the admitted lane, and absent means the schedule's own" {
     let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"spec\":true,\"spec_k\":16}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "") {
         .Admit { spec, spec_k, .. } => {
             assert spec
             assert spec_k == 16u64
@@ -2437,7 +2411,7 @@ test "a request's spec_k reaches the admitted lane, and absent means the schedul
         .Reply { status, .. } => assert status == "a spec request must be admitted",
     }
     let raw2 = completions_request("{\"tokens\":[1,2],\"max_tokens\":2,\"spec\":true}")
-    match decide4(raw2.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(raw2.view_of(), 0u64, 0u64, Option.None, "") {
         .Admit { spec_k, .. } => assert spec_k == 0u64,
         .Reply { status, .. } => assert status == "a spec request must be admitted",
     }
@@ -2447,7 +2421,7 @@ test "a max_tokens property inside tools does not shadow the request's max_token
     // The bug that capped chat replies at 16: OpenClaw serializes its tools array, which includes
     // web_search.max_tokens, before the top-level max_tokens. A whole-body key scan read the schema.
     let raw = completions_request("{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"parameters\":{\"type\":\"object\",\"properties\":{\"max_tokens\":{\"type\":\"number\"}}}}}],\"tokens\":[1,2],\"max_tokens\":24}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "") {
         .Admit { want, .. } => assert want == 24u64,
         .Reply { status, .. } => {
             assert status == "200 OK"
@@ -2456,7 +2430,7 @@ test "a max_tokens property inside tools does not shadow the request's max_token
     }
     // max_completion_tokens is accepted as the alias some clients send.
     let alias = completions_request("{\"tokens\":[1,2],\"max_completion_tokens\":32}")
-    match decide4(alias.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(alias.view_of(), 0u64, 0u64, Option.None, "") {
         .Admit { want, .. } => assert want == 32u64,
         .Reply { .. } => assert false,
     }
@@ -2464,7 +2438,7 @@ test "a max_tokens property inside tools does not shadow the request's max_token
 
 test "a full server refuses a well-formed request before it parses one" {
     let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":2}")
-    match decide4(raw.view_of(), LANES4, 0u64, Option.None, true, "") {
+    match decide4(raw.view_of(), LANES4, 0u64, Option.None, "") {
         .Reply { status, .. } => assert status == "503 Service Unavailable",
         .Admit { .. } => assert false,
     }
@@ -2474,7 +2448,7 @@ test "a request that names both prompts is a 400, and it is refused before the t
     // No tokenizer is passed, so a 400 here also shows the both-prompts refusal comes first: the answer
     // must not depend on whether this server happens to have an encoder.
     let raw = completions_request("{\"tokens\":[1,2],\"text\":\"hi\"}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { status, .. } => assert status == "400 Bad Request",
         .Admit { .. } => assert false,
     }
@@ -2482,7 +2456,7 @@ test "a request that names both prompts is a 400, and it is refused before the t
 
 test "text without a tokenizer is a 501 that names the token path, not a crash" {
     let raw = completions_request("{\"text\":\"hi\"}")
-    match decide4(raw.view_of(), 0u64, 0u64, Option.None, true, "") {
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "") {
         .Reply { status, .. } => assert status == "501 Not Implemented",
         .Admit { .. } => assert false,
     }

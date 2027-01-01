@@ -77,8 +77,8 @@ pub fn prefill_chunk_wide() -> u64 needs { std.sys.Env } {
 /// `res64_new` is the 64-position set the serving chunk carries), so one allocation set serves
 /// every chunk and no chunk allocates anything.
 ///
-/// The shared weight buffers (`norms`, `onorm`, `gates`) are not copied here: a chunk borrows
-/// them from the lane's `Res` (they are loaded once at startup and never change).
+/// The shared weight buffers (`norms`, `onorm`) are not copied here: a chunk borrows them from the
+/// lane's `Res` (they are loaded once at startup and never change).
 pub struct Res64 {
     /// The residual stream of all 64 positions, `[64][EMBED]`.
     pub resid: cuda.Buffer
@@ -101,8 +101,6 @@ pub struct Res64 {
     /// The 64 positions' rotation tables, `[64][HEAD_DIM / 2]`.
     pub cos: cuda.Buffer
     pub sin: cuda.Buffer
-    /// LoRA rank activations, `[64][4 * LOOP_RANK]`.
-    pub rank_h: cuda.Buffer
     /// The 64 positions' logits, `[64][VOCAB_ROWS]`.
     pub logit: cuda.Buffer
     /// The position the first row of the rope table on the card is for, and whether one is set.
@@ -198,7 +196,6 @@ pub fn res64_new_sized(rows: u64, logit_rows: u64, wide: u64 = CHUNK_WIDE) -> Re
         mlp: cuda.Gpu.alloc(rows * EMBED * 4u64)?,
         cos: cuda.Gpu.alloc(rows * (HEAD_DIM / 2u64) * 4u64)?,
         sin: cuda.Gpu.alloc(rows * (HEAD_DIM / 2u64) * 4u64)?,
-        rank_h: cuda.Gpu.alloc(rows * 4u64 * LOOP_RANK * 4u64)?,
         logit: cuda.Gpu.alloc(logit_rows * VOCAB_ROWS * 4u64)?,
         rope_pos: 0u64,
         rope_set: false,
@@ -224,7 +221,7 @@ pub fn res64_none() -> Res64 {
     let z = cuda.Buffer { handle: 0u64, bytes: 0u64 }
     Res64 {
         resid: z, snap_a: z, snap_m: z, normed: z, m: z, post: z, qg: z, q: z, kvbuf: z,
-        attn: z, o: z, gu: z, uu: z, s: z, mlp: z, cos: z, sin: z, rank_h: z, logit: z,
+        attn: z, o: z, gu: z, uu: z, s: z, mlp: z, cos: z, sin: z, logit: z,
         rope_pos: 0u64, rope_set: false,
         rope_cos_h: [0.0f32; 4096], rope_sin_h: [0.0f32; 4096],
         q1: z, out1: z, kv1: z,
@@ -254,7 +251,6 @@ pub fn res64_free(r: Res64) -> () needs { cuda.Gpu } {
     let _ = cuda.Gpu.release(r.mlp) catch { _ => () }
     let _ = cuda.Gpu.release(r.cos) catch { _ => () }
     let _ = cuda.Gpu.release(r.sin) catch { _ => () }
-    let _ = cuda.Gpu.release(r.rank_h) catch { _ => () }
     let _ = cuda.Gpu.release(r.logit) catch { _ => () }
     let _ = cuda.Gpu.release(r.q1) catch { _ => () }
     let _ = cuda.Gpu.release(r.out1) catch { _ => () }
@@ -386,8 +382,8 @@ priv fn dev_gemm_a4_into64(
 ///
 /// The order of operations is `layer_res8`'s exactly: the same norms at the same offsets, the
 /// same five weight reads, the same per-position elementwise work, the same attention-gate and
-/// KV write order. `norms`, `onorm` and `gates` are the lane's shared weight buffers (from its
-/// `Res`); `r` holds the chunk's activations.
+/// KV write order. `norms` and `onorm` are the lane's shared weight buffers (from its `Res`); `r`
+/// holds the chunk's activations.
 ///
 /// `t` is the lane's phase accumulator (glimmer_timing.blood): when its `on` flag is set (only under
 /// BLOOD_PREFILL_TIMING=on) each launch below is bracketed by a sync so its nanoseconds land in the
@@ -400,11 +396,7 @@ pub fn layer_res64(
     pos0: u64,
     rows: u64,
     lane: u64,
-    w: RunW,
-    step: u64,
-    lora: bool,
     norms: cuda.Buffer,
-    gates: cuda.Buffer,
     mut t: PhaseTime,
     a4: bool = false,
     fuse: bool = false,
@@ -439,21 +431,6 @@ pub fn layer_res64(
     dev_matvec_into64(dev, layer_offset(l, F_ATTN_QGKV), kq, rq, layer_scale(l, F_ATTN_QGKV),
         r.normed, r.qg, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs)?
     phase_end(mut t, .Gemm, mark)?
-    if lora {
-        let pq = run_proj(w, step, 0u64)
-        let pk = run_proj(w, step, 1u64)
-        let pv = run_proj(w, step, 2u64)
-        let gbase = step * N_TARGET * LOOP_RANK
-        // grows = 0: `gates` is the lane's one shared gate row (the weights do not vary by
-        // position), so every row reads the same gate through the kernel's row stride 0.
-        mark = phase_begin(mut t)?
-        cuda.Gpu.res_lora_a3_64(r.rank_h, r.normed, pq.a_dev, pk.a_dev, pv.a_dev, gates,
-            gbase, pq.k, pq.rank, rows, 3u64 * LOOP_RANK, EMBED, 0u64)?
-        cuda.Gpu.res_lora_b3_64(r.qg, r.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank,
-            pq.out, pk.out, pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS,
-            pq.out, LOOP_LORA_SCALE, rows, QGKV_ROWS, 3u64 * LOOP_RANK)?
-        phase_end(mut t, .Elem, mark)?
-    }
 
     // queries and keys normed a head at a time, the queries scaled and rotated on window
     // layers, the values copied beside the keys
@@ -534,16 +511,6 @@ pub fn layer_res64(
     dev_matvec_into64(dev, layer_offset(l, F_ATTN_OUTPUT), ko, ro, layer_scale(l, F_ATTN_OUTPUT),
         r.attn, r.o, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs)?
     phase_end(mut t, .Gemm, mark)?
-    if lora {
-        let p = run_proj(w, step, 3u64)
-        let gbase = (step * N_TARGET + 3u64) * LOOP_RANK
-        mark = phase_begin(mut t)?
-        cuda.Gpu.res_lora_a_64(r.rank_h, r.attn, p.a_dev, gates, gbase, p.k, p.rank, rows,
-            LOOP_RANK, Q_ROWS, 0u64)?
-        cuda.Gpu.res_lora_b_64(r.o, r.rank_h, p.b_dev, p.rank, p.out, 0u64, LOOP_LORA_SCALE,
-            rows, EMBED, LOOP_RANK)?
-        phase_end(mut t, .Elem, mark)?
-    }
     mark = phase_begin(mut t)?
     if fuse {
         // s27: norm + residual add in one launch (res_norm_add64), bit-identical.
@@ -581,37 +548,14 @@ pub fn layer_res64(
             r.m, r.uu, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs)?
         phase_end(mut t, .Gemm, mark)?
     }
-    if lora {
-        let pg = run_proj(w, step, 4u64)
-        let pu = run_proj(w, step, 5u64)
-        let gbase = (step * N_TARGET + 4u64) * LOOP_RANK
-        mark = phase_begin(mut t)?
-        cuda.Gpu.res_lora_a2_64(r.rank_h, r.m, pg.a_dev, pu.a_dev, gates, gbase, pg.k,
-            pg.rank, rows, 2u64 * LOOP_RANK, EMBED, 0u64)?
-        cuda.Gpu.res_lora_b2_64(r.gu, r.uu, r.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out,
-            0u64, LOOP_LORA_SCALE, rows, FFN, 2u64 * LOOP_RANK)?
-        cuda.Gpu.elem_silu64(r.s, r.gu, r.uu, FFN, rows)?
-        phase_end(mut t, .Elem, mark)?
-    } else {
-        mark = phase_begin(mut t)?
-        cuda.Gpu.elem_silu64(r.s, r.gu, r.uu, FFN, rows)?
-        phase_end(mut t, .Elem, mark)?
-    }
+    mark = phase_begin(mut t)?
+    cuda.Gpu.elem_silu64(r.s, r.gu, r.uu, FFN, rows)?
+    phase_end(mut t, .Elem, mark)?
     let (kd, rd) = layer_shape(l, F_FFN_DOWN)
     mark = phase_begin(mut t)?
     dev_matvec_into64(dev, layer_offset(l, F_FFN_DOWN), kd, rd, layer_scale(l, F_FFN_DOWN),
         r.s, r.mlp, rows, a4, r.a4_codes, r.a4_scales, r.a4_gs)?
     phase_end(mut t, .Gemm, mark)?
-    if lora {
-        let p = run_proj(w, step, 6u64)
-        let gbase = (step * N_TARGET + 6u64) * LOOP_RANK
-        mark = phase_begin(mut t)?
-        cuda.Gpu.res_lora_a_64(r.rank_h, r.s, p.a_dev, gates, gbase, p.k, p.rank, rows,
-            LOOP_RANK, FFN, 0u64)?
-        cuda.Gpu.res_lora_b_64(r.mlp, r.rank_h, p.b_dev, p.rank, p.out, 0u64, LOOP_LORA_SCALE,
-            rows, EMBED, LOOP_RANK)?
-        phase_end(mut t, .Elem, mark)?
-    }
     mark = phase_begin(mut t)?
     if fuse {
         // s27: norm + residual add in one launch (res_norm_add64), bit-identical.
@@ -728,9 +672,6 @@ pub fn embd_gpu_rows(mut r: Res64, p: pack.Pack, g: pack.Section, tokens: [u32])
 /// head entirely: `out` stays zero, which is safe because the step that follows overwrites the
 /// lane's logits anyway -- only the chunk that finishes a prompt needs its own last-row logits.
 ///
-/// The host side (`lctx.card == false`) runs the same entry and mixer arithmetic on the host for
-/// each row, one row at a time, as `forward_prefill` does for its eight.
-///
 /// s29: `embd_batch` (BLOOD_EMBD_BATCH=on at the serving call site) dequantises the chunk's token
 /// rows through `rows_nvfp4` instead of `row_nvfp4` per row -- same values, bit-identical output,
 /// one scale-tile read per 128-row block instead of one per row; default false is the stock loop.
@@ -739,17 +680,13 @@ pub fn embd_gpu_rows(mut r: Res64, p: pack.Pack, g: pack.Section, tokens: [u32])
 pub fn forward_prefill64(
     mut r: Res64,
     mut kv0: KvCache,
-    mut kv1: KvCache,
     dev: Dev,
     p: pack.Pack,
     g: pack.Section,
     tokens: [u32],
     at: u64,
-    w: RunW,
-    lctx: LoopDev,
     norms: cuda.Buffer,
     onorm: cuda.Buffer,
-    gates: cuda.Buffer,
     record: bool,
     head_all: bool,
     mut phases: Vec<f32>,
@@ -825,122 +762,15 @@ pub fn forward_prefill64(
     // mixers; unused and empty on the card, where the snapshots are device copies.
     let anchor: Vec<f32> = blood_inference.zeros(rows * EMBED)
     let mprev: Vec<f32> = blood_inference.zeros(rows * EMBED)
-    let looping = loop_enabled()
     let t_pass0 = std.sys.Clock.now()
-    // pass 0: to the coda when the loop is on, the whole model when BLOOD_LOOP=off
-    let pass0_end = if looping { CORE_END } else { N_LAYER }
+    // pass 0: the whole model
+    let pass0_end = N_LAYER
     for l in 0..pass0_end {
-        if l == CORE_START {
-            if lctx.card {
-                cuda.Gpu.copy(r.snap_a, r.resid, rows * EMBED * 4u64)?
-            } else {
-                cuda.Gpu.download_at(mut anchor.view_of_mut(), 0u64, r.resid, 0u64,
-                    rows * EMBED)?
-            }
-        }
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async, wide)?
-        // D2 stage 1: final-visit taps in pass 0: layers 1 and 13 always; 25, 37 and 49 too
-        // when the loop is off (pass 0 runs the whole model). With the loop on, 25 is final in
-        // the core loop and 37/49 in the coda, captured by the hooks below instead.
-        if taps.live && draft_tap_pass0(l, looping) {
+        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, norms, mut t, a4w, fuse, rope_async, wide)?
+        // D2 stage 1: final-visit taps in pass 0 (layers 1, 13, 25, 37 and 49).
+        if taps.live && draft_tap_pass0(l) {
             draft_taps_capture_rows(taps, draft_tap_slot(l), rows, r.resid)?
         }
-    }
-    if looping {
-    if lctx.card {
-        cuda.Gpu.copy(r.snap_m, r.resid, rows * EMBED * 4u64)?
-    } else {
-        cuda.Gpu.download_at(mut mprev.view_of_mut(), 0u64, r.resid, 0u64, rows * EMBED)?
-    }
-    if record {
-        cuda.Gpu.sync()?
-        phases.push((std.sys.Clock.now() - t_pass0).to_f32() / 1.0e6f32)
-    }
-
-    let t_entry = std.sys.Clock.now()
-    let mark = phase_begin(mut t)?
-    if lctx.card {
-        // The entry on the card (8.64): one launch for all rows.
-        cuda.Gpu.loop_entry_64(r.resid, r.snap_a, r.snap_m,
-            w.entry.norm_s_dev, w.entry.norm_a_dev,
-            w.entry.entry_a_dev, w.entry.entry_b_dev,
-            w.entry.gs_base_dev, w.entry.gs_pass_dev, w.entry.gs_rem_dev,
-            w.entry.gm_base_dev, w.entry.gm_pass_dev, w.entry.gm_rem_dev,
-            EMBED, w.entry.rank, w.amp, LOOP_EPS, rows)?
-    } else {
-        // the entry rewrites the residual a position at a time on the host
-        let entered: Vec<f32> = blood_inference.zeros(rows * EMBED)
-        for j in 0..rows {
-            let one = loop_entry(anchor[j * EMBED..(j + 1u64) * EMBED],
-                mprev[j * EMBED..(j + 1u64) * EMBED], w.entry, lctx, w.amp)?
-            for i in 0..EMBED {
-                entered[j * EMBED + i] = one[i]
-            }
-        }
-        cuda.Gpu.upload(r.resid, entered.view_of())?
-    }
-    phase_end(mut t, .Elem, mark)?
-    if record {
-        cuda.Gpu.sync()?
-        phases.push((std.sys.Clock.now() - t_entry).to_f32() / 1.0e6f32)
-    }
-
-    let t_core = std.sys.Clock.now()
-    // the core, wearing its adapter, with a mixer before steps 1, 5, 9 and 13
-    for i in 0..CORE_LEN {
-        let l = CORE_START + i
-        for mi in 0..4u64 {
-            if MIXER_STEPS[mi] == i && w.mixers.len() > mi {
-                let mark = phase_begin(mut t)?
-                if lctx.card {
-                    let mw = w.mixers[mi].clone()
-                    cuda.Gpu.loop_mixer_64(r.resid, r.snap_m,
-                        mw.norm_dev, mw.mix_a_dev, mw.mix_b_dev,
-                        mw.gamma_dev, mw.gamma_pass_dev, mw.gamma_rem_dev,
-                        mw.dk_dev, mw.dk_pass_dev, mw.dk_rem_dev,
-                        EMBED, mw.rank, w.amp, LOOP_EPS, rows)?
-                } else {
-                    let mw = w.mixers[mi].clone()
-                    let held: Vec<f32> = blood_inference.zeros(rows * EMBED)
-                    cuda.Gpu.download_at(mut held.view_of_mut(), 0u64, r.resid, 0u64,
-                        rows * EMBED)?
-                    let mixed: Vec<f32> = blood_inference.zeros(rows * EMBED)
-                    for j in 0..rows {
-                        let one = loop_mixer(held[j * EMBED..(j + 1u64) * EMBED],
-                            mprev[j * EMBED..(j + 1u64) * EMBED], mw, lctx, w.amp)?
-                        for i in 0..EMBED {
-                            mixed[j * EMBED + i] = one[i]
-                        }
-                    }
-                    cuda.Gpu.upload(r.resid, mixed.view_of())?
-                }
-                phase_end(mut t, .Elem, mark)?
-            }
-        }
-        layer_res64(mut r, mut kv1, dev, l, at, rows, lane, w, i, true, norms, gates, mut t, a4w, fuse, rope_async, wide)?
-        // D2 stage 1: layer 25's final visit is in the core loop (its pass-0 visit is not final).
-        if taps.live && l == 25u64 {
-            draft_taps_capture_rows(taps, draft_tap_slot(l), rows, r.resid)?
-        }
-    }
-    if record {
-        cuda.Gpu.sync()?
-        phases.push((std.sys.Clock.now() - t_core).to_f32() / 1.0e6f32)
-    }
-
-    let t_coda = std.sys.Clock.now()
-    // the coda: the layers after the core, once, on the stream pass 1 produced
-    for l in CORE_END..N_LAYER {
-        layer_res64(mut r, mut kv0, dev, l, at, rows, lane, w, 0u64, false, norms, gates, mut t, a4w, fuse, rope_async, wide)?
-        // D2 stage 1: final-visit taps for layers 37 and 49 (coda only).
-        if taps.live && (l == 37u64 || l == 49u64) {
-            draft_taps_capture_rows(taps, draft_tap_slot(l), rows, r.resid)?
-        }
-    }
-    if record {
-        cuda.Gpu.sync()?
-        phases.push((std.sys.Clock.now() - t_coda).to_f32() / 1.0e6f32)
-    }
     }
 
     let t_head = std.sys.Clock.now()

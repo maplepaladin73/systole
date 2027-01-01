@@ -42,7 +42,6 @@ priv fn w64s_layer(
     dev: Dev,
     p: pack.Pack,
     g: pack.Section,
-    w: RunW,
     l: u64,
     toks: [u32],
     r0: Res,
@@ -57,7 +56,7 @@ priv fn w64s_layer(
             toks[j].to_u64(), global_scale(G_TOKEN_EMBD))?
         cuda.Gpu.upload(rr.resid, row.view_of())?
         cuda.Gpu.res_norm(rr.resid, rr.resid, zero, 0u64, EMBED, RMS_EPS)?
-        layer_res(mut rr, dev, l, j, mut ra, 0u64, w, 0u64, false, j + 1u64)?
+        layer_res(mut rr, dev, l, j, mut ra, 0u64, j + 1u64)?
         let got = blood_inference.zeros(EMBED)
         cuda.Gpu.download_at(mut got.view_of_mut(), 0u64, rr.resid, 0u64, EMBED)?
         for i in 0..EMBED {
@@ -71,8 +70,7 @@ priv fn w64s_layer(
         cuda.Gpu.upload_at(r64.resid, j * EMBED, row.view_of())?
     }
     cuda.Gpu.res_norm64(r64.resid, r64.resid, zero, 0u64, EMBED, rows, RMS_EPS)?
-    layer_res64(mut r64, mut ba, dev, l, 0u64, rows, 0u64, w, 0u64, false, r0.norms,
-        r0.gates, mut phase_time_off())?
+    layer_res64(mut r64, mut ba, dev, l, 0u64, rows, 0u64, r0.norms, mut phase_time_off())?
     let sub = blood_inference.zeros(rows * EMBED)
     cuda.Gpu.download_at(mut sub.view_of_mut(), 0u64, r64.resid, 0u64, rows * EMBED)?
 
@@ -104,17 +102,13 @@ test "s7w2 chunk-64 stage: one-layer residual parity, windowed (rope) and global
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
 
         let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let rr = res_new() catch { failure => { p.close()?; fail failure } }
         let rr = res_load_norms(mut rr, p, g) catch { failure => { p.close()?; fail failure } }
-        let rr = res_load_gates(mut rr, w) catch { failure => { p.close()?; fail failure } }
 
         let toks64: Vec<u32> = Vec.with_capacity(CHUNK64)
         let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
@@ -125,14 +119,14 @@ test "s7w2 chunk-64 stage: one-layer residual parity, windowed (rope) and global
 
         let ra = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let ba = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let w0 = w64s_layer(mut r64, mut rr, mut ra, mut ba, dev, p, g, w, 0u64, toks64.view_of(), r0) catch {
+        let w0 = w64s_layer(mut r64, mut rr, mut ra, mut ba, dev, p, g, 0u64, toks64.view_of(), r0) catch {
             failure => { p.close()?; fail failure } }
         kv_free(ra)
         kv_free(ba)
 
         let ra2 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let ba2 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let w3 = w64s_layer(mut r64, mut rr, mut ra2, mut ba2, dev, p, g, w, 3u64, toks64.view_of(), r0) catch {
+        let w3 = w64s_layer(mut r64, mut rr, mut ra2, mut ba2, dev, p, g, 3u64, toks64.view_of(), r0) catch {
             failure => { p.close()?; fail failure } }
         kv_free(ra2)
         kv_free(ba2)

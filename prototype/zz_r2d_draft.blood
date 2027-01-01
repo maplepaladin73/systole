@@ -212,9 +212,8 @@ test "r2d arm 3 (CPU): the budget -- main group + dflash groups + KV + scratch +
     // matches the pack meta's text-model NVFP4 bytes (arm 2's pack read agrees)
     assert main == 15_668_011_008u64
 
-    // the serving KV pair per lane at the full context, fp4 globals (kv_new_lanes_fp4's split)
+    // the serving KV cache per lane at the full context, fp4 globals
     let kv_lane = kv_range_bytes_kind(0u64, N_LAYER, KV_CONTEXT, KV_RING, true)
-        + kv_range_bytes_kind(CORE_START, CORE_END, KV_CONTEXT, KV_RING, true)
 
     let card: u64 = 32u64 * 1024u64 * 1024u64 * 1024u64      // 32 GiB, the 5090's card
     let comfy: u64 = 1_395_864_372u64                          // ~1.3 GiB co-resident
@@ -397,8 +396,7 @@ priv fn r2d_pair(
     dev: Dev,
     p: pack.Pack,
     g: pack.Section,
-    w: RunW,
-    lctx: LoopDev,
+    mut r64: Res64,
     mut r0: Res,
     mut r1: Res,
     mut r2: Res,
@@ -416,7 +414,6 @@ priv fn r2d_pair(
     let cap = plen + want + CHUNK64
     let i16 = kv_i16_on()
     let kv0 = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16)?
-    let kv1 = kv_new_sized(4u64, cap, KV_RING, KV_GROUP, i16)?
     let slots: Vec<Slot> = Vec.with_capacity(4u64)
     slots.push(slot_open(r2d_prompt(plen).view_of(), want, 0.0f32, 1u64))
     slots.push(slot_empty())
@@ -433,7 +430,7 @@ priv fn r2d_pair(
         // `true, 16u64` (s36 g1 runs precisely these two forms). The old `spec, 16u64` for
         // both arms was the r2d-only divergence in spec flags from the proven s36 g1 shape.
         let k_arg = if spec { 16u64 } else { 8u64 }
-        let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, 1u64,
+        let stepped = batch_step_duty(dev, p, g, mut kv0, mut r64, 1u64,
             ChunkPick.MostRemaining, move pace, mut r0, mut r1, mut r2, mut r3, mut r4,
             mut r5, mut r6, mut r7, move slots, spec, k_arg) catch { failure => fail failure }
         slots = stepped.slots
@@ -446,7 +443,6 @@ priv fn r2d_pair(
     // pairs filled the registry and the arm died with cuda.Error AllocFailed (tag 3) after
     // plen 2100 had passed. Same rule as zz_s7w_chunk64's kv_free block.
     kv_free(kv0)
-    kv_free(kv1)
     (out, slots[0u64].pos, pace.spec_runs, pace.spec_toks)
 }
 
@@ -517,40 +513,30 @@ test "r2d g1 (GPU, flag-off window): at prompts 2100 and 4200 (ring wrap), spec 
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r1 = res_new() catch { failure => { p.close()?; fail failure } }
         let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
         let r2 = res_new() catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
         let r3 = res_new() catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
         let r4 = res_new() catch { failure => { p.close()?; fail failure } }
         let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
-        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
         let r5 = res_new() catch { failure => { p.close()?; fail failure } }
         let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
-        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
         let r6 = res_new() catch { failure => { p.close()?; fail failure } }
         let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
-        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
         let r7 = res_new() catch { failure => { p.close()?; fail failure } }
         let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
-        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
 
         let want = 24u64
         // s67: print the env the arm runs under, exactly like zz_s36 g1's env line
         std.sys.Stdio.write_out("  r2d env: BLOOD_KV_I16=${kv_i16_on()} BLOOD_SPEC_K=${spec_k_env()} BLOOD_SPEC_W=${spec_w_env()} ALWAYS=${spec_always_on()} FEED=${spec_feed_on()} BLOOD_SPEC_DRAFT=${spec_draft_on()}\n") catch { _ => () }
         for plen in [2100u64, 4200u64] {
-            let (eager, epos, _, _) = r2d_pair(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, false) catch { failure => { p.close()?; fail failure } }
-            let (spec, spos, runs, toks) = r2d_pair(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, true) catch { failure => { p.close()?; fail failure } }
+            let (eager, epos, _, _) = r2d_pair(dev, p, g, mut r64, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, false) catch { failure => { p.close()?; fail failure } }
+            let (spec, spos, runs, toks) = r2d_pair(dev, p, g, mut r64, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, true) catch { failure => { p.close()?; fail failure } }
             std.sys.Stdio.write_out("  r2d g1 plen ${plen}: eager ${eager.len()} toks, spec ${spec.len()} toks, verifies ${runs}, accepted ${toks}\n") catch { _ => () }
             assert eager.len() == want
             assert spec.len() == want
@@ -589,40 +575,30 @@ test "r2d g2 (GPU, flag-on window BLOOD_SPEC_DRAFT=1): at prompts 2100 and 4200,
         let nd = dev_load_dflash(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
         std.sys.Stdio.write_out("  r2d g2: dev_load_dflash uploaded ${nd} groups, ${dflash_nvfp4_bytes()} B; card free ${cuda.Gpu.info()?.free_bytes} B\n") catch { _ => () }
         assert nd == 40u64
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r1 = res_new() catch { failure => { p.close()?; fail failure } }
         let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
         let r2 = res_new() catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
         let r3 = res_new() catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
         let r4 = res_new() catch { failure => { p.close()?; fail failure } }
         let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
-        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
         let r5 = res_new() catch { failure => { p.close()?; fail failure } }
         let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
-        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
         let r6 = res_new() catch { failure => { p.close()?; fail failure } }
         let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
-        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
         let r7 = res_new() catch { failure => { p.close()?; fail failure } }
         let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
-        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
 
         let want = 24u64
         // s67: print the env the arm runs under, exactly like zz_s36 g1's env line
         std.sys.Stdio.write_out("  r2d env: BLOOD_KV_I16=${kv_i16_on()} BLOOD_SPEC_K=${spec_k_env()} BLOOD_SPEC_W=${spec_w_env()} ALWAYS=${spec_always_on()} FEED=${spec_feed_on()} BLOOD_SPEC_DRAFT=${spec_draft_on()}\n") catch { _ => () }
         for plen in [2100u64, 4200u64] {
-            let (eager, epos, _, _) = r2d_pair(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, false) catch { failure => { p.close()?; fail failure } }
-            let (spec, spos, runs, toks) = r2d_pair(dev, p, g, w, lctx, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, true) catch { failure => { p.close()?; fail failure } }
+            let (eager, epos, _, _) = r2d_pair(dev, p, g, mut r64, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, false) catch { failure => { p.close()?; fail failure } }
+            let (spec, spos, runs, toks) = r2d_pair(dev, p, g, mut r64, mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, plen, want, true) catch { failure => { p.close()?; fail failure } }
             std.sys.Stdio.write_out("  r2d g2 plen ${plen}: eager ${eager.len()} toks, spec ${spec.len()} toks, verifies ${runs}, accepted ${toks}\n") catch { _ => () }
             assert eager.len() == want
             assert spec.len() == want

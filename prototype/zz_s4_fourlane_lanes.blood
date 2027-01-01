@@ -80,60 +80,12 @@ priv fn audit_ref_run(
     tokens: [u32],
     at: u64,
     mut ka: KvCache,
-    mut kb: KvCache,
-    w: RunW,
-    lctx: LoopDev,
 ) -> Vec<f32>
     needs { std.sys.Fs, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let sink: Vec<f32> = Vec.with_capacity(0u64)
     let tail: Vec<f32> = Vec.with_capacity(0u64)
-    forward_looped_res(mut r, dev, p, g, tokens, at, mut ka, mut kb, w, lctx, false, mut sink, mut tail, 0u64)?
-}
-
-/// The quantised cells two paths wrote, compared: the words that differ, the words compared, and the first
-/// layer they disagree in. A word is four int8 cells, so a difference here is a cell that rounded the other
-/// way -- which is the whole question a chained comparison cannot answer.
-priv fn audit_cells_differ(
-    got0: KvCache,
-    got1: KvCache,
-    want0: KvCache,
-    want1: KvCache,
-    lane: u64,
-    at: u64,
-    n: u64,
-) -> (u64, u64, u64) needs { cuda.Gpu } fails { cuda.Error, KvError } {
-    let differing = 0u64
-    let compared = 0u64
-    let first = 99u64
-    let wa = blood_inference.zeros(128u64)
-    let wb = blood_inference.zeros(128u64)
-    for l in 0..N_LAYER {
-        let core = l >= CORE_START && l < CORE_END
-        let gcache = if core { got1 } else { got0 }
-        let wcache = if core { want1 } else { want0 }
-        let gl = gcache.lanes[lane].layers[l]
-        let wl = wcache.lanes[0u64].layers[l]
-        if gl.present && wl.present {
-            for t in 0..n {
-                let pos = at + t
-                let gslot = if gl.windowed { pos % gl.cap } else { pos }
-                let wslot = if wl.windowed { pos % wl.cap } else { pos }
-                cuda.Gpu.download_at(mut wa.view_of_mut(), 0u64, gl.cells, gslot * 128u64, 128u64)?
-                cuda.Gpu.download_at(mut wb.view_of_mut(), 0u64, wl.cells, wslot * 128u64, 128u64)?
-                for i in 0..128u64 {
-                    compared = compared + 1u64
-                    if wa[i].to_bits() != wb[i].to_bits() {
-                        differing = differing + 1u64
-                        if l < first {
-                            first = l
-                        }
-                    }
-                }
-            }
-        }
-    }
-    (differing, compared, first)
+    forward_looped_res(mut r, dev, p, g, tokens, at, mut ka, false, mut tail, 0u64)?
 }
 
 test "a four lane cache holds its lanes apart, and splits positions like one lane does" {

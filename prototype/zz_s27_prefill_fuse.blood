@@ -73,14 +73,11 @@ test "s27 GPU: fused prefill is bit-identical to stock and launches exactly the 
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
 
         let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
 
         let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
             4242u32, 279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32]
@@ -92,11 +89,11 @@ test "s27 GPU: fused prefill is bit-identical to stock and launches exactly the 
         // fused kernels included), and that is not part of any measured count.
         let w0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let w1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let _ = forward_prefill64(mut r64, mut w0, mut w1, dev, p, g, toks[0u64..64u64], 0u64, w,
-            lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+        let _ = forward_prefill64(mut r64, mut w0, dev, p, g, toks[0u64..64u64], 0u64,
+            r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64,
             false, true, false) catch { failure => { p.close()?; fail failure } }
-        let _ = forward_prefill64(mut r64, mut w0, mut w1, dev, p, g, toks[0u64..64u64], 64u64, w,
-            lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+        let _ = forward_prefill64(mut r64, mut w0, dev, p, g, toks[0u64..64u64], 64u64,
+            r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64,
             false, true, true) catch { failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
 
@@ -106,8 +103,8 @@ test "s27 GPU: fused prefill is bit-identical to stock and launches exactly the 
         let ka0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let ka1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let _ = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
-        let offA = forward_prefill64(mut ra0, mut ka0, mut ka1, dev, p, g, toks[0u64..128u64], 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+        let offA = forward_prefill64(mut ra0, mut ka0, dev, p, g, toks[0u64..128u64], 0u64,
+            r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64,
             true, true, false) catch { failure => { p.close()?; fail failure } }
         let nA_off = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
         // fused
@@ -115,8 +112,8 @@ test "s27 GPU: fused prefill is bit-identical to stock and launches exactly the 
         let kb0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let kb1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let _ = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
-        let onA = forward_prefill64(mut rb0, mut kb0, mut kb1, dev, p, g, toks[0u64..128u64], 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+        let onA = forward_prefill64(mut rb0, mut kb0, dev, p, g, toks[0u64..128u64], 0u64,
+            r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64,
             true, true, true) catch { failure => { p.close()?; fail failure } }
         let nA_on = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
         // head_all = false puts the last row at (rows - 1) * VOCAB_ROWS: 127 for a 128-row chunk.
@@ -131,15 +128,15 @@ test "s27 GPU: fused prefill is bit-identical to stock and launches exactly the 
         let bc0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let bc1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let _ = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
-        let offB = forward_prefill64(mut r64, mut bc0, mut bc1, dev, p, g, toks[0u64..64u64], 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+        let offB = forward_prefill64(mut r64, mut bc0, dev, p, g, toks[0u64..64u64], 0u64,
+            r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64,
             false, true, false) catch { failure => { p.close()?; fail failure } }
         let nB_off = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
         let bd0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let bd1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let _ = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
-        let onB = forward_prefill64(mut r64, mut bd0, mut bd1, dev, p, g, toks[0u64..64u64], 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+        let onB = forward_prefill64(mut r64, mut bd0, dev, p, g, toks[0u64..64u64], 0u64,
+            r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64,
             false, true, true) catch { failure => { p.close()?; fail failure } }
         let nB_on = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
         let lrowB = 63u64 * VOCAB_ROWS
@@ -156,16 +153,16 @@ test "s27 GPU: fused prefill is bit-identical to stock and launches exactly the 
         let ca0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let ca1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let _ = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
-        let offC = forward_prefill64(mut rc0, mut ca0, mut ca1, dev, p, g, toks[0u64..128u64], 2048u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+        let offC = forward_prefill64(mut rc0, mut ca0, dev, p, g, toks[0u64..128u64], 2048u64,
+            r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64,
             true, true, false) catch { failure => { p.close()?; fail failure } }
         let nC_off = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
         let rd0 = res64_new_sized(128u64, CHUNK64) catch { failure => { p.close()?; fail failure } }
         let cb0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let cb1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let _ = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
-        let onC = forward_prefill64(mut rd0, mut cb0, mut cb1, dev, p, g, toks[0u64..128u64], 2048u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+        let onC = forward_prefill64(mut rd0, mut cb0, dev, p, g, toks[0u64..128u64], 2048u64,
+            r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64,
             true, true, true) catch { failure => { p.close()?; fail failure } }
         let nC_on = cuda.Gpu.launch_count() catch { failure => { p.close()?; fail failure } }
         let worstC = s27_worst(offC.view_of(), lrow, onC.view_of(), lrow, VOCAB_ROWS)

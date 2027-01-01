@@ -141,16 +141,13 @@ priv fn s48_prefill(
     p: pack.Pack,
     g: pack.Section,
     mut kv0: KvCache,
-    mut kv1: KvCache,
-    w: RunW,
-    lctx: LoopDev,
     lane: u64,
     prompt: [u32],
 ) -> () needs { std.sys.Fs, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     let sink: Vec<f32> = Vec.with_capacity(0u64)
     let tail: Vec<f32> = Vec.with_capacity(0u64)
-    let _ = forward_looped_res(mut rr, dev, p, g, prompt, 0u64, mut kv0, mut kv1, w, lctx, false, mut sink,
+    let _ = forward_looped_res(mut rr, dev, p, g, prompt, 0u64, mut kv0, false,
         mut tail, lane)?
 }
 
@@ -161,9 +158,6 @@ priv fn s48_ref_step(
     p: pack.Pack,
     g: pack.Section,
     mut ka: KvCache,
-    mut kb: KvCache,
-    w: RunW,
-    lctx: LoopDev,
     tok: u32,
     at: u64,
 ) -> Vec<f32> needs { std.sys.Fs, std.sys.Env, cuda.Gpu, libm.Math, std.sys.Clock }
@@ -171,17 +165,17 @@ priv fn s48_ref_step(
     let one: [u32; 1] = [tok]
     let sink: Vec<f32> = Vec.with_capacity(0u64)
     let tail: Vec<f32> = Vec.with_capacity(0u64)
-    forward_looped_res(mut rr, dev, p, g, one, at, mut ka, mut kb, w, lctx, false, mut sink,
+    forward_looped_res(mut rr, dev, p, g, one, at, mut ka, false,
         mut tail, 0u64)?
 }
 
 /// A fresh resident activation set, norms and gates loaded, as the server builds its sixteen.
-priv fn s48_res(p: pack.Pack, g: pack.Section, w: RunW) -> Res
+priv fn s48_res(p: pack.Pack, g: pack.Section) -> Res
     needs { std.sys.Fs, cuda.Gpu }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, LoadError } {
     let r = res_new()?
     let r = res_load_norms(mut r, p, g)?
-    res_load_gates(mut r, w)?
+    r
 }
 
 /// Worst absolute difference over two equal-length vectors (NaN and length mismatch count as
@@ -332,25 +326,22 @@ test "serve16 KV budget, Pace width and health at 16 lanes (CPU)" {
         // One lane, full stream (all 52 layers), NVFP4 globals at 262144, int8 2048-rings.
         let per_lane_full = kv_range_bytes_kind(0u64, N_LAYER, KV_CONTEXT, KV_RING, true)
         assert per_lane_full == 13u64 * 262144u64 * 288u64 + 39u64 * 2048u64 * 528u64
-        let per_lane_core = kv_range_bytes_kind(CORE_START, CORE_END, KV_CONTEXT, KV_RING, true)
-        assert per_lane_core == 4u64 * 262144u64 * 288u64 + 12u64 * 2048u64 * 528u64
-        // The serving pair scales linearly: 16 lanes unpaged at 262144 is 21.4 GB -- too much
+        // The serving cache scales linearly: 16 lanes unpaged at 262144 is 16.4 GB -- too much
         // beside the ~17.1 GB of weights on a 32.6 GB card, which is why the 262144 serve runs
         // with BLOOD_KV_PAGED=1 (PR #88): paged global layers allocate KV_PAGE blocks on demand.
-        let pair4 = 4u64 * (per_lane_full + per_lane_core)
-        let pair8 = 8u64 * (per_lane_full + per_lane_core)
-        let pair16 = 16u64 * (per_lane_full + per_lane_core)
-        assert pair8 == 10708844544u64
+        let pair4 = 4u64 * per_lane_full
+        let pair8 = 8u64 * per_lane_full
+        let pair16 = 16u64 * per_lane_full
+        assert pair8 == 8189116416u64
         assert pair16 == 4u64 * pair4
-        assert pair16 == 21417689088u64
+        assert pair16 == 16378232832u64
         // The paged startup allocation per lane: one KV_PAGE block per paged global layer, plus
         // the windowed rings which stay resident.
         let paged_global = 13u64 * KV_PAGE * 288u64
         let rings0 = 39u64 * 2048u64 * 528u64
-        let rings1 = 12u64 * 2048u64 * 528u64
-        std.sys.Stdio.write_out("  KV at 262144: per lane full ${per_lane_full} B, core ${per_lane_core} B; pair 4 lanes ${pair4 / 1000000000u64} GB, 8 lanes ${pair8 / 1000000000u64} GB, 16 lanes ${pair16 / 1000000000u64} GB unpaged\n")?
-        std.sys.Stdio.write_out("  paged startup per lane: global ${paged_global} B + rings ${rings0 + rings1} B; x16 lanes = ${(paged_global + rings0 + rings1) * 16u64 / 1000000u64} MB at cap 262144\n")?
-        std.sys.Stdio.write_out("SERVE16_KV pair16_unpaged_262144=${pair16} pair8=${pair8} paged_startup_lane=${paged_global + rings0 + rings1}\n")?
+        std.sys.Stdio.write_out("  KV at 262144: per lane full ${per_lane_full} B; cache 4 lanes ${pair4 / 1000000000u64} GB, 8 lanes ${pair8 / 1000000000u64} GB, 16 lanes ${pair16 / 1000000000u64} GB unpaged\n")?
+        std.sys.Stdio.write_out("  paged startup per lane: global ${paged_global} B + rings ${rings0} B; x16 lanes = ${(paged_global + rings0) * 16u64 / 1000000u64} MB at cap 262144\n")?
+        std.sys.Stdio.write_out("SERVE16_KV pair16_unpaged_262144=${pair16} pair8=${pair8} paged_startup_lane=${paged_global + rings0}\n")?
 
         // The schedule carries 16 lanes: due_at and the timing cells reach lane 15, and admission
         // stamps it (and resets its timing cell).
@@ -364,11 +355,11 @@ test "serve16 KV budget, Pace width and health at 16 lanes (CPU)" {
         // The routes at width 16: /health says lanes_free 16 when empty and 0 when full; the 17th
         // request is refused naming 16 busy.
         let health = text_bytes("GET /health HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n")
-        match decide4(health.view_of(), 0u64, 0u64, Option.None, true, "", LANES16, KV_CONTEXT) {
+        match decide4(health.view_of(), 0u64, 0u64, Option.None, "", LANES16, KV_CONTEXT) {
             .Reply { body, .. } => assert s48_has(body, "\"lanes_free\":16"),
             .Admit { .. } => assert false,
         }
-        match decide4(health.view_of(), 16u64, 0u64, Option.None, true, "", LANES16, KV_CONTEXT) {
+        match decide4(health.view_of(), 16u64, 0u64, Option.None, "", LANES16, KV_CONTEXT) {
             .Reply { body, .. } => assert s48_has(body, "\"lanes_free\":0"),
             .Admit { .. } => assert false,
         }
@@ -376,7 +367,7 @@ test "serve16 KV budget, Pace width and health at 16 lanes (CPU)" {
         // 15 busy the server parses it, and `{}` names no prompt (400) -- the 16th request is
         // admitted only when the body is a request the engine can run.
         let post = s48_post("{\"tokens\":[7]}")
-        match decide4(post.view_of(), 16u64, 0u64, Option.None, true, "", LANES16, KV_CONTEXT) {
+        match decide4(post.view_of(), 16u64, 0u64, Option.None, "", LANES16, KV_CONTEXT) {
             .Reply { status, body } => {
                 assert status == "503 Service Unavailable"
                 assert s48_has(body, "all 16 lanes are busy")
@@ -384,7 +375,7 @@ test "serve16 KV budget, Pace width and health at 16 lanes (CPU)" {
             .Admit { .. } => assert false,
         }
         // ...and the 16th is still admitted.
-        match decide4(post.view_of(), 15u64, 0u64, Option.None, true, "", LANES16, KV_CONTEXT) {
+        match decide4(post.view_of(), 15u64, 0u64, Option.None, "", LANES16, KV_CONTEXT) {
             .Admit { .. } => assert true,
             .Reply { status, .. } => assert status == "the 16th request must be admitted",
         }
@@ -411,36 +402,34 @@ test "serve16 engine parity (BLOOD_SERVE16=1, BLOOD_PACK): two l8 halves vs four
         let _body = try {
         let dev = dev_new()?
         let _n = dev_load_all(mut dev, p, g)?
-        let lctx = loop_dev(true)?
-        let gk = golden_open("tools/loop_ckpt")?
-        let w = loop_run_load(gk, lctx, 1.0f32)?
+        let r64 = res64_new()?
 
         // One activation set per lane, one spare for the single-lane arms.
-        let r0 = s48_res(p, g, w)?
-        let r1 = s48_res(p, g, w)?
-        let r2 = s48_res(p, g, w)?
-        let r3 = s48_res(p, g, w)?
-        let r4 = s48_res(p, g, w)?
-        let r5 = s48_res(p, g, w)?
-        let r6 = s48_res(p, g, w)?
-        let r7 = s48_res(p, g, w)?
-        let r8 = s48_res(p, g, w)?
-        let r9 = s48_res(p, g, w)?
-        let r10 = s48_res(p, g, w)?
-        let r11 = s48_res(p, g, w)?
-        let r12 = s48_res(p, g, w)?
-        let r13 = s48_res(p, g, w)?
-        let r14 = s48_res(p, g, w)?
-        let r15 = s48_res(p, g, w)?
-        let rr = s48_res(p, g, w)?
+        let r0 = s48_res(p, g)?
+        let r1 = s48_res(p, g)?
+        let r2 = s48_res(p, g)?
+        let r3 = s48_res(p, g)?
+        let r4 = s48_res(p, g)?
+        let r5 = s48_res(p, g)?
+        let r6 = s48_res(p, g)?
+        let r7 = s48_res(p, g)?
+        let r8 = s48_res(p, g)?
+        let r9 = s48_res(p, g)?
+        let r10 = s48_res(p, g)?
+        let r11 = s48_res(p, g)?
+        let r12 = s48_res(p, g)?
+        let r13 = s48_res(p, g)?
+        let r14 = s48_res(p, g)?
+        let r15 = s48_res(p, g)?
+        let rr = s48_res(p, g)?
 
         // ONE sixteen-lane fp4 pair at the env-driven cap, shared by every arm (arms step the same
         // position with the same token and overwrite one another idempotently). The window's
         // full-context run sets BLOOD_S48_CTX=262144 with BLOOD_KV_PAGED=1, so the pair allocates
         // its global-layer blocks on demand.
         let cap = s48_ctx()
-        let (kv0, kv1) = kv_new_lanes_fp4(LANES16, cap, false, kv_paged_on())?
-        std.sys.Stdio.write_out("  s48 ctx cap ${cap} (BLOOD_S48_CTX, default ${S48_CAP_DEFAULT}), paged=${kv_paged_on()}; one 16-lane pair: full stream ${kv_bytes(kv0)} B, core stream ${kv_bytes(kv1)} B")?
+        let kv0 = kv_new_lanes_fp4(LANES16, cap, false, kv_paged_on())?
+        std.sys.Stdio.write_out("  s48 ctx cap ${cap} (BLOOD_S48_CTX, default ${S48_CAP_DEFAULT}), paged=${kv_paged_on()}; one 16-lane cache: full stream ${kv_bytes(kv0)} B")?
         if kv_paged_on() {
             std.sys.Stdio.write_out(", per lane now ${kv_lane_bytes_actual(kv0, 0u64)} B of full-cap ${kv_lane_bytes_full(kv0, 0u64)} B\n") catch { _ => () }
         } else {
@@ -452,7 +441,7 @@ test "serve16 engine parity (BLOOD_SERVE16=1, BLOOD_PACK): two l8 halves vs four
         // Prefill every lane into its own row of the pair, by the single-lane path.
         for i in 0..LANES16 {
             let pr = s48_slice(flat.view_of(), offs[i], lens[i])
-            s48_prefill(mut rr, dev, p, g, mut kv0, mut kv1, w, lctx, i, pr.view_of())?
+            s48_prefill(mut rr, dev, p, g, mut kv0, i, pr.view_of())?
         }
 
         // The decode token and position each lane steps at: its prompt's first token at its length.
@@ -501,61 +490,50 @@ test "serve16 engine parity (BLOOD_SERVE16=1, BLOOD_PACK): two l8 halves vs four
         let refs: Vec<Vec<f32>> = Vec.with_capacity(LANES16)
         for i in 0..LANES16 {
             let ka = s48_view1(kv0, i)?
-            let kb = s48_view1(kv1, i)?
-            let lg = s48_ref_step(mut rr, dev, p, g, mut ka, mut kb, w, lctx, toks[i], ats[i])?
+            let lg = s48_ref_step(mut rr, dev, p, g, mut ka, toks[i], ats[i])?
             refs.push(lg)
         }
 
         // Arm A: the dispatch's exact calls at 16 live lanes with BLOOD_SERVE16=on -- TWO l8 halves.
         // Half 0..7 on the cache itself; half 8..15 through the eight-lane view.
-        let coreA: Vec<f32> = Vec.with_capacity(0u64)
         let phA: Vec<f32> = Vec.with_capacity(0u64)
         let outA0 = forward_looped_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6,
             mut r7, dev, p, g, t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(), t4.view_of(),
             t5.view_of(), t6.view_of(), t7.view_of(),
             ats[0u64], ats[1u64], ats[2u64], ats[3u64], ats[4u64], ats[5u64], ats[6u64],
-            ats[7u64], mut kv0, mut kv1, w, lctx, true, mut coreA, mut phA, false)?
+            ats[7u64], mut kv0, true, mut phA, false)?
         let va0 = kv_view8(kv0, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64)?
-        let va1 = kv_view8(kv1, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64)?
-        let coreA2: Vec<f32> = Vec.with_capacity(0u64)
         let phA2: Vec<f32> = Vec.with_capacity(0u64)
         let outA1 = forward_looped_res_l8(mut r8, mut r9, mut r10, mut r11, mut r12, mut r13,
             mut r14, mut r15, dev, p, g, t8.view_of(), t9.view_of(), t10.view_of(), t11.view_of(),
             t12.view_of(), t13.view_of(), t14.view_of(), t15.view_of(),
             ats[8u64], ats[9u64], ats[10u64], ats[11u64], ats[12u64], ats[13u64], ats[14u64],
-            ats[15u64], mut va0, mut va1, w, lctx, true, mut coreA2, mut phA2, false)?
+            ats[15u64], mut va0, true, mut phA2, false)?
 
         // Arm B: the flag-off fallback's exact calls at 16 live lanes -- four stock w4 quarters.
-        let coreB: Vec<f32> = Vec.with_capacity(0u64)
         let phB: Vec<f32> = Vec.with_capacity(0u64)
         let q0 = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g,
             t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
-            ats[0u64], ats[1u64], ats[2u64], ats[3u64], mut kv0, mut kv1, w, lctx, true, step_eager(),
-            mut coreB, mut phB)?
+            ats[0u64], ats[1u64], ats[2u64], ats[3u64], mut kv0, true, step_eager(),
+            mut phB)?
         let vb0 = kv_view4(kv0, 4u64, 5u64, 6u64, 7u64)?
-        let vb1 = kv_view4(kv1, 4u64, 5u64, 6u64, 7u64)?
-        let coreB2: Vec<f32> = Vec.with_capacity(0u64)
         let phB2: Vec<f32> = Vec.with_capacity(0u64)
         let q1 = forward_looped_res4(mut r4, mut r5, mut r6, mut r7, dev, p, g,
             t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
-            ats[4u64], ats[5u64], ats[6u64], ats[7u64], mut vb0, mut vb1, w, lctx, true, step_eager(),
-            mut coreB2, mut phB2)?
+            ats[4u64], ats[5u64], ats[6u64], ats[7u64], mut vb0, true, step_eager(),
+            mut phB2)?
         let vc0 = kv_view4(kv0, 8u64, 9u64, 10u64, 11u64)?
-        let vc1 = kv_view4(kv1, 8u64, 9u64, 10u64, 11u64)?
-        let coreB3: Vec<f32> = Vec.with_capacity(0u64)
         let phB3: Vec<f32> = Vec.with_capacity(0u64)
         let q2 = forward_looped_res4(mut r8, mut r9, mut r10, mut r11, dev, p, g,
             t8.view_of(), t9.view_of(), t10.view_of(), t11.view_of(),
-            ats[8u64], ats[9u64], ats[10u64], ats[11u64], mut vc0, mut vc1, w, lctx, true, step_eager(),
-            mut coreB3, mut phB3)?
+            ats[8u64], ats[9u64], ats[10u64], ats[11u64], mut vc0, true, step_eager(),
+            mut phB3)?
         let vd0 = kv_view4(kv0, 12u64, 13u64, 14u64, 15u64)?
-        let vd1 = kv_view4(kv1, 12u64, 13u64, 14u64, 15u64)?
-        let coreB4: Vec<f32> = Vec.with_capacity(0u64)
         let phB4: Vec<f32> = Vec.with_capacity(0u64)
         let q3 = forward_looped_res4(mut r12, mut r13, mut r14, mut r15, dev, p, g,
             t12.view_of(), t13.view_of(), t14.view_of(), t15.view_of(),
-            ats[12u64], ats[13u64], ats[14u64], ats[15u64], mut vd0, mut vd1, w, lctx, true, step_eager(),
-            mut coreB4, mut phB4)?
+            ats[12u64], ats[13u64], ats[14u64], ats[15u64], mut vd0, true, step_eager(),
+            mut phB4)?
 
         // Gather the arms' logits per lane.
         let armA: Vec<Vec<f32>> = Vec.with_capacity(LANES16)
@@ -638,7 +616,6 @@ test "serve16 engine parity (BLOOD_SERVE16=1, BLOOD_PACK): two l8 halves vs four
         assert tok_agree == LANES16
 
         // The timing arm: S48_STEPS decode steps per step kind, wall-clock with one sync at the end.
-        let coreT: Vec<f32> = Vec.with_capacity(0u64)
         let phT: Vec<f32> = Vec.with_capacity(0u64)
         let t0a = std.sys.Clock.now()
         for k in 0..S48_STEPS {
@@ -647,17 +624,16 @@ test "serve16 engine parity (BLOOD_SERVE16=1, BLOOD_PACK): two l8 halves vs four
                 t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
                 ats[0u64] + 1u64 + k, ats[1u64] + 1u64 + k, ats[2u64] + 1u64 + k,
                 ats[3u64] + 1u64 + k, ats[4u64] + 1u64 + k, ats[5u64] + 1u64 + k,
-                ats[6u64] + 1u64 + k, ats[7u64] + 1u64 + k, mut kv0, mut kv1, w, lctx, false,
-                mut coreT, mut phT, false)?
+                ats[6u64] + 1u64 + k, ats[7u64] + 1u64 + k, mut kv0, false,
+                mut phT, false)?
             let w0 = kv_view8(kv0, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64)?
-            let w1 = kv_view8(kv1, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64)?
             let _ = forward_looped_res_l8(mut r8, mut r9, mut r10, mut r11, mut r12, mut r13,
                 mut r14, mut r15, dev, p, g, t8.view_of(), t9.view_of(), t10.view_of(), t11.view_of(),
                 t12.view_of(), t13.view_of(), t14.view_of(), t15.view_of(),
                 ats[8u64] + 1u64 + k, ats[9u64] + 1u64 + k, ats[10u64] + 1u64 + k,
                 ats[11u64] + 1u64 + k, ats[12u64] + 1u64 + k, ats[13u64] + 1u64 + k,
-                ats[14u64] + 1u64 + k, ats[15u64] + 1u64 + k, mut w0, mut w1, w, lctx, false,
-                mut coreT, mut phT, false)?
+                ats[14u64] + 1u64 + k, ats[15u64] + 1u64 + k, mut w0, false,
+                mut phT, false)?
         }
         cuda.Gpu.sync()?
         let msA = (std.sys.Clock.now() - t0a).to_f32() / 1.0e6f32 / S48_STEPS.to_f32()
@@ -667,25 +643,22 @@ test "serve16 engine parity (BLOOD_SERVE16=1, BLOOD_PACK): two l8 halves vs four
             let _ = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g,
                 t0.view_of(), t1.view_of(), t2.view_of(), t3.view_of(),
                 ats[0u64] + 1u64 + k, ats[1u64] + 1u64 + k, ats[2u64] + 1u64 + k,
-                ats[3u64] + 1u64 + k, mut kv0, mut kv1, w, lctx, false, step_eager(), mut coreT, mut phT)?
+                ats[3u64] + 1u64 + k, mut kv0, false, step_eager(), mut phT)?
             let w0 = kv_view4(kv0, 4u64, 5u64, 6u64, 7u64)?
-            let w1 = kv_view4(kv1, 4u64, 5u64, 6u64, 7u64)?
             let _ = forward_looped_res4(mut r4, mut r5, mut r6, mut r7, dev, p, g,
                 t4.view_of(), t5.view_of(), t6.view_of(), t7.view_of(),
                 ats[4u64] + 1u64 + k, ats[5u64] + 1u64 + k, ats[6u64] + 1u64 + k,
-                ats[7u64] + 1u64 + k, mut w0, mut w1, w, lctx, false, step_eager(), mut coreT, mut phT)?
+                ats[7u64] + 1u64 + k, mut w0, false, step_eager(), mut phT)?
             let w2 = kv_view4(kv0, 8u64, 9u64, 10u64, 11u64)?
-            let w3 = kv_view4(kv1, 8u64, 9u64, 10u64, 11u64)?
             let _ = forward_looped_res4(mut r8, mut r9, mut r10, mut r11, dev, p, g,
                 t8.view_of(), t9.view_of(), t10.view_of(), t11.view_of(),
                 ats[8u64] + 1u64 + k, ats[9u64] + 1u64 + k, ats[10u64] + 1u64 + k,
-                ats[11u64] + 1u64 + k, mut w2, mut w3, w, lctx, false, step_eager(), mut coreT, mut phT)?
+                ats[11u64] + 1u64 + k, mut w2, false, step_eager(), mut phT)?
             let w4 = kv_view4(kv0, 12u64, 13u64, 14u64, 15u64)?
-            let w5 = kv_view4(kv1, 12u64, 13u64, 14u64, 15u64)?
             let _ = forward_looped_res4(mut r12, mut r13, mut r14, mut r15, dev, p, g,
                 t12.view_of(), t13.view_of(), t14.view_of(), t15.view_of(),
                 ats[12u64] + 1u64 + k, ats[13u64] + 1u64 + k, ats[14u64] + 1u64 + k,
-                ats[15u64] + 1u64 + k, mut w4, mut w5, w, lctx, false, step_eager(), mut coreT, mut phT)?
+                ats[15u64] + 1u64 + k, mut w4, false, step_eager(), mut phT)?
         }
         cuda.Gpu.sync()?
         let msB = (std.sys.Clock.now() - t0b).to_f32() / 1.0e6f32 / S48_STEPS.to_f32()
@@ -707,22 +680,19 @@ test "serve16 VRAM at 262144 with paged KV (BLOOD_KV_PAGED=1): 16-lane pair logi
             .Some(text) => s48_env_u64(text) ?? KV_CONTEXT,
             .None => KV_CONTEXT,
         }
-        let (kv0, kv1) = kv_new_lanes_fp4(LANES16, cap, false, kv_paged_on())?
+        let kv0 = kv_new_lanes_fp4(LANES16, cap, false, kv_paged_on())?
         let full0 = kv_lane_bytes_full(kv0, 0u64)
         let now0 = kv_lane_bytes_actual(kv0, 0u64)
-        std.sys.Stdio.write_out("  16-lane pair at cap ${cap}, paged=${kv_paged_on()}: full stream ${kv_bytes(kv0)} B, core stream ${kv_bytes(kv1)} B (logical, all 16 lanes)\n")?
-        std.sys.Stdio.write_out("  per lane (stream 0): full-cap ${full0} B, allocated now ${now0} B; pair allocated now ${(kv_lane_bytes_actual(kv0, 0u64) + kv_lane_bytes_actual(kv1, 0u64)) * 16u64} B\n")?
+        std.sys.Stdio.write_out("  16-lane cache at cap ${cap}, paged=${kv_paged_on()}: full stream ${kv_bytes(kv0)} B (logical, all 16 lanes)\n")?
+        std.sys.Stdio.write_out("  per lane (stream 0): full-cap ${full0} B, allocated now ${now0} B; lane allocated now ${kv_lane_bytes_actual(kv0, 0u64)} B; cache allocated now ${kv_lane_bytes_actual(kv0, 0u64) * 16u64} B\n")?
         // A first touch grows only the blocks the positions need (one block = KV_PAGE positions).
         if kv_paged_on() {
             kv_page_ensure_lane(mut kv0, 0u64, 200u64)?
-            kv_page_ensure_lane(mut kv1, 0u64, 200u64)?
             std.sys.Stdio.write_out("  after first touch of lane 0 at pos 200: allocated ${kv_lane_bytes_actual(kv0, 0u64)} B (was ${now0} B)\n")?
         }
-        // The unpaged math for contrast (no allocation): the pair at cap 262144, 16 lanes.
+        // The unpaged math for contrast (no allocation): the cache at cap 262144, 16 lanes.
         let uf = kv_range_bytes_kind(0u64, N_LAYER, cap, KV_RING, true)
-        let uc = kv_range_bytes_kind(CORE_START, CORE_END, cap, KV_RING, true)
-        std.sys.Stdio.write_out("SERVE16_VRAM cap=${cap} paged=${kv_paged_on()} lanes=16 pair_logical=${16u64 * (uf + uc)} pair_unpaged_math=${16u64 * (uf + uc)} lane_full=${uf} lane_actual=${kv_lane_bytes_actual(kv0, 0u64)} kv0_logical=${kv_bytes(kv0)} kv1_logical=${kv_bytes(kv1)}\n")?
+        std.sys.Stdio.write_out("SERVE16_VRAM cap=${cap} paged=${kv_paged_on()} lanes=16 cache_logical=${16u64 * uf} cache_unpaged_math=${16u64 * uf} lane_full=${uf} lane_actual=${kv_lane_bytes_actual(kv0, 0u64)} kv0_logical=${kv_bytes(kv0)}\n")?
         kv_free(kv0)
-        kv_free(kv1)
     }
 }

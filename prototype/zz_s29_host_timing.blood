@@ -116,13 +116,10 @@ test "s29 GPU: host stage times sum inside the chunk wall; BLOOD_EMBD_BATCH is b
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
 
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
 
         // The flags as the GPU window sets them; the batch_step_duty arm below reads the same env.
         let ht_env = host_timing_on()
@@ -145,8 +142,8 @@ test "s29 GPU: host stage times sum inside the chunk wall; BLOOD_EMBD_BATCH is b
         let r64w = res64_new() catch { failure => { p.close()?; fail failure } }
         let kw0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let kw1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let _ = forward_prefill64(mut r64w, mut kw0, mut kw1, dev, p, g, toks[0u64..64u64], 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+        let _ = forward_prefill64(mut r64w, mut kw0, dev, p, g, toks[0u64..64u64], 0u64,
+            r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64,
             false, true, false) catch { failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
 
@@ -159,8 +156,8 @@ test "s29 GPU: host stage times sum inside the chunk wall; BLOOD_EMBD_BATCH is b
         let thA = phase_time_off()
         thA.ht_on = true
         let wall0 = std.sys.Clock.now()
-        let offA = forward_prefill64(mut ra0, mut ka0, mut ka1, dev, p, g, toks.view_of(), 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, mut thA, 0u64,
+        let offA = forward_prefill64(mut ra0, mut ka0, dev, p, g, toks.view_of(), 0u64,
+            r0.norms, r0.onorm, false, true, mut tail, mut thA, 0u64,
             true, true, false) catch { failure => { p.close()?; fail failure } }
         let wallA = std.sys.Clock.now() - wall0
         let stagesA = ht_stage_sum(thA)
@@ -179,8 +176,8 @@ test "s29 GPU: host stage times sum inside the chunk wall; BLOOD_EMBD_BATCH is b
         let kb1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let thB = phase_time_off()
         thB.ht_on = true
-        let onA = forward_prefill64(mut rb0, mut kb0, mut kb1, dev, p, g, toks.view_of(), 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, mut thB, 0u64,
+        let onA = forward_prefill64(mut rb0, mut kb0, dev, p, g, toks.view_of(), 0u64,
+            r0.norms, r0.onorm, false, true, mut tail, mut thB, 0u64,
             true, true, true) catch { failure => { p.close()?; fail failure } }
         let worstA = s29_worst(offA.view_of(), 0u64, onA.view_of(), 0u64, 128u64 * VOCAB_ROWS)
         std.sys.Stdio.write_out("  s29 arm A batch wide-128 a4 head_all: embd=${s29_ms(thB.ht_embd_ns)}ms worst=${worstA}\n") catch { _ => () }
@@ -189,13 +186,13 @@ test "s29 GPU: host stage times sum inside the chunk wall; BLOOD_EMBD_BATCH is b
         // ------------------------------------------------- arm B: 64-position p64, head_all = false
         let bc0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let bc1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let offB = forward_prefill64(mut r64w, mut bc0, mut bc1, dev, p, g, toks[0u64..64u64], 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+        let offB = forward_prefill64(mut r64w, mut bc0, dev, p, g, toks[0u64..64u64], 0u64,
+            r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64,
             false, true, false) catch { failure => { p.close()?; fail failure } }
         let bd0 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let bd1 = kv_new_sized(1u64, 4096u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let onB = forward_prefill64(mut r64w, mut bd0, mut bd1, dev, p, g, toks[0u64..64u64], 0u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+        let onB = forward_prefill64(mut r64w, mut bd0, dev, p, g, toks[0u64..64u64], 0u64,
+            r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64,
             false, true, true) catch { failure => { p.close()?; fail failure } }
         let lrowB = 63u64 * VOCAB_ROWS
         let worstB = s29_worst(offB.view_of(), lrowB, onB.view_of(), lrowB, VOCAB_ROWS)
@@ -206,14 +203,14 @@ test "s29 GPU: host stage times sum inside the chunk wall; BLOOD_EMBD_BATCH is b
         let rc0 = res64_new_sized(128u64, CHUNK64) catch { failure => { p.close()?; fail failure } }
         let ca0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let ca1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let offC = forward_prefill64(mut rc0, mut ca0, mut ca1, dev, p, g, toks.view_of(), 2048u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+        let offC = forward_prefill64(mut rc0, mut ca0, dev, p, g, toks.view_of(), 2048u64,
+            r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64,
             true, true, false) catch { failure => { p.close()?; fail failure } }
         let rd0 = res64_new_sized(128u64, CHUNK64) catch { failure => { p.close()?; fail failure } }
         let cb0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let cb1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let onC = forward_prefill64(mut rd0, mut cb0, mut cb1, dev, p, g, toks.view_of(), 2048u64,
-            w, lctx, r0.norms, r0.onorm, r0.gates, false, false, mut tail, mut phase_time_off(), 0u64,
+        let onC = forward_prefill64(mut rd0, mut cb0, dev, p, g, toks.view_of(), 2048u64,
+            r0.norms, r0.onorm, false, false, mut tail, mut phase_time_off(), 0u64,
             true, true, true) catch { failure => { p.close()?; fail failure } }
         let lrow = 127u64 * VOCAB_ROWS
         let worstC = s29_worst(offC.view_of(), lrow, onC.view_of(), lrow, VOCAB_ROWS)
@@ -226,32 +223,25 @@ test "s29 GPU: host stage times sum inside the chunk wall; BLOOD_EMBD_BATCH is b
         // lane cells. 300 tokens = one wide (a4) chunk, then two decode steps.
         let r1 = res_new() catch { failure => { p.close()?; fail failure } }
         let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
         let r2 = res_new() catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
         let r3 = res_new() catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
         let r4 = res_new() catch { failure => { p.close()?; fail failure } }
         let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
-        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
         let r5 = res_new() catch { failure => { p.close()?; fail failure } }
         let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
-        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
         let r6 = res_new() catch { failure => { p.close()?; fail failure } }
         let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
-        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
         let r7 = res_new() catch { failure => { p.close()?; fail failure } }
         let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
-        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
 
         let pr_len = 300u64
         let pr: Vec<u32> = Vec.with_capacity(pr_len)
         for i in 0..pr_len {
             pr.push(base[i % 16u64])
         }
-        let (kv0, kv1) = kv_new_four_lane(pr_len + 64u64) catch { failure => { p.close()?; fail failure } }
+        let kv0 = kv_new_four_lane(pr_len + 64u64) catch { failure => { p.close()?; fail failure } }
         let slots0: Vec<Slot> = Vec.with_capacity(4u64)
         slots0.push(slot_open(pr.view_of(), 2u64, 0.0f32, 1u64))
         slots0.push(slot_empty())
@@ -261,7 +251,7 @@ test "s29 GPU: host stage times sum inside the chunk wall; BLOOD_EMBD_BATCH is b
         let slots = slots0
         let guard = 0u64
         while !all_done(slots.view_of()) && guard < 1000u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0, mut kv1, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0, mut r64, 1u64,
                 ChunkPick.MostRemaining, move pace, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move slots, false) catch {
                 failure => { p.close()?; fail failure }

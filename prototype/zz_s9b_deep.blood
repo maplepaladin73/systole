@@ -19,34 +19,24 @@ test "speculative decoding at a deep context: eager against spec over 32768 posi
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
 
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r1 = res_new() catch { failure => { p.close()?; fail failure } }
         let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
         let r2 = res_new() catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
         let r3 = res_new() catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
         let r4 = res_new() catch { failure => { p.close()?; fail failure } }
         let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
-        let r4 = res_load_gates(mut r4, w) catch { failure => { p.close()?; fail failure } }
         let r5 = res_new() catch { failure => { p.close()?; fail failure } }
         let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
-        let r5 = res_load_gates(mut r5, w) catch { failure => { p.close()?; fail failure } }
         let r6 = res_new() catch { failure => { p.close()?; fail failure } }
         let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
-        let r6 = res_load_gates(mut r6, w) catch { failure => { p.close()?; fail failure } }
         let r7 = res_new() catch { failure => { p.close()?; fail failure } }
         let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
-        let r7 = res_load_gates(mut r7, w) catch { failure => { p.close()?; fail failure } }
 
         // One lane, a prompt of one token 32768 times, 32 greedy tokens wanted. The three empty
         // lanes park through every iteration, which the schedule already supports. The caches are
@@ -63,7 +53,7 @@ test "speculative decoding at a deep context: eager against spec over 32768 posi
         // iteration timed. The call that lands the last prefill chunk may also step the first
         // decode token; that token's cost stays in the untimed window, which under-counts decode
         // by at most one step and does not change the comparison.
-        let (kv0a, kv1a) = kv_new_four_lane(pr_len + 256u64) catch { failure => { p.close()?; fail failure } }
+        let kv0a = kv_new_four_lane(pr_len + 256u64) catch { failure => { p.close()?; fail failure } }
         let eager: Vec<Slot> = Vec.with_capacity(4u64)
         eager.push(slot_open(pr.view_of(), want, 0.0f32, 1u64))
         eager.push(slot_empty())
@@ -73,7 +63,7 @@ test "speculative decoding at a deep context: eager against spec over 32768 posi
         let it_pf_a = 0u64
         let t_pf_a = std.sys.Clock.now()
         while eager[0u64].pos < pr_len && it_pf_a < 40000u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut r64, 1u64,
                 ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
             eager = stepped.slots
@@ -84,7 +74,7 @@ test "speculative decoding at a deep context: eager against spec over 32768 posi
         let iters_a = 0u64
         let t_a = std.sys.Clock.now()
         while !all_done(eager.view_of()) && iters_a < 2000u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut kv1a, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0a, mut r64, 1u64,
                 ChunkPick.MostRemaining, move pace_a, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move eager, false) catch { failure => { p.close()?; fail failure } }
             eager = stepped.slots
@@ -96,7 +86,7 @@ test "speculative decoding at a deep context: eager against spec over 32768 posi
         // The speculative arm: the same prompt through fresh caches, the lane flagged for the
         // n-gram drafter, eight drafted tokens a verify (the batched prefill already reads the
         // weights once for eight positions). Same prefill outside the clock, decode timed.
-        let (kv0b, kv1b) = kv_new_four_lane(pr_len + 256u64) catch { failure => { p.close()?; fail failure } }
+        let kv0b = kv_new_four_lane(pr_len + 256u64) catch { failure => { p.close()?; fail failure } }
         let spec: Vec<Slot> = Vec.with_capacity(4u64)
         spec.push(slot_open(pr.view_of(), want, 0.0f32, 1u64))
         spec.push(slot_empty())
@@ -107,7 +97,7 @@ test "speculative decoding at a deep context: eager against spec over 32768 posi
         let it_pf_b = 0u64
         let t_pf_b = std.sys.Clock.now()
         while spec[0u64].pos < pr_len && it_pf_b < 40000u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut kv1b, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut r64, 1u64,
                 ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move spec, true, 8u64) catch { failure => { p.close()?; fail failure } }
             spec = stepped.slots
@@ -118,7 +108,7 @@ test "speculative decoding at a deep context: eager against spec over 32768 posi
         let iters_b = 0u64
         let t_b = std.sys.Clock.now()
         while !all_done(spec.view_of()) && iters_b < 2000u64 {
-            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut kv1b, w, lctx, 1u64,
+            let stepped = batch_step_duty(dev, p, g, mut kv0b, mut r64, 1u64,
                 ChunkPick.MostRemaining, move pace_b, mut r0, mut r1, mut r2, mut r3, mut r4,
                 mut r5, mut r6, mut r7, move spec, true, 8u64) catch { failure => { p.close()?; fail failure } }
             spec = stepped.slots
@@ -167,9 +157,7 @@ test "speculative decoding at a deep context: eager against spec over 32768 posi
         res_free(r6)
         res_free(r7)
         kv_free(kv0a)
-        kv_free(kv1a)
         kv_free(kv0b)
-        kv_free(kv1b)
         p.close()?
     }
 }

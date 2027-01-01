@@ -19,24 +19,18 @@ test "a captured decode step answers what an eager step answers, and replaying i
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
 
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r1 = res_new() catch { failure => { p.close()?; fail failure } }
         let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
         let r2 = res_new() catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
         let r3 = res_new() catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
 
-        let (s0, s1) = kv_new_four_lane(cap) catch { failure => { p.close()?; fail failure } }
+        let s0 = kv_new_four_lane(cap) catch { failure => { p.close()?; fail failure } }
         let tab = cuda.Gpu.alloc(32u64) catch { failure => { p.close()?; fail failure } }
         let t0: [u32; 1] = [954u32]
         let t1: [u32; 1] = [13796u32]
@@ -49,21 +43,21 @@ test "a captured decode step answers what an eager step answers, and replaying i
         // Warm-up: compile, touch, and write this position's cells so nothing after it pays
         // a first-touch cost.
         let _warm = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
-            at, at, at, at, mut s0, mut s1, w, lctx, false, step_eager(),
-            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+            at, at, at, at, mut s0, false, step_eager(),
+            mut tail) catch { failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
 
         // The eager reference.
         let a = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
-            at, at, at, at, mut s0, mut s1, w, lctx, false, step_eager(),
-            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+            at, at, at, at, mut s0, false, step_eager(),
+            mut tail) catch { failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
 
         // The capture: the region recorded, then run once. Its logits ride the dead-handle
         // convention out; the graph handle is the capture's answer.
         let b = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
-            at, at, at, at, mut s0, mut s1, w, lctx, false, step_capture(tab),
-            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+            at, at, at, at, mut s0, false, step_capture(tab),
+            mut tail) catch { failure => { p.close()?; fail failure } }
         cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
         assert b.graph.handle >= 0i64
         let graph = b.graph
@@ -96,8 +90,8 @@ test "a captured decode step answers what an eager step answers, and replaying i
         let t_e0 = std.sys.Clock.now()
         for _ in 0..rounds {
             let _e = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0, t1, t2, t3,
-                at, at, at, at, mut s0, mut s1, w, lctx, false, step_eager(),
-                mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+                at, at, at, at, mut s0, false, step_eager(),
+                mut tail) catch { failure => { p.close()?; fail failure } }
             cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
         }
         let eager_ms = (std.sys.Clock.now() - t_e0).to_f32() / 1.0e6f32 / rounds.to_f32()
@@ -114,7 +108,6 @@ test "a captured decode step answers what an eager step answers, and replaying i
         cuda.Gpu.graph_release(graph) catch { failure => { p.close()?; fail failure } }
         cuda.Gpu.release(tab) catch { failure => { p.close()?; fail failure } }
         kv_free(s0)
-        kv_free(s1)
         res_free(r0)
         res_free(r1)
         res_free(r2)

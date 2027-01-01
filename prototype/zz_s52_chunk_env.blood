@@ -367,12 +367,9 @@ test "s52 g1 (GPU): default-vs-explicit at the env width bit-identical; row caps
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
 
         let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
             4242u32, 279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32]
@@ -394,11 +391,11 @@ test "s52 g1 (GPU): default-vs-explicit at the env width bit-identical; row caps
         let ka1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP, false, false, false, cw) catch { failure => { p.close()?; fail failure } }
         let kb0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP, false, false, false, prefill_chunk_wide()) catch { failure => { p.close()?; fail failure } }
         let kb1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP, false, false, false, prefill_chunk_wide()) catch { failure => { p.close()?; fail failure } }
-        let outa = forward_prefill64(mut ra, mut ka0, mut ka1, dev, p, g, tv[0..probe], 0u64, w,
-            lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, mut phase_time_off(), 0u64, true,
+        let outa = forward_prefill64(mut ra, mut ka0, dev, p, g, tv[0..probe], 0u64,
+            r0.norms, r0.onorm, false, true, mut tail, mut phase_time_off(), 0u64, true,
             true, false, false, false, false, cw) catch { failure => { p.close()?; fail failure } }
-        let outb = forward_prefill64(mut rb, mut kb0, mut kb1, dev, p, g, tv[0..probe], 0u64, w,
-            lctx, r0.norms, r0.onorm, r0.gates, false, true, mut tail, mut phase_time_off(), 0u64, true,
+        let outb = forward_prefill64(mut rb, mut kb0, dev, p, g, tv[0..probe], 0u64,
+            r0.norms, r0.onorm, false, true, mut tail, mut phase_time_off(), 0u64, true,
             true, false, false, false, false, prefill_chunk_wide()) catch { failure => { p.close()?; fail failure } }
         let worst = s52_worst(outa.view_of(), 0u64, outb.view_of(), 0u64, probe * VOCAB_ROWS)
         std.sys.Stdio.write_out("  s52 g1: env width ${cw}, default-vs-explicit worst ${worst}\n") catch { _ => () }
@@ -463,11 +460,8 @@ priv fn s52_run_width(
     dev: Dev,
     p: pack.Pack,
     g: pack.Section,
-    w: RunW,
-    lctx: LoopDev,
     norms: cuda.Buffer,
     onorm: cuda.Buffer,
-    gates: cuda.Buffer,
     toks: [u32],
     wide: u64,
     def: bool,
@@ -477,7 +471,6 @@ priv fn s52_run_width(
     let n = toks.len()
     let warg = if def { prefill_chunk_wide() } else { wide }
     let k0 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP, false, false, false, warg)?
-    let k1 = kv_new_sized(1u64, 8192u64, KV_RING, KV_GROUP, false, false, false, warg)?
     let pos: u64 = 0u64
     let count: u64 = 0u64
     let last: Vec<f32> = Vec.with_capacity(0u64)
@@ -486,8 +479,8 @@ priv fn s52_run_width(
         let cw = chunk_width(n - pos, wide)
         let rw = res64_new_sized(cw, CHUNK64, warg)?
         let phases: Vec<f32> = Vec.with_capacity(0u64)
-        let got = forward_prefill64(mut rw, mut k0, mut k1, dev, p, g, toks[pos..pos + cw], pos, w, lctx,
-            norms, onorm, gates, false, false, mut phases, mut phase_time_off(), 0u64, true,
+        let got = forward_prefill64(mut rw, mut k0, dev, p, g, toks[pos..pos + cw], pos,
+            norms, onorm, false, false, mut phases, mut phase_time_off(), 0u64, true,
             true, false, false, false, false, warg)?
         res64_free(rw)
         pos = pos + cw
@@ -505,12 +498,9 @@ test "s52 g2 (GPU): default-vs-explicit at the env width bit-identical; 1024 vs 
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
 
         let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
             4242u32, 279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32]
@@ -528,11 +518,11 @@ test "s52 g2 (GPU): default-vs-explicit at the env width bit-identical; 1024 vs 
         // the flag unset both forms are CHUNK_WIDE, so this is the flag-off 2048 contract; under
         // BLOOD_PREFILL_CHUNK=4096 the comparison runs at 4096, where a hardcoded-2048 arm would
         // be meaningless (the s61 failure).
-        let (cnt_e, last_e, we) = s52_run_width(dev, p, g, w, lctx, r0.norms, r0.onorm,
-            r0.gates, toks.view_of(), env_wide, false) catch {
+        let (cnt_e, last_e, we) = s52_run_width(dev, p, g, r0.norms, r0.onorm,
+            toks.view_of(), env_wide, false) catch {
             failure => { p.close()?; fail failure } }
-        let (cnt_d, last_d, wd) = s52_run_width(dev, p, g, w, lctx, r0.norms, r0.onorm,
-            r0.gates, toks.view_of(), env_wide, true) catch {
+        let (cnt_d, last_d, wd) = s52_run_width(dev, p, g, r0.norms, r0.onorm,
+            toks.view_of(), env_wide, true) catch {
             failure => { p.close()?; fail failure } }
         assert cnt_d == cnt_e
         assert wd == we
@@ -559,8 +549,8 @@ test "s52 g2 (GPU): default-vs-explicit at the env width bit-identical; 1024 vs 
             ref_last = last_e
             ref_off = off_e
         } else if env_wide > 2048u64 {
-            let (cnt_r, last_r, wr) = s52_run_width(dev, p, g, w, lctx, r0.norms, r0.onorm,
-                r0.gates, toks.view_of(), 2048u64, false) catch {
+            let (cnt_r, last_r, wr) = s52_run_width(dev, p, g, r0.norms, r0.onorm,
+                toks.view_of(), 2048u64, false) catch {
                 failure => { p.close()?; fail failure } }
             assert cnt_r == 3u64          // 2048 x 2 + 104
             ref_last = last_r
@@ -580,8 +570,8 @@ test "s52 g2 (GPU): default-vs-explicit at the env width bit-identical; 1024 vs 
         for wi in 0..2u64 {
             let wide = widths[wi]
             if env_wide >= wide {
-                let (cnt, last, wlast) = s52_run_width(dev, p, g, w, lctx, r0.norms, r0.onorm,
-                    r0.gates, toks.view_of(), wide, false) catch {
+                let (cnt, last, wlast) = s52_run_width(dev, p, g, r0.norms, r0.onorm,
+                    toks.view_of(), wide, false) catch {
                     failure => { p.close()?; fail failure } }
                 let off = (wlast - 1u64) * VOCAB_ROWS
                 let tok = s52_top_of(last.view_of(), off, VOCAB_ROWS)

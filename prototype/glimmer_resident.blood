@@ -1,13 +1,11 @@
 /// The decode path with the host out of it.
 ///
 /// `forward_at` keeps the residual stream on the host: every projection uploads its input, launches, and
-/// downloads its output, and the per-head norms, the rotation, the attention gate, the two residual adds and
-/// every LoRA pair run as bounds-checked loops on one core. Measured on a looped token at 88.4 ms, the
-/// products were 28 ms of it and the round trips 4 us apiece, so the rest was that host work. This path
+/// downloads its output, and the per-head norms, the rotation, the attention gate and the two residual adds
+/// run as bounds-checked loops on one core. Measured on a decode token at 88.4 ms, the products were
+/// 28 ms of it and the round trips 4 us apiece, so the rest was that host work. This path
 /// keeps the residual stream in `Res`'s buffers and turns each of those into a launch.
 ///
-/// Two things deliberately stay on the host for now: the workspace entry and the four cross-pass mixers run
-/// at the start of a pass rather than once a layer, so they cost five downloads a token rather than sixty.
 /// They are the next thing to move if they show up in a measurement.
 namespace glimmer
 
@@ -16,11 +14,6 @@ namespace glimmer
 pub struct Res {
     /// The residual stream, which is the only thing carried between layers.
     pub resid: cuda.Buffer
-    /// The anchor snapshot the workspace entry reads: the residual as it entered the core,
-    /// copied device-side when the loop runs on the card (8.51).
-    pub snap_a: cuda.Buffer
-    /// The `mprev` snapshot the entry and the mixers read: the residual as pass 0 left it.
-    pub snap_m: cuda.Buffer
     /// The normed input to whichever projection is next.
     pub normed: cuda.Buffer
     pub m: cuda.Buffer
@@ -42,9 +35,6 @@ pub struct Res {
     /// Every layer's four centred norm weights, `4 * EMBED` a layer, and the output norm.
     pub norms: cuda.Buffer
     pub onorm: cuda.Buffer
-    /// The rank-wide gate of every LoRA projection, `N_TARGET * LOOP_RANK` a step.
-    pub gates: cuda.Buffer
-    pub rank_h: cuda.Buffer
     /// This lane's logits, so a four-lane head can write four lanes' rows in one product.
     pub logit: cuda.Buffer
     /// Which position the rope table currently on the card is for. Every head of every layer at one position
@@ -63,8 +53,6 @@ pub struct Res {
 
 pub fn res_new() -> Res needs { cuda.Gpu } fails { cuda.Error } {
             Res {
-            snap_a: cuda.Gpu.alloc(EMBED * 4u64)?,
-            snap_m: cuda.Gpu.alloc(EMBED * 4u64)?,
 resid: cuda.Gpu.alloc(EMBED * 4u64)?,
         normed: cuda.Gpu.alloc(EMBED * 4u64)?,
         m: cuda.Gpu.alloc(EMBED * 4u64)?,
@@ -82,8 +70,6 @@ resid: cuda.Gpu.alloc(EMBED * 4u64)?,
         sin: cuda.Gpu.alloc((HEAD_DIM / 2u64) * 4u64)?,
         norms: cuda.Gpu.alloc(N_LAYER * 4u64 * EMBED * 4u64)?,
         onorm: cuda.Gpu.alloc(EMBED * 4u64)?,
-        gates: cuda.Gpu.alloc(CORE_LEN * N_TARGET * LOOP_RANK * 4u64)?,
-        rank_h: cuda.Gpu.alloc(4u64 * LOOP_RANK * 4u64)?,
         logit: cuda.Gpu.alloc(VOCAB_ROWS * 4u64)?,
         rope_pos: 0u64,
         rope_set: false,
@@ -113,8 +99,6 @@ pub fn res_free(r: Res) -> () needs { cuda.Gpu } {
     let _ = cuda.Gpu.release(r.sin) catch { _ => () }
     let _ = cuda.Gpu.release(r.norms) catch { _ => () }
     let _ = cuda.Gpu.release(r.onorm) catch { _ => () }
-    let _ = cuda.Gpu.release(r.gates) catch { _ => () }
-    let _ = cuda.Gpu.release(r.rank_h) catch { _ => () }
     let _ = cuda.Gpu.release(r.logit) catch { _ => () }
 }
 
@@ -134,13 +118,6 @@ pub fn res_load_norms(mut r: Res, p: pack.Pack, g: pack.Section) -> Res
     cuda.Gpu.upload(r.norms, all.view_of())?
     let on = load_norm(p, g, global_offset(G_OUTPUT_NORM), EMBED)?
     cuda.Gpu.upload(r.onorm, on.view_of())?
-    r
-}
-
-/// The adapter's 112 rank-wide gates, which depend only on the checkpoint and the amplification, so they go
-/// up once instead of being rebuilt per projection per token.
-pub fn res_load_gates(mut r: Res, w: RunW) -> Res needs { cuda.Gpu } fails { cuda.Error } {
-    cuda.Gpu.upload(r.gates, w.gates.view_of())?
     r
 }
 
@@ -192,52 +169,7 @@ fn dev_matvec_into4(
         ts, 0u64)?
 }
 
-/// One projection's LoRA delta added into `y` at `yoff`, in a single launch.
-fn lora_add(
-    r: Res,
-    w: RunW,
-    step: u64,
-    slot: u64,
-    yoff: u64,
-    x: cuda.Buffer,
-    y: cuda.Buffer,
-) -> () needs { cuda.Gpu } fails { cuda.Error } {
-    let p = run_proj(w, step, slot)
-    let gbase = (step * N_TARGET + slot) * LOOP_RANK
-    // Two launches rather than one: the single-launch version reads the rank-by-k matrix on one SM, which
-    // for the ffn is 425 KB and measured 52 us a projection, and the core has 112 of them a token.
-    cuda.Gpu.res_lora_a(r.rank_h, x, p.a_dev, r.gates, gbase, p.k, p.rank)?
-    cuda.Gpu.res_lora_b(y, r.rank_h, p.b_dev, p.rank, p.out, yoff, LOOP_LORA_SCALE)?
-}
 
-/// `lora_add` for the four lanes at once (8.53): two launches instead of eight, the
-/// lane-batched a and b halves. The weights and the gate offset are the projection's own,
-/// shared across the lanes.
-fn lora_add_l4(
-    r0: Res,
-    r1: Res,
-    r2: Res,
-    r3: Res,
-    w: RunW,
-    step: u64,
-    slot: u64,
-    yoff: u64,
-    x0: cuda.Buffer,
-    x1: cuda.Buffer,
-    x2: cuda.Buffer,
-    x3: cuda.Buffer,
-    y0: cuda.Buffer,
-    y1: cuda.Buffer,
-    y2: cuda.Buffer,
-    y3: cuda.Buffer,
-) -> () needs { cuda.Gpu } fails { cuda.Error } {
-    let p = run_proj(w, step, slot)
-    let gbase = (step * N_TARGET + slot) * LOOP_RANK
-    cuda.Gpu.res_lora_a_l4(r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h, x0, x1, x2, x3,
-        p.a_dev, r0.gates, r1.gates, r2.gates, r3.gates, gbase, p.k, p.rank)?
-    cuda.Gpu.res_lora_b_l4(y0, y1, y2, y3, r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h,
-        p.b_dev, p.rank, p.out, yoff, LOOP_LORA_SCALE)?
-}
 
 /// Refresh a position's rotation table **on the stream** (8.68): compute the cos/sin pair into the
 /// `Res`'s host keepalive buffers and enqueue the two uploads without draining.
@@ -255,8 +187,8 @@ fn rope_upload(mut r: Res, pos: u64) -> () needs { cuda.Gpu, libm.Math } fails {
     cuda.Gpu.upload_at_async(r.sin, 0u64, r.rope_sin_h[0u64..HEAD_DIM / 2u64])?
 }
 
-/// One layer, start to finish, on the card. The body is `forward_at`'s and `core_layer`'s arithmetic in the
-/// same order, because the gates that read the value of the loop are comparisons against those two paths.
+/// One layer, start to finish, on the card. The body is `forward_at`'s arithmetic in the same order,
+/// because the gates that read its value are comparisons against the host path.
 pub fn layer_res(
     mut r: Res,
     dev: Dev,
@@ -264,9 +196,6 @@ pub fn layer_res(
     pos: u64,
     mut kv: KvCache,
     lane: u64,
-    w: RunW,
-    step: u64,
-    lora: bool,
     seen: u64,
 ) -> () needs { cuda.Gpu, libm.Math } fails { cuda.Error, KvError } {
     let nb = l * 4u64 * EMBED
@@ -283,17 +212,6 @@ pub fn layer_res(
     cuda.Gpu.res_norm(r.normed, r.resid, r.norms, nb, EMBED, RMS_EPS)?
     let (kq, rq) = layer_shape(l, F_ATTN_QGKV)
     dev_matvec_into(dev, layer_offset(l, F_ATTN_QGKV), kq, rq, layer_scale(l, F_ATTN_QGKV), r.normed, r.qg)?
-    if lora {
-        // The q, k and v adapters share the normed input and the rank, so the group is one launch for the
-        // first half of the pair and one for the second, where three pairs were six launches.
-        let pq = run_proj(w, step, 0u64)
-        let pk = run_proj(w, step, 1u64)
-        let pv = run_proj(w, step, 2u64)
-        cuda.Gpu.res_lora_a3(r.rank_h, r.normed, pq.a_dev, pk.a_dev, pv.a_dev, r.gates,
-            step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
-        cuda.Gpu.res_lora_b3(r.qg, r.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank, pq.out, pk.out,
-            pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
-    }
 
     // the queries and keys normed a head at a time, the queries scaled, both rotated on a window layer, and
     // the values copied beside the keys because that is the layout `kv_put` takes
@@ -308,9 +226,6 @@ pub fn layer_res(
     cuda.Gpu.res_gate(r.attn, r.qg, Q_ROWS, Q_ROWS)?
     let (ko, ro) = layer_shape(l, F_ATTN_OUTPUT)
     dev_matvec_into(dev, layer_offset(l, F_ATTN_OUTPUT), ko, ro, layer_scale(l, F_ATTN_OUTPUT), r.attn, r.o)?
-    if lora {
-        lora_add(r, w, step, 3u64, 0u64, r.attn, r.o)?
-    }
     cuda.Gpu.res_norm(r.post, r.o, r.norms, nb + EMBED, EMBED, POST_EPS)?
     cuda.Gpu.elem_add(r.resid, r.post, EMBED)?
 
@@ -320,30 +235,17 @@ pub fn layer_res(
     dev_matvec_into(dev, layer_offset(l, F_FFN_GATE), kg, rg, layer_scale(l, F_FFN_GATE), r.m, r.gu)?
     let (ku, ru) = layer_shape(l, F_FFN_UP)
     dev_matvec_into(dev, layer_offset(l, F_FFN_UP), ku, ru, layer_scale(l, F_FFN_UP), r.m, r.uu)?
-    if lora {
-        let pg = run_proj(w, step, 4u64)
-        let pu = run_proj(w, step, 5u64)
-        cuda.Gpu.res_lora_a2(r.rank_h, r.m, pg.a_dev, pu.a_dev, r.gates,
-            (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_b2(r.gu, r.uu, r.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
-            LOOP_LORA_SCALE)?
-    }
     cuda.Gpu.elem_silu(r.s, r.gu, r.uu, FFN)?
     let (kd, rd) = layer_shape(l, F_FFN_DOWN)
     dev_matvec_into(dev, layer_offset(l, F_FFN_DOWN), kd, rd, layer_scale(l, F_FFN_DOWN), r.s, r.mlp)?
-    if lora {
-        lora_add(r, w, step, 6u64, 0u64, r.s, r.mlp)?
-    }
     cuda.Gpu.res_norm(r.post, r.mlp, r.norms, nb + 3u64 * EMBED, EMBED, POST_EPS)?
     cuda.Gpu.elem_add(r.resid, r.post, EMBED)?
 }
 
-/// The looped forward with the card holding the stream: pass 0 to the end of the core, the entry, the core
-/// wearing its adapter, the coda, then the head.
+/// The forward with the card holding the stream: all 52 layers, then the head.
 ///
-/// The schedule is `forward_looped_at`'s and is not re-derived here. What is different is that only the
-/// anchor, the workspace, five mid-loop streams and the logits come back to the host, instead of every
-/// projection's output and every intermediate a layer produces.
+/// Only the logits come back to the host, instead of every projection's output and every intermediate
+/// a layer produces.
 pub fn forward_looped_res(
     mut r: Res,
     dev: Dev,
@@ -352,11 +254,7 @@ pub fn forward_looped_res(
     tokens: [u32],
     at: u64,
     mut kv0: KvCache,
-    mut kv1: KvCache,
-    w: RunW,
-    lctx: LoopDev,
     record: bool,
-    mut core_out: Vec<f32>,
     mut phases: Vec<f32>,
     lane: u64 = 0u64,
     taps: DraftTaps = draft_taps_empty(),
@@ -385,83 +283,15 @@ pub fn forward_looped_res(
         if record {
             cuda.Gpu.sync()?
         }
-        let looping = loop_enabled()
         let t_pass0 = std.sys.Clock.now()
-        // pass 0: to the coda when the loop is on, the whole model when BLOOD_LOOP=off
-        let pass0_end = if looping { CORE_END } else { N_LAYER }
+        // pass 0: the whole model
+        let pass0_end = N_LAYER
         for l in 0..pass0_end {
-            if l == CORE_START {
-                cuda.Gpu.download_at(mut anchor.view_of_mut(), 0u64, r.resid, 0u64, EMBED)?
-            }
-            layer_res(mut r, dev, l, pos, mut kv0, lane, w, 0u64, false, seen)?
-            // D2 stage 1: final-visit taps in pass 0 (1, 13 always; 25, 37, 49 when the loop is
-            // off), one row per token.
-            if taps.live && draft_tap_pass0(l, looping) {
+            layer_res(mut r, dev, l, pos, mut kv0, lane, seen)?
+            // D2 stage 1: final-visit taps in pass 0 (layers 1, 13, 25, 37 and 49), one row per token.
+            if taps.live && draft_tap_pass0(l) {
                 draft_taps_capture_row(taps, draft_tap_slot(l), t, r.resid)?
             }
-        }
-        if looping {
-        cuda.Gpu.download_at(mut mprev.view_of_mut(), 0u64, r.resid, 0u64, EMBED)?
-        if record {
-            cuda.Gpu.sync()?
-            phases.push((std.sys.Clock.now() - t_pass0).to_f32() / 1.0e6f32)
-        }
-
-        let t_entry = std.sys.Clock.now()
-        // the entry rewrites the residual before core step 0's norm, which the layer recomputes
-        let entered = loop_entry(anchor.view_of(), mprev.view_of(), w.entry, lctx, w.amp)?
-        cuda.Gpu.upload(r.resid, entered.view_of())?
-        if record {
-            cuda.Gpu.sync()?
-            phases.push((std.sys.Clock.now() - t_entry).to_f32() / 1.0e6f32)
-        }
-
-        let t_core = std.sys.Clock.now()
-        // the core, wearing its adapter, with a mixer before steps 1, 5, 9 and 13
-        for i in 0..CORE_LEN {
-            let l = CORE_START + i
-            for mi in 0..4u64 {
-                if MIXER_STEPS[mi] == i && w.mixers.len() > mi {
-                    let mw = w.mixers[mi].clone()
-                    cuda.Gpu.download_at(mut held.view_of_mut(), 0u64, r.resid, 0u64, EMBED)?
-                    let mixed = loop_mixer(held.view_of(), mprev.view_of(), mw, lctx, w.amp)?
-                    cuda.Gpu.upload(r.resid, mixed.view_of())?
-                }
-            }
-            layer_res(mut r, dev, l, pos, mut kv1, lane, w, i, true, seen)?
-            // D2 stage 1: layer 25's final visit is in the core loop (its pass-0 visit is not final).
-            if taps.live && l == 25u64 {
-                draft_taps_capture_row(taps, draft_tap_slot(l), t, r.resid)?
-            }
-            // The core stream, for the one comparison that can say which step of the loop diverged. Off
-            // unless asked for, because reading the residual back is a wait.
-            if record && t + 1u64 == tokens.len() {
-                let step = blood_inference.zeros(EMBED)
-                cuda.Gpu.download_at(mut step.view_of_mut(), 0u64, r.resid, 0u64, EMBED)?
-                for i2 in 0..EMBED {
-                    core_out.push(step[i2])
-                }
-            }
-        }
-
-        if record {
-            cuda.Gpu.sync()?
-            phases.push((std.sys.Clock.now() - t_core).to_f32() / 1.0e6f32)
-        }
-
-        let t_coda = std.sys.Clock.now()
-        // the coda: the layers after the core, once, on the stream pass 1 produced
-        for l in CORE_END..N_LAYER {
-            layer_res(mut r, dev, l, pos, mut kv0, lane, w, 0u64, false, seen)?
-            // D2 stage 1: final-visit taps for layers 37 and 49 (coda only).
-            if taps.live && (l == 37u64 || l == 49u64) {
-                draft_taps_capture_row(taps, draft_tap_slot(l), t, r.resid)?
-            }
-        }
-        if record {
-            cuda.Gpu.sync()?
-            phases.push((std.sys.Clock.now() - t_coda).to_f32() / 1.0e6f32)
-        }
         }
 
         if t + 1u64 == tokens.len() {
@@ -592,119 +422,6 @@ test "the resident kernels agree with the host arithmetic" {
         let worst_gate = worst_of(got_gate.view_of(), want_gate.view_of())
         std.sys.Stdio.write_out("  res_gate: worst ${worst_gate}\n")?
 
-        // (5) the fused LoRA projection, against the same product through cuBLAS on the same pair
-        let k = 96u64
-        let rank = 16u64
-        let rows = 40u64
-        let yoff = 7u64
-        let a: Vec<f32> = Vec.with_capacity(rank * k)
-        let b: Vec<f32> = Vec.with_capacity(rows * rank)
-        for i in 0..rank * k {
-            a.push((((i * 31u64 + 3u64) % 71u64).to_f32() - 35.0f32) * 0.0078125f32)
-        }
-        for i in 0..rows * rank {
-            b.push((((i * 19u64 + 5u64) % 59u64).to_f32() - 29.0f32) * 0.01171875f32)
-        }
-        let gate_v: Vec<f32> = Vec.with_capacity(rank)
-        for i in 0..rank {
-            gate_v.push(0.5f32 + (i.to_f32() * 0.125f32))
-        }
-        let xv: Vec<f32> = Vec.with_capacity(k)
-        for i in 0..k {
-            xv.push((((i * 23u64 + 13u64) % 43u64).to_f32() - 21.0f32) * 0.03125f32)
-        }
-        let yv: Vec<f32> = Vec.with_capacity(yoff + rows)
-        for i in 0..yoff + rows {
-            yv.push(i.to_f32() * 0.5f32)
-        }
-        let dev_a = cuda.Gpu.alloc(rank * k * 4u64)?
-        let dev_b = cuda.Gpu.alloc(rows * rank * 4u64)?
-        let dev_gate = cuda.Gpu.alloc(2u64 * rank * 4u64)?
-        let dev_x = cuda.Gpu.alloc(k * 4u64)?
-        let dev_y = cuda.Gpu.alloc((yoff + rows) * 4u64)?
-        cuda.Gpu.upload(dev_a, a.view_of())?
-        cuda.Gpu.upload(dev_b, b.view_of())?
-        cuda.Gpu.upload(dev_x, xv.view_of())?
-        cuda.Gpu.upload(dev_y, yv.view_of())?
-        let lead_gate: Vec<f32> = Vec.with_capacity(rank)
-        for i in 0..rank {
-            lead_gate.push(0.0f32 - gate_v[i])
-        }
-        cuda.Gpu.upload_at(dev_gate, 0u64, lead_gate.view_of())?
-        cuda.Gpu.upload_at(dev_gate, rank, gate_v.view_of())?
-        cuda.Gpu.res_lora(dev_y, dev_x, dev_a, dev_b, dev_gate, rank, k, rank, rows, yoff,
-            LOOP_LORA_SCALE)?
-        let got_lora = blood_inference.zeros(yoff + rows)
-        cuda.Gpu.download(dev_y, mut got_lora.view_of_mut())?
-
-        // The same pair through the two launches the served path uses, which must land where the single
-        // launch does: they differ only in how the rank reduction is spread across the card.
-        let dev_h = cuda.Gpu.alloc(rank * 4u64)?
-        cuda.Gpu.upload(dev_y, yv.view_of())?
-        cuda.Gpu.res_lora_a(dev_h, dev_x, dev_a, dev_gate, rank, k, rank)?
-        cuda.Gpu.res_lora_b(dev_y, dev_h, dev_b, rank, rows, yoff, LOOP_LORA_SCALE)?
-        let got_split = blood_inference.zeros(yoff + rows)
-        cuda.Gpu.download(dev_y, mut got_split.view_of_mut())?
-        let _ = cuda.Gpu.release(dev_h) catch { _ => () }
-
-        // The same product through cuBLAS: `h = A x`, gated, then `B h`, which is what `loop_lora` does.
-        let ld = loop_dev(true)?
-        let proj = LoraProj {
-            k: k,
-            rank: rank,
-            out: rows,
-            a: a,
-            b: b,
-            a_dev: dev_a,
-            b_dev: dev_b,
-        }
-        let delta = loop_lora(xv.view_of(), proj, gate_v.view_of(), LOOP_LORA_SCALE, ld)?
-        let worst_lora: f32 = 0.0f32
-        for i in 0..rows {
-            let diff = (got_lora[yoff + i] - (yv[yoff + i] + delta[i])).abs()
-            if diff > worst_lora {
-                worst_lora = diff
-            }
-        }
-        // The slot before the delta is the rest of the buffer and must be untouched.
-        let untouched = (got_lora[0] - yv[0]).abs()
-        std.sys.Stdio.write_out("  res_lora: worst ${worst_lora}, y before the offset moved by ${untouched}\n")?
-
-        let released_a = cuda.Gpu.release(dev_a) catch { _ => () }
-        let _ = released_a
-        let _ = cuda.Gpu.release(dev_b) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_gate) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_x) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_y) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_src) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_dst) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_w) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_qk) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_q) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_k) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_cos) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_sin) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_g) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_out) catch { _ => () }
-
-        assert worst_norm < 1.0e-6f32
-        assert worst_plain < 1.0e-6f32
-        assert worst_q < 1.0e-6f32
-        assert worst_k < 1.0e-6f32
-        // The gate goes through __expf, the fast exponential elem_silu uses as well, so it is one f32
-        // step off libm's exp at 2.4e-7: a rounding difference, not a wrong index.
-        assert worst_gate < 1.0e-6f32
-        let worst_split: f32 = 0.0f32
-        for i in 0..yoff + rows {
-            let diff = (got_split[i] - got_lora[i]).abs()
-            if diff > worst_split {
-                worst_split = diff
-            }
-        }
-        std.sys.Stdio.write_out("  split LoRA against the single launch: worst ${worst_split}\n")?
-        assert worst_lora < 1.0e-5f32
-        assert worst_split < 1.0e-6f32
-        assert untouched == 0.0f32
     }
 }
 
@@ -746,106 +463,6 @@ fn head_norm_rope(src: [f32], from: u64, n: u64, dim: u64, scale: f32, cos: [f32
 // whether moving the stream onto the card changed any of it.
 // ------------------------------------------------------------------------------------------------
 
-test "the resident loop lands where the host loop lands, and costs less" {
-    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        let five: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
-        let one: [u32; 1] = [13796u32]
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
-        let p = pack.open(path)?
-        let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
-        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
-        let _n = dev_load_all(mut dev, p, gguf) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
-        let r = res_new() catch { failure => { p.close()?; fail failure } }
-        let r = res_load_norms(mut r, p, gguf) catch { failure => { p.close()?; fail failure } }
-        let r = res_load_gates(mut r, w) catch { failure => { p.close()?; fail failure } }
-
-        let trace: Vec<f32> = Vec.with_capacity(0u64)
-        let spent: Vec<f32> = Vec.with_capacity(0u64)
-        let sink: Vec<f32> = Vec.with_capacity(0u64)
-        let tail: Vec<f32> = Vec.with_capacity(0u64)
-        let h0 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let h1 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let c0 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let c1 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let d0 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let d1 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-
-        let host = forward_looped_at(dev, p, gguf, five, 0u64, mut trace, mut h0, mut h1, mut spent, w, lctx,
-            mut sink) catch { failure => { p.close()?; fail failure } }
-        let mine = forward_looped_res(mut r, dev, p, gguf, five, 0u64, mut c0, mut c1, w, lctx, false, mut sink, mut tail) catch {
-            failure => { p.close()?; fail failure }
-        }
-
-        // a prefill then six decode steps, both paths: the serving shape, not a batch of five
-        let _hp = forward_looped_at(dev, p, gguf, five, 0u64, mut trace, mut h0, mut h1, mut spent, w, lctx,
-            mut sink) catch { failure => { p.close()?; fail failure } }
-        let t2 = std.sys.Clock.now()
-        for i in 0..6u64 {
-            let _h = forward_looped_at(dev, p, gguf, one, five.len() + i, mut trace, mut h0, mut h1, mut spent, w,
-                lctx, mut sink) catch { failure => { p.close()?; fail failure } }
-        }
-        let host_tok_us = (std.sys.Clock.now() - t2) / 6000u64
-
-        let _rp = forward_looped_res(mut r, dev, p, gguf, five, 0u64, mut d0, mut d1, w, lctx, false, mut sink, mut tail) catch {
-            failure => { p.close()?; fail failure }
-        }
-        let t3 = std.sys.Clock.now()
-        for i in 0..6u64 {
-            let _x = forward_looped_res(mut r, dev, p, gguf, one, five.len() + i, mut d0, mut d1, w, lctx, false, mut sink, mut tail) catch {
-                failure => { p.close()?; fail failure }
-            }
-        }
-        let res_tok_us = (std.sys.Clock.now() - t3) / 6000u64
-
-        kv_free(h0)
-        kv_free(h1)
-        kv_free(c0)
-        kv_free(c1)
-        kv_free(d0)
-        kv_free(d1)
-        res_free(r)
-        p.close()?
-
-        let worst: f32 = 0.0f32
-        let at = 0u64
-        let hi: u64 = 0u64
-        let mi: u64 = 0u64
-        for i in 0..VOCAB_ROWS {
-            let d = (mine[i] - host[i]).abs()
-            if d > worst {
-                worst = d
-                at = i
-            }
-            if host[i] > host[hi] {
-                hi = i
-            }
-            if mine[i] > mine[mi] {
-                mi = i
-            }
-        }
-        std.sys.Stdio.write_out("  host argmax ${hi} (top ${host[hi]}), resident argmax ${mi} (top ${mine[mi]})\n")?
-        std.sys.Stdio.write_out("  worst |d| ${worst} at ${at} of ${VOCAB_ROWS}\n")?
-        std.sys.Stdio.write_out("  a decode token: host ${host_tok_us} us, resident ${res_tok_us} us\n")?
-        std.sys.Stdio.write_out("  so ${1000000u64 / res_tok_us} tokens a second, ${1000000u64 / host_tok_us} before\n")?
-        assert hi == mi
-        // The tight gates are the two per-step ones: the core stream agrees to 1.2e-4 and the pass-0
-        // residuals to 4.7e-5, so no step is wired wrong. What is left is reassociation -- every norm sums
-        // 6656 values in a different order on the card than on the host, and 68 layers carry it -- which
-        // lands at 0.054 on a logit whose largest is 18.5. For scale, the host path this compares against
-        // disagrees with numpy by 0.19 of 202112 logits and is the reference. The argmax is the claim that
-        // matters and it is exact, twice over: here and against the oracle.
-        assert worst < 1.5e-1f32
-    }
-}
-
-// ------------------------------------------------------------------------------------------------
-// One layer at a time, against `forward_at`'s own trace. A whole-forward comparison says only that the path
-// is wrong; this says which layer stopped agreeing, which is the difference between an afternoon and an hour.
-// ------------------------------------------------------------------------------------------------
-
 test "each resident layer leaves the residual where the host layer left it" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let five: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
@@ -854,25 +471,20 @@ test "each resident layer leaves the residual where the host layer left it" {
         let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, gguf) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
         let r = res_new() catch { failure => { p.close()?; fail failure } }
         let r = res_load_norms(mut r, p, gguf) catch { failure => { p.close()?; fail failure } }
 
         let trace: Vec<f32> = Vec.with_capacity(0u64)
         let spent: Vec<f32> = Vec.with_capacity(0u64)
-        let caps: Vec<f32> = Vec.with_capacity(0u64)
         let kh = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let kc = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
 
-        // pass 0 over the layers up to the coda for every token, which is where the loop's pass 0 stops
-        let _base = forward_at(dev, p, gguf, five, 0u64, mut trace, mut kh, mut spent, mut caps, CORE_END) catch {
+        let _base = forward_at(dev, p, gguf, five, 0u64, mut trace, mut kh, mut spent) catch {
             failure => { p.close()?; fail failure }
         }
 
         let first_bad_t: u64 = 9u64
-        let first_bad_l: u64 = CORE_END
+        let first_bad_l: u64 = N_LAYER
         let worst_all: f32 = 0.0f32
         let held = blood_inference.zeros(EMBED)
         try {
@@ -882,16 +494,16 @@ test "each resident layer leaves the residual where the host layer left it" {
                 cuda.Gpu.upload(r.resid, row.view_of())?
                 cuda.Gpu.res_norm(r.resid, r.resid, cuda.Buffer { handle: 0u64, bytes: 0u64 }, 0u64, EMBED,
                     RMS_EPS)?
-                for l in 0..CORE_END {
-                    layer_res(mut r, dev, l, t, mut kc, 0u64, w, 0u64, false, t + 1u64)?
+                for l in 0..N_LAYER {
+                    layer_res(mut r, dev, l, t, mut kc, 0u64, t + 1u64)?
                     cuda.Gpu.download_at(mut held.view_of_mut(), 0u64, r.resid, 0u64, EMBED)?
                     let mine = rms_of(held.view_of())
-                    let theirs = trace[(t * CORE_END + l) * 7u64 + 6u64]
+                    let theirs = trace[(t * N_LAYER + l) * 7u64 + 6u64]
                     let d = (mine - theirs).abs()
                     if d > worst_all {
                         worst_all = d
                     }
-                    if d > 1.0e-3f32 && first_bad_l == CORE_END {
+                    if d > 1.0e-3f32 && first_bad_l == N_LAYER {
                         first_bad_t = t
                         first_bad_l = l
                     }
@@ -911,100 +523,13 @@ test "each resident layer leaves the residual where the host layer left it" {
         kv_free(kc)
         res_free(r)
         p.close()?
-        assert first_bad_l == CORE_END
+        assert first_bad_l == N_LAYER
     }
 }
 
 // ------------------------------------------------------------------------------------------------
 // The core stream, step by step. Pass 0 agreeing layer for layer says the layer body is right; this says
 // whether the entry, the mixers and the adapter's placement are.
-// ------------------------------------------------------------------------------------------------
-
-test "each resident core step lands where the host core stream does" {
-    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        let one: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
-        let p = pack.open(path)?
-        let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
-        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
-        let _n = dev_load_all(mut dev, p, gguf) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
-        let r = res_new() catch { failure => { p.close()?; fail failure } }
-        let r = res_load_norms(mut r, p, gguf) catch { failure => { p.close()?; fail failure } }
-        let r = res_load_gates(mut r, w) catch { failure => { p.close()?; fail failure } }
-
-        let trace: Vec<f32> = Vec.with_capacity(0u64)
-        let spent: Vec<f32> = Vec.with_capacity(0u64)
-        let theirs: Vec<f32> = Vec.with_capacity(0u64)
-        let mine: Vec<f32> = Vec.with_capacity(0u64)
-        let sink: Vec<f32> = Vec.with_capacity(0u64)
-        let kh0 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kh1 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kc0 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let kc1 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-
-        let host_logits = forward_looped_at(dev, p, gguf, one, 0u64, mut trace, mut kh0, mut kh1, mut spent, w, lctx,
-            mut theirs) catch { failure => { p.close()?; fail failure } }
-        let mine_logits = forward_looped_res(mut r, dev, p, gguf, one, 0u64, mut kc0, mut kc1, w, lctx, true, mut mine, mut sink) catch {
-            failure => { p.close()?; fail failure }
-        }
-        // The logits for the same single token, which is the comparison the core stream cannot make: it is
-        // blind to the coda and the head.
-        let worst_logit: f32 = 0.0f32
-        let li: u64 = 0u64
-        for i in 0..VOCAB_ROWS {
-            let d = (mine_logits[i] - host_logits[i]).abs()
-            if d > worst_logit {
-                worst_logit = d
-                li = i
-            }
-        }
-        std.sys.Stdio.write_out("  one token, logits: host argmax ${argmax(host_logits)} (${host_logits[argmax(host_logits)]}), resident ${argmax(mine_logits)} (${mine_logits[argmax(mine_logits)]})\n") catch {
-            failure => { p.close()?; fail failure }
-        }
-        std.sys.Stdio.write_out("  worst logit |d| ${worst_logit} at ${li}\n") catch {
-            failure => { p.close()?; fail failure }
-        }
-
-        let first_bad: u64 = CORE_LEN
-        let worst_all: f32 = 0.0f32
-        for i in 0..CORE_LEN {
-            let a = mine.view_of()[i * EMBED..i * EMBED + EMBED]
-            let b = theirs.view_of()[i * EMBED..i * EMBED + EMBED]
-            let ra = rms_of(a)
-            let rb = rms_of(b)
-            let d = (ra - rb).abs()
-            if d > worst_all {
-                worst_all = d
-            }
-            // A sixteenth-of-a-thousandth on a residual rms of 3 is reassociation, not a wiring error: the
-            // stream is carried through sixteen layers, each norming 6656 values in its own order.
-            if d > 1.0e-3f32 && first_bad == CORE_LEN {
-                first_bad = i
-            }
-            std.sys.Stdio.write_out("  core step ${i}: resident ${ra}, host ${rb}, |d| ${d}\n") catch {
-                failure => { p.close()?; fail failure }
-            }
-        }
-        std.sys.Stdio.write_out("  streams ${mine.len()} and ${theirs.len()} values, worst ${worst_all}, first bad ${first_bad}\n") catch {
-            failure => { p.close()?; fail failure }
-        }
-
-        kv_free(kh0)
-        kv_free(kh1)
-        kv_free(kc0)
-        kv_free(kc1)
-        res_free(r)
-        p.close()?
-        assert first_bad == CORE_LEN
-    }
-}
-
-// ------------------------------------------------------------------------------------------------
-// Where a resident token's 28 ms goes. The products are 18.5 GB at the kernel's measured 1.03 TB/s, which
-// is 18 ms, so something like ten milliseconds is somewhere else. This says where.
 // ------------------------------------------------------------------------------------------------
 
 test "measure where a resident token's time goes" {
@@ -1016,238 +541,36 @@ test "measure where a resident token's time goes" {
         let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, gguf) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
         let r = res_new() catch { failure => { p.close()?; fail failure } }
         let r = res_load_norms(mut r, p, gguf) catch { failure => { p.close()?; fail failure } }
-        let r = res_load_gates(mut r, w) catch { failure => { p.close()?; fail failure } }
-        let sink: Vec<f32> = Vec.with_capacity(0u64)
         let tail: Vec<f32> = Vec.with_capacity(0u64)
         let phases: Vec<f32> = Vec.with_capacity(64u64)
         let d0 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let d1 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
 
-        let warmed = forward_looped_res(mut r, dev, p, gguf, five, 0u64, mut d0, mut d1, w, lctx, false, mut sink,
+        let warmed = forward_looped_res(mut r, dev, p, gguf, five, 0u64, mut d0, false,
             mut tail) catch { failure => { p.close()?; fail failure } }
         let _w = warmed
         // six decode steps, the last one measured through the recorder
         let i = 0u64
         while i + 1u64 < 6u64 {
-            let _x = forward_looped_res(mut r, dev, p, gguf, one, five.len() + i, mut d0, mut d1, w, lctx, false,
-                mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+            let _x = forward_looped_res(mut r, dev, p, gguf, one, five.len() + i, mut d0, false,
+                mut tail) catch { failure => { p.close()?; fail failure } }
             i = i + 1u64
         }
         let t0 = std.sys.Clock.now()
-        let _last = forward_looped_res(mut r, dev, p, gguf, one, five.len() + 5u64, mut d0, mut d1, w, lctx, true,
-            mut tail, mut phases) catch { failure => { p.close()?; fail failure } }
+        let _last = forward_looped_res(mut r, dev, p, gguf, one, five.len() + 5u64, mut d0, true,
+            mut phases) catch { failure => { p.close()?; fail failure } }
         let whole_us = (std.sys.Clock.now() - t0) / 1000u64
 
         kv_free(d0)
         kv_free(d1)
         res_free(r)
-        let base = phases.len() - 5u64
-        let pass0 = phases[base]
-        let entry = phases[base + 1u64]
-        let core = phases[base + 2u64]
-        let coda = phases[base + 3u64]
-        let head = phases[base + 4u64]
-        let total = pass0 + entry + core + coda + head
-        std.sys.Stdio.write_out("  pass 0 (34 layers): ${pass0} ms\n") catch { _ => () }
-        std.sys.Stdio.write_out("  the entry:          ${entry} ms\n") catch { _ => () }
-        std.sys.Stdio.write_out("  the core (16):      ${core} ms\n") catch { _ => () }
-        std.sys.Stdio.write_out("  the coda (18):      ${coda} ms\n") catch { _ => () }
+        let head = phases[phases.len() - 1u64]
         std.sys.Stdio.write_out("  the head:           ${head} ms\n") catch { _ => () }
-        std.sys.Stdio.write_out("  sum ${total} ms, of which the products are 18.0 at 1.03 TB/s\n") catch { _ => () }
         std.sys.Stdio.write_out("  a token with the recorder draining: ${whole_us} us\n") catch { _ => () }
         p.close()?
-        assert total > 0.0f32
-    }
-}
-
-/// What the core's adapter work costs a token, measured on its own. The core runs 16 steps of one
-/// layer wearing an adapter, each step seven projections, and `lora_add` splits every one into an A and
-/// a B launch: 224 launches a token between them. The core measures 0.497 ms a layer against 0.295 in
-/// pass 0 and the coda, and this says how much of that 0.202 is this.
-///
-/// Two timings, because the two answers mean different things: launches queued with one wait at the
-/// end are what the pipeline can hide, and a wait after every layer is what it cannot.
-test "what the core's adapter launches cost a token" {
-    provide { cuda.Sys, cuda.Live, std.sys.Host } {
-        // The seven projections' (k, out) in the core's order: q, k, v, o, gate, up, down.
-        let ks: Vec<u64> = Vec.with_capacity(N_TARGET)
-        ks.push(EMBED)
-        ks.push(EMBED)
-        ks.push(EMBED)
-        ks.push(Q_ROWS)
-        ks.push(EMBED)
-        ks.push(EMBED)
-        ks.push(FFN)
-        let outs: Vec<u64> = Vec.with_capacity(N_TARGET)
-        outs.push(Q_ROWS)
-        outs.push(KV_ROWS)
-        outs.push(KV_ROWS)
-        outs.push(EMBED)
-        outs.push(FFN)
-        outs.push(FFN)
-        outs.push(EMBED)
-
-        let dev_x = cuda.Gpu.alloc(FFN * 4u64)?
-        let dev_a = cuda.Gpu.alloc(LOOP_RANK * FFN * 4u64)?
-        let dev_b = cuda.Gpu.alloc(FFN * LOOP_RANK * 4u64)?
-        let dev_y = cuda.Gpu.alloc(FFN * 4u64)?
-        let dev_h = cuda.Gpu.alloc(32u64 * 4u64)?
-        let dev_gates = cuda.Gpu.alloc(CORE_LEN * N_TARGET * LOOP_RANK * 4u64)?
-        let held = blood_inference.zeros(EMBED)
-        let failed: Option<cuda.Error> = .None
-        let queued_ns: u64 = 0u64
-        let waited_ns: u64 = 0u64
-        let trip_ns: u64 = 0u64
-        let reps = 5u64
-        try {
-            // (a) all 224 a token, one wait at the end
-            let t0 = std.sys.Clock.now()
-            for _ in 0..reps {
-                for step in 0..CORE_LEN {
-                    for s in 0..N_TARGET {
-                        let gbase = (step * N_TARGET + s) * LOOP_RANK
-                        cuda.Gpu.res_lora_a(dev_h, dev_x, dev_a, dev_gates, gbase, ks[s], LOOP_RANK)?
-                        cuda.Gpu.res_lora_b(dev_y, dev_h, dev_b, LOOP_RANK, outs[s], 0u64,
-                            LOOP_LORA_SCALE)?
-                    }
-                }
-            }
-            cuda.Gpu.sync()?
-            queued_ns = (std.sys.Clock.now() - t0) / reps
-
-            // (b) the same, but waiting after each layer, which is the shape a dependency forces
-            let t1 = std.sys.Clock.now()
-            for _ in 0..reps {
-                for step in 0..CORE_LEN {
-                    for s in 0..N_TARGET {
-                        let gbase = (step * N_TARGET + s) * LOOP_RANK
-                        cuda.Gpu.res_lora_a(dev_h, dev_x, dev_a, dev_gates, gbase, ks[s], LOOP_RANK)?
-                        cuda.Gpu.res_lora_b(dev_y, dev_h, dev_b, LOOP_RANK, outs[s], 0u64,
-                            LOOP_LORA_SCALE)?
-                    }
-                    cuda.Gpu.sync()?
-                }
-            }
-            cuda.Gpu.sync()?
-            waited_ns = (std.sys.Clock.now() - t1) / reps
-
-            // (c) and the four mixer round trips a token: the residual back, blended, and up again
-            let t2 = std.sys.Clock.now()
-            for _ in 0..reps {
-                for _ in 0..4u64 {
-                    cuda.Gpu.download_at(mut held.view_of_mut(), 0u64, dev_x, 0u64, EMBED)?
-                    cuda.Gpu.upload_at(dev_x, 0u64, held.view_of())?
-                }
-            }
-            trip_ns = (std.sys.Clock.now() - t2) / reps
-        } catch {
-            failure => { failed = .Some(failure) }
-        }
-        let _ = cuda.Gpu.release(dev_x) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_a) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_b) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_y) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_h) catch { _ => () }
-        let _ = cuda.Gpu.release(dev_gates) catch { _ => () }
-        if failed is .Some(reason) { fail reason }
-
-        let queued_us = queued_ns / 1000u64
-        let waited_us = waited_ns / 1000u64
-        let trip_us = trip_ns / 1000u64
-        std.sys.Stdio.write_out("  224 adapter launches, one wait: ${queued_us} us a token\n")?
-        std.sys.Stdio.write_out("  the same with a wait a layer:       ${waited_us} us a token\n")?
-        std.sys.Stdio.write_out("  four mixer round trips:            ${trip_us} us a token\n")?
-        std.sys.Stdio.write_out("  a token is 24270 us, so that is ${(queued_us * 10000u64) / 24270u64} and ${(waited_us * 10000u64) / 24270u64} basis points\n")?
-        assert queued_ns > 0u64
-    }
-}
-
-/// The looped arithmetic at every position, against the numpy oracle that read the checkpoint itself.
-///
-/// The fixture gate agrees at one position -- the last of "The capital of France is" -- and one position
-/// is one sample: a port that matches there can still be wrong a token later, where the pass-1 and coda
-/// caches have grown, a window layer sees more than itself, and the ring has not yet wrapped. This runs
-/// the engine once per prefix and compares each prefix's last position to the oracle's, so six positions
-/// are six checks rather than one.
-test "every position's logits land where the numpy oracle put them" {
-    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        let all: [u32; 6] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32]
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
-        let p = pack.open(path)?
-        let gguf = p.need("gguf") catch { failure => { p.close()?; fail failure } }
-        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
-        let _n = dev_load_all(mut dev, p, gguf) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
-        let r = res_new() catch { failure => { p.close()?; fail failure } }
-        let r = res_load_norms(mut r, p, gguf) catch { failure => { p.close()?; fail failure } }
-        let r = res_load_gates(mut r, w) catch { failure => { p.close()?; fail failure } }
-
-        let raw = read_all("fixtures/loop_glummer/logits_all.bin") catch { failure => { p.close()?; fail failure } }
-        let want = f32s(raw.view_of())
-        if want.len() != 6u64 * VOCAB_ROWS {
-            std.sys.Stdio.write_out("  the fixture has ${want.len()} logits, six positions is ${6u64 * VOCAB_ROWS}\n") catch { _ => () }
-            p.close()?
-            assert false
-        }
-        let sink: Vec<f32> = Vec.with_capacity(0u64)
-        let tail: Vec<f32> = Vec.with_capacity(0u64)
-        let c0 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let c1 = kv_new_sized(1u64, 16u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-
-        let worst_all: f32 = 0.0f32
-        let worst_rel: f32 = 0.0f32
-        let argmaxes_agree: bool = true
-        for n in 1..7u64 {
-            let prefix: Vec<u32> = Vec.with_capacity(n)
-            for i in 0..n {
-                prefix.push(all[i])
-            }
-            // The same cache every time: a prefix rewritten from position 0 puts the same keys back in the
-            // same slots, so a run never has to reset it.
-            let lg = forward_looped_res(mut r, dev, p, gguf, prefix.view_of(), 0u64, mut c0, mut c1, w, lctx, false,
-                mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
-            let base = (n - 1u64) * VOCAB_ROWS
-            let worst: f32 = 0.0f32
-            let at: u64 = 0u64
-            for i in 0..VOCAB_ROWS {
-                let d = (lg[i] - want[base + i]).abs()
-                if d > worst {
-                    worst = d
-                    at = i
-                }
-            }
-            if worst > worst_all { worst_all = worst }
-            let mine = argmax(lg)
-            let theirs = argmax_from(want.view_of(), base)
-            if mine != theirs { argmaxes_agree = false }
-            // A fraction of the position's own logit rms, not an absolute bound: position 1 carries the
-            // anchor's scale of 13 and position 5 a residual rms of 5, so one number for both would be
-            // either lax at the front of the sequence or impossible at position 1.
-            let sumsq: f32 = 0.0f32
-            for i in 0..VOCAB_ROWS {
-                sumsq = sumsq + lg[i] * lg[i]
-            }
-            let rel = (worst / (sumsq / VOCAB_ROWS.to_f32()).sqrt()) * 100.0f32
-            if rel > worst_rel { worst_rel = rel }
-            std.sys.Stdio.write_out("  position ${n}: argmax ${mine} vs ${theirs}, worst |d| ${worst} at ${at}, ${rel}% of rms\n") catch { _ => () }
-        }
-        kv_free(c0)
-        kv_free(c1)
-        res_free(r)
-        p.close()?
-        // 0.25 is where the fixture gate already sits: the oracle sums 6656 and 19968 terms in a different
-        // order and carries a 4-bit dequant per term, so agreement is to reassociation and not to bits.
-        assert argmaxes_agree
-        // Ten per cent of the logit rms at the worst position: the oracle sums 6656 and 19968 terms in a
-        // different order and carries a 4-bit dequant a term, and the engine's answer agrees to 4%.
-        assert worst_rel < 10.0f32
+        assert head > 0.0f32
     }
 }
 
@@ -1296,9 +619,6 @@ pub fn layer_res4(
     k1: KvCache,
     k2: KvCache,
     k3: KvCache,
-    w: RunW,
-    step: u64,
-    lora: bool,
     tab: cuda.Buffer,
 ) -> () needs { cuda.Gpu, libm.Math } fails { cuda.Error, KvError } {
     let nb = l * 4u64 * EMBED
@@ -1333,17 +653,6 @@ pub fn layer_res4(
     let (kq, rq) = layer_shape(l, F_ATTN_QGKV)
     dev_matvec_into4(dev, layer_offset(l, F_ATTN_QGKV), kq, rq, layer_scale(l, F_ATTN_QGKV),
         r0.normed, r1.normed, r2.normed, r3.normed, r0.qg, r1.qg, r2.qg, r3.qg)?
-    if lora {
-        let pq = run_proj(w, step, 0u64)
-        let pk = run_proj(w, step, 1u64)
-        let pv = run_proj(w, step, 2u64)
-        cuda.Gpu.res_lora_a3_l4(r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h,
-            r0.normed, r1.normed, r2.normed, r3.normed, pq.a_dev, pk.a_dev, pv.a_dev,
-            r0.gates, r1.gates, r2.gates, r3.gates, step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
-        cuda.Gpu.res_lora_b3_l4(r0.qg, r1.qg, r2.qg, r3.qg,
-            r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank,
-            pq.out, pk.out, pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
-    }
 
     // the queries and keys normed a head at a time, the queries scaled, both rotated on a window layer,
     // and the values copied beside the keys: same as the one-lane layer, once per lane
@@ -1378,10 +687,6 @@ pub fn layer_res4(
     let (ko, ro) = layer_shape(l, F_ATTN_OUTPUT)
     dev_matvec_into4(dev, layer_offset(l, F_ATTN_OUTPUT), ko, ro, layer_scale(l, F_ATTN_OUTPUT),
         r0.attn, r1.attn, r2.attn, r3.attn, r0.o, r1.o, r2.o, r3.o)?
-    if lora {
-        lora_add_l4(r0, r1, r2, r3, w, step, 3u64, 0u64, r0.attn, r1.attn, r2.attn, r3.attn,
-            r0.o, r1.o, r2.o, r3.o)?
-    }
     cuda.Gpu.res_norm4(r0.post, r1.post, r2.post, r3.post, r0.o, r1.o, r2.o, r3.o, r0.norms,
         r1.norms, r2.norms, r3.norms, nb + EMBED, EMBED, POST_EPS)?
     cuda.Gpu.elem_add4(r0.resid, r1.resid, r2.resid, r3.resid, r0.post, r1.post, r2.post, r3.post,
@@ -1396,26 +701,11 @@ pub fn layer_res4(
     let (ku, ru) = layer_shape(l, F_FFN_UP)
     dev_matvec_into4(dev, layer_offset(l, F_FFN_UP), ku, ru, layer_scale(l, F_FFN_UP),
         r0.m, r1.m, r2.m, r3.m, r0.uu, r1.uu, r2.uu, r3.uu)?
-    if lora {
-        let pg = run_proj(w, step, 4u64)
-        let pu = run_proj(w, step, 5u64)
-        cuda.Gpu.res_lora_a2_l4(r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h,
-            r0.m, r1.m, r2.m, r3.m, pg.a_dev, pu.a_dev,
-            r0.gates, r1.gates, r2.gates, r3.gates,
-            (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_b2_l4(r0.gu, r0.uu, r1.gu, r1.uu, r2.gu, r2.uu, r3.gu, r3.uu,
-            r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
-            LOOP_LORA_SCALE)?
-    }
     cuda.Gpu.elem_silu4(r0.s, r1.s, r2.s, r3.s, r0.gu, r1.gu, r2.gu, r3.gu, r0.uu, r1.uu, r2.uu,
         r3.uu, FFN)?
     let (kd, rd) = layer_shape(l, F_FFN_DOWN)
     dev_matvec_into4(dev, layer_offset(l, F_FFN_DOWN), kd, rd, layer_scale(l, F_FFN_DOWN),
         r0.s, r1.s, r2.s, r3.s, r0.mlp, r1.mlp, r2.mlp, r3.mlp)?
-    if lora {
-        lora_add_l4(r0, r1, r2, r3, w, step, 6u64, 0u64, r0.s, r1.s, r2.s, r3.s,
-            r0.mlp, r1.mlp, r2.mlp, r3.mlp)?
-    }
     cuda.Gpu.res_norm4(r0.post, r1.post, r2.post, r3.post, r0.mlp, r1.mlp, r2.mlp, r3.mlp,
         r0.norms, r1.norms, r2.norms, r3.norms, nb + 3u64 * EMBED, EMBED, POST_EPS)?
     cuda.Gpu.elem_add4(r0.resid, r1.resid, r2.resid, r3.resid, r0.post, r1.post, r2.post, r3.post,
@@ -1468,23 +758,16 @@ test "four lanes through one layer match four single-lane layers" {
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
 
         // four lanes' workspace on one card: the state that stays per lane
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r1 = res_new() catch { failure => { p.close()?; fail failure } }
         let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
         let r2 = res_new() catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
         let r3 = res_new() catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
 
         let x0 = lane_vector(0u64)
         let x1 = lane_vector(1u64)
@@ -1544,10 +827,10 @@ test "four lanes through one layer match four single-lane layers" {
                 } else {
                     cuda.Gpu.upload(r3.resid, got3)?
                 }
-                layer_res(mut r0, dev, l, b0 + t, mut ka, 0u64, w, step, true, b0 + t + 1u64)?
-                layer_res(mut r1, dev, l, b1 + t, mut kb, 0u64, w, step, true, b1 + t + 1u64)?
-                layer_res(mut r2, dev, l, b2 + t, mut kc2, 0u64, w, step, true, b2 + t + 1u64)?
-                layer_res(mut r3, dev, l, b3 + t, mut kd, 0u64, w, step, true, b3 + t + 1u64)?
+                layer_res(mut r0, dev, l, b0 + t, mut ka, 0u64, b0 + t + 1u64)?
+                layer_res(mut r1, dev, l, b1 + t, mut kb, 0u64, b1 + t + 1u64)?
+                layer_res(mut r2, dev, l, b2 + t, mut kc2, 0u64, b2 + t + 1u64)?
+                layer_res(mut r3, dev, l, b3 + t, mut kd, 0u64, b3 + t + 1u64)?
                 cuda.Gpu.download(r0.resid, mut ref0.view_of_mut())?
                 cuda.Gpu.download(r1.resid, mut ref1.view_of_mut())?
                 cuda.Gpu.download(r2.resid, mut ref2.view_of_mut())?
@@ -1575,7 +858,7 @@ test "four lanes through one layer match four single-lane layers" {
                     cuda.Gpu.upload(r3.resid, got3)?
                 }
                 layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, b0 + t, b1 + t, b2 + t, b3 + t,
-                    mut k4, k4, k4, k4, w, step, true, step_eager().tab)?
+                    mut k4, k4, k4, k4, step_eager().tab)?
                 cuda.Gpu.download(r0.resid, mut got0.view_of_mut())?
                 cuda.Gpu.download(r1.resid, mut got1.view_of_mut())?
                 cuda.Gpu.download(r2.resid, mut got2.view_of_mut())?
@@ -1636,7 +919,7 @@ pub struct Logits4 {
 /// lane's arithmetic and no extra weight traffic.
 ///
 /// The two KV streams are four-lane caches: pass 0 and the coda write layer `l` at the lane's position
-/// once, and the core writes the same slot on every step of the loop (each step's keys and values
+/// once, and the slot is written on every step (each step's keys and values
 /// overwrite the last), which is why the core needs a stream of its own.
 /// How one token step is issued (8.56): eagerly through the argument forms, recorded into a
 /// CUDA graph once the lanes sit in the regime the graph is captured for, or replayed from a
@@ -1682,12 +965,8 @@ pub fn forward_looped_res4(
     at2: u64,
     at3: u64,
     mut kv0: KvCache,
-    mut kv1: KvCache,
-    w: RunW,
-    lctx: LoopDev,
     record: bool,
     sm: StepMode,
-    mut core_out: Vec<f32>,
     mut phases: Vec<f32>,
     taps: DraftTaps = draft_taps_empty(),
 ) -> Logits4
@@ -1700,7 +979,6 @@ pub fn forward_looped_res4(
     if tokens1.len() != n || tokens2.len() != n || tokens3.len() != n {
         fail LoadError.NoTokens
     }
-    let looping = loop_enabled()
     let out0 = blood_inference.zeros(VOCAB_ROWS)
     let out1 = blood_inference.zeros(VOCAB_ROWS)
     let out2 = blood_inference.zeros(VOCAB_ROWS)
@@ -1762,147 +1040,16 @@ pub fn forward_looped_res4(
         if capturing {
             cuda.Gpu.graph_begin()?
         }
-        // pass 0: to the coda when the loop is on, the whole model when BLOOD_LOOP=off
-        let pass0_end = if looping { CORE_END } else { N_LAYER }
+        // pass 0: the whole model
+        let pass0_end = N_LAYER
         for l in 0..pass0_end {
-            if l == CORE_START {
-                if lctx.card {
-                    // Device-side snapshots, stream-ordered with the layers around them: no
-                    // host round trip stands between the pass and the entry that reads this.
-                    cuda.Gpu.copy(r0.snap_a, r0.resid, EMBED * 4u64)?
-                    cuda.Gpu.copy(r1.snap_a, r1.resid, EMBED * 4u64)?
-                    cuda.Gpu.copy(r2.snap_a, r2.resid, EMBED * 4u64)?
-                    cuda.Gpu.copy(r3.snap_a, r3.resid, EMBED * 4u64)?
-                } else {
-                    cuda.Gpu.download_at(mut anchor0.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
-                    cuda.Gpu.download_at(mut anchor1.view_of_mut(), 0u64, r1.resid, 0u64, EMBED)?
-                    cuda.Gpu.download_at(mut anchor2.view_of_mut(), 0u64, r2.resid, 0u64, EMBED)?
-                    cuda.Gpu.download_at(mut anchor3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
-                }
-            }
             layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, mut kv0, kv0, kv0,
-                kv0, w, 0u64, false, sm.tab)?
-            // D2 stage 1: final-visit taps in pass 0 (1, 13 always; 25, 37, 49 when the loop is off).
-            if taps.live && draft_tap_pass0(l, looping) {
+                kv0, sm.tab)?
+            // D2 stage 1: final-visit taps in pass 0 (layers 1, 13, 25, 37 and 49).
+            if taps.live && draft_tap_pass0(l) {
                 draft_taps_capture4(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid,
                     r3.resid)?
             }
-        }
-        if looping {
-        if lctx.card {
-            cuda.Gpu.copy(r0.snap_m, r0.resid, EMBED * 4u64)?
-            cuda.Gpu.copy(r1.snap_m, r1.resid, EMBED * 4u64)?
-            cuda.Gpu.copy(r2.snap_m, r2.resid, EMBED * 4u64)?
-            cuda.Gpu.copy(r3.snap_m, r3.resid, EMBED * 4u64)?
-        } else {
-            cuda.Gpu.download_at(mut mprev0.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
-            cuda.Gpu.download_at(mut mprev1.view_of_mut(), 0u64, r1.resid, 0u64, EMBED)?
-            cuda.Gpu.download_at(mut mprev2.view_of_mut(), 0u64, r2.resid, 0u64, EMBED)?
-            cuda.Gpu.download_at(mut mprev3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
-        }
-        if record && !capturing {
-            cuda.Gpu.sync()?
-            phases.push((std.sys.Clock.now() - t_pass0).to_f32() / 1.0e6f32)
-        }
-
-        let t_entry = std.sys.Clock.now()
-        if lctx.card {
-            // The entry on the card (8.51): one launch for the four lanes, the weights
-            // resident since load, and no host round trip anywhere in the adapter.
-            cuda.Gpu.loop_entry_l4(r0.resid, r1.resid, r2.resid, r3.resid,
-                r0.snap_a, r1.snap_a, r2.snap_a, r3.snap_a,
-                r0.snap_m, r1.snap_m, r2.snap_m, r3.snap_m,
-                w.entry.norm_s_dev, w.entry.norm_a_dev,
-                w.entry.entry_a_dev, w.entry.entry_b_dev,
-                w.entry.gs_base_dev, w.entry.gs_pass_dev, w.entry.gs_rem_dev,
-                w.entry.gm_base_dev, w.entry.gm_pass_dev, w.entry.gm_rem_dev,
-                EMBED, w.entry.rank, w.amp, LOOP_EPS)?
-        } else {
-            // the entry, a lane at a time: it is 6656 floats of host arithmetic a lane, and it is the same
-            // code the one-lane path runs, so what the four lanes see is the arithmetic that path sees
-            let entered0 = loop_entry(anchor0.view_of(), mprev0.view_of(), w.entry, lctx, w.amp)?
-            let entered1 = loop_entry(anchor1.view_of(), mprev1.view_of(), w.entry, lctx, w.amp)?
-            let entered2 = loop_entry(anchor2.view_of(), mprev2.view_of(), w.entry, lctx, w.amp)?
-            let entered3 = loop_entry(anchor3.view_of(), mprev3.view_of(), w.entry, lctx, w.amp)?
-            cuda.Gpu.upload(r0.resid, entered0.view_of())?
-            cuda.Gpu.upload(r1.resid, entered1.view_of())?
-            cuda.Gpu.upload(r2.resid, entered2.view_of())?
-            cuda.Gpu.upload(r3.resid, entered3.view_of())?
-        }
-        if record && !capturing {
-            cuda.Gpu.sync()?
-            phases.push((std.sys.Clock.now() - t_entry).to_f32() / 1.0e6f32)
-        }
-
-        let t_core = std.sys.Clock.now()
-        // the core, wearing its adapter, with a mixer before steps 1, 5, 9 and 13
-        for i in 0..CORE_LEN {
-            let l = CORE_START + i
-            for mi in 0..4u64 {
-                if MIXER_STEPS[mi] == i && w.mixers.len() > mi {
-                    if lctx.card {
-                        // The mixer on the card (8.51): one launch, the four lanes' residuals
-                        // updated in place against the resident `mprev` snapshots.
-                        let mw = w.mixers[mi].clone()
-                        cuda.Gpu.loop_mixer_l4(r0.resid, r1.resid, r2.resid, r3.resid,
-                            r0.snap_m, r1.snap_m, r2.snap_m, r3.snap_m,
-                            mw.norm_dev, mw.mix_a_dev, mw.mix_b_dev,
-                            mw.gamma_dev, mw.gamma_pass_dev, mw.gamma_rem_dev,
-                            mw.dk_dev, mw.dk_pass_dev, mw.dk_rem_dev,
-                            EMBED, mw.rank, w.amp, LOOP_EPS)?
-                    } else {
-                        let mw = w.mixers[mi].clone()
-                        cuda.Gpu.download_at(mut held0.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
-                        cuda.Gpu.download_at(mut held1.view_of_mut(), 0u64, r1.resid, 0u64, EMBED)?
-                        cuda.Gpu.download_at(mut held2.view_of_mut(), 0u64, r2.resid, 0u64, EMBED)?
-                        cuda.Gpu.download_at(mut held3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
-                        let mixed0 = loop_mixer(held0.view_of(), mprev0.view_of(), mw, lctx, w.amp)?
-                        let mixed1 = loop_mixer(held1.view_of(), mprev1.view_of(), mw, lctx, w.amp)?
-                        let mixed2 = loop_mixer(held2.view_of(), mprev2.view_of(), mw, lctx, w.amp)?
-                        let mixed3 = loop_mixer(held3.view_of(), mprev3.view_of(), mw, lctx, w.amp)?
-                        cuda.Gpu.upload(r0.resid, mixed0.view_of())?
-                        cuda.Gpu.upload(r1.resid, mixed1.view_of())?
-                        cuda.Gpu.upload(r2.resid, mixed2.view_of())?
-                        cuda.Gpu.upload(r3.resid, mixed3.view_of())?
-                    }
-                }
-            }
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, mut kv1, kv1, kv1,
-                kv1, w, i, true, sm.tab)?
-            // D2 stage 1: layer 25's final visit is in the core loop (its pass-0 visit is not final).
-            if taps.live && l == 25u64 {
-                draft_taps_capture4(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid,
-                    r3.resid)?
-            }
-            // lane 0's core stream, for the one comparison that can say which step of the loop diverged
-            if record && t + 1u64 == n {
-                let step = blood_inference.zeros(EMBED)
-                cuda.Gpu.download_at(mut step.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
-                for i2 in 0..EMBED {
-                    core_out.push(step[i2])
-                }
-            }
-        }
-        if record && !capturing {
-            cuda.Gpu.sync()?
-            phases.push((std.sys.Clock.now() - t_core).to_f32() / 1.0e6f32)
-        }
-
-        let t_coda = std.sys.Clock.now()
-        // the coda: the layers after the core, once, on the stream pass 1 produced
-        for l in CORE_END..N_LAYER {
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, mut kv0, kv0, kv0,
-                kv0, w, 0u64, false, sm.tab)?
-            // D2 stage 1: final-visit taps for layers 37 and 49 (coda only).
-            if taps.live && (l == 37u64 || l == 49u64) {
-                draft_taps_capture4(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid,
-                    r3.resid)?
-            }
-        }
-        if record && !capturing {
-            cuda.Gpu.sync()?
-            phases.push((std.sys.Clock.now() - t_coda).to_f32() / 1.0e6f32)
-        }
         }
 
         // The region ends with the coda. A capture instantiates what it recorded and runs it
@@ -2123,42 +1270,30 @@ test "four lanes through one layer compute what four single lanes compute" {
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
 
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r1 = res_new() catch { failure => { p.close()?; fail failure } }
         let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
         let r2 = res_new() catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
         let r3 = res_new() catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
         let s0 = res_new() catch { failure => { p.close()?; fail failure } }
         let s0 = res_load_norms(mut s0, p, g) catch { failure => { p.close()?; fail failure } }
-        let s0 = res_load_gates(mut s0, w) catch { failure => { p.close()?; fail failure } }
         let s1 = res_new() catch { failure => { p.close()?; fail failure } }
         let s1 = res_load_norms(mut s1, p, g) catch { failure => { p.close()?; fail failure } }
-        let s1 = res_load_gates(mut s1, w) catch { failure => { p.close()?; fail failure } }
         let s2 = res_new() catch { failure => { p.close()?; fail failure } }
         let s2 = res_load_norms(mut s2, p, g) catch { failure => { p.close()?; fail failure } }
-        let s2 = res_load_gates(mut s2, w) catch { failure => { p.close()?; fail failure } }
         let s3 = res_new() catch { failure => { p.close()?; fail failure } }
         let s3 = res_load_norms(mut s3, p, g) catch { failure => { p.close()?; fail failure } }
-        let s3 = res_load_gates(mut s3, w) catch { failure => { p.close()?; fail failure } }
 
-        // four lanes at four positions, the arrangement the loop test uses
+        // four lanes at four positions
         let pos0 = 0u64
         let pos1 = 3u64
         let pos2 = 7u64
         let pos3 = 11u64
         let m0 = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let m1 = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let a0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let a1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let b0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
@@ -2171,7 +1306,6 @@ test "four lanes through one layer compute what four single lanes compute" {
         // sixteen positions written on both sides, so no layer reads a cell nobody wrote
         for lane in 0..4u64 {
             parity_prefill(mut m0, lane, 16u64) catch { failure => { p.close()?; fail failure } }
-            parity_prefill(mut m1, lane, 16u64) catch { failure => { p.close()?; fail failure } }
         }
         parity_prefill(mut a0, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
         parity_prefill(mut a1, 0u64, 16u64) catch { failure => { p.close()?; fail failure } }
@@ -2190,17 +1324,15 @@ test "four lanes through one layer compute what four single lanes compute" {
         let worst_all: f32 = 0.0f32
         for j in 0..6u64 {
             let l = probe[j]
-            let core = l >= CORE_START && l < CORE_END
             parity_start(r0, r1, r2, r3, s0, s1, s2, s3,
                 row.view_of()) catch { failure => { p.close()?; fail failure } }
 
-            let fc = if core { m1 } else { m0 }
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, mut fc, fc, fc, fc, w,
-                0u64, false, step_eager().tab) catch { failure => { p.close()?; fail failure } }
-            layer_res(mut s0, dev, l, pos0, mut if core { a1 } else { a0 }, 0u64, w, 0u64, false, pos0 + 1u64) catch { failure => { p.close()?; fail failure } }
-            layer_res(mut s1, dev, l, pos1, mut if core { b1 } else { b0 }, 0u64, w, 0u64, false, pos1 + 1u64) catch { failure => { p.close()?; fail failure } }
-            layer_res(mut s2, dev, l, pos2, mut if core { c1 } else { c0 }, 0u64, w, 0u64, false, pos2 + 1u64) catch { failure => { p.close()?; fail failure } }
-            layer_res(mut s3, dev, l, pos3, mut if core { d1 } else { d0 }, 0u64, w, 0u64, false, pos3 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, mut m0, m0, m0, m0,
+                step_eager().tab) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s0, dev, l, pos0, mut a0, 0u64, pos0 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s1, dev, l, pos1, mut a0, 0u64, pos1 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s2, dev, l, pos2, mut a0, 0u64, pos2 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s3, dev, l, pos3, mut a0, 0u64, pos3 + 1u64) catch { failure => { p.close()?; fail failure } }
 
             let h0 = parity_resid(r0) catch { failure => { p.close()?; fail failure } }
             let h1 = parity_resid(r1) catch { failure => { p.close()?; fail failure } }
@@ -2240,15 +1372,13 @@ test "four lanes through one layer compute what four single lanes compute" {
         let chained1: f32 = 0.0f32
         let chained2: f32 = 0.0f32
         let chained3: f32 = 0.0f32
-        for l in 0..CORE_END {
-            let core = l >= CORE_START && l < CORE_END
-            let fc = if core { m1 } else { m0 }
-            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, mut fc, fc, fc, fc, w,
-                0u64, false, step_eager().tab) catch { failure => { p.close()?; fail failure } }
-            layer_res(mut s0, dev, l, pos0, mut if core { a1 } else { a0 }, 0u64, w, 0u64, false, pos0 + 1u64) catch { failure => { p.close()?; fail failure } }
-            layer_res(mut s1, dev, l, pos1, mut if core { b1 } else { b0 }, 0u64, w, 0u64, false, pos1 + 1u64) catch { failure => { p.close()?; fail failure } }
-            layer_res(mut s2, dev, l, pos2, mut if core { c1 } else { c0 }, 0u64, w, 0u64, false, pos2 + 1u64) catch { failure => { p.close()?; fail failure } }
-            layer_res(mut s3, dev, l, pos3, mut if core { d1 } else { d0 }, 0u64, w, 0u64, false, pos3 + 1u64) catch { failure => { p.close()?; fail failure } }
+        for l in 0..N_LAYER {
+            layer_res4(mut r0, mut r1, mut r2, mut r3, dev, l, pos0, pos1, pos2, pos3, mut m0, m0, m0, m0,
+                step_eager().tab) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s0, dev, l, pos0, mut a0, 0u64, pos0 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s1, dev, l, pos1, mut a0, 0u64, pos1 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s2, dev, l, pos2, mut a0, 0u64, pos2 + 1u64) catch { failure => { p.close()?; fail failure } }
+            layer_res(mut s3, dev, l, pos3, mut a0, 0u64, pos3 + 1u64) catch { failure => { p.close()?; fail failure } }
             let h0 = parity_resid(r0) catch { failure => { p.close()?; fail failure } }
             let h1 = parity_resid(r1) catch { failure => { p.close()?; fail failure } }
             let h2 = parity_resid(r2) catch { failure => { p.close()?; fail failure } }
@@ -2274,7 +1404,6 @@ test "four lanes through one layer compute what four single lanes compute" {
         res_free(s2)
         res_free(s3)
         kv_free(m0)
-        kv_free(m1)
         kv_free(a0)
         kv_free(a1)
         kv_free(b0)
@@ -2307,146 +1436,6 @@ test "four lanes through one layer compute what four single lanes compute" {
     }
 }
 
-test "four lanes through the loop predict what four single lanes predict" {
-    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
-        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
-        let p = pack.open(path)?
-        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
-        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
-        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
-
-        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
-
-        // four sequences, each its own tokens and its own starting position
-        let t0: [u32; 5] = [954u32, 7963u32, 323u32, 11698u32, 373u32]
-        let t1: [u32; 5] = [13796u32, 954u32, 7963u32, 323u32, 11698u32]
-        let t2: [u32; 5] = [323u32, 13796u32, 373u32, 954u32, 7963u32]
-        let t3: [u32; 5] = [373u32, 323u32, 11698u32, 13796u32, 954u32]
-        let at0 = 0u64
-        let at1 = 3u64
-        let at2 = 7u64
-        let at3 = 11u64
-
-        // Eleven tokens a lane, run before the compared sequence and through the same path that reads them.
-        // A lane that starts at position three has already read three tokens; without a prefix those three
-        // cells are whatever the allocation happened to hold, so the comparison is against undefined memory
-        // rather than against four single lanes. The cells each lane reads below its own start are written
-        // here, and the sequence below overwrites only the ones it reaches.
-        let x0: [u32; 11] = [1000u32, 8919u32, 16838u32, 24757u32, 32676u32, 40595u32, 48514u32,
-            56433u32, 64352u32, 72271u32, 80190u32]
-        let x1: [u32; 11] = [105729u32, 113648u32, 121567u32, 129486u32, 137405u32, 145324u32, 153243u32,
-            161162u32, 169081u32, 177000u32, 184919u32]
-        let x2: [u32; 11] = [20458u32, 28377u32, 36296u32, 44215u32, 52134u32, 60053u32, 67972u32,
-            75891u32, 83810u32, 91729u32, 99648u32]
-        let x3: [u32; 11] = [125187u32, 133106u32, 141025u32, 148944u32, 156863u32, 164782u32, 172701u32,
-            180620u32, 188539u32, 6458u32, 14377u32]
-
-        // a stream a lane a pass for the reference, and two streams of four lanes for the merged run
-        let a0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let a1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let b0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let b1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let c0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let c1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let d0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let d1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let m0 = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let m1 = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let sink: Vec<f32> = Vec.with_capacity(0u64)
-        let tail: Vec<f32> = Vec.with_capacity(0u64)
-
-        // the prefix, through the merged path for the merged caches and a lane at a time for the reference
-        let _pre0 = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, x0, x1, x2, x3,
-            0u64, 0u64, 0u64, 0u64, mut m0, mut m1, w, lctx, false, step_eager(), mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
-        let _pre1 = forward_looped_res(mut r0, dev, p, g, x0, 0u64, mut a0, mut a1, w, lctx, false,
-            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let _pre2 = forward_looped_res(mut r1, dev, p, g, x1, 0u64, mut b0, mut b1, w, lctx, false,
-            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let _pre3 = forward_looped_res(mut r2, dev, p, g, x2, 0u64, mut c0, mut c1, w, lctx, false,
-            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let _pre4 = forward_looped_res(mut r3, dev, p, g, x3, 0u64, mut d0, mut d1, w, lctx, false,
-            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let ref0 = forward_looped_res(mut r0, dev, p, g, t0, at0, mut a0, mut a1, w, lctx, false,
-            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let ref1 = forward_looped_res(mut r1, dev, p, g, t1, at1, mut b0, mut b1, w, lctx, false,
-            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let ref2 = forward_looped_res(mut r2, dev, p, g, t2, at2, mut c0, mut c1, w, lctx, false,
-            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let ref3 = forward_looped_res(mut r3, dev, p, g, t3, at3, mut d0, mut d1, w, lctx, false,
-            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-
-        let got = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, t0,
-            t1, t2, t3, at0, at1, at2, at3, mut m0, mut m1, w, lctx, false, step_eager(),
-            mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
-
-        let w0 = worst_of(ref0.view_of(), got.l0.view_of())
-        let w1 = worst_of(ref1.view_of(), got.l1.view_of())
-        let w2 = worst_of(ref2.view_of(), got.l2.view_of())
-        let w3 = worst_of(ref3.view_of(), got.l3.view_of())
-        let top0 = argmax(ref0.view_of())
-        let top1 = argmax(ref1.view_of())
-        let top2 = argmax(ref2.view_of())
-        let top3 = argmax(ref3.view_of())
-        let m0t = argmax(got.l0.view_of())
-        let m1t = argmax(got.l1.view_of())
-        let m2t = argmax(got.l2.view_of())
-        let m3t = argmax(got.l3.view_of())
-        std.sys.Stdio.write_out("  logits: ${w0} ${w1} ${w2} ${w3}\n") catch { _ => () }
-        std.sys.Stdio.write_out("  argmax: ${top0}/${m0t} ${top1}/${m1t} ${top2}/${m2t} ${top3}/${m3t}\n") catch { _ => () }
-        std.sys.Stdio.write_out("  logits reach +/-${max_abs_of(ref3.view_of())}\n") catch { _ => () }
-
-        res_free(r0)
-        res_free(r1)
-        res_free(r2)
-        res_free(r3)
-        kv_free(a0)
-        kv_free(a1)
-        kv_free(b0)
-        kv_free(b1)
-        kv_free(c0)
-        kv_free(c1)
-        kv_free(d0)
-        kv_free(d1)
-        kv_free(m0)
-        kv_free(m1)
-        p.close()?
-
-        assert top0 == m0t
-        assert top1 == m1t
-        assert top2 == m2t
-        assert top3 == m3t
-        // The prediction is the claim, but not the only one: the merge costs one reduction reorder a layer,
-        // measured at 1.9e-6 to 6.7e-6 on residuals that reach +/-29.8 (`PERFORMANCE.md` 8.5), and 68 layer
-        // calls a token turn that into the differences printed above. A bound of 1.0 is several times what
-        // was measured here and still an order of magnitude under the logit range, so a regression in the
-        // merge moves this number and fails the test that used to pass on the argmax alone.
-        assert w0 < 1.0f32
-        assert w1 < 1.0f32
-        assert w2 < 1.0f32
-        assert w3 < 1.0f32
-    }
-}
-
-/// The same comparison at the length this document reports: sixteen tokens, on a context each lane wrote
-/// with its own forward.
-///
-/// The five-token test above asks whether four lanes predict what four single lanes predict from a short
-/// sequence. This one asks the same question after a context, which is where the amplification section 8.5
-/// describes has room to act, and it asserts both the prediction and the bound on the logit difference.
 test "four lanes predict sixteen tokens on a context each lane wrote" {
     provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
         let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
@@ -2454,22 +1443,15 @@ test "four lanes predict sixteen tokens on a context each lane wrote" {
         let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
         let dev = dev_new() catch { failure => { p.close()?; fail failure } }
         let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
-        let lctx = loop_dev(true) catch { failure => { p.close()?; fail failure } }
-        let gk = golden_open("tools/loop_ckpt") catch { failure => { p.close()?; fail failure } }
-        let w = loop_run_load(gk, lctx, 1.0f32) catch { failure => { p.close()?; fail failure } }
 
         let r0 = res_new() catch { failure => { p.close()?; fail failure } }
         let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
-        let r0 = res_load_gates(mut r0, w) catch { failure => { p.close()?; fail failure } }
         let r1 = res_new() catch { failure => { p.close()?; fail failure } }
         let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
-        let r1 = res_load_gates(mut r1, w) catch { failure => { p.close()?; fail failure } }
         let r2 = res_new() catch { failure => { p.close()?; fail failure } }
         let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
-        let r2 = res_load_gates(mut r2, w) catch { failure => { p.close()?; fail failure } }
         let r3 = res_new() catch { failure => { p.close()?; fail failure } }
         let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
-        let r3 = res_load_gates(mut r3, w) catch { failure => { p.close()?; fail failure } }
 
         // eleven tokens a lane, then sixteen of one sequence on top, each lane at the same position so the
         // comparison is about the merge and not about four different span lengths
@@ -2500,21 +1482,19 @@ test "four lanes predict sixteen tokens on a context each lane wrote" {
         let d0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let d1 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
         let m0 = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let m1 = kv_new_sized(4u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
-        let sink: Vec<f32> = Vec.with_capacity(0u64)
         let tail: Vec<f32> = Vec.with_capacity(0u64)
 
         // the context, written by whichever path will read it
         let _pre0 = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, c0, c1, c2, c3,
-            0u64, 0u64, 0u64, 0u64, mut m0, mut m1, w, lctx, false, step_eager(), mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
-        let _pre1 = forward_looped_res(mut r0, dev, p, g, c0, 0u64, mut a0, mut a1, w, lctx, false,
-            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let _pre2 = forward_looped_res(mut r1, dev, p, g, c1, 0u64, mut b0, mut b1, w, lctx, false,
-            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let _pre3 = forward_looped_res(mut r2, dev, p, g, c2, 0u64, mut c0c, mut c1c, w, lctx, false,
-            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-        let _pre4 = forward_looped_res(mut r3, dev, p, g, c3, 0u64, mut d0, mut d1, w, lctx, false,
-            mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            0u64, 0u64, 0u64, 0u64, mut m0, false, step_eager(), mut tail) catch { failure => { p.close()?; fail failure } }
+        let _pre1 = forward_looped_res(mut r0, dev, p, g, c0, 0u64, mut a0, false,
+            mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+        let _pre2 = forward_looped_res(mut r1, dev, p, g, c1, 0u64, mut b0, false,
+            mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+        let _pre3 = forward_looped_res(mut r2, dev, p, g, c2, 0u64, mut c0c, false,
+            mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+        let _pre4 = forward_looped_res(mut r3, dev, p, g, c3, 0u64, mut d0, false,
+            mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
 
         // A prefix at a time, so every step is compared and not only the last: the caches are never reset,
         // because a prefix rewritten from position eleven puts the same keys back in the same slots.
@@ -2537,17 +1517,17 @@ test "four lanes predict sixteen tokens on a context each lane wrote" {
                 f2q.push(q2[i])
                 f3q.push(q3[i])
             }
-            let ref0 = forward_looped_res(mut r0, dev, p, g, f0q.view_of(), at, mut a0, mut a1, w, lctx, false,
-                mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-            let ref1 = forward_looped_res(mut r1, dev, p, g, f1q.view_of(), at, mut b0, mut b1, w, lctx, false,
-                mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-            let ref2 = forward_looped_res(mut r2, dev, p, g, f2q.view_of(), at, mut c0c, mut c1c, w, lctx, false,
-                mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
-            let ref3 = forward_looped_res(mut r3, dev, p, g, f3q.view_of(), at, mut d0, mut d1, w, lctx, false,
-                mut sink, mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            let ref0 = forward_looped_res(mut r0, dev, p, g, f0q.view_of(), at, mut a0, false,
+                mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            let ref1 = forward_looped_res(mut r1, dev, p, g, f1q.view_of(), at, mut b0, false,
+                mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            let ref2 = forward_looped_res(mut r2, dev, p, g, f2q.view_of(), at, mut c0c, false,
+                mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
+            let ref3 = forward_looped_res(mut r3, dev, p, g, f3q.view_of(), at, mut d0, false,
+                mut tail, 0u64) catch { failure => { p.close()?; fail failure } }
             let got = forward_looped_res4(mut r0, mut r1, mut r2, mut r3, dev, p, g, f0q.view_of(),
-                f1q.view_of(), f2q.view_of(), f3q.view_of(), at, at, at, at, mut m0, mut m1, w, lctx, false, step_eager(),
-                mut sink, mut tail) catch { failure => { p.close()?; fail failure } }
+                f1q.view_of(), f2q.view_of(), f3q.view_of(), at, at, at, at, mut m0, false, step_eager(),
+                mut tail) catch { failure => { p.close()?; fail failure } }
 
             let d0 = worst_of(ref0.view_of(), got.l0.view_of())
             let d1 = worst_of(ref1.view_of(), got.l1.view_of())
@@ -2601,7 +1581,6 @@ test "four lanes predict sixteen tokens on a context each lane wrote" {
         kv_free(d0)
         kv_free(d1)
         kv_free(m0)
-        kv_free(m1)
         p.close()?
 
         assert agree == 16u64
@@ -2703,9 +1682,6 @@ pub fn layer_res8(
     pos0: u64,
     mut kv: KvCache,
     lane: u64,
-    w: RunW,
-    step: u64,
-    lora: bool,
     depth: u64 = 0u64,
 ) -> () needs { cuda.Gpu, libm.Math, std.sys.Env } fails { cuda.Error, KvError } {
     let nb = l * 4u64 * EMBED
@@ -2761,38 +1737,6 @@ pub fn layer_res8(
     dev_matvec_into8(dev, layer_offset(l, F_ATTN_QGKV), kq, rq, layer_scale(l, F_ATTN_QGKV),
         r0.normed, r1.normed, r2.normed, r3.normed, r4.normed, r5.normed, r6.normed, r7.normed,
         r0.qg, r1.qg, r2.qg, r3.qg, r4.qg, r5.qg, r6.qg, r7.qg)?
-    if lora {
-        let pq = run_proj(w, step, 0u64)
-        let pk = run_proj(w, step, 1u64)
-        let pv = run_proj(w, step, 2u64)
-        cuda.Gpu.res_lora_a3_l4(r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h,
-            r0.normed, r1.normed, r2.normed, r3.normed, pq.a_dev, pk.a_dev, pv.a_dev,
-            r0.gates, r1.gates, r2.gates, r3.gates, step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
-        cuda.Gpu.res_lora_a3(r4.rank_h, r4.normed, pq.a_dev, pk.a_dev, pv.a_dev, r4.gates,
-            step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
-        cuda.Gpu.res_lora_a3(r5.rank_h, r5.normed, pq.a_dev, pk.a_dev, pv.a_dev, r5.gates,
-            step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
-        cuda.Gpu.res_lora_a3(r6.rank_h, r6.normed, pq.a_dev, pk.a_dev, pv.a_dev, r6.gates,
-            step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
-        cuda.Gpu.res_lora_a3(r7.rank_h, r7.normed, pq.a_dev, pk.a_dev, pv.a_dev, r7.gates,
-            step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
-        cuda.Gpu.res_lora_b3(r0.qg, r0.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank, pq.out,
-            pk.out, pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b3(r1.qg, r1.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank, pq.out,
-            pk.out, pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b3(r2.qg, r2.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank, pq.out,
-            pk.out, pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b3(r3.qg, r3.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank, pq.out,
-            pk.out, pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b3(r4.qg, r4.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank, pq.out,
-            pk.out, pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b3(r5.qg, r5.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank, pq.out,
-            pk.out, pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b3(r6.qg, r6.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank, pq.out,
-            pk.out, pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b3(r7.qg, r7.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank, pq.out,
-            pk.out, pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
-    }
 
     // the queries and keys normed a head at a time, the queries scaled, both rotated on a window
     // layer, the values copied beside the keys, then the cell and the attention a position at a time
@@ -2857,14 +1801,6 @@ pub fn layer_res8(
     dev_matvec_into8(dev, layer_offset(l, F_ATTN_OUTPUT), ko, ro, layer_scale(l, F_ATTN_OUTPUT),
         r0.attn, r1.attn, r2.attn, r3.attn, r4.attn, r5.attn, r6.attn, r7.attn,
         r0.o, r1.o, r2.o, r3.o, r4.o, r5.o, r6.o, r7.o)?
-    if lora {
-        lora_add_l4(r0, r1, r2, r3, w, step, 3u64, 0u64, r0.attn, r1.attn, r2.attn, r3.attn,
-            r0.o, r1.o, r2.o, r3.o)?
-        lora_add(r4, w, step, 3u64, 0u64, r4.attn, r4.o)?
-        lora_add(r5, w, step, 3u64, 0u64, r5.attn, r5.o)?
-        lora_add(r6, w, step, 3u64, 0u64, r6.attn, r6.o)?
-        lora_add(r7, w, step, 3u64, 0u64, r7.attn, r7.o)?
-    }
     cuda.Gpu.res_norm8(r0.post, r1.post, r2.post, r3.post, r4.post, r5.post, r6.post, r7.post, r0.o, r1.o, r2.o, r3.o, r4.o, r5.o, r6.o, r7.o, r0.norms, r1.norms, r2.norms, r3.norms, r4.norms, r5.norms, r6.norms, r7.norms, nb + EMBED, EMBED, POST_EPS)?
     cuda.Gpu.elem_add8(r0.resid, r1.resid, r2.resid, r3.resid, r4.resid, r5.resid, r6.resid, r7.resid, r0.post, r1.post, r2.post, r3.post, r4.post, r5.post, r6.post, r7.post, EMBED)?
 
@@ -2878,46 +1814,11 @@ pub fn layer_res8(
     dev_matvec_into8(dev, layer_offset(l, F_FFN_UP), ku, ru, layer_scale(l, F_FFN_UP),
         r0.m, r1.m, r2.m, r3.m, r4.m, r5.m, r6.m, r7.m,
         r0.uu, r1.uu, r2.uu, r3.uu, r4.uu, r5.uu, r6.uu, r7.uu)?
-    if lora {
-        let pg = run_proj(w, step, 4u64)
-        let pu = run_proj(w, step, 5u64)
-        cuda.Gpu.res_lora_a2_l4(r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h,
-            r0.m, r1.m, r2.m, r3.m, pg.a_dev, pu.a_dev,
-            r0.gates, r1.gates, r2.gates, r3.gates,
-            (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_a2(r4.rank_h, r4.m, pg.a_dev, pu.a_dev, r4.gates,
-            (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_a2(r5.rank_h, r5.m, pg.a_dev, pu.a_dev, r5.gates,
-            (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_a2(r6.rank_h, r6.m, pg.a_dev, pu.a_dev, r6.gates,
-            (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_a2(r7.rank_h, r7.m, pg.a_dev, pu.a_dev, r7.gates,
-            (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_b2_l4(r0.gu, r0.uu, r1.gu, r1.uu, r2.gu, r2.uu, r3.gu, r3.uu,
-            r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
-            LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b2(r4.gu, r4.uu, r4.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
-            LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b2(r5.gu, r5.uu, r5.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
-            LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b2(r6.gu, r6.uu, r6.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
-            LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b2(r7.gu, r7.uu, r7.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
-            LOOP_LORA_SCALE)?
-    }
     cuda.Gpu.elem_silu8(r0.s, r1.s, r2.s, r3.s, r4.s, r5.s, r6.s, r7.s, r0.gu, r1.gu, r2.gu, r3.gu, r4.gu, r5.gu, r6.gu, r7.gu, r0.uu, r1.uu, r2.uu, r3.uu, r4.uu, r5.uu, r6.uu, r7.uu, FFN)?
     let (kd, rd) = layer_shape(l, F_FFN_DOWN)
     dev_matvec_into8(dev, layer_offset(l, F_FFN_DOWN), kd, rd, layer_scale(l, F_FFN_DOWN),
         r0.s, r1.s, r2.s, r3.s, r4.s, r5.s, r6.s, r7.s,
         r0.mlp, r1.mlp, r2.mlp, r3.mlp, r4.mlp, r5.mlp, r6.mlp, r7.mlp)?
-    if lora {
-        lora_add_l4(r0, r1, r2, r3, w, step, 6u64, 0u64, r0.s, r1.s, r2.s, r3.s,
-            r0.mlp, r1.mlp, r2.mlp, r3.mlp)?
-        lora_add(r4, w, step, 6u64, 0u64, r4.s, r4.mlp)?
-        lora_add(r5, w, step, 6u64, 0u64, r5.s, r5.mlp)?
-        lora_add(r6, w, step, 6u64, 0u64, r6.s, r6.mlp)?
-        lora_add(r7, w, step, 6u64, 0u64, r7.s, r7.mlp)?
-    }
     cuda.Gpu.res_norm8(r0.post, r1.post, r2.post, r3.post, r4.post, r5.post, r6.post, r7.post, r0.mlp, r1.mlp, r2.mlp, r3.mlp, r4.mlp, r5.mlp, r6.mlp, r7.mlp, r0.norms, r1.norms, r2.norms, r3.norms, r4.norms, r5.norms, r6.norms, r7.norms, nb + 3u64 * EMBED, EMBED, POST_EPS)?
     cuda.Gpu.elem_add8(r0.resid, r1.resid, r2.resid, r3.resid, r4.resid, r5.resid, r6.resid, r7.resid, r0.post, r1.post, r2.post, r3.post, r4.post, r5.post, r6.post, r7.post, EMBED)?
 }
@@ -2940,15 +1841,10 @@ priv fn attn_depth_env() -> u64 needs { std.sys.Env } {
     if n == 0u64 || n == 2u64 || n == 4u64 || n == 8u64 { n } else { dflt }
 }
 
-/// The whole looped schedule for eight consecutive positions of one lane: pass 0, the entry, the
-/// sixteen core steps each wearing its adapter, the coda, and the head.
+/// Eight consecutive positions of one lane through the whole model: all 52 layers, then the head.
 ///
-/// The schedule is `forward_looped_res`'s and is not re-derived here. What is different is that a
-/// weight read serves eight positions instead of one, which is the whole point: prefill was 110.4 ms
+/// A weight read serves eight positions instead of one, which is the whole point: prefill was 110.4 ms
 /// a position because each position crossed 68 layer calls and the 18.0 GB of weights came with it.
-/// The core is sixteen layers each with a different adapter step, not sixteen iterations of the
-/// whole core, so it is a step at a time here exactly as the one-lane path has it, and the mixers
-/// run before steps 1, 5, 9 and 13 on the entry's two streams.
 ///
 /// `head_all` asks the head for all eight positions or only the last: the prefill benchmark's arm
 /// against the one-lane path wants what that path computes, and the parity test wants every position's
@@ -2972,9 +1868,6 @@ pub fn forward_prefill(
     tokens: [u32],
     at: u64,
     mut kv0: KvCache,
-    mut kv1: KvCache,
-    w: RunW,
-    lctx: LoopDev,
     record: bool,
     head_all: bool,
     mut phases: Vec<f32>,
@@ -2987,7 +1880,6 @@ pub fn forward_prefill(
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
     // 8.76: the staging-ring depth, read from BLOOD_ATTN_DEPTH once a chunk; 0 (absent or any
     // other value) is the shipped single-stage kernel.
-    let looping = loop_enabled()
     let attn_depth = attn_depth_env()
     if tokens.len() != PREFILL_K {
         // A short batch is the caller's to split: position j would otherwise need a token it does
@@ -3075,196 +1967,16 @@ pub fn forward_prefill(
         cuda.Gpu.sync()?
     }
     let t_pass0 = std.sys.Clock.now()
-    // pass 0: to the coda when the loop is on, the whole model when BLOOD_LOOP=off
-    let pass0_end = if looping { CORE_END } else { N_LAYER }
+    // pass 0: the whole model
+    let pass0_end = N_LAYER
     for l in 0..pass0_end {
-        if l == CORE_START {
-            if lctx.card {
-                // Device-side snapshots, stream-ordered with the layers around them: no host
-                // round trip stands between the pass and the entry that reads this.
-                cuda.Gpu.copy(r0.snap_a, r0.resid, EMBED * 4u64)?
-                cuda.Gpu.copy(r1.snap_a, r1.resid, EMBED * 4u64)?
-                cuda.Gpu.copy(r2.snap_a, r2.resid, EMBED * 4u64)?
-                cuda.Gpu.copy(r3.snap_a, r3.resid, EMBED * 4u64)?
-                cuda.Gpu.copy(r4.snap_a, r4.resid, EMBED * 4u64)?
-                cuda.Gpu.copy(r5.snap_a, r5.resid, EMBED * 4u64)?
-                cuda.Gpu.copy(r6.snap_a, r6.resid, EMBED * 4u64)?
-                cuda.Gpu.copy(r7.snap_a, r7.resid, EMBED * 4u64)?
-            } else {
-                cuda.Gpu.download_at(mut anchor0.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
-                cuda.Gpu.download_at(mut anchor1.view_of_mut(), 0u64, r1.resid, 0u64, EMBED)?
-                cuda.Gpu.download_at(mut anchor2.view_of_mut(), 0u64, r2.resid, 0u64, EMBED)?
-                cuda.Gpu.download_at(mut anchor3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
-                cuda.Gpu.download_at(mut anchor4.view_of_mut(), 0u64, r4.resid, 0u64, EMBED)?
-                cuda.Gpu.download_at(mut anchor5.view_of_mut(), 0u64, r5.resid, 0u64, EMBED)?
-                cuda.Gpu.download_at(mut anchor6.view_of_mut(), 0u64, r6.resid, 0u64, EMBED)?
-                cuda.Gpu.download_at(mut anchor7.view_of_mut(), 0u64, r7.resid, 0u64, EMBED)?
-            }
-        }
         layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-            dev, l, at, mut kv0, lane, w, 0u64, false, attn_depth)?
-        // D2 stage 1: final-visit taps in pass 0 (1, 13 always; 25, 37, 49 when the loop is off).
-        if taps.live && draft_tap_pass0(l, looping) {
+            dev, l, at, mut kv0, lane, attn_depth)?
+        // D2 stage 1: final-visit taps in pass 0 (layers 1, 13, 25, 37 and 49).
+        if taps.live && draft_tap_pass0(l) {
             draft_taps_capture8(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid, r3.resid,
                 r4.resid, r5.resid, r6.resid, r7.resid)?
         }
-    }
-    if looping {
-    if lctx.card {
-        cuda.Gpu.copy(r0.snap_m, r0.resid, EMBED * 4u64)?
-        cuda.Gpu.copy(r1.snap_m, r1.resid, EMBED * 4u64)?
-        cuda.Gpu.copy(r2.snap_m, r2.resid, EMBED * 4u64)?
-        cuda.Gpu.copy(r3.snap_m, r3.resid, EMBED * 4u64)?
-        cuda.Gpu.copy(r4.snap_m, r4.resid, EMBED * 4u64)?
-        cuda.Gpu.copy(r5.snap_m, r5.resid, EMBED * 4u64)?
-        cuda.Gpu.copy(r6.snap_m, r6.resid, EMBED * 4u64)?
-        cuda.Gpu.copy(r7.snap_m, r7.resid, EMBED * 4u64)?
-    } else {
-        cuda.Gpu.download_at(mut mprev0.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
-        cuda.Gpu.download_at(mut mprev1.view_of_mut(), 0u64, r1.resid, 0u64, EMBED)?
-        cuda.Gpu.download_at(mut mprev2.view_of_mut(), 0u64, r2.resid, 0u64, EMBED)?
-        cuda.Gpu.download_at(mut mprev3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
-        cuda.Gpu.download_at(mut mprev4.view_of_mut(), 0u64, r4.resid, 0u64, EMBED)?
-        cuda.Gpu.download_at(mut mprev5.view_of_mut(), 0u64, r5.resid, 0u64, EMBED)?
-        cuda.Gpu.download_at(mut mprev6.view_of_mut(), 0u64, r6.resid, 0u64, EMBED)?
-        cuda.Gpu.download_at(mut mprev7.view_of_mut(), 0u64, r7.resid, 0u64, EMBED)?
-    }
-    if record {
-        cuda.Gpu.sync()?
-        phases.push((std.sys.Clock.now() - t_pass0).to_f32() / 1.0e6f32)
-    }
-
-    let t_entry = std.sys.Clock.now()
-    if lctx.card {
-        // The entry on the card (8.64): one launch for all eight positions, the weights
-        // resident since load, and no host round trip anywhere in the adapter.
-        cuda.Gpu.loop_entry_l8(r0.resid, r1.resid, r2.resid, r3.resid,
-            r4.resid, r5.resid, r6.resid, r7.resid,
-            r0.snap_a, r1.snap_a, r2.snap_a, r3.snap_a,
-            r4.snap_a, r5.snap_a, r6.snap_a, r7.snap_a,
-            r0.snap_m, r1.snap_m, r2.snap_m, r3.snap_m,
-            r4.snap_m, r5.snap_m, r6.snap_m, r7.snap_m,
-            w.entry.norm_s_dev, w.entry.norm_a_dev,
-            w.entry.entry_a_dev, w.entry.entry_b_dev,
-            w.entry.gs_base_dev, w.entry.gs_pass_dev, w.entry.gs_rem_dev,
-            w.entry.gm_base_dev, w.entry.gm_pass_dev, w.entry.gm_rem_dev,
-            EMBED, w.entry.rank, w.amp, LOOP_EPS)?
-    } else {
-        // the entry rewrites the residual before core step 0's norm, a position at a time: it is 6656
-        // floats of host arithmetic and it is the same code the one-lane path runs
-        let entered0 = loop_entry(anchor0.view_of(), mprev0.view_of(), w.entry, lctx, w.amp)?
-        let entered1 = loop_entry(anchor1.view_of(), mprev1.view_of(), w.entry, lctx, w.amp)?
-        let entered2 = loop_entry(anchor2.view_of(), mprev2.view_of(), w.entry, lctx, w.amp)?
-        let entered3 = loop_entry(anchor3.view_of(), mprev3.view_of(), w.entry, lctx, w.amp)?
-        let entered4 = loop_entry(anchor4.view_of(), mprev4.view_of(), w.entry, lctx, w.amp)?
-        let entered5 = loop_entry(anchor5.view_of(), mprev5.view_of(), w.entry, lctx, w.amp)?
-        let entered6 = loop_entry(anchor6.view_of(), mprev6.view_of(), w.entry, lctx, w.amp)?
-        let entered7 = loop_entry(anchor7.view_of(), mprev7.view_of(), w.entry, lctx, w.amp)?
-        cuda.Gpu.upload(r0.resid, entered0.view_of())?
-        cuda.Gpu.upload(r1.resid, entered1.view_of())?
-        cuda.Gpu.upload(r2.resid, entered2.view_of())?
-        cuda.Gpu.upload(r3.resid, entered3.view_of())?
-        cuda.Gpu.upload(r4.resid, entered4.view_of())?
-        cuda.Gpu.upload(r5.resid, entered5.view_of())?
-        cuda.Gpu.upload(r6.resid, entered6.view_of())?
-        cuda.Gpu.upload(r7.resid, entered7.view_of())?
-    }
-    if record {
-        cuda.Gpu.sync()?
-        phases.push((std.sys.Clock.now() - t_entry).to_f32() / 1.0e6f32)
-    }
-
-    let t_core = std.sys.Clock.now()
-    // the core, wearing its adapter, with a mixer before steps 1, 5, 9 and 13
-    for i in 0..CORE_LEN {
-        let l = CORE_START + i
-        for mi in 0..4u64 {
-            if MIXER_STEPS[mi] == i && w.mixers.len() > mi {
-                if lctx.card {
-                    // The mixer on the card (8.64): one launch, the eight positions' residuals
-                    // updated in place against the resident `mprev` snapshots.
-                    let mw = w.mixers[mi].clone()
-                    cuda.Gpu.loop_mixer_l8(r0.resid, r1.resid, r2.resid, r3.resid,
-                        r4.resid, r5.resid, r6.resid, r7.resid,
-                        r0.snap_m, r1.snap_m, r2.snap_m, r3.snap_m,
-                        r4.snap_m, r5.snap_m, r6.snap_m, r7.snap_m,
-                        mw.norm_dev, mw.mix_a_dev, mw.mix_b_dev,
-                        mw.gamma_dev, mw.gamma_pass_dev, mw.gamma_rem_dev,
-                        mw.dk_dev, mw.dk_pass_dev, mw.dk_rem_dev,
-                        EMBED, mw.rank, w.amp, LOOP_EPS)?
-                } else {
-                    let mw = w.mixers[mi].clone()
-                    cuda.Gpu.download_at(mut held0.view_of_mut(), 0u64, r0.resid, 0u64,
-                        EMBED)?
-                    cuda.Gpu.download_at(mut held1.view_of_mut(), 0u64, r1.resid, 0u64,
-                        EMBED)?
-                    cuda.Gpu.download_at(mut held2.view_of_mut(), 0u64, r2.resid, 0u64,
-                        EMBED)?
-                    cuda.Gpu.download_at(mut held3.view_of_mut(), 0u64, r3.resid, 0u64,
-                        EMBED)?
-                    cuda.Gpu.download_at(mut held4.view_of_mut(), 0u64, r4.resid, 0u64,
-                        EMBED)?
-                    cuda.Gpu.download_at(mut held5.view_of_mut(), 0u64, r5.resid, 0u64,
-                        EMBED)?
-                    cuda.Gpu.download_at(mut held6.view_of_mut(), 0u64, r6.resid, 0u64,
-                        EMBED)?
-                    cuda.Gpu.download_at(mut held7.view_of_mut(), 0u64, r7.resid, 0u64,
-                        EMBED)?
-                    let mixed0 = loop_mixer(held0.view_of(), mprev0.view_of(), mw, lctx,
-                        w.amp)?
-                    let mixed1 = loop_mixer(held1.view_of(), mprev1.view_of(), mw, lctx,
-                        w.amp)?
-                    let mixed2 = loop_mixer(held2.view_of(), mprev2.view_of(), mw, lctx,
-                        w.amp)?
-                    let mixed3 = loop_mixer(held3.view_of(), mprev3.view_of(), mw, lctx,
-                        w.amp)?
-                    let mixed4 = loop_mixer(held4.view_of(), mprev4.view_of(), mw, lctx,
-                        w.amp)?
-                    let mixed5 = loop_mixer(held5.view_of(), mprev5.view_of(), mw, lctx,
-                        w.amp)?
-                    let mixed6 = loop_mixer(held6.view_of(), mprev6.view_of(), mw, lctx,
-                        w.amp)?
-                    let mixed7 = loop_mixer(held7.view_of(), mprev7.view_of(), mw, lctx,
-                        w.amp)?
-                    cuda.Gpu.upload(r0.resid, mixed0.view_of())?
-                    cuda.Gpu.upload(r1.resid, mixed1.view_of())?
-                    cuda.Gpu.upload(r2.resid, mixed2.view_of())?
-                    cuda.Gpu.upload(r3.resid, mixed3.view_of())?
-                    cuda.Gpu.upload(r4.resid, mixed4.view_of())?
-                    cuda.Gpu.upload(r5.resid, mixed5.view_of())?
-                    cuda.Gpu.upload(r6.resid, mixed6.view_of())?
-                    cuda.Gpu.upload(r7.resid, mixed7.view_of())?
-                }
-            }
-        }
-        layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-            dev, l, at, mut kv1, lane, w, i, true, attn_depth)?
-        // D2 stage 1: layer 25's final visit is in the core loop (its pass-0 visit is not final).
-        if taps.live && l == 25u64 {
-            draft_taps_capture8(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid, r3.resid,
-                r4.resid, r5.resid, r6.resid, r7.resid)?
-        }
-    }
-    if record {
-        cuda.Gpu.sync()?
-        phases.push((std.sys.Clock.now() - t_core).to_f32() / 1.0e6f32)
-    }
-
-    let t_coda = std.sys.Clock.now()
-    // the coda: the layers after the core, once, on the stream pass 1 produced
-    for l in CORE_END..N_LAYER {
-        layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
-            dev, l, at, mut kv0, lane, w, 0u64, false, attn_depth)?
-        // D2 stage 1: final-visit taps for layers 37 and 49 (coda only).
-        if taps.live && (l == 37u64 || l == 49u64) {
-            draft_taps_capture8(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid, r3.resid,
-                r4.resid, r5.resid, r6.resid, r7.resid)?
-        }
-    }
-    if record {
-        cuda.Gpu.sync()?
-        phases.push((std.sys.Clock.now() - t_coda).to_f32() / 1.0e6f32)
-    }
     }
 
     let t_head = std.sys.Clock.now()
@@ -3425,9 +2137,6 @@ pub fn layer_res_l8(
     pos6: u64,
     pos7: u64,
     mut kv: KvCache,
-    w: RunW,
-    step: u64,
-    lora: bool,
     elem8: bool = false,
 ) -> () needs { cuda.Gpu, libm.Math } fails { cuda.Error, KvError } {
     let nb = l * 4u64 * EMBED
@@ -3492,23 +2201,6 @@ pub fn layer_res_l8(
     dev_matvec_into_l8(dev, layer_offset(l, F_ATTN_QGKV), kq, rq, layer_scale(l, F_ATTN_QGKV),
         r0.normed, r1.normed, r2.normed, r3.normed, r4.normed, r5.normed, r6.normed, r7.normed,
         r0.qg, r1.qg, r2.qg, r3.qg, r4.qg, r5.qg, r6.qg, r7.qg)?
-    if lora {
-        let pq = run_proj(w, step, 0u64)
-        let pk = run_proj(w, step, 1u64)
-        let pv = run_proj(w, step, 2u64)
-        cuda.Gpu.res_lora_a3_l4(r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h,
-            r0.normed, r1.normed, r2.normed, r3.normed, pq.a_dev, pk.a_dev, pv.a_dev,
-            r0.gates, r1.gates, r2.gates, r3.gates, step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
-        cuda.Gpu.res_lora_a3_l4(r4.rank_h, r5.rank_h, r6.rank_h, r7.rank_h,
-            r4.normed, r5.normed, r6.normed, r7.normed, pq.a_dev, pk.a_dev, pv.a_dev,
-            r4.gates, r5.gates, r6.gates, r7.gates, step * N_TARGET * LOOP_RANK, pq.k, pq.rank)?
-        cuda.Gpu.res_lora_b3_l4(r0.qg, r1.qg, r2.qg, r3.qg,
-            r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank,
-            pq.out, pk.out, pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b3_l4(r4.qg, r5.qg, r6.qg, r7.qg,
-            r4.rank_h, r5.rank_h, r6.rank_h, r7.rank_h, pq.b_dev, pk.b_dev, pv.b_dev, pq.rank,
-            pq.out, pk.out, pv.out, 0u64, 2u64 * Q_ROWS, 2u64 * Q_ROWS + KV_ROWS, LOOP_LORA_SCALE)?
-    }
 
     // the queries and keys normed a head at a time, scaled, rotated on a window layer, values beside keys
     if elem8 {
@@ -3556,12 +2248,6 @@ pub fn layer_res_l8(
     dev_matvec_into_l8(dev, layer_offset(l, F_ATTN_OUTPUT), ko, ro, layer_scale(l, F_ATTN_OUTPUT),
         r0.attn, r1.attn, r2.attn, r3.attn, r4.attn, r5.attn, r6.attn, r7.attn,
         r0.o, r1.o, r2.o, r3.o, r4.o, r5.o, r6.o, r7.o)?
-    if lora {
-        lora_add_l4(r0, r1, r2, r3, w, step, 3u64, 0u64, r0.attn, r1.attn, r2.attn, r3.attn,
-            r0.o, r1.o, r2.o, r3.o)?
-        lora_add_l4(r4, r5, r6, r7, w, step, 3u64, 0u64, r4.attn, r5.attn, r6.attn, r7.attn,
-            r4.o, r5.o, r6.o, r7.o)?
-    }
     if elem8 {
         cuda.Gpu.res_norm8(r0.post, r1.post, r2.post, r3.post, r4.post, r5.post, r6.post, r7.post,
             r0.o, r1.o, r2.o, r3.o, r4.o, r5.o, r6.o, r7.o, r0.norms, r1.norms, r2.norms, r3.norms,
@@ -3599,24 +2285,6 @@ pub fn layer_res_l8(
     dev_matvec_into_l8(dev, layer_offset(l, F_FFN_UP), ku, ru, layer_scale(l, F_FFN_UP),
         r0.m, r1.m, r2.m, r3.m, r4.m, r5.m, r6.m, r7.m,
         r0.uu, r1.uu, r2.uu, r3.uu, r4.uu, r5.uu, r6.uu, r7.uu)?
-    if lora {
-        let pg = run_proj(w, step, 4u64)
-        let pu = run_proj(w, step, 5u64)
-        cuda.Gpu.res_lora_a2_l4(r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h,
-            r0.m, r1.m, r2.m, r3.m, pg.a_dev, pu.a_dev,
-            r0.gates, r1.gates, r2.gates, r3.gates,
-            (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_a2_l4(r4.rank_h, r5.rank_h, r6.rank_h, r7.rank_h,
-            r4.m, r5.m, r6.m, r7.m, pg.a_dev, pu.a_dev,
-            r4.gates, r5.gates, r6.gates, r7.gates,
-            (step * N_TARGET + 4u64) * LOOP_RANK, pg.k, pg.rank)?
-        cuda.Gpu.res_lora_b2_l4(r0.gu, r0.uu, r1.gu, r1.uu, r2.gu, r2.uu, r3.gu, r3.uu,
-            r0.rank_h, r1.rank_h, r2.rank_h, r3.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
-            LOOP_LORA_SCALE)?
-        cuda.Gpu.res_lora_b2_l4(r4.gu, r4.uu, r5.gu, r5.uu, r6.gu, r6.uu, r7.gu, r7.uu,
-            r4.rank_h, r5.rank_h, r6.rank_h, r7.rank_h, pg.b_dev, pu.b_dev, pg.rank, pg.out, 0u64,
-            LOOP_LORA_SCALE)?
-    }
     if elem8 {
         cuda.Gpu.elem_silu8(r0.s, r1.s, r2.s, r3.s, r4.s, r5.s, r6.s, r7.s,
             r0.gu, r1.gu, r2.gu, r3.gu, r4.gu, r5.gu, r6.gu, r7.gu,
@@ -3631,12 +2299,6 @@ pub fn layer_res_l8(
     dev_matvec_into_l8(dev, layer_offset(l, F_FFN_DOWN), kd, rd, layer_scale(l, F_FFN_DOWN),
         r0.s, r1.s, r2.s, r3.s, r4.s, r5.s, r6.s, r7.s,
         r0.mlp, r1.mlp, r2.mlp, r3.mlp, r4.mlp, r5.mlp, r6.mlp, r7.mlp)?
-    if lora {
-        lora_add_l4(r0, r1, r2, r3, w, step, 6u64, 0u64, r0.s, r1.s, r2.s, r3.s,
-            r0.mlp, r1.mlp, r2.mlp, r3.mlp)?
-        lora_add_l4(r4, r5, r6, r7, w, step, 6u64, 0u64, r4.s, r5.s, r6.s, r7.s,
-            r4.mlp, r5.mlp, r6.mlp, r7.mlp)?
-    }
     if elem8 {
         cuda.Gpu.res_norm8(r0.post, r1.post, r2.post, r3.post, r4.post, r5.post, r6.post, r7.post,
             r0.mlp, r1.mlp, r2.mlp, r3.mlp, r4.mlp, r5.mlp, r6.mlp, r7.mlp,
@@ -3683,8 +2345,7 @@ pub struct LogitsL8 {
 /// caches must hold eight lanes (`kv_new_eight_lane_fp4`).
 ///
 /// `elem8` (BLOOD_SERVE8_ELEM8=on, default off) is `layer_res_l8`'s: the eight-lane elementwise kernels
-/// issue once per site instead of the four-lane pair, and the entry/mixer run as one `loop_entry_l8` /
-/// `loop_mixer_l8` launch instead of two `*_l4` launches. Bit-identical per lane (zz_s7m), so the
+/// issue once per site instead of the four-lane pair. Bit-identical per lane (zz_s7m), so the
 /// gate zz_s29_serve8_engine asserts it at engine shapes and prints what it saves a step.
 pub fn forward_looped_res_l8(
     mut r0: Res,
@@ -3715,11 +2376,7 @@ pub fn forward_looped_res_l8(
     at6: u64,
     at7: u64,
     mut kv0: KvCache,
-    mut kv1: KvCache,
-    w: RunW,
-    lctx: LoopDev,
     record: bool,
-    mut core_out: Vec<f32>,
     mut phases: Vec<f32>,
     elem8: bool = false,
     taps: DraftTaps = draft_taps_empty(),
@@ -3734,7 +2391,6 @@ pub fn forward_looped_res_l8(
         || tokens5.len() != n || tokens6.len() != n || tokens7.len() != n {
         fail LoadError.NoTokens
     }
-    let looping = loop_enabled()
     let out0 = blood_inference.zeros(VOCAB_ROWS)
     let out1 = blood_inference.zeros(VOCAB_ROWS)
     let out2 = blood_inference.zeros(VOCAB_ROWS)
@@ -3831,216 +2487,16 @@ pub fn forward_looped_res_l8(
             cuda.Gpu.sync()?
         }
         let t_pass0 = std.sys.Clock.now()
-        // pass 0: to the coda when the loop is on, the whole model when BLOOD_LOOP=off
-        let pass0_end = if looping { CORE_END } else { N_LAYER }
+        // pass 0: the whole model
+        let pass0_end = N_LAYER
         for l in 0..pass0_end {
-            if l == CORE_START {
-                if lctx.card {
-                    cuda.Gpu.copy(r0.snap_a, r0.resid, EMBED * 4u64)?
-                    cuda.Gpu.copy(r1.snap_a, r1.resid, EMBED * 4u64)?
-                    cuda.Gpu.copy(r2.snap_a, r2.resid, EMBED * 4u64)?
-                    cuda.Gpu.copy(r3.snap_a, r3.resid, EMBED * 4u64)?
-                    cuda.Gpu.copy(r4.snap_a, r4.resid, EMBED * 4u64)?
-                    cuda.Gpu.copy(r5.snap_a, r5.resid, EMBED * 4u64)?
-                    cuda.Gpu.copy(r6.snap_a, r6.resid, EMBED * 4u64)?
-                    cuda.Gpu.copy(r7.snap_a, r7.resid, EMBED * 4u64)?
-                } else {
-                    cuda.Gpu.download_at(mut anchor0.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
-                    cuda.Gpu.download_at(mut anchor1.view_of_mut(), 0u64, r1.resid, 0u64, EMBED)?
-                    cuda.Gpu.download_at(mut anchor2.view_of_mut(), 0u64, r2.resid, 0u64, EMBED)?
-                    cuda.Gpu.download_at(mut anchor3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
-                    cuda.Gpu.download_at(mut anchor4.view_of_mut(), 0u64, r4.resid, 0u64, EMBED)?
-                    cuda.Gpu.download_at(mut anchor5.view_of_mut(), 0u64, r5.resid, 0u64, EMBED)?
-                    cuda.Gpu.download_at(mut anchor6.view_of_mut(), 0u64, r6.resid, 0u64, EMBED)?
-                    cuda.Gpu.download_at(mut anchor7.view_of_mut(), 0u64, r7.resid, 0u64, EMBED)?
-                }
-            }
             layer_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev, l,
-                pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, mut kv0, w, 0u64, false, elem8)?
-            // D2 stage 1: final-visit taps in pass 0 (1, 13 always; 25, 37, 49 when the loop is off).
-            if taps.live && draft_tap_pass0(l, looping) {
+                pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, mut kv0, elem8)?
+            // D2 stage 1: final-visit taps in pass 0 (layers 1, 13, 25, 37 and 49).
+            if taps.live && draft_tap_pass0(l) {
                 draft_taps_capture8(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid,
                     r3.resid, r4.resid, r5.resid, r6.resid, r7.resid)?
             }
-        }
-        if looping {
-        if lctx.card {
-            cuda.Gpu.copy(r0.snap_m, r0.resid, EMBED * 4u64)?
-            cuda.Gpu.copy(r1.snap_m, r1.resid, EMBED * 4u64)?
-            cuda.Gpu.copy(r2.snap_m, r2.resid, EMBED * 4u64)?
-            cuda.Gpu.copy(r3.snap_m, r3.resid, EMBED * 4u64)?
-            cuda.Gpu.copy(r4.snap_m, r4.resid, EMBED * 4u64)?
-            cuda.Gpu.copy(r5.snap_m, r5.resid, EMBED * 4u64)?
-            cuda.Gpu.copy(r6.snap_m, r6.resid, EMBED * 4u64)?
-            cuda.Gpu.copy(r7.snap_m, r7.resid, EMBED * 4u64)?
-        } else {
-            cuda.Gpu.download_at(mut mprev0.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
-            cuda.Gpu.download_at(mut mprev1.view_of_mut(), 0u64, r1.resid, 0u64, EMBED)?
-            cuda.Gpu.download_at(mut mprev2.view_of_mut(), 0u64, r2.resid, 0u64, EMBED)?
-            cuda.Gpu.download_at(mut mprev3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
-            cuda.Gpu.download_at(mut mprev4.view_of_mut(), 0u64, r4.resid, 0u64, EMBED)?
-            cuda.Gpu.download_at(mut mprev5.view_of_mut(), 0u64, r5.resid, 0u64, EMBED)?
-            cuda.Gpu.download_at(mut mprev6.view_of_mut(), 0u64, r6.resid, 0u64, EMBED)?
-            cuda.Gpu.download_at(mut mprev7.view_of_mut(), 0u64, r7.resid, 0u64, EMBED)?
-        }
-        if record {
-            cuda.Gpu.sync()?
-            phases.push((std.sys.Clock.now() - t_pass0).to_f32() / 1.0e6f32)
-        }
-
-        let t_entry = std.sys.Clock.now()
-        if lctx.card {
-            // The entry on the card (8.51): the four-lane launch, issued for lanes 0..3 and 4..7 --
-            // or, with elem8, one eight-lane launch.
-            if elem8 {
-                cuda.Gpu.loop_entry_l8(r0.resid, r1.resid, r2.resid, r3.resid,
-                    r4.resid, r5.resid, r6.resid, r7.resid,
-                    r0.snap_a, r1.snap_a, r2.snap_a, r3.snap_a,
-                    r4.snap_a, r5.snap_a, r6.snap_a, r7.snap_a,
-                    r0.snap_m, r1.snap_m, r2.snap_m, r3.snap_m,
-                    r4.snap_m, r5.snap_m, r6.snap_m, r7.snap_m,
-                    w.entry.norm_s_dev, w.entry.norm_a_dev,
-                    w.entry.entry_a_dev, w.entry.entry_b_dev,
-                    w.entry.gs_base_dev, w.entry.gs_pass_dev, w.entry.gs_rem_dev,
-                    w.entry.gm_base_dev, w.entry.gm_pass_dev, w.entry.gm_rem_dev,
-                    EMBED, w.entry.rank, w.amp, LOOP_EPS)?
-            } else {
-            cuda.Gpu.loop_entry_l4(r0.resid, r1.resid, r2.resid, r3.resid,
-                r0.snap_a, r1.snap_a, r2.snap_a, r3.snap_a,
-                r0.snap_m, r1.snap_m, r2.snap_m, r3.snap_m,
-                w.entry.norm_s_dev, w.entry.norm_a_dev,
-                w.entry.entry_a_dev, w.entry.entry_b_dev,
-                w.entry.gs_base_dev, w.entry.gs_pass_dev, w.entry.gs_rem_dev,
-                w.entry.gm_base_dev, w.entry.gm_pass_dev, w.entry.gm_rem_dev,
-                EMBED, w.entry.rank, w.amp, LOOP_EPS)?
-            cuda.Gpu.loop_entry_l4(r4.resid, r5.resid, r6.resid, r7.resid,
-                r4.snap_a, r5.snap_a, r6.snap_a, r7.snap_a,
-                r4.snap_m, r5.snap_m, r6.snap_m, r7.snap_m,
-                w.entry.norm_s_dev, w.entry.norm_a_dev,
-                w.entry.entry_a_dev, w.entry.entry_b_dev,
-                w.entry.gs_base_dev, w.entry.gs_pass_dev, w.entry.gs_rem_dev,
-                w.entry.gm_base_dev, w.entry.gm_pass_dev, w.entry.gm_rem_dev,
-                EMBED, w.entry.rank, w.amp, LOOP_EPS)?
-            }
-        } else {
-            let entered0 = loop_entry(anchor0.view_of(), mprev0.view_of(), w.entry, lctx, w.amp)?
-            let entered1 = loop_entry(anchor1.view_of(), mprev1.view_of(), w.entry, lctx, w.amp)?
-            let entered2 = loop_entry(anchor2.view_of(), mprev2.view_of(), w.entry, lctx, w.amp)?
-            let entered3 = loop_entry(anchor3.view_of(), mprev3.view_of(), w.entry, lctx, w.amp)?
-            let entered4 = loop_entry(anchor4.view_of(), mprev4.view_of(), w.entry, lctx, w.amp)?
-            let entered5 = loop_entry(anchor5.view_of(), mprev5.view_of(), w.entry, lctx, w.amp)?
-            let entered6 = loop_entry(anchor6.view_of(), mprev6.view_of(), w.entry, lctx, w.amp)?
-            let entered7 = loop_entry(anchor7.view_of(), mprev7.view_of(), w.entry, lctx, w.amp)?
-            cuda.Gpu.upload(r0.resid, entered0.view_of())?
-            cuda.Gpu.upload(r1.resid, entered1.view_of())?
-            cuda.Gpu.upload(r2.resid, entered2.view_of())?
-            cuda.Gpu.upload(r3.resid, entered3.view_of())?
-            cuda.Gpu.upload(r4.resid, entered4.view_of())?
-            cuda.Gpu.upload(r5.resid, entered5.view_of())?
-            cuda.Gpu.upload(r6.resid, entered6.view_of())?
-            cuda.Gpu.upload(r7.resid, entered7.view_of())?
-        }
-        if record {
-            cuda.Gpu.sync()?
-            phases.push((std.sys.Clock.now() - t_entry).to_f32() / 1.0e6f32)
-        }
-
-        let t_core = std.sys.Clock.now()
-        // the core, wearing its adapter, with a mixer before steps 1, 5, 9 and 13
-        for i in 0..CORE_LEN {
-            let l = CORE_START + i
-            for mi in 0..4u64 {
-                if MIXER_STEPS[mi] == i && w.mixers.len() > mi {
-                    if lctx.card {
-                        let mw = w.mixers[mi].clone()
-                        if elem8 {
-                            cuda.Gpu.loop_mixer_l8(r0.resid, r1.resid, r2.resid, r3.resid,
-                                r4.resid, r5.resid, r6.resid, r7.resid,
-                                r0.snap_m, r1.snap_m, r2.snap_m, r3.snap_m,
-                                r4.snap_m, r5.snap_m, r6.snap_m, r7.snap_m,
-                                mw.norm_dev, mw.mix_a_dev, mw.mix_b_dev,
-                                mw.gamma_dev, mw.gamma_pass_dev, mw.gamma_rem_dev,
-                                mw.dk_dev, mw.dk_pass_dev, mw.dk_rem_dev,
-                                EMBED, mw.rank, w.amp, LOOP_EPS)?
-                        } else {
-                        cuda.Gpu.loop_mixer_l4(r0.resid, r1.resid, r2.resid, r3.resid,
-                            r0.snap_m, r1.snap_m, r2.snap_m, r3.snap_m,
-                            mw.norm_dev, mw.mix_a_dev, mw.mix_b_dev,
-                            mw.gamma_dev, mw.gamma_pass_dev, mw.gamma_rem_dev,
-                            mw.dk_dev, mw.dk_pass_dev, mw.dk_rem_dev,
-                            EMBED, mw.rank, w.amp, LOOP_EPS)?
-                        cuda.Gpu.loop_mixer_l4(r4.resid, r5.resid, r6.resid, r7.resid,
-                            r4.snap_m, r5.snap_m, r6.snap_m, r7.snap_m,
-                            mw.norm_dev, mw.mix_a_dev, mw.mix_b_dev,
-                            mw.gamma_dev, mw.gamma_pass_dev, mw.gamma_rem_dev,
-                            mw.dk_dev, mw.dk_pass_dev, mw.dk_rem_dev,
-                            EMBED, mw.rank, w.amp, LOOP_EPS)?
-                        }
-                    } else {
-                        let mw = w.mixers[mi].clone()
-                        cuda.Gpu.download_at(mut held0.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
-                        cuda.Gpu.download_at(mut held1.view_of_mut(), 0u64, r1.resid, 0u64, EMBED)?
-                        cuda.Gpu.download_at(mut held2.view_of_mut(), 0u64, r2.resid, 0u64, EMBED)?
-                        cuda.Gpu.download_at(mut held3.view_of_mut(), 0u64, r3.resid, 0u64, EMBED)?
-                        cuda.Gpu.download_at(mut held4.view_of_mut(), 0u64, r4.resid, 0u64, EMBED)?
-                        cuda.Gpu.download_at(mut held5.view_of_mut(), 0u64, r5.resid, 0u64, EMBED)?
-                        cuda.Gpu.download_at(mut held6.view_of_mut(), 0u64, r6.resid, 0u64, EMBED)?
-                        cuda.Gpu.download_at(mut held7.view_of_mut(), 0u64, r7.resid, 0u64, EMBED)?
-                        let mixed0 = loop_mixer(held0.view_of(), mprev0.view_of(), mw, lctx, w.amp)?
-                        let mixed1 = loop_mixer(held1.view_of(), mprev1.view_of(), mw, lctx, w.amp)?
-                        let mixed2 = loop_mixer(held2.view_of(), mprev2.view_of(), mw, lctx, w.amp)?
-                        let mixed3 = loop_mixer(held3.view_of(), mprev3.view_of(), mw, lctx, w.amp)?
-                        let mixed4 = loop_mixer(held4.view_of(), mprev4.view_of(), mw, lctx, w.amp)?
-                        let mixed5 = loop_mixer(held5.view_of(), mprev5.view_of(), mw, lctx, w.amp)?
-                        let mixed6 = loop_mixer(held6.view_of(), mprev6.view_of(), mw, lctx, w.amp)?
-                        let mixed7 = loop_mixer(held7.view_of(), mprev7.view_of(), mw, lctx, w.amp)?
-                        cuda.Gpu.upload(r0.resid, mixed0.view_of())?
-                        cuda.Gpu.upload(r1.resid, mixed1.view_of())?
-                        cuda.Gpu.upload(r2.resid, mixed2.view_of())?
-                        cuda.Gpu.upload(r3.resid, mixed3.view_of())?
-                        cuda.Gpu.upload(r4.resid, mixed4.view_of())?
-                        cuda.Gpu.upload(r5.resid, mixed5.view_of())?
-                        cuda.Gpu.upload(r6.resid, mixed6.view_of())?
-                        cuda.Gpu.upload(r7.resid, mixed7.view_of())?
-                    }
-                }
-            }
-            layer_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev, l,
-                pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, mut kv1, w, i, true, elem8)?
-            // D2 stage 1: layer 25's final visit is in the core loop (its pass-0 visit is not final).
-            if taps.live && l == 25u64 {
-                draft_taps_capture8(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid,
-                    r3.resid, r4.resid, r5.resid, r6.resid, r7.resid)?
-            }
-            // lane 0's core stream, for the one comparison that can say which step of the loop diverged
-            if record && t + 1u64 == n {
-                let step = blood_inference.zeros(EMBED)
-                cuda.Gpu.download_at(mut step.view_of_mut(), 0u64, r0.resid, 0u64, EMBED)?
-                for i2 in 0..EMBED {
-                    core_out.push(step[i2])
-                }
-            }
-        }
-        if record {
-            cuda.Gpu.sync()?
-            phases.push((std.sys.Clock.now() - t_core).to_f32() / 1.0e6f32)
-        }
-
-        let t_coda = std.sys.Clock.now()
-        // the coda: the layers after the core, once, on the stream pass 0 produced
-        for l in CORE_END..N_LAYER {
-            layer_res_l8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7, dev, l,
-                pos0, pos1, pos2, pos3, pos4, pos5, pos6, pos7, mut kv0, w, 0u64, false, elem8)?
-            // D2 stage 1: final-visit taps for layers 37 and 49 (coda only).
-            if taps.live && (l == 37u64 || l == 49u64) {
-                draft_taps_capture8(taps, draft_tap_slot(l), r0.resid, r1.resid, r2.resid,
-                    r3.resid, r4.resid, r5.resid, r6.resid, r7.resid)?
-            }
-        }
-        if record {
-            cuda.Gpu.sync()?
-            phases.push((std.sys.Clock.now() - t_coda).to_f32() / 1.0e6f32)
-        }
         }
 
         if t + 1u64 == n {

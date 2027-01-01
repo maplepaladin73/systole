@@ -6,9 +6,9 @@ served from an RTX 5090 (sm_120) over loopback HTTP. The engine is written in
 [Blood](https://blood-lang.org/) with a narrow CUDA C shim for the kernels;
 `PERFORMANCE.md` is the measured record of everything the engine does and why.
 
-The layer-loop adapter (a LoRA-style pass applied twice per token;
-`docs/LOOP_SPEC.md` is its exact spec) is **retired**: it brought no quality
-gain (2026-12-30), and the seat serves the base model with the loop off.
+The layer-loop adapter (a LoRA-style pass applied twice per token) is
+**retired and removed**: it brought no quality gain (2026-12-30), and the
+engine serves the base model. Its code and kernels are gone from the tree.
 
 **Four lanes at 262144 positions, 42.62 ms a decode step (93.85 tokens/s
 aggregate) at v0.1.** The goal start was 85.58 ms / 46.74 tok/s; the delta is

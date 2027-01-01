@@ -178,22 +178,15 @@ test "p2e NVFP4 four-lane cache: constructors and the l4/m4 dispatch" {
         kv_free(c)
 
         // ---- the constructors the two servers call: geometry, fp4 flags, exact bytes ----
-        let (f0, f1) = kv_new_four_lane_fp4(4096u64)?
+        let f0 = kv_new_four_lane_fp4(4096u64)?
         assert f0.lanes.len() == 4u64
-        assert f1.lanes.len() == 4u64
         assert kv_bytes(f0) == 4u64 * kv_range_bytes_kind(0u64, N_LAYER, 4096u64, KV_RING, true)
-        assert kv_bytes(f1) == 4u64 * kv_range_bytes_kind(CORE_START, CORE_END, 4096u64, KV_RING, true)
         for l in 0..N_LAYER {
             let la = f0.lanes[0u64].layers[l]
             assert la.present
             assert la.fp4 == !is_window(l)
             assert la.cap == (if is_window(l) { KV_RING } else { 4096u64 })
             assert la.groups >= 1u64
-            let lb = f1.lanes[0u64].layers[l]
-            assert lb.present == (l >= CORE_START && l < CORE_END)
-            if lb.present {
-                assert lb.fp4 == !is_window(l)
-            }
         }
         let one = kv_new_ranged_auto_fp4(1u64, 4096u64, KV_RING, 0u64, N_LAYER)?
         assert kv_bytes(one) == kv_range_bytes_kind(0u64, N_LAYER, 4096u64, KV_RING, true)
@@ -201,7 +194,6 @@ test "p2e NVFP4 four-lane cache: constructors and the l4/m4 dispatch" {
         assert !one.lanes[0u64].layers[0u64].fp4
         assert one.lanes[0u64].layers[3u64].cells.bytes == 4096u64 * 256u64
         kv_free(f0)
-        kv_free(f1)
         kv_free(one)
     }
 }
