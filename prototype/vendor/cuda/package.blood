@@ -70,6 +70,7 @@ Package {
             "bi_loop_entry_l8",
             "bi_copy",
             "bi_copy_at",
+            "bi_dflash_ring_put",
             "bi_kv_put_l4",
             "bi_kv_put_b8",
             "bi_kv_pos_put",

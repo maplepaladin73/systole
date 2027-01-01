@@ -4785,6 +4785,7 @@ static void * g_kernel_res_copy8 = 0;
 static void * g_kernel_res_qk8 = 0;
 static void * g_kernel_res_norm64 = 0;
 static void * g_kernel_elem_add64 = 0;
+static void * g_kernel_dflash_ring_put = 0;
 static void * g_kernel_elem_silu64 = 0;
 static void * g_kernel_res_gate64 = 0;
 static void * g_kernel_res_copy64 = 0;
@@ -11328,6 +11329,58 @@ static const char * BI_EMBD_SRC =
     "}\n"
     "\n";
 
+// D2 stage 2 (docs/D2-GPU-DRAFT.md section 4.2): the drafter ring commit kernel. One block
+// per (row, kv head), 128 threads one per head dim: k is RMS-normed with the layer's plain
+// k_norm [128], rotated NeoX (pairs d and d+64, base 500000, position pos0 + row) and both k
+// and v are stored as f16 bits into the ring cell pos % cells. v is not normed or rotated.
+// K, V are [n][8][128] f32 (row r at K + r*1024); krow picks the first row (the 4/8-lane
+// step commits one row of a batched product per lane).
+static const char * BI_DFLASH_SRC =
+    "__device__ __forceinline__ unsigned short df_f16(float v) {\n"
+    "  unsigned short h;\n"
+    "  asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(v));\n"
+    "  return h;\n"
+    "}\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void dflash_ring_put(\n"
+    "    const float * __restrict__ K, const float * __restrict__ V,\n"
+    "    const float * __restrict__ knorm, long long kwoff,\n"
+    "    unsigned short * __restrict__ rk, unsigned short * __restrict__ rv,\n"
+    "    long long layer, long long cells, long long krow, long long pos0,\n"
+    "    long long n, float eps) {\n"
+    "  const int r = (int) blockIdx.x;\n"
+    "  const int h = (int) blockIdx.y;\n"
+    "  if (r >= n) return;\n"
+    "  const int d = (int) threadIdx.x;\n"
+    "  __shared__ float s[128];\n"
+    "  __shared__ float red[4];\n"
+    "  const long long kvrow = krow + r;\n"
+    "  const float * kx = K + kvrow * 1024 + h * 128;\n"
+    "  const float x = kx[d];\n"
+    "  float ss = x * x;\n"
+    "  for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);\n"
+    "  const int lane = d & 31;\n"
+    "  const int warp = d >> 5;\n"
+    "  if (lane == 0) red[warp] = ss;\n"
+    "  __syncthreads();\n"
+    "  if (d == 0) { float t = 0.0f; for (int k = 0; k < 4; ++k) t += red[k]; red[0] = t; }\n"
+    "  __syncthreads();\n"
+    "  const float inv = rsqrtf(red[0] / 128.0f + eps);\n"
+    "  s[d] = x * inv * knorm[kwoff + d];\n"
+    "  __syncthreads();\n"
+    "  const long long pos = pos0 + r;\n"
+    "  const long long cell = pos % cells;\n"
+    "  const long long base = ((layer * cells + cell) * 8 + h) * 128 + d;\n"
+    "  const int i = d & 63;\n"
+    "  const float freq = powf(500000.0f, -2.0f * (float) i / 128.0f);\n"
+    "  const float ang = (float) pos * freq;\n"
+    "  const float c = cosf(ang);\n"
+    "  const float sn = sinf(ang);\n"
+    "  const float y = (d < 64) ? (s[d] * c - s[d + 64] * sn) : (s[d] * c + s[d - 64] * sn);\n"
+    "  rk[base] = df_f16(y);\n"
+    "  rv[base] = df_f16(V[kvrow * 1024 + h * 128 + d]);\n"
+    "}\n"
+    "\n";
+
 static int32_t bi_kernels_init(void) {
     if (g_kernel_state != 0) {
         return g_kernel_state < 0 ? g_kernel_state : 0;
@@ -11374,7 +11427,7 @@ static int32_t bi_kernels_init(void) {
     // pair, which needs KVC_DIM and the other defines.
     const char * const bi_src_parts[] = {BI_KERNEL_SRC, BI_LORA_L4_SRC, BI_KV_L4_SRC,
                                          BI_KV_F_SRC, BI_KV_M_SRC, BI_KV_MP_SRC, BI_KV_M4_SRC,
-                                         BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, BI_W4A16_SRC, BI_W8A16_SRC, BI_P64_SRC, BI_A4_SRC, BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, BI_ATTN_H32_R16_SRC, BI_ATTN_H32_F32_SRC, BI_CHUNK64_SRC, BI_EMBD_SRC, 0};
+                                         BI_LOOP_SRC, BI_WGEMM_SRC, BI_TMA_SRC, BI_W4A16_SRC, BI_W8A16_SRC, BI_P64_SRC, BI_A4_SRC, BI_ATTN_COMBINE_SRC, BI_ATTN_H32_SRC, BI_ATTN_H32_R16_SRC, BI_ATTN_H32_F32_SRC, BI_CHUNK64_SRC, BI_EMBD_SRC, BI_DFLASH_SRC, 0};
     size_t src_len = 1;
     for (int i = 0; bi_src_parts[i] != 0; ++i) {
         src_len += strlen(bi_src_parts[i]);
@@ -11594,6 +11647,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_gemv_nv4_r4 = 0;
     void * fn_gemv_nv4_r8 = 0;
     void * fn_embd = 0;
+    void * fn_dflash_ring_put = 0;
     if (cu_fn(&fn, mod, "dequant_q8_0") != 0 || cu_fn(&fn_gemv, mod, "gemv_q8_0") != 0
         || cu_fn(&fn_gemv_nv4, mod, "gemv_nvfp4") != 0 || cu_fn(&fn_read, mod, "read_bench") != 0
         || cu_fn(&fn_kv_put, mod, "kv_put") != 0
@@ -11699,7 +11753,8 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_gemv_nv4_r2, mod, "gemv_nvfp4_r2") != 0
         || cu_fn(&fn_gemv_nv4_r4, mod, "gemv_nvfp4_r4") != 0
         || cu_fn(&fn_gemv_nv4_r8, mod, "gemv_nvfp4_r8") != 0
-        || cu_fn(&fn_embd, mod, "embd_dequant_rows") != 0) {
+        || cu_fn(&fn_embd, mod, "embd_dequant_rows") != 0
+        || cu_fn(&fn_dflash_ring_put, mod, "dflash_ring_put") != 0) {
         g_kernel_state = BI_ERR_KERNEL_LOAD;
         return g_kernel_state;
     }
@@ -11817,6 +11872,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_gemv_nv4_r4 = fn_gemv_nv4_r4;
     g_kernel_gemv_nv4_r8 = fn_gemv_nv4_r8;
     g_kernel_embd_dequant = fn_embd;
+    g_kernel_dflash_ring_put = fn_dflash_ring_put;
     g_kernel_state = 1;
     // vibe/attn-prec BLOOD_ATTN_F32 (default off): set the device global that switches
     // every attention kernel's softmax exp (KV_EXP / H32_EXP) from the fast intrinsic to
@@ -18064,6 +18120,52 @@ int32_t bi_res_norm64(int64_t d, int64_t s, int64_t w, int64_t woff, int64_t n, 
         return BI_ERR_NO_NVRTC;
     }
     rc = launch(g_kernel_res_norm64, 1, (unsigned) rows, 1, 1024, 1, 1, 0, (void *) stream(), args, 0);
+    if (rc != 0) {
+        return BI_ERR_KERNEL_LAUNCH;
+    }
+    return 0;
+}
+
+int32_t bi_dflash_ring_put(int64_t k, int64_t v, int64_t knorm, int64_t kwoff,
+                           int64_t rk, int64_t rv, int64_t layer, int64_t cells,
+                           int64_t krow, int64_t pos0, int64_t n, int64_t eps_bits) {
+    int32_t ready = bi_kernels_init();
+    if (ready != 0) {
+        return ready;
+    }
+    bi_slot * sk = resolve(k);
+    bi_slot * sv = resolve(v);
+    bi_slot * sn = resolve(knorm);
+    bi_slot * srk = resolve(rk);
+    bi_slot * srv = resolve(rv);
+    if (sk == 0 || sv == 0 || sn == 0 || srk == 0 || srv == 0) {
+        return BI_ERR_UNKNOWN_HANDLE;
+    }
+    if (n <= 0 || n > 64 || krow < 0 || krow + n > 64 || layer < 0 || layer >= 5 ||
+        cells <= 0 || kwoff < 0) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    if (sk->bytes < (bi_size_t) ((krow + n) * 1024 * 4) ||
+        sv->bytes < (bi_size_t) ((krow + n) * 1024 * 4) ||
+        sn->bytes < (bi_size_t) ((kwoff + 128) * 4) ||
+        srk->bytes < (bi_size_t) (5 * cells * 1024 * 2) ||
+        srv->bytes < (bi_size_t) (5 * cells * 1024 * 2)) {
+        return BI_ERR_SIZE_MISMATCH;
+    }
+    int64_t k_addr = sk->address, v_addr = sv->address, n_addr = sn->address;
+    int64_t rk_addr = srk->address, rv_addr = srv->address;
+    int64_t i_layer = layer, i_cells = cells, i_krow = krow, i_pos0 = pos0, i_n = n;
+    float eps;
+    int64_t eb = eps_bits;
+    memcpy(&eps, &eb, sizeof(float));
+    void * args[] = {&k_addr, &v_addr, &n_addr, &kwoff, &rk_addr, &rv_addr, &i_layer,
+                     &i_cells, &i_krow, &i_pos0, &i_n, &eps};
+    bi_fn_culaunch launch = bi_launch();
+    if (launch == 0) {
+        return BI_ERR_NO_NVRTC;
+    }
+    int rc = launch(g_kernel_dflash_ring_put, (unsigned) n, 8, 1, 128, 1, 1, 0,
+                    (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }

@@ -138,6 +138,12 @@ pub extern service Sys {
     /// byte offsets into each buffer (the DFlash tap slots are five slices of one buffer).
     priv fn bi_copy_at(dst: i64, dst_byte: i64, src: i64, src_byte: i64, bytes: i64) -> i32 = "bi_copy_at"
 
+    /// D2 stage 2: the drafter ring commit kernel -- per (row, kv head): k = rope(k_norm(K)),
+    /// f16 store of k and v into the layer's ring cell pos % cells.
+    priv fn bi_dflash_ring_put(k: i64, v: i64, knorm: i64, kwoff: i64, rk: i64, rv: i64,
+                               layer: i64, cells: i64, krow: i64, pos0: i64, n: i64,
+                               eps_bits: i64) -> i32 = "bi_dflash_ring_put"
+
     /// The four lanes' KV writes as one launch (8.52).
     priv fn bi_kv_put_l4(cells0: i64, cells1: i64, cells2: i64, cells3: i64,
                          scales0: i64, scales1: i64, scales2: i64, scales3: i64,
