@@ -837,3 +837,49 @@ passed; `quick_eval` 24 @conc 2 concurrency 23/24 in 218 s (only `logic/zebra`, 
 question, as before).
 
 Next: fold into main, flip the seat env and re-measure the seat A/B + `quick_eval`.
+
+### 8.2 Template default, the seat deployment, and the W sweep (2027-01-01, after #120)
+
+The A/B tables in section 8 and 8.1 were measured at 05:52-05:56 on a build that predates
+#120 (the branch was rebased on main at 06:08 and rebuilt at 06:10, which is the binary the
+06:20 window and the seat run). #120 set the chat template default to `reasoning strength:
+medium` (it was `xhigh`), so the rendered prompt changed and with it the drafter's
+acceptance: acceptance is a property of the text being continued.
+
+The same request body with and without a top-level `reasoning_effort` field, live seat
+(`BLOOD_SPEC_DRAFT=1`, K=W=16, natural 1k probe, gen 64 greedy):
+
+| prompt reasoning strength | acceptance a/verify | in-lane tok/s |
+|---|---|---|
+| xhigh | 12.6 | 338.7 |
+| medium (current default) | 5.73 | 156.1 |
+| low | 3.71 | 101.4 |
+
+The section 8 rows therefore describe the `xhigh` prompt class, not the current default.
+Under the current default:
+
+- dev window (chunk 1024, `BLOOD_PREFIX_POOL=1`, 4-lane server, natural prose): base n-gram
+  K=W=8 103.6 / 54.4 / 73.5 in-lane (a 2.35 / 1.33 / 1.90) vs DFlash K=16 165.8 / 122.0 /
+  130.8 (a 7.0 / 4.92 / 5.25) at 893 / 3111 / 11991 prompt tokens.
+- seat W sweep (natural 1k probe, gen 64 greedy, in-lane tok/s): W=16 154.3, W=12 156.9,
+  W=10 158.9, W=8 **175.4**, W=6 167.8, W=4 122.9; base n-gram (K=W=8, no draft) 103.5. With
+  the lower acceptance the 16-row verify (p64 path) costs more than the extra accepted tokens
+  repay, so the seat runs K=W=8 again.
+- seat, goal bench (`bench_speeds3.py`: filler prompts, gen 64, engine `tok_per_s` field):
+  W=16 119.1 / 159.8 / 156.1, W=8 **141.1 / 171.1 / 169.8** at prompt ~1.1k / 3.8k / 14.7k
+  tokens, against the 2026-12-30 eager baseline 50.5 / 48.6 / 48.5; prefill 3424 / 4319 /
+  5445 prompt tok/s (the >= 5k @16k prefill target holds).
+- `quick_eval` 24 @conc 4, max 3072, seed 20261225 on the seat: 23/24 in 82 s (only
+  `synthetic:logic/zebra`, at the 3072 cap, as before).
+
+Seat deployment: #111 merged (e8cdc76), #123 flipped `deploy/env.production` to
+`BLOOD_SPEC_DRAFT=1` at K=W=16, #124 sets K=W=8 after the sweep. VRAM: the drafter adds
+1.43 GB of draft groups, 260 MB of tap scratch and 41 MB of ring per active lane, so the
+seat needs ~2 GB of free VRAM beyond the eager seat (the shared card had 7.7 GB held by an
+unrelated process, released through its `/free` endpoint before the flip). At the current
+default prompt class the seat is at 141-171 tok/s; the 200 tok/s target is still open and the
+next levers are acceptance (D2-5 tree / p-min) and the verify + propose cycle cost (D1b
+elementwise/head, propose overlap).
+
+The `xhigh`-class rows are a useful upper bound on what a higher-acceptance prompt class
+buys: the same code at 12.6 a verify is at 338.7 tok/s in-lane on the seat.

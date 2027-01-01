@@ -427,3 +427,9 @@ verifies + 1 plain step at W=16).
 Prefill (clean, uninstrumented dev runs, same window): base 3340 / 4277 / 5178 tok/s vs d16
 3390 / 4289 / 5269 at ~1k / ~3k / ~12k prompt tokens -- the prompt commit is off the
 critical path (suffix commit + wide a4 commit, see `docs/D2-GPU-DRAFT.md` section 8.1).
+
+Every row above was measured on the pre-#120 prompt (template default `reasoning strength:
+xhigh`). At the current default (`medium`) the same A/B reads acceptance 4.85-5.73, the
+16-row verify stops repaying, and K=W=8 is the seat setting (natural 1k in-lane 175.4 vs
+154.3 at K=W=16; filler bench `tok_per_s` 141.1 / 171.1 / 169.8; `docs/D2-GPU-DRAFT.md`
+section 8.2).
