@@ -186,7 +186,7 @@ Current host implementation: `prototype/glimmer_dflash.blood` (1286 lines), wire
 | 1 | Taps | One anchor row, taken from the anchor's *embedding* (`tap = xh[0..EMBED]`, `glimmer_dflash.blood:1046`) | Residual after layers 1, 13, 25, 37, 49 (`model.hpp:41-42`, `session_forward.cpp:334-337`) | Stage 1 |
 | 2 | Tap projection | `dev_product64` over all 5 fc in one row, download + host f32 sum (`:1050-1062`) | bf16 pack + 5 GEMMs summed on card (tap 0 writes, rest add) | Stage 2 |
 | 3 | Commit | Only the anchor feature, 1 row, once per propose, before the block (`:1063-1097`); no commit of target rows afterwards | Every row of every target forward (window/chunk/step), committed after the forward, `note_commit` tracks `from`/`end` | Stage 2 |
-| 4 | Ring | Host `Vec<f32>` `[5][2064][1024]` (`:658-666`), k and v, plus per-cell `pos` tags, fp32; 84.6 MB/lane, not charged to the card budget (asserted `dflash_ring_bytes()*4 == 338_496_000` at `prototype/zz_r2d_draft.blood:228-229`) | Card fp16 `[5][2112][8][128]` k and v; 43.25 MB/lane; `cells = window + kBatchRows = 2112`; guards by `from`/`end`/`min_pos` | Stage 2 |
+| 4 | Ring | Stage 1 host f32 ring (`DflashHostRing`, `Vec<f32>` `[5][2064][1024]`, k and v, per-cell `pos` tags, 84.6 MB/lane host, zero card) — kept only as the reference `dflash_propose`; the card `DflashRing` (fp16, 2112 cells, `from`/`end`) is the stage-2 path | Card fp16 `[5][2112][8][128]` k and v; 43.25 MB/lane; `cells = window + kBatchRows = 2112`; guards by `from`/`end`/`min_pos` | Stage 2 (done) |
 | 5 | Attention bounds | Host loop, `ok = p != EMPTY && p + WINDOW > row_pos && p < row_pos + WINDOW` (`:790-870`) | `[max(min_pos, p - window + 1), pos0 + B)`, `min_pos = clamp(from, 0, pos0)`; ring `cap = 2112` | Stage 2/3 |
 | 6 | Norms | Applies `centre(w) = 1 + w` to `attn_norm`, `ffn_norm` (`post_attention_norm`), `q_norm`, `k_norm`, `hidden_norm`, `final_norm` (`:550-556`, `:589-601`, `:625-628`) | All drafter norms loaded plain, no `+1` (`drafter_load.cpp:73-88`: `f32_of_bf16`) | **Fix in Stage 1/2** (likely a scaffold bug; must be settled before any parity run) |
 | 7 | QK norm | Host `rms` with `q_norm`/`k_norm` per head, then `rope_head` (`:1122-1143`) | `attn_qk_prepare`: weighted RMS (`q_norm`, `k_norm`) + NeoX rope, writes ring fp16 | Stage 3 |
@@ -326,16 +326,17 @@ GPU (on the serving host window, after the CPU gate):
 
 ## 4. Stage 2 — ring update
 
-### 4.1 What the ring must become
+### 4.1 What the ring is (implemented)
 
-The host `DflashRing` (`glimmer_dflash.blood:658-666`, `dflash_ring_new` `:679`, host f32 k/v,
-2064 cells, per-cell `pos` tags) becomes:
+Stage 1's host f32 ring (`DflashHostRing`, `glimmer_dflash.blood`, 2064 cells, per-cell `pos`
+tags) is kept unchanged as the reference propose's ring; stage 2 adds the card ring that the
+schedule commits into:
 
 ```
 pub struct DflashRing {                  // one per lane, card memory
     live: bool,
-    cells: u64,                          // 2112 = DFLASH_WINDOW + 64   (was 2064)
-    from: u64, end: u64,                 // note_commit state (was per-cell pos tags)
+    cells: u64,                          // 2112 = DFLASH_WINDOW + 64
+    from: u64, end: u64,                 // note_commit state (no per-cell pos tags)
     k: cuda.Buffer,                      // [5][cells][8][128] fp16
     v: cuda.Buffer,                      // [5][cells][8][128] fp16
 }
@@ -349,17 +350,27 @@ pub struct DflashRing {                  // one per lane, card memory
   (E = position past the last committed row). 2112 is the minimum that is safe at 64-row chunk
   commits.
 - fp16, as the oracle (`uint16_t*`), k and v, `[cells][8][128]` per layer, cell index
-  `p % cells`; V is copied without norm/rope.
-- `from`/`end` replace the cell tags: `note_commit` exactly as `drafter.hpp:210-213`. Drop
-  `ring.pos` (saves `5·2064·8 B` per lane and the per-cell checks). `min_pos` for attention is
-  `clamp(from, 0, pos0)`.
-- Ring is allocated on first propose of a lane (flag on), **charged to the budget**; freed with
-  the lane. Sizes: per lane `2 · 5 · 2112 · 8 · 128 · 2 = 43,253,760 B` (41.25 MiB); 4 lanes
-  (serve4) `173,015,040 B` (165 MiB); 8 lanes `346 MB`; 16 lanes `692 MB`. (Current fp32 host
-  ring: 4 lanes 338.5 MB host, zero card.)
+  `p % cells`; V is copied without norm/rope. One lane: two buffers of
+  `5 · 2112 · 8 · 128 · 2 = 21,626,880 B` each = `43,253,760 B` (41.25 MiB) for the k+v pair
+  (`dflash_ring_bytes()`); 4 lanes `173,015,040 B` (165 MiB); 8 lanes `346,030,080 B`; 16 lanes
+  `692,060,160 B`. (Stage 1 host f32 ring: 4 lanes 338.5 MB host, zero card.)
+- `from`/`end` replace the cell tags: `dflash_note_commit(from, end, pos, n) -> (from, end)` is
+  pure and exactly the oracle's `note_commit` (`drafter.hpp:210-213`): if `pos == 0`, `pos > end`
+  (a gap/fresh sequence) or `pos < from` (a rewind), `from = pos`; then `end = pos + n`. The
+  attention floor is `dflash_min_pos(from, pos0) = clamp(from, 0, pos0)` (a u64 min). `ring.pos`
+  is dropped (saves `5·2064·8 B` per lane and the per-cell checks).
+- The ring is allocated lazily on a lane's first commit under the flag (`dflash_commit_lane`,
+  `glimmer_dflash.blood`) and freed when the lane's slot retires (`dflash_ring_free` in
+  `glimmer_serve4.blood`; a no-op on the empty ring, which is `dflash_ring_empty()`'s default on
+  every `Slot`). With the flag off nothing allocates or launches: every schedule call site is
+  inside `if dflash_on` / `if dflash_on && width <= CHUNK64`, and the helpers start with
+  `if taps.live && ...`.
 - One stream order: `target forward → tap copies (Stage 1) → commit kernels → propose`.
-  Commit after *every* forward (prompt chunk, verify window, step rows), before any propose
-  that reads those rows; rejected positions are not rolled back (oracle behaviour).
+  Commit runs after every forward (prompt chunk, verify window, step rows), before any propose
+  that reads those rows; rejected positions are not rolled back (oracle behaviour). The schedule
+  call sites are `dflash_chunk_commit` and `dflash_step_commit` in `glimmer_lanes.blood` (the
+  chunk helper uses `pos0 + rows - take` for the suffix-captured rows; the step helper uses
+  `slots[li].pos` for the lane's row and skips parked/empty lanes).
 
 ### 4.2 Commit kernels (Stage 2 slice)
 
@@ -384,24 +395,81 @@ For a forward's `n` rows at `pos0` (`n ≤ 64`, schedule knows `(lane, pos0, n)`
    4/8); then `dflash_ring_put` per lane (rows carry distinct lane ring bases and positions).
    Weight read for a commit = 5 layers × 2 × 1024×6656×9/16 B = 38.3 MB, ~0.06 ms.
 
-Budget update (Stage 2 gate): the budget arm (`zz_r2d_draft.blood:190-232`) charges only
-`dflash_nvfp4_bytes()` + `DFLASH_SCRATCH_BYTES`. Add the ring (4 lanes: 173 MB) and the selector
-tables on card (Stage 4: 210.3 MB) as explicit items; the study's 4 GiB headroom rule stays the
-acceptance (`docs/SPEC-DRAFT-STUDY.md` §4). At 16 lanes the rings are 692 MB — call that out in
-the arm.
+As implemented, the commit path is exactly steps 1-3 above and is shared by every schedule
+site: `dflash_commit` (`glimmer_dflash.blood`) runs per tap `j` `dev_product64` (the fc GEMM)
++ `elem_add64` into `r.m`, `res_norm64(r.normed, r.m, w.card_norms, 0, EMBED, n, eps)` for the
+context feature `c`, then per layer `l` two `dev_product64`s (K into `r.attn`, V into `r.q`)
+and one `cuda.Gpu.dflash_ring_put` launch, then `dflash_note_commit` on the host. The card norms
+(`hidden_norm`, `k_norm[0..5]`) are uploaded lazily once (`dflash_norms_card`) from the same
+host array the oracle uses (`dflash_commit_host`, pure-Blood f32 path `dflash_host_product` +
+`rms` + hand-rolled RoPE), so the gate compares only the kernel's arithmetic and the fp16 store.
+Not fused yet (a `dflash_fc_sum` kernel is Stage 6 work); the 5 fc + 10 kv products reuse
+`gemm_nvfp4_p64`/`dev_product64` as planned.
+
+Budget update (Stage 2 gate, `zz_r2d_draft.blood` arm 3 and `zz_r2d_ring.blood` CPU arm 3):
+`dflash_budget_ok(card, main_nvfp4, kv_pair_lane, lanes, comfy, taps_cap)` /
+`dflash_headroom(...)` now charge the rings (`dflash_ring_bytes() * lanes`) and the tap scratch
+(`draft_taps_bytes(taps_cap)`) explicitly beside `dflash_nvfp4_bytes()` and
+`DFLASH_SCRATCH_BYTES`. Numbers on the 32 GiB budget model, 4 lanes: main 15,668,011,008 B + 4 KV
+pairs 4 × 1,338,605,568 B + dflash NVFP4 1,437,696,000 B + rings 173,015,040 B + taps 8,519,680 B
+(cap 64) + `DFLASH_SCRATCH_BYTES` 734,003,200 B + comfy 1,395,864,372 B = 24,771,531,572 B,
+headroom **9,588,206,796 B** (≥ 4 GiB). The cap-2048 alternative (272,629,760 B taps) leaves
+9,324,096,716 B, i.e. costs 264,110,080 B more — still ≥ 4 GiB on paper, but see §7 #14 for the
+live-VRAM reading that decides against it. At 16 lanes the rule already fails before D2: the
+extra 16 KV pairs dominate, and D2 adds 692,060,160 B of rings + 8,519,680 B of taps on top
+(the arm asserts `!dflash_budget_ok(..., 16, ...)` and headroom 0). The GPU arm repeats the
+check against the driver's own total (33,670,758,400 B) and gets 8,899,226,828 B of headroom
+at 4 lanes.
 
 ### 4.3 Gates
 
-- **g-ring**: commit a 16-row chunk at pos 0, a 64-row chunk at 64, a step row at 128, and a
-  wrap (chunk at 2032) with the kernels; compare downloaded ring k/v (fp16 bits) against a host
-  reference of §1.2 (same hidden_norm/fc path, f32; expect fp16-rounding only at the store);
-  check `from`/`end` after each: pos 0 → from 0; jump past end → from = pos; rewind below from
-  → from = pos; verify stale cells outside `[max(from, p-W+1), pos0+B)` are never read.
-- **g-attn-context**: a 16-row draft block's attention over a ring committed from 2048+ rows
-  equals a host/numpy reference of the §1.3 rule; and a `min_pos` guard case (from > 0).
-- **g-budget**: extended budget arm passes at 4 lanes with rings + selector; prints headroom.
+`prototype/zz_r2d_ring.blood` (CPU arms run anywhere; GPU arms under a card window with the
+pack):
 
----
+- **r2d ring cpu 1** — `dflash_note_commit` truth table: pos 0 (from 0), pos == end (grow only),
+  pos inside `[from, end]` (rewrite, from stays), a gap / jump past end (from = pos), wrap
+  (end 2160 > 2112 cells), rewind below from (from = pos), and `dflash_min_pos` clamps
+  (`from > pos0` → `pos0`, else `from`).
+- **r2d ring cpu 2** — ring arithmetic: cells 2112 = window 2048 + 64, cell 4096 B, layer
+  8,650,752 B, lane 43,253,760 B, k/v buffer 21,626,880 B, layer-major/cell/head/dim offsets,
+  wrap at exactly 2112 and that every 64-row block at any pos fits, taps cap 64 = 8,519,680 B,
+  `draft_taps_take`.
+- **r2d ring cpu 3** — budget (above): 4-lane pass with rings + cap-64 taps and headroom
+  printed; cap-2048 alternative headroom; 16-lane fail; a deliberately over-full card fails.
+- **r2d ring cpu 4** — source-level flag-off assertion: one commit path, `dflash_ring_new()`
+  only in its definition + `dflash_commit_lane`, the schedule never names
+  `dflash_commit`/`dflash_ring_new`/`dflash_ring_put`, the `if dflash_on {` (21) and
+  `if dflash_on && width <= CHUNK64` (3) counts, 9 chunk + 12 step commit call sites, and the
+  suffix-capture lines of `draft_taps_capture_rows`.
+- **r2d ring g-ring** (GPU) — `dflash_commit` on synthetic taps: a 16-row chunk at pos 0, a
+  64-row chunk at pos 64, a step row at pos 128, a 64-row chunk at pos 2032, a real wrap chunk
+  at pos 2096 (cells 2096..2111 and 0..47), then a jump (4096) and a rewind (100); after each,
+  download the ring cells' fp16 k and v and compare against `dflash_commit_host` of §1.2.
+  Tolerance (stated): the p64 GEMMs round their f32 activations to f16 and the store rounds
+  to fp16, so the difference from the f32 oracle is rounding only; the gate asserts relative
+  (L2) error ≤ 1% of the oracle norm and max abs diff ≤ 0.05 per k and v, and reports the
+  bit-exact fraction. Measured over 209 rows × 5 layers: k `rel_rms` 3.0e-4, max abs 0.0058
+  (55% bits exact); v `rel_rms` 2.9e-4, max abs 0.0173 (56% bits exact). Also checks
+  `from`/`end` after each commit (0→16, 64→128, 64→129, 2032→2096, 2032→2160, 4096→4112,
+  100→116).
+- **r2d ring g-attn-context** (GPU) — a real 16-row prompt chunk's taps captured by
+  `forward_prefill64` (full main group on card + `dev_load_dflash`, golden loop weights) →
+  `dflash_commit` → ring k/v vs `dflash_commit_host` on the downloaded taps, `from/end` 0→16.
+  Measured: k `rel_rms` 2.6e-4, max abs 0.0051 (64% bits exact); v `rel_rms` 2.9e-4, max abs
+  0.0166 (56% bits exact). (Full attention-over-the-ring parity belongs to Stage 3's propose
+  gate; this arm pins the context-feature → ring path on live taps.)
+- **r2d ring g-budget** (GPU) — allocates four `dflash_ring_new()` rings on the card (checks
+  live/cells/from/end/k/v sizes, the live free-memory delta and prints it), frees them, and
+  runs `dflash_budget_ok`/`dflash_headroom` against the card's own reported total at 4 lanes
+  (pass, headroom ≥ 4 GiB printed) and 16 lanes (fail). On the 5090 the driver reports
+  33,670,758,400 B total (31.36 GiB, less than the 32 GiB = 34,359,738,368 B the budget arm's
+  round number assumes): the 4-lane headroom there is 8,899,226,828 B, still ≥ 4 GiB; live
+  free memory printed before/after the four rings was 25,094,651,904 B → 24,880,742,400 B.
+
+Commands: `blood test zz_r2d_ring.blood --release -k "r2d ring cpu"` on CPU;
+`blood test zz_r2d_ring.blood --release --show-output -k "r2d ring"` in a GPU window with the
+serving host's seat stopped and the pack set. Stage 1's `zz_r2d_taps` CPU arms, `zz_r2d_draft`
+arms and `zz_s34_spec` CPU arms stay green.
 
 ## 5. Stage 3 — GPU kernel inventory
 
@@ -478,19 +546,21 @@ for the first parity.
 
 | Item | Bytes | Where |
 |---|---|---|
-| dflash NVFP4 block+fc groups (pack's 1,870.2 MB total minus bf16/f32) | ~1.64 GB | card, uploaded once (`dev_load_dflash`, `glimmer_device.blood:236-258`) |
-| `dflash.fc.<j>` ×5 | 124.6 MB | card (in the above) |
-| conv projections `attn_conv`/`ffn_conv` bf16 `[1664][6656]` ×10 | 221.5 MB | card; **new bf16 GEMM**; f32 on card would be 443 MB (rejected) |
-| `sel_hidden` bf16 `[256][6656]` | 3,407,872 (3.25 MiB) | card, once |
-| `pred`,`succ` bf16 `[202048][256]` ×2 | 103,448,576 each; 206,897,152 both (197.3 MiB) | **card**, once; candidate rows only read |
-| rings fp16 4 lanes | 173,015,040 (165 MiB) | card, at first propose (Stage 2) |
-| DraftTaps scratch | ≤ 8.1 MiB (cap 64) | card, once |
+| dflash NVFP4 groups: 5 draft blocks (q,k,v,o + FFN gate/up/down ×5) 1,313,095,680 B + 5 fc 124,600,320 B | 1,437,696,000 (1.339 GiB) | card, uploaded once (`dev_load_dflash`, `glimmer_device.blood`) |
+| `dflash.fc.<j>` ×5 (in the above) | 124,600,320 B (included) | card |
+| bf16/f32 groups: conv projections `attn_conv`/`ffn_conv` ×10 222,044,160 B; `selector.hidden` 3,407,872 B; `selector.pred`+`succ` 206,897,152 B; norms 162,304 B; f32 scales 160 B | 432,511,488 raw (2× as host f32 ≈ 865 MB) | **host f32 in Stage 2** (`dflash_host_load`); card in Stage 4 (conv GEMM, selector tables 210.3 MB) |
+| rings fp16, one lane `[5][2112][8][128]` k+v | 43,253,760 (41.25 MiB); 4 lanes 173,015,040 (165 MiB); 16 lanes 692,060,160 | card, lazily at a lane's first commit (`dflash_commit_lane`), freed at slot retirement |
+| `DraftTaps` scratch, cap 64 suffix capture `[5][64][6656]` f32 | 8,519,680 (8.125 MiB) | card, once per schedule (Stage 1, threaded per call) |
 | host f32 selector copies (scaffold) | ~414 MB | **drop** once the card tables exist (keep only for a CPU dev gate) |
 
-The selector on the card costs 210.3 MB (200.6 MiB), well inside the study's ≥ 4 GiB headroom
-after the NVFP4 groups and `DFLASH_SCRATCH_BYTES`; the budget arm must add it explicitly
-(Stage 2/4). Upload once at drafter load (first propose, like `dev_load_dflash`), not per
-propose.
+Weights total `dflash_weights_bytes() = 1,870,207,648 B` (1.742 GiB): NVFP4 1,437,696,000 +
+bf16 432,511,488 + f32 160. Stage 2's card budget (`dflash_budget_ok`, `dflash_headroom`)
+charges the NVFP4 groups + rings + tap scratch; the 4-lane total is 24,771,531,572 B of
+34,359,738,368 B → **9,588,206,796 B headroom** (≥ 4 GiB rule = 4,294,967,296 B; against the
+driver-reported 33,670,758,400 B it is 8,899,226,828 B); the conv
+bf16 (222,044,160 B) and selector tables (210.3 MB) go on card in Stage 4 and are not yet
+charged, so the 4-lane headroom after Stage 4 is ~9.16 GB minus whatever stays host. The
+`draft_taps` cap decision (§7 #14) keeps the scratch at 8,519,680 B instead of 272,629,760 B.
 
 ### 5.5 Cost budget
 
@@ -569,10 +639,11 @@ needs its GPU gate.
    card is the right home (candidate rows only, no per-propose transfer); keep the f32 copies
    only for CPU gates. `SelectorRows` shortlists from basalt are a later optimisation if the
    tables become hot in L2 at 16 rows.
-6. **Ring fp16 vs f32.** Oracle is fp16 (`uint16_t`); scaffold fp32. fp16 halves ring memory
-   (43.25 MB/lane vs 86.5 MB) and matches the oracle's numerics; if attention parity shows
-   sensitivity, f32 would double ring bytes and the attention kernel reads (and its HBM/L2
-   budget) — treat as a fallback, not the default.
+6. **Ring fp16 vs f32 (settled: fp16).** Oracle is fp16 (`uint16_t`); the stage-1 scaffold's
+   host ring is f32. Stage 2's card ring is fp16 (`DflashRing`, 43,253,760 B/lane vs 86.5 MB f32)
+   and the gate shows the kernel's fp16 store differs from the f32 oracle only by fp16
+   rounding (bit-exact fraction and worst rel printed by `g-ring`). f32 would double ring
+   bytes and the attention reads — treat as a fallback, not the default.
 7. **GEMM row-count limits and the 4-lane batch.** p64 tokens ≤ 64; a 64-row prompt chunk
    commits in one call but a 4-lane step's rows are four separate buffers (gather into
    `[4][E]` for one p64, or `w4a16` with four x/y pointers — the same weight read). `qk` and
@@ -584,6 +655,9 @@ needs its GPU gate.
    fine (static pointers), but `note_commit`/ring `from/end` updates must be done by the host
    after replay with the replay's known `(pos0, rows)`; verify a captured replay does not skip
    the commit. 4-lane commits must not assume lanes share positions (`slots[i].pos` differ).
+   The step commit reads `slots[li].pos` **before** `lane_apply` advances it, i.e. the position
+   the step row was forwarded at; a change that moves the commit after `lane_apply` must use
+   `pos - 1` or reuse the action's position.
 9. **`draft[0]` and the fold.** The block proposes `draft[0] = first` (stored-logits token) and
    `ids[0..]`; the verify's take may be 1..W. With `BLOOD_SPEC_FOLD=on` (main only; rebase
    pending) the interleaved step is skipped and the next verify's `draft[0]` is again the stored
@@ -614,14 +688,21 @@ needs its GPU gate.
     with the loop off every tap layer's final visit is in pass 0 and captures there; with it on
     the split is pass 0 (1, 13) / core (25) / coda (37, 49). The `zz_r2d_taps` CPU arm 4 pins
     the predicate and the source counts.
-14. **Wide prompt chunks exceed `DFLASH_TAPS_CAP`.** Production `BLOOD_PREFILL_CHUNK` defaults
-    to 2048 (`CHUNK_WIDE`), so `forward_prefill64` receives up to 2048 rows; with
-    `DFLASH_TAPS_CAP = 64` the hooks' `rows <= cap` guard skips any chunk wider than 64 rows
-    (the 8-position tail, ≤64-row verifies and the 4/8-lane steps still capture). Stage 2 must
-    either (a) raise the cap to the chunk width — 5 × 2048 × 6656 × 4 = 272,629,760 B (260 MiB;
-    1,090,519,040 B at 8192) — or (b) add a suffix capture of the last `min(rows, window)` rows
-    (window 2048). The VRAM tension at 4 lanes: drafter weights 1.87 GB + rings 173 MB +
-    selector 210 MB + taps 272 MB ≈ 2.5 GB against ~2.1 GB free at 4 lanes; the CPU budget arm
-    (`zz_r2d_draft.blood` arm 3, which charges main + dflash weights + KV + `DFLASH_SCRATCH_BYTES`
-    + co-resident and not yet rings/selector/taps) prints 9.77 GB headroom on the 32 GiB card.
-    Pick the cap or the suffix capture in Stage 2 and re-run that arm with the choice charged.
+14. **Wide prompt chunks exceed `DFLASH_TAPS_CAP` (settled: suffix capture, cap 64).**
+    Production `BLOOD_PREFILL_CHUNK` defaults to 2048 (`CHUNK_WIDE`), so `forward_prefill64`
+    receives up to 2048 rows. Stage 2 keeps `DFLASH_TAPS_CAP = 64` (8,519,680 B) and changes
+    `draft_taps_capture_rows` to capture the **last** `min(rows, 64)` rows: it copies from
+    `src_byte = (rows - take) * EMBED * 4` into tap rows `0..take-1`, and the commit uses
+    `draft_taps_take` with `pos0 + rows - take` (`dflash_chunk_commit`). The alternative —
+    raising the cap to the wide chunk, 5 × 2048 × 6656 × 4 = 272,629,760 B (260 MiB; 1 GB at
+    8192) — costs 264,110,080 B more (headroom 9,324,096,716 B vs 9,588,206,796 B at 4 lanes)
+    against the measured ~2.1 GB live free VRAM at 4 lanes, i.e. it would not fit with the
+    Stage 4 selector (210 MB) and conv weights (222 MB) on card. Consequence to watch: a
+    prompt chunk wider than 64 rows commits only its last 64 rows, so the drafter's window
+    sees 64 rows of that chunk rather than the full 2048; that lowers draft acceptance on
+    very wide prompts (verify stays lossless) but never reads a wrong position. If acceptance
+    on wide prompts matters, the next step is not a bigger tap buffer but committing chunks as
+    they are prefill-sized (smaller wide chunks, e.g. 512, with a 512-row cap = 68 MB) or a
+    two-pass tap capture — reopen in Stage 6 with the acceptance trace. The CPU budget arm
+    (`zz_r2d_draft.blood` arm 3, now charging rings + taps; and `zz_r2d_ring.blood` cpu 3)
+    pins the arithmetic, and the gates' `r2d ring cpu 2/4` pin the suffix-capture source.
