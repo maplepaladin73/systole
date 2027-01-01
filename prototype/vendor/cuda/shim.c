@@ -18721,6 +18721,13 @@ int32_t bi_dflash_bf16_gemm(int64_t w, int64_t x, int64_t y, int64_t n_out, int6
     }
     int64_t w_addr = sw->address, x_addr = sx->address, y_addr = sy->address;
     int64_t i_N = n_out, i_K = k, i_n = n, i_ks = split_k;
+    // split-K accumulates with atomicAdd into y: zero it first on the same stream. A single
+    // split overwrites y (the kernel's `splitK == 1` arm) and needs nothing.
+    if (split_k > 1 &&
+        cudaMemsetAsync((void *) (intptr_t) sy->address, 0,
+                        (bi_size_t) (n * n_out * 4), stream()) != 0) {
+        return BI_ERR_REGISTRY_FULL;
+    }
     void * args[] = {&w_addr, &x_addr, &y_addr, &i_N, &i_K, &i_n, &i_ks};
     bi_fn_culaunch launch = bi_launch();
     if (launch == 0) {

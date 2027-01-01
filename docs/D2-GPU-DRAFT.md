@@ -590,6 +590,15 @@ the same p (weight reads shared? no — per propose; each lane's propose is its 
 can batch lanes' proposals when they draft in the same window). Launch budget: ≤ ~130 launches
 per propose.
 
+**Measured after the Stage 5/perf pass** (`zz_d2time.blood`, warm loop, 16-row block on a
+config with a short ring window): propose **5.68 ms** (was 7.48 ms). Sub-stages: block 5 layers
+4.24 ms = p64 products ~2.1 + attention 0.86 + conv bf16 0.34 (two calls) + conv2/norm/topk
+~0.9; head product 1.15 ms; selector GEMM 0.033 ms; embed+norm 0.07; row_logprobs 0.047;
+candidate walk + download 0.061. The two changes that got there: split-K on the bf16 conv and
+selector GEMMs (the 26-block and 4-block grids were latency-bound: conv 0.19 -> 0.034 ms,
+selector 0.235 -> 0.033 ms; `DFLASH_CONV_SPLIT=6`, `DFLASH_SEL_SPLIT=8`, the shim zeros y
+before the split-K atomicAdd), and the full-window tap cap (section 7 #14).
+
 ### 5.6 Parity definition (gates)
 
 Acceptance parity, not bitwise: the engine's NVFP4 GEMMs (p64: f16 activations, fp32
@@ -696,21 +705,84 @@ needs its GPU gate.
     with the loop off every tap layer's final visit is in pass 0 and captures there; with it on
     the split is pass 0 (1, 13) / core (25) / coda (37, 49). The `zz_r2d_taps` CPU arm 4 pins
     the predicate and the source counts.
-14. **Wide prompt chunks exceed `DFLASH_TAPS_CAP` (settled: suffix capture, cap 64).**
-    Production `BLOOD_PREFILL_CHUNK` defaults to 2048 (`CHUNK_WIDE`), so `forward_prefill64`
-    receives up to 2048 rows. Stage 2 keeps `DFLASH_TAPS_CAP = 64` (8,519,680 B) and changes
-    `draft_taps_capture_rows` to capture the **last** `min(rows, 64)` rows: it copies from
-    `src_byte = (rows - take) * EMBED * 4` into tap rows `0..take-1`, and the commit uses
-    `draft_taps_take` with `pos0 + rows - take` (`dflash_chunk_commit`). The alternative —
-    raising the cap to the wide chunk, 5 × 2048 × 6656 × 4 = 272,629,760 B (260 MiB; 1 GB at
-    8192) — costs 264,110,080 B more (headroom 9,324,096,716 B vs 9,588,206,796 B at 4 lanes)
-    against the measured ~2.1 GB live free VRAM at 4 lanes, i.e. it would not fit with the
-    Stage 4 selector (210 MB) and conv weights (222 MB) on card. Consequence to watch: a
-    prompt chunk wider than 64 rows commits only its last 64 rows, so the drafter's window
-    sees 64 rows of that chunk rather than the full 2048; that lowers draft acceptance on
-    very wide prompts (verify stays lossless) but never reads a wrong position. If acceptance
-    on wide prompts matters, the next step is not a bigger tap buffer but committing chunks as
-    they are prefill-sized (smaller wide chunks, e.g. 512, with a 512-row cap = 68 MB) or a
-    two-pass tap capture — reopen in Stage 6 with the acceptance trace. The CPU budget arm
-    (`zz_r2d_draft.blood` arm 3, now charging rings + taps; and `zz_r2d_ring.blood` cpu 3)
-    pins the arithmetic, and the gates' `r2d ring cpu 2/4` pin the suffix-capture source.
+14. **Wide prompt chunks vs taps (settled: cap 2048, full-window commit — D2 perf pass).**
+    Production `BLOOD_PREFILL_CHUNK` defaults to 2048 (`CHUNK_WIDE`). The first served runs
+    kept `DFLASH_TAPS_CAP = 64` (8,519,680 B) with suffix capture: a prompt chunk captured
+    only its last `min(rows, 64)` rows, so after a 4k prompt the drafter's 2048-position ring
+    held 64 prompt positions plus the decode rows, and served acceptance sat at 4.4-5.2
+    tokens a verify instead of the reference's ~5.75 (the drafter could not see the context
+    it was drafting from). The cap is now **2048 rows** (5 x 2048 x 6656 x 4 =
+    272,629,760 B, once per schedule): a 2048-row prompt chunk captures every row and
+    `dflash_chunk_commit` walks the chunk in `DFLASH_TAP_COMMIT_ROWS` (64) row pieces, one
+    `dflash_commit` call each, so the ring window is fully populated — the basalt drafter's
+    block-window attention over the 2048 ring. Budget: 4-lane headroom at cap 2048 is
+    9,324,096,716 B (still >= 4 GiB; `zz_r2d_draft` arm 3 and `zz_r2d_ring` cpu 3 pin the
+    arithmetic; the cap-64 alternative is 264,110,080 B smaller). The +264 MB is well inside
+    the seat's measured ~8.9 GiB free (idle seat, 262k/4 lanes). Prefill cost: a 2048-row
+    chunk commits 32 pieces x 0.63 ms = 20 ms; measured prefill at 16k was 3315 vs 3278
+    tok/s (base) and 3732 vs 3769 ms, i.e. inside run noise. The generic suffix-capture path
+    (`draft_taps_capture_rows` with a source offset, `draft_taps_take` at
+    `pos0 + rows - take`) stays and is what a chunk wider than the cap (e.g.
+    `BLOOD_PREFILL_CHUNK=4096`) still uses. Served result: acceptance 4.43-5.25 -> **7.0**
+    tokens a verify at 893/3111/11991 prompt tokens, single stream 188-198 tok/s (section 8).
+
+---
+
+## 8. Stage 5 wiring and the first served A/B (2027-01-01)
+
+The drafter is wired in the three verify arms (`dflash_propose_card`, the card block, the
+shared `Pace.dflash_card`), the tap scratch and host bf16 weights load beside the taps at
+schedule init, and the card ring commits prompt chunks (full window, section 7 #14) and verify
+rows (`dflash_step_commit`). Two perf fixes rode with it: split-K on the dflash bf16 conv and
+selector GEMMs (conv 0.19 -> 0.034 ms, selector 0.235 -> 0.033 ms; shim zeroes y before the
+split-K atomicAdd) and the cap-2048 taps.
+
+Timing probe (`zz_d2time.blood`, warm, block 16 rows) at a 16-position ring window (the
+probe's earlier state) and at the served 2048-position window:
+
+| propose sub-stage | 16-pos window | 2048-pos window |
+|---|---|---|
+| block, 5 layers | 4.24 ms | 11.75 ms |
+| `dflash_attn` x1 (of 5) | 0.172 ms | **1.123 ms** |
+| head product (202112x6656, 15 rows) | 1.152 ms | 1.160 ms |
+| selector GEMM / row_lp / walk | 0.033 / 0.047 / 0.061 ms | same |
+| **warm propose total** | **5.68 ms** | **13.24 ms** |
+
+The drafter's attention over a full window is now the single biggest propose cost (5.6 of
+13.2 ms): the kernel loops the 2048 positions serially per (row, kv head) block, one dot and
+one online-softmax update at a time, with no pipelining of the loads. That is the next kernel
+target (vector 8-byte k/v loads per lane with the dims kept contiguous, unroll 4 positions,
+cheap ring wrap instead of `p % cells`).
+
+Served A/B, one stop-seat window, single stream, natural prose prompts of 893 / 3111 / 11991
+tokens, gen 64 greedy, prod env (fold on, W8A16 verify, ALWAYS/FEED, gate 2) on the 4-lane
+server, `tok/s` = the in-lane decode rate (`lane 0: 64 tokens ...`), acceptance = accepted /
+verifies:
+
+| config | a @893 | a @3111 | a @11991 | tok/s @893 | @3111 | @11991 |
+|---|---|---|---|---|---|---|
+| base (prod n-gram) | 4.69 | 4.69 | 4.69 | 195.8 | 176.9 | 178.3 |
+| DFlash K=W=8, cap 64 (pre-fix) | 4.43 | 5.25 | 5.17 | 137.0 | 165.8 | 161.3 |
+| DFlash K=W=8, cap 2048 | 7.0 | 7.0 | 7.0 | 198.5 | 188.5 | 187.1 |
+| DFlash K=W=12, cap 2048 | 10.5 | 9.0 | 9.0 | 212.8 | 185.6 | 183.1 |
+| DFlash K=W=16, cap 2048 | **12.6** | **10.5** | **10.5** | **242.7** | **208.9** | **210.2** |
+
+DFlash K=W=16 at cap 2048 is the first configuration over the 200 tok/s target at 4k and 16k
+context on this prompt class, and 243 at 1k. Per-verify cycle from the same logs: 64 tokens /
+(verifies * cycle) + one plain step -> ~48 ms at W=16 (6 verifies + 17.9 ms first step at 4k),
+~46.7 ms at W=12, ~35.8-37.7 ms at W=8; the verify chunk cost is nearly flat from W=8 to W=16
+(p64 is weight-bound) while acceptance rises 7.0 -> 10.5, which is why the wider window wins.
+
+Prefill (instrumented dev run, `prompt tok/s`): base 3278 / 3363 / 3179, d8 3315 / 3345 / 3212,
+d12 3303 / 3341 / 3162, d16 3278 / 3327 / 3193 at ~1k / ~3k / ~12k prompt tokens: the full
+window commits are inside the run noise (the instrumented dev prefill is lower than the seat's
+uninstrumented number; the seat baseline check is a separate non-instrumented run).
+
+Gates on this branch: `zz_r2d_draft.blood` g2 token-identical spec vs eager at 2100 and 4200
+prompt tokens with K=W=8 and FOLD on under the new cap and split-K; `zz_r2d_taps`/`zz_r2d_ring`/
+`zz_r2d_draft` CPU arms updated for cap 2048 (budget numbers, commit loop, source counts).
+
+Next: (1) re-run g2 at K=W=16 and the uninstrumented prefill check; (2) rewrite `dflash_attn`
+for the full window (the 5.6 ms) to take the cycle under the 200 tok/s line at W=16 and
+W=12; (3) then fold the branch into main, flip the seat env (`BLOOD_SPEC_DRAFT=1
+BLOOD_SPEC_K=16 BLOOD_SPEC_W=16`) and re-measure quick_eval + the seat A/B.

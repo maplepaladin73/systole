@@ -486,7 +486,9 @@ priv fn lane_apply(mut slots: Vec<Slot>, i: u64, a: LaneAction, move logits: Vec
 
 /// Commit a prompt or verify chunk's rows into `slots[lane]`'s card ring. The taps kept the last
 /// `take = min(rows, cap)` rows at tap rows 0..take-1 (suffix capture), so the commit is at
-/// `pos0 + rows - take`; `r` is any Res64 with at least `take` rows of scratch.
+/// `pos0 + rows - take`; `r` is any Res64 with at least `take` rows of scratch. `take` can be a
+/// whole prefill chunk (the cap is the drafter's window), so the commit walks it in
+/// `DFLASH_TAP_COMMIT_ROWS`-row pieces -- one `dflash_commit` call's p64 width.
 priv fn dflash_chunk_commit(
     dev: Dev,
     mut pace: Pace,
@@ -499,8 +501,14 @@ priv fn dflash_chunk_commit(
 ) -> () needs { cuda.Gpu } fails { cuda.Error } {
     if taps.live && rows > 0u64 {
         let take = draft_taps_take(taps, rows)
-        dflash_commit_lane(dev, mut pace.dflash_w, mut slots[lane].dflash, r, taps,
-            0u64, pos0 + rows - take, take)?
+        let base = pos0 + rows - take
+        let off = 0u64
+        while off < take {
+            let n = if take - off < DFLASH_TAP_COMMIT_ROWS { take - off } else { DFLASH_TAP_COMMIT_ROWS }
+            dflash_commit_lane(dev, mut pace.dflash_w, mut slots[lane].dflash, r, taps,
+                off, base + off, n)?
+            off = off + n
+        }
     }
 }
 

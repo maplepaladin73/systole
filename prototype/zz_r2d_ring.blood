@@ -309,10 +309,10 @@ test "r2d ring cpu 2 (CPU): ring cell arithmetic and wrap -- cells 2112 (window 
         assert f == 2032u64 && e == 2096u64
         let (f, e) = dflash_note_commit(f, e, 2096u64, 64u64)
         assert f == 2032u64 && e == 2160u64
-        // taps scratch: [5][cap][EMBED] f32, cap 64 suffix capture default
-        assert DFLASH_TAPS_CAP == 64u64
-        assert draft_taps_bytes(DFLASH_TAPS_CAP) == 8_519_680u64
-        assert draft_taps_bytes(DFLASH_TAPS_CAP) == 5u64 * 64u64 * EMBED * 4u64
+        // taps scratch: [5][cap][EMBED] f32, cap 2048 (the drafter's whole attention window)
+        assert DFLASH_TAPS_CAP == 2048u64
+        assert draft_taps_bytes(DFLASH_TAPS_CAP) == 272_629_760u64
+        assert draft_taps_bytes(DFLASH_TAPS_CAP) == 5u64 * 2048u64 * EMBED * 4u64
         assert draft_taps_take(DraftTaps { live: false, cap: 64u64,
             buf: cuda.Buffer { handle: 0u64, bytes: 0u64 } }, 16u64) == 16u64
         std.sys.Stdio.write_out("  PASS: cells 2112, layer 8650752 B, lane 43253760 B, k/v buffer 21626880 B, wrap at 2112\n") catch { _ => () }
@@ -323,7 +323,7 @@ test "r2d ring cpu 2 (CPU): ring cell arithmetic and wrap -- cells 2112 (window 
 // CPU 3: the budget with rings and the tap cap
 // ------------------------------------------------------------------------------------------------
 
-test "r2d ring cpu 3 (CPU): budget -- 4 lanes + five rings + cap-64 taps >= 4 GiB headroom; cap-2048 alternative; 16 lanes fails" {
+test "r2d ring cpu 3 (CPU): budget -- 4 lanes + five rings + cap-2048 taps >= 4 GiB headroom; cap-64 alternative; 16 lanes fails" {
     provide { std.sys.Host } {
         let card: u64 = 32u64 * 1024u64 * 1024u64 * 1024u64
         let main: u64 = 15_668_011_008u64
@@ -331,31 +331,31 @@ test "r2d ring cpu 3 (CPU): budget -- 4 lanes + five rings + cap-64 taps >= 4 Gi
         let comfy: u64 = 1_395_864_372u64
         assert dflash_budget_ok(card, main, kv_lane, 4u64, comfy, DFLASH_TAPS_CAP)
         let h4 = dflash_headroom(card, main, kv_lane, 4u64, comfy, DFLASH_TAPS_CAP)
-        assert h4 == 9_588_206_796u64
+        assert h4 == 9_324_096_716u64
         assert h4 >= DFLASH_HEADROOM_BYTES
         // itemised: main + 4 KV + scratch + comfy + dflash nvfp4 groups + 4 rings + taps
         let rings4 = dflash_ring_bytes() * 4u64
         let taps = draft_taps_bytes(DFLASH_TAPS_CAP)
         assert rings4 == 173_015_040u64
-        assert taps == 8_519_680u64
+        assert taps == 272_629_760u64
         assert dflash_draft_card_bytes(4u64, DFLASH_TAPS_CAP) == 1_437_696_000u64 + rings4 + taps
         let resident = main + kv_lane * 4u64 + DFLASH_SCRATCH_BYTES + comfy
             + dflash_draft_card_bytes(4u64, DFLASH_TAPS_CAP)
         assert resident == card - h4
-        // the full-width cap-2048 alternative: costs 272,629,760 B (vs 8,519,680 B suffix capture)
-        assert draft_taps_bytes(2048u64) == 272_629_760u64
-        let h2048 = dflash_headroom(card, main, kv_lane, 4u64, comfy, 2048u64)
-        assert h2048 == 9_324_096_716u64
-        assert h2048 >= DFLASH_HEADROOM_BYTES
-        assert h4 - h2048 == 264_110_080u64
-        assert draft_taps_bytes(2048u64) - taps == 264_110_080u64
+        // the cap-64 suffix-capture alternative: 8,519,680 B, i.e. 264,110,080 B less headroom
+        assert draft_taps_bytes(64u64) == 8_519_680u64
+        let h64 = dflash_headroom(card, main, kv_lane, 4u64, comfy, 64u64)
+        assert h64 == 9_588_206_796u64
+        assert h64 >= DFLASH_HEADROOM_BYTES
+        assert h64 - h4 == 264_110_080u64
+        assert taps - draft_taps_bytes(64u64) == 264_110_080u64
         // 16 lanes: the rule already fails before D2 (main + 16 KV + nvfp4 + scratch + comfy)
         assert !dflash_budget_ok(card, main, kv_lane, 16u64, comfy, 0u64)
         assert dflash_headroom(card, main, kv_lane, 16u64, comfy, DFLASH_TAPS_CAP) == 0u64
         assert dflash_ring_bytes() * 16u64 == 692_060_160u64
         // the check bites
         assert !dflash_budget_ok(card, main + 10u64 * 1024u64 * 1024u64 * 1024u64, kv_lane, 4u64, comfy, DFLASH_TAPS_CAP)
-        std.sys.Stdio.write_out("  r2d ring budget: rings/lane ${dflash_ring_bytes()} B x4=${rings4} B, taps(cap 64) ${taps} B, resident ${resident} B of ${card} B, headroom ${h4} B (>= 4 GiB); alt cap 2048 ${draft_taps_bytes(2048u64)} B headroom ${h2048} B\n") catch { _ => () }
+        std.sys.Stdio.write_out("  r2d ring budget: rings/lane ${dflash_ring_bytes()} B x4=${rings4} B, taps(cap 2048) ${taps} B, resident ${resident} B of ${card} B, headroom ${h4} B (>= 4 GiB); alt cap 64 ${draft_taps_bytes(64u64)} B headroom ${h64} B\n") catch { _ => () }
     }
 }
 
@@ -373,14 +373,15 @@ test "r2d ring cpu 4 (CPU): flag-off source -- commit path only behind the flag,
         assert r2r_count(dflash, "pub fn dflash_commit_lane(") == 1u64
         assert r2r_count(dflash, "pub fn dflash_commit_host(") == 1u64
         assert r2r_count(dflash, "priv fn dflash_host_product(") == 1u64
-        // the ring is allocated only by dflash_commit_lane, from the lazy branch
-        assert r2r_count(dflash, "dflash_ring_new()") == 2u64      // def + call in commit_lane
-        // two lazy branches: the stage-1 host ring in dflash_propose, the card ring in commit_lane
-        assert r2r_count(dflash, "if !ring.live {") == 2u64
+        // the ring is allocated only lazily: def + dflash_commit_lane + dflash_propose_card
+        assert r2r_count(dflash, "dflash_ring_new()") == 3u64
+        // lazy branches: the host oracle ring in dflash_propose, the card ring in commit_lane and
+        // the card ring in propose_card
+        assert r2r_count(dflash, "if !ring.live {") == 3u64
         assert dflash.contains("if !ring.live {\n        ring = dflash_ring_new()?\n    }")
         // the new kernel is launched only from dflash_commit
         assert r2r_count(dflash, "cuda.Gpu.dflash_ring_put(") == 1u64
-        assert r2r_count(dflash, "cuda.Gpu.res_norm64(") == 1u64
+        assert r2r_count(dflash, "cuda.Gpu.res_norm64(") == 4u64   // commit + 3 card block norms
         // the schedule never calls dflash_commit/dflash_ring_new/dflash_ring_put directly:
         // only the two gated helpers (chunk + step), which live behind `if dflash_on`
         assert r2r_count(lanes, "dflash_commit(") == 0u64

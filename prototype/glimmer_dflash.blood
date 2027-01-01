@@ -68,6 +68,11 @@ pub const DFLASH_NUM_GROUPS: u64 = EMBED / DFLASH_CONV_GROUP          // 416
 /// The conv projection's output width: 2 sides x taps x groups.
 pub const DFLASH_CONV_OUT: u64 = 2u64 * DFLASH_CONV_TAPS * DFLASH_NUM_GROUPS   // 1664
 pub const DFLASH_SEL_RANK: u64 = 256u64
+/// bf16 conv GEMM split-K: the row blocks x splits fill the card (26 x 6 = 156 of 170 SMs)
+/// instead of leaving the 26-block grid latency-bound (0.19 ms -> ~0.03 ms a call).
+pub const DFLASH_CONV_SPLIT: u64 = 6u64
+/// selector hidden projection split-K (4 row blocks x 8 = 32 blocks)
+pub const DFLASH_SEL_SPLIT: u64 = 8u64
 pub const DFLASH_SEL_TOPK: u64 = 16u64
 pub const DFLASH_WINDOW: u64 = 2048u64
 pub const DFLASH_N_HEAD: u64 = 32u64
@@ -814,12 +819,19 @@ pub fn dflash_ring_free(ring: DflashRing) -> () needs { cuda.Gpu } {
 // every capture is behind `if taps.live` so the flag-off path is a predictable branch only.
 // ------------------------------------------------------------------------------------------------
 
-/// The default tap scratch cap the schedules allocate: 64 rows a tap, the chunk-64 verify width
-/// (the 8-position chunk, the 4-lane step and the 8-lane step all fit under it). A wider prompt
-/// chunk captures only its last `min(rows, cap)` rows (suffix capture, `draft_taps_capture_rows`
-/// with a source row offset): see `docs/D2-GPU-DRAFT.md` section 7 for why the cap is 64 (the
-/// 2048-row alternative is 272,629,760 B and does not fit the measured free VRAM at 4 lanes).
-pub const DFLASH_TAPS_CAP: u64 = 64u64
+/// The default tap scratch cap the schedules allocate: 2048 rows a tap, the drafter's whole
+/// attention window (`DFLASH_WINDOW`), so a prompt chunk of the serving width (`CHUNK_WIDE`,
+/// 2048) commits every row and the ring's window is fully populated -- the basalt drafter's
+/// block-window attention over the 2048-position ring. The earlier cap of 64 (suffix capture,
+/// one commit call's width) left the window holding only the last 64 target positions, which
+/// is why the first served acceptance sat at 4.4-5.2 tokens a verify instead of the ~5.75 the
+/// reference sees. Cost: 272,629,760 B (5 x 2048 x EMBED f32), once per schedule; see
+/// `docs/D2-GPU-DRAFT.md` section 7 for the budget arithmetic.
+pub const DFLASH_TAPS_CAP: u64 = 2048u64
+
+/// Rows one `dflash_commit` call takes: its p64 products cap at 64 tokens. A wider committed
+/// chunk (`dflash_chunk_commit`) loops over pieces of this many rows.
+pub const DFLASH_TAP_COMMIT_ROWS: u64 = 64u64
 
 /// One environment: the tap scratch for the five tap layers.
 pub struct DraftTaps {
@@ -2037,7 +2049,7 @@ pub fn dflash_block_card_n(
     for l in 0..layers {
         // attention sublayer: conv prepare on the attention norm, pre-conv, q/k/v products
         cuda.Gpu.res_norm64(card.xn, card.x, card.norms, card_norm_attn_off(l), EMBED, rows, eps)?
-        cuda.Gpu.dflash_bf16_gemm(card.conv_a[l], card.xn, card.dyn, DFLASH_CONV_OUT, EMBED, rows, 1u64)?
+        cuda.Gpu.dflash_bf16_gemm(card.conv_a[l], card.xn, card.dyn, DFLASH_CONV_OUT, EMBED, rows, DFLASH_CONV_SPLIT)?
         cuda.Gpu.dflash_conv2(card.xn, card.dyn, card.base_a[l], card.bh, rows, 0u64, 0u64, 0u64)?
         let gq = dflash_group(df_blk(l, DF_ATTN_Q))
         let gk = dflash_group(df_blk(l, DF_ATTN_K))
@@ -2053,7 +2065,7 @@ pub fn dflash_block_card_n(
         cuda.Gpu.dflash_conv2(card.tmp, card.dyn, card.base_a[l], card.x, rows, 0u64, 1u64, 1u64)?
         // FFN sublayer: post-attention norm, conv prepare, pre-conv, gate/up, SwiGLU, down
         cuda.Gpu.res_norm64(card.xn, card.x, card.norms, card_norm_post_off(l), EMBED, rows, eps)?
-        cuda.Gpu.dflash_bf16_gemm(card.conv_f[l], card.xn, card.dyn, DFLASH_CONV_OUT, EMBED, rows, 1u64)?
+        cuda.Gpu.dflash_bf16_gemm(card.conv_f[l], card.xn, card.dyn, DFLASH_CONV_OUT, EMBED, rows, DFLASH_CONV_SPLIT)?
         cuda.Gpu.dflash_conv2(card.xn, card.dyn, card.base_f[l], card.bh, rows, 0u64, 0u64, 0u64)?
         let gg = dflash_group(df_blk(l, DF_FFN_GATE))
         let gu = dflash_group(df_blk(l, DF_FFN_UP))
@@ -2112,7 +2124,7 @@ pub fn dflash_propose_card(
     cuda.Gpu.copy_flat64(card.xh, 0u64, card.hf, EMBED, n_walk * EMBED)?
     dev_product64(dev, global_offset(G_OUTPUT), EMBED, VOCAB_ROWS, global_scale(G_OUTPUT),
         card.xh, card.logit, n_walk)?
-    cuda.Gpu.dflash_bf16_gemm(card.sel_h, card.xh, card.sel, DFLASH_SEL_RANK, EMBED, n_walk, 1u64)?
+    cuda.Gpu.dflash_bf16_gemm(card.sel_h, card.xh, card.sel, DFLASH_SEL_RANK, EMBED, n_walk, DFLASH_SEL_SPLIT)?
     cuda.Gpu.dflash_row_logprobs(card.logit, n_walk, VOCAB, card.picks, DFLASH_SEL_TOPK,
         card.lp, card.lp_scratch, VOCAB_ROWS)?
     // The candidate path after the anchor: the anchor rides as the f32 bit carrier of `first`.

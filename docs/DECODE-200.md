@@ -92,6 +92,8 @@ Secondary targets (same program):
 | n-gram, periodic 458 prompt | 6.76 | 47.6 ms | 141-142 |
 | n-gram, general prose | 1.1-2.4 | 47.6 ms | 44-64 |
 | basalt + DFlash, same pack | 5.75 (75% node acceptance) | **~15.4 ms** | 373 @2158; 299.6/392.2 @1k/4k |
+| systole + DFlash-2 (K=W=16, full-window ring), served A/B 2027-01-01 | **12.6 / 10.5 / 10.5** @~1k/4k/16k | ~48 ms cycle (verify + propose + host) | **242.7 / 208.9 / 210.2** @~1k/4k/16k |
+| systole + DFlash-2, final (attn rewrite + wide commit), 2027-01-01 | **12.6 / 10.5 / 12.6** @~1k/4k/16k | ~42 ms cycle (verify + propose + host) | **275.4 / 261.2 / 310.5** @~1k/4k/16k |
 
 - The budget for 200 tok/s is **5.0 ms per output token**: tokens-per-verify 4 → verify ≤ 20 ms;
   5 → ≤ 25 ms; 6 → ≤ 30 ms. Today the verify step is 47.6 ms — 2.4x an eager step, +28 ms
@@ -197,21 +199,19 @@ construction); basalt serves it as `--spec 16`.
 Milestones: M2a DFlash chain at today's verify cost → 85-125 tok/s @1-4k; M2b tree + p-min +
 batched propose; M3 D1 + D2 → **≥ 200 tok/s @1-4k**.
 
-Status (2026-12-31 19:50 EST, draft PR #111 @ `b5d4aed`): **D2-1..D2-2** landed on
-`d2/dflash-rebase`, rebased onto main `65dc5b0`. Stage 1: `DraftTaps` + hooks after layers
-1/13/25/37/49 (pass-0 predicate; CPU 4/4; GPU g1 empty taps inert, g2 finite taps, g3 with
-`BLOOD_LOOP=on` PASS). Stage 2: card fp16 ring `[5][2112][8][128]` k+v (43,253,760 B/lane),
-`dflash_ring_put` kernel (k_norm, NeoX rope base 500000, fp16 store), commit path (5x
-`gemm_nvfp4_p64` fc + sum -> `res_norm64` hidden_norm -> 5x2 kv p64 -> ring put), lane
-chunk/step commit wiring, budget arm (4 lanes: headroom 8,899,226,828 B of 33,670,758,400 B),
-wide-chunk decision = suffix capture cap 64; gates `zz_r2d_ring -k "r2d ring"` 7/7 (g-ring k
-rel_rms 3.0e-4 / v 2.9e-4 vs the host oracle on 209 rows, worst abs 0.0058 / 0.0173;
-g-attn-context; g-budget), CPU gates 4/4. Stage 3a (block kernels `dflash_bf16_gemm`,
-`dflash_conv2`, `dflash_qk_prepare`, `dflash_attn` + gates) is in progress; stage 3b block
-forward on card, stage 4 selector + head, stage 5 verify wiring + served A/B remain.
-`BLOOD_SPEC_DRAFT` stays off; the flag-on path still uses the host `dflash_propose` scaffold
-(~3.8 s/verify) and the host f32 ring. 200 tok/s at fold-on W=8 needs a >= 6/8 tokens per
-window.
+Status (2027-01-01, draft PR #111): the GPU drafter is wired end to end and beats the prod
+n-gram seat on the served A/B: with the full-window ring (cap-2048 taps), split-K bf16
+conv/selector GEMMs, the `dflash_attn` rewrite (4 dims a lane, 4 positions an iteration) and
+the wide prompt commit (a4 GEMMs over the 2048-row window, older prompt rows skipped), DFlash
+K=W=16 accepts **10.5-12.6 tokens a verify** and serves **275.4 / 261.2 / 310.5 tok/s** at
+~1k / 4k / 12k-16k prompt tokens single stream (`docs/D2-GPU-DRAFT.md` section 8; natural
+prose, gen 64 greedy, prod env, 4-lane server, in-lane decode rate). The same prompt class at
+n-gram prod settings: 193.0 / 176.6 / 178.3. Prefill is back to base parity (clean:
+3390 / 4289 / 5269 vs 3340 / 4277 / 5178 tok/s at ~1k / ~3k / ~12k tokens) after the
+prompt-commit launch cost was found (section 8.1) and removed. Gates: g2 token-identical at
+K=W=16 (plen 2100/4200), block gates passed, `quick_eval` 23/24 (logic/zebra at the 3072 cap,
+as before). Remaining: merge to main, seat env flip (`BLOOD_SPEC_DRAFT=1 BLOOD_SPEC_K=16
+BLOOD_SPEC_W=16`), seat A/B + `quick_eval` on the seat, then tree / p-min (D2-5).
 Multi-lane: per-lane draft state; spec on all 4 lanes concurrently; gate aggregate ≥ 2x 169.2;
 8/16-lane opt-in unchanged; `BLOOD_PREFIX_POOL` unaffected (D4a covers the interaction).
 

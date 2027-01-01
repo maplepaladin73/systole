@@ -181,7 +181,7 @@ test "r2d arm 2 (CPU, pack): the dflash group table and geometry match the pack'
         assert dflash_ring_cells() == 2112u64
         assert dflash_ring_bytes() == 43_253_760u64
         assert dflash_ring_bytes() * 4u64 == 173_015_040u64
-        assert draft_taps_bytes(DFLASH_TAPS_CAP) == 8_519_680u64
+        assert draft_taps_bytes(DFLASH_TAPS_CAP) == 272_629_760u64
         std.sys.Stdio.write_out("  PASS: 125 dflash groups match meta; weights ${dflash_weights_bytes()} B (nvfp4 ${dflash_nvfp4_bytes()} B, raw ${dflash_raw_bytes()} B)\n")?
     }
 }
@@ -223,26 +223,26 @@ test "r2d arm 3 (CPU): the budget -- main group + dflash groups + KV + scratch +
     // lanes' fp16 rings and the tap scratch at the shipped cap (suffix capture, cap 64).
     let off = main + kv_lane * 4u64 + DFLASH_SCRATCH_BYTES + comfy
     let rings4 = dflash_ring_bytes() * 4u64
-    let taps64 = draft_taps_bytes(DFLASH_TAPS_CAP)
+    let taps = draft_taps_bytes(DFLASH_TAPS_CAP)
     assert rings4 == 173_015_040u64
-    assert taps64 == 8_519_680u64
+    assert taps == 272_629_760u64
     assert dflash_draft_card_bytes(4u64, DFLASH_TAPS_CAP)
-        == dflash_nvfp4_bytes() + rings4 + taps64
+        == dflash_nvfp4_bytes() + rings4 + taps
     let on = off + dflash_draft_card_bytes(4u64, DFLASH_TAPS_CAP)
     assert on + DFLASH_HEADROOM_BYTES <= card
     let headroom = dflash_headroom(card, main, kv_lane, 4u64, comfy, DFLASH_TAPS_CAP)
     assert headroom == card - on
     assert headroom >= DFLASH_HEADROOM_BYTES
-    assert headroom == 9_588_206_796u64
-    // the 2048-row tap alternative (what a full-context prompt chunk would need): it still
-    // passes the 4 GiB rule at 4 lanes (headroom 9,324,096,716 B) but costs 272,629,760 B --
-    // 261,241,600 B more than suffix capture, which the measured ~2.1 GB free at 4 lanes does
-    // not have (docs/D2-GPU-DRAFT.md section 7).
-    assert draft_taps_bytes(2048u64) == 272_629_760u64
-    let headroom2048 = dflash_headroom(card, main, kv_lane, 4u64, comfy, 2048u64)
-    assert headroom2048 == 9_324_096_716u64
-    assert headroom2048 >= DFLASH_HEADROOM_BYTES
-    assert headroom - headroom2048 == 264_110_080u64
+    assert headroom == 9_324_096_716u64
+    // the cap-64 suffix-capture alternative the first served runs used: it keeps the whole thing
+    // 264,110,080 B smaller (headroom 9,588,206,796 B) but leaves the drafter's window holding
+    // only the last 64 target positions; the shipped cap 2048 still passes the 4 GiB rule at
+    // 4 lanes (docs/D2-GPU-DRAFT.md section 7).
+    assert draft_taps_bytes(64u64) == 8_519_680u64
+    let headroom64 = dflash_headroom(card, main, kv_lane, 4u64, comfy, 64u64)
+    assert headroom64 == 9_588_206_796u64
+    assert headroom64 >= DFLASH_HEADROOM_BYTES
+    assert headroom64 - headroom == 264_110_080u64
     // 16 lanes: the rule already fails on the 16 KV pairs at the full context before D2 (main +
     // 16 KV + dflash nvfp4 + scratch + comfy = 40,653,263,668 B > the 32 GiB card), and the
     // rings (+692,060,160 B) and taps (+8,519,680 B) only widen the gap: the 4 GiB rule does
@@ -252,8 +252,8 @@ test "r2d arm 3 (CPU): the budget -- main group + dflash groups + KV + scratch +
     assert dflash_ring_bytes() * 16u64 == 692_060_160u64
     // sanity: the check bites -- 10 GiB more resident must fail it
     assert !dflash_budget_ok(card, main + 10u64 * 1024u64 * 1024u64 * 1024u64, kv_lane, 4u64, comfy, DFLASH_TAPS_CAP)
-    std.sys.Stdio.write_out("  r2d budget: main ${main} B, kv/lane ${kv_lane} B x4, dflash on card ${dflash_nvfp4_bytes()} B, rings/lane ${dflash_ring_bytes()} B x4=${rings4}, taps ${taps64}, headroom ${headroom} B (>= 4 GiB)\n") catch { _ => () }
-    std.sys.Stdio.write_out("  r2d budget alt: cap 2048 taps ${draft_taps_bytes(2048u64)} B, headroom ${headroom2048} B; 16 lanes: rule fails before D2, +${rings4 * 4u64 + taps64} B from D2\n") catch { _ => () }
+    std.sys.Stdio.write_out("  r2d budget: main ${main} B, kv/lane ${kv_lane} B x4, dflash on card ${dflash_nvfp4_bytes()} B, rings/lane ${dflash_ring_bytes()} B x4=${rings4}, taps ${taps}, headroom ${headroom} B (>= 4 GiB)\n") catch { _ => () }
+    std.sys.Stdio.write_out("  r2d budget alt: cap 64 taps ${draft_taps_bytes(64u64)} B, headroom ${headroom64} B; 16 lanes: rule fails before D2, +${rings4 * 4u64 + taps} B from D2\n") catch { _ => () }
     }
 }
 
