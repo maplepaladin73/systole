@@ -202,6 +202,11 @@ pub struct Pace {
     /// schedule (DraftTaps, glimmer_dflash.blood). `live` false with the flag unset, so the
     /// stock path allocates nothing.
     pub dflash_taps: DraftTaps,
+    /// D2 stage 5: the card-resident DFlash drafter (bf16 conv/selector tensors + the 16-row block
+    /// scratch, glimmer_dflash.blood `DflashCard`), built lazily on the first propose under the
+    /// flag and shared by every lane (proposals run one at a time in the schedule). Empty with
+    /// the flag unset.
+    pub dflash_card: DflashCard,
 }
 
 /// A fresh schedule: step 0, no chunk yet, every lane due at once.
@@ -222,6 +227,7 @@ pub fn pace_new() -> Pace {
             phase_time_off(), phase_time_off(), phase_time_off(), phase_time_off()],
         dflash_w: dflash_w_empty(),
         dflash_taps: draft_taps_empty(),
+        dflash_card: dflash_card_empty(),
     }
 }
 
@@ -665,6 +671,13 @@ pub fn batch_step_duty(
     if dflash_on && !pace.dflash_taps.live {
         pace.dflash_taps = draft_taps_new(DFLASH_TAPS_CAP)?
     }
+    // stage 5 fix: the tap commit path (`dflash_commit`) needs the host BF16 drafter weights too, and the
+    // first commit is the first prompt chunk -- before any propose. Load them with the taps here;
+    // the propose branch's own lazy load below stays as the fallback for a schedule that admits a
+    // verify without a chunk.
+    if dflash_on && !pace.dflash_w.live {
+        pace.dflash_w = dflash_host_load(p, g)?
+    }
     let taps = pace.dflash_taps
     for i in 0..4u64 {
         pace.timing[i].on = timing_on
@@ -908,8 +921,8 @@ pub fn batch_step_duty(
                     argmax(slots[chunk_at].logits.view_of()).to_u32()
                 }
                 let r64 = lctx.r64.clone()
-                let d = dflash_propose(dev, p, g, pace.dflash_w, mut slots[chunk_at].dflash_ref, r64,
-                    first, slots[chunk_at].pos, first, k)?
+                let d = dflash_propose_card(dev, p, g, pace.dflash_w, mut pace.dflash_card,
+                    mut slots[chunk_at].dflash, mut r64, first, slots[chunk_at].pos, first, k)?
                 // s64 fix: never feed a zero-length draft to the verify -- a drafter that
                 // produced no proposal falls back to the n-gram/stored-logits draft path
                 // (draft[0] is the lane's own stored-logits token either way), so spec_tokens,
@@ -1387,6 +1400,13 @@ pub fn batch_step_duty8(
     if dflash_on && !pace.dflash_taps.live {
         pace.dflash_taps = draft_taps_new(DFLASH_TAPS_CAP)?
     }
+    // stage 5 fix: the tap commit path (`dflash_commit`) needs the host BF16 drafter weights too, and the
+    // first commit is the first prompt chunk -- before any propose. Load them with the taps here;
+    // the propose branch's own lazy load below stays as the fallback for a schedule that admits a
+    // verify without a chunk.
+    if dflash_on && !pace.dflash_w.live {
+        pace.dflash_w = dflash_host_load(p, g)?
+    }
     let taps = pace.dflash_taps
     for i in 0..LANES8 {
         pace.timing[i].on = timing_on
@@ -1574,8 +1594,8 @@ pub fn batch_step_duty8(
                     argmax(slots[chunk_at].logits.view_of()).to_u32()
                 }
                 let r64 = lctx.r64.clone()
-                let d = dflash_propose(dev, p, g, pace.dflash_w, mut slots[chunk_at].dflash_ref, r64,
-                    first, slots[chunk_at].pos, first, k)?
+                let d = dflash_propose_card(dev, p, g, pace.dflash_w, mut pace.dflash_card,
+                    mut slots[chunk_at].dflash, mut r64, first, slots[chunk_at].pos, first, k)?
                 // s64 fix: never feed a zero-length draft to the verify -- a drafter that
                 // produced no proposal falls back to the n-gram/stored-logits draft path
                 // (draft[0] is the lane's own stored-logits token either way), so spec_tokens,
@@ -1920,6 +1940,13 @@ pub fn batch_step_duty16(
     if dflash_on && !pace.dflash_taps.live {
         pace.dflash_taps = draft_taps_new(DFLASH_TAPS_CAP)?
     }
+    // stage 5 fix: the tap commit path (`dflash_commit`) needs the host BF16 drafter weights too, and the
+    // first commit is the first prompt chunk -- before any propose. Load them with the taps here;
+    // the propose branch's own lazy load below stays as the fallback for a schedule that admits a
+    // verify without a chunk.
+    if dflash_on && !pace.dflash_w.live {
+        pace.dflash_w = dflash_host_load(p, g)?
+    }
     let taps = pace.dflash_taps
     for i in 0..LANES16 {
         pace.timing[i].on = timing_on
@@ -2107,8 +2134,8 @@ pub fn batch_step_duty16(
                     argmax(slots[chunk_at].logits.view_of()).to_u32()
                 }
                 let r64 = lctx.r64.clone()
-                let d = dflash_propose(dev, p, g, pace.dflash_w, mut slots[chunk_at].dflash_ref, r64,
-                    first, slots[chunk_at].pos, first, k)?
+                let d = dflash_propose_card(dev, p, g, pace.dflash_w, mut pace.dflash_card,
+                    mut slots[chunk_at].dflash, mut r64, first, slots[chunk_at].pos, first, k)?
                 // s64 fix: never feed a zero-length draft to the verify -- a drafter that
                 // produced no proposal falls back to the n-gram/stored-logits draft path
                 // (draft[0] is the lane's own stored-logits token either way), so spec_tokens,

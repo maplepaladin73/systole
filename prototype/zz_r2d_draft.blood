@@ -297,9 +297,14 @@ test "r2d arm 4 (CPU): flag-off, the schedule is origin/main's call graph — no
         assert r2d_count(lanes, "dflash_ring_new(") == 0u64
         assert r2d_count(lanes, "dflash_ring_put(") == 0u64
         assert r2d_count(lanes, "} else if smp {") == 3u64
-        assert r2d_count(lanes, "dflash_propose(") == 3u64
-        assert r2d_count(lanes, "dflash_host_load(") == 3u64
-        assert r2d_count(lanes, "pace.dflash_w = dflash_host_load(p, g)?") == 3u64
+        // stage 5: the schedule's three verify arms call the card propose; the host oracle
+        // `dflash_propose(` is gone from the lanes file
+        assert r2d_count(lanes, "dflash_propose_card(") == 3u64
+        assert r2d_count(lanes, "dflash_propose(") == 0u64
+        assert r2d_count(lanes, "dflash_host_load(") == 6u64
+        // stage 5 fix: the weights load with the taps at the three init sites as well, so the
+        // first prompt-chunk commit has them; 3 init sites + the 3 propose fallbacks = 6
+        assert r2d_count(lanes, "pace.dflash_w = dflash_host_load(p, g)?") == 6u64
         // the inert flag-off state: the empty ring/weights allocate nothing
         let e = dflash_ring_empty()
         assert !e.live && e.cells == 0u64 && e.from == 0u64 && e.end == 0u64
