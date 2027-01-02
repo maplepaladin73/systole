@@ -1,0 +1,102 @@
+/// Plan D gate: `forward_prefill64`'s `head_all` arm (the W=16 verify path).
+///
+/// `head_batch = true` replaces the per-row copy + `res_softcap` + download loop with one
+/// `res_softcap` launch over all `rows * VOCAB_ROWS` logits and one download. The cap is
+/// elementwise and the kernel body is unchanged, so the logits must be bit-identical; the
+/// gate also times both arms on the same 16 tokens and asserts the batched arm is faster.
+///
+/// Command (GPU window; BLOOD_PACK set):
+///   BLOOD_PACK=<pack> blood test zz_s63_head_batch.blood --release --show-output
+namespace glimmer
+
+priv fn s63_bits_mismatch(a: [f32], b: [f32], n: u64) -> u64 {
+    let c = 0u64
+    for i in 0..n {
+        if a[i].to_bits() != b[i].to_bits() { c = c + 1u64 }
+    }
+    c
+}
+
+priv fn s63_median3(a: u64, b: u64, c: u64) -> u64 {
+    if a <= b && b <= c || c <= b && b <= a { return b }
+    if b <= a && a <= c || c <= a && a <= b { return a }
+    return c
+}
+
+test "s63 head batch (CPU): flag helper reads the environment like the other knobs" {
+    provide { std.sys.Host } {
+        assert head_batch_on() == env_on(std.sys.Env.var("BLOOD_HEAD_BATCH"))
+        assert env_on(Option.Some("on")) && env_on(Option.Some("1"))
+        assert env_on(Option.Some("true")) && env_on(Option.Some("yes"))
+        assert !env_on(Option.Some("off")) && !env_on(Option.None) && !env_on(Option.Some(""))
+    }
+}
+
+test "s63 head batch (GPU): 16-row prefill64 head_all arms bit-identical, batched faster" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let r64 = res64_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+
+        let toks: Vec<u32> = Vec.with_capacity(16u64)
+        let base: [u32; 16] = [954u32, 7963u32, 323u32, 11698u32, 373u32, 13796u32, 6996u32,
+            4242u32, 279u32, 6212u32, 411u32, 1584u32, 1169u32, 315u32, 7412u32, 271u32]
+        for i in 0..16u64 { toks.push(base[i]) }
+        let tail: Vec<f32> = Vec.with_capacity(0u64)
+        let ph = phase_time_off()
+        let empty = draft_taps_empty()
+
+        let a0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let b0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let ref = forward_prefill64(mut r64, mut a0, dev, p, g, toks.view_of(), 0u64,
+            r0.norms, r0.onorm, false, true, mut tail, mut ph, 0u64, false, true, false, false,
+            false, false, CHUNK_WIDE, empty, false) catch { failure => { p.close()?; fail failure } }
+        let sub = forward_prefill64(mut r64, mut b0, dev, p, g, toks.view_of(), 0u64,
+            r0.norms, r0.onorm, false, true, mut tail, mut ph, 0u64, false, true, false, false,
+            false, false, CHUNK_WIDE, empty, true) catch { failure => { p.close()?; fail failure } }
+        let diff = s63_bits_mismatch(ref.view_of(), sub.view_of(), 16u64 * VOCAB_ROWS)
+        std.sys.Stdio.write_out("  s63 parity: bit mismatches ${diff} over ${16u64 * VOCAB_ROWS} logits\n") catch { _ => () }
+        assert diff == 0u64
+
+        // Rate: warm one cache per arm, then median of 3 calls each (same 16 tokens, pos 0).
+        let c0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let d0 = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch { failure => { p.close()?; fail failure } }
+        let _ = forward_prefill64(mut r64, mut c0, dev, p, g, toks.view_of(), 0u64,
+            r0.norms, r0.onorm, false, true, mut tail, mut ph, 0u64, false, true, false, false,
+            false, false, CHUNK_WIDE, empty, false) catch { failure => { p.close()?; fail failure } }
+        let _ = forward_prefill64(mut r64, mut d0, dev, p, g, toks.view_of(), 0u64,
+            r0.norms, r0.onorm, false, true, mut tail, mut ph, 0u64, false, true, false, false,
+            false, false, CHUNK_WIDE, empty, true) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let off: [u64; 3] = [0u64, 0u64, 0u64]
+        let on: [u64; 3] = [0u64, 0u64, 0u64]
+        for k in 0..3u64 {
+            let t0 = std.sys.Clock.now()
+            let _ = forward_prefill64(mut r64, mut c0, dev, p, g, toks.view_of(), 0u64,
+                r0.norms, r0.onorm, false, true, mut tail, mut ph, 0u64, false, true, false, false,
+                false, false, CHUNK_WIDE, empty, false) catch { failure => { p.close()?; fail failure } }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+            off[k] = std.sys.Clock.now() - t0
+            let t1 = std.sys.Clock.now()
+            let _ = forward_prefill64(mut r64, mut d0, dev, p, g, toks.view_of(), 0u64,
+                r0.norms, r0.onorm, false, true, mut tail, mut ph, 0u64, false, true, false, false,
+                false, false, CHUNK_WIDE, empty, true) catch { failure => { p.close()?; fail failure } }
+            cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+            on[k] = std.sys.Clock.now() - t1
+        }
+        let off_ms = s63_median3(off[0u64], off[1u64], off[2u64]).to_f32() / 1.0e6f32
+        let on_ms = s63_median3(on[0u64], on[1u64], on[2u64]).to_f32() / 1.0e6f32
+        std.sys.Stdio.write_out("  s63 rate: head_all off ${off_ms} ms, batched ${on_ms} ms (${off_ms / on_ms}x)\n") catch { _ => () }
+        assert on_ms < off_ms
+        kv_free(a0)
+        kv_free(b0)
+        kv_free(c0)
+        kv_free(d0)
+        p.close()?
+    }
+}
