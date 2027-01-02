@@ -76,6 +76,34 @@ test "s34 the verify width and the draft cap clamp to each other" {
     assert spec_k_eff(16u64, spec_w_clamp(16u64, 1000u64, 990u64)) == 10u64
 }
 
+test "s34 adaptive verify width keeps the base unless measured acceptance is poor" {
+    // Flag off is the fixed-width contract; no evidence and a fold-paying lane stay at the base.
+    assert spec_w_for(false, 16u64, 0u64, 0u64) == 16u64
+    assert spec_w_for(true, 16u64, 0u64, 0u64) == 16u64
+    assert spec_w_for(true, 16u64, 10u64, 20u64) == 16u64
+    assert spec_w_for(true, 16u64, 10u64, 30u64) == 16u64
+    // A measured low-acceptance lane falls back to the stock eight-row verify.
+    assert spec_w_for(true, 16u64, 10u64, 19u64) == PREFILL_K
+    assert spec_w_for(true, 8u64, 10u64, 19u64) == PREFILL_K
+    // The flag parser mirrors the shared boolean env rule, defaulting off.
+    provide { std.sys.Host } {
+        assert spec_w_adaptive_on() == env_on(std.sys.Env.var("BLOOD_SPEC_W_ADAPTIVE"))
+    }
+    assert !env_on(Option.None)
+}
+
+test "s34 adaptive width is wired into all three verify schedules and the startup banner" {
+    provide { std.sys.Host } {
+        let lanes = std.sys.Fs.read_text("glimmer_lanes.blood")?
+        let parts = lanes.split("let spec_w = spec_w_for(")
+        assert parts.len() - 1u64 == 3u64
+        let parts2 = lanes.split("let spec_w_adaptive = spec_w_adaptive_on()")
+        assert parts2.len() - 1u64 == 3u64
+        let serve = std.sys.Fs.read_text("glimmer_serve4.blood")?
+        assert serve.contains("BLOOD_SPEC_W_ADAPTIVE=")
+    }
+}
+
 test "s34 the verify chunk's tokens: stock pads by default, the draft where it reaches under BLOOD_SPEC_FEED" {
     let draft: Vec<u32> = Vec.with_capacity(3u64)
     for t in [10u32, 11u32, 12u32] {

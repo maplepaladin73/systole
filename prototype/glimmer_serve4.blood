@@ -1650,7 +1650,8 @@ fn serve_lanes(port: i32, lanes: u64)
         let sg4 = spec_gate_env()
         let so4 = if spec_fold_on() { "on" } else { "off" }
         let sd4 = if spec_default_on() { "on" } else { "off" }
-        std.sys.Stdio.write_out("  spec: BLOOD_SPEC_K=${spec_k4} BLOOD_SPEC_W=${spec_w4} BLOOD_SPEC_ALWAYS=${sa4} BLOOD_SPEC_FEED=${sf4} BLOOD_SPEC_GATE=${sg4} BLOOD_SPEC_FOLD=${so4} BLOOD_SPEC_DEFAULT=${sd4} (${spec_default_note4(sd4)})\n") catch { _ => () }
+        let swa4 = if spec_w_adaptive_on() { "on" } else { "off" }
+        std.sys.Stdio.write_out("  spec: BLOOD_SPEC_K=${spec_k4} BLOOD_SPEC_W=${spec_w4} BLOOD_SPEC_W_ADAPTIVE=${swa4} BLOOD_SPEC_ALWAYS=${sa4} BLOOD_SPEC_FEED=${sf4} BLOOD_SPEC_GATE=${sg4} BLOOD_SPEC_FOLD=${so4} BLOOD_SPEC_DEFAULT=${sd4} (${spec_default_note4(sd4)})\n") catch { _ => () }
         let pick = sched.pick
         let base_duty = sched.duty
         let target_ms = sched.target_ms
