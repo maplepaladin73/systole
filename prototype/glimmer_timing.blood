@@ -229,6 +229,13 @@ pub fn head_last_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_HEAD_LAST"))
 }
 
+/// Plan D BLOOD_HEAD_BATCH=on: `forward_prefill64`'s `head_all` arm caps every row in one
+/// `res_softcap` launch and downloads the whole matrix once, instead of the per-row
+/// copy+cap+download loop (W=16 verify path; bit-identical logits).
+pub fn head_batch_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_HEAD_BATCH"))
+}
+
 /// BLOOD_HOST_TIMING=on (s29): time the HOST side of the per-chunk path -- the token-row dequant,
 /// the rope build/uploads, each launch region's enqueue time, the alloc, the head drain and the
 /// step -- with clock reads only (no syncs added), print one line per chunk and one total per lane.

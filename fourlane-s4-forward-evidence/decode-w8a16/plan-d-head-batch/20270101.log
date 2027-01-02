@@ -1,0 +1,6 @@
+query-v2 test scope=local release=true
+glimmer.s63 head batch (GPU): 16-row prefill64 head_all arms bit-identical, batched faster (depth 0, Direct) release
+  pass cases=1
+  s63 parity: bit mismatches 0 over 3233792 logits
+  s63 rate: head_all off 29.181925 ms, batched 28.92134 ms (1.0090101x)
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

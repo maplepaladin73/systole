@@ -1027,7 +1027,7 @@ pub fn batch_step_duty(
                 forward_prefill64(mut r64, mut kv0, dev, p, g, tokens.view_of(),
                     slots[chunk_at].pos, r0.norms, r0.onorm, false, true,
                     mut phases, mut tc, chunk_at, vw > CHUNK64, true, fuse_on, embd_batch,
-                    embd_gpu, rope_async, CHUNK_WIDE, taps)?
+                    embd_gpu, rope_async, CHUNK_WIDE, taps, head_batch_on())?
             }
             if dflash_on {
                 dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, r64.clone(), taps,
@@ -1731,7 +1731,7 @@ pub fn batch_step_duty8(
                 forward_prefill64(mut r64, mut kv0, dev, p, g, tokens.view_of(),
                     slots[chunk_at].pos, r0.norms, r0.onorm, false, true,
                     mut phases, mut tc, chunk_at, vw > CHUNK64, true, fuse_on, embd_batch,
-                    embd_gpu, rope_async, CHUNK_WIDE, taps)?
+                    embd_gpu, rope_async, CHUNK_WIDE, taps, head_batch_on())?
             }
             if dflash_on {
                 dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, r64.clone(), taps,
@@ -2313,7 +2313,7 @@ pub fn batch_step_duty16(
                 forward_prefill64(mut r64, mut kv0, dev, p, g, tokens.view_of(),
                     slots[chunk_at].pos, r0.norms, r0.onorm, false, true,
                     mut phases, mut tc, chunk_at, vw > CHUNK64, true, fuse_on, embd_batch,
-                    embd_gpu, rope_async, CHUNK_WIDE, taps)?
+                    embd_gpu, rope_async, CHUNK_WIDE, taps, head_batch_on())?
             }
             if dflash_on {
                 dflash_chunk_commit(dev, mut pace, mut slots, chunk_at, r64.clone(), taps,

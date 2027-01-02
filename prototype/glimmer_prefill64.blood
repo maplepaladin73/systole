@@ -700,6 +700,7 @@ pub fn forward_prefill64(
     rope_async: bool = false,
     wide: u64 = CHUNK_WIDE,
     taps: DraftTaps = draft_taps_empty(),
+    head_batch: bool = false,
 ) -> Vec<f32>
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, cuda.Gpu, libm.Math, std.sys.Clock }
     fails { std.sys.IoError, pack.Status, pack.ShapeError, cuda.Error, KvError, LoadError } {
@@ -788,11 +789,20 @@ pub fn forward_prefill64(
             cuda.Gpu.res_norm64(r.m, r.resid, onorm, 0u64, EMBED, rows, RMS_EPS)?
             dev_matvec_into64(dev, global_offset(G_OUTPUT), ko, ro, global_scale(G_OUTPUT),
                 r.m, r.logit, rows, a4w, r.a4_codes, r.a4_scales, r.a4_gs)?
-            // out_mod * tanh(cap * x / out_mod): the shipped one-row cap, once a row
-            for j in 0..rows {
-                cuda.Gpu.copy_flat64(r.o, 0u64, r.logit, j * VOCAB_ROWS, VOCAB_ROWS)?
-                cuda.Gpu.res_softcap(r.o, r.o, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
-                cuda.Gpu.download_at(mut out.view_of_mut(), j * VOCAB_ROWS, r.o, 0u64, VOCAB_ROWS)?
+            // out_mod * tanh(cap * x / out_mod): the shipped one-row cap, once a row.
+            // BLOOD_HEAD_BATCH=on (Plan D): the cap is elementwise, so one launch over the whole
+            // row matrix and one download replace the per-row copy+cap+download loop; the logits
+            // are bit-identical.
+            if head_batch {
+                cuda.Gpu.res_softcap(r.logit, r.logit, rows * VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                cuda.Gpu.download_at(mut out.view_of_mut(), 0u64, r.logit, 0u64,
+                    rows * VOCAB_ROWS)?
+            } else {
+                for j in 0..rows {
+                    cuda.Gpu.copy_flat64(r.o, 0u64, r.logit, j * VOCAB_ROWS, VOCAB_ROWS)?
+                    cuda.Gpu.res_softcap(r.o, r.o, VOCAB_ROWS, OUT_MULT, LOGIT_CAP)?
+                    cuda.Gpu.download_at(mut out.view_of_mut(), j * VOCAB_ROWS, r.o, 0u64, VOCAB_ROWS)?
+                }
             }
         } else {
             // Only the last position's row is wanted (the decode step that follows reads the last

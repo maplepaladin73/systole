@@ -5965,3 +5965,22 @@ removing work. The 1,114 host syncs counted in the X-ray trace are outside this 
 Neither lever is wired. The negative result matches the earlier CUDA-graph findings
 (WORKPLAN-1.1, #98, and `zz_graph_probe`). Technique credit: CUDA graphs, NVIDIA CUDA
 Programming Guide; the probes, timings and interpretation are our own.
+
+### 9.12 Plan D: one batched softcap and download for the 16-row head (`BLOOD_HEAD_BATCH`)
+
+`forward_prefill64`'s `head_all` arm (the W=16 verify path; the W=8 verify head already uses
+the batched on-card argmax path from D1a) capped and downloaded each row separately: copy a
+row to `r.o`, call `res_softcap`, `download_at` it, sixteen times. `BLOOD_HEAD_BATCH=on`
+(default off) runs one `res_softcap` over `rows * VOCAB_ROWS` and one download of the whole
+matrix; the cap is elementwise and the kernel body is unchanged, so the logits are
+bit-identical. The three W>8 verify call sites pass `head_batch_on()`; the default W=8 path
+does not go through `forward_prefill64` and is unaffected.
+
+Gate `zz_s63_head_batch` (GPU window 2027-01-01 22:06 EST; parity and rate PASS, CPU env
+arm PASS): **0 bit mismatches** over 3,233,792 logits (16 x 202,112); same 16 tokens at pos
+0, median of 3 after warm: **29.182 -> 28.921 ms** (1.009x, 0.26 ms per 16-row chunk).
+Evidence and commands: `fourlane-s4-forward-evidence/decode-w8a16/plan-d-head-batch/`.
+The saving is small because the head is a small share of a 16-row 52-layer chunk; the gain
+is the 15 fewer copies, caps and synchronous downloads. This completes the 16-row softcap
+batching item in the D row; no technique credit beyond the repo's existing `res_softcap`
+and `download_at` calls.
