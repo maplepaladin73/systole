@@ -679,7 +679,8 @@ pub fn batch_step_duty(
     // (BLOOD_SPEC_FEED, default off = the stock greedy-token pads) and whether a verify ignores the
     // duty gate (BLOOD_SPEC_ALWAYS, default off = every chunk duty-gated). With none set this
     // iteration is the stock one.
-    let spec_w = spec_w_env()
+    let spec_w_base = spec_w_env()
+    let spec_w_adaptive = spec_w_adaptive_on()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
     // s49: the multi-lane gate (BLOOD_SPEC_GATE): a verify is its own weight pass for one lane,
@@ -930,6 +931,8 @@ pub fn batch_step_duty(
             // W=16 verify near the context end needs sixteen where the stock eight needed eight).
             // The draft cap then clamps to that width, so draft, tokens and rows all agree in
             // length. With the default width this is the stock 8 either way.
+            let spec_w = spec_w_for(spec_w_adaptive, spec_w_base,
+                pace.timing[chunk_at].spec_runs, pace.timing[chunk_at].spec_toks)
             let vw = spec_w_clamp(spec_w, kv_cap_lane(kv0, chunk_at), slots[chunk_at].pos)
             let k = spec_k_eff(k_base, vw)
             let m = slots[chunk_at].out.len()
@@ -1449,7 +1452,8 @@ pub fn batch_step_duty8(
     let embd_gpu = embd_gpu_on()
     let rope_async = rope_async_on()
     // s34: the spec tuning flags, same defaults as the four-lane schedule's.
-    let spec_w = spec_w_env()
+    let spec_w_base = spec_w_env()
+    let spec_w_adaptive = spec_w_adaptive_on()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
     // s49: the multi-lane gate (BLOOD_SPEC_GATE): a verify is its own weight pass for one lane,
@@ -1642,6 +1646,8 @@ pub fn batch_step_duty8(
             // W=16 verify near the context end needs sixteen where the stock eight needed eight).
             // The draft cap then clamps to that width, so draft, tokens and rows all agree in
             // length. With the default width this is the stock 8 either way.
+            let spec_w = spec_w_for(spec_w_adaptive, spec_w_base,
+                pace.timing[chunk_at].spec_runs, pace.timing[chunk_at].spec_toks)
             let vw = spec_w_clamp(spec_w, kv_cap_lane(kv0, chunk_at), slots[chunk_at].pos)
             let k = spec_k_eff(k_base, vw)
             let m = slots[chunk_at].out.len()
@@ -2028,7 +2034,8 @@ pub fn batch_step_duty16(
     let embd_gpu = embd_gpu_on()
     let rope_async = rope_async_on()
     // s34: the spec tuning flags, same defaults as the four-lane schedule's.
-    let spec_w = spec_w_env()
+    let spec_w_base = spec_w_env()
+    let spec_w_adaptive = spec_w_adaptive_on()
     let spec_feed = spec_feed_on()
     let spec_always = spec_always_on()
     // s49: the multi-lane gate (BLOOD_SPEC_GATE): a verify is its own weight pass for one lane,
@@ -2221,6 +2228,8 @@ pub fn batch_step_duty16(
             // W=16 verify near the context end needs sixteen where the stock eight needed eight).
             // The draft cap then clamps to that width, so draft, tokens and rows all agree in
             // length. With the default width this is the stock 8 either way.
+            let spec_w = spec_w_for(spec_w_adaptive, spec_w_base,
+                pace.timing[chunk_at].spec_runs, pace.timing[chunk_at].spec_toks)
             let vw = spec_w_clamp(spec_w, kv_cap_lane(kv0, chunk_at), slots[chunk_at].pos)
             let k = spec_k_eff(k_base, vw)
             let m = slots[chunk_at].out.len()

@@ -156,6 +156,14 @@ Secondary targets (same program):
   85.6 -> 97.5 tok/s (eager 98), 2-lane natural +42% at gate 2 (98.8 vs 66.0 eager). Deployed
   `BLOOD_SPEC_GATE=2`. Follow-up: adaptive gate on recent acceptance (a > n·V/S) instead of
   lane count alone.
+- **D1i adaptive verify width** (policy, default off): `BLOOD_SPEC_W_ADAPTIVE=on` applies
+  `spec_w_for(adaptive, base_w, spec_runs, spec_toks)` at the three verify arms. With the
+  flag off or no acceptance evidence, the configured `BLOOD_SPEC_W` is unchanged; a lane that
+  has measured `spec_toks < 2 * spec_runs` falls back to the stock eight-row verify, the same
+  conservative threshold as `spec_fold_pays`. This is the policy-only slice of the basalt
+  comparison recorded in `docs/CREDITS.md`; it only bounds the verify width (the acceptance path
+  remains lossless). GPU A/B and seat deployment are pending a window because the production seat
+  is being left serving.
 - **D1g two-phase speculation fold** (done, PR #112): `BLOOD_SPEC_FOLD=on` — after a verify,
   when the next iteration can verify a lane again (`BLOOD_SPEC_ALWAYS` on, every decoding lane
   verify-ready, gate allows, and the lane's measured `spec_toks/spec_runs` >= 2), the plain

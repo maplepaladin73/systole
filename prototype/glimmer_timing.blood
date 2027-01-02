@@ -484,6 +484,31 @@ pub fn spec_w_env() -> u64 needs { std.sys.Env } {
     spec_w_parse(std.sys.Env.var("BLOOD_SPEC_W"))
 }
 
+/// BLOOD_SPEC_W_ADAPTIVE=on: choose a smaller verify width when the lane's measured acceptance is
+/// poor. The default path keeps the fixed `base_w` (the existing BLOOD_SPEC_W contract); when the
+/// flag is set, a lane with no verifies yet keeps the base width, a lane whose mean accepted tokens
+/// per verify is at least 2.0 keeps it, and a lower-acceptance lane uses the stock eight-row
+/// verify. `runs` and `toks` are the lane's cumulative counters (the same inputs as
+/// `spec_fold_pays`), so this only bounds the verify width; acceptance stays lossless under the
+/// existing verify/accept path. The env flag is parsed strictly like the other boolean knobs;
+/// default off means byte-identical.
+pub fn spec_w_adaptive_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_SPEC_W_ADAPTIVE"))
+}
+
+/// Pure adaptive-width decision: `base_w` is the configured verify width (already clamped to
+/// [PREFILL_K, CHUNK64]), `runs`/`toks` are one lane's verify and accepted-token totals. The
+/// floor is always PREFILL_K because there is no narrower verify kernel. With the flag off or no
+/// evidence, the base width is unchanged; with evidence below 2 tokens per verify, shrink to
+/// PREFILL_K. This conservative threshold matches `spec_fold_pays`, the existing measured gate.
+pub fn spec_w_for(adaptive: bool, base_w: u64, runs: u64, toks: u64) -> u64 {
+    if !adaptive || runs == 0u64 || spec_fold_pays(runs, toks) {
+        base_w
+    } else {
+        PREFILL_K
+    }
+}
+
 /// The effective draft cap: `k` clamped to [1, w], so a draft never proposes more tokens than the
 /// verify chunk has rows for (`spec_accept` reads one logits row per drafted token, and a draft past
 /// the rows would read none). Pure.
