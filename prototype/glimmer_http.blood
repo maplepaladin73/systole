@@ -205,13 +205,17 @@ fn find_key(body: [u8], key: [u8]) -> Option<u64> {
 fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
 
 /// A JSON integer. `None` on a non-number, so `"max_tokens":"x"` is refused rather than read as 0.
+/// A number that does not fit in u64 is refused too; the caller's field limits then give a normal
+/// 400 instead of the parser trapping on integer overflow.
 pub fn json_u64(body: [u8], key: [u8]) -> Option<u64> {
     let .Some(at) = find_key(body, key) else { return Option.None }
     if at >= body.len() || !is_digit(body[at]) { return Option.None }
     let n: u64 = 0u64
     let i = at
     while i < body.len() && is_digit(body[i]) {
-        n = n * 10u64 + (body[i] - 48u8).to_u64()
+        let d = (body[i] - 48u8).to_u64()
+        if n > (18446744073709551615u64 - d) / 10u64 { return Option.None }
+        n = n * 10u64 + d
         i = i + 1u64
     }
     Option.Some(n)
@@ -265,9 +269,12 @@ pub fn json_u32_list(body: [u8], key: [u8]) -> Option<Vec<u32>> {
         if is_digit(c) {
             let n: u64 = 0u64
             while i < body.len() && is_digit(body[i]) {
-                n = n * 10u64 + (body[i] - 48u8).to_u64()
+                let d = (body[i] - 48u8).to_u64()
+                if n > (18446744073709551615u64 - d) / 10u64 { return Option.None }
+                n = n * 10u64 + d
                 i = i + 1u64
             }
+            if n > 4294967295u64 { return Option.None }
             out.push(n.to_u32())
         } else {
             i = i + 1u64
@@ -337,4 +344,10 @@ test "the JSON fields the endpoint takes are read, and wrong types are refused" 
     assert (neg_v + 0.5f64).abs() < 1.0e-12f64
     let exp = text_bytes("{\"temperature\":1e-3}")
     assert json_f64(exp.view_of(), text_bytes("temperature").view_of()) is .None
+    // an integer past u64 is refused, not wrapped by the parser (and must not trap the server)
+    let huge = text_bytes("{\"max_tokens\":999999999999999999999999999999999999999999999999999999999999}")
+    assert json_u64(huge.view_of(), text_bytes("max_tokens").view_of()) is .None
+    // token ids have the same contract at u32's width
+    let huge_id = text_bytes("{\"tokens\":[999999999999999999999]}")
+    assert json_u32_list(huge_id.view_of(), text_bytes("tokens").view_of()) is .None
 }

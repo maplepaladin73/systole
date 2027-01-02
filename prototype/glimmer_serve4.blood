@@ -2180,6 +2180,27 @@ test "a tokens request is admitted, not answered 404" {
     }
 }
 
+test "an oversized JSON integer is a 400, not a server-fatal overflow" {
+    // D5: 60 nines in max_tokens used to trap inside json_u64 and take the serving process down.
+    // The parser now refuses the unrepresentable integer, so admission falls back to its default
+    // instead of panicking; the request still gets a normal decision and the server stays alive.
+    let raw = completions_request("{\"tokens\":[1,2],\"max_tokens\":999999999999999999999999999999999999999999999999999999999999}")
+    match decide4(raw.view_of(), 0u64, 0u64, Option.None, "") {
+        .Admit { want, .. } => assert want == 16u64,
+        .Reply { status, .. } => assert status == "400 Bad Request",
+    }
+    // The token-id list has the same bounded-integer contract: an id outside u32 is refused at
+    // parse time and the request gets a 400, not an overflow trap.
+    let ids = completions_request("{\"tokens\":[999999999999999999999],\"max_tokens\":1}")
+    match decide4(ids.view_of(), 0u64, 0u64, Option.None, "") {
+        .Reply { status, body } => {
+            assert status == "400 Bad Request"
+            assert body.contains("tokens must be an array of ids")
+        },
+        .Admit { .. } => assert false,
+    }
+}
+
 test "a body past the cap is refused before it is parsed" {
     // A Content-Length past the cap, on a body that was never going to arrive: refused by the number the
     // head declares, before a body byte is read.
