@@ -1,0 +1,6 @@
+query-v2 test scope=local release=true
+glimmer.vg (GPU): 52-layer verify loop eager vs CUDA graph replay (depth 0, Direct) release
+  pass cases=1
+  vg eager 14.486015 ms/verify-layers
+  vg graph replay 14.876236 ms/verify-layers (eager/graph 0.97376883)
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

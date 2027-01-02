@@ -1,0 +1,33 @@
+query-v2 test scope=local release=true
+glimmer.d2time (GPU, pack): DFlash card propose sub-stage timings (depth 0, Direct) release
+  pass cases=1
+  warm propose 141.7298 ms
+  warm2 propose 3.233776 ms
+  embd+copy x1: 0.0374746 ms
+  res_norm64 x1: 0.00389935 ms
+  conv bf16 gemm x1: 0.0339069 ms
+  conv2 x1: 0.00157295 ms
+  p64 q (4096x6656) x1: 0.03661755 ms
+  p64 gate (19968x6656) x1: 0.109531954 ms
+  a4 quantize (16 rows): 0.0031584501 ms
+  a4 gate (19968x6656, 16 rows): 0.02123655 ms
+  a4 quantize+gate (16 rows): 0.0239321 ms
+  qk_prepare x1: 0.00263695 ms
+  attn x1: 0.055117797 ms
+  block 1 layer: 0.4656176 ms
+  block 5 layers: 2.325091 ms
+  block 5 layers GRAPH replay: 2.3026385 ms
+  tail norm+copy: 0.0066926004 ms
+  head product (202112x6656, 15 rows): 1.1670139 ms
+  a4 quantize+head (15 rows): 0.6479212 ms
+  sel gemm: 0.032864 ms
+  row_logprobs: 0.0473954 ms
+  candidate_path+download: 0.0588488 ms
+  commit 64 rows: 0.63367236 ms
+  commit 8 rows: 0.49770623 ms
+  commit 64 rows again: 0.6320954 ms
+  commit 8 rows again: 2.9877682 ms
+  nd 40
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

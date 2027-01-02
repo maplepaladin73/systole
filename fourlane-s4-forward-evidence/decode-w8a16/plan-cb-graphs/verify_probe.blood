@@ -1,0 +1,83 @@
+// zz_vgraph.blood -- temporary diagnostic: eager vs CUDA-graph replay of the 52-layer 8-row
+// verify body (no head). Bench-first probe for BASALT_XRAY lever B; not a gate.
+namespace glimmer
+
+priv fn vg_layers(
+    mut r0: Res, mut r1: Res, mut r2: Res, mut r3: Res,
+    mut r4: Res, mut r5: Res, mut r6: Res, mut r7: Res,
+    dev: Dev,
+    mut kv: KvCache,
+    at: u64,
+) -> () needs { cuda.Gpu, libm.Math, std.sys.Env } fails { cuda.Error, KvError } {
+    let depth = 4u64
+    for l in 0..N_LAYER {
+        layer_res8(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
+            dev, l, at, mut kv, 0u64, depth)?
+    }
+}
+
+test "vg (GPU): 52-layer verify loop eager vs CUDA graph replay" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let _n = dev_load_all(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let r0 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r0 = res_load_norms(mut r0, p, g) catch { failure => { p.close()?; fail failure } }
+        let r1 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r1 = res_load_norms(mut r1, p, g) catch { failure => { p.close()?; fail failure } }
+        let r2 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r2 = res_load_norms(mut r2, p, g) catch { failure => { p.close()?; fail failure } }
+        let r3 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r3 = res_load_norms(mut r3, p, g) catch { failure => { p.close()?; fail failure } }
+        let r4 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r4 = res_load_norms(mut r4, p, g) catch { failure => { p.close()?; fail failure } }
+        let r5 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r5 = res_load_norms(mut r5, p, g) catch { failure => { p.close()?; fail failure } }
+        let r6 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r6 = res_load_norms(mut r6, p, g) catch { failure => { p.close()?; fail failure } }
+        let r7 = res_new() catch { failure => { p.close()?; fail failure } }
+        let r7 = res_load_norms(mut r7, p, g) catch { failure => { p.close()?; fail failure } }
+        let kv = kv_new_sized(1u64, 64u64, KV_RING, KV_GROUP) catch {
+            failure => { p.close()?; fail failure }
+        }
+        let toks: Vec<u32> = Vec.with_capacity(PREFILL_K)
+        for i in 0..PREFILL_K { toks.push((271u64 + i * 37u64).to_u32()) }
+        let empty = draft_taps_empty()
+        let ph: Vec<f32> = Vec.with_capacity(0u64)
+        // Warm: upload the eight token rows, set the rope tables, and leave finite state.
+        let _ = forward_prefill(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
+            dev, p, g, toks.view_of(), 0u64, mut kv, false, true, mut ph, 0u64, false, empty) catch {
+            failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        let n = 20u64
+        let t0 = std.sys.Clock.now()
+        for _ in 0..n {
+            vg_layers(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
+                dev, mut kv, 0u64) catch { failure => { p.close()?; fail failure } }
+        }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let eager_ms = (std.sys.Clock.now() - t0).to_f32() / 1.0e6f32 / n.to_f32()
+        std.sys.Stdio.write_out("  vg eager ${eager_ms} ms/verify-layers\n") catch { _ => () }
+
+        cuda.Gpu.graph_begin() catch { failure => { p.close()?; fail failure } }
+        vg_layers(mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7,
+            dev, mut kv, 0u64) catch { failure => { p.close()?; fail failure } }
+        let gr = cuda.Gpu.graph_end() catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.graph_replay(gr) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+
+        let t1 = std.sys.Clock.now()
+        for _ in 0..n {
+            cuda.Gpu.graph_replay(gr) catch { failure => { p.close()?; fail failure } }
+        }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let graph_ms = (std.sys.Clock.now() - t1).to_f32() / 1.0e6f32 / n.to_f32()
+        std.sys.Stdio.write_out("  vg graph replay ${graph_ms} ms/verify-layers (eager/graph ${eager_ms / graph_ms})\n") catch { _ => () }
+        cuda.Gpu.graph_release(gr) catch { failure => { p.close()?; fail failure } }
+        kv_free(kv)
+        p.close()?
+    }
+}
