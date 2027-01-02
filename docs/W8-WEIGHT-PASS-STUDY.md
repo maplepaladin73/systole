@@ -344,7 +344,7 @@ PTX), and "m=8 padding into m16n8k64 native FP4" (requires FP4 activations). Ten
   production-load behaviour are out of scope (see `DECODE-BREAKDOWN.md` §8–9 for those
   trade-offs).
 
-## 9. Plan A result: swizzled W8A16 verify kernel (2027-01-01)
+## 9. Plan A result: swizzled W8A16 verify kernel (2027-01-01, #135)
 
 The study's top experiment (a), routing the 8-position verify through
 `gemm_nvfp4_w8a16`, shipped behind `BLOOD_VERIFY_W8A16` (PRs #115/#117; 1.09-1.26 TB/s

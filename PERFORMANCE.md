@@ -5884,7 +5884,7 @@ sm_120 rc=0 (98 regs, 0 spills, 46,084 B smem), `blood check` and
 `blood build blood_inference.main --release` ok. Not yet wired into the engine
 (needs an 8-lane decode step: attention lane batching, second KV pair, serve8).
 
-### 9.10 Plan A: bank-conflict-free W8A16 verify kernel (`BLOOD_W8A16_SWZ`, default off)
+### 9.10 Plan A: bank-conflict-free W8A16 verify kernel (`BLOOD_W8A16_SWZ`, default off; #135)
 
 Follow-up to 9.9 in the served verify path. With `BLOOD_VERIFY_W8A16=on` (PRs #115/#117)
 the eight-position verify batch reads its weights through the W8A16 kernel from 9.9, so
