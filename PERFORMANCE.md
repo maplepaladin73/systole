@@ -5937,3 +5937,31 @@ instantiations compile into the same NVRTC module, ptxas reschedules the default
 slightly (SASS instruction lines 2,112 -> 2,120: IADD3 +13, IMAD +3, LOP3.LUT -9,
 SHF.R.U32.HI -4). Default cold rates remain in the shipped range above. A separate
 module compile would keep the default SASS byte-identical; not done in this slice.
+
+### 9.11 Plan B/C: CUDA graph replay is a negative for the propose block and the verify layers
+
+Before wiring the X-ray plan's two graph levers — C "graph the 16-row DFlash propose block"
+and B "verify-round CUDA graph, killing host syncs" — both were measured against the
+production pack and flags (`BLOOD_DFLASH_A4=1`, `BLOOD_DFLASH_ATTN_SPLIT=1`,
+`BLOOD_VERIFY_W8A16=on`, `BLOOD_W8A16_SWZ=on`, `BLOOD_GPU_ARGMAX=1`). Probes, clean output
+and commands: `fourlane-s4-forward-evidence/decode-w8a16/plan-cb-graphs/`.
+
+Propose (`zz_d2time`, 2027-01-01): steady propose is already 3.23 ms, not the 6.5 ms
+baseline the plan used, because `BLOOD_DFLASH_A4=1` routes both the block projections and
+the head through W4A4 and `BLOOD_DFLASH_ATTN_SPLIT=1` splits the draft attention. The
+16-row block's five layers are 2.325 ms eager and 2.303 ms when replayed from one CUDA
+graph (a 0.022 ms saving, 0.99x); attention is 0.055 ms and the A4 head 0.648 ms (the p64
+head it replaced was 1.167 ms). C's graph slice is therefore not wired: the propose target
+was already met by A4/split-K, and the residual block time is the dependent small-GEMM
+sequence over roughly 1.5 GB of drafter weights, not host launch overhead.
+
+Verify (`zz_vgraph`, GPU window 2027-01-01 21:47 EST): the 52-layer 8-row layer loop with
+no head takes 14.486 ms eager and 14.876 ms from a CUDA graph — 2.7% slower (0.974x). The
+loop has no host syncs and is dominated by the SWZ weight pass (roughly 9.4 ms at the 9.10
+shape rates) plus attention and elementwise work; the graph adds scheduling cost without
+removing work. The 1,114 host syncs counted in the X-ray trace are outside this loop
+(pacing, logits download, HTTP), so B's graph does not remove that host-time slice.
+
+Neither lever is wired. The negative result matches the earlier CUDA-graph findings
+(WORKPLAN-1.1, #98, and `zz_graph_probe`). Technique credit: CUDA graphs, NVIDIA CUDA
+Programming Guide; the probes, timings and interpretation are our own.

@@ -1,0 +1,253 @@
+// zz_d2time.blood -- temporary diagnostic (not committed): sub-stage timings of the DFlash card
+// propose on the real pack so the 15.4 ms propose can be attributed.
+namespace glimmer
+
+priv fn d2t_sync(buf: cuda.Buffer) -> () needs { cuda.Gpu } fails { cuda.Error } {
+    let v: Vec<f32> = blood_inference.zeros(1u64)
+    cuda.Gpu.download_at(mut v.view_of_mut(), 0u64, buf, 0u64, 1u64)?
+}
+
+test "d2time (GPU, pack): DFlash card propose sub-stage timings" {
+    provide { std.sys.Host, blas.cblas.Sys, blas.cblas.Live, libm.Sys, libm.Live, cuda.Sys, cuda.Live } {
+        let path = std.sys.Env.var("BLOOD_PACK") ?? "Amuse-Glummer-30B-v1-NVFP4.basalt"
+        let p = pack.open(path)?
+        let g = p.need("gguf") catch { failure => { p.close()?; fail failure } }
+        let dev = dev_new() catch { failure => { p.close()?; fail failure } }
+        let nd = dev_load_dflash(mut dev, p, g) catch { failure => { p.close()?; fail failure } }
+        let _ = dev_upload(mut dev, p, g, global_offset(G_OUTPUT), EMBED, VOCAB_ROWS) catch { failure => { p.close()?; fail failure } }
+        let w = dflash_host_load(p, g) catch { failure => { p.close()?; fail failure } }
+        let card = dflash_card_empty()
+        let r64 = res64_new_sized(16u64, 16u64, 16u64) catch { failure => { p.close()?; fail failure } }
+        let r64b = res64_new_sized(64u64, 64u64, 64u64) catch { failure => { p.close()?; fail failure } }
+        let ring = dflash_ring_new() catch { failure => { p.close()?; fail failure } }
+        ring.from = 0u64
+        ring.end = 2048u64
+        let first = 1234u32
+        let pos0 = 2048u64
+        let rows = DFLASH_BLOCK
+        let n_walk = rows - 1u64
+        let toks: Vec<u32> = Vec.with_capacity(rows)
+        toks.push(first)
+        for _ in 1..rows {
+            toks.push(DFLASH_MASK)
+        }
+        // warm: first propose (inits the card, uploads scratch)
+        let t0 = std.sys.Clock.now()
+        let _ = dflash_propose_card(dev, p, g, w, mut card, mut ring, mut r64, first, pos0, first, 16u64) catch { failure => { p.close()?; fail failure } }
+        let t1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  warm propose ${(t1 - t0).to_f32() / 1000000.0f32} ms\n") catch { failure => { p.close()?; fail failure } }
+        // second propose (warm card)
+        let t0 = std.sys.Clock.now()
+        let _ = dflash_propose_card(dev, p, g, w, mut card, mut ring, mut r64, first, pos0, first, 16u64) catch { failure => { p.close()?; fail failure } }
+        let t1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  warm2 propose ${(t1 - t0).to_f32() / 1000000.0f32} ms\n") catch { failure => { p.close()?; fail failure } }
+
+        // each stage: N iterations then one sync
+        let n1 = 20u64
+        let n2 = 5u64
+        // embd rows + copy to x
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n1 {
+            embd_gpu_rows(mut r64, p, g, toks.view_of()) catch { failure => { p.close()?; fail failure } }
+            cuda.Gpu.copy_flat64(card.x, 0u64, r64.resid, 0u64, rows * EMBED) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  embd+copy x1: ${(a1 - a0).to_f32() / 1000000.0f32 / n1.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        // one res_norm64 (16 rows)
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n1 {
+            cuda.Gpu.res_norm64(card.xn, card.x, card.norms, card_norm_attn_off(0u64), EMBED, rows, DFLASH_EPS) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  res_norm64 x1: ${(a1 - a0).to_f32() / 1000000.0f32 / n1.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        // one conv bf16 gemm
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n1 {
+            cuda.Gpu.dflash_bf16_gemm(card.conv_a[0u64], card.xn, card.dyn, DFLASH_CONV_OUT, EMBED, rows, DFLASH_CONV_SPLIT) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  conv bf16 gemm x1: ${(a1 - a0).to_f32() / 1000000.0f32 / n1.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        // one conv2
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n1 {
+            cuda.Gpu.dflash_conv2(card.xn, card.dyn, card.base_a[0u64], card.bh, rows, 0u64, 0u64, 0u64) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  conv2 x1: ${(a1 - a0).to_f32() / 1000000.0f32 / n1.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        // one attn product (q)
+        let gq = dflash_group(df_blk(0u64, DF_ATTN_Q))
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n1 {
+            dev_product64(dev, gq.offset, gq.k, gq.rows, w.scale[df_blk(0u64, DF_ATTN_Q)], card.bh, card.bq, rows) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  p64 q (${gq.rows}x${gq.k}) x1: ${(a1 - a0).to_f32() / 1000000.0f32 / n1.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        // one FFN gate product
+        let gg = dflash_group(df_blk(0u64, DF_FFN_GATE))
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n1 {
+            dev_product64(dev, gg.offset, gg.k, gg.rows, w.scale[df_blk(0u64, DF_FFN_GATE)], card.bh, card.gate, rows) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  p64 gate (${gg.rows}x${gg.k}) x1: ${(a1 - a0).to_f32() / 1000000.0f32 / n1.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        // a4 quantize + gate projection (the A4 path the propose now uses when BLOOD_DFLASH_A4=1)
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n1 {
+            cuda.Gpu.a4_quantize(card.bh, card.a4_codes, card.a4_scales, card.a4_gs, EMBED, rows) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  a4 quantize (16 rows): ${(a1 - a0).to_f32() / 1000000.0f32 / n1.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n1 {
+            dev_gemm_a4_wide(dev, gg.offset, gg.k, gg.rows, w.scale[df_blk(0u64, DF_FFN_GATE)], card.gate, rows, card.a4_codes, card.a4_scales, card.a4_gs) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  a4 gate (${gg.rows}x${gg.k}, 16 rows): ${(a1 - a0).to_f32() / 1000000.0f32 / n1.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        if dflash_a4_on() {
+            let a0 = std.sys.Clock.now()
+            for _ in 0..n1 {
+                cuda.Gpu.a4_quantize(card.bh, card.a4_codes, card.a4_scales, card.a4_gs, EMBED, rows) catch { failure => { p.close()?; fail failure } }
+                dev_gemm_a4_wide(dev, gg.offset, gg.k, gg.rows, w.scale[df_blk(0u64, DF_FFN_GATE)], card.gate, rows, card.a4_codes, card.a4_scales, card.a4_gs) catch { failure => { p.close()?; fail failure } }
+            }
+            d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+            let a1 = std.sys.Clock.now()
+            std.sys.Stdio.write_out("  a4 quantize+gate (16 rows): ${(a1 - a0).to_f32() / 1000000.0f32 / n1.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        }
+        // qk_prepare
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n1 {
+            cuda.Gpu.dflash_qk_prepare(card.bq, card.bk, card.bv, card.q_norm[0u64], card.k_norm[0u64], card.bqo, ring.k, ring.v, rows, pos0, ring.cells, 0u64, DFLASH_EPS) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  qk_prepare x1: ${(a1 - a0).to_f32() / 1000000.0f32 / n1.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        // attn
+        let min_pos = dflash_min_pos(ring.from, pos0)
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n2 {
+            cuda.Gpu.dflash_attn(card.bqo, ring.k, ring.v, card.bao, 0u64, ring.cells, pos0, min_pos, rows) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  attn x1: ${(a1 - a0).to_f32() / 1000000.0f32 / n2.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        // one layer of the block
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n2 {
+            dflash_block_card_n(dev, w, card, ring, pos0, 1u64) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  block 1 layer: ${(a1 - a0).to_f32() / 1000000.0f32 / n2.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        // full block
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n2 {
+            dflash_block_card_n(dev, w, card, ring, pos0, 5u64) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  block 5 layers: ${(a1 - a0).to_f32() / 1000000.0f32 / n2.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        // graph replay of the same 5-layer block: captures the sequence once, replays it n2 times.
+        // (For the timing probe the positions are fixed; a deployed graph needs pos0-table twins.)
+        cuda.Gpu.graph_begin() catch { failure => { p.close()?; fail failure } }
+        dflash_block_card_n(dev, w, card, ring, pos0, 5u64) catch { failure => { p.close()?; fail failure } }
+        let gr = cuda.Gpu.graph_end() catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.graph_replay(gr) catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n2 {
+            cuda.Gpu.graph_replay(gr) catch { failure => { p.close()?; fail failure } }
+        }
+        cuda.Gpu.sync() catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  block 5 layers GRAPH replay: ${(a1 - a0).to_f32() / 1000000.0f32 / n2.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        cuda.Gpu.graph_release(gr) catch { failure => { p.close()?; fail failure } }
+        // tail
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n2 {
+            cuda.Gpu.res_norm64(card.hf, card.x, card.norms, card_norm_final_off(), EMBED, rows, DFLASH_EPS) catch { failure => { p.close()?; fail failure } }
+            cuda.Gpu.copy_flat64(card.xh, 0u64, card.hf, EMBED, n_walk * EMBED) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  tail norm+copy: ${(a1 - a0).to_f32() / 1000000.0f32 / n2.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n2 {
+            dev_product64(dev, global_offset(G_OUTPUT), EMBED, VOCAB_ROWS, global_scale(G_OUTPUT), card.xh, card.logit, n_walk) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  head product (${VOCAB_ROWS}x${EMBED}, 15 rows): ${(a1 - a0).to_f32() / 1000000.0f32 / n2.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        if dflash_a4_on() {
+            let a0 = std.sys.Clock.now()
+            for _ in 0..n2 {
+                cuda.Gpu.a4_quantize(card.xh, card.a4_codes, card.a4_scales, card.a4_gs, EMBED, n_walk) catch { failure => { p.close()?; fail failure } }
+                dev_gemm_a4_wide(dev, global_offset(G_OUTPUT), EMBED, VOCAB_ROWS, global_scale(G_OUTPUT), card.logit, n_walk, card.a4_codes, card.a4_scales, card.a4_gs) catch { failure => { p.close()?; fail failure } }
+            }
+            d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+            let a1 = std.sys.Clock.now()
+            std.sys.Stdio.write_out("  a4 quantize+head (15 rows): ${(a1 - a0).to_f32() / 1000000.0f32 / n2.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        }
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n2 {
+            cuda.Gpu.dflash_bf16_gemm(card.sel_h, card.xh, card.sel, DFLASH_SEL_RANK, EMBED, n_walk, DFLASH_SEL_SPLIT) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  sel gemm: ${(a1 - a0).to_f32() / 1000000.0f32 / n2.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n2 {
+            cuda.Gpu.dflash_row_logprobs(card.logit, n_walk, VOCAB, card.picks, DFLASH_SEL_TOPK, card.lp, card.lp_scratch, VOCAB_ROWS) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  row_logprobs: ${(a1 - a0).to_f32() / 1000000.0f32 / n2.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n2 {
+            cuda.Gpu.dflash_candidate_path(card.lp, 130u64, DFLASH_SEL_TOPK, card.sel, card.pred, card.succ, DFLASH_SEL_RANK, VOCAB, card.anchor, n_walk, card.ids, card.conf) catch { failure => { p.close()?; fail failure } }
+            d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  candidate_path+download: ${(a1 - a0).to_f32() / 1000000.0f32 / n2.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        // commit: 64-row commit (prompt chunk) and 8-row (verify)
+        let taps = draft_taps_new(DFLASH_TAPS_CAP) catch { failure => { p.close()?; fail failure } }
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n2 {
+            dflash_commit(dev, mut w, mut ring, r64b, taps, 0u64, pos0, 64u64) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  commit 64 rows: ${(a1 - a0).to_f32() / 1000000.0f32 / n2.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n2 {
+            dflash_commit(dev, mut w, mut ring, r64, taps, 0u64, pos0, 8u64) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  commit 8 rows: ${(a1 - a0).to_f32() / 1000000.0f32 / n2.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        // repeat the two commit sizes to check order effects
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n2 {
+            dflash_commit(dev, mut w, mut ring, r64b, taps, 0u64, pos0, 64u64) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  commit 64 rows again: ${(a1 - a0).to_f32() / 1000000.0f32 / n2.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        let a0 = std.sys.Clock.now()
+        for _ in 0..n2 {
+            dflash_commit(dev, mut w, mut ring, r64, taps, 0u64, pos0, 8u64) catch { failure => { p.close()?; fail failure } }
+        }
+        d2t_sync(card.ids) catch { failure => { p.close()?; fail failure } }
+        let a1 = std.sys.Clock.now()
+        std.sys.Stdio.write_out("  commit 8 rows again: ${(a1 - a0).to_f32() / 1000000.0f32 / n2.to_f32()} ms\n") catch { failure => { p.close()?; fail failure } }
+        std.sys.Stdio.write_out("  nd ${nd}\n") catch { failure => { p.close()?; fail failure } }
+        p.close()?
+    }
+}
