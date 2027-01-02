@@ -5883,3 +5883,57 @@ five layer shapes 1,092 / 1,041 / 1,256 / 1,258 / 1,179 GB/s (ffn gate claim
 sm_120 rc=0 (98 regs, 0 spills, 46,084 B smem), `blood check` and
 `blood build blood_inference.main --release` ok. Not yet wired into the engine
 (needs an 8-lane decode step: attention lane batching, second KV pair, serve8).
+
+### 9.10 Plan A: bank-conflict-free W8A16 verify kernel (`BLOOD_W8A16_SWZ`, default off)
+
+Follow-up to 9.9 in the served verify path. With `BLOOD_VERIFY_W8A16=on` (PRs #115/#117)
+the eight-position verify batch reads its weights through the W8A16 kernel from 9.9, so
+the kernel's shared-memory layout is now on the decode critical path. Two staging
+strides in that kernel are exact multiples of 128 B (the width of all 32 banks):
+
+- `scode` rows are 128 B (`W8_CH/2`), so the warp's eight `g4` rows all start at bank 0
+  and the eight 16-byte code pieces per row hit the same banks;
+- `sxf` token rows are `8*256` halves = 512 B, so the eight `g4` rows of a chunk are
+  again four 128 B lines apart and conflict on every group read.
+
+`BLOOD_W8A16_SWZ=on` selects `gemm_nvfp4_w8a16_swz`, a template instantiation of the same
+kernel body that (a) XOR-swizzles each row's eight 16-byte code pieces by `row & 7` and
+(b) pads the `sxf` token row from 256 to 264 halves (528 B, a four-bank shift). The
+arithmetic and K order are unchanged; the default instantiation keeps the shipped layout
+and its 46,084 B of shared memory. The launcher `bi_gemm_nvfp4_w8a16` reads
+`BLOOD_W8A16_SWZ` (`on`/`1`/`true`/`yes`; unset or anything else keeps the shipped
+kernel), mirroring `env_on`; the new helper `glimmer.w8a16_swz_on()` mirrors the same
+test for gates. Technique credit for the XOR swizzle: basalt
+`src/kernels/cuda/window_gemm.cuh` `swz` (MIT); the bank-conflict diagnosis and the
+`sxf` row padding are our own, following the p64 v3 row-padding analysis in
+`vendor/cuda/shim.c`. Provenance row in `docs/CREDITS.md`.
+
+Gate `zz_s18_w8a16` (GPU window 2027-01-01 20:12, PASS in both arms; CPU env-parse arm
+also PASS):
+
+- parity, 48 x 6656: worst |d| 6.866455e-5 (bound 0.05), 8/8 lanes agree; forced `ks=3`
+  7.8201294e-5, 8/8 argmax lanes agree -- identical in the default and SWZ arms;
+- cold five-shape rates (MB/s): default 1,105,682 / 1,109,594 / 1,246,923 / 1,239,106 /
+  1,202,948; SWZ 1,421,123 / 1,451,531 / 1,539,559 / 1,538,608 / 1,494,763 (shapes:
+  attn q|gate|k|v, attn output, ffn gate, ffn up, ffn down). ffn gate 1.573x -> 1.940x
+  the two-w4a16-launch path; 69.66% -> 86.01% of the card's 1.79 TB/s claim;
+- NVRTC sm_120: default 98 regs, 46,084 B smem, 0 spills; SWZ 132 regs, 46,340 B smem,
+  0 spills;
+- exact in-process comparison of the two variants through the shim, on the five layer
+  shapes at auto `ks` and forced `ks=1,3`: **10/10 bitwise identical**, 0 floats differ,
+  both deterministic (so the speedup is address-only);
+- served ABBA A/B (off/on/on/off fresh processes, warmup per process, natural 1k/4k
+  prompts, greedy, `gen=128`, default DFlash spec): matched-verify per-verify time
+  34.40 -> 32.21 ms (29 verifies, 1k s0), 33.89 -> 31.89 ms (34 verifies, 1k s1),
+  51.03 -> 49.07 ms (30 verifies, 4k s1); mean decode tok/s 162.1 -> 186.7 (1k s0),
+  139.9 -> 152.2 (1k s1), 157.3 -> 170.1 (4k s1). Raw mean at 4k s0 also fell
+  (1765.5 -> 1714.9 ms) but verify counts differed (37-38 vs 36-41), so the
+  matched-verify rows are the evidence. Output hashes vary between fresh servers in both
+  arms (pre-existing draft/verify nondeterminism); the bitwise kernel comparison is the
+  parity evidence.
+
+Note: the default path's semantics and resources are unchanged, but because both
+instantiations compile into the same NVRTC module, ptxas reschedules the default kernel
+slightly (SASS instruction lines 2,112 -> 2,120: IADD3 +13, IMAD +3, LOP3.LUT -9,
+SHF.R.U32.HI -4). Default cold rates remain in the shipped range above. A separate
+module compile would keep the default SASS byte-identical; not done in this slice.
