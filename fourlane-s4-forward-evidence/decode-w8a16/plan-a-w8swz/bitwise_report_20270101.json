@@ -1,0 +1,104 @@
+{
+ "ts_bits": 959197129,
+ "results": [
+  {
+   "shape": "attn q|gate|k|v",
+   "rows": 8704,
+   "cols": 6656,
+   "want": 0,
+   "bitwise_equal": true,
+   "off_deterministic": true,
+   "on_deterministic": true,
+   "n_float_diff": 0,
+   "max_abs_diff": 0.0
+  },
+  {
+   "shape": "attn output",
+   "rows": 6656,
+   "cols": 4096,
+   "want": 0,
+   "bitwise_equal": true,
+   "off_deterministic": true,
+   "on_deterministic": true,
+   "n_float_diff": 0,
+   "max_abs_diff": 0.0
+  },
+  {
+   "shape": "ffn gate",
+   "rows": 19968,
+   "cols": 6656,
+   "want": 0,
+   "bitwise_equal": true,
+   "off_deterministic": true,
+   "on_deterministic": true,
+   "n_float_diff": 0,
+   "max_abs_diff": 0.0
+  },
+  {
+   "shape": "ffn gate",
+   "rows": 19968,
+   "cols": 6656,
+   "want": 1,
+   "bitwise_equal": true,
+   "off_deterministic": true,
+   "on_deterministic": true,
+   "n_float_diff": 0,
+   "max_abs_diff": 0.0
+  },
+  {
+   "shape": "ffn gate",
+   "rows": 19968,
+   "cols": 6656,
+   "want": 3,
+   "bitwise_equal": true,
+   "off_deterministic": true,
+   "on_deterministic": true,
+   "n_float_diff": 0,
+   "max_abs_diff": 0.0
+  },
+  {
+   "shape": "ffn up",
+   "rows": 19968,
+   "cols": 6656,
+   "want": 0,
+   "bitwise_equal": true,
+   "off_deterministic": true,
+   "on_deterministic": true,
+   "n_float_diff": 0,
+   "max_abs_diff": 0.0
+  },
+  {
+   "shape": "ffn up",
+   "rows": 19968,
+   "cols": 6656,
+   "want": 1,
+   "bitwise_equal": true,
+   "off_deterministic": true,
+   "on_deterministic": true,
+   "n_float_diff": 0,
+   "max_abs_diff": 0.0
+  },
+  {
+   "shape": "ffn up",
+   "rows": 19968,
+   "cols": 6656,
+   "want": 3,
+   "bitwise_equal": true,
+   "off_deterministic": true,
+   "on_deterministic": true,
+   "n_float_diff": 0,
+   "max_abs_diff": 0.0
+  },
+  {
+   "shape": "ffn down",
+   "rows": 6656,
+   "cols": 19968,
+   "want": 0,
+   "bitwise_equal": true,
+   "off_deterministic": true,
+   "on_deterministic": true,
+   "n_float_diff": 0,
+   "max_abs_diff": 0.0
+  }
+ ]
+}

@@ -343,3 +343,29 @@ PTX), and "m=8 padding into m16n8k64 native FP4" (requires FP4 activations). Ten
 - All numbers here are single-lane/sequential and from one 5090; 4-lane aggregate and
   production-load behaviour are out of scope (see `DECODE-BREAKDOWN.md` §8–9 for those
   trade-offs).
+
+## 9. Plan A result: swizzled W8A16 verify kernel (2027-01-01, #135)
+
+The study's top experiment (a), routing the 8-position verify through
+`gemm_nvfp4_w8a16`, shipped behind `BLOOD_VERIFY_W8A16` (PRs #115/#117; 1.09-1.26 TB/s
+per shape). A follow-up GPU window (2027-01-01) asked why those rates sat at ~70 % of
+the card and found the staging layouts in that kernel: the 128 B `scode` row and the
+512 B `sxf` token row are both multiples of the 32-bank width, so a warp's eight `g4`
+rows hit the same banks on every code piece and every group read.
+
+`BLOOD_W8A16_SWZ=on` (default off) selects `gemm_nvfp4_w8a16_swz`, which XOR-swizzles
+each 16-byte code piece by `(row & 7)` and pads the `sxf` row 256 -> 264 halves (528 B,
+a four-bank shift). The arithmetic and K order are unchanged. Gate `zz_s18_w8a16`
+(window 2027-01-01 20:12, PASS): parity unchanged (6.866455e-5, 8/8; split-K 7.82e-5,
+8/8); exact in-process output comparison across the five layer shapes, auto and forced
+`ks=1,3`: 10/10 bitwise identical to the default kernel; cold rates rose to
+1,421,123 / 1,451,531 / 1,539,559 / 1,538,608 / 1,494,763 MB/s (ffn gate 1.26 -> 1.54
+TB/s, 69.66 % -> 86.01 % of the 1.79 TB/s claim); 132 regs / 46,340 B smem, 0 spills.
+Served ABBA A/B (off/on/on/off with per-process warmup, 1k/4k natural prompts, greedy):
+at matched verify counts the per-verify time fell from 34.40 to 32.21 ms (29 verifies,
+1k s0), 33.89 to 31.89 ms (34 verifies, 1k s1), and 51.03 to 49.07 ms (30 verifies, 4k
+s1), consistent with the kernel's ~2.3 ms saving per verify at the ffn gate. Details
+and the ptxas scheduling note are in `PERFORMANCE.md` §9.10.
+
+Credit: basalt `window_gemm.cuh` `swz` (MIT); our own bank-conflict diagnosis and `sxf`
+padding, extending the p64 v3 row-padding analysis.

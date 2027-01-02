@@ -59,6 +59,7 @@ produced it.
 | Profiling method | NVIDIA Nsight Systems (developer.nvidia.com/nsight-systems), Nsight Compute (developer.nvidia.com/nsight-compute) | per-kernel verify-step breakdown | D0 |
 | CUDA X-Ray | aktor-lab/cuda-xray (MIT) — github.com/aktor-lab/cuda-xray; Lasse (`@lasse_ai`, Maxrio9) and Niklas Lenz (`@niklaslenz_ai`, Nipale-ai); workflow adapted from Metal X-Ray by Jason Titus | nsys trace ingestion, hierarchical Amdahl ranking (`inspect`/`next`), structural-lever and SM-fill analysis, `ablate` screening | D7, `docs/DECODE-BREAKDOWN.md` section 10 |
 | NVFP4 weights / W4A16 GEMV | NVIDIA TensorRT-LLM NVFP4 / FP4 quantization documentation; our `bi_gemv_nvfp4*`, `bi_gemm_nvfp4*` | pack format, tensor-core GEMM | s33 tensor-core GEMM, 8-lane W4A16 (#69/#74) |
+| W8A16 shared-memory swizzle (bank-conflict variant) | basalt `src/kernels/cuda/window_gemm.cuh` (`swz` 16-byte XOR swizzle, MIT); our own bank-conflict diagnosis for the w8a16 `scode`/`sxf` strides and the p64 v3 row-padding analysis in `vendor/cuda/shim.c` | XOR code pieces by `(row & 7)`; pad `sxf` token rows 256 -> 264 halves (528 B); launcher flag `BLOOD_W8A16_SWZ`, default off | Plan A, `PERFORMANCE.md` §9.10 (#135) |
 
 ## Inputs and robustness
 

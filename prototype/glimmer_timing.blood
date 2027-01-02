@@ -626,6 +626,15 @@ pub fn verify_w8a16_on() -> bool needs { std.sys.Env } {
     env_on(std.sys.Env.var("BLOOD_VERIFY_W8A16"))
 }
 
+/// Plan A BLOOD_W8A16_SWZ=on: inside the w8a16 launcher (`bi_gemm_nvfp4_w8a16`), select the
+/// bank-conflict variant `gemm_nvfp4_w8a16_swz` (XOR-swizzled 128 B code rows, padded sxf token
+/// rows) instead of the shipped layout. Only the verify path's w8a16 dispatch is affected; the
+/// flag is read in the shim itself. Default off: the shipped kernel and its layout. This helper
+/// mirrors the shim's getenv test for gates and budget prints.
+pub fn w8a16_swz_on() -> bool needs { std.sys.Env } {
+    env_on(std.sys.Env.var("BLOOD_W8A16_SWZ"))
+}
+
 /// BLOOD_SPEC_GATE=<u64>: the most lanes in Decode (with tokens still wanted) for which a
 /// speculative verify may be scheduled. 0 (default) is off = the shipped schedule.
 ///

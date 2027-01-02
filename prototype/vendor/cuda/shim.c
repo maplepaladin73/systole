@@ -4462,6 +4462,7 @@ static void * g_kernel_gemm_k4 = 0;
 static void * g_kernel_gemm_tma = 0;
 static void * g_kernel_gemm_w4a16 = 0;
 static void * g_kernel_gemm_w8a16 = 0;
+static void * g_kernel_gemm_w8a16_swz = 0;
 static void * g_kernel_gemm_p64 = 0;
 static void * g_kernel_a4_quant = 0;
 static void * g_kernel_gemm_a4 = 0;
@@ -7331,6 +7332,17 @@ static const char * BI_W8A16_SRC =
     "// Technique credit (unchanged from w4a16): basalt src/kernels/cuda/window_gemm.cuh\n"
     "// (cp_async/cp_commit/cp_wait/swz, MIT), cutlass examples/79a block-scaled GEMM\n"
     "// (BSD-3), vLLM Marlin fp4 (Apache-2.0), llama.cpp mmvq.cu (MIT).\n"
+    "//\n"
+    "// Plan A (BLOOD_W8A16_SWZ, default off): bank-conflict variant.  The shipped\n"
+    "// scode row stride (128 B) and sxf token row stride (512 B) are both multiples\n"
+    "// of 128 B, the width of all 32 banks, so a warp's eight g4 rows hit the same\n"
+    "// banks.  The SWZ instantiation XOR-swizzles the eight 16-byte code pieces of\n"
+    "// every 128 B row by (row & 7), and pads the sxf token row from 256 to 264\n"
+    "// halves (528 B, a 4-bank shift), so the eight g4 rows occupy distinct banks.\n"
+    "// Address-only: the arithmetic and K order are unchanged; the default\n"
+    "// instantiation keeps the shipped layout and its 46,084 B of shared memory.\n"
+    "// Technique credit: basalt window_gemm.cuh swz (MIT); the p64 v3 row-padding\n"
+    "// analysis in this file.\n"
     "\n"
     "__device__ __forceinline__ unsigned short w8_f16(float v) {\n"
     "  unsigned short h;\n"
@@ -7422,6 +7434,7 @@ static const char * BI_W8A16_SRC =
     "#define W8_ST 4\n"
     "#define W8_CB (W8_CH / 2)                 // 128 B of codes a row a chunk\n"
     "#define W8_SC (W8_CH / 16)               // 16 scale bytes a row a chunk\n"
+    "#define W8_XSTRIDE 264                     // SWZ: 256 + 8 halves (528 B) = 4-bank row shift\n"
     "\n"
     "// 8.80: split-K. grid.x = tiles * ks (tile fast bit: tile = blockIdx.x % tiles,\n"
     "// slice = blockIdx.x / tiles, so the blocks running together share one row\n"
@@ -7433,7 +7446,9 @@ static const char * BI_W8A16_SRC =
     "// resets the ticket. Technique credit: basalt window_gemm.cuh:473-540 (ks/cps\n"
     "// slices, workspace partials, ticket writer, __ldcg slice-order sums, MIT);\n"
     "// llama.cpp ggml-cuda/conv3d.cu:237-260,343-356 (two-phase split-K bounds).\n"
-    "extern \"C\" __global__ __launch_bounds__(128) void gemm_nvfp4_w8a16(\n"
+    "// Template on SWZ: false is the shipped layout; true is BLOOD_W8A16_SWZ.\n"
+    "template <bool SWZ>\n"
+    "__device__ __forceinline__ void gemm_nvfp4_w8a16_body(\n"
     "    const unsigned char * __restrict__ codes,\n"
     "    const unsigned char * __restrict__ scales,\n"
     "    const float * __restrict__ x0, const float * __restrict__ x1,\n"
@@ -7475,7 +7490,10 @@ static const char * BI_W8A16_SRC =
     "  // 8.82: the chunk's activations as f16, converted once per block (two float4\n"
     "  // loads a thread) -- the group loop reads two LDS.U32 per group instead of\n"
     "  // converting its own 64 values and 32 LDG.64 a thread a chunk.\n"
-    "  __shared__ __align__(16) unsigned short sxf[2][8 * W8_CH];\n"
+    "  // The SWZ variant pads each 256-half token row to 264 halves; the default\n"
+    "  // instantiation's bound folds back to exactly 8 * W8_CH.\n"
+    "  constexpr int W8_XS = SWZ ? W8_XSTRIDE : W8_CH;\n"
+    "  __shared__ __align__(16) unsigned short sxf[2][8 * W8_XS];\n"
     "  #pragma unroll\n"
     "  for (int k = 0; k < 2; ++k) {\n"
     "    const unsigned idx = (unsigned) (tid + k * 128);\n"
@@ -7485,8 +7503,8 @@ static const char * BI_W8A16_SRC =
     "\n"
     "  // ---- staging: 128 threads copy 8192 B codes + 1024 B scales a stage ---------\n"
     "  // codes: p = tid + 128*i over the block's 512 16-byte pieces, piece p row p>>3,\n"
-    "  //        byte offset (p&7)*16 within the 128 B chunk; the destination is the\n"
-    "  //        same row-major linear address the consumer reads (scode[slot][r*128+off]).\n"
+    "  //        byte offset (p&7)*16 within the 128 B chunk; SWZ permutes the 16-byte\n"
+    "  //        destination piece q ^ (r & 7); off is the unswizzled default path.\n"
     "  // scales: tid < 64 -> rows 0..63 both halves? 64 rows x 16 B = 1024 B = 128 x 8 B:\n"
     "  //        p = tid: row p>>1, half p&1 (8 B each) -> one 8 B cp.async.ca a thread.\n"
     "  const int s_p = tid;                     // 0..127\n"
@@ -7498,11 +7516,12 @@ static const char * BI_W8A16_SRC =
     "      const int p = s_p + k * 128;         // 0..511\n"
     "      const int r = p >> 3;                // 0..63\n"
     "      const int q = p & 7;                 // 0..7 16-byte piece in the 128 B row\n"
+    "      const int qs = SWZ ? (q ^ (r & 7)) : q;\n"
     "      const int row = first + r;\n"
     "      const long long off = cb + (long long) (q << 4);\n"
     "      const bool live = (row < rows) && (off + 16 <= halfcols);\n"
     "      const unsigned char * src = codes + (long long) (live ? row : 0) * halfcols + (live ? off : 0);\n"
-    "      const unsigned dst = (unsigned) __cvta_generic_to_shared(&scode[slot][r * W8_CB + (q << 4)]);\n"
+    "      const unsigned dst = (unsigned) __cvta_generic_to_shared(&scode[slot][r * W8_CB + (qs << 4)]);\n"
     "      w8_cp16(dst, src, live);\n"
     "    }\n"
     "    {\n"
@@ -7571,12 +7590,12 @@ static const char * BI_W8A16_SRC =
     "    pack.y = (unsigned) w8_f16(xpa.z) | (((unsigned) w8_f16(xpa.w)) << 16);\n"
     "    pack.z = (unsigned) w8_f16(xpb.x) | (((unsigned) w8_f16(xpb.y)) << 16);\n"
     "    pack.w = (unsigned) w8_f16(xpb.z) | (((unsigned) w8_f16(xpb.w)) << 16);\n"
-    "    *(uint4 *) &sxf[b][tkl * W8_CH + xoff] = pack;\n"
+    "    *(uint4 *) &sxf[b][tkl * W8_XS + xoff] = pack;\n"
     "    pack2.x = (unsigned) w8_f16(xpc.x) | (((unsigned) w8_f16(xpc.y)) << 16);\n"
     "    pack2.y = (unsigned) w8_f16(xpc.z) | (((unsigned) w8_f16(xpc.w)) << 16);\n"
     "    pack2.z = (unsigned) w8_f16(xpd.x) | (((unsigned) w8_f16(xpd.y)) << 16);\n"
     "    pack2.w = (unsigned) w8_f16(xpd.z) | (((unsigned) w8_f16(xpd.w)) << 16);\n"
-    "    *(uint4 *) &sxf[b][(tkl + 4) * W8_CH + xoff] = pack2;\n"
+    "    *(uint4 *) &sxf[b][(tkl + 4) * W8_XS + xoff] = pack2;\n"
     "  };\n"
     "\n"
     "  // chunk c computing on (x0, x1) while chunk nc's x prefetches into (n0, n1)\n"
@@ -7600,9 +7619,13 @@ static const char * BI_W8A16_SRC =
     "      if (gi >= groups) break;\n"
     "      const int r0 = warp * 16 + g4;\n"
     "      const int r1 = r0 + 8;\n"
+    "      // SWZ: the lane's 16-byte piece in each row is ((g >> 1) ^ g4); r1 has\n"
+    "      // the same low three bits as r0, so both rows use the same offset.\n"
+    "      const int goff = SWZ ? ((((g >> 1) ^ g4) << 4) + ((g & 1) << 3) + 2 * t4)\n"
+    "                           : (g * 8 + 2 * t4);\n"
     "      // the lane's two code bytes in the group: device positions 2*t4, 2*t4+1\n"
     "      const unsigned short pair =\n"
-    "          *(const unsigned short *) (&scode[slot][r0 * W8_CB + g * 8 + 2 * t4]);\n"
+    "          *(const unsigned short *) (&scode[slot][r0 * W8_CB + goff]);\n"
     "      const unsigned scb = sscale[slot][r0 * W8_SC + g];\n"
     "      const unsigned w0 = w8_byte_f16x2(pair & 0xffu);\n"
     "      const unsigned w1 = w8_byte_f16x2(pair >> 8);\n"
@@ -7612,7 +7635,7 @@ static const char * BI_W8A16_SRC =
     "      asm(\"mul.f16x2 %0, %1, %2;\" : \"=r\"(a2) : \"r\"(w1), \"r\"(sc2));\n"
     "\n"
     "      const unsigned short pair1 =\n"
-    "          *(const unsigned short *) (&scode[slot][r1 * W8_CB + g * 8 + 2 * t4]);\n"
+    "          *(const unsigned short *) (&scode[slot][r1 * W8_CB + goff]);\n"
     "      const unsigned scb1 = sscale[slot][r1 * W8_SC + g];\n"
     "      const unsigned u0 = w8_byte_f16x2(pair1 & 0xffu);\n"
     "      const unsigned u1 = w8_byte_f16x2(pair1 >> 8);\n"
@@ -7623,7 +7646,7 @@ static const char * BI_W8A16_SRC =
     "\n"
     "      // activation: this lane's two f16x2 pairs of the group from shared\n"
     "      // (token column g4; all eight columns are live here)\n"
-    "      const unsigned short * xr = &sxf[cb][g4 * W8_CH + g * 16];\n"
+    "      const unsigned short * xr = &sxf[cb][g4 * W8_XS + g * 16];\n"
     "      const unsigned b0 = *(const unsigned *) (xr + 2 * t4);\n"
     "      const unsigned b1 = *(const unsigned *) (xr + 8 + 2 * t4);\n"
     "      asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 \"\n"
@@ -7718,6 +7741,47 @@ static const char * BI_W8A16_SRC =
     "    }\n"
     "    if (tid == 0) tickets[tile] = 0;          // reusable workspace (after our reads)\n"
     "  }\n"
+    "}\n"
+    "\n"
+    "// Two extern \"C\" entry points: the shipped kernel keeps SWZ=false, and the\n"
+    "// env-gated BLOOD_W8A16_SWZ path launches SWZ=true.  Separate kernels let the\n"
+    "// default instantiation keep its exact address arithmetic and shared memory.\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void gemm_nvfp4_w8a16(\n"
+    "    const unsigned char * __restrict__ codes,\n"
+    "    const unsigned char * __restrict__ scales,\n"
+    "    const float * __restrict__ x0, const float * __restrict__ x1,\n"
+    "    const float * __restrict__ x2, const float * __restrict__ x3,\n"
+    "    const float * __restrict__ x4, const float * __restrict__ x5,\n"
+    "    const float * __restrict__ x6, const float * __restrict__ x7,\n"
+    "    float * __restrict__ y0, float * __restrict__ y1,\n"
+    "    float * __restrict__ y2, float * __restrict__ y3,\n"
+    "    float * __restrict__ y4, float * __restrict__ y5,\n"
+    "    float * __restrict__ y6, float * __restrict__ y7,\n"
+    "    int rows, int cols, float ts, int ks, float * __restrict__ partial,\n"
+    "    int * __restrict__ tickets) {\n"
+    "  gemm_nvfp4_w8a16_body<false>(codes, scales,\n"
+    "      x0, x1, x2, x3, x4, x5, x6, x7,\n"
+    "      y0, y1, y2, y3, y4, y5, y6, y7,\n"
+    "      rows, cols, ts, ks, partial, tickets);\n"
+    "}\n"
+    "\n"
+    "extern \"C\" __global__ __launch_bounds__(128) void gemm_nvfp4_w8a16_swz(\n"
+    "    const unsigned char * __restrict__ codes,\n"
+    "    const unsigned char * __restrict__ scales,\n"
+    "    const float * __restrict__ x0, const float * __restrict__ x1,\n"
+    "    const float * __restrict__ x2, const float * __restrict__ x3,\n"
+    "    const float * __restrict__ x4, const float * __restrict__ x5,\n"
+    "    const float * __restrict__ x6, const float * __restrict__ x7,\n"
+    "    float * __restrict__ y0, float * __restrict__ y1,\n"
+    "    float * __restrict__ y2, float * __restrict__ y3,\n"
+    "    float * __restrict__ y4, float * __restrict__ y5,\n"
+    "    float * __restrict__ y6, float * __restrict__ y7,\n"
+    "    int rows, int cols, float ts, int ks, float * __restrict__ partial,\n"
+    "    int * __restrict__ tickets) {\n"
+    "  gemm_nvfp4_w8a16_body<true>(codes, scales,\n"
+    "      x0, x1, x2, x3, x4, x5, x6, x7,\n"
+    "      y0, y1, y2, y3, y4, y5, y6, y7,\n"
+    "      rows, cols, ts, ks, partial, tickets);\n"
     "}\n"
     "\n";
 
@@ -11288,6 +11352,7 @@ static int32_t bi_kernels_init(void) {
     void * fn_gemm_tma = 0;
     void * fn_gemm_w4a16 = 0;
     void * fn_gemm_w8a16 = 0;
+    void * fn_gemm_w8a16_swz = 0;
     void * fn_gemm_p64 = 0;
     void * fn_a4_quant = 0;
     void * fn_gemm_a4 = 0;
@@ -11382,6 +11447,7 @@ static int32_t bi_kernels_init(void) {
         || cu_fn(&fn_gemm_tma, mod, "gemm_nvfp4_tma") != 0
         || cu_fn(&fn_gemm_w4a16, mod, "gemm_nvfp4_w4a16") != 0
         || cu_fn(&fn_gemm_w8a16, mod, "gemm_nvfp4_w8a16") != 0
+        || cu_fn(&fn_gemm_w8a16_swz, mod, "gemm_nvfp4_w8a16_swz") != 0
         || cu_fn(&fn_gemm_p64, mod, "gemm_nvfp4_p64") != 0
         || cu_fn(&fn_a4_quant, mod, "a4_quantize_rows") != 0
         || cu_fn(&fn_gemm_a4, mod, "gemm_nvfp4_a4") != 0
@@ -11482,6 +11548,7 @@ static int32_t bi_kernels_init(void) {
     g_kernel_gemm_tma = fn_gemm_tma;
     g_kernel_gemm_w4a16 = fn_gemm_w4a16;
     g_kernel_gemm_w8a16 = fn_gemm_w8a16;
+    g_kernel_gemm_w8a16_swz = fn_gemm_w8a16_swz;
     g_kernel_gemm_p64 = fn_gemm_p64;
     g_kernel_a4_quant = fn_a4_quant;
     g_kernel_gemm_a4 = fn_gemm_a4;
@@ -15044,7 +15111,16 @@ int32_t bi_gemm_nvfp4_w8a16(int64_t d0, int64_t d1, int64_t d2, int64_t d3,
                      &i_rows, &i_cols, &ts,
                      &i_ks, &partial_addr, &tickets_addr};
     unsigned blocks = (unsigned) (tiles * ks);
-    int rc = launch(g_kernel_gemm_w8a16, blocks, 1, 1, 128, 1, 1, 0, (void *) stream(), args, 0);
+    // Plan A: BLOOD_W8A16_SWZ (default off) selects the bank-conflict-free variant.
+    void * w8_fn = g_kernel_gemm_w8a16;
+    {
+        const char * e = getenv("BLOOD_W8A16_SWZ");
+        if (e != 0 && (strcmp(e, "on") == 0 || strcmp(e, "1") == 0 ||
+                       strcmp(e, "true") == 0 || strcmp(e, "yes") == 0)) {
+            w8_fn = g_kernel_gemm_w8a16_swz;
+        }
+    }
+    int rc = launch(w8_fn, blocks, 1, 1, 128, 1, 1, 0, (void *) stream(), args, 0);
     if (rc != 0) {
         return BI_ERR_KERNEL_LAUNCH;
     }

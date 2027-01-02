@@ -1,0 +1,40 @@
+query-v2 test scope=local release=true
+blood_inference.W8A16 eight-lane decode weight kernel: parity against the f16-mma reference, and rate on the layer shapes (depth 0, Direct) release
+  pass cases=1
+the eight-lane tensor-core W4A16 decode weight kernel (P4)
+  reference gemm_nvfp4_k4t (f16-mma), under test gemm_nvfp4_w8a16 (8 lanes, one weight read) vs two gemm_nvfp4_w4a16 launches
+  cold: each arm is (product, 150994944 B flush), the flush's own cost subtracted
+  flush alone: 333.9165 us (474175.34 MB/s)
+  handles held: 54 of 58
+  parity, 48 x 6656: worst difference 6.866455e-5 (bound 0.05), 8 of 8 lanes agree
+  split-K parity (forced ks = 3): worst difference vs k4t/ks=1 7.8201294e-5 (bound 0.05), 8 of 8 argmax lanes agree
+  attn q|gate|k|v 8704 x 6656: 32587776 B
+    k4t x2 61.74175 us 527807.8 MB/s | w8a16 22.931 us 1421123.2 MB/s | w4a16 x2 50.4455 us 645999.7 MB/s
+  attn output     6656 x 4096: 15335424 B
+    k4t x2 35.705 us 429503.53 MB/s | w8a16 10.565 us 1451531.0 MB/s | w4a16 x2 27.26425 us 562473.75 MB/s
+  ffn gate        19968 x 6656: 74760192 B
+    k4t x2 129.6955 us 576428.56 MB/s | w8a16 48.5595 us 1539558.5 MB/s | w4a16 x2 94.2235 us 793434.6 MB/s
+  ffn up          19968 x 6656: 74760192 B
+    k4t x2 130.03876 us 574907.0 MB/s | w8a16 48.5895 us 1538608.0 MB/s | w4a16 x2 95.10775 us 786057.8 MB/s
+  ffn down        6656 x 19968: 74760192 B
+    k4t x2 164.3935 us 454763.7 MB/s | w8a16 50.01475 us 1494762.9 MB/s | w4a16 x2 103.045 us 725510.1 MB/s
+  w8a16 vs two w4a16 launches at the ffn gate: 1.9403721x
+  rate claim: ffn gate >= 1200000 MB/s, measured 1539558.5 MB/s (86.00886% of the card)
+  split-K attn q|gate|k|v ks 1: 25.16025 us 1295208.8 MB/s
+  split-K attn q|gate|k|v ks 2: 24.519 us 1329082.6 MB/s
+  split-K attn q|gate|k|v ks 3: 28.394 us 1147699.4 MB/s
+  split-K attn q|gate|k|v ks 4: 24.39875 us 1335633.0 MB/s
+  split-K attn q|gate|k|v ks 8: 24.882 us 1309692.8 MB/s
+  split-K attn output     ks 1: 13.6735 us 1121543.4 MB/s
+  split-K attn output     ks 2: 13.1975 us 1161994.6 MB/s
+  split-K attn output     ks 3: 12.76675 us 1201200.2 MB/s
+  split-K attn output     ks 4: 15.49425 us 989749.3 MB/s
+  split-K attn output     ks 8: 13.9065 us 1102752.2 MB/s
+  split-K ffn down        ks 1: 75.007 us 996709.5 MB/s
+  split-K ffn down        ks 2: 65.196 us 1146699.1 MB/s
+  split-K ffn down        ks 3: 50.1725 us 1490063.1 MB/s
+  split-K ffn down        ks 4: 65.817 us 1135879.6 MB/s
+  split-K ffn down        ks 8: 56.91025 us 1313650.8 MB/s
+()
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0

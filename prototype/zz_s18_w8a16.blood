@@ -16,6 +16,9 @@
 ///
 /// Command (GPU window; BLOOD_PACK set):
 ///   blood test zz_s18_w8a16.blood --release --show-output
+/// Plan A: prefix the command with BLOOD_W8A16_SWZ=on to run the same parity and rate
+/// arms through the bank-conflict-free swizzled kernel; the default path keeps the
+/// shipped layout and its shared-memory size.
 namespace blood_inference
 
 priv const W8_SLOTS: u64 = 6u64
@@ -87,6 +90,14 @@ priv fn w8_launch_ks(kernel: u64, i: u64, rows: u64, cols: u64, ts: f32, ks: u64
         cuda.Gpu.gemm_nvfp4_w4a16(ys[4u64], ys[5u64], ys[6u64], ys[7u64], codes[i], scales[i],
             xs[4u64], xs[5u64], xs[6u64], xs[7u64], rows, cols, ts, 0u64)?
     }
+}
+
+test "s18 plan A (CPU): BLOOD_W8A16_SWZ defaults off and parses like the other flags" {
+    provide { std.sys.Host } {
+        assert glimmer.w8a16_swz_on() == glimmer.env_on(std.sys.Env.var("BLOOD_W8A16_SWZ"))
+    }
+    assert !glimmer.env_on(Option.None)
+    assert glimmer.env_on(Option.Some("on"))
 }
 
 test "W8A16 eight-lane decode weight kernel: parity against the f16-mma reference, and rate on the layer shapes" {
